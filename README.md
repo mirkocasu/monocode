@@ -8,6 +8,17 @@
   <img width="1680" height="1050" alt="MonoCode with agent sessions open side by side" src="https://github.com/user-attachments/assets/89e04066-69de-473d-9aab-88b9ca3e3b7b" />
 </p>
 
+> [!IMPORTANT]
+> **This is a personal fork of [hardbeat920/monocode](https://github.com/hardbeat920/monocode).** It isn't affiliated with or supported by the Monocode authors; for the official app, releases and issues, go to the upstream repository.
+>
+> The `patched` branch follows the Monocode Native preview (currently `native-v0.16.0-preview.14`) and adds:
+>
+> - **PDF preview** in the file viewer (macOS): paged reader, zoom, and automatic reload when the file is rebuilt.
+> - File panes that stay with the session they were opened in.
+> - Images that keep their zoom and position when the file changes on disk.
+>
+> This fork publishes no binaries. To build Monocode Native from source, run `node scripts/build-native.mjs`. The `main` branch mirrors upstream.
+
 > [!NOTE]
 > **Try the new [Monocode Native preview](https://github.com/hardbeat920/monocode/releases)**, our experimental Rust + GPUI app for macOS, Linux and Windows. Read the [preview details](#monocode-native-preview) before installing.
 
