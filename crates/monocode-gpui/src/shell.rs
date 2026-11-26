@@ -791,6 +791,12 @@ pub(crate) struct Shell {
     right_resize_hovered: bool,
     right_slide: Option<PaneSlide>,
     reviews: HashMap<i64, Entity<crate::review::ReviewPane>>,
+    /// Review panes placed in the frame being built, and in the one before.
+    /// A pane that leaves the frame hides its editors: a native video view
+    /// would otherwise stay over the next session, and hidden files would
+    /// keep polling the disk.
+    mounted_reviews: HashSet<i64>,
+    shown_reviews: HashSet<i64>,
     /// A review sliding in or out: its session and pane.
     review_slide: Option<(i64, PaneSlide, Entity<crate::review::ReviewPane>)>,
     /// A session review card's Review, opened beside its pane next frame.
@@ -1161,6 +1167,8 @@ impl Shell {
             right_resize_hovered: false,
             right_slide: None,
             reviews: HashMap::new(),
+            mounted_reviews: HashSet::new(),
+            shown_reviews: HashSet::new(),
             review_slide: None,
             pending_review: None,
             pending_composer_focus: None,
@@ -2725,6 +2733,7 @@ impl Shell {
             }
             None => (state.ratio, false),
         };
+        self.mounted_reviews.insert(id);
         // Mount the body once the pane has arrived; cold file reads and diff
         // construction cannot compete with its opening frames.
         review.update(cx, |r, cx| {
@@ -8432,6 +8441,24 @@ fn enter_from(leaf: &LayoutLeaf) -> (Edge, Rect) {
 }
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.mounted_reviews.clear();
+        let frame = self.render_frame(window, cx).into_any_element();
+        self.hide_unmounted_reviews(cx);
+        frame
+    }
+}
+impl Shell {
+    /// Review panes shown by the previous frame and absent from this one
+    /// (another session, project or app view took their place).
+    fn hide_unmounted_reviews(&mut self, cx: &mut Context<Self>) {
+        for id in self.shown_reviews.difference(&self.mounted_reviews) {
+            if let Some(review) = self.reviews.get(id) {
+                review.update(cx, |review, cx| review.hide_editors(cx));
+            }
+        }
+        self.shown_reviews.clone_from(&self.mounted_reviews);
+    }
+    fn render_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.keep_visible_idle_agents(cx);
         self.sync_ui_scale(window, cx);
         if self.mono_panes_unsettled(cx) {
@@ -12349,6 +12376,58 @@ mod tests {
                 assert!(!shell.unsaved_files(cx));
             })
             .unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_file_pane_hides_its_editors_while_another_session_has_the_window(cx: &mut TestAppContext) {
+        let path =
+            std::env::temp_dir().join(format!("monocode-hidden-pane-{}.rs", std::process::id()));
+        std::fs::write(&path, "fn main() {}\n").unwrap();
+        let (window, a, b) = window(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(cx, |shell, w, cx| {
+                shell.open(a, w, cx);
+                shell.open_review(
+                    crate::review::ReviewTab::File {
+                        cwd: "/tmp".into(),
+                        path: path.to_string_lossy().into_owned(),
+                    },
+                    w,
+                    cx,
+                );
+            })
+            .unwrap();
+        let settle = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..3 {
+                cx.run_until_parked();
+                cx.refresh().unwrap();
+            }
+            cx.run_until_parked();
+        };
+        settle(cx);
+        let editor = window
+            .update(cx, |shell, _, cx| {
+                shell.reviews[&a].read(cx).active_editor().unwrap()
+            })
+            .unwrap();
+        assert!(editor.read_with(cx, |editor, _| editor.is_visible()));
+        // Another session takes the window: the pane stays open, unseen.
+        window
+            .update(cx, |shell, w, cx| shell.open(b, w, cx))
+            .unwrap();
+        settle(cx);
+        window
+            .update(cx, |shell, _, _| assert!(shell.reviews.contains_key(&a)))
+            .unwrap();
+        assert!(!editor.read_with(cx, |editor, _| editor.is_visible()));
+        window
+            .update(cx, |shell, w, cx| shell.open(a, w, cx))
+            .unwrap();
+        settle(cx);
+        assert!(editor.read_with(cx, |editor, _| editor.is_visible()));
         std::fs::remove_file(path).unwrap();
     }
 

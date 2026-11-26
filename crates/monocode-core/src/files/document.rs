@@ -32,6 +32,14 @@ pub enum Document {
         /// kept alive only while the native player needs their local bytes.
         source: Option<std::sync::Arc<TemporaryMedia>>,
     },
+    /// PDFs are rendered by the platform from disk, so only the stamp used
+    /// to notice a rebuild is read here.
+    Pdf {
+        size: u64,
+        modified: Option<std::time::SystemTime>,
+        /// Remote PDFs are copied locally within the host preview limit.
+        source: Option<std::sync::Arc<TemporaryMedia>>,
+    },
     Unsupported(String),
 }
 
@@ -86,7 +94,8 @@ pub fn resolve_path(path: &Path, cwd: &Path) -> PathBuf {
 pub fn read_document(path: &Path) -> Result<Document, String> {
     if super::remote::is_remote(path) {
         let bytes = read_remote_bytes(path)?;
-        if is_video_path(path) {
+        let pdf = is_pdf_path(path) || bytes.starts_with(PDF_MAGIC);
+        if is_video_path(path) || pdf {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
             struct Modified {
@@ -104,12 +113,16 @@ pub fn read_document(path: &Path) -> Result<Document, String> {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos();
-            let extension = path
-                .extension()
-                .and_then(|value| value.to_str())
-                .unwrap_or("video");
+            let extension = if pdf {
+                "pdf"
+            } else {
+                path.extension()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("video")
+            };
             let temporary = std::env::temp_dir().join(format!(
-                "monocode-video-{}-{stamp}.{extension}",
+                "monocode-{}-{}-{stamp}.{extension}",
+                if pdf { "pdf" } else { "video" },
                 std::process::id()
             ));
             let mut options = std::fs::OpenOptions::new();
@@ -124,6 +137,13 @@ pub fn read_document(path: &Path) -> Result<Document, String> {
                 .map_err(|error| error.to_string())?;
             let source = std::sync::Arc::new(TemporaryMedia { path: temporary });
             file.write_all(&bytes).map_err(|error| error.to_string())?;
+            if pdf {
+                return Ok(Document::Pdf {
+                    size: bytes.len() as u64,
+                    modified,
+                    source: Some(source),
+                });
+            }
             return Ok(Document::Video {
                 size: bytes.len() as u64,
                 modified,
@@ -145,6 +165,13 @@ pub fn read_document(path: &Path) -> Result<Document, String> {
             source: None,
         });
     }
+    if is_pdf_path(&path) {
+        return Ok(Document::Pdf {
+            size: meta.len(),
+            modified: meta.modified().ok(),
+            source: None,
+        });
+    }
     if meta.len() > MAX_PREVIEW_BYTES {
         return Ok(Document::Unsupported(
             "File is too large to preview (maximum 32 MB).".into(),
@@ -158,6 +185,13 @@ pub fn read_document(path: &Path) -> Result<Document, String> {
         return Ok(Document::Unsupported(
             "File is too large to preview (maximum 32 MB).".into(),
         ));
+    }
+    if bytes.starts_with(PDF_MAGIC) {
+        return Ok(Document::Pdf {
+            size: meta.len(),
+            modified: meta.modified().ok(),
+            source: None,
+        });
     }
     document_from_bytes(&path, bytes, MAX_TEXT_BYTES)
 }
@@ -257,6 +291,14 @@ fn document_from_bytes(
         bom,
         disk: bytes,
     }))
+}
+
+const PDF_MAGIC: &[u8] = b"%PDF-";
+
+pub fn is_pdf_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
 }
 
 pub fn is_video_path(path: &Path) -> bool {
@@ -458,6 +500,25 @@ mod tests {
             );
         }
         std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn pdfs_are_previewed_by_extension_or_signature() {
+        let root = std::env::temp_dir().join(format!("monocode-pdf-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let named = root.join("paper.PDF");
+        std::fs::write(&named, b"not even a pdf yet").unwrap();
+        let Document::Pdf { size, source, .. } = read_document(&named).unwrap() else {
+            panic!("expected a PDF by extension")
+        };
+        assert_eq!(size, 18);
+        assert!(source.is_none());
+        let unnamed = root.join("output");
+        std::fs::write(&unnamed, b"%PDF-1.7\n\0binary").unwrap();
+        assert!(matches!(
+            read_document(&unnamed).unwrap(),
+            Document::Pdf { .. }
+        ));
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn binary_invalid_utf8_and_long_lines_are_explicit() {

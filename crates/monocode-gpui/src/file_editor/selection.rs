@@ -233,7 +233,11 @@ impl FileEditor {
                         let was_open = this.selection.target.is_some();
                         this.selection.dismiss();
                         if was_open {
-                            cx.notify();
+                            // A notification sent while drawing is dropped.
+                            let weak = cx.entity().downgrade();
+                            cx.defer(move |cx| {
+                                let _ = weak.update(cx, |_, cx| cx.notify());
+                            });
                         }
                     });
                 }

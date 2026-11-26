@@ -1,5 +1,6 @@
-//! BinaryFileView's image canvas and native video player. No file is executed
-//! as HTML; playback is paused when its tab leaves the visible workspace.
+//! BinaryFileView's image canvas, PDF reader and native video player. No file
+//! is executed as HTML; playback is paused when its tab leaves the visible
+//! workspace.
 use super::*;
 use crate::popover::{Anchor, AnchorSlot, Menu, MenuAction, MenuEvent, menu_popover};
 use gpui::{
@@ -7,6 +8,10 @@ use gpui::{
     RenderImage, ScrollHandle, ScrollWheelEvent, canvas, fill, point, size,
 };
 
+#[path = "pdf.rs"]
+mod pdf;
+#[path = "pdf_view.rs"]
+mod pdf_view;
 #[cfg(target_os = "macos")]
 #[path = "video.rs"]
 mod video;
@@ -65,6 +70,9 @@ pub(super) struct MediaPreview {
     menu: Option<(Point<gpui::Pixels>, Entity<Menu>, Subscription)>,
     #[cfg(target_os = "macos")]
     video: Option<video::Video>,
+    pdf: Option<pdf_view::PdfState>,
+    /// Bumped per image so a slow decode cannot replace a newer one.
+    decode: u64,
     _poll: Option<Task<()>>,
     _source: Option<Arc<document::TemporaryMedia>>,
 }
@@ -96,26 +104,13 @@ impl MediaPreview {
         format: &str,
         cx: &mut Context<Self>,
     ) -> Self {
-        let renderer = cx.svg_renderer();
-        let encoded = image.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { encoded.to_image_data(renderer).ok() });
-        cx.spawn(async move |this, cx| {
-            let decoded = work.await;
-            let _ = this.update(cx, |this, cx| {
-                this.decoded = decoded;
-                cx.notify();
-            });
-        })
-        .detach();
         cx.on_release(|this, cx| {
             if let Some(decoded) = this.decoded.take() {
                 cx.drop_image(decoded, None);
             }
         })
         .detach();
-        Self {
+        let mut this = Self {
             path,
             image: Some(image),
             decoded: None,
@@ -135,9 +130,59 @@ impl MediaPreview {
             menu: None,
             #[cfg(target_os = "macos")]
             video: None,
+            pdf: None,
+            decode: 0,
             _poll: None,
             _source: None,
-        }
+        };
+        this.decode_image(cx);
+        this
+    }
+    /// Shows a rewritten image in place: the reader's zoom and position
+    /// survive, and the previous pixels stay up until the new ones decode.
+    pub(super) fn replace_image(
+        &mut self,
+        image: Arc<Image>,
+        width: u32,
+        height: u32,
+        bytes: usize,
+        format: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.image = Some(image);
+        self.width = width;
+        self.height = height;
+        self.size = bytes as u64;
+        self.format = format.into();
+        self.decode_image(cx);
+        cx.notify();
+    }
+    pub(super) fn is_image(&self) -> bool {
+        self.image.is_some()
+    }
+    fn decode_image(&mut self, cx: &mut Context<Self>) {
+        let Some(encoded) = self.image.clone() else {
+            return;
+        };
+        self.decode += 1;
+        let decode = self.decode;
+        let renderer = cx.svg_renderer();
+        let work = cx
+            .background_executor()
+            .spawn(async move { encoded.to_image_data(renderer).ok() });
+        cx.spawn(async move |this, cx| {
+            let decoded = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.decode != decode {
+                    return;
+                }
+                if let Some(old) = std::mem::replace(&mut this.decoded, decoded) {
+                    cx.drop_image(old, None);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
     pub(super) fn video(
         path: String,
@@ -175,6 +220,8 @@ impl MediaPreview {
                     .map(|source| source.path().to_string_lossy().into_owned())
                     .unwrap_or(path),
             )),
+            pdf: None,
+            decode: 0,
             _poll: None,
             _source: source,
         };
@@ -210,10 +257,18 @@ impl MediaPreview {
         this
     }
     pub(super) fn same_video(&self, size: u64, modified: Option<std::time::SystemTime>) -> bool {
-        self.image.is_none() && self.size == size && self.modified == modified
+        self.image.is_none() && self.pdf.is_none() && self.size == size && self.modified == modified
     }
-    pub(super) fn set_visible(&mut self, visible: bool) {
+    pub(super) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.visible != visible {
+            // Native players are placed while painting, and page rasters are
+            // only held for a visible reader.
+            cx.notify();
+        }
         self.visible = visible;
+        if !visible {
+            self.pdf_release(cx);
+        }
         #[cfg(target_os = "macos")]
         if !visible && let Some(video) = &self.video {
             video.hide();
@@ -306,6 +361,10 @@ impl MediaPreview {
         self.menu = Some((at, menu, sub));
     }
     pub(super) fn zoom_key(&mut self, e: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
+        if self.pdf.is_some() {
+            self.pdf_key(e, cx);
+            return;
+        }
         if self.image.is_none()
             || (!e.keystroke.modifiers.platform && !e.keystroke.modifiers.control)
         {
@@ -322,16 +381,32 @@ impl MediaPreview {
     fn wheel(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
         if e.modifiers.control || e.modifiers.platform {
             let delta = e.delta.pixel_delta(px(16.)).y.as_f32();
-            self.zoom_at(
-                Some(self.scale() * (-delta * 0.01).exp()),
-                Some(e.position),
-                cx,
-            );
+            if self.pdf.is_some() {
+                self.pdf_zoom_at(
+                    Some(self.pdf_scale() * (-delta * 0.01).exp()),
+                    Some(e.position),
+                    cx,
+                );
+            } else {
+                self.zoom_at(
+                    Some(self.scale() * (-delta * 0.01).exp()),
+                    Some(e.position),
+                    cx,
+                );
+            }
             cx.stop_propagation();
         } else {
             cx.propagate();
         }
     }
+}
+/// A notification sent while painting is dropped: the frame that would
+/// honour it is the one being drawn. Size probes report on the next one.
+fn notify_after_paint(entity: &gpui::WeakEntity<MediaPreview>, window: &mut Window) {
+    let entity = entity.clone();
+    window.on_next_frame(move |_, cx| {
+        let _ = entity.update(cx, |_, cx| cx.notify());
+    });
 }
 impl gpui::Render for MediaPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -348,7 +423,9 @@ impl gpui::Render for MediaPreview {
         {
             video.pause();
         }
-        let body = if self.image.is_some() {
+        let body = if self.pdf.is_some() && !self.failed {
+            self.pdf_body(window, cx)
+        } else if self.image.is_some() {
             let source = match &self.decoded {
                 Some(decoded) => ImageSource::Render(decoded.clone()),
                 None => ImageSource::Custom(Arc::new(|_, _| None)),
@@ -393,11 +470,11 @@ impl gpui::Render for MediaPreview {
                 .child(
                     canvas(
                         |_, _, _| {},
-                        move |_, _, w, cx| {
+                        move |_, _, w, _| {
                             let b = viewport_scroll.bounds();
                             if bounds.get() != Some(b) {
                                 bounds.set(Some(b));
-                                let _ = entity.update(cx, |_, cx| cx.notify());
+                                notify_after_paint(&entity, w);
                             }
                             let tile = 8.;
                             for row in 0..(b.size.height.as_f32() / tile).ceil() as usize {
@@ -469,8 +546,18 @@ impl gpui::Render for MediaPreview {
                 .p_6()
                 .text_size(px(12.))
                 .text_color(content(0.5))
-                .child("Couldn’t play this video")
-                .child("This video’s format or codec is unsupported, or the file is damaged.")
+                .child(if self.pdf.is_some() {
+                    "Couldn’t open this PDF"
+                } else {
+                    "Couldn’t play this video"
+                })
+                .child(if self.pdf.is_none() {
+                    "This video’s format or codec is unsupported, or the file is damaged."
+                } else if cfg!(target_os = "macos") {
+                    "The file is damaged, password-protected, or isn’t a PDF."
+                } else {
+                    "PDF previews are unavailable on this platform."
+                })
                 .child(
                     div()
                         .flex()
@@ -573,7 +660,9 @@ impl gpui::Render for MediaPreview {
             .border_color(stroke())
             .text_size(px(11.))
             .text_color(content(0.5))
-            .child(if self.width > 0 {
+            .child(if let Some(pages) = self.pdf_pages() {
+                pages
+            } else if self.width > 0 {
                 format!("{} × {}", self.width, self.height)
             } else {
                 "—".into()
@@ -591,6 +680,9 @@ impl gpui::Render for MediaPreview {
             .child(file_size(self.size))
             .child(self.format.to_uppercase())
             .child(div().flex_1())
+            .when(self.pdf.is_some() && !self.failed, |d| {
+                self.pdf_controls(d, cx)
+            })
             .when(is_image, |d| {
                 d.when(cfg!(target_os = "macos"), |d| {
                     d.child(
@@ -701,5 +793,64 @@ mod tests {
             .unwrap();
         assert_eq!(file_size(1024), "1.0 KB");
         assert_eq!(file_size(24 * 1024), "24 KB");
+    }
+    #[gpui::test]
+    fn a_rewritten_image_keeps_the_readers_zoom_and_fits_without_another_frame(
+        cx: &mut TestAppContext,
+    ) {
+        let png = include_bytes!("../../assets/monocode.png").to_vec();
+        let image = || Arc::new(Image::from_bytes(ImageFormat::Png, png.clone()));
+        let window = cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(400.), px(300.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|cx| {
+                        MediaPreview::image(
+                            "/tmp/image.png".into(),
+                            image(),
+                            800,
+                            400,
+                            1024,
+                            "png",
+                            cx,
+                        )
+                    })
+                },
+            )
+            .unwrap()
+        });
+        cx.run_until_parked();
+        let fit = window.update(cx, |m, _, _| m.scale()).unwrap();
+        assert!(fit < 1.);
+        // Fitted: a larger rewrite is fitted again, not shown at full size.
+        window
+            .update(cx, |m, _, cx| {
+                m.replace_image(image(), 1600, 800, 2048, "png", cx);
+                assert_eq!(m.zoom, None);
+                assert!((m.scale() - fit / 2.).abs() < 0.001);
+                assert_eq!((m.width, m.size), (1600, 2048));
+                m.zoom_at(Some(2.), None, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        // Zoomed: the rewrite keeps the zoom and the scroll position.
+        window
+            .update(cx, |m, _, cx| {
+                let offset = m.scroll.offset();
+                m.replace_image(image(), 1600, 800, 4096, "png", cx);
+                assert_eq!(m.zoom, Some(2.));
+                assert_eq!(m.scroll.offset(), offset);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |m, _, _| assert!(m.decoded.is_some()))
+            .unwrap();
     }
 }

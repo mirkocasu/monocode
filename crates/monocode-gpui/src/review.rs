@@ -269,6 +269,9 @@ pub(crate) struct ReviewPane {
     /// Search results share one replaceable file tab until it is pinned or edited.
     preview_path: Option<String>,
     visible: bool,
+    /// Open, but absent from the window's frame: its editors stay hidden
+    /// whatever reloads in the meantime.
+    unmounted: bool,
     closed: bool,
     deferred: bool,
     /// The deferred body fades from its first rendered frame.
@@ -389,6 +392,7 @@ impl ReviewPane {
             sources: Vec::new(),
             preview_path: None,
             visible: false,
+            unmounted: false,
             closed: false,
             deferred: false,
             revealed: None,
@@ -884,6 +888,9 @@ impl ReviewPane {
         }
         let was = self.visible;
         self.visible = visible;
+        if visible {
+            self.unmounted = false;
+        }
         if !visible && was {
             for source in &mut self.sources {
                 source.cancel();
@@ -904,6 +911,17 @@ impl ReviewPane {
         }
         if visible && !was {
             self.load_active(cx);
+        }
+    }
+    /// The pane left the window's frame while staying open. Its editors stop
+    /// polling and release what only a visible file needs; the next frame
+    /// that mounts the pane shows them again through `set_visible`.
+    pub(crate) fn hide_editors(&mut self, cx: &mut Context<Self>) {
+        self.unmounted = true;
+        for source in &self.sources {
+            if let Some(editor) = &source.editor {
+                editor.update(cx, |editor, cx| editor.set_visible(false, cx));
+            }
         }
     }
     pub(crate) fn cache_closed(&mut self, cx: &mut Context<Self>) {
@@ -942,7 +960,10 @@ impl ReviewPane {
             if let Some(editor) = &source.editor {
                 editor.update(cx, |e, cx| {
                     e.set_visible(
-                        source.editor_mode && self.visible && ix == self.state.active,
+                        source.editor_mode
+                            && self.visible
+                            && !self.unmounted
+                            && ix == self.state.active,
                         cx,
                     )
                 });

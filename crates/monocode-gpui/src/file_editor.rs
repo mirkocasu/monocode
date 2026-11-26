@@ -355,6 +355,10 @@ impl FileEditor {
         });
         cx.notify();
     }
+    #[cfg(test)]
+    pub(crate) fn is_visible(&self) -> bool {
+        self.visible
+    }
     pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         let was = self.visible;
         self.visible = visible;
@@ -362,7 +366,7 @@ impl FileEditor {
             self.selection.dismiss();
         }
         if let Some(media) = &self.media {
-            media.update(cx, |m, _| m.set_visible(visible));
+            media.update(cx, |m, cx| m.set_visible(visible, cx));
         }
         if visible && !was {
             self.load(false, cx);
@@ -458,17 +462,36 @@ impl FileEditor {
                         {
                             return;
                         }
-                        this.media = Some(cx.new(|cx| {
-                            media::MediaPreview::image(
-                                this.path.clone(),
-                                image.clone(),
-                                width,
-                                height,
-                                byte_size,
-                                file_format,
-                                cx,
-                            )
-                        }));
+                        // A rewritten image keeps its preview, and with it the
+                        // reader's zoom and position.
+                        if let Some(media) = this
+                            .media
+                            .as_ref()
+                            .filter(|m| m.read(cx).is_image() && !force)
+                        {
+                            media.update(cx, |m, cx| {
+                                m.replace_image(
+                                    image.clone(),
+                                    width,
+                                    height,
+                                    byte_size,
+                                    file_format,
+                                    cx,
+                                )
+                            });
+                        } else {
+                            this.media = Some(cx.new(|cx| {
+                                media::MediaPreview::image(
+                                    this.path.clone(),
+                                    image.clone(),
+                                    width,
+                                    height,
+                                    byte_size,
+                                    file_format,
+                                    cx,
+                                )
+                            }));
+                        }
                         this.image = Some(image);
                         this.dirty = false;
                         this.disk_changed = false;
@@ -503,7 +526,7 @@ impl FileEditor {
                             }));
                         }
                         if let Some(media) = &this.media {
-                            media.update(cx, |m, _| m.set_visible(this.visible));
+                            media.update(cx, |m, cx| m.set_visible(this.visible, cx));
                             this.media_events =
                                 Some(cx.subscribe(media, |this, _, _: &media::MediaEvent, cx| {
                                     this.load(true, cx)
@@ -516,6 +539,50 @@ impl FileEditor {
                         this.dirty = false;
                         this.disk_changed = false;
                         cx.emit(FileEvent::Dirty);
+                    }
+                    Ok(Document::Pdf {
+                        size,
+                        modified,
+                        source,
+                    }) => {
+                        if this.dirty && !force {
+                            this.disk_changed = true;
+                            cx.notify();
+                            return;
+                        }
+                        let existing = this
+                            .media
+                            .as_ref()
+                            .filter(|m| m.read(cx).is_pdf() && !force)
+                            .cloned();
+                        if let Some(media) = existing {
+                            media.update(cx, |m, cx| {
+                                m.pdf_changed(size, modified, source, false, cx)
+                            });
+                        } else {
+                            let media = cx.new(|cx| {
+                                media::MediaPreview::pdf(
+                                    this.path.clone(),
+                                    size,
+                                    modified,
+                                    source,
+                                    cx,
+                                )
+                            });
+                            media.update(cx, |m, cx| m.set_visible(this.visible, cx));
+                            this.media_events =
+                                Some(cx.subscribe(&media, |this, _, _: &media::MediaEvent, cx| {
+                                    this.load(true, cx)
+                                }));
+                            this.media = Some(media);
+                            cx.emit(FileEvent::Dirty);
+                        }
+                        this.document = None;
+                        this.image = None;
+                        this.unsupported = None;
+                        this.error = None;
+                        this.dirty = false;
+                        this.disk_changed = false;
                     }
                     Ok(Document::Unsupported(reason)) => {
                         if this.dirty && !force {
