@@ -4,7 +4,7 @@
 //! one mutation at a time per checkout.
 use crate::{
     file_icons::file_type_icon,
-    git_status::{GitChanged, ProjectGit},
+    git_status::{ProjectGit, checkout},
     input::{self, Input},
     popover::{
         Align, Anchor, AnchorSlot, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, menu_popover,
@@ -29,9 +29,11 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
+/// Window activation reads the pull request again once its status is this old.
+const PR_TTL: Duration = Duration::from_secs(30);
 const MOD: &str = if cfg!(target_os = "macos") {
     "⌘"
 } else {
@@ -175,7 +177,7 @@ fn status_letter(status: &str) -> &'static str {
         _ => "M",
     }
 }
-pub(crate) fn status_color(status: &str) -> Hsla {
+fn status_color(status: &str) -> Hsla {
     rgb(match status {
         "untracked" => SKY_400,
         "added" => DIFF_ADD,
@@ -224,6 +226,8 @@ pub(crate) struct Changes {
     pr: Option<Pr>,
     pr_branch: Option<String>,
     pr_request: u64,
+    /// The checkout and branch of the last pull request read, and its start.
+    pr_read: Option<(String, Option<String>, Instant)>,
     generate_cancel: Option<Arc<AtomicBool>>,
     staged_open: bool,
     changes_open: bool,
@@ -242,12 +246,21 @@ pub(crate) struct Changes {
 impl EventEmitter<ChangesEvent> for Changes {}
 
 impl Changes {
-    pub(crate) fn new(git: Entity<ProjectGit>, _: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        git: Entity<ProjectGit>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let message = cx.new(Input::commit_message);
+        // Every new snapshot notifies; GitChanged alone carries nothing new.
         let subscriptions = vec![
             cx.observe(&git, |this, _, cx| this.index_changed(cx)),
-            cx.subscribe(&git, |this, _, _: &GitChanged, cx| this.index_changed(cx)),
             cx.subscribe(&message, |_, _, _: &input::Changed, cx| cx.notify()),
+            cx.subscribe_in(
+                &message,
+                window,
+                |this, _, _: &input::Submitted, window, cx| this.commit(false, false, window, cx),
+            ),
         ];
         let mut this = Self {
             git,
@@ -262,6 +275,7 @@ impl Changes {
             pr: None,
             pr_branch: None,
             pr_request: 0,
+            pr_read: None,
             generate_cancel: None,
             staged_open: true,
             changes_open: true,
@@ -291,13 +305,13 @@ impl Changes {
             let request = self.pr_request;
             self.index_changed(cx);
             if self.pr_request == request {
-                self.load_pr(cx);
+                self.refresh_pr(cx);
             }
         }
     }
     pub(crate) fn resume(&mut self, cx: &mut Context<Self>) {
         if self.enabled {
-            self.load_pr(cx);
+            self.refresh_pr(cx);
         }
     }
     fn index(&self, cx: &App) -> Option<DiffIndex> {
@@ -326,12 +340,31 @@ impl Changes {
             self.message
                 .update(cx, |m, cx| m.set_text(String::new(), cx));
         }
+        if !self.enabled {
+            // set_enabled catches up when the panel is shown.
+            return;
+        }
         let branch = index.as_ref().and_then(|i| i.branch.clone());
-        if self.enabled && branch != self.pr_branch {
+        if branch != self.pr_branch {
             self.pr_branch = branch;
             self.load_pr(cx);
         }
         self.rebuild(cx);
+    }
+    /// The pull request for the current branch, unless it was read lately.
+    fn refresh_pr(&mut self, cx: &mut Context<Self>) {
+        let branch = self
+            .git
+            .read(cx)
+            .index
+            .as_ref()
+            .and_then(|i| i.branch.clone());
+        let fresh = self.pr_read.as_ref().is_some_and(|(cwd, read, at)| {
+            *cwd == self.cwd && *read == branch && at.elapsed() < PR_TTL
+        });
+        if !fresh {
+            self.load_pr(cx);
+        }
     }
     fn load_pr(&mut self, cx: &mut Context<Self>) {
         self.pr_request += 1;
@@ -342,10 +375,12 @@ impl Changes {
             .index
             .as_ref()
             .and_then(|i| i.branch.clone());
-        if self.cwd.is_empty() || self.cwd == "~" || branch.is_none() {
+        if checkout(&self.cwd).is_none() || branch.is_none() {
             self.pr = None;
+            self.pr_read = None;
             return;
         }
+        self.pr_read = Some((self.cwd.clone(), branch, Instant::now()));
         let path = PathBuf::from(&self.cwd);
         let work = cx
             .background_executor()
@@ -396,8 +431,10 @@ impl Changes {
                 }
             }
         }
+        // The pointer may rest on the same row after a rebuild, and GPUI
+        // reports hover only when it changes.
+        self.hovered = self.hovered.filter(|&ix| ix < lines.len());
         self.lines = lines;
-        self.hovered = None;
         cx.notify();
     }
     fn push_dir(&self, dir: &ChangeDir, kind: Kind2, depth: usize, lines: &mut Vec<Line>) {
@@ -642,36 +679,33 @@ impl Changes {
             }
         }
     }
-    /// pickTextHarness: the background model picked in Settings, else the
-    /// conversation's provider when installed, else Claude Code, then Codex.
-    fn text_harness(&self, cx: &App) -> Option<TextHarness> {
+    /// What pick_text_harness chooses from: the conversation's provider and
+    /// the background model picked in Settings. Resolving them stats files, so
+    /// it runs with the work it is for.
+    fn text_harness(&self, cx: &App) -> HarnessChoice {
         let chosen = cx
             .try_global::<crate::settings::Preferences>()
             .and_then(|p| p.background_text_model());
-        pick_text_harness(self.text_provider, chosen)
+        (self.text_provider, chosen)
     }
     fn generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let has_files = self.index(cx).is_some_and(|i| !i.files.is_empty());
         if !has_files || self.busy.is_some() || self.generate_cancel.is_some() {
             return;
         }
-        let Some(harness) = self.text_harness(cx) else {
-            Self::fail(
-                "No provider CLI is installed to write a commit message.".into(),
-                window,
-                cx,
-            );
-            return;
-        };
+        let (preferred, chosen) = self.text_harness(cx);
         let cancel = Arc::new(AtomicBool::new(false));
         self.generate_cancel = Some(cancel.clone());
         self.busy = Some("generate".into());
         cx.notify();
         let cwd = PathBuf::from(&self.cwd);
         let flag = cancel.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { generate_commit_message(harness, cwd, flag) });
+        let work = cx.background_executor().spawn(async move {
+            let Some(harness) = pick_text_harness(preferred, chosen) else {
+                return Err("No provider CLI is installed to write a commit message.".to_owned());
+            };
+            generate_commit_message(harness, cwd, flag)
+        });
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -805,7 +839,7 @@ impl Changes {
     /// generatePrContent, `gh pr create`, then the browser.
     fn open_created_pr(
         &mut self,
-        harness: Option<TextHarness>,
+        (preferred, chosen): HarnessChoice,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -814,7 +848,7 @@ impl Changes {
         let cwd = PathBuf::from(&self.cwd);
         let work = cx
             .background_executor()
-            .spawn(async move { create_pr_blocking(harness, &cwd) });
+            .spawn(async move { create_pr_blocking(pick_text_harness(preferred, chosen), &cwd) });
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -1665,6 +1699,7 @@ impl Changes {
                 let stage_file = file.clone();
                 div()
                     .id(("change-row", ix))
+                    .debug_selector(|| format!("change-row-{ix}"))
                     .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
                         this.hover_line(ix, *hovering, cx)
                     }))
@@ -1735,6 +1770,7 @@ impl Changes {
                     )
                     .child(
                         div()
+                            .debug_selector(|| format!("change-row-actions-{ix}"))
                             .flex_shrink_0()
                             .items_center()
                             .map(|d| {
@@ -1806,6 +1842,8 @@ impl Changes {
 
 /// A provider CLI and model for one-off text, `None` for its default model.
 pub(crate) type TextHarness = (Kind, PathBuf, Option<String>);
+/// pick_text_harness's arguments.
+type HarnessChoice = (Kind, Option<(Kind, Option<String>)>);
 
 /// pickTextHarness: `chosen` (the background model picked in Settings) when
 /// installed, else `preferred`, then Claude Code, then Codex on their default
@@ -1924,8 +1962,7 @@ fn text_prompt(
 
 impl Render for Changes {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let available = !self.cwd.is_empty() && self.cwd != "~";
-        if !available {
+        if checkout(&self.cwd).is_none() {
             return div()
                 .px_3()
                 .py_2()
@@ -1994,6 +2031,190 @@ impl Render for Changes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::Focusable;
+    use std::sync::atomic::AtomicU64;
+
+    struct Repo(PathBuf);
+    impl Repo {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "monocode-changes-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::SeqCst)
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let repo = Self(root);
+            repo.git(&["init", "--quiet"]);
+            // Commits made by the view read the repository's own config.
+            for (key, value) in [
+                ("user.name", "Test"),
+                ("user.email", "test@example.com"),
+                ("commit.gpgsign", "false"),
+                ("core.hooksPath", "/dev/null"),
+            ] {
+                repo.git(&["config", key, value]);
+            }
+            repo
+        }
+        fn git(&self, args: &[&str]) -> String {
+            let result = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&self.0)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            String::from_utf8_lossy(&result.stdout).trim().to_owned()
+        }
+        fn cwd(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+    }
+    impl Drop for Repo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn open(
+        project: String,
+        cx: &mut gpui::TestAppContext,
+    ) -> (gpui::WindowHandle<Changes>, Entity<ProjectGit>) {
+        let mut git = None;
+        let window = cx.update(|cx| {
+            crate::input::bind(cx);
+            cx.open_window(Default::default(), |window, cx| {
+                let project_git = cx.new(|cx| ProjectGit::new(project, cx));
+                git = Some(project_git.clone());
+                cx.new(|cx| Changes::new(project_git, window, cx))
+            })
+            .unwrap()
+        });
+        (window, git.unwrap())
+    }
+
+    fn snapshot(branch: &str, files: &[&str]) -> DiffIndex {
+        DiffIndex {
+            branch: Some(branch.into()),
+            files: files.iter().map(|name| f(name, "modified")).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[gpui::test]
+    fn command_enter_in_the_message_commits_the_staged_files(cx: &mut gpui::TestAppContext) {
+        let repo = Repo::new();
+        std::fs::write(repo.0.join("notes.txt"), "first\n").unwrap();
+        repo.git(&["add", "notes.txt"]);
+        let (window, _) = open(repo.cwd(), cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        window
+            .update(visual, |changes, window, cx| {
+                changes
+                    .message
+                    .update(cx, |m, cx| m.set_text("Add notes".into(), cx));
+                window.focus(&changes.message.focus_handle(cx), cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-enter"
+        } else {
+            "ctrl-enter"
+        });
+        visual.run_until_parked();
+        assert_eq!(repo.git(&["log", "-1", "--format=%s"]), "Add notes");
+        window
+            .update(visual, |changes, _, cx| {
+                assert!(changes.message.read(cx).content.is_empty());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn row_actions_stay_under_a_resting_pointer_after_a_rebuild(cx: &mut gpui::TestAppContext) {
+        let (window, git) = open("/nonexistent/monocode-changes-hover".into(), cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        set_index(&git, snapshot("main", &["a.rs", "b.rs"]), visual);
+        window
+            .update(visual, |changes, _, cx| changes.set_enabled(true, cx))
+            .unwrap();
+        visual.run_until_parked();
+        let shown = |visual: &mut gpui::VisualTestContext| {
+            visual
+                .debug_bounds("change-row-actions-2")
+                .is_some_and(|actions| actions.size.width > px(0.))
+        };
+        assert!(!shown(visual));
+        let row = visual.debug_bounds("change-row-2").unwrap();
+        visual.simulate_mouse_move(row.center(), None, Default::default());
+        visual.run_until_parked();
+        assert!(shown(visual));
+        set_index(&git, snapshot("main", &["a.rs", "b.rs", "c.rs"]), visual);
+        visual.run_until_parked();
+        assert!(
+            shown(visual),
+            "the row under the pointer keeps its stage and discard buttons"
+        );
+    }
+
+    fn set_index(git: &Entity<ProjectGit>, index: DiffIndex, cx: &mut gpui::TestAppContext) {
+        git.update(cx, |git, cx| {
+            git.index = Some(index);
+            cx.notify();
+        });
+    }
+
+    #[gpui::test]
+    fn a_hidden_panel_rebuilds_its_rows_only_when_shown(cx: &mut gpui::TestAppContext) {
+        let (window, git) = open("/nonexistent/monocode-changes-hidden".into(), cx);
+        cx.run_until_parked();
+        set_index(&git, snapshot("main", &["a.rs", "b.rs"]), cx);
+        window
+            .update(cx, |changes, _, cx| {
+                assert!(changes.lines.is_empty(), "hidden: no rows were built");
+                changes.set_enabled(true, cx);
+                assert_eq!(changes.lines.len(), 3);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn window_activation_reuses_a_recent_pull_request_status(cx: &mut gpui::TestAppContext) {
+        let (window, git) = open("/nonexistent/monocode-changes-pr".into(), cx);
+        cx.run_until_parked();
+        set_index(&git, snapshot("feature", &[]), cx);
+        let read = window
+            .update(cx, |changes, _, cx| {
+                changes.set_enabled(true, cx);
+                let read = changes.pr_request;
+                changes.resume(cx);
+                changes.set_enabled(false, cx);
+                changes.set_enabled(true, cx);
+                assert_eq!(
+                    changes.pr_request, read,
+                    "a fresh status is not fetched again"
+                );
+                read
+            })
+            .unwrap();
+        set_index(&git, snapshot("other", &[]), cx);
+        window
+            .update(cx, |changes, _, cx| {
+                assert_eq!(changes.pr_request, read + 1, "a new branch reads its own");
+                changes.pr_read.as_mut().unwrap().2 -= PR_TTL;
+                changes.resume(cx);
+                assert_eq!(changes.pr_request, read + 2, "a stale status is read again");
+            })
+            .unwrap();
+    }
+
     #[gpui::test]
     fn enabling_an_enabled_changes_panel_does_not_reload(cx: &mut gpui::TestAppContext) {
         let window = cx.update(|cx| {
