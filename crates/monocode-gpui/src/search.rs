@@ -643,28 +643,33 @@ impl SearchView {
         let next = (ix + delta).rem_euclid(Scope::ALL.len() as isize) as usize;
         self.select_scope(Scope::ALL[next].0, cx);
     }
+    /// A result row: a roomy card in the panel, a compact line on the page.
     fn row(&self, ix: usize, hit: &Hit, cx: &mut Context<Self>) -> AnyElement {
         let active = self.active == ix;
+        let panel = self.panel;
         let mark = match &hit.target {
             Target::Conversation(_) => provider_icon(&hit.provider, 14.).into_any_element(),
             Target::Message { .. } => icon("message-square", 14.)
-                .text_color(content(0.6))
+                .text_color(content(if panel { 0.6 } else { 0.55 }))
                 .into_any_element(),
-            Target::File { path, .. } => {
-                crate::file_icons::file_type_icon(&search::project_name(path), false, false, 15.)
-            }
+            Target::File { path, .. } => crate::file_icons::file_type_icon(
+                &search::project_name(path),
+                false,
+                false,
+                if panel { 15. } else { 16. },
+            ),
             Target::Project(path) => self
                 .logos
                 .get(path)
                 .map(|logo| {
                     crate::image_memory::thumbnail(std::path::PathBuf::from(logo))
-                        .size(px(16.))
+                        .size(px(if panel { 16. } else { 14. }))
                         .rounded_sm()
                         .into_any_element()
                 })
                 .unwrap_or_else(|| {
                     icon("folder", 14.)
-                        .text_color(content(0.6))
+                        .when(panel, |icon| icon.text_color(content(0.6)))
                         .into_any_element()
                 }),
         };
@@ -673,84 +678,106 @@ impl SearchView {
                 (
                     range,
                     HighlightStyle {
-                        font_weight: Some(gpui::FontWeight::SEMIBOLD),
+                        font_weight: panel.then_some(gpui::FontWeight::SEMIBOLD),
                         color: Some(accent_color()),
                         ..Default::default()
                     },
                 )
             }),
         );
-        let selection = if is_light() { 0.07 } else { 0.09 };
-        div()
+        let row = div()
             .id(("app-search-row", ix))
             .debug_selector(move || format!("app-search-row-{ix}"))
             .role(Role::ListItem)
             .aria_selected(active)
             .aria_label(format!("{} {}", hit.title, hit.meta))
-            .h(px(38.))
             .w_full()
             .flex_shrink_0()
-            .relative()
-            .rounded(px(8.))
-            .pl(px(8.))
-            .pr(px(10.))
             .flex()
-            .gap(px(10.))
-            .items_center()
-            .text_size(px(13.5))
-            .cursor_pointer()
-            .when(active, |d| d.bg(content(selection)))
-            .when(active, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left(px(0.))
-                        .top(px(10.))
-                        .w(px(2.5))
-                        .h(px(18.))
-                        .rounded_full()
-                        .bg(accent_color()),
-                )
-            })
-            .child(
-                div()
-                    .size(px(26.))
-                    .flex_shrink_0()
-                    .rounded(px(7.))
-                    .bg(content(if active { 0.08 } else { 0.045 }))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(mark),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .text_color(content(if active { 1. } else { 0.86 }))
-                    .child(text),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .max_w(relative(0.45))
-                    .truncate()
-                    .text_size(px(12.))
-                    .text_color(content(if active { 0.5 } else { 0.38 }))
-                    .child(hit.meta.clone()),
-            )
-            .when(active, |d| d.child(keycap("↵")))
-            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                if this.pointer.is_some_and(|old| old != event.position) && this.active != ix {
-                    this.active = ix;
-                    cx.notify();
-                }
-                this.pointer = Some(event.position);
-            }))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, _, cx| this.pick(ix, cx)))
-            .into_any_element()
+            .items_center();
+        let row = if panel {
+            let selection = if is_light() { 0.07 } else { 0.09 };
+            row.h(px(38.))
+                .relative()
+                .rounded(px(8.))
+                .pl(px(8.))
+                .pr(px(10.))
+                .gap(px(10.))
+                .text_size(px(13.5))
+                .cursor_pointer()
+                .when(active, |d| {
+                    d.bg(content(selection)).child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .top(px(10.))
+                            .w(px(2.5))
+                            .h(px(18.))
+                            .rounded_full()
+                            .bg(accent_color()),
+                    )
+                })
+        } else {
+            row.h(px(32.))
+                .rounded_md()
+                .px_2()
+                .gap_2()
+                .text_size(px(13.))
+                .when(active, |d| {
+                    d.bg(content(if content(1.).l < 0.5 { 0.06 } else { 0.10 }))
+                })
+        };
+        row.child(
+            div()
+                .size(px(if panel { 26. } else { 16. }))
+                .flex_shrink_0()
+                .when(panel, |d| {
+                    d.rounded(px(7.))
+                        .bg(content(if active { 0.08 } else { 0.045 }))
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(mark),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .truncate()
+                .when(panel, |d| {
+                    d.text_color(content(if active { 1. } else { 0.86 }))
+                })
+                .child(text),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .max_w(relative(0.45))
+                .truncate()
+                .map(|d| {
+                    if panel {
+                        d.text_size(px(12.))
+                            .text_color(content(if active { 0.5 } else { 0.38 }))
+                    } else {
+                        d.font_family("monospace")
+                            .text_size(px(11.))
+                            .text_color(content(0.4))
+                    }
+                })
+                .child(hit.meta.clone()),
+        )
+        .when(panel && active, |d| d.child(keycap("↵")))
+        .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+            if this.pointer.is_some_and(|old| old != event.position) && this.active != ix {
+                this.active = ix;
+                cx.notify();
+            }
+            this.pointer = Some(event.position);
+        }))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, _, _, cx| this.pick(ix, cx)))
+        .into_any_element()
     }
 }
 impl Render for SearchView {
@@ -769,92 +796,7 @@ impl SearchView {
             .hits
             .iter()
             .enumerate()
-            .map(|(ix, hit)| {
-                let mark = match &hit.target {
-                    Target::Conversation(_) => provider_icon(&hit.provider, 14.).into_any_element(),
-                    Target::Message { .. } => icon("message-square", 14.)
-                        .text_color(content(0.55))
-                        .into_any_element(),
-                    Target::File { path, .. } => crate::file_icons::file_type_icon(
-                        &search::project_name(path),
-                        false,
-                        false,
-                        16.,
-                    ),
-                    Target::Project(path) => self
-                        .logos
-                        .get(path)
-                        .map(|logo| {
-                            crate::image_memory::thumbnail(std::path::PathBuf::from(logo))
-                                .size(px(14.))
-                                .rounded_sm()
-                                .into_any_element()
-                        })
-                        .unwrap_or_else(|| icon("folder", 14.).into_any_element()),
-                };
-                let text = StyledText::new(hit.title.clone()).with_highlights(
-                    hit.highlights.iter().cloned().map(|range| {
-                        (
-                            range,
-                            HighlightStyle {
-                                font_weight: None,
-                                color: Some(accent_color()),
-                                ..Default::default()
-                            },
-                        )
-                    }),
-                );
-                div()
-                    .id(("app-search-row", ix))
-                    .debug_selector(move || format!("app-search-row-{ix}"))
-                    .role(Role::ListItem)
-                    .aria_selected(self.active == ix)
-                    .aria_label(format!("{} {}", hit.title, hit.meta))
-                    .h(px(32.))
-                    .w_full()
-                    .flex_shrink_0()
-                    .rounded_md()
-                    .px_2()
-                    .flex()
-                    .gap_2()
-                    .items_center()
-                    .text_size(px(13.))
-                    .when(self.active == ix, |d| {
-                        d.bg(content(if content(1.).l < 0.5 { 0.06 } else { 0.10 }))
-                    })
-                    .child(
-                        div()
-                            .size(px(16.))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(mark),
-                    )
-                    .child(div().min_w_0().flex_1().truncate().child(text))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .max_w(relative(0.45))
-                            .truncate()
-                            .font_family("monospace")
-                            .text_size(px(11.))
-                            .text_color(content(0.4))
-                            .child(hit.meta.clone()),
-                    )
-                    .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                        if this.pointer.is_some_and(|old| old != event.position)
-                            && this.active != ix
-                        {
-                            this.active = ix;
-                            cx.notify();
-                        }
-                        this.pointer = Some(event.position);
-                    }))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| this.pick(ix, cx)))
-                    .into_any_element()
-            })
+            .map(|(ix, hit)| self.row(ix, hit, cx))
             .collect();
         let header = if self.original_header.is_some() {
             crate::shell::titlebar_drag_area()
@@ -1363,6 +1305,12 @@ mod tests {
                 )));
             })
             .unwrap();
+        {
+            let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.run_until_parked();
+            let row = visual.debug_bounds("app-search-row-0").unwrap();
+            assert_eq!(row.size.height, px(32.), "the page lists compact rows");
+        }
         cx.simulate_keystrokes(window.into(), "up");
         window
             .update(cx, |view, _, _| {
@@ -1444,6 +1392,8 @@ mod tests {
                 .height,
             px(56.)
         );
+        let row = visual.debug_bounds("app-search-row-0").unwrap();
+        assert_eq!(row.size.height, px(38.), "the panel lists roomy rows");
         window
             .update(visual, |view, _, _| {
                 assert!(matches!(

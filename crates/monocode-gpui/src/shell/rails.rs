@@ -339,7 +339,7 @@ impl Shell {
             .or_else(|| saved.and_then(|details| details.branch.clone()))
             .or_else(|| {
                 let git = self.git.read(cx);
-                (git.root == cwd)
+                (git.project() == cwd)
                     .then(|| git.index.as_ref().and_then(|index| index.branch.clone()))
                     .flatten()
             });
@@ -633,7 +633,7 @@ impl Shell {
             .or_else(|| saved.and_then(|details| details.branch.clone()))
             .or_else(|| {
                 let git = self.git.read(cx);
-                (git.root == cwd)
+                (git.project() == cwd)
                     .then(|| git.index.as_ref().and_then(|index| index.branch.clone()))
                     .flatten()
             });

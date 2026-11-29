@@ -2,7 +2,7 @@
 //! Visual Studio Code's `scmHistory.ts` (MIT, Copyright (c) Microsoft
 //! Corporation). Previous row `output` lanes become the next row's `input`;
 //! curves are SVG arcs, not cubics.
-use gpui::{Hsla, PathBuilder, Pixels, Point, Window, point, px};
+use gpui::{Hsla, Path, PathBuilder, Pixels, Point, Window, point, px};
 use std::collections::HashMap;
 
 pub(crate) const SWIMLANE_HEIGHT: f32 = 22.;
@@ -52,11 +52,22 @@ pub(crate) struct Row {
     pub output: Vec<Swimlane>,
     pub refs: Vec<GraphRef>,
 }
+/// A lane drawing command, in the row's coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Segment {
+    Move(Point<f32>),
+    Line(Point<f32>),
+    /// A circular arc; `clockwise` is SVG's sweep flag.
+    Arc {
+        radius: f32,
+        clockwise: bool,
+        to: Point<f32>,
+    },
+}
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GraphPath {
-    pub d: String,
+    pub segments: Vec<Segment>,
     pub color: u32,
-    pub stroke_width: f32,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Circle {
@@ -69,10 +80,8 @@ pub(crate) struct Circle {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RowGraph {
     pub width: f32,
-    pub height: f32,
     pub paths: Vec<GraphPath>,
     pub circles: Vec<Circle>,
-    pub kind: NodeKind,
 }
 
 fn ref_id(name: &str, kind: &str) -> String {
@@ -91,7 +100,8 @@ fn current_ref_ids(commits: &[GraphCommit]) -> (Option<String>, Option<String>) 
         remote.map(|(n, k)| ref_id(n, k)),
     )
 }
-/// Ordered as the TS `Map`: insertion order, colorless entries kept.
+/// The TS color map: every ref, colorless ones kept, with the current branch
+/// and its upstream colored.
 fn build_color_map(commits: &[GraphCommit]) -> HashMap<String, Option<u32>> {
     let mut map = HashMap::new();
     let (local, remote) = current_ref_ids(commits);
@@ -237,47 +247,39 @@ pub(crate) fn row_graph(row: &Row, row_height: f32) -> RowGraph {
         .or_else(|| input.get(circle_index))
         .map_or(FALLBACK, |lane| lane.color);
     let mut paths = Vec::new();
-    let mut push = |d: String, color: u32| {
+    let mut push = |pen: Pen, color: u32| {
         paths.push(GraphPath {
-            d,
+            segments: pen.segments,
             color,
-            stroke_width: 1.,
         })
     };
-    let n = |v: f32| fmt(v);
     let mut out_ix = 0;
     for (index, lane) in input.iter().enumerate() {
         let i = index as f32;
         if lane.id == row.sha {
             if index != circle_index {
-                let mut d = vec![format!("M {} 0", n(W * (i + 1.)))];
-                if pad > 0. {
-                    d.push(format!("V {}", n(pad)));
-                }
-                d.push(format!("A {W} {W} 0 0 1 {} {}", n(W * i), n(center)));
-                d.push(format!("H {}", n(W * (circle_index as f32 + 1.))));
-                push(d.join(" "), lane.color);
+                let pen = Pen::at(W * (i + 1.), 0.);
+                let pen = if pad > 0. { pen.v(pad) } else { pen };
+                push(
+                    pen.arc(W, true, W * i, center)
+                        .h(W * (circle_index as f32 + 1.)),
+                    lane.color,
+                );
             } else {
                 out_ix += 1;
             }
         } else if out_ix < output.len() && lane.id == output[out_ix].id {
             let o = out_ix as f32;
+            let pen = Pen::at(W * (i + 1.), 0.);
             if index == out_ix {
-                push(
-                    format!("M {} 0 V {}", n(W * (i + 1.)), n(row_height)),
-                    lane.color,
-                );
+                push(pen.v(row_height), lane.color);
             } else {
                 push(
-                    [
-                        format!("M {} 0", n(W * (i + 1.))),
-                        format!("V {}", n(center - R)),
-                        format!("A {R} {R} 0 0 1 {} {}", n(W * (i + 1.) - R), n(center)),
-                        format!("H {}", n(W * (o + 1.) + R)),
-                        format!("A {R} {R} 0 0 0 {} {}", n(W * (o + 1.)), n(center + R)),
-                        format!("V {}", n(row_height)),
-                    ]
-                    .join(" "),
+                    pen.v(center - R)
+                        .arc(R, true, W * (i + 1.) - R, center)
+                        .h(W * (o + 1.) + R)
+                        .arc(R, false, W * (o + 1.), center + R)
+                        .v(row_height),
                     lane.color,
                 );
             }
@@ -289,26 +291,19 @@ pub(crate) fn row_graph(row: &Row, row_height: f32) -> RowGraph {
             continue;
         };
         let p = ix as f32;
-        let mut d = vec![
-            format!("M {} {}", n(W * p), n(center)),
-            format!("A {W} {W} 0 0 1 {} {}", n(W * (p + 1.)), n(center + W)),
-        ];
-        if pad > 0. {
-            d.push(format!("V {}", n(row_height)));
-        }
-        d.push(format!("M {} {}", n(W * p), n(center)));
-        d.push(format!("H {} ", n(W * (circle_index as f32 + 1.))));
-        push(d.join(" "), output[ix].color);
+        let pen = Pen::at(W * p, center).arc(W, true, W * (p + 1.), center + W);
+        let pen = if pad > 0. { pen.v(row_height) } else { pen };
+        push(
+            pen.move_to(W * p, center).h(W * (circle_index as f32 + 1.)),
+            output[ix].color,
+        );
     }
     let cx = W * (circle_index as f32 + 1.);
     if let Some(ix) = input_index {
-        push(format!("M {} 0 V {}", n(cx), n(center)), input[ix].color);
+        push(Pen::at(cx, 0.).v(center), input[ix].color);
     }
     if !row.parent_ids.is_empty() {
-        push(
-            format!("M {} {} V {}", n(cx), n(center), n(row_height)),
-            circle_color,
-        );
+        push(Pen::at(cx, center).v(row_height), circle_color);
     }
     let circle = |r: f32, stroke_width: f32, fill: Option<u32>| Circle {
         cx,
@@ -336,64 +331,86 @@ pub(crate) fn row_graph(row: &Row, row_height: f32) -> RowGraph {
     };
     RowGraph {
         width: W * (input.len().max(output.len()).max(1) as f32 + 1.),
-        height: row_height,
         paths,
         circles,
-        kind: row.kind,
-    }
-}
-/// JavaScript's number formatting for the coordinates used here.
-fn fmt(v: f32) -> String {
-    if v.fract() == 0. {
-        format!("{}", v as i64)
-    } else {
-        format!("{v}")
     }
 }
 
-/// Strokes the `M`/`V`/`H`/`A` subset `row_graph` emits, relative to `origin`.
-pub(crate) fn stroke_path(
-    d: &str,
+/// Builds a lane the way SVG path data reads: vertical and horizontal lines
+/// keep the other coordinate of the current point.
+struct Pen {
+    segments: Vec<Segment>,
+    at: Point<f32>,
+}
+impl Pen {
+    fn at(x: f32, y: f32) -> Self {
+        Self {
+            segments: vec![Segment::Move(point(x, y))],
+            at: point(x, y),
+        }
+    }
+    fn move_to(mut self, x: f32, y: f32) -> Self {
+        self.at = point(x, y);
+        self.segments.push(Segment::Move(self.at));
+        self
+    }
+    fn v(mut self, y: f32) -> Self {
+        self.at.y = y;
+        self.segments.push(Segment::Line(self.at));
+        self
+    }
+    fn h(mut self, x: f32) -> Self {
+        self.at.x = x;
+        self.segments.push(Segment::Line(self.at));
+        self
+    }
+    fn arc(mut self, radius: f32, clockwise: bool, x: f32, y: f32) -> Self {
+        self.at = point(x, y);
+        self.segments.push(Segment::Arc {
+            radius,
+            clockwise,
+            to: self.at,
+        });
+        self
+    }
+}
+
+/// Tessellates a lane as a 1px stroke, in the row's coordinates.
+pub(crate) fn stroke(segments: &[Segment]) -> Option<Path<Pixels>> {
+    let mut builder = PathBuilder::stroke(px(1.));
+    let at = |p: Point<f32>| point(px(p.x), px(p.y));
+    for segment in segments {
+        match *segment {
+            Segment::Move(to) => builder.move_to(at(to)),
+            Segment::Line(to) => builder.line_to(at(to)),
+            Segment::Arc {
+                radius,
+                clockwise,
+                to,
+            } => builder.arc_to(
+                point(px(radius), px(radius)),
+                px(0.),
+                false,
+                clockwise,
+                at(to),
+            ),
+        }
+    }
+    builder.build().ok()
+}
+/// Paints a lane from `stroke` with the row's top-left corner at `origin`.
+pub(crate) fn paint_stroke(
+    stroke: &Path<Pixels>,
     origin: Point<Pixels>,
-    width: f32,
     color: Hsla,
     window: &mut Window,
 ) {
-    let mut builder = PathBuilder::stroke(px(width));
-    let mut tokens = d.split_whitespace();
-    let mut at = point(0f32, 0f32);
-    let to = |p: Point<f32>| origin + point(px(p.x), px(p.y));
-    let num = |t: &mut std::str::SplitWhitespace| -> f32 {
-        t.next().and_then(|v| v.parse().ok()).unwrap_or(0.)
-    };
-    while let Some(command) = tokens.next() {
-        match command {
-            "M" => {
-                at = point(num(&mut tokens), num(&mut tokens));
-                builder.move_to(to(at));
-            }
-            "V" => {
-                at.y = num(&mut tokens);
-                builder.line_to(to(at));
-            }
-            "H" => {
-                at.x = num(&mut tokens);
-                builder.line_to(to(at));
-            }
-            "A" => {
-                let (rx, ry) = (num(&mut tokens), num(&mut tokens));
-                let rotation = num(&mut tokens);
-                let large = num(&mut tokens) != 0.;
-                let sweep = num(&mut tokens) != 0.;
-                at = point(num(&mut tokens), num(&mut tokens));
-                builder.arc_to(point(px(rx), px(ry)), px(rotation), large, sweep, to(at));
-            }
-            _ => {}
-        }
+    let mut path = stroke.clone();
+    path.bounds.origin += origin;
+    for vertex in &mut path.vertices {
+        vertex.xy_position += origin;
     }
-    if let Ok(path) = builder.build() {
-        window.paint_path(path, color);
-    }
+    window.paint_path(path, color);
 }
 
 #[cfg(test)]
@@ -429,8 +446,22 @@ mod tests {
             .collect();
         assert_eq!(ids(rows), want);
     }
-    fn ds(graph: &RowGraph) -> Vec<&str> {
-        graph.paths.iter().map(|p| p.d.as_str()).collect()
+    fn lanes(graph: &RowGraph) -> Vec<Vec<Segment>> {
+        graph.paths.iter().map(|p| p.segments.clone()).collect()
+    }
+    fn m(x: f32, y: f32) -> Segment {
+        Segment::Move(point(x, y))
+    }
+    fn l(x: f32, y: f32) -> Segment {
+        Segment::Line(point(x, y))
+    }
+    /// A clockwise arc, or counterclockwise with `clockwise` false.
+    fn a(radius: f32, clockwise: bool, x: f32, y: f32) -> Segment {
+        Segment::Arc {
+            radius,
+            clockwise,
+            to: point(x, y),
+        }
     }
     fn merge() -> Vec<Row> {
         layout(&[
@@ -470,7 +501,13 @@ mod tests {
         let rows = layout(&[c("C", &["B"]), c("D", &["B"]), c("B", &[])]);
         expect(&rows, &[("C", &["B"]), ("D", &["B", "B"]), ("B", &[])]);
         let tip = row_graph(&rows[1], SWIMLANE_HEIGHT);
-        assert_eq!(ds(&tip), ["M 11 0 V 22", "M 22 11 V 22"]);
+        assert_eq!(
+            lanes(&tip),
+            [
+                vec![m(11., 0.), l(11., 22.)],
+                vec![m(22., 11.), l(22., 22.)]
+            ]
+        );
 
         let rows = layout(&[
             with_ref(c("A", &["M"]), "main", true),
@@ -491,10 +528,14 @@ mod tests {
                 ("M", &[]),
             ],
         );
-        assert!(ds(&row_graph(&rows[2], SWIMLANE_HEIGHT)).contains(&"M 22 0 V 22"));
         assert!(
-            ds(&row_graph(&rows[5], SWIMLANE_HEIGHT)).contains(&"M 22 0 A 11 11 0 0 1 11 11 H 11")
+            lanes(&row_graph(&rows[2], SWIMLANE_HEIGHT)).contains(&vec![m(22., 0.), l(22., 22.)])
         );
+        assert!(lanes(&row_graph(&rows[5], SWIMLANE_HEIGHT)).contains(&vec![
+            m(22., 0.),
+            a(11., true, 11., 11.),
+            l(11., 11.)
+        ]));
     }
     #[test]
     fn current_branch_uses_the_ref_color() {
@@ -506,22 +547,37 @@ mod tests {
     #[test]
     fn taller_rows_extend_lanes_not_nodes() {
         let rows = merge();
-        let m = row_graph(&rows[0], 44.);
-        assert_eq!(m.height, 44.);
+        let merge = row_graph(&rows[0], 44.);
         assert_eq!(
-            m.circles.iter().map(|c| (c.cy, c.r)).collect::<Vec<_>>(),
+            merge
+                .circles
+                .iter()
+                .map(|c| (c.cy, c.r))
+                .collect::<Vec<_>>(),
             [(22., 6.), (22., 3.)]
         );
-        assert!(m.paths[0].d.contains("A 11 11 0 0 1 22 33 V 44"));
+        assert_eq!(
+            merge.paths[0].segments,
+            [
+                m(11., 22.),
+                a(11., true, 22., 33.),
+                l(22., 44.),
+                m(11., 22.),
+                l(11., 22.)
+            ]
+        );
         let join = row_graph(&rows[3], 44.);
-        assert!(join.paths[0].d.contains("M 22 0 V 11 A 11 11 0 0 1 11 22"));
+        assert_eq!(
+            join.paths[0].segments,
+            [m(22., 0.), l(22., 11.), a(11., true, 11., 22.), l(11., 22.)]
+        );
     }
     #[test]
     fn linear_merge_and_join_paths() {
         let rows = layout(&[c("c", &["b"]), c("b", &["a"])]);
         let g = row_graph(&rows[0], SWIMLANE_HEIGHT);
         assert_eq!(g.width, 22.);
-        assert_eq!(ds(&g), ["M 11 11 V 22"]);
+        assert_eq!(lanes(&g), [vec![m(11., 11.), l(11., 22.)]]);
         assert_eq!(
             g.circles,
             [Circle {
@@ -534,12 +590,23 @@ mod tests {
         );
         let rows = merge();
         assert_eq!(
-            ds(&row_graph(&rows[0], SWIMLANE_HEIGHT)),
-            ["M 11 11 A 11 11 0 0 1 22 22 M 11 11 H 11 ", "M 11 11 V 22"]
+            lanes(&row_graph(&rows[0], SWIMLANE_HEIGHT)),
+            [
+                vec![
+                    m(11., 11.),
+                    a(11., true, 22., 22.),
+                    m(11., 11.),
+                    l(11., 11.)
+                ],
+                vec![m(11., 11.), l(11., 22.)]
+            ]
         );
         assert_eq!(
-            ds(&row_graph(&rows[3], SWIMLANE_HEIGHT)),
-            ["M 22 0 A 11 11 0 0 1 11 11 H 11", "M 11 0 V 11"]
+            lanes(&row_graph(&rows[3], SWIMLANE_HEIGHT)),
+            [
+                vec![m(22., 0.), a(11., true, 11., 11.), l(11., 11.)],
+                vec![m(11., 0.), l(11., 11.)]
+            ]
         );
     }
     #[test]
@@ -555,10 +622,14 @@ mod tests {
         ]);
         let ids: Vec<_> = rows[4].input.iter().map(|l| l.id.as_str()).collect();
         assert_eq!(ids, ["B", "B", "X"]);
-        assert!(
-            ds(&row_graph(&rows[4], SWIMLANE_HEIGHT))
-                .contains(&"M 33 0 V 6 A 5 5 0 0 1 28 11 H 27 A 5 5 0 0 0 22 16 V 22")
-        );
+        assert!(lanes(&row_graph(&rows[4], SWIMLANE_HEIGHT)).contains(&vec![
+            m(33., 0.),
+            l(33., 6.),
+            a(5., true, 28., 11.),
+            l(27., 11.),
+            a(5., false, 22., 16.),
+            l(22., 22.)
+        ]));
         let mut head = c("c", &["b"]);
         head.head = true;
         let g = row_graph(&layout(&[head])[0], SWIMLANE_HEIGHT);

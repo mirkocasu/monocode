@@ -5,7 +5,7 @@ use gpui::{
     div, prelude::*, px,
 };
 use monocode_core::git::{self, Snapshot};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -76,6 +76,53 @@ mod tests {
         }
         assert!(crate::git_cache::get(cwd).is_some());
     }
+
+    #[gpui::test]
+    fn the_current_worktree_is_resolved_once_per_snapshot(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("monocode-git-picker-{}", std::process::id()));
+        let real = root.join("project");
+        let link = root.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let real_path = real.to_string_lossy().into_owned();
+        crate::git_cache::remember(
+            &link.to_string_lossy(),
+            &Snapshot {
+                worktrees: vec![
+                    git::Worktree {
+                        path: format!("{real_path}-other"),
+                        branch: Some("other".into()),
+                        ..Default::default()
+                    },
+                    git::Worktree {
+                        path: real_path.clone(),
+                        branch: Some("main".into()),
+                        main: true,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| GitPicker::new(link.clone(), Mode::Worktree, None, cx))
+            })
+            .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("git-option-1-selected").is_some());
+        std::fs::remove_file(&link).unwrap();
+        window.update(visual, |_, _, cx| cx.notify()).unwrap();
+        visual.run_until_parked();
+        assert!(
+            visual.debug_bounds("git-option-1-selected").is_some(),
+            "rendering reads no paths from disk"
+        );
+        assert!(visual.debug_bounds("git-option-0-selected").is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 pub(crate) enum Picked {
     Changed,
@@ -92,6 +139,8 @@ pub(crate) struct GitPicker {
     active: usize,
     busy: bool,
     existing_only: bool,
+    /// The worktree holding `cwd`, resolved once per snapshot.
+    current: Option<String>,
     error: Option<String>,
     _changed: Subscription,
 }
@@ -130,15 +179,28 @@ impl GitPicker {
             cx.notify();
         });
         let state = crate::git_cache::get(&cwd.to_string_lossy());
+        let worktrees = mode == Mode::Worktree;
+        let current = state
+            .as_ref()
+            .filter(|_| worktrees)
+            .and_then(|state| current_worktree(&cwd, state));
         let load_cwd = cwd.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { crate::git_cache::load(&load_cwd) });
+        let work = cx.background_executor().spawn(async move {
+            crate::git_cache::load(&load_cwd).map(|state| {
+                let current = worktrees
+                    .then(|| current_worktree(&load_cwd, &state))
+                    .flatten();
+                (state, current)
+            })
+        });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(state) => this.state = Some(state),
+                    Ok((state, current)) => {
+                        this.state = Some(state);
+                        this.current = current;
+                    }
                     Err(error) => this.error = Some(error),
                 }
                 cx.notify();
@@ -154,6 +216,7 @@ impl GitPicker {
             active: 0,
             busy: false,
             existing_only: false,
+            current,
             error: None,
             _changed: changed,
         }
@@ -180,7 +243,7 @@ impl GitPicker {
             return state
                 .worktrees
                 .iter()
-                .filter(|tree| !self.existing_only || (!tree.main && !tree.missing))
+                .filter(|tree| !self.existing_only || crate::git_cache::is_linked(tree))
                 .filter(|tree| {
                     format!(
                         "{} {}",
@@ -278,6 +341,16 @@ impl GitPicker {
         cx.notify();
     }
 }
+/// The worktree whose real path is `cwd`'s, which may be spelled through a
+/// symlink.
+fn current_worktree(cwd: &Path, state: &Snapshot) -> Option<String> {
+    let cwd = std::fs::canonicalize(cwd).ok()?;
+    state
+        .worktrees
+        .iter()
+        .find(|tree| std::fs::canonicalize(&tree.path).ok().as_ref() == Some(&cwd))
+        .map(|tree| tree.path.clone())
+}
 impl gpui::Render for GitPicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let choices = self.choices(cx);
@@ -315,17 +388,10 @@ impl gpui::Render for GitPicker {
                                     == monocode_core::files::path_key(&tree.path)
                             })
                         } else {
-                            std::fs::canonicalize(&tree.path).ok().is_some_and(|path| {
-                                Some(path) == std::fs::canonicalize(&self.cwd).ok()
-                            })
+                            self.current.as_ref() == Some(&tree.path)
                         };
                         (
-                            tree.branch.unwrap_or_else(|| {
-                                format!(
-                                    "Detached {}",
-                                    tree.head.chars().take(7).collect::<String>()
-                                )
-                            }),
+                            crate::git_cache::worktree_label(&tree),
                             Some(if tree.main {
                                 "Project folder".into()
                             } else {
@@ -375,7 +441,12 @@ impl gpui::Render for GitPicker {
                                 )
                             }),
                     )
-                    .when(selected, |d| d.child(icon("check-2", 14.)))
+                    .when(selected, |d| {
+                        d.child(
+                            icon("check-2", 14.)
+                                .debug_selector(move || format!("git-option-{ix}-selected")),
+                        )
+                    })
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         if *hovered {
                             this.active = ix;

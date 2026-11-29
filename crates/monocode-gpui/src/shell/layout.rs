@@ -936,11 +936,7 @@ mod tests {
             .update(cx, |shell, w, cx| {
                 shell.toggle_right_panel(w, cx);
                 shell.git.update(cx, |git, cx| {
-                    git.stats = Some(monocode_core::scm::DiffStats {
-                        files: 550,
-                        additions: 246_137,
-                        deletions: 11_081,
-                    });
+                    git.index = Some(crate::git_status::tests::index_with(550, 246_137, 11_081));
                     cx.notify();
                 });
             })

@@ -69,14 +69,12 @@ fn rows(cwd: &str, state: Option<&Snapshot>, query: &str) -> Vec<Row> {
         state
             .into_iter()
             .flat_map(|s| &s.worktrees)
-            .filter(|t| !t.main && !t.missing)
+            .filter(|t| crate::git_cache::is_linked(t))
             .map(|t| Row {
                 path: t.path.clone(),
                 branch: t.branch.clone(),
                 all: false,
-                label: t.branch.clone().unwrap_or_else(|| {
-                    format!("Detached {}", t.head.chars().take(7).collect::<String>())
-                }),
+                label: crate::git_cache::worktree_label(t),
                 detail: pretty_path(&t.path),
             }),
     );
@@ -228,11 +226,18 @@ impl WorktreeSwitcher {
     fn query(&self, cx: &gpui::App) -> String {
         self.search.read(cx).content.trim().to_owned()
     }
+    /// Any new name can become a worktree, even one that also matches a
+    /// path or a fixed label; a branch that already has one cannot.
     fn can_create(&self, cx: &gpui::App) -> bool {
-        self.state.is_some()
-            && self.load_error.is_none()
-            && !self.query(cx).is_empty()
-            && rows(&self.cwd, self.state.as_ref(), &self.query(cx)).is_empty()
+        let query = self.query(cx);
+        self.load_error.is_none()
+            && !query.is_empty()
+            && self.state.as_ref().is_some_and(|state| {
+                !state
+                    .worktrees
+                    .iter()
+                    .any(|tree| tree.branch.as_deref() == Some(query.as_str()))
+            })
     }
     fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
         if self.creating {
@@ -794,5 +799,45 @@ mod tests {
         visual.simulate_input("new-copy");
         visual.run_until_parked();
         assert!(visual.debug_bounds("create-sidebar-worktree").is_some());
+    }
+    #[gpui::test]
+    fn new_names_that_match_a_path_or_label_can_still_be_created(cx: &mut TestAppContext) {
+        let store = Arc::new(Mutex::new(Store::open(Path::new(":memory:")).unwrap()));
+        let window = cx.update(|cx| {
+            input::bind(cx);
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    WorktreeSwitcher::new(
+                        "/repo/project".into(),
+                        None,
+                        Vec::new(),
+                        Vec::new(),
+                        store,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |view, w, cx| {
+                view.state = Some(snapshot());
+                view.load_error = None;
+                w.focus(&view.focus(cx), cx);
+                cx.notify();
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        for (query, create) in [("project", true), ("all", true), ("feature", false)] {
+            visual.simulate_keystrokes("cmd-a backspace");
+            visual.simulate_input(query);
+            visual.run_until_parked();
+            assert_eq!(
+                visual.debug_bounds("create-sidebar-worktree").is_some(),
+                create,
+                "{query}"
+            );
+        }
     }
 }

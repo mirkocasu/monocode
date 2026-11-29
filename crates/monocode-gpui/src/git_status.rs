@@ -65,12 +65,8 @@ pub(crate) struct ProjectGit {
     /// The active session's working folder (its worktree, if it has one):
     /// Sidebar.tsx's `gitRoot`.
     project: String,
-    pub root: String,
     pub index: Option<DiffIndex>,
-    pub stats: Option<DiffStats>,
     pub statuses: StatusMap,
-    /// Bumped on every observed change, for views that reread on it.
-    pub epoch: u64,
     pub review_cache: crate::review::ReviewCache,
     versions: Option<HashMap<String, scm::FileDiffVersion>>,
     remembered: HashMap<String, (u64, DiffIndex)>,
@@ -86,12 +82,9 @@ impl EventEmitter<GitChanged> for ProjectGit {}
 impl ProjectGit {
     pub(crate) fn new(project: String, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
-            root: project.clone(),
             project: String::new(),
             index: None,
-            stats: None,
             statuses: StatusMap::default(),
-            epoch: 0,
             review_cache: Default::default(),
             versions: None,
             remembered: HashMap::new(),
@@ -108,7 +101,10 @@ impl ProjectGit {
         &self.project
     }
     pub(crate) fn available(&self) -> bool {
-        !self.project.is_empty() && self.project != "~"
+        checkout(&self.project).is_some()
+    }
+    pub(crate) fn stats(&self) -> Option<DiffStats> {
+        self.index.as_ref().map(stats_of)
     }
     /// The first frame of a switch already shows the new checkout's last
     /// snapshot, never the previous one's files and actions.
@@ -116,18 +112,15 @@ impl ProjectGit {
         if project == self.project {
             return;
         }
-        self.project = project.clone();
-        self.root = project.clone();
         self.index = self.remembered.get(&project).map(|(_, i)| i.clone());
-        self.stats = self.index.as_ref().map(stats_of);
         self.statuses = self
             .index
             .as_ref()
-            .map(|i| status_maps(i, &self.root))
+            .map(|i| status_maps(i, &project))
             .unwrap_or_default();
+        self.project = project;
         self.stats_loaded = None;
         self.versions = None;
-        self.epoch += 1;
         cx.emit(GitChanged);
         cx.notify();
         self.warm_choices(cx);
@@ -203,7 +196,6 @@ impl ProjectGit {
     }
     /// A mutation or file operation: reread now and tell every view.
     pub(crate) fn changed(&mut self, cx: &mut Context<Self>) {
-        self.epoch += 1;
         cx.emit(GitChanged);
         self.warm_choices(cx);
         self.reload(cx);
@@ -249,12 +241,10 @@ impl ProjectGit {
                     this.remember(&project, &next);
                     if this.index.as_ref() != Some(&next) || this.versions != versions {
                         let had = this.index.is_some();
-                        this.stats = Some(stats_of(&next));
-                        this.statuses = status_maps(&next, &this.root);
+                        this.statuses = status_maps(&next, &project);
                         this.index = Some(next);
                         this.versions = versions;
                         if had {
-                            this.epoch += 1;
                             cx.emit(GitChanged);
                         }
                         cx.notify();
@@ -289,8 +279,14 @@ impl ProjectGit {
         }
     }
     pub(crate) fn has_changes(&self) -> bool {
-        self.stats.as_ref().is_some_and(|s| s.files > 0)
+        self.index.as_ref().is_some_and(|i| !i.files.is_empty())
     }
+}
+
+/// The checkout a project path names: `None` for no path and for "~", which
+/// the shell passes when the active session has no project.
+pub(crate) fn checkout(path: &str) -> Option<&str> {
+    (!path.is_empty() && path != "~").then_some(path)
 }
 fn stats_of(index: &DiffIndex) -> DiffStats {
     DiffStats {
@@ -301,9 +297,20 @@ fn stats_of(index: &DiffIndex) -> DiffStats {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use monocode_core::scm::ChangedFile;
+    /// A status snapshot with `files` changed files and these line totals.
+    pub(crate) fn index_with(files: usize, additions: i64, deletions: i64) -> DiffIndex {
+        DiffIndex {
+            files: (0..files)
+                .map(|ix| file(&format!("/r/{ix}.rs"), "modified"))
+                .collect(),
+            additions,
+            deletions,
+            ..Default::default()
+        }
+    }
     fn file(path: &str, status: &str) -> ChangedFile {
         ChangedFile {
             path: path.into(),

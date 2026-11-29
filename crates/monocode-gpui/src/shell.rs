@@ -965,7 +965,7 @@ impl Shell {
         let git_project = workspace.project.clone();
         let git = cx.new(|cx| crate::git_status::ProjectGit::new(git_project, cx));
         let git_observation = cx.observe(&git, |this, git, cx| {
-            let cwd = git.read(cx).root.clone();
+            let cwd = git.read(cx).project().to_owned();
             for view in this.sessions.values() {
                 if view.read(cx).review.read(cx).session().1 == cwd {
                     view.update(cx, |view, cx| view.refresh_git_actions(cx));
@@ -982,7 +982,7 @@ impl Shell {
         // this checkout reread their recorded changes, which drops reverted
         // files from the changes pill and its card.
         let git_changes = cx.subscribe(&git, |this, git, _: &crate::git_status::GitChanged, cx| {
-            let cwd = git.read(cx).root.clone();
+            let cwd = git.read(cx).project().to_owned();
             for view in this.sessions.values() {
                 if view.read(cx).review.read(cx).session().1 == cwd {
                     view.update(cx, |view, cx| {
@@ -5176,7 +5176,7 @@ impl Shell {
                 .as_ref()
                 .is_some_and(|p| p.read(cx).tab() == crate::right_panel::RightTab::Changes);
         (width > 0.).then(|| {
-            crate::right_panel::diff_stat(self.git.read(cx).stats.as_ref(), width)
+            crate::right_panel::diff_stat(self.git.read(cx).stats().as_ref(), width)
                 .when(selected, |d| d.bg(content(0.1)))
                 .when(!self.app_view_open(), |d| {
                     d.cursor_pointer()
@@ -5217,7 +5217,7 @@ impl Shell {
         if self.mono_active(cx) || !self.git.read(cx).available() {
             return 0.;
         }
-        let natural = crate::right_panel::diff_stat_width(self.git.read(cx).stats.as_ref());
+        let natural = crate::right_panel::diff_stat_width(self.git.read(cx).stats().as_ref());
         if !self.workspace.right_panel_open || self.app_view_open() {
             return natural;
         }
@@ -6176,7 +6176,7 @@ impl Shell {
                 .or_else(|| saved.and_then(|data| data.branch.clone()))
                 .or_else(|| {
                     let git = self.git.read(cx);
-                    (git.root == cwd)
+                    (git.project() == cwd)
                         .then(|| git.index.as_ref().and_then(|index| index.branch.clone()))
                         .flatten()
                 });
