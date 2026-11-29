@@ -221,7 +221,8 @@ impl AnchorSlot {
             .size_full()
     }
     /// A probe for sizes the next render lays out from: a change of size
-    /// asks for another frame, so nothing waits on unrelated input to catch up.
+    /// renders the view holding the probe again, so nothing waits on
+    /// unrelated input to catch up.
     pub(crate) fn layout_probe(&self) -> impl IntoElement {
         let slot = self.clone();
         canvas(
@@ -229,7 +230,7 @@ impl AnchorSlot {
                 let changed = slot.get().is_none_or(|old| old.size != bounds.size);
                 slot.set(Some(bounds));
                 if changed {
-                    window.refresh();
+                    crate::frame::rerender_after_paint(window);
                 }
             },
             |_, _, _, _| {},
@@ -1843,6 +1844,67 @@ mod tests {
                     .render_at(1., window.viewport_size()),
             )
         }
+    }
+
+    /// Lays a bar out at the width its probe measured.
+    struct ProbedHost {
+        slot: AnchorSlot,
+        laid_out: Option<Pixels>,
+    }
+    impl Render for ProbedHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.laid_out = self.slot.get().map(|bounds| bounds.size.width);
+            div()
+                .relative()
+                .size_full()
+                .child(self.slot.layout_probe())
+                .child(div().h(px(10.)).w(self.laid_out.unwrap_or_default()))
+        }
+    }
+
+    #[gpui::test]
+    fn a_layout_probe_lays_its_view_out_again_at_a_new_size(cx: &mut gpui::TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(400.), px(300.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|_| ProbedHost {
+                        slot: AnchorSlot::default(),
+                        laid_out: None,
+                    })
+                },
+            )
+            .unwrap()
+        });
+        let next_frame = |cx: &mut gpui::TestAppContext| {
+            let ran = cx
+                .update_window(window.into(), |_, window, cx| {
+                    window.simulate_next_frame(cx)
+                })
+                .unwrap();
+            cx.run_until_parked();
+            ran
+        };
+        let laid_out =
+            |cx: &mut gpui::TestAppContext| window.read_with(cx, |host, _| host.laid_out).unwrap();
+        cx.run_until_parked();
+        next_frame(cx);
+        assert_eq!(laid_out(cx), Some(px(400.)));
+        cx.simulate_window_resize(window.into(), size(px(250.), px(300.)));
+        cx.run_until_parked();
+        next_frame(cx);
+        assert_eq!(
+            laid_out(cx),
+            Some(px(250.)),
+            "the frame after a resize lays out at the measured size"
+        );
+        assert_eq!(next_frame(cx), 0, "an unchanged size asks for no frame");
     }
 
     #[gpui::test]

@@ -630,7 +630,7 @@ impl MediaPreview {
                         let b = viewport.bounds();
                         if bounds.get() != Some(b) {
                             bounds.set(Some(b));
-                            notify_after_paint(&entity, window);
+                            crate::frame::after_paint(&entity, window, |_, cx| cx.notify());
                         }
                     },
                 )

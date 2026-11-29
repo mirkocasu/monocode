@@ -27,6 +27,7 @@ mod file_editor;
 mod file_icons;
 mod fixtures;
 mod fonts;
+mod frame;
 mod frame_log;
 mod fs_watch;
 mod git_cache;
