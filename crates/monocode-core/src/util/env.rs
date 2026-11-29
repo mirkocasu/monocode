@@ -143,11 +143,37 @@ pub fn resolve_gui_binary(name: &str) -> Option<PathBuf> {
 
 /// The PATH a login terminal would have, for the processes the app starts.
 pub fn gui_search_path() -> String {
-    let login = LOGIN_SHELL
-        .lock()
-        .ok()
-        .and_then(|mut shell| shell.path(Instant::now(), load_login_shell_path));
-    gui_search_path_from(login, home(), std::env::var("PATH").ok())
+    gui_search_path_from(login_shell_path(), home(), std::env::var("PATH").ok())
+}
+
+/// The first read waits for the login shell. A retry after a failure runs on
+/// its own thread: some callers are on the UI thread, and a shell that timed
+/// out once is likely to time out again.
+fn login_shell_path() -> Option<String> {
+    let mut shell = LOGIN_SHELL.lock().ok()?;
+    match shell.next(Instant::now()) {
+        Read::Known(path) => path,
+        Read::Now => {
+            let result = load_login_shell_path();
+            shell.finish(Instant::now(), result)
+        }
+        Read::Background => {
+            drop(shell);
+            let retry = std::thread::Builder::new()
+                .name("login-shell-path".into())
+                .spawn(|| finish_login_shell_read(load_login_shell_path()));
+            if let Err(error) = retry {
+                finish_login_shell_read(Err(format!("no thread to read it: {error}")));
+            }
+            None
+        }
+    }
+}
+
+fn finish_login_shell_read(result: Result<String, String>) {
+    if let Ok(mut shell) = LOGIN_SHELL.lock() {
+        shell.finish(Instant::now(), result);
+    }
 }
 
 /// `gui_search_path` without ever starting the login shell: its PATH is used
@@ -291,6 +317,17 @@ struct LoginShell {
     path: Option<String>,
     failures: u32,
     retry_at: Option<Instant>,
+    retrying: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum Read {
+    /// The PATH, or `None` while a retry waits or runs.
+    Known(Option<String>),
+    /// Nothing has read the shell yet: read it and wait for it.
+    Now,
+    /// A retry is due: read it without making the caller wait.
+    Background,
 }
 
 impl LoginShell {
@@ -299,21 +336,27 @@ impl LoginShell {
             path: None,
             failures: 0,
             retry_at: None,
+            retrying: false,
         }
     }
 
-    fn path(
-        &mut self,
-        now: Instant,
-        load: impl FnOnce() -> Result<String, String>,
-    ) -> Option<String> {
+    fn next(&mut self, now: Instant) -> Read {
         if self.path.is_some() {
-            return self.path.clone();
+            return Read::Known(self.path.clone());
         }
-        if self.retry_at.is_some_and(|at| now < at) {
-            return None;
+        if self.failures == 0 {
+            return Read::Now;
         }
-        match load() {
+        if self.retrying || self.retry_at.is_some_and(|at| now < at) {
+            return Read::Known(None);
+        }
+        self.retrying = true;
+        Read::Background
+    }
+
+    fn finish(&mut self, now: Instant, result: Result<String, String>) -> Option<String> {
+        self.retrying = false;
+        match result {
             Ok(path) => {
                 self.path = Some(path);
                 self.path.clone()
@@ -498,43 +541,53 @@ mod tests {
     fn a_failed_login_shell_read_is_retried_later_and_a_good_one_is_kept() {
         let mut shell = LoginShell::new();
         let start = Instant::now();
-        let mut loads = 0;
-        let mut fail = || {
-            loads += 1;
-            Err::<String, _>("timed out".to_string())
-        };
-        assert_eq!(shell.path(start, &mut fail), None);
-        assert_eq!(shell.path(start + Duration::from_secs(1), &mut fail), None);
-        assert_eq!(loads, 1, "a failure pauses retries");
+        assert_eq!(shell.next(start), Read::Now);
+        assert_eq!(shell.finish(start, Err("timed out".into())), None);
+        assert_eq!(
+            shell.next(start + Duration::from_secs(1)),
+            Read::Known(None),
+            "a failure pauses retries"
+        );
 
         let later = start + LOGIN_SHELL_RETRY;
+        assert_eq!(shell.next(later), Read::Background);
         assert_eq!(
-            shell.path(later, || Ok("/login/bin".to_string())),
+            shell.finish(later, Ok("/login/bin".into())),
             Some("/login/bin".to_string())
         );
         assert_eq!(
-            shell.path(later, || panic!("a good PATH is never read again")),
-            Some("/login/bin".to_string())
+            shell.next(later + LOGIN_SHELL_RETRY * 64),
+            Read::Known(Some("/login/bin".into())),
+            "a good PATH is never read again"
         );
+    }
+
+    #[test]
+    fn a_retry_never_makes_callers_wait_and_runs_once_at_a_time() {
+        let mut shell = LoginShell::new();
+        let start = Instant::now();
+        shell.next(start);
+        shell.finish(start, Err("timed out".into()));
+        let due = start + LOGIN_SHELL_RETRY;
+        assert_eq!(shell.next(due), Read::Background);
+        assert_eq!(shell.next(due), Read::Known(None));
+        assert_eq!(shell.next(due + LOGIN_SHELL_RETRY * 64), Read::Known(None));
     }
 
     #[test]
     fn repeated_login_shell_failures_wait_longer_each_time() {
         let mut shell = LoginShell::new();
         let start = Instant::now();
-        let fail = || Err::<String, _>("no PATH".to_string());
-        shell.path(start, fail);
+        shell.next(start);
+        shell.finish(start, Err("no PATH".into()));
         let second = start + LOGIN_SHELL_RETRY;
-        shell.path(second, fail);
-        let mut loaded = false;
-        shell.path(second + LOGIN_SHELL_RETRY, || {
-            loaded = true;
-            Ok(String::new())
-        });
-        assert!(!loaded, "the second pause is longer than the first");
+        assert_eq!(shell.next(second), Read::Background);
+        shell.finish(second, Err("no PATH".into()));
         assert_eq!(
-            shell.path(second + LOGIN_SHELL_RETRY * 2, || Ok("/bin".to_string())),
-            Some("/bin".to_string())
+            shell.next(second + LOGIN_SHELL_RETRY),
+            Read::Known(None),
+            "the second pause is longer than the first"
         );
+        assert_eq!(shell.next(second + LOGIN_SHELL_RETRY * 2), Read::Background);
     }
 }
