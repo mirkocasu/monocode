@@ -1541,7 +1541,7 @@ impl Monos {
                 // The catalog is cached for a few minutes; a miss keeps the Mono's model.
                 let models = Kind::parse(&provider)
                     .and_then(|kind| {
-                        monocode_core::catalog::models_for(kind, &inherited.account).ok()
+                        monocode_core::catalog::models_for_blocking(kind, &inherited.account).ok()
                     })
                     .unwrap_or_default();
                 if let Some((model, effort)) =

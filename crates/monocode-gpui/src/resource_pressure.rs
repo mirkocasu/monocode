@@ -193,7 +193,7 @@ impl ResourceMonitor {
             loop {
                 let rows = cx
                     .background_executor()
-                    .spawn(async { resources::processes() })
+                    .spawn(async { resources::processes_blocking() })
                     .await;
                 if this
                     .update(cx, |this, cx| {
@@ -229,7 +229,7 @@ impl ResourceMonitor {
         // A user's stop request must not wait behind the next listing.
         let work = cx
             .background_executor()
-            .spawn(async move { resources::stop_tool(pid, &identity) });
+            .spawn(async move { resources::stop_tool_blocking(pid, &identity) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {

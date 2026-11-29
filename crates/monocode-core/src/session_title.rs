@@ -181,6 +181,7 @@ pub fn generate_for(
     let binary = provider::resolve(text.kind)?;
     let output = provider::run_text(
         Request {
+            owner: None,
             kind: text.kind,
             binary,
             cwd: cwd.into(),

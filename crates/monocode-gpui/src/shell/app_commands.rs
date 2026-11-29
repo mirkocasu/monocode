@@ -379,7 +379,7 @@ impl Shell {
                 let fingerprint = app::fingerprint(&action, &input);
                 self.app_background(call,move|store| {
                     let models=if input.get("model").is_some() || input.get("modelSettings").is_some() || input.get("effort").is_some() {
-                        monocode_core::catalog::models_for(kind,&settings.account)?
+                        monocode_core::catalog::models_for_blocking(kind,&settings.account)?
                     }else{monocode_core::catalog::cached_models_for(kind,&settings.account).unwrap_or_default()};
                     let mut settings=app::launch_settings(&input,&provider,settings,kind,&models)?;
                     settings.revision=0;

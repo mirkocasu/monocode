@@ -76,7 +76,7 @@ impl Wire {
                 request.binary.display()
             )
         })?;
-        let registration = process::register(child.id());
+        let registration = process::register(child.id(), request.owner);
         let account = crate::accounts::track(child.id(), request.kind, &request.settings.account);
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
@@ -297,7 +297,7 @@ pub(super) fn key(request: &Request) -> String {
     settings.handoff = None;
     settings.pending_provider_switch = None;
     json!([
-        process::owner(),
+        request.owner,
         request.kind.id(),
         request.binary,
         request.cwd,
@@ -327,7 +327,7 @@ pub(super) fn take(key: &str) -> Option<Parked> {
     {
         return None;
     }
-    process::mark_idle(parked.wire.child.id(), false);
+    process::attribute(parked.wire.child.id(), parked.owner);
     Some(parked)
 }
 pub(super) fn put(wire: Wire, mut protocol: Protocol) {
@@ -342,14 +342,15 @@ pub(super) fn put(wire: Wire, mut protocol: Protocol) {
     protocol.request.prompt.clear();
     protocol.request.settings.attachments.clear();
     protocol.request.settings.turns.clear();
-    process::mark_idle(wire.child.id(), true);
+    process::attribute(wire.child.id(), None);
+    let owner = protocol.request.owner;
     let mut pool = idle_pool().lock().unwrap();
     pool.push(Parked {
         wire,
         protocol,
         key,
         at: Instant::now(),
-        owner: process::owner(),
+        owner,
     });
     drop(pool);
     enforce_idle_limit();
@@ -386,110 +387,100 @@ pub(super) fn settle_cancelled(mut wire: Wire, mut protocol: Protocol) {
     {
         return;
     }
-    let owner = process::owner();
     let binding = Binding::request(&protocol.request);
     let epoch = *epochs().lock().unwrap().entry(binding.clone()).or_default();
-    process::mark_idle(wire.child.id(), true);
+    process::attribute(wire.child.id(), None);
     thread::spawn(move || {
-        let settle = move || {
-            let started = Instant::now();
-            // This is the existing idle-child retention period after Stop,
-            // not a deadline on an active provider conversation.
-            while started.elapsed() < Duration::from_secs(180)
-                && LIMIT.load(Ordering::Relaxed) > 0
-                && epochs()
-                    .lock()
-                    .unwrap()
-                    .get(&binding)
-                    .copied()
-                    .unwrap_or_default()
-                    == epoch
-            {
-                match wire.rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok(Ok(bytes)) => {
-                        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
-                            continue;
-                        };
-                        let kind = protocol.request.kind;
-                        let turn = value["params"]["turnId"]
-                            .as_str()
-                            .or_else(|| value["params"]["turn"]["id"].as_str());
-                        let thread = value["params"]["threadId"].as_str();
-                        let codex_terminal = kind == Kind::Codex
-                            && matches!(
-                                value["method"].as_str(),
-                                Some("turn/completed" | "turn/aborted")
-                            )
-                            && turn.is_none_or(|id| Some(id) == protocol.active_turn.as_deref())
-                            && thread.is_none_or(|id| {
-                                Some(id) == protocol.request.provider_id.as_deref()
-                            });
-                        let claude_terminal =
-                            kind == Kind::Claude && super::claude_turn_result(&value);
-                        if codex_terminal || claude_terminal {
-                            // Discard already-buffered trailing frames too.
-                            while wire.rx.try_recv().is_ok() {}
-                            protocol.done = true;
-                            park_cancelled(wire, protocol, &binding, epoch);
-                            return;
-                        }
-                        if kind == Kind::Codex
-                            && matches!(
-                                value["method"].as_str(),
-                                Some("turn/completed" | "turn/aborted")
-                            )
-                        {
-                            continue;
-                        }
-                        // A stopped tool may still ask for input while it
-                        // unwinds. Resolve it without resurfacing a UI card.
-                        if let Ok(events) = protocol.frame(value, &mut wire.stdin) {
-                            for event in events {
-                                let id = match event {
-                                    Event::Approval(approval) => Some(approval.id),
-                                    Event::Question(question) => Some(question.id),
-                                    _ => None,
-                                };
-                                if let Some(id) = id {
-                                    let _ = protocol.respond(
-                                        Control {
-                                            id,
-                                            decision: Decision::Deny,
-                                        },
-                                        &mut wire.stdin,
-                                    );
-                                }
+        let started = Instant::now();
+        // This is the existing idle-child retention period after Stop,
+        // not a deadline on an active provider conversation.
+        while started.elapsed() < Duration::from_secs(180)
+            && LIMIT.load(Ordering::Relaxed) > 0
+            && epochs()
+                .lock()
+                .unwrap()
+                .get(&binding)
+                .copied()
+                .unwrap_or_default()
+                == epoch
+        {
+            match wire.rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(Ok(bytes)) => {
+                    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+                        continue;
+                    };
+                    let kind = protocol.request.kind;
+                    let turn = value["params"]["turnId"]
+                        .as_str()
+                        .or_else(|| value["params"]["turn"]["id"].as_str());
+                    let thread = value["params"]["threadId"].as_str();
+                    let codex_terminal = kind == Kind::Codex
+                        && matches!(
+                            value["method"].as_str(),
+                            Some("turn/completed" | "turn/aborted")
+                        )
+                        && turn.is_none_or(|id| Some(id) == protocol.active_turn.as_deref())
+                        && thread
+                            .is_none_or(|id| Some(id) == protocol.request.provider_id.as_deref());
+                    let claude_terminal = kind == Kind::Claude && super::claude_turn_result(&value);
+                    if codex_terminal || claude_terminal {
+                        // Discard already-buffered trailing frames too.
+                        while wire.rx.try_recv().is_ok() {}
+                        protocol.done = true;
+                        park_cancelled(wire, protocol, &binding, epoch);
+                        return;
+                    }
+                    if kind == Kind::Codex
+                        && matches!(
+                            value["method"].as_str(),
+                            Some("turn/completed" | "turn/aborted")
+                        )
+                    {
+                        continue;
+                    }
+                    // A stopped tool may still ask for input while it
+                    // unwinds. Resolve it without resurfacing a UI card.
+                    if let Ok(events) = protocol.frame(value, &mut wire.stdin) {
+                        for event in events {
+                            let id = match event {
+                                Event::Approval(approval) => Some(approval.id),
+                                Event::Question(question) => Some(question.id),
+                                _ => None,
+                            };
+                            if let Some(id) = id {
+                                let _ = protocol.respond(
+                                    Control {
+                                        id,
+                                        decision: Decision::Deny,
+                                    },
+                                    &mut wire.stdin,
+                                );
                             }
-                        }
-                        if protocol.request.kind.is_pi() {
-                            let _ = protocol.pi_tick(&mut wire.stdin);
-                        }
-                        if protocol.done {
-                            while wire.rx.try_recv().is_ok() {}
-                            park_cancelled(wire, protocol, &binding, epoch);
-                            return;
                         }
                     }
-                    Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if !matches!(wire.child.try_wait(), Ok(None)) {
+                    if protocol.request.kind.is_pi() {
+                        let _ = protocol.pi_tick(&mut wire.stdin);
+                    }
+                    if protocol.done {
+                        while wire.rx.try_recv().is_ok() {}
+                        park_cancelled(wire, protocol, &binding, epoch);
+                        return;
+                    }
+                }
+                Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if !matches!(wire.child.try_wait(), Ok(None)) {
+                        return;
+                    }
+                    if protocol.request.kind.is_pi() {
+                        let _ = protocol.pi_tick(&mut wire.stdin);
+                        if protocol.done {
+                            park_cancelled(wire, protocol, &binding, epoch);
                             return;
-                        }
-                        if protocol.request.kind.is_pi() {
-                            let _ = protocol.pi_tick(&mut wire.stdin);
-                            if protocol.done {
-                                park_cancelled(wire, protocol, &binding, epoch);
-                                return;
-                            }
                         }
                     }
                 }
             }
-        };
-        if let Some(owner) = owner {
-            process::owned_by(owner, settle)
-        } else {
-            settle()
         }
     });
 }
@@ -567,6 +558,7 @@ mod tests {
     #[test]
     fn parked_keys_separate_mono_identity_and_private_storage_from_regular_sessions() {
         let mut request = Request {
+            owner: None,
             kind: Kind::Codex,
             binary: PathBuf::from("codex"),
             cwd: PathBuf::from("/project"),
@@ -641,6 +633,7 @@ for line in sys.stdin:
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         configure(1);
         let mut request = Request {
+            owner: None,
             kind: Kind::Codex,
             binary,
             cwd: dir.path().into(),

@@ -122,7 +122,7 @@ fn park(server: Server, request: &Request, session: String) {
     if IDLE_LIMIT.load(Ordering::Relaxed) == 0 {
         return;
     }
-    process::mark_idle(server.child.id(), true);
+    process::attribute(server.child.id(), None);
     {
         let mut pool = idle().lock().unwrap_or_else(|e| e.into_inner());
         pool.push(Idle {
@@ -132,7 +132,7 @@ fn park(server: Server, request: &Request, session: String) {
             cwd: request.cwd.clone(),
             key: parked::key(request),
             at: Instant::now(),
-            owner: process::owner(),
+            owner: request.owner,
         });
     }
     parked::enforce_idle_limit();
@@ -172,7 +172,7 @@ fn exec(request: &Request, args: &[&str], cancel: &AtomicBool) -> Result<String,
         .args(args)
         .spawn()
         .map_err(|e| e.to_string())?;
-    let _registration = process::register(child.id());
+    let _registration = process::register(child.id(), request.owner);
     let _account = crate::accounts::track(child.id(), request.kind, &request.settings.account);
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
@@ -299,7 +299,7 @@ fn connect(
             if found.at.elapsed() < Duration::from_secs(3 * 60)
                 && matches!(found.server.child.try_wait(), Ok(None))
             {
-                process::mark_idle(found.server.child.id(), false);
+                process::attribute(found.server.child.id(), request.owner);
                 return Ok((
                     Client::new(found.server.url.clone(), directory, false, None),
                     Some(found.server),
@@ -314,7 +314,7 @@ fn connect(
         .args(["serve", "--hostname=127.0.0.1", &format!("--port={port}")])
         .spawn()
         .map_err(|e| e.to_string())?;
-    let registration = process::register(child.id());
+    let registration = process::register(child.id(), request.owner);
     let account = crate::accounts::track(child.id(), request.kind, &request.settings.account);
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();

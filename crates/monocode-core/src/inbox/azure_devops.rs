@@ -2,7 +2,6 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -1197,10 +1196,7 @@ fn git_unified_hunks(old: Option<&[u8]>, new: Option<&[u8]>) -> Option<(i64, i64
     // replace the unified output this parser expects.
     let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let null_file: &Path = Path::new(null_device);
-    let mut cmd = Command::new("git");
-    crate::process::configure_child(&mut cmd);
-    crate::util::env::apply_gui_env(&mut cmd);
-    let output = cmd
+    let output = crate::util::git::git(&dir)
         .args([
             "-c",
             "core.autocrlf=false",
@@ -1232,7 +1228,7 @@ fn git_unified_hunks(old: Option<&[u8]>, new: Option<&[u8]>) -> Option<(i64, i64
         })
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", null_device)
-        .current_dir(&dir)
+        .deadline(super::GIT_DEADLINE)
         .output();
     cleanup();
     let output = output.ok()?;
@@ -1784,12 +1780,10 @@ fn encode_segment(value: &str) -> String {
 }
 
 fn azure_devops_repo_for(root: &Path, organization_url: &str) -> Result<String, String> {
-    let mut cmd = Command::new("git");
-    crate::process::configure_child(&mut cmd);
-    crate::util::env::apply_gui_env(&mut cmd);
-    let output = cmd
+    let output = crate::util::git::git(root)
+        .login_path()
         .args(["config", "--get-regexp", r"^remote\..*\.url$"])
-        .current_dir(root)
+        .deadline(super::GIT_DEADLINE)
         .output()
         .map_err(|_| "Could not run git".to_string())?;
     if !output.status.success() && output.status.code() != Some(1) {

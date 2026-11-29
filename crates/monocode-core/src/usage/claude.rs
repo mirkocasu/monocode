@@ -96,37 +96,25 @@ fn credential_blob(raw: &str) -> Option<Value> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn delete_keychain(config: &std::path::Path) -> Result<(), String> {
-    use crate::process;
-    use std::{
-        process::{Command, Stdio},
-        time::Instant,
-    };
+    use crate::util::run::{Failure, Keep, Run};
     let service = keychain_service(Some(config));
-    let mut command = Command::new("/usr/bin/security");
-    command
+    let output = Run::new("/usr/bin/security")
         .args(["delete-generic-password", "-s", &service])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    process::isolate(&mut command);
-    let mut child = command.spawn().map_err(|e| e.to_string())?;
-    let _registration = process::register(child.id());
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let result = loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() || status.code() == Some(44) => break Ok(()),
-            Ok(Some(_)) => {
-                break Err("Could not remove the account's Claude Keychain credentials".into());
-            }
-            Err(e) => break Err(e.to_string()),
-            Ok(None) if Instant::now() >= deadline => {
-                break Err("Removing Claude credentials timed out".into());
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-        }
-    };
-    process::terminate(&mut child);
-    result
+        .stdout(Keep::Nothing)
+        .stderr(Keep::Nothing)
+        .deadline(Duration::from_secs(5))
+        .supervised()
+        .run_blocking()
+        .map_err(|failure| match failure {
+            Failure::TimedOut => "Removing Claude credentials timed out".to_owned(),
+            failure => failure.to_string(),
+        })?;
+    // 44: there is no such item.
+    if output.status.success() || output.status.code() == Some(44) {
+        Ok(())
+    } else {
+        Err("Could not remove the account's Claude Keychain credentials".into())
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -145,50 +133,18 @@ fn keychain_service(config: Option<&std::path::Path>) -> String {
 #[cfg(target_os = "macos")]
 /// The raw Keychain secret, or None when there is no item (or it cannot be read).
 fn keychain(config: Option<&std::path::Path>) -> Option<String> {
-    use crate::process;
-    use std::{
-        process::{Command, Stdio},
-        sync::mpsc,
-        thread,
-        time::Instant,
-    };
-
+    use crate::util::run::{Keep, Run};
     let service = keychain_service(config);
-    let mut command = Command::new("/usr/bin/security");
-    command
+    let output = Run::new("/usr/bin/security")
         .args(["find-generic-password", "-s", &service, "-w"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    process::isolate(&mut command);
-    let mut child = command.spawn().ok()?;
-    let _registration = process::register(child.id());
-    let output = child.stdout.take()?;
-    // Drain concurrently: waiting before reading can fill the pipe and hang.
-    let (tx, rx) = mpsc::sync_channel(1);
-    let reader = thread::spawn(move || {
-        let mut body = String::new();
-        let result = output.take(1024 * 1024).read_to_string(&mut body);
-        let _ = tx.send(result.ok().map(|_| body));
-    });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let result = loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                break rx
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .ok()
-                    .flatten();
-            }
-            Ok(Some(_)) | Err(_) => break None,
-            Ok(None) if Instant::now() >= deadline => break None,
-            Ok(None) => thread::sleep(Duration::from_millis(20)),
-        }
-    };
-    process::terminate(&mut child);
-    drop(rx);
-    let _ = reader.join();
-    result
+        .stdout(Keep::Head(1024 * 1024))
+        .stderr(Keep::Nothing)
+        .deadline(Duration::from_secs(5))
+        .supervised()
+        .run_blocking()
+        .ok()?;
+    (output.status.success() && !output.truncated)
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[cfg(test)]

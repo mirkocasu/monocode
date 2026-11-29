@@ -97,6 +97,7 @@ fn request(
         return None;
     }
     Some(Request {
+        owner: None,
         kind: text.kind,
         binary: resolve(text.kind)?,
         cwd: cwd.into(),

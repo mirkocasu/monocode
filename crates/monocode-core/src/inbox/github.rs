@@ -1045,10 +1045,13 @@ pub(super) fn git_github_pr_diff_for(
         let (base, head) = parse_github_pr_oids(&json)?;
         git_diff_full_context(root, &base, &head)?
     } else {
-        (
-            super::run_gh(root, &["pr", "diff", &number, "--repo", &repo], true)?,
-            false,
-        )
+        match crate::util::gh::gh(root)?
+            .args(["pr", "diff", &number, "--repo", &repo])
+            .run_capped(MAX_PR_DIFF_BYTES)?
+        {
+            Some(patch) => (patch, false),
+            None => (String::new(), true),
+        }
     };
     if truncated || patch.len() > MAX_PR_DIFF_BYTES {
         diff.truncated = true;
@@ -1326,19 +1329,27 @@ fn parse_github_work_item(json: &str, kind: &str, repo: &str) -> Result<GitHubWo
 }
 
 fn git_diff_full_context(root: &Path, base: &str, head: &str) -> Result<(String, bool), String> {
-    let output = super::run_git(
-        root,
-        &[
+    let output = crate::util::git::git(root)
+        .login_path()
+        .args([
             "diff",
             "--no-color",
             "--no-ext-diff",
             "-U999999",
             &format!("{base}...{head}"),
-        ],
-    )?;
-    if output.len() > MAX_PR_DIFF_BYTES {
-        Ok((String::new(), true))
-    } else {
-        Ok((output, false))
+        ])
+        .stdout(crate::util::run::Keep::Head(MAX_PR_DIFF_BYTES))
+        .deadline(super::GIT_DEADLINE)
+        .output()
+        .map_err(super::git_failure)?;
+    if output.truncated {
+        return Ok((String::new(), true));
     }
+    if !output.status.success() {
+        return Err(output.complaint());
+    }
+    Ok((
+        String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+        false,
+    ))
 }

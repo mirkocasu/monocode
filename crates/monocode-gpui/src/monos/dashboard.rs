@@ -174,7 +174,7 @@ fn check_landed(store: &Database, sessions: &[i64]) {
         .filter(|c| c.kind == Kind::Opened && !settled.contains(c.reference.as_str()))
         .take(10)
     {
-        if let Ok(Some(at)) = contributions::merged_at(&opened.reference) {
+        if let Ok(Some(at)) = contributions::merged_at_blocking(&opened.reference) {
             let landed = Contribution {
                 kind: Kind::Landed,
                 at,

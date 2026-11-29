@@ -37,7 +37,7 @@ impl Conversation {
             .unwrap_or_default();
         let work = cx.background_executor().spawn(async move {
             if let Some(project) = remote {
-                return catalog::remote_catalog(&project).map(|mut catalog| {
+                return catalog::remote_catalog_blocking(&project).map(|mut catalog| {
                     catalog
                         .providers
                         .into_iter()
@@ -228,7 +228,7 @@ impl Conversation {
         let request = self.response_request;
         let work = cx
             .background_executor()
-            .spawn(async move { catalog::models_for(provider, &profile) });
+            .spawn(async move { catalog::models_for_blocking(provider, &profile) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {

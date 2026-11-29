@@ -712,7 +712,7 @@ impl Btw {
                     settings.account.root = store.data_dir().map(std::path::Path::to_path_buf);
                 }
                 let binary = provider::resolve(provider).ok_or_else(|| provider.unavailable_hint())?;
-                provider::run(Request { kind:provider, binary, cwd:cwd.into(), prompt, provider_id:None, model, settings }, cancel.clone(), |events| {
+                provider::run(Request { kind:provider, binary, cwd:cwd.into(), prompt, provider_id:None, model, settings, owner:None }, cancel.clone(), |events| {
                     for event in events {
                         match event {
                             Event::Text(text) => tx.send_blocking(Stream::Text(text)).map_err(|_| "Side question closed".to_owned())?,
@@ -941,7 +941,7 @@ impl Btw {
         if !cfg!(test) {
             let work = cx
                 .background_executor()
-                .spawn(async move { catalog::models_for(provider, &account) });
+                .spawn(async move { catalog::models_for_blocking(provider, &account) });
             let weak_menu = menu.downgrade();
             cx.spawn(async move |this, cx| {
                 let result = work.await;

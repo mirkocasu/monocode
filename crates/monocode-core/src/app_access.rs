@@ -136,7 +136,7 @@ pub fn model_description(kind: Kind, model: &Model) -> Value {
 pub fn models_catalog(profiles: Vec<(Kind, crate::accounts::Profile)>) -> Result<Value, String> {
     let jobs:Vec<_>=profiles.into_iter().map(|(kind,profile)|std::thread::spawn(move|| {
         let available=crate::provider::resolve(kind).is_some();
-        let result=if available {crate::catalog::models_for(kind,&profile)}else{Ok(Vec::new())};
+        let result=if available {crate::catalog::models_for_blocking(kind,&profile)}else{Ok(Vec::new())};
         let (models,error)=match result {Ok(models)=>(models,None),Err(error)=>(Vec::new(),Some(error))};
         json!({"id":kind.id(),"available":available,"models":models.iter().map(|m|model_description(kind,m)).collect::<Vec<_>>(),"error":error})
     })).collect();

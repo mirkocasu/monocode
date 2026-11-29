@@ -35,6 +35,7 @@ mod tests {
 
     fn protocol() -> Protocol {
         Protocol::new(Request {
+            owner: None,
             kind: Kind::Claude,
             binary: "unused".into(),
             cwd: "/tmp".into(),

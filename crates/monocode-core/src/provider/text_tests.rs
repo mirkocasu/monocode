@@ -40,6 +40,7 @@ for line in sys.stdin:
     drop(file);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     let request = Request {
+        owner: None,
         kind: Kind::Codex,
         binary: path,
         cwd: dir.path().into(),

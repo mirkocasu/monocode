@@ -1925,9 +1925,9 @@ impl Conversation {
             let remote_project = self.is_remote().then(|| self.summary.cwd.clone());
             async move {
                 if let Some(project) = remote_project {
-                    monocode_core::catalog::remote_models(&project, kind.id())
+                    monocode_core::catalog::remote_models_blocking(&project, kind.id())
                 } else {
-                    catalog::models_for(kind, &account)
+                    catalog::models_for_blocking(kind, &account)
                 }
             }
         });

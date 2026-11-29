@@ -360,7 +360,7 @@ impl Monos {
                             || input.get("modelSettings").is_some()
                             || input.get("effort").is_some()
                         {
-                            monocode_core::catalog::models_for(kind, &settings.account)?
+                            monocode_core::catalog::models_for_blocking(kind, &settings.account)?
                         } else {
                             monocode_core::catalog::cached_models_for(kind, &settings.account)
                                 .unwrap_or_default()

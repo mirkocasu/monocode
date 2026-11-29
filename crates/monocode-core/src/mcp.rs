@@ -652,7 +652,7 @@ fn mcp_command(
     cwd: String,
     timeout: Duration,
 ) -> Result<String, String> {
-    crate::cli::output(&binary, &args, &expand_home(&cwd), timeout)
+    crate::cli::output_blocking(&binary, &args, &expand_home(&cwd), timeout)
 }
 pub(crate) fn add_mcp_via_cli(
     provider: &str,

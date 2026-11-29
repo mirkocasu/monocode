@@ -9,7 +9,7 @@ impl Shell {
     pub(super) fn scan_external_editors(&mut self, cx: &mut Context<Self>) {
         let work = cx
             .background_executor()
-            .spawn(async { external_editor::installed() });
+            .spawn(async { external_editor::installed_blocking() });
         cx.spawn(async move |this, cx| {
             let editors = work.await;
             let _ = this.update(cx, |this, _| this.external_editors = Some(editors));
@@ -47,7 +47,7 @@ impl Shell {
         let (editor, path) = (editor.to_owned(), path.to_owned());
         let work = cx
             .background_executor()
-            .spawn(async move { external_editor::open(&editor, &path) });
+            .spawn(async move { external_editor::open_blocking(&editor, &path) });
         cx.spawn(async move |this, cx| {
             if let Err(error) = work.await {
                 let _ = this.update(cx, |this, cx| {

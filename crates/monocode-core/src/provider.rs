@@ -69,6 +69,9 @@ pub struct Request {
     pub provider_id: Option<String>,
     pub model: Option<String>,
     pub settings: Settings,
+    /// The session the provider process works for: the running-work list
+    /// shows it there, and a warm process is reused only for the same one.
+    pub owner: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1341,6 +1344,7 @@ pub(crate) fn catalog_for(kind: Kind, account: crate::accounts::Profile) -> Resu
         crate::util::env::home().unwrap_or(std::env::current_dir().map_err(|e| e.to_string())?);
     run_process(
         Request {
+            owner: None,
             kind,
             binary,
             cwd,
@@ -1878,6 +1882,7 @@ mod tests {
     use super::*;
     fn protocol(kind: Kind) -> Protocol {
         Protocol::new(Request {
+            owner: None,
             kind,
             binary: "unused".into(),
             cwd: "/tmp".into(),
@@ -2228,6 +2233,7 @@ mod process_tests {
         std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         let request = Request {
+            owner: None,
             kind: Kind::Codex,
             binary: path,
             cwd: tmp.path().into(),
@@ -2285,6 +2291,7 @@ mod process_tests {
             .join("../../scripts/perf/fake-claude-stream.py");
         let tmp = tempfile::tempdir().unwrap();
         let mut request = Request {
+            owner: None,
             kind: Kind::Claude,
             binary: script,
             cwd: tmp.path().into(),

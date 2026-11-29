@@ -55,7 +55,7 @@ fn inboxes() -> &'static Mutex<Vec<CachedInbox>> {
 }
 fn session_inbox(request: &Request, session: &str) -> Arc<Mutex<Inbox>> {
     let key = json!([
-        process::owner(),
+        request.owner,
         request.settings.account,
         request.cwd,
         session

@@ -176,9 +176,9 @@ fn resolve_editor(editor: &EditorDefinition) -> Option<EditorLauncher> {
         .map(EditorLauncher::Command)
 }
 
-/// Editors found on this machine. Blocking: the first call may read the
-/// login shell's PATH, so callers run it on a background executor.
-pub fn installed() -> Vec<ExternalEditor> {
+/// Editors found on this machine. The first call may wait for the login
+/// shell's PATH.
+pub fn installed_blocking() -> Vec<ExternalEditor> {
     EDITORS
         .iter()
         .filter(|editor| resolve_editor(editor).is_some())
@@ -189,8 +189,8 @@ pub fn installed() -> Vec<ExternalEditor> {
         .collect()
 }
 
-/// Opens the folder `cwd` in the editor `editor_id`. Blocking, like [`installed`].
-pub fn open(editor_id: &str, cwd: &str) -> Result<(), String> {
+/// Opens the folder `cwd` in the editor `editor_id`.
+pub fn open_blocking(editor_id: &str, cwd: &str) -> Result<(), String> {
     let editor = definition(editor_id).ok_or_else(|| "Unknown external editor.".to_string())?;
     let cwd = expand_home(Path::new(cwd));
     if !cwd.is_dir() {
@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn unknown_editor_is_rejected_before_launch() {
-        let error = open("not-an-editor", ".").unwrap_err();
+        let error = open_blocking("not-an-editor", ".").unwrap_err();
         assert_eq!(error, "Unknown external editor.");
     }
 }

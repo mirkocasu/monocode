@@ -150,23 +150,24 @@ pub fn fetch_for(
     if kind == Kind::Claude {
         return claude::fetch_for(profile);
     }
-    let value = catalog::codex_request(profile, "account/rateLimits/read", serde_json::json!({}))
-        .map_err(|message| {
-        let lower = message.to_lowercase();
-        if [
-            "not installed",
-            "not signed in",
-            "not authenticated",
-            "authentication required",
-        ]
-        .iter()
-        .any(|s| lower.contains(s))
-        {
-            FetchError::unavailable("Sign in with codex login, then refresh usage.")
-        } else {
-            FetchError::failed(message)
-        }
-    })?;
+    let value =
+        catalog::codex_request_blocking(profile, "account/rateLimits/read", serde_json::json!({}))
+            .map_err(|message| {
+                let lower = message.to_lowercase();
+                if [
+                    "not installed",
+                    "not signed in",
+                    "not authenticated",
+                    "authentication required",
+                ]
+                .iter()
+                .any(|s| lower.contains(s))
+                {
+                    FetchError::unavailable("Sign in with codex login, then refresh usage.")
+                } else {
+                    FetchError::failed(message)
+                }
+            })?;
     let snapshot = parse_codex(&value);
     if snapshot.windows.is_empty() && snapshot.reset_credits.is_none() {
         return Err(FetchError::unavailable(
@@ -176,10 +177,28 @@ pub fn fetch_for(
     Ok(snapshot)
 }
 
+fn devin_version_blocking() -> Result<String, String> {
+    use crate::util::run::{Failure, Keep, Run};
+    let binary = crate::provider::resolve(Kind::Devin).ok_or("Devin CLI not found")?;
+    let output = Run::gui(binary)
+        .arg("--version")
+        .stdout(Keep::Head(1024 * 1024))
+        .stderr(Keep::Nothing)
+        .deadline(std::time::Duration::from_secs(15))
+        .supervised()
+        .run_blocking()
+        .map_err(|failure| match failure {
+            Failure::TimedOut => "Provider request timed out".to_owned(),
+            failure => failure.to_string(),
+        })?;
+    if output.truncated {
+        return Err("Provider output exceeded its limit".into());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 fn fetch_devin() -> Result<Snapshot, FetchError> {
-    let version =
-        crate::accounts::login::cli_output(Kind::Devin, &["--version"], &Default::default())
-            .map_err(FetchError::unavailable)?;
+    let version = devin_version_blocking().map_err(FetchError::unavailable)?;
     let version = regex::Regex::new(r"\d+(?:\.\d+)+")
         .unwrap()
         .find(&version)
@@ -305,7 +324,8 @@ pub fn consume_reset(
     if let Some(credit) = credit {
         params["creditId"] = credit.into();
     }
-    let result = catalog::codex_request(profile, "account/rateLimitResetCredit/consume", params)?;
+    let result =
+        catalog::codex_request_blocking(profile, "account/rateLimitResetCredit/consume", params)?;
     match result["outcome"].as_str() {
         Some(outcome @ ("reset" | "nothingToReset" | "noCredit" | "alreadyRedeemed")) => {
             Ok(outcome.into())

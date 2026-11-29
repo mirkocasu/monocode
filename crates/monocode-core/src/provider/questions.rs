@@ -329,6 +329,7 @@ mod tests {
     use super::*;
     fn protocol(kind: Kind) -> Protocol {
         Protocol::new(Request {
+            owner: None,
             kind,
             binary: "unused".into(),
             cwd: "/tmp".into(),

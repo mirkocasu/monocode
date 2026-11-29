@@ -651,7 +651,7 @@ impl ModelList {
             self.loading = Kind::ALL.to_vec();
             let work = cx
                 .background_executor()
-                .spawn(async move { catalog::remote_catalog(&project) });
+                .spawn(async move { catalog::remote_catalog_blocking(&project) });
             cx.spawn(async move |this, cx| {
                 let result = work.await;
                 let _ = this.update(cx, |this, cx| {
@@ -691,7 +691,7 @@ impl ModelList {
         let work = cx.background_executor().spawn({
             let profile = self.profiles.get(&kind).cloned().unwrap_or_default();
             async move {
-                let result = catalog::models_for(kind, &profile);
+                let result = catalog::models_for_blocking(kind, &profile);
                 // Missing is a fact about the binary, not about the message it
                 // produced. Resolve on the worker so the UI never probes paths.
                 let missing = result.is_err() && provider::resolve(kind).is_none();

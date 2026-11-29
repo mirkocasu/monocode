@@ -180,6 +180,7 @@ mod tests {
     use super::*;
     fn protocol(kind: Kind) -> Protocol {
         let mut p = Protocol::new(Request {
+            owner: None,
             kind,
             binary: "unused".into(),
             cwd: "/tmp".into(),
@@ -293,6 +294,7 @@ for line in sys.stdin:
         let mut output = String::new();
         run_with_controls(
             Request {
+                owner: None,
                 kind: Kind::Codex,
                 binary,
                 cwd: temp.path().into(),
