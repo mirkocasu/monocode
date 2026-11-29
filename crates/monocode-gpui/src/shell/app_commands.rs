@@ -554,7 +554,7 @@ impl Shell {
                             } else {
                                 let folder = if let Some(name) = name {
                                     let folder = groups
-                                        .create_folder(&[id], monocode_core::mono::new_id())
+                                        .create_folder(&[id], monocode_core::util::ids::new_id())
                                         .unwrap();
                                     groups.rename_folder(&folder, &name);
                                     folder

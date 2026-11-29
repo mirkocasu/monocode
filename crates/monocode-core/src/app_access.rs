@@ -60,12 +60,12 @@ pub fn prompt(input: &Value) -> Result<String, String> {
     Ok(prompt)
 }
 pub fn fingerprint(action: &str, input: &Value) -> String {
-    crate::mono::files::content_hash(&format!("{action}:{input}"))
+    crate::util::ids::content_hash(&format!("{action}:{input}"))
 }
 pub fn receipt_key(caller: i64, request: &str) -> String {
     format!(
         "operator-app-receipt:{caller}:{}",
-        crate::mono::files::content_hash(request)
+        crate::util::ids::content_hash(request)
     )
 }
 
@@ -448,7 +448,7 @@ pub fn notes_action(
     let id = current.map(|n| n.id.clone()).or(id).unwrap_or_else(|| {
         format!(
             "app-note-{caller}-{}",
-            crate::mono::files::content_hash(request)
+            crate::util::ids::content_hash(request)
         )
     });
     let note = store.upsert_note(&crate::notes::NoteUpsert {

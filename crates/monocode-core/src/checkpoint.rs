@@ -938,8 +938,10 @@ fn capture_workspace(root: &Path, reference: &str) -> Result<String, String> {
     {
         return Err("Workspace checkpoints are unavailable for sparse checkouts".into());
     }
-    let index =
-        PrivateIndex(std::env::temp_dir().join(format!("monocode-checkpoint-{}", unique_id())));
+    let index = PrivateIndex(std::env::temp_dir().join(format!(
+        "monocode-checkpoint-{}",
+        crate::util::ids::new_id()
+    )));
     let run = |args: &[&str]| {
         checked_output(
             git_command(root, args)
@@ -999,8 +1001,10 @@ fn overlay_baseline(
     files: &[(String, Option<Blob>)],
     reference: &str,
 ) -> Result<String, String> {
-    let index =
-        PrivateIndex(std::env::temp_dir().join(format!("monocode-checkpoint-{}", unique_id())));
+    let index = PrivateIndex(std::env::temp_dir().join(format!(
+        "monocode-checkpoint-{}",
+        crate::util::ids::new_id()
+    )));
     let run = |args: &[&str]| {
         checked_output(
             git_command(root, args)
@@ -1274,13 +1278,9 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
     crate::util::fsx::write_private(path, &bytes).map_err(|e| e.to_string())
 }
 
-fn unique_id() -> String {
-    format!("{:032x}", rand::random::<u128>())
-}
-
 /// A turn id for `begin_turn`.
 pub fn new_turn_id() -> String {
-    unique_id()
+    crate::util::ids::new_id()
 }
 
 fn project_root(cwd: &str) -> Result<PathBuf, String> {

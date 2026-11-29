@@ -1609,7 +1609,7 @@ impl Monos {
                         this.save(cx);
                         let message = Message {
                             sent_at: Some(monocode_core::time::now_ms()),
-                            id: mono::new_id(),
+                            id: monocode_core::util::ids::new_id(),
                             text,
                             internal: true,
                             error: None,
@@ -1641,7 +1641,7 @@ impl Monos {
         }) {
             let view = self.running[&session].view.clone();
             let message = Message {
-                id: mono::new_id(),
+                id: monocode_core::util::ids::new_id(),
                 text,
                 sent_at: Some(monocode_core::time::now_ms()),
                 internal: true,
@@ -1770,7 +1770,10 @@ mod tests {
 
     #[test]
     fn heartbeat_seeds_waits_for_quiet_then_raises_a_left_session_once() {
-        let dir = std::env::temp_dir().join(format!("mono-heartbeat-{}", mono::new_id()));
+        let dir = std::env::temp_dir().join(format!(
+            "mono-heartbeat-{}",
+            monocode_core::util::ids::new_id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let project = dir.to_string_lossy().to_string();
         let store: Database = std::sync::Arc::new(std::sync::Mutex::new(

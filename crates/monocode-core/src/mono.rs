@@ -30,9 +30,6 @@ pub const COLORS_MONO: [u32; 9] = [
 ];
 pub const DEFAULT_SOUL: &str =
     "# Soul\n\n## Standing instructions\n- (Add anything it should always keep in mind.)\n";
-pub fn new_id() -> String {
-    format!("{:032x}", rand::random::<u128>())
-}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Mono {
@@ -114,7 +111,7 @@ impl Subsessions {
 impl Default for Mono {
     fn default() -> Self {
         Self {
-            id: new_id(),
+            id: crate::util::ids::new_id(),
             session_id: None,
             unavailable_session: None,
             name: String::new(),
@@ -327,7 +324,9 @@ pub fn root(store: &Store) -> PathBuf {
     store
         .data_dir()
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| std::env::temp_dir().join(format!("monocode-test-{}", new_id())))
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("monocode-test-{}", crate::util::ids::new_id()))
+        })
         .join("monos")
 }
 pub fn load_files(root: &Path, mono: &Mono) -> Result<files::AgentFiles, String> {

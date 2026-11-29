@@ -302,7 +302,7 @@ pub fn consume_reset(
     profile: &crate::accounts::Profile,
     credit: Option<&str>,
 ) -> Result<String, String> {
-    let mut params = serde_json::json!({"idempotencyKey": crate::accounts::request_id()});
+    let mut params = serde_json::json!({"idempotencyKey": uuid::Uuid::new_v4().to_string()});
     if let Some(credit) = credit {
         params["creditId"] = credit.into();
     }

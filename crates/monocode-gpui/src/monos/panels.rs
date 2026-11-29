@@ -1547,7 +1547,7 @@ impl Monos {
         if rows.is_empty() {
             return empty_state("list-bullet", "No activity in this turn yet.");
         }
-        let key = mono::files::content_hash(&format!("{rows:?}"));
+        let key = monocode_core::util::ids::content_hash(&format!("{rows:?}"));
         if self.activity.as_ref().is_none_or(|(old, _)| old != &key) {
             self.activity = Some((
                 key,

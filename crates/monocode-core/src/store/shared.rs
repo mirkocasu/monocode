@@ -577,7 +577,7 @@ impl Store {
         Ok(result)
     }
     pub(super) fn shared_create(&self, provider: &str, cwd: &str) -> Result<Session, String> {
-        self.shared_create_named(provider, cwd, &crate::accounts::request_id())
+        self.shared_create_named(provider, cwd, &uuid::Uuid::new_v4().to_string())
             .map(|(session, _)| session)
     }
     pub(super) fn shared_create_named(

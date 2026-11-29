@@ -8,7 +8,8 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("monocode-turn-test-{}", unique_id()));
+        let dir =
+            std::env::temp_dir().join(format!("monocode-turn-test-{}", crate::util::ids::new_id()));
         let repo = dir.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         run_git(&repo, &["init"]).unwrap();

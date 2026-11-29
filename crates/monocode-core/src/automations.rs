@@ -7,12 +7,10 @@ use serde::{Deserialize, Serialize};
 use chrono::{Datelike, Local, TimeZone, Timelike};
 use std::path::Path;
 
+use crate::util::ids::new_id;
+
 fn now_millis() -> i64 {
     crate::time::now_ms().min(i64::MAX as u64) as i64
-}
-
-pub fn new_id() -> String {
-    format!("{:032x}", rand::random::<u128>())
 }
 
 fn validate_id(id: &str, kind: &str) -> Result<(), String> {

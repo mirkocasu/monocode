@@ -322,8 +322,8 @@ mod tests {
     struct Fixture(std::path::PathBuf);
     impl Fixture {
         fn new(value: serde_json::Value) -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("monocode-pi-usage-{}", crate::mono::new_id()));
+            let dir = std::env::temp_dir()
+                .join(format!("monocode-pi-usage-{}", crate::util::ids::new_id()));
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("auth.json"), value.to_string()).unwrap();
             Self(dir)

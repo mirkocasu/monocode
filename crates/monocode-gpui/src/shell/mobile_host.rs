@@ -1831,7 +1831,10 @@ impl Shell {
                         }
                     })
                     .collect();
-                let path = root.join(format!("mobile-{}-{safe}", monocode_core::mono::new_id()));
+                let path = root.join(format!(
+                    "mobile-{}-{safe}",
+                    monocode_core::util::ids::new_id()
+                ));
                 std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
                 paths.push(path);
             }

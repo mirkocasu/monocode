@@ -21,8 +21,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::util::ids::content_hash;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 /// Where Monos lived before they had their name; moved on first use.
 const INDEX_FILE: &str = "index.json";
@@ -120,13 +120,6 @@ fn topics(dir: &Path) -> Vec<String> {
         .unwrap_or_default();
     names.sort();
     names
-}
-
-pub fn content_hash(text: &str) -> String {
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 /// Owner-only, since memory can hold personal details.
@@ -264,7 +257,7 @@ mod tests {
     use super::*;
 
     fn temp_root() -> PathBuf {
-        let root = std::env::temp_dir().join(format!("mono-{}", crate::mono::new_id()));
+        let root = std::env::temp_dir().join(format!("mono-{}", crate::util::ids::new_id()));
         std::fs::create_dir_all(&root).unwrap();
         root
     }
