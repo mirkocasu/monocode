@@ -933,9 +933,6 @@ fn pill(
 fn amber(alpha: f32) -> gpui::Hsla {
     gpui::Hsla::from(gpui::rgb(0xfbbf24)).opacity(alpha)
 }
-fn effort_name(value: &str) -> String {
-    crate::conversation::effort_name(value)
-}
 impl QuickComposer {
     fn header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let new = self.workspace.new_worktree;
@@ -1691,7 +1688,7 @@ impl QuickComposer {
             }
         };
         let pick_down = pick.clone();
-        let effort_label: SharedString = effort_name(&selected).into();
+        let effort_label: SharedString = crate::conversation::effort_name(&selected).into();
         Some(
             div()
                 .flex_shrink_0()

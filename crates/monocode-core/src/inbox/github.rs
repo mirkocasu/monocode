@@ -120,7 +120,11 @@ pub struct GitHubPrChecks {
 }
 
 pub(super) fn git_github_repositories_for(root: &Path) -> Result<Vec<String>, String> {
-    let json = gh_checked(root, &["repo", "view", "--json", "nameWithOwner,parent"])?;
+    let json = super::run_gh(
+        root,
+        &["repo", "view", "--json", "nameWithOwner,parent"],
+        false,
+    )?;
     parse_github_repositories(&json)
 }
 
@@ -204,7 +208,7 @@ pub(super) fn git_github_work_items_for(
         args.push(search.to_string());
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let json = gh_checked(root, &refs)?;
+    let json = super::run_gh(root, &refs, false)?;
     parse_github_work_items(&json, kind, &repo)
 }
 
@@ -229,9 +233,10 @@ pub(super) fn git_github_work_item_for(
     } else {
         "number,title,url,state,stateReason,createdAt,updatedAt,labels,assignees"
     };
-    let json = gh_checked(
+    let json = super::run_gh(
         root,
         &[kind, "view", &number, "--repo", &repo, "--json", fields],
+        false,
     )?;
     parse_github_work_item(&json, kind, &repo)
 }
@@ -266,7 +271,7 @@ pub(super) fn git_github_pr_action_for(
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     // Successful mutation commands do not always write to stdout. Their exit
     // status confirms the action ran; the follow-up view fetches the new state.
-    gh_run(root, &refs, true)?;
+    super::run_gh(root, &refs, true)?;
     git_github_work_item_for(root, repo, "pr", number)
 }
 
@@ -291,9 +296,10 @@ pub(super) fn git_github_work_item_details_for(
     } else {
         "body,author"
     };
-    let json = gh_checked(
+    let json = super::run_gh(
         root,
         &[kind, "view", &number, "--repo", &repo, "--json", fields],
+        false,
     )?;
     parse_github_work_item_details(&json)
 }
@@ -455,7 +461,7 @@ pub(super) fn git_github_work_item_thread_for(
     let owner_field = format!("owner={owner}");
     let name_field = format!("name={name}");
     let number_field = format!("number={number}");
-    let json = gh_checked(
+    let json = super::run_gh(
         root,
         &[
             "api",
@@ -469,6 +475,7 @@ pub(super) fn git_github_work_item_thread_for(
             "-F",
             &number_field,
         ],
+        false,
     )?;
     parse_github_work_item_thread(&json, kind)
 }
@@ -509,7 +516,7 @@ pub(super) fn git_github_work_item_comment_for(
     }
     let number = number.to_string();
     with_temp_markdown(body, |path| {
-        let output = gh_checked(
+        let output = super::run_gh(
             root,
             &[
                 kind,
@@ -520,6 +527,7 @@ pub(super) fn git_github_work_item_comment_for(
                 "--body-file",
                 path,
             ],
+            false,
         )?;
         github_url_from_output(&output, "GitHub did not return a comment URL")
     })
@@ -536,7 +544,7 @@ pub(super) fn git_github_review_reply_for(
     let thread_field = format!("threadId={thread_id}");
     with_temp_markdown(body, |path| {
         let body_field = format!("body=@{path}");
-        let json = gh_checked(
+        let json = super::run_gh(
             root,
             &[
                 "api",
@@ -548,6 +556,7 @@ pub(super) fn git_github_review_reply_for(
                 "-F",
                 &body_field,
             ],
+            false,
         )?;
         parse_github_review_reply_url(&json)
     })
@@ -1026,7 +1035,7 @@ pub(super) fn git_github_pr_diff_for(
     } else {
         "files,additions,deletions"
     };
-    let json = gh_run(
+    let json = super::run_gh(
         root,
         &["pr", "view", &number, "--repo", &repo, "--json", fields],
         false,
@@ -1037,7 +1046,7 @@ pub(super) fn git_github_pr_diff_for(
         git_diff_full_context(root, &base, &head)?
     } else {
         (
-            gh_run(root, &["pr", "diff", &number, "--repo", &repo], true)?,
+            super::run_gh(root, &["pr", "diff", &number, "--repo", &repo], true)?,
             false,
         )
     };
@@ -1076,7 +1085,7 @@ pub(super) fn git_github_pr_checks_for(
 ) -> Result<GitHubPrChecks, String> {
     let args = github_pr_checks_args(repo, number)?;
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let json = gh_checked(root, &refs)?;
+    let json = super::run_gh(root, &refs, false)?;
     parse_github_pr_checks(&json)
 }
 
@@ -1316,12 +1325,6 @@ fn parse_github_work_item(json: &str, kind: &str, repo: &str) -> Result<GitHubWo
         .ok_or_else(|| "GitHub did not return a work item".into())
 }
 
-fn gh_checked(root: &Path, args: &[&str]) -> Result<String, String> {
-    super::run_gh(root, args, false)
-}
-fn gh_run(root: &Path, args: &[&str], allow_empty: bool) -> Result<String, String> {
-    super::run_gh(root, args, allow_empty)
-}
 fn git_diff_full_context(root: &Path, base: &str, head: &str) -> Result<(String, bool), String> {
     let output = super::run_git(
         root,

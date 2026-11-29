@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const MAX_BYTES: u64 = 1024 * 1024;
 
@@ -90,12 +90,6 @@ fn error(message: &str) -> PiUsageResult {
         message: message.into(),
     }
 }
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
 fn bounded_text(reader: impl Read) -> Result<String, ()> {
     let mut text = String::new();
     reader
@@ -165,7 +159,7 @@ fn credential(dir: &Path, provider: PiUsageProvider) -> Result<PiOAuth, PiUsageR
             "Pi credentials are invalid. Sign in through Pi again.",
         ));
     };
-    if expires <= now_ms() {
+    if expires <= crate::time::now_ms() {
         return Err(unavailable(
             "Pi sign-in expired. Resume or sign in through Pi, then refresh usage.",
         ));

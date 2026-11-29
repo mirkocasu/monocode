@@ -177,7 +177,7 @@ impl Conversation {
             .settings
             .usage_limit
             .as_ref()
-            .is_some_and(|l| l.resume_due(usage::now_ms(), self.busy))
+            .is_some_and(|l| l.resume_due(monocode_core::time::now_ms() as i64, self.busy))
         {
             self.resume_usage(cx);
         }
@@ -350,7 +350,7 @@ impl Conversation {
     }
     pub(super) fn usage_notice(&self, mono: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         let limit = self.settings.usage_limit.as_ref()?;
-        let now = usage::now_ms();
+        let now = monocode_core::time::now_ms() as i64;
         let waiting = limit.waiting(now);
         let armed = limit.resume_at_reset;
         let switching = self.account_switching;
@@ -699,7 +699,7 @@ mod tests {
             assert!(view.settings.usage_limit.is_some());
             assert!(view.follow_ups.state.paused);
             let reported = Limit {
-                resets_at: Some(usage::now_ms() + 3_600_000),
+                resets_at: Some(monocode_core::time::now_ms() as i64 + 3_600_000),
                 resume_at_reset: false,
             };
             view.settings.usage_limit = Some(reported.clone());
@@ -733,7 +733,7 @@ mod tests {
                     view.loaded = true;
                     view.status = "Claude Code reached its usage limit.".into();
                     view.settings.usage_limit = Some(Limit {
-                        resets_at: Some(usage::now_ms() + 3_600_000),
+                        resets_at: Some(monocode_core::time::now_ms() as i64 + 3_600_000),
                         resume_at_reset: false,
                     });
                     view
@@ -796,7 +796,7 @@ mod tests {
 
         // Unknown or elapsed reset times keep a manual Resume control and the
         // same right-aligned actions, as in React's composer variant.
-        for resets_at in [None, Some(usage::now_ms() - 1_000)] {
+        for resets_at in [None, Some(monocode_core::time::now_ms() as i64 - 1_000)] {
             window
                 .update(visual, |v, _, cx| {
                     v.settings.usage_limit.as_mut().unwrap().resets_at = resets_at;
@@ -860,7 +860,8 @@ mod tests {
             .detach();
         });
         view.update(cx, |v, cx| {
-            v.settings.usage_limit.as_mut().unwrap().resets_at = Some(usage::now_ms() - 31_000);
+            v.settings.usage_limit.as_mut().unwrap().resets_at =
+                Some(monocode_core::time::now_ms() as i64 - 31_000);
             v.tick_usage(cx);
             assert!(v.settings.usage_limit.is_some());
             v.settings.usage_limit.as_mut().unwrap().resume_at_reset = true;

@@ -113,11 +113,11 @@ impl UsageFooter {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let confirming = self.confirm_reset.as_ref() == Some(&row.key) && !disabled;
-        let now = usage::now_ms();
+        let now = monocode_core::time::now_ms() as i64;
         let expiry = match row.credit.as_ref().and_then(|c| c.expires_at) {
             None => "Expiry not provided".into(),
             Some(at) if at <= now => "Expires now".into(),
-            Some(at) => format!("Expires in {}", usage::duration(at - now)),
+            Some(at) => format!("Expires in {}", monocode_core::time::duration(at - now)),
         };
         div()
             .id(gpui::SharedString::from(format!(
@@ -326,7 +326,7 @@ mod tests {
                             status: "available".into(),
                             reset_type: "codexRateLimits".into(),
                             granted_at: None,
-                            expires_at: Some(usage::now_ms() + 3_600_000),
+                            expires_at: Some(monocode_core::time::now_ms() as i64 + 3_600_000),
                             title: Some("A bonus reset".into()),
                             description: Some("One Codex usage reset".into()),
                         }],

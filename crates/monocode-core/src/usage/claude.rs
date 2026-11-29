@@ -1,4 +1,4 @@
-use super::{now_ms, parse_claude, FetchError, Snapshot};
+use super::{parse_claude, FetchError, Snapshot};
 use serde_json::Value;
 use std::{io::Read, path::PathBuf, time::Duration};
 
@@ -20,7 +20,7 @@ pub(super) fn fetch_for(profile: &crate::accounts::Profile) -> Result<Snapshot, 
         .or_else(|| oauth["expiresAt"].as_str()?.parse::<i64>().ok());
     // The CLI owns its rotating refresh token. Never refresh or write it here.
     let expired = || expired_error(oauth);
-    if expiry.is_some_and(|at| at <= now_ms()) {
+    if expiry.is_some_and(|at| at <= crate::time::now_ms() as i64) {
         return Err(expired());
     }
     let response = ureq::AgentBuilder::new()

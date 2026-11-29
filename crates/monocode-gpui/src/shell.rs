@@ -1583,7 +1583,7 @@ impl Shell {
         let work = cx.background_executor().spawn(async move {
             let mut settings = Settings {
                 account,
-                revision: response::now_ms() * 1_000_000,
+                revision: monocode_core::time::now_ms() * 1_000_000,
                 model: transfer.target.model.clone(),
                 effort: transfer.target.effort.clone(),
                 model_settings: transfer.target.settings.clone(),

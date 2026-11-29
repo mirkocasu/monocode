@@ -149,7 +149,7 @@ impl Notes {
     fn project_mark(&self, path: &str, side: f32) -> AnyElement {
         crate::project_settings::project_icon(
             &self.appearances.get(path).cloned().unwrap_or_default(),
-            &project_name(path),
+            &monocode_core::files::leaf_name(path),
             side,
         )
     }
@@ -637,7 +637,7 @@ impl Notes {
                         .min_h_0()
                         .overflow_y_scroll()
                         .children(projects.into_iter().enumerate().map(|(ix, path)| {
-                            let name = project_name(&path);
+                            let name = monocode_core::files::leaf_name(&path);
                             div()
                                 .id(("note-project", ix))
                                 .role(Role::Button)
@@ -1160,9 +1160,6 @@ impl gpui::Render for Notes {
     }
 }
 
-fn project_name(path: &str) -> String {
-    monocode_core::files::leaf_name(path)
-}
 fn relative_time(at: i64) -> String {
     let seconds = (monocode_core::time::now_ms() as i64 - at).max(0) / 1000;
     match seconds {
@@ -1170,8 +1167,6 @@ fn relative_time(at: i64) -> String {
         60..3600 => format!("{}m", seconds / 60),
         3600..86400 => format!("{}h", seconds / 3600),
         86400..604800 => format!("{}d", seconds / 86400),
-        _ => chrono::DateTime::from_timestamp_millis(at)
-            .map(|date| date.format("%b %-d").to_string())
-            .unwrap_or_default(),
+        _ => monocode_core::time::date_label(at.max(0) as u64),
     }
 }

@@ -210,8 +210,9 @@ impl UsageFooter {
         let state = &mut self.cache[slot];
         let reset = state.snapshot.as_ref().is_some_and(|s| {
             s.windows.iter().any(|w| {
-                w.resets_at
-                    .is_some_and(|at| at > s.updated_at && at <= usage::now_ms())
+                w.resets_at.is_some_and(|at| {
+                    at > s.updated_at && at <= monocode_core::time::now_ms() as i64
+                })
             })
         });
         let interval = if reset { 300 } else { 900 };
@@ -396,7 +397,7 @@ impl UsageFooter {
                 .into_any_element();
         }
         let state = &self.cache[index(self.kind)];
-        let now = usage::now_ms();
+        let now = monocode_core::time::now_ms() as i64;
         let updated = match &state.snapshot {
             Some(snapshot) if snapshot.updated_at > 0 => {
                 match (now - snapshot.updated_at).max(0) / 60_000 {
@@ -814,7 +815,7 @@ use crate::accounts::ui::bar_color as usage_color;
 impl Render for UsageFooter {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = &self.cache[index(self.kind)];
-        let now = usage::now_ms();
+        let now = monocode_core::time::now_ms() as i64;
         let label = if let Some(snapshot) = &state.snapshot {
             snapshot
                 .windows
@@ -991,7 +992,7 @@ mod tests {
                         minutes: 300,
                         resets_at: None,
                     }],
-                    updated_at: usage::now_ms(),
+                    updated_at: monocode_core::time::now_ms() as i64,
                     ..Default::default()
                 }));
                 w.focus(&footer.trigger, cx);
@@ -1022,7 +1023,7 @@ mod tests {
                         minutes: 300,
                         resets_at: None,
                     }],
-                    updated_at: usage::now_ms(),
+                    updated_at: monocode_core::time::now_ms() as i64,
                     ..Default::default()
                 }));
                 assert!(footer.cache[index(footer.kind)].snapshot.is_none());

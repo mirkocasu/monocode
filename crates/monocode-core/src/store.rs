@@ -542,7 +542,7 @@ impl Store {
             return self.shared_create(provider, cwd);
         }
 
-        let updated_at = crate::response::now_ms();
+        let updated_at = crate::time::now_ms();
         let title = format!(
             "New {} session",
             crate::provider::Kind::parse(provider)
@@ -807,10 +807,7 @@ impl Store {
         if !rows.is_empty() {
             tx.execute(
                 "UPDATE native_sessions SET updated_at=?2 WHERE id=?1",
-                params![
-                    session,
-                    crate::response::now_ms().min(i64::MAX as u64) as i64
-                ],
+                params![session, crate::time::now_ms().min(i64::MAX as u64) as i64],
             )
             .map_err(|e| e.to_string())?;
         }

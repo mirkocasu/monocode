@@ -421,7 +421,7 @@ pub(crate) fn usage_state(
     let Some(limit) = limit else {
         return serde_json::Value::Null;
     };
-    let now = monocode_core::usage::now_ms();
+    let now = monocode_core::time::now_ms() as i64;
     let waiting = limit.waiting(now);
     let supported = !remote && !settings.worktree_removed;
     // Match the desktop notice: automatic controls while waiting, manual
@@ -451,11 +451,11 @@ pub(crate) fn usage_state(
 #[cfg(test)]
 mod usage_tests {
     use super::*;
-    use monocode_core::usage::{self, Limit};
+    use monocode_core::usage::Limit;
 
     #[test]
     fn usage_capabilities_use_actual_reset_and_desktop_wording() {
-        let reset = usage::now_ms() + 7 * 24 * 3_600_000;
+        let reset = monocode_core::time::now_ms() as i64 + 7 * 24 * 3_600_000;
         let limit = Limit {
             resets_at: Some(reset),
             resume_at_reset: false,
@@ -515,7 +515,7 @@ mod usage_tests {
 
     #[test]
     fn automatic_controls_exist_only_while_waiting_even_if_already_armed() {
-        let now = usage::now_ms();
+        let now = monocode_core::time::now_ms() as i64;
         for reset in [None, Some(now - 60_000), Some(now + 60_000)] {
             for armed in [false, true] {
                 let limit = Limit {
@@ -608,7 +608,7 @@ mod usage_tests {
                 executable: "/fixture/binary".into(),
             });
             v.settings.usage_limit = Some(Limit {
-                resets_at: Some(usage::now_ms() + 60_000),
+                resets_at: Some(monocode_core::time::now_ms() as i64 + 60_000),
                 resume_at_reset: false,
             });
             let token = v.mobile_usage_limit(cx)["token"].clone();
@@ -647,7 +647,8 @@ mod usage_tests {
         view.update(cx, |v, cx| {
             let token = v.mobile_usage_limit(cx)["token"].clone();
             v.mobile_resume_usage(&token, Some(false), cx).unwrap();
-            v.settings.usage_limit.as_mut().unwrap().resets_at = Some(usage::now_ms() - 31_000);
+            v.settings.usage_limit.as_mut().unwrap().resets_at =
+                Some(monocode_core::time::now_ms() as i64 - 31_000);
             v.tick_usage(cx);
             assert!(v.settings.usage_limit.is_some()); // disabling cancels the real scheduler
             let token = v.mobile_usage_limit(cx)["token"].clone();
@@ -659,12 +660,13 @@ mod usage_tests {
         assert_eq!(resumed.get(), 1);
         view.update(cx, |v, cx| {
             v.settings.usage_limit = Some(Limit {
-                resets_at: Some(usage::now_ms() + 60_000),
+                resets_at: Some(monocode_core::time::now_ms() as i64 + 60_000),
                 resume_at_reset: false,
             });
             let token = v.mobile_usage_limit(cx)["token"].clone();
             v.mobile_resume_usage(&token, Some(true), cx).unwrap();
-            v.settings.usage_limit.as_mut().unwrap().resets_at = Some(usage::now_ms() - 31_000);
+            v.settings.usage_limit.as_mut().unwrap().resets_at =
+                Some(monocode_core::time::now_ms() as i64 - 31_000);
             v.tick_usage(cx); // the existing desktop clock, without a phone
             assert!(v.settings.usage_limit.is_none());
             v.tick_usage(cx);

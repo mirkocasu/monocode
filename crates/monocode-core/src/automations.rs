@@ -9,10 +9,6 @@ use std::path::Path;
 
 use crate::util::ids::new_id;
 
-fn now_millis() -> i64 {
-    crate::time::now_ms().min(i64::MAX as u64) as i64
-}
-
 fn validate_id(id: &str, kind: &str) -> Result<(), String> {
     if id.is_empty()
         || id.len() > 200
@@ -681,7 +677,7 @@ impl Service {
     }
 
     pub fn upsert(&mut self, automation: AutomationUpsert) -> Result<Automation, String> {
-        let now = now_millis();
+        let now = crate::time::now_ms() as i64;
         validate_upsert(&automation, now)?;
         let triggers = Some(normalize_triggers(&automation));
         let conn = self.lock_conn()?;
@@ -1183,7 +1179,7 @@ impl AutomationUpsert {
             triggers: Some(Vec::new()),
             missed_run_grace_minutes: 720,
             enabled: true,
-            next_run_at: now_millis().saturating_add(365 * 86_400_000),
+            next_run_at: (crate::time::now_ms() as i64).saturating_add(365 * 86_400_000),
         }
     }
     pub fn from_automation(automation: &Automation) -> Self {
@@ -1238,7 +1234,7 @@ impl Service {
         let automation = get(&self.conn, id)?.ok_or("Automation not found.")?;
         let mut draft = AutomationUpsert::from_automation(&automation);
         draft.enabled = enabled;
-        draft.sync_triggers(now_millis());
+        draft.sync_triggers(crate::time::now_ms() as i64);
         self.upsert(draft)
     }
     /// Atomically claims each due occurrence, including skipped occurrences outside
@@ -1469,7 +1465,7 @@ mod tests {
         draft.name = "Review work".into();
         draft.prompt = "Review the change and implement safe fixes.".into();
         draft.triggers = Some(triggers);
-        draft.sync_triggers(now_millis());
+        draft.sync_triggers(crate::time::now_ms() as i64);
         service.upsert(draft).unwrap()
     }
     fn item(number: i64) -> crate::inbox::Item {
@@ -1535,15 +1531,24 @@ mod tests {
         let automation = save(&mut service, vec![trigger]);
         let mut wrong = item(1);
         wrong.project_path = "/another".into();
-        assert!(claim_inbox_events(&mut service, &[wrong], now_millis())
-            .unwrap()
-            .is_empty());
+        assert!(
+            claim_inbox_events(&mut service, &[wrong], crate::time::now_ms() as i64)
+                .unwrap()
+                .is_empty()
+        );
         let mut wrong = item(2);
         wrong.repo = "acme/other".into();
-        assert!(claim_inbox_events(&mut service, &[wrong], now_millis())
-            .unwrap()
-            .is_empty());
-        let claims = claim_inbox_events(&mut service, &[item(3), item(3)], now_millis()).unwrap();
+        assert!(
+            claim_inbox_events(&mut service, &[wrong], crate::time::now_ms() as i64)
+                .unwrap()
+                .is_empty()
+        );
+        let claims = claim_inbox_events(
+            &mut service,
+            &[item(3), item(3)],
+            crate::time::now_ms() as i64,
+        )
+        .unwrap();
         assert_eq!(claims.len(), 1);
         assert_eq!(
             claims[0].run.event_key.as_deref(),
@@ -1557,16 +1562,20 @@ mod tests {
             .contains("Work on this GitHub pull request:"));
         drop(service);
         let mut service = Service::open(&path).unwrap();
-        assert!(claim_inbox_events(&mut service, &[item(3)], now_millis())
-            .unwrap()
-            .is_empty());
+        assert!(
+            claim_inbox_events(&mut service, &[item(3)], crate::time::now_ms() as i64)
+                .unwrap()
+                .is_empty()
+        );
         let mut draft = AutomationUpsert::from_automation(&automation);
         draft.triggers.as_mut().unwrap()[0].actor = "someone".into();
-        draft.sync_triggers(now_millis());
+        draft.sync_triggers(crate::time::now_ms() as i64);
         service.upsert(draft).unwrap();
-        assert!(claim_inbox_events(&mut service, &[item(4)], now_millis())
-            .unwrap()
-            .is_empty());
+        assert!(
+            claim_inbox_events(&mut service, &[item(4)], crate::time::now_ms() as i64)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1579,13 +1588,21 @@ mod tests {
         );
         let mut invalid = item(2);
         invalid.url = "x".repeat(MAX_PROMPT + 10_001);
-        let (claims, retry) =
-            claim_inbox_events_retry(&mut service, &[item(1), invalid], now_millis()).unwrap();
+        let (claims, retry) = claim_inbox_events_retry(
+            &mut service,
+            &[item(1), invalid],
+            crate::time::now_ms() as i64,
+        )
+        .unwrap();
         assert_eq!(claims.len(), 1);
         assert_eq!(retry.len(), 1);
         assert_eq!(retry[0].number, 2);
-        let (claims, retry) =
-            claim_inbox_events_retry(&mut service, &[item(1), item(2)], now_millis()).unwrap();
+        let (claims, retry) = claim_inbox_events_retry(
+            &mut service,
+            &[item(1), item(2)],
+            crate::time::now_ms() as i64,
+        )
+        .unwrap();
         assert_eq!(claims.len(), 1);
         assert!(retry.is_empty());
         assert_eq!(
@@ -1600,7 +1617,7 @@ mod tests {
         let path = directory.path().join("sessions.sqlite");
         let mut service = Service::open(&path).unwrap();
         let automation = save(&mut service, vec![]);
-        let now = now_millis();
+        let now = crate::time::now_ms() as i64;
         let pending = service.run_now(&automation.id, now).unwrap();
         let running = service.run_now(&automation.id, now + 1).unwrap();
         service
@@ -1638,7 +1655,7 @@ mod tests {
         let mut service = Service::open(&directory.path().join("sessions.sqlite")).unwrap();
         let mut healthy = save(&mut service, vec![AutomationTrigger::new("time", "daily")]);
         let mut failing = save(&mut service, vec![AutomationTrigger::new("time", "daily")]);
-        let now = now_millis();
+        let now = crate::time::now_ms() as i64;
         healthy.next_run_at = now - 1;
         failing.next_run_at = now - 1;
         healthy.updated_at = now + 1;

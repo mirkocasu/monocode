@@ -29,12 +29,11 @@ impl SettingsView {
         }
         for session in &self.ctx.archived {
             let id = session.id;
-            let date = chrono::DateTime::from_timestamp_millis(
-                session.updated_at.min(i64::MAX as u64) as i64,
-            )
-            .filter(|_| session.updated_at > 0)
-            .map(|d| d.format("%b %-d").to_string())
-            .unwrap_or_default();
+            let date = if session.updated_at > 0 {
+                monocode_core::time::date_label(session.updated_at)
+            } else {
+                String::new()
+            };
             rows.push(
                 div()
                     .flex()

@@ -163,22 +163,6 @@ pub fn timestamp_ms(value: &str) -> i64 {
         .map(|at| at.timestamp_millis())
         .unwrap_or(0)
 }
-pub fn relative_time(value: &str) -> String {
-    let at = timestamp_ms(value);
-    if at == 0 {
-        return String::new();
-    }
-    let seconds = ((crate::time::now_ms() as i64 - at).max(0)) / 1000;
-    match seconds {
-        0..60 => "now".into(),
-        60..3600 => format!("{}m", seconds / 60),
-        3600..86400 => format!("{}h", seconds / 3600),
-        86400..604800 => format!("{}d", seconds / 86400),
-        _ => chrono::DateTime::from_timestamp_millis(at)
-            .map(|d| d.format("%b %-d").to_string())
-            .unwrap_or_default(),
-    }
-}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Details {

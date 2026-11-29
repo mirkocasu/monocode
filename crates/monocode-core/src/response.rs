@@ -26,7 +26,6 @@ pub struct Note {
     pub source_session: i64,
     pub source_cwd: String,
 }
-pub use crate::time::now_ms;
 pub fn local_clock(epoch_ms: u64) -> String {
     #[cfg(unix)]
     {
