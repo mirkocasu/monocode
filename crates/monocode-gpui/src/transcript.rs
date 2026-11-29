@@ -7,6 +7,7 @@ mod follow_tests;
 pub(crate) mod git_turns;
 mod history;
 pub(crate) use history::{HistoryPager, PreparedHistory};
+pub(crate) use links::existing_or_located;
 mod links;
 mod live_phase;
 mod mascot;

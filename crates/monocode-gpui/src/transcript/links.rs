@@ -3,7 +3,54 @@ use super::*;
 use crate::popover::{Menu, MenuAction, MenuEvent, MenuItem, menu_popover};
 use gpui::{AnyElement, Entity, Point, Subscription};
 use monocode_core::files;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Rows a missing file link is looked up from: the newest few thousand.
+const HINT_ROWS: usize = 4_000;
+/// Mentioned paths kept per lookup, newest first.
+const MAX_HINTS: usize = 256;
+
+/// Absolute paths `rows` mention, newest first: tool arguments, such as a
+/// command's `cd` or a read file, and the agent's and user's own words.
+pub(crate) fn path_hints(rows: &[Row]) -> Vec<PathBuf> {
+    let mut hints = Vec::new();
+    let mut end = rows.len();
+    for at in (0..rows.len()).rev() {
+        if !rows[at].first {
+            continue;
+        }
+        let message = &rows[at..end];
+        end = at;
+        let text: String = message.iter().map(|row| row.text.as_str()).collect();
+        let text = match rows[at].role.as_str() {
+            // The arguments, not the output: a listing names many unrelated folders.
+            "tool" => match serde_json::from_str::<ToolCall>(&text) {
+                Ok(tool) => tool.input,
+                Err(_) => continue,
+            },
+            "assistant" | "user" => text,
+            _ => continue,
+        };
+        hints.extend(files::mentioned_paths(&text).into_iter().rev());
+        if hints.len() >= MAX_HINTS {
+            hints.truncate(MAX_HINTS);
+            break;
+        }
+    }
+    hints
+}
+
+/// `path`, or the file it most likely means when it doesn't exist as written:
+/// agents cite files relative to the folder they `cd`'d into, or by name.
+/// Blocking; call it off the UI thread.
+pub(crate) fn existing_or_located(path: &str, bases: &[PathBuf], rows: &[Row]) -> String {
+    let written = Path::new(path);
+    if files::remote::is_remote(written) || written.exists() {
+        return path.into();
+    }
+    files::locate_link(written, bases, &path_hints(rows))
+        .map_or_else(|| path.into(), |found| found.to_string_lossy().into_owned())
+}
 
 #[derive(Default)]
 pub(super) struct State {
@@ -78,6 +125,10 @@ impl Target {
     }
 }
 impl TranscriptView {
+    /// The rows `existing_or_located` reads, copied for a background lookup.
+    pub(crate) fn link_hint_rows(&self) -> Vec<Row> {
+        self.source[self.source.len().saturating_sub(HINT_ROWS)..].to_vec()
+    }
     pub(super) fn open_link_menu(
         &mut self,
         request: &markdown::LinkMenu,
@@ -145,10 +196,13 @@ impl TranscriptView {
             ("copy-relative-path", Target::File { path, base, .. }) => cx.write_to_clipboard(
                 ClipboardItem::new_string(files::display_path(path, base.as_deref())),
             ),
-            ("open-default" | "reveal", Target::File { path, .. }) => {
+            ("open-default" | "reveal", Target::File { path, base, .. }) => {
                 let path = path.clone();
+                let bases: Vec<PathBuf> = base.iter().map(PathBuf::from).collect();
+                let rows = self.link_hint_rows();
                 let external = action == "open-default";
                 let work = cx.background_executor().spawn(async move {
+                    let path = existing_or_located(&path, &bases, &rows);
                     if external {
                         files::open_path_with_default_app(Path::new(&path))
                     } else {

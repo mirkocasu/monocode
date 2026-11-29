@@ -2033,6 +2033,57 @@ impl Shell {
         })
         .detach();
     }
+    /// Opens `path` in the active session's file pane, at `location`.
+    fn open_path(
+        &mut self,
+        cwd: String,
+        path: String,
+        location: Option<(usize, usize)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_review(crate::review::ReviewTab::File { cwd, path }, window, cx);
+        // Monos render above the session pane tree. Give its file
+        // an independent visible tab using the normal navigation
+        // path, which retains the Mono tab and live conversation.
+        if self.mono_active(cx)
+            && let Some(owner) = self.workspace.active
+            && let Some(pane) = self.independent_file_pane(owner, cx)
+        {
+            self.open_file_pane(pane, window, cx);
+        }
+        if let Some((line, column)) = location
+            && let Some(pane) = self.active_review(cx)
+        {
+            pane.update(cx, |pane, cx| pane.navigate_file(line, column, cx));
+        }
+    }
+    /// The folders a file link was resolved against, the active session's
+    /// before the project's, and the session rows that mention other folders.
+    fn link_context(
+        &self,
+        project: &str,
+        cx: &App,
+    ) -> (Vec<std::path::PathBuf>, Vec<monocode_core::transcript::Row>) {
+        let transcript = self
+            .workspace
+            .active
+            .and_then(|id| self.sessions.get(&id))
+            .map(|session| session.read(cx).transcript.read(cx));
+        let mut bases: Vec<std::path::PathBuf> = transcript
+            .and_then(|transcript| transcript.file_link_base.as_ref())
+            .map(Into::into)
+            .into_iter()
+            .collect();
+        if !bases
+            .iter()
+            .any(|base| base.as_path() == std::path::Path::new(project))
+        {
+            bases.push(project.into());
+        }
+        let rows = transcript.map_or_else(Vec::new, |transcript| transcript.link_hint_rows());
+        (bases, rows)
+    }
     fn active_review(
         &mut self,
         cx: &mut Context<Self>,
@@ -8755,21 +8806,25 @@ impl Shell {
                 cx.listener(|this, event: &crate::file_editor::OpenPath, window, cx| {
                     let cwd = this.git.read(cx).project().to_owned();
                     let (path, location) = crate::file_editor::file_location(&event.0, &cwd);
-                    this.open_review(crate::review::ReviewTab::File { cwd, path }, window, cx);
-                    // Monos render above the session pane tree. Give its file
-                    // an independent visible tab using the normal navigation
-                    // path, which retains the Mono tab and live conversation.
-                    if this.mono_active(cx)
-                        && let Some(owner) = this.workspace.active
-                        && let Some(pane) = this.independent_file_pane(owner, cx)
-                    {
-                        this.open_file_pane(pane, window, cx);
+                    let written = std::path::Path::new(&path);
+                    if monocode_core::files::remote::is_remote(written) || written.exists() {
+                        this.open_path(cwd, path, location, window, cx);
+                        return;
                     }
-                    if let Some((line, column)) = location
-                        && let Some(pane) = this.active_review(cx)
-                    {
-                        pane.update(cx, |pane, cx| pane.navigate_file(line, column, cx));
-                    }
+                    // Agents cite files relative to the folder they moved to,
+                    // or by name. Look for it among the folders the session
+                    // mentioned before opening a missing file.
+                    let (bases, rows) = this.link_context(&cwd, cx);
+                    let work = cx.background_executor().spawn(async move {
+                        crate::transcript::existing_or_located(&path, &bases, &rows)
+                    });
+                    cx.spawn_in(window, async move |this, cx| {
+                        let path = work.await;
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.open_path(cwd, path, location, window, cx)
+                        });
+                    })
+                    .detach();
                 }),
             )
             .on_action(
@@ -12429,6 +12484,74 @@ mod tests {
         settle(cx);
         assert!(editor.read_with(cx, |editor, _| editor.is_visible()));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_file_link_relative_to_another_folder_opens_the_file_it_means(cx: &mut TestAppContext) {
+        let temp = std::env::temp_dir().join(format!("monocode-link-{}", std::process::id()));
+        let repo = temp.join("repo");
+        let file = repo.join("crates/app/src/shell.rs");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+        let (window, _, b) = window(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(cx, |shell, w, cx| shell.open(b, w, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let link = window
+            .update(cx, |shell, w, cx| {
+                // The agent moved into the repository, then cited a path
+                // relative to it, which the session folder doesn't hold.
+                let mut tool = monocode_core::tool::ToolCall::new("t1", "Bash");
+                tool.input = serde_json::json!({
+                    "command": format!("cd {} && cargo test", repo.display())
+                })
+                .to_string();
+                tool.state = monocode_core::tool::ToolState::Completed;
+                let transcript = shell.sessions[&b].read(cx).transcript.clone();
+                let base = transcript.update(cx, |transcript, cx| {
+                    transcript.patch(
+                        0,
+                        vec![monocode_core::transcript::Row {
+                            role: "tool".into(),
+                            text: serde_json::to_string(&tool).unwrap(),
+                            first: true,
+                            sent_at: None,
+                        }],
+                        cx,
+                    );
+                    transcript.file_link_base.clone()
+                });
+                let base = base.unwrap_or_else(|| shell.git.read(cx).project().to_owned());
+                let link = format!("{base}/crates/app/src/shell.rs");
+                assert!(!std::path::Path::new(&link).exists());
+                w.dispatch_action(
+                    Box::new(crate::file_editor::OpenPath(format!("{link}:2"))),
+                    cx,
+                );
+                link
+            })
+            .unwrap();
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.refresh().unwrap();
+        }
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                let editor = shell.reviews[&b].read(cx).active_editor().unwrap();
+                assert_eq!(editor.read(cx).path, file.to_string_lossy());
+                assert_ne!(editor.read(cx).path, link);
+                assert_eq!(
+                    editor.read(cx).input.read(cx).selection_range(),
+                    4..4,
+                    "the line survives the lookup"
+                );
+            })
+            .unwrap();
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[gpui::test]
