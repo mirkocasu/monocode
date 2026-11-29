@@ -18,13 +18,14 @@ const ZOOM_STEP: f32 = 1.25;
 /// A rebuild is picked up once the file has been quiet this long, so a
 /// compiler that is still writing is not shown half-finished.
 const SETTLE: Duration = Duration::from_millis(300);
+const CLOSE_HIDDEN: Duration = Duration::from_secs(60);
 
 /// Metal's largest texture side; a longer raster could never be uploaded.
 const MAX_RASTER_SIDE: f32 = 16384.;
 
 /// Frees page sprites once the window being updated is back in the app:
 /// `drop_image` cannot reach a window while it is drawing or handling input.
-fn release(images: Vec<Arc<RenderImage>>, cx: &mut App) {
+pub(super) fn release(images: Vec<Arc<RenderImage>>, cx: &mut App) {
     if images.is_empty() {
         return;
     }
@@ -59,7 +60,10 @@ struct Raster {
     generation: u64,
 }
 pub(super) struct PdfState {
+    /// Closed while the tab stays hidden; `pages` keeps the layout.
     document: Option<Arc<PdfDocument>>,
+    /// Each page's displayed size in points.
+    pages: Vec<(f32, f32)>,
     /// Counts loaded documents; rasters of an older one are stale but stay
     /// on screen until their page is drawn again.
     generation: u64,
@@ -151,9 +155,9 @@ impl MediaPreview {
         source: Option<Arc<document::TemporaryMedia>>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let local = source.is_none();
         let state = PdfState {
             document: None,
+            pages: Vec::new(),
             generation: 0,
             rasters: HashMap::new(),
             unrenderable: HashSet::new(),
@@ -168,42 +172,63 @@ impl MediaPreview {
         this.modified = modified;
         this._source = source;
         this.pdf_load(cx);
+        this.pdf_shown(true, cx);
+        this
+    }
+    /// A visible local PDF is watched; a hidden one closes its document
+    /// after a while, and reopens it when shown again.
+    pub(super) fn pdf_shown(&mut self, visible: bool, cx: &mut Context<Self>) {
+        let Kind::Pdf(state) = &self.kind else { return };
+        if !visible {
+            self._poll = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(CLOSE_HIDDEN).await;
+                let _ = this.update(cx, |this, _| {
+                    if let Kind::Pdf(state) = &mut this.kind
+                        && !this.visible
+                        && !state.loading
+                    {
+                        state.document = None;
+                    }
+                });
+            }));
+            return;
+        }
+        let reopen = state.document.is_none() && !state.loading && !state.pages.is_empty();
+        self._poll = None;
+        if reopen {
+            self.pdf_load(cx);
+        }
+        if self._source.is_some() {
+            return;
+        }
         // The editor re-reads every two seconds; a local PDF is also watched
         // here, more often, so a LaTeX rebuild shows up almost at once.
-        if local {
-            this._poll = Some(cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(500))
-                        .await;
-                    let Ok(visible) = this.update(cx, |this, _| this.visible) else {
-                        break;
-                    };
-                    if !visible {
-                        continue;
-                    }
-                    let file = PathBuf::from(&path);
-                    let stamp = cx
-                        .background_executor()
-                        .spawn(async move {
-                            std::fs::metadata(file)
-                                .ok()
-                                .map(|meta| (meta.len(), meta.modified().ok()))
-                        })
-                        .await;
-                    let Some((size, modified)) = stamp else {
-                        continue;
-                    };
-                    if this
-                        .update(cx, |this, cx| this.pdf_changed(size, modified, None, cx))
-                        .is_err()
-                    {
-                        break;
-                    }
+        let path = PathBuf::from(&self.path);
+        self._poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let file = path.clone();
+                let stamp = cx
+                    .background_executor()
+                    .spawn(async move {
+                        std::fs::metadata(file)
+                            .ok()
+                            .map(|meta| (meta.len(), meta.modified().ok()))
+                    })
+                    .await;
+                let Some((size, modified)) = stamp else {
+                    continue;
+                };
+                if this
+                    .update(cx, |this, cx| this.pdf_changed(size, modified, None, cx))
+                    .is_err()
+                {
+                    break;
                 }
-            }));
-        }
-        this
+            }
+        }));
     }
     /// Reloads the document when its size or modification time moved and
     /// the writer has gone quiet; the previous pages stay up meanwhile.
@@ -254,6 +279,7 @@ impl MediaPreview {
                 state.loading = false;
                 match document {
                     Some(document) => {
+                        state.pages = document.pages().to_vec();
                         state.document = Some(document);
                         state.generation += 1;
                         state.unrenderable.clear();
@@ -276,9 +302,7 @@ impl MediaPreview {
         }
     }
     fn pdf_sizes(&self) -> &[(f32, f32)] {
-        self.pdf_state()
-            .and_then(|state| state.document.as_deref())
-            .map_or(&[][..], |document| document.pages())
+        self.pdf_state().map_or(&[][..], |state| &state.pages)
     }
     fn pdf_view(&self) -> (f32, f32) {
         self.bounds.get().map_or((800., 600.), |b| {
@@ -501,7 +525,10 @@ impl MediaPreview {
     }
     pub(super) fn pdf_pages(&self) -> Option<String> {
         let state = self.pdf_state()?;
-        let pages = state.document.as_ref()?.pages().len();
+        let pages = state.pages.len();
+        if pages == 0 {
+            return None;
+        }
         Some(format!("Page {} of {pages}", state.page.clamp(1, pages)))
     }
     pub(super) fn pdf_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -794,6 +821,71 @@ mod tests {
                 assert!(m.pdf_state().unwrap().rasters.contains_key(&0))
             })
             .unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn a_hidden_pdf_stops_watching_and_closes_its_document(cx: &mut TestAppContext) {
+        let path =
+            std::env::temp_dir().join(format!("monocode-pdf-hidden-{}.pdf", std::process::id()));
+        std::fs::write(&path, pdf::tests::sample(100, 0)).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(60);
+        let size = std::fs::metadata(&path).unwrap().len();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    MediaPreview::pdf(
+                        path.to_string_lossy().into_owned(),
+                        size,
+                        Some(old),
+                        None,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        let state = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |m, _, _| {
+                    let state = m.pdf_state().unwrap();
+                    (state.document.is_some(), state.pages.len(), m.size)
+                })
+                .unwrap()
+        };
+        assert_eq!(state(cx), (true, 1, size));
+        window
+            .update(cx, |m, _, cx| m.set_visible(false, cx))
+            .unwrap();
+        // A rebuild while hidden is not picked up until the tab is shown.
+        std::fs::write(&path, pdf::tests::sample(200, 0)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old + Duration::from_secs(1))
+            .unwrap();
+        let rebuilt = std::fs::metadata(&path).unwrap().len();
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        assert_eq!(state(cx), (true, 1, size));
+        cx.executor().advance_clock(CLOSE_HIDDEN);
+        cx.run_until_parked();
+        assert_eq!(
+            state(cx),
+            (false, 1, size),
+            "the layout outlives the document"
+        );
+        window
+            .update(cx, |m, _, cx| m.set_visible(true, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(state(cx).0);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(state(cx), (true, 1, rebuilt));
         std::fs::remove_file(path).unwrap();
     }
 

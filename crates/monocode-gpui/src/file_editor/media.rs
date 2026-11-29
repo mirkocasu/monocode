@@ -6,7 +6,7 @@ use super::*;
 use crate::popover::{Anchor, AnchorSlot, Menu, MenuAction, MenuEvent, menu_popover};
 use gpui::{
     Bounds, ClipboardEntry, ClipboardItem, ExternalPaths, ImageSource, MouseButton, Point,
-    RenderImage, ScrollHandle, ScrollWheelEvent, canvas, fill, point, size,
+    RenderImage, ScrollHandle, ScrollWheelEvent, canvas, point, size,
 };
 
 #[path = "pdf.rs"]
@@ -88,6 +88,36 @@ fn native_tiff(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
     Ok((tiff, width, height))
 }
 
+/// The checkerboard behind images is this sprite repeated, rather than one
+/// quad per square.
+const CHECKER: f32 = 256.;
+const CHECKER_SQUARE: f32 = 8.;
+/// Alternate squares of #808080 at 10% opacity, premultiplied BGRA.
+fn checkerboard(device_scale: f32) -> Arc<RenderImage> {
+    let side = (CHECKER * device_scale).round().max(1.) as u32;
+    let square = CHECKER_SQUARE * device_scale;
+    let mut pixels = vec![0u8; (side * side * 4) as usize];
+    for (at, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (at as u32 % side, at as u32 / side);
+        if ((x as f32 / square) as u32 + (y as f32 / square) as u32).is_multiple_of(2) {
+            *pixel = [0x0d, 0x0d, 0x0d, 0x1a];
+        }
+    }
+    let frame = ::image::RgbaImage::from_raw(side, side, pixels).expect("a square of pixels");
+    Arc::new(RenderImage::new(vec![::image::Frame::new(frame)]))
+}
+fn checker_tiles(viewport: Bounds<gpui::Pixels>) -> impl Iterator<Item = Bounds<gpui::Pixels>> {
+    let rows = (viewport.size.height.as_f32() / CHECKER).ceil() as usize;
+    let columns = (viewport.size.width.as_f32() / CHECKER).ceil() as usize;
+    (0..rows * columns).map(move |at| {
+        let origin = point(
+            px((at % columns) as f32 * CHECKER),
+            px((at / columns) as f32 * CHECKER),
+        );
+        Bounds::new(viewport.origin + origin, size(px(CHECKER), px(CHECKER)))
+    })
+}
+
 pub(super) enum MediaEvent {
     Retry,
     /// Revealing the file failed.
@@ -121,6 +151,8 @@ enum Kind {
         decode: u64,
         copied: bool,
         menu: Option<(Point<gpui::Pixels>, Entity<Menu>, Subscription)>,
+        /// The checkerboard behind the image, at the scale it was drawn for.
+        checker: Option<(f32, Arc<RenderImage>)>,
     },
     Video {
         #[cfg(target_os = "macos")]
@@ -150,10 +182,12 @@ fn file_size(bytes: u64) -> String {
 impl MediaPreview {
     fn new(path: String, kind: Kind, size: u64, format: String, cx: &mut Context<Self>) -> Self {
         cx.on_release(|this, cx| {
-            if let Kind::Image { decoded, .. } = &mut this.kind
-                && let Some(decoded) = decoded.take()
+            if let Kind::Image {
+                decoded, checker, ..
+            } = &mut this.kind
             {
-                cx.drop_image(decoded, None);
+                let sprites = decoded.take().into_iter();
+                pdf_view::release(sprites.chain(checker.take().map(|c| c.1)).collect(), cx);
             }
             this.pdf_release(cx);
         })
@@ -183,6 +217,7 @@ impl MediaPreview {
             decode: 0,
             copied: false,
             menu: None,
+            checker: None,
         };
         let mut this = Self::new(path, kind, file.size, String::new(), cx);
         this.replace_image(file, cx);
@@ -322,9 +357,13 @@ impl MediaPreview {
             // only held for a visible reader.
             cx.notify();
         }
+        let changed = self.visible != visible;
         self.visible = visible;
         if !visible {
             self.pdf_release(cx);
+        }
+        if changed {
+            self.pdf_shown(visible, cx);
         }
         #[cfg(target_os = "macos")]
         if !visible && let Kind::Video { player, .. } = &self.kind {
@@ -464,7 +503,26 @@ impl MediaPreview {
     }
 }
 impl MediaPreview {
-    fn image_body(&self, decoded: Option<Arc<RenderImage>>, cx: &mut Context<Self>) -> AnyElement {
+    fn image_body(
+        &mut self,
+        decoded: Option<Arc<RenderImage>>,
+        device_scale: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let checker = match &mut self.kind {
+            Kind::Image {
+                checker: Some((scale, sprite)),
+                ..
+            } if *scale == device_scale => sprite.clone(),
+            Kind::Image { checker, .. } => {
+                let sprite = checkerboard(device_scale);
+                if let Some((_, old)) = checker.replace((device_scale, sprite.clone())) {
+                    pdf_view::release(vec![old], cx);
+                }
+                sprite
+            }
+            _ => return div().into_any_element(),
+        };
         let source = match decoded {
             Some(decoded) => ImageSource::Render(decoded),
             None => ImageSource::Custom(Arc::new(|_, _| None)),
@@ -503,23 +561,15 @@ impl MediaPreview {
                             bounds.set(Some(b));
                             crate::frame::after_paint(&entity, w, |_, cx| cx.notify());
                         }
-                        let tile = 8.;
-                        for row in 0..(b.size.height.as_f32() / tile).ceil() as usize {
-                            for col in 0..(b.size.width.as_f32() / tile).ceil() as usize {
-                                if (row + col) % 2 == 0 {
-                                    w.paint_quad(fill(
-                                        Bounds::new(
-                                            b.origin
-                                                + point(
-                                                    px(col as f32 * tile),
-                                                    px(row as f32 * tile),
-                                                ),
-                                            size(px(tile), px(tile)),
-                                        ),
-                                        gpui::rgba(0x8080801a),
-                                    ));
-                                }
-                            }
+                        for tile in checker_tiles(b) {
+                            let _ = w.paint_image(
+                                tile,
+                                tile,
+                                Default::default(),
+                                checker.clone(),
+                                0,
+                                false,
+                            );
                         }
                     },
                 )
@@ -642,7 +692,7 @@ impl gpui::Render for MediaPreview {
         let body = match &self.kind {
             Kind::Image { decoded, .. } => {
                 let decoded = decoded.clone();
-                self.image_body(decoded, cx)
+                self.image_body(decoded, window.scale_factor(), cx)
             }
             _ if self.failed => self.failed_body(cx),
             Kind::Pdf(_) => self.pdf_body(window, cx),
@@ -758,6 +808,25 @@ mod tests {
             size,
             format: "png",
         }
+    }
+    #[test]
+    fn the_checkerboard_is_a_few_sprites_of_alternating_squares() {
+        let viewport = Bounds::new(point(px(10.), px(20.)), size(px(1600.), px(1000.)));
+        let tiles: Vec<_> = checker_tiles(viewport).collect();
+        assert_eq!(
+            tiles.len(),
+            7 * 4,
+            "one sprite per 256 px instead of 12,500 quads"
+        );
+        assert_eq!(tiles[0].origin, viewport.origin);
+        assert_eq!(tiles[8].origin, point(px(10. + 256.), px(20. + 256.)));
+        let sprite = checkerboard(2.);
+        let frame = sprite.as_bytes(0).unwrap();
+        let pixel = |x: usize, y: usize| &frame[(y * 512 + x) * 4..][..4];
+        assert_eq!(pixel(0, 0), [0x0d, 0x0d, 0x0d, 0x1a]);
+        assert_eq!(pixel(16, 0), [0, 0, 0, 0]);
+        assert_eq!(pixel(16, 16), [0x0d, 0x0d, 0x0d, 0x1a]);
+        assert_eq!(pixel(511, 511), [0x0d, 0x0d, 0x0d, 0x1a]);
     }
     #[cfg(target_os = "macos")]
     #[test]
