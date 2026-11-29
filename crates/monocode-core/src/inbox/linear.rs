@@ -660,7 +660,7 @@ fn write_token(app: &Path, token: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    write_secret_file(&path, token)
+    crate::util::fsx::write_private(&path, token.as_bytes()).map_err(|error| error.to_string())
 }
 
 fn delete_token(app: &Path) -> Result<(), String> {
@@ -672,24 +672,26 @@ fn delete_token(app: &Path) -> Result<(), String> {
     }
 }
 
-fn write_secret_file(path: &std::path::Path, token: &str) -> Result<(), String> {
+#[cfg(test)]
+mod tests {
+    use super::*;
+
     #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|error| error.to_string())?;
-        file.write_all(token.as_bytes())
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, token).map_err(|error| error.to_string())
+    #[test]
+    fn reconnecting_makes_an_old_readable_token_file_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let app = tempfile::tempdir().unwrap();
+        let path = token_path(app.path()).unwrap();
+        fs::write(&path, "old-token").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_token(app.path(), "new-token").unwrap();
+        assert_eq!(
+            read_token(app.path()).unwrap().as_deref(),
+            Some("new-token")
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }

@@ -8,7 +8,7 @@ pub mod ssh_askpass;
 use ssh::{Job, Tunnel, Tunnels};
 pub use ssh::{JobView, Prompt, SshTarget};
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -164,26 +164,8 @@ fn read(path: &Path) -> Result<Vec<StoredMachine>, String> {
 fn write(path: &Path, machines: &[StoredMachine]) -> Result<(), String> {
     let parent = path.parent().ok_or("Missing connection directory")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let temporary = parent.join(format!("remote-machines-{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| -> Result<(), String> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary).map_err(|e| e.to_string())?;
-        file.write_all(&serde_json::to_vec(machines).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
-        std::fs::rename(&temporary, path).map_err(|e| e.to_string())?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(temporary);
-    }
-    result
+    let bytes = serde_json::to_vec(machines).map_err(|e| e.to_string())?;
+    crate::util::fsx::write_private(path, &bytes).map_err(|e| e.to_string())
 }
 
 /// Hosts split large session syncs into pieces below this cap
@@ -676,6 +658,7 @@ impl Connections {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     struct ReceivedRequest {
         headers: String,
         payload: Value,

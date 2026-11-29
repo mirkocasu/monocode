@@ -103,13 +103,9 @@ impl State {
                 }
                 if !target.exists() {
                     std::fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
-                    let temporary = parent.join(format!(".copy-{}", crate::mono::new_id()));
-                    if let Err(error) = std::fs::copy(&*source, &temporary)
-                        .and_then(|_| std::fs::rename(&temporary, &target))
-                    {
-                        let _ = std::fs::remove_file(&temporary);
-                        return Err(format!("Could not retain {}: {error}", source.display()));
-                    }
+                    crate::util::fsx::copy_atomic(source, &target).map_err(|error| {
+                        format!("Could not retain {}: {error}", source.display())
+                    })?;
                 }
                 *source = target;
             }

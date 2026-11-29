@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use crate::files::remote as remote_workspace;
 use crate::util::env::{self, expand_home};
@@ -379,12 +379,8 @@ pub fn pr_create(
     if title.is_empty() {
         return Err("Pull request title cannot be empty".into());
     }
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let body_path = std::env::temp_dir().join(format!("monocode-pr-{stamp}.md"));
-    std::fs::write(&body_path, body.trim()).map_err(|e| e.to_string())?;
+    let body_path = crate::util::fsx::private_temp("monocode-pr.md", body.trim().as_bytes())
+        .map_err(|e| e.to_string())?;
     let result = gh_run(
         &root,
         &[
@@ -400,7 +396,7 @@ pub fn pr_create(
             head.trim(),
         ],
     );
-    let _ = std::fs::remove_file(&body_path);
+    drop(body_path);
     result.and_then(|output| {
         output
             .lines()

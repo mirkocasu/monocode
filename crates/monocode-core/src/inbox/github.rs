@@ -1,9 +1,6 @@
 //! GitHub Inbox models and parsers shared with the original implementation.
 use serde::{Deserialize, Serialize};
-use std::{
-    path::Path,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::path::Path;
 const MAX_PR_DIFF_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -560,16 +557,9 @@ fn with_temp_markdown(
     body: &str,
     run: impl FnOnce(&str) -> Result<String, String>,
 ) -> Result<String, String> {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let path = std::env::temp_dir().join(format!("monocode-comment-{stamp}.md"));
-    std::fs::write(&path, body).map_err(|error| error.to_string())?;
-    let path_str = path.to_string_lossy().into_owned();
-    let result = run(&path_str);
-    let _ = std::fs::remove_file(&path);
-    result
+    let path = crate::util::fsx::private_temp("monocode-comment.md", body.as_bytes())
+        .map_err(|error| error.to_string())?;
+    run(&path.to_string_lossy())
 }
 
 fn valid_github_node_id(id: &str) -> bool {

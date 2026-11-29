@@ -6,7 +6,7 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -635,25 +635,8 @@ fn write_once(dir: &Path, contents: &str) -> Result<PathBuf, String> {
         return Ok(path);
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or_default();
-    let temp = dir.join(format!(".{}-{stamp}.tmp", std::process::id()));
     // The copy can hold whatever the user keeps in config.json: owner-only.
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options
-        .open(&temp)
-        .and_then(|mut file| file.write_all(contents.as_bytes()))
-        .map_err(|e| format!("{}: {e}", temp.display()))?;
-    if let Err(error) = std::fs::rename(&temp, &path) {
-        let _ = std::fs::remove_file(&temp);
+    if let Err(error) = crate::util::fsx::write_private(&path, contents.as_bytes()) {
         // Another spawn wrote the same content first.
         if !path.is_file() {
             return Err(format!("{}: {error}", path.display()));

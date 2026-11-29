@@ -546,13 +546,8 @@ impl MobileHost {
     fn save(&self, config: &Config) -> Result<(), String> {
         let parent = self.path.parent().ok_or("Invalid mobile settings path")?;
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        let temporary = parent.join(format!(".mobile-access-{}.json", uuid::Uuid::new_v4()));
-        std::fs::write(
-            &temporary,
-            serde_json::to_vec(config).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
-        std::fs::rename(&temporary, &self.path).map_err(|e| e.to_string())
+        let bytes = serde_json::to_vec(config).map_err(|e| e.to_string())?;
+        crate::util::fsx::write_private(&self.path, &bytes).map_err(|e| e.to_string())
     }
 
     /// The desktop's long-lived identity, kept in the OS keyring under the same
@@ -948,6 +943,20 @@ mod tests {
     #[test]
     fn pending_start_does_not_listen_after_shutdown() {
         check_pending_start_stays_stopped(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paired_phones_are_saved_readable_only_by_the_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let (host, _events, join, phone) = fixture();
+        let key = join.fingerprint().unwrap();
+        let params = json!({"certificate":phone.certificate,"proof":phone.proof(&key).unwrap(),"name":"iPhone"});
+        let mut inner = host.inner.lock().unwrap();
+        host.enroll(&mut inner, &key, &params).unwrap();
+        let mode = std::fs::metadata(&host.path).unwrap().permissions().mode() & 0o777;
+        std::fs::remove_dir_all(host.path.parent().unwrap()).unwrap();
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

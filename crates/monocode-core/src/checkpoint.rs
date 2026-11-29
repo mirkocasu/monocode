@@ -6,7 +6,6 @@
 //! without inferring which process owns individual lines. Synchronous: callers
 //! run these on a background executor.
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1271,18 +1270,8 @@ fn write_review(dir: &Path, review: &TurnReview) -> Result<(), String> {
 fn write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
     let parent = path.parent().ok_or("Invalid checkpoint metadata path")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-    file.write_all(&serde_json::to_vec(value).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())?;
-    drop(file);
-    std::fs::rename(tmp, path).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    std::fs::File::open(parent)
-        .and_then(|dir| dir.sync_all())
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    crate::util::fsx::write_private(path, &bytes).map_err(|e| e.to_string())
 }
 
 fn unique_id() -> String {

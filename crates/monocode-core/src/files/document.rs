@@ -364,47 +364,19 @@ pub fn save_document(path: &Path, document: &TextDocument, text: &str) -> Result
     if !matches_disk(&destination, &document.disk)? {
         return Err("The file changed on disk. Reload it before saving your edits.".into());
     }
-    let parent = destination.parent().ok_or("File has no parent directory")?;
-    let name = destination
-        .file_name()
-        .ok_or("Invalid file name")?
-        .to_string_lossy();
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let temporary = parent.join(format!(
-        ".{name}.monocode-{}-{stamp}.tmp",
-        std::process::id()
-    ));
     let bytes = document.encode(text);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .map_err(|e| e.to_string())?;
-    let result = (|| {
-        file.write_all(&bytes).map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
-        let permissions = std::fs::metadata(&destination)
-            .map_err(|e| e.to_string())?
-            .permissions();
-        std::fs::set_permissions(&temporary, permissions).map_err(|e| e.to_string())?;
-        // Check again after writing, so an edit during the save is also caught.
-        if !matches_disk(&destination, &document.disk)? {
-            return Err("The file changed on disk. Reload it before saving your edits.".into());
-        }
-        drop(file);
-        std::fs::rename(&temporary, &destination).map_err(|e| e.to_string())?;
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-        Ok(bytes)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+    let mut staged = crate::util::fsx::Staged::beside(&destination).map_err(|e| e.to_string())?;
+    staged.file().write_all(&bytes).map_err(|e| e.to_string())?;
+    let permissions = std::fs::metadata(&destination)
+        .map_err(|e| e.to_string())?
+        .permissions();
+    std::fs::set_permissions(staged.path(), permissions).map_err(|e| e.to_string())?;
+    // Check again after writing, so an edit during the save is also caught.
+    if !matches_disk(&destination, &document.disk)? {
+        return Err("The file changed on disk. Reload it before saving your edits.".into());
     }
-    result
+    staged.commit().map_err(|e| e.to_string())?;
+    Ok(bytes)
 }
 
 fn matches_disk(path: &Path, expected: &[u8]) -> Result<bool, String> {
