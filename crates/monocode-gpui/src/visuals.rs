@@ -1,9 +1,9 @@
 //! Session visuals are a bounded native component tree, with no browser surface.
 use crate::theme::{accent_color, content};
 use gpui::{
-    AnyElement, Bounds, Context, Div, EventEmitter, FontWeight, Hsla, IntoElement, MouseButton,
-    PathBuilder, Pixels, Point, Render, Role, SharedString, Stateful, Window, canvas, div, fill,
-    point, prelude::*, px, relative, size,
+    AnyElement, App, Bounds, Context, Div, Entity, EventEmitter, FontWeight, Hsla, IntoElement,
+    MouseButton, MouseMoveEvent, PathBuilder, Pixels, Point, Render, Role, SharedString, Stateful,
+    Window, canvas, div, fill, point, prelude::*, px, relative, size,
 };
 use monocode_core::visual::{
     Camera, Node, SceneObject, Shape, TextSize, ThemeColor, VisualDocument, VisualRuntime,
@@ -37,8 +37,6 @@ pub(crate) struct VisualView {
     active: HashSet<String>,
     revision: u64,
     scene_cache: HashMap<String, Rc<RefCell<Option<SceneCache>>>>,
-    /// Placed in an answer's prose: no title bar, its caption underneath.
-    inline: Option<String>,
     /// When the visual first appeared, for its charts' entrances.
     motion: dither::Motion,
 }
@@ -177,18 +175,10 @@ impl VisualView {
             active: HashSet::new(),
             revision: 0,
             scene_cache: HashMap::new(),
-            inline: None,
             motion: dither::Motion(std::time::Instant::now()),
         };
         this.initialize();
         this
-    }
-    /// Draws the visual inside an answer, captioned, or back in its own row.
-    pub(crate) fn set_inline(&mut self, caption: Option<String>, cx: &mut Context<Self>) {
-        if self.inline != caption {
-            self.inline = caption;
-            self.changed(cx);
-        }
     }
     fn initialize(&mut self) {
         self.revision = self.revision.wrapping_add(1);
@@ -255,6 +245,29 @@ impl VisualView {
             }
         }
         self.changed(cx);
+    }
+    fn pointer_moved(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !event.dragging() {
+            self.release_pointer();
+            return;
+        }
+        if self.slider_drag.is_some() {
+            self.slide(event.position.x, cx);
+            cx.stop_propagation();
+        }
+        if let Some((key, last)) = &mut self.scene_drag {
+            let delta = event.position - *last;
+            *last = event.position;
+            let orbit = self.orbits.entry(key.clone()).or_default();
+            orbit.yaw += delta.x.as_f32() * 0.01;
+            orbit.pitch = (orbit.pitch + delta.y.as_f32() * 0.01).clamp(-1.45, 1.45);
+            cx.notify();
+            cx.stop_propagation();
+        }
+    }
+    fn release_pointer(&mut self) {
+        self.slider_drag = None;
+        self.scene_drag = None;
     }
     fn slide(&mut self, x: Pixels, cx: &mut Context<Self>) {
         let Some(drag) = &self.slider_drag else {
@@ -1050,7 +1063,6 @@ impl VisualView {
 
 impl Render for VisualView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = self.document.title.clone();
         let tree = self.tree.clone();
         let width = self.width.clone();
         let entity = cx.entity().downgrade();
@@ -1064,14 +1076,6 @@ impl Render for VisualView {
         self.tracks.retain(|key, _| self.active.contains(key));
         self.orbits.retain(|key, _| self.active.contains(key));
         self.scene_cache.retain(|key, _| self.active.contains(key));
-        let inline = self.inline.clone();
-        // A visual in its own row is titled; placed in prose, it is captioned.
-        let header = inline.is_none().then(|| {
-            div()
-                .min_w_0()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title)
-        });
         div()
             .id("native-session-visual")
             .debug_selector(|| "native-session-visual".into())
@@ -1086,11 +1090,11 @@ impl Render for VisualView {
             .text_color(content(1.))
             .child(
                 canvas(
-                    move |bounds, _, cx| {
+                    move |bounds, window, _| {
                         let old = (width.get() / 180.).floor();
                         width.set(bounds.size.width.as_f32());
                         if old != (width.get() / 180.).floor() {
-                            let _ = entity.update(cx, |this, cx| this.changed(cx));
+                            crate::frame::after_paint(&entity, window, |this, cx| this.changed(cx));
                         }
                     },
                     |_, _, _, _| {},
@@ -1099,7 +1103,6 @@ impl Render for VisualView {
                 .w_full()
                 .h(px(1.)),
             )
-            .children(header)
             .children(self.error.iter().map(|error| {
                 div()
                     .px_3()
@@ -1120,47 +1123,65 @@ impl Render for VisualView {
                     .flex_shrink_0()
                     .child(body),
             )
-            .children(inline.as_ref().filter(|c| !c.is_empty()).map(|caption| {
-                div()
-                    .text_size(px(12.))
-                    .text_color(content(0.5))
-                    .child(caption.clone())
-            }))
-            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
-                if !event.dragging() {
-                    this.slider_drag = None;
-                    this.scene_drag = None;
-                    return;
-                }
-                if this.slider_drag.is_some() {
-                    this.slide(event.position.x, cx);
-                    cx.stop_propagation();
-                }
-                if let Some((key, last)) = &mut this.scene_drag {
-                    let delta = event.position - *last;
-                    *last = event.position;
-                    let orbit = this.orbits.entry(key.clone()).or_default();
-                    orbit.yaw += delta.x.as_f32() * 0.01;
-                    orbit.pitch = (orbit.pitch + delta.y.as_f32() * 0.01).clamp(-1.45, 1.45);
-                    cx.notify();
-                    cx.stop_propagation();
-                }
-            }))
+            .on_mouse_move(cx.listener(|this, event, _, cx| this.pointer_moved(event, cx)))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| {
-                    this.slider_drag = None;
-                    this.scene_drag = None;
-                }),
+                cx.listener(|this, _, _, _| this.release_pointer()),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| {
-                    this.slider_drag = None;
-                    this.scene_drag = None;
-                }),
+                cx.listener(|this, _, _, _| this.release_pointer()),
             )
     }
+}
+
+/// A visual in its own row, titled above.
+pub(crate) fn titled(view: Entity<VisualView>, cx: &App) -> AnyElement {
+    let title = view.read(cx).document.title.clone();
+    framed(&view)
+        .child(
+            div()
+                .min_w_0()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .child(view)
+        .into_any_element()
+}
+
+/// A visual placed in an answer's prose, captioned underneath. One view can
+/// be placed several times, so the caption belongs to the placement.
+pub(crate) fn captioned(view: Entity<VisualView>, caption: &str) -> AnyElement {
+    framed(&view)
+        .child(view)
+        .when(!caption.is_empty(), |d| {
+            d.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(content(0.5))
+                    .child(caption.to_owned()),
+            )
+        })
+        .into_any_element()
+}
+
+/// The column a host draws a visual in with its title or caption. A drag
+/// that leaves the visual for either keeps following the pointer, as it
+/// does over the visual itself.
+fn framed(view: &Entity<VisualView>) -> Div {
+    let view = view.downgrade();
+    div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .text_size(px(13.))
+        .text_color(content(1.))
+        .on_mouse_move(move |event, _, cx| {
+            let _ = view.update(cx, |this, cx| this.pointer_moved(event, cx));
+        })
 }
 
 fn node_at<'a>(mut node: &'a Node, key: &str) -> Option<&'a Node> {

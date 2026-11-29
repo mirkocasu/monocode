@@ -80,12 +80,11 @@ impl TranscriptView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let view = self.visual_view(message, document, cx);
-        view.update(cx, |view, cx| view.set_inline(None, cx));
         div()
             .w_full()
             .min_w_0()
             .py_3()
-            .child(view)
+            .child(crate::visuals::titled(view, cx))
             .into_any_element()
     }
 
@@ -146,13 +145,11 @@ impl TranscriptView {
                 .into_any_element();
         };
         let view = self.visual_view(message, document, cx);
-        let caption = caption.to_owned();
-        view.update(cx, |view, cx| view.set_inline(Some(caption), cx));
         div()
             .w_full()
             .min_w_0()
             .py_2()
-            .child(view)
+            .child(crate::visuals::captioned(view, caption))
             .into_any_element()
     }
 
@@ -224,6 +221,50 @@ mod tests {
                 1
             );
         });
+    }
+
+    #[gpui::test]
+    fn placing_one_visual_twice_with_two_captions_leaves_it_unchanged(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        let doc = document("plot-1");
+        let mut visual = monocode_core::transcript::Transcript::default();
+        visual.begin("visual");
+        visual.append(&serde_json::to_string(&doc).unwrap());
+        let mut rows = vec![row("user", "Compare the runs".into())];
+        rows.extend(visual.rows);
+        rows.push(row(
+            "assistant",
+            "![Before](visual:plot-1)\n\nThen:\n\n![After](visual:plot-1)".into(),
+        ));
+        view.update(cx, |view, cx| view.patch(0, rows, cx));
+        // What rendering both placements does to the shared view, frame by frame.
+        let render_both = |cx: &mut TestAppContext| {
+            view.update(cx, |view, cx| {
+                let _ = view.placed_visual("plot-1", "Before", cx);
+                let _ = view.placed_visual("plot-1", "After", cx);
+            });
+            cx.run_until_parked();
+        };
+        render_both(cx);
+        let shared = view.read_with(cx, |view, _| {
+            assert_eq!(view.visuals.len(), 1);
+            view.visuals.values().next().unwrap().view.clone()
+        });
+        let changes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let _subscription = cx.update(|cx| {
+            let changes = changes.clone();
+            cx.subscribe(&shared, move |_, _: &VisualChanged, _| {
+                changes.set(changes.get() + 1)
+            })
+        });
+        for _ in 0..3 {
+            render_both(cx);
+        }
+        assert_eq!(
+            changes.get(),
+            0,
+            "each frame would remeasure the transcript and ask for the next one"
+        );
     }
 
     #[gpui::test]
