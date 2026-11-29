@@ -8,7 +8,7 @@ pub mod ssh_askpass;
 use ssh::{Job, Tunnel, Tunnels};
 pub use ssh::{JobView, Prompt, SshTarget};
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -95,46 +95,6 @@ pub fn default_connections() -> Result<Arc<Connections>, String> {
         .ok_or_else(|| "Remote connections are unavailable".into())
 }
 
-pub const REMOTE_PATH_PREFIX: &str = "remote://";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RemotePath {
-    pub environment_id: String,
-    pub host_path: String,
-}
-
-/// Qualifies a host path without losing Windows drive letters or UNC roots.
-pub fn remote_path(environment_id: &str, host_path: &str) -> String {
-    let path = host_path.replace('\\', "/");
-    let path = if path.starts_with("//") {
-        &path[1..]
-    } else {
-        path.trim_start_matches('/')
-    };
-    format!("{REMOTE_PATH_PREFIX}{environment_id}/{path}")
-}
-
-pub fn parse_remote_path(path: &str) -> Option<RemotePath> {
-    let path = path.strip_prefix(REMOTE_PATH_PREFIX)?.replace('\\', "/");
-    let (environment_id, host_path) = path.split_once('/')?;
-    if environment_id.is_empty() {
-        return None;
-    }
-    let bytes = host_path.as_bytes();
-    let drive = bytes.len() >= 2
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes.len() == 2 || bytes[2] == b'/');
-    Some(RemotePath {
-        environment_id: environment_id.into(),
-        host_path: if drive {
-            host_path.into()
-        } else {
-            format!("/{host_path}")
-        },
-    })
-}
-
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredMachine {
@@ -204,26 +164,8 @@ fn read(path: &Path) -> Result<Vec<StoredMachine>, String> {
 fn write(path: &Path, machines: &[StoredMachine]) -> Result<(), String> {
     let parent = path.parent().ok_or("Missing connection directory")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let temporary = parent.join(format!("remote-machines-{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| -> Result<(), String> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary).map_err(|e| e.to_string())?;
-        file.write_all(&serde_json::to_vec(machines).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
-        std::fs::rename(&temporary, path).map_err(|e| e.to_string())?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(temporary);
-    }
-    result
+    let bytes = serde_json::to_vec(machines).map_err(|e| e.to_string())?;
+    crate::util::fsx::write_private(path, &bytes).map_err(|e| e.to_string())
 }
 
 /// Hosts split large session syncs into pieces below this cap
@@ -716,6 +658,7 @@ impl Connections {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     struct ReceivedRequest {
         headers: String,
         payload: Value,
@@ -882,37 +825,6 @@ mod tests {
             std::fs::read_to_string(connections.store_path()).unwrap(),
             "invalid"
         );
-    }
-
-    #[test]
-    fn remote_paths_round_trip_unix_drives_and_unc_roots() {
-        for (host, normalized, qualified) in [
-            (
-                "/home/user/repo",
-                "/home/user/repo",
-                "remote://env/home/user/repo",
-            ),
-            (
-                r"C:\Users\Nick\repo",
-                "C:/Users/Nick/repo",
-                "remote://env/C:/Users/Nick/repo",
-            ),
-            (
-                r"\\server\share\repo",
-                "//server/share/repo",
-                "remote://env//server/share/repo",
-            ),
-            ("/", "/", "remote://env/"),
-            ("C:", "C:", "remote://env/C:"),
-        ] {
-            assert_eq!(remote_path("env", host), qualified);
-            let parsed = parse_remote_path(qualified).unwrap();
-            assert_eq!(parsed.environment_id, "env");
-            assert_eq!(parsed.host_path, normalized);
-        }
-        assert!(parse_remote_path("/local/repo").is_none());
-        assert!(parse_remote_path("remote://env").is_none());
-        assert!(parse_remote_path("remote:///repo").is_none());
     }
 
     #[test]

@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::util::json::trimmed_field;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -135,7 +136,7 @@ pub fn jira_set_config(
         token,
     };
     let myself = jira_get(&config, "/rest/api/3/myself")?;
-    if string_field(&myself, "accountId")
+    if trimmed_field(&myself, "accountId")
         .unwrap_or_default()
         .is_empty()
     {
@@ -208,7 +209,7 @@ pub fn jira_issue_comment(app: PathBuf, key: String, body: String) -> Result<Str
         &format!("/rest/api/3/issue/{key}/comment"),
         &json!({ "body": text_to_adf(body) }),
     )?;
-    let id = string_field(&data, "id").unwrap_or_default();
+    let id = trimmed_field(&data, "id").unwrap_or_default();
     if id.is_empty() {
         return Err("Could not post Jira comment".into());
     }
@@ -341,9 +342,9 @@ fn parse_jira_projects(data: &Value) -> Result<Vec<JiraProject>, String> {
     Ok(values
         .iter()
         .filter_map(|value| {
-            let id = string_field(value, "id").filter(|id| !id.is_empty())?;
-            let key = string_field(value, "key").unwrap_or_default();
-            let name = string_field(value, "name")
+            let id = trimmed_field(value, "id").filter(|id| !id.is_empty())?;
+            let key = trimmed_field(value, "key").unwrap_or_default();
+            let name = trimmed_field(value, "name")
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| key.clone());
             Some(JiraProject { id, key, name })
@@ -395,8 +396,8 @@ fn parse_jira_issues(data: &Value, site: &str) -> Result<Vec<JiraIssue>, String>
 }
 
 fn parse_jira_issue(node: &Value, site: &str) -> Option<JiraIssue> {
-    let id = string_field(node, "id").filter(|id| !id.is_empty())?;
-    let key = string_field(node, "key").filter(|key| !key.is_empty())?;
+    let id = trimmed_field(node, "id").filter(|id| !id.is_empty())?;
+    let key = trimmed_field(node, "key").filter(|key| !key.is_empty())?;
     let fields = node.get("fields").cloned().unwrap_or(Value::Null);
     let project = fields.get("project");
     let status = fields.get("status");
@@ -420,29 +421,29 @@ fn parse_jira_issue(node: &Value, site: &str) -> Option<JiraIssue> {
         kind: "jira".into(),
         number: issue_number(&key),
         url: format!("{site}/browse/{key}"),
-        title: string_field(&fields, "summary").unwrap_or_default(),
+        title: trimmed_field(&fields, "summary").unwrap_or_default(),
         state: status
-            .and_then(|value| string_field(value, "name"))
+            .and_then(|value| trimmed_field(value, "name"))
             .unwrap_or_else(|| "Open".into()),
         state_type: status
             .and_then(|value| value.pointer("/statusCategory/key"))
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
-        updated_at: normalize_jira_time(&string_field(&fields, "updated").unwrap_or_default()),
+        updated_at: normalize_jira_time(&trimmed_field(&fields, "updated").unwrap_or_default()),
         labels,
         assignees: assignee
             .map(|login| vec![JiraAssignee { login, avatar_url }])
             .unwrap_or_default(),
         draft: false,
         repo: project
-            .and_then(|value| string_field(value, "key"))
+            .and_then(|value| trimmed_field(value, "key"))
             .unwrap_or_default(),
         team_id: project
-            .and_then(|value| string_field(value, "id"))
+            .and_then(|value| trimmed_field(value, "id"))
             .unwrap_or_default(),
         team_name: project
-            .and_then(|value| string_field(value, "name"))
+            .and_then(|value| trimmed_field(value, "name"))
             .unwrap_or_default(),
         project_path: String::new(),
         id,
@@ -490,7 +491,7 @@ fn parse_jira_issue_thread(data: &Value, site: &str, key: &str) -> Result<JiraIs
 }
 
 fn parse_jira_comment(node: &Value, site: &str, key: &str) -> Option<JiraIssueComment> {
-    let id = string_field(node, "id").filter(|id| !id.is_empty())?;
+    let id = trimmed_field(node, "id").filter(|id| !id.is_empty())?;
     let (author, author_avatar_url) = person_fields(node.get("author"));
     Some(JiraIssueComment {
         url: comment_url(site, key, &id),
@@ -498,7 +499,7 @@ fn parse_jira_comment(node: &Value, site: &str, key: &str) -> Option<JiraIssueCo
         author: author.unwrap_or_default(),
         author_avatar_url,
         body: rich_text(node.get("body")),
-        created_at: normalize_jira_time(&string_field(node, "created").unwrap_or_default()),
+        created_at: normalize_jira_time(&trimmed_field(node, "created").unwrap_or_default()),
         state: String::new(),
         path: String::new(),
         line: None,
@@ -552,19 +553,12 @@ fn person_fields(node: Option<&Value>) -> (Option<String>, String) {
         return (None, String::new());
     };
     (
-        string_field(node, "displayName").filter(|name| !name.is_empty()),
+        trimmed_field(node, "displayName").filter(|name| !name.is_empty()),
         node.pointer("/avatarUrls/48x48")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
     )
-}
-
-fn string_field(value: &Value, key: &str) -> Option<String> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .map(|text| text.trim().to_string())
 }
 
 // ---- Atlassian Document Format ----
@@ -881,7 +875,7 @@ fn write_config(app: &Path, config: &JiraConfig) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     let value = serde_json::to_string(config).map_err(|error| error.to_string())?;
-    write_secret_file(&path, &value)
+    crate::util::fsx::write_private(&path, value.as_bytes()).map_err(|error| error.to_string())
 }
 
 fn delete_config(app: &Path) -> Result<(), String> {
@@ -890,27 +884,5 @@ fn delete_config(app: &Path) -> Result<(), String> {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.to_string()),
-    }
-}
-
-fn write_secret_file(path: &Path, value: &str) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|error| error.to_string())?;
-        file.write_all(value.as_bytes())
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, value).map_err(|error| error.to_string())
     }
 }

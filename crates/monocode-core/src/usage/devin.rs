@@ -4,10 +4,6 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-fn dirs_home() -> Option<String> {
-    crate::accounts::home().map(|p| p.to_string_lossy().into_owned())
-}
-
 const DEFAULT_API_SERVER: &str = "https://server.codeium.com";
 const USER_STATUS_PATH: &str = "/exa.seat_management_pb.SeatManagementService/GetUserStatus";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -151,7 +147,7 @@ fn credentials_candidates() -> Vec<PathBuf> {
         env("APPDATA"),
         env("XDG_DATA_HOME"),
         env("XDG_CONFIG_HOME"),
-        dirs_home().map(PathBuf::from),
+        crate::util::env::home(),
     )
 }
 

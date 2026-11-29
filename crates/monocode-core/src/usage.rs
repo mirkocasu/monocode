@@ -5,9 +5,8 @@ mod devin;
 mod opencode;
 mod pi;
 
-use crate::{catalog, provider::Kind};
+use crate::{catalog, provider::Kind, time::duration};
 use serde_json::Value;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Window {
@@ -217,7 +216,7 @@ fn fetch_devin() -> Result<Snapshot, FetchError> {
     }
     Ok(Snapshot {
         windows,
-        updated_at: now_ms(),
+        updated_at: crate::time::now_ms() as i64,
         extra_usage_balance: usage
             .extra_usage_balance_micros
             .map(|n| n as f64 / 1_000_000.),
@@ -265,7 +264,7 @@ fn parse_opencode(value: &Value) -> Snapshot {
                 window(raw, minutes, &["percent", "usedPercent"])
             })
             .collect(),
-        updated_at: now_ms(),
+        updated_at: crate::time::now_ms() as i64,
         ..Default::default()
     }
 }
@@ -291,7 +290,7 @@ fn fetch_pi(model: Option<&str>) -> Result<Snapshot, FetchError> {
                     resets_at: w.resets_at.map(|n| n as i64),
                 })
                 .collect(),
-            updated_at: now_ms(),
+            updated_at: crate::time::now_ms() as i64,
             ..Default::default()
         }),
         pi::PiUsageResult::Unavailable { message } => Err(FetchError::unavailable(message)),
@@ -302,7 +301,7 @@ pub fn consume_reset(
     profile: &crate::accounts::Profile,
     credit: Option<&str>,
 ) -> Result<String, String> {
-    let mut params = serde_json::json!({"idempotencyKey": crate::accounts::request_id()});
+    let mut params = serde_json::json!({"idempotencyKey": uuid::Uuid::new_v4().to_string()});
     if let Some(credit) = credit {
         params["creditId"] = credit.into();
     }
@@ -341,37 +340,6 @@ impl Snapshot {
     }
 }
 
-pub fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
-        .unwrap_or(0)
-}
-pub fn duration(ms: i64) -> String {
-    if ms <= 0 {
-        return "now".into();
-    }
-    let minutes = ms / 60_000;
-    let hours = minutes / 60;
-    if hours >= 24 {
-        let days = hours / 24;
-        let rest = hours % 24;
-        if rest > 0 {
-            format!("{days}d {rest}h")
-        } else {
-            format!("{days}d")
-        }
-    } else if hours > 0 {
-        let rest = minutes % 60;
-        if rest > 0 {
-            format!("{hours}h {rest}m")
-        } else {
-            format!("{hours}h")
-        }
-    } else {
-        format!("{minutes}m")
-    }
-}
 fn number(value: &Value, keys: &[&str]) -> Option<f64> {
     keys.iter()
         .find_map(|key| value[*key].as_f64().filter(|v| v.is_finite()))
@@ -425,7 +393,7 @@ fn parse_codex(value: &Value) -> Snapshot {
     windows.sort_by_key(|w| w.minutes);
     Snapshot {
         windows,
-        updated_at: now_ms(),
+        updated_at: crate::time::now_ms() as i64,
         reset_credits: parse_reset_credits(value),
         ..Default::default()
     }
@@ -451,7 +419,7 @@ fn parse_claude(value: &Value) -> Result<Snapshot, FetchError> {
     }
     Ok(Snapshot {
         windows,
-        updated_at: now_ms(),
+        updated_at: crate::time::now_ms() as i64,
         ..Default::default()
     })
 }
@@ -614,16 +582,7 @@ mod tests {
         assert!(!parse_claude(&json!(null)).unwrap_err().unavailable);
     }
     #[test]
-    fn reset_countdowns_match_the_footer() {
-        for (ms, expected) in [
-            (0, "now"),
-            (-1, "now"),
-            (47 * 60_000, "47m"),
-            (234 * 60_000, "3h 54m"),
-            (9060 * 60_000, "6d 7h"),
-        ] {
-            assert_eq!(duration(ms), expected);
-        }
+    fn a_window_without_a_reset_time_counts_down_its_length() {
         let w = Window {
             used_percent: 4.,
             minutes: 300,

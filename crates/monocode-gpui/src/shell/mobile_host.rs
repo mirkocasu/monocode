@@ -1831,7 +1831,10 @@ impl Shell {
                         }
                     })
                     .collect();
-                let path = root.join(format!("mobile-{}-{safe}", monocode_core::mono::new_id()));
+                let path = root.join(format!(
+                    "mobile-{}-{safe}",
+                    monocode_core::util::ids::new_id()
+                ));
                 std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
                 paths.push(path);
             }
@@ -2183,7 +2186,7 @@ impl Shell {
             }
             let result = cx.update(|cx| {
                 let center = center.read(cx);
-                let now = monocode_core::usage::now_ms();
+                let now = monocode_core::time::now_ms() as i64;
                 let snapshots: serde_json::Map<String, Value> = accounts
                     .iter()
                     .map(|id| {
@@ -2207,7 +2210,7 @@ impl Shell {
                                 let reset = match window.resets_at {
                                     None => window.label(),
                                     Some(at) if at <= now => "reset due".into(),
-                                    Some(at) => format!("Resets in {}", monocode_core::usage::duration(at - now)),
+                                    Some(at) => format!("Resets in {}", monocode_core::time::duration(at - now)),
                                 };
                                 Some(json!({
                                     "title": title,
@@ -2474,7 +2477,7 @@ fn start_model(
 /// Providers the phone's model sheet leaves out. Remote projects list them all,
 /// as the desktop model picker does.
 fn hidden_providers(prefs: &crate::settings::Preferences, cwd: &str) -> Vec<String> {
-    if monocode_core::remote::parse_remote_path(cwd).is_some() {
+    if monocode_core::util::paths::parse_remote_path(cwd).is_some() {
         return Vec::new();
     }
     prefs.hidden_for(cwd)
@@ -2550,7 +2553,7 @@ mod tests {
                         cx,
                     );
                     v.settings.usage_limit = Some(monocode_core::usage::Limit {
-                        resets_at: Some(monocode_core::usage::now_ms() + 60_000),
+                        resets_at: Some(monocode_core::time::now_ms() as i64 + 60_000),
                         resume_at_reset: false,
                     });
                     let token = v.mobile_usage_limit(cx)["token"].clone();
@@ -2588,7 +2591,7 @@ mod tests {
 
     #[test]
     fn saved_usage_state_carries_provider_reset_and_recomputes_eligibility() {
-        let reset = monocode_core::usage::now_ms() + 7 * 24 * 3_600_000;
+        let reset = monocode_core::time::now_ms() as i64 + 7 * 24 * 3_600_000;
         let mut saved = Saved {
             id: 42,
             settings: Settings {
@@ -2610,7 +2613,7 @@ mod tests {
         assert_eq!(state["canResume"], false);
         assert_eq!(state["resumeAtReset"], true);
         saved.settings.usage_limit.as_mut().unwrap().resets_at =
-            Some(monocode_core::usage::now_ms() - 1);
+            Some(monocode_core::time::now_ms() as i64 - 1);
         let state = saved_snapshot(&saved).usage_limit;
         assert_eq!(state["canResume"], true);
         assert_eq!(state["resetLabel"], "Limit has reset");

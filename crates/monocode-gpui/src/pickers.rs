@@ -499,7 +499,7 @@ impl ModelList {
         });
         let mut list = Self {
             provider,
-            remote_project: monocode_core::remote::parse_remote_path(project)
+            remote_project: monocode_core::util::paths::parse_remote_path(project)
                 .map(|_| project.to_owned()),
             remote_providers: None,
             current,
@@ -1560,12 +1560,7 @@ pub(crate) fn pretty_parent(path: &str) -> String {
         .parent()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    match std::env::var("HOME") {
-        Ok(home) if !home.is_empty() && parent.starts_with(&home) => {
-            format!("~{}", &parent[home.len()..])
-        }
-        _ => parent,
-    }
+    monocode_core::util::paths::tilde(&parent)
 }
 impl Render for ProjectPicker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

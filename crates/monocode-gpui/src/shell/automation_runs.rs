@@ -35,7 +35,7 @@ impl Default for State {
             opening: false,
             polling: false,
             recovered: false,
-            started_before: now(),
+            started_before: monocode_core::time::now_ms() as i64,
             pending: HashSet::new(),
             running: HashMap::new(),
             reserved: HashSet::new(),
@@ -46,10 +46,6 @@ impl Default for State {
             session_automations: HashMap::new(),
         }
     }
-}
-
-fn now() -> i64 {
-    monocode_core::time::now_ms().min(i64::MAX as u64) as i64
 }
 
 fn service_lock(service: &ServiceHandle) -> Result<std::sync::MutexGuard<'_, Service>, String> {
@@ -136,11 +132,11 @@ impl Shell {
         let work = cx.background_executor().spawn(async move {
             let mut service = service_lock(&service)?;
             let mut runs = if recover {
-                service.recover(cutoff, now())?
+                service.recover(cutoff, monocode_core::time::now_ms() as i64)?
             } else {
                 Vec::new()
             };
-            runs.extend(service.claim_due(now())?);
+            runs.extend(service.claim_due(monocode_core::time::now_ms() as i64)?);
             let has_events = service.list()?.iter().any(|automation| {
                 automation.enabled
                     && automation.triggers.as_ref().is_some_and(|triggers| {
@@ -226,7 +222,11 @@ impl Shell {
                 }
             }
             let mut service = service_lock(&service)?;
-            automations::claim_inbox_events_retry(&mut service, &items, now())
+            automations::claim_inbox_events_retry(
+                &mut service,
+                &items,
+                monocode_core::time::now_ms() as i64,
+            )
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -586,7 +586,13 @@ impl Shell {
                 previous.await;
             }
             let work = cx.background_executor().spawn(async move {
-                service_lock(&service)?.update_run(&run_id, &status, session, error, now())
+                service_lock(&service)?.update_run(
+                    &run_id,
+                    &status,
+                    session,
+                    error,
+                    monocode_core::time::now_ms() as i64,
+                )
             });
             let result = work.await;
             let _ = this.update(cx, |this, cx| {

@@ -30,9 +30,6 @@ pub const COLORS_MONO: [u32; 9] = [
 ];
 pub const DEFAULT_SOUL: &str =
     "# Soul\n\n## Standing instructions\n- (Add anything it should always keep in mind.)\n";
-pub fn new_id() -> String {
-    format!("{:032x}", rand::random::<u128>())
-}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Mono {
@@ -114,7 +111,7 @@ impl Subsessions {
 impl Default for Mono {
     fn default() -> Self {
         Self {
-            id: new_id(),
+            id: crate::util::ids::new_id(),
             session_id: None,
             unavailable_session: None,
             name: String::new(),
@@ -156,15 +153,13 @@ impl Mono {
     pub fn works_on(&self, project: &str) -> bool {
         self.projects
             .iter()
-            .any(|p| crate::files::path_key(p) == crate::files::path_key(project))
+            .any(|p| crate::util::paths::path_key(p) == crate::util::paths::path_key(project))
     }
     pub fn project(&self, requested: Option<&str>) -> Result<String, String> {
         if let Some(requested) = requested {
-            if let Some(path) = self
-                .projects
-                .iter()
-                .find(|path| crate::files::path_key(path) == crate::files::path_key(requested))
-            {
+            if let Some(path) = self.projects.iter().find(|path| {
+                crate::util::paths::path_key(path) == crate::util::paths::path_key(requested)
+            }) {
                 return Ok(path.clone());
             }
             let named: Vec<_> = self
@@ -197,7 +192,7 @@ impl Mono {
         }
         let mut seen = HashSet::new();
         self.projects
-            .retain(|p| !p.trim().is_empty() && seen.insert(crate::files::path_key(p)));
+            .retain(|p| !p.trim().is_empty() && seen.insert(crate::util::paths::path_key(p)));
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -329,7 +324,9 @@ pub fn root(store: &Store) -> PathBuf {
     store
         .data_dir()
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| std::env::temp_dir().join(format!("monocode-test-{}", new_id())))
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("monocode-test-{}", crate::util::ids::new_id()))
+        })
         .join("monos")
 }
 pub fn load_files(root: &Path, mono: &Mono) -> Result<files::AgentFiles, String> {

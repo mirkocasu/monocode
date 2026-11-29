@@ -1,8 +1,8 @@
 //! Session-scoped local app access. Provider children inherit only their own
 //! capability; all requests are checked again against the Mono's project list.
+use crate::util::ids::{content_hash, new_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Read, Write},
@@ -76,7 +76,7 @@ impl Server {
             .local_addr()
             .map_err(|e| e.to_string())?
             .to_string();
-        let secret = Arc::new(format!("{:032x}", rand::random::<u128>()) + &super::new_id());
+        let secret = Arc::new(new_id() + &new_id());
         let stop = Arc::new(AtomicBool::new(false));
         let connections = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = async_channel::bounded(32);
@@ -122,10 +122,7 @@ impl Server {
     }
 }
 fn token(secret: &str, session: i64) -> String {
-    Sha256::digest(format!("{secret}:{session}").as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    content_hash(&format!("{secret}:{session}"))
 }
 fn serve(
     mut stream: TcpStream,
@@ -189,7 +186,7 @@ pub fn client(args: &[String]) -> Result<Value, String> {
     }
     let action = args[0].clone();
     let mut input = json!({});
-    let mut request_id = super::new_id();
+    let mut request_id = new_id();
     let mut args = args[1..].iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -374,7 +371,7 @@ fn mcp_response(request: Value) -> Option<Value> {
                 let request_id = arguments["requestId"]
                     .as_str()
                     .filter(|id| !id.is_empty())
-                    .map_or_else(super::new_id, str::to_owned);
+                    .map_or_else(new_id, str::to_owned);
                 call(action.to_owned(), input, request_id)
             } else {
                 Err("action is required".to_string())

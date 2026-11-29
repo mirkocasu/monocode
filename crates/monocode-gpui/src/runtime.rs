@@ -448,9 +448,10 @@ fn run_turn_using(
                 locked(&store)?.reset_provider_id(summary.id)?;
             }
             let receipt = locked(&store)?.setting(&format!("mono-context:{}", summary.id))?;
-            let rules = monocode_core::mono::files::content_hash(
-                &monocode_core::mono::instructions(&mono.mono, &mono.executable),
-            );
+            let rules = monocode_core::util::ids::content_hash(&monocode_core::mono::instructions(
+                &mono.mono,
+                &mono.executable,
+            ));
             let held_rules = receipt
                 .as_deref()
                 .and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok())
@@ -466,7 +467,7 @@ fn run_turn_using(
                     &rules,
                 ),
             );
-            let fingerprint = monocode_core::mono::files::content_hash(&added);
+            let fingerprint = monocode_core::util::ids::content_hash(&added);
             mono_fingerprint = Some((fingerprint.clone(), rules.clone()));
             let expected =
                 serde_json::json!({"provider":provider_id,"hash":fingerprint,"rules":rules})

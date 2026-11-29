@@ -1,10 +1,7 @@
-use crate::provider::devin::jsonc::strip_jsonc_comments;
+use crate::util::env::home;
 use serde::Serialize;
 use serde_json::Value;
 use std::{path::PathBuf, time::Duration};
-fn dirs_home() -> Option<String> {
-    crate::accounts::home().map(|p| p.to_string_lossy().into_owned())
-}
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Serialize)]
 pub struct OpencodeGoUsageFetch {
@@ -100,10 +97,7 @@ fn opencode_data_dir() -> Option<PathBuf> {
     if let Some(xdg) = env_var("XDG_DATA_HOME") {
         return Some(PathBuf::from(xdg).join(app));
     }
-    let home = dirs_home().or_else(|| {
-        std::env::var_os("USERPROFILE").map(|value| value.to_string_lossy().into_owned())
-    })?;
-    Some(PathBuf::from(home).join(".local/share").join(app))
+    Some(home()?.join(".local/share").join(app))
 }
 
 fn env_var(name: &str) -> Option<String> {
@@ -134,17 +128,13 @@ fn read_opencode_go_api_key() -> Option<String> {
     let raw = std::fs::read_to_string(&primary)
         .or_else(|_| {
             // Legacy macOS location.
-            dirs_home()
-                .or_else(|| {
-                    std::env::var_os("USERPROFILE")
-                        .map(|value| value.to_string_lossy().into_owned())
-                })
+            home()
                 .ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::NotFound, "no home directory")
                 })
                 .and_then(|home| {
                     std::fs::read_to_string(
-                        PathBuf::from(home).join("Library/Application Support/opencode/auth.json"),
+                        home.join("Library/Application Support/opencode/auth.json"),
                     )
                 })
         })
@@ -158,7 +148,7 @@ fn read_opencode_go_api_key() -> Option<String> {
 /// for unrelated providers are never picked up.
 fn read_opencode_config_api_key() -> Option<String> {
     if let Some(content) = env_var("OPENCODE_CONFIG_CONTENT") {
-        if let Some(value) = parse_opencode_config(&content) {
+        if let Ok(value) = crate::util::jsonc::parse(content.trim()) {
             if let Some(key) = config_go_api_key(&value) {
                 return Some(key);
             }
@@ -167,7 +157,7 @@ fn read_opencode_config_api_key() -> Option<String> {
     opencode_config_paths()
         .iter()
         .filter_map(|path| std::fs::read_to_string(path).ok())
-        .filter_map(|raw| parse_opencode_config(&raw))
+        .filter_map(|raw| crate::util::jsonc::parse(raw.trim()).ok())
         .find_map(|value| config_go_api_key(&value))
 }
 
@@ -181,58 +171,12 @@ fn opencode_config_paths() -> Vec<PathBuf> {
         paths.push(root.join("opencode.jsonc"));
         paths.push(root.join("opencode.json"));
     }
-    if let Some(home) = dirs_home().or_else(|| {
-        std::env::var_os("USERPROFILE").map(|value| value.to_string_lossy().into_owned())
-    }) {
-        let root = PathBuf::from(home).join(".config/opencode");
+    if let Some(home) = home() {
+        let root = home.join(".config/opencode");
         paths.push(root.join("opencode.jsonc"));
         paths.push(root.join("opencode.json"));
     }
     paths
-}
-
-/// Parse OpenCode configuration using JSONC semantics: comments and trailing
-/// commas are accepted, while ordinary JSON stays on serde_json's fast path.
-fn parse_opencode_config(raw: &str) -> Option<Value> {
-    serde_json::from_str(raw.trim()).ok().or_else(|| {
-        let without_comments = strip_jsonc_comments(raw)?;
-        let normalized = strip_jsonc_trailing_commas(&without_comments);
-        serde_json::from_str(&normalized).ok()
-    })
-}
-
-fn strip_jsonc_trailing_commas(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    let mut in_string = false;
-    let mut escaped = false;
-
-    while let Some(ch) = chars.next() {
-        if in_string {
-            out.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-
-        match ch {
-            '"' => {
-                in_string = true;
-                out.push(ch);
-            }
-            ',' if matches!(
-                chars.clone().find(|next| !next.is_whitespace()),
-                Some('}' | ']')
-            ) => {}
-            _ => out.push(ch),
-        }
-    }
-    out
 }
 
 fn config_go_api_key(value: &Value) -> Option<String> {

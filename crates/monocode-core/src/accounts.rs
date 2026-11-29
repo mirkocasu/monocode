@@ -36,20 +36,6 @@ pub const PROVIDERS: [Kind; 3] = [Kind::Claude, Kind::Codex, Kind::Devin];
 fn default_id() -> String {
     DEFAULT.into()
 }
-pub(crate) fn request_id() -> String {
-    let mut bytes: [u8; 16] = rand::random();
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let hex = format!("{:032x}", u128::from_be_bytes(bytes));
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(default)]
@@ -109,7 +95,7 @@ impl Profile {
         std::env::var_os(var)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or_else(|| home().map(|p| p.join(dir)))
+            .or_else(|| crate::util::env::home().map(|p| p.join(dir)))
             .ok_or_else(|| format!("Could not find the {} home directory", kind.label()))
     }
     pub fn apply(&self, kind: Kind, command: &mut Command) -> Result<(), String> {
@@ -172,11 +158,6 @@ impl Profile {
     }
 }
 
-pub fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-}
 pub fn supports_profiles(kind: Kind) -> bool {
     matches!(kind, Kind::Codex | Kind::Claude)
 }
@@ -262,7 +243,7 @@ impl Book {
         }
         let label = clean_label(label);
         let account = Account {
-            id: format!("account-{}", request_id()),
+            id: format!("account-{}", uuid::Uuid::new_v4()),
             provider: kind.id().into(),
             label: if label.is_empty() {
                 format!("Account {}", self.list(kind).len() + 1)
@@ -328,13 +309,8 @@ impl Book {
         Ok(())
     }
 }
+/// The desktop's `selectionKey`: an empty project selects for `~`.
 fn project_key(project: &str) -> String {
-    let key = project.trim().replace('\\', "/");
-    let key = key.trim_end_matches('/');
-    let key = if key.is_empty() { "~" } else { key };
-    if cfg!(windows) {
-        key.to_lowercase()
-    } else {
-        key.into()
-    }
+    let project = project.trim();
+    crate::util::paths::path_key(if project.is_empty() { "~" } else { project })
 }

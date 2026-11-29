@@ -45,7 +45,7 @@ pub(crate) fn install(store: Database, cx: &mut App) {
     let root = root.unwrap_or_else(|| {
         std::env::temp_dir().join(format!(
             "monocode-test-accounts-{}",
-            monocode_core::mono::new_id()
+            monocode_core::util::ids::new_id()
         ))
     });
     let center = cx.new(|cx| Accounts::new(root, book, store, cx));
@@ -291,7 +291,7 @@ impl Accounts {
         cx.notify();
     }
     pub(crate) fn suggestion(&self, kind: Kind, selected: &str) -> Option<Account> {
-        let now = usage::now_ms();
+        let now = monocode_core::time::now_ms() as i64;
         let room = |id: &str| {
             self.usage
                 .get(&Key::new(kind, self.profile(id), None))?
@@ -327,7 +327,7 @@ impl Accounts {
         let Some(state) = self.usage.get(&key) else {
             return checking;
         };
-        let now = usage::now_ms();
+        let now = monocode_core::time::now_ms() as i64;
         if let Some(snapshot) = &state.snapshot
             && let Some(headroom) = snapshot.headroom(now)
         {
@@ -338,7 +338,7 @@ impl Accounts {
                     detail: snapshot
                         .exhausted_reset()
                         .filter(|at| *at > now)
-                        .map(|at| format!("back in {}", usage::duration(at - now))),
+                        .map(|at| format!("back in {}", monocode_core::time::duration(at - now))),
                 };
             }
             if headroom <= 20. {
@@ -378,8 +378,9 @@ impl Accounts {
         }
         let reset = state.snapshot.as_ref().is_some_and(|s| {
             s.windows.iter().any(|w| {
-                w.resets_at
-                    .is_some_and(|at| at > s.updated_at && at <= usage::now_ms())
+                w.resets_at.is_some_and(|at| {
+                    at > s.updated_at && at <= monocode_core::time::now_ms() as i64
+                })
             })
         });
         if !force

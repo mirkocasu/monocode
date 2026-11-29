@@ -308,7 +308,7 @@ pub fn resolve(found: &Found, session: i64, cwd: &Path, at: u64) -> Contribution
 /// Asks GitHub through `gh`, so it is for background checks only.
 pub fn merged_at(pull_request: &str) -> Result<Option<u64>, String> {
     let (repo, number) = pull_request.split_once('#').ok_or("Not a pull request")?;
-    let binary = crate::scm::shell::resolve_gui_binary("gh").ok_or("GitHub CLI not found")?;
+    let binary = crate::util::env::resolve_gui_binary("gh").ok_or("GitHub CLI not found")?;
     let mut cmd = std::process::Command::new(binary);
     cmd.args([
         "pr",
@@ -320,7 +320,7 @@ pub fn merged_at(pull_request: &str) -> Result<Option<u64>, String> {
         "state,mergedAt",
     ])
     .env("GH_PROMPT_DISABLED", "1");
-    crate::scm::shell::apply_gui_env(&mut cmd);
+    crate::util::env::apply_gui_env(&mut cmd);
     crate::process::configure_child(&mut cmd);
     let output = cmd.output().map_err(|e| e.to_string())?;
     if !output.status.success() {

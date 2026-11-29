@@ -168,7 +168,7 @@ fn spawn(cwd: &str, size: GridSize, id: u64) -> Spawned {
     };
     let term = Arc::new(FairMutex::new(Term::new(config, &size, listener.clone())));
     let workdir = working_dir(cwd);
-    let search_path = monocode_core::scm::terminal_search_path();
+    let search_path = monocode_core::util::env::gui_search_path();
     let (program, args) = default_shell(&search_path);
     let mut env = HashMap::new();
     for (key, value) in [
@@ -1376,18 +1376,12 @@ fn default_title(cwd: &str) -> String {
         name
     }
 }
-fn home() -> Option<std::path::PathBuf> {
-    std::env::var_os("HOME").map(std::path::PathBuf::from)
-}
 fn working_dir(cwd: &str) -> std::path::PathBuf {
-    let path = match cwd.strip_prefix("~") {
-        Some(rest) => home().map_or_else(|| cwd.into(), |h| h.join(rest.trim_start_matches('/'))),
-        None => std::path::PathBuf::from(cwd),
-    };
+    let path = monocode_core::util::env::expand_home(cwd);
     if path.is_dir() {
         path
     } else {
-        home().unwrap_or(path)
+        monocode_core::util::env::home().unwrap_or(path)
     }
 }
 /// pty.rs's foreground_label: the command holding the terminal, unless it

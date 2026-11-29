@@ -158,6 +158,20 @@ mod tests {
     }
 
     #[test]
+    fn desktop_selections_match_however_the_project_path_is_spelled() {
+        let book = Book::from_desktop(
+            &json!({"codex":[{"id":"account-work","label":"Work"}]}),
+            &json!({"C:/Work/App":{"codex":"account-work"},"~":{"codex":"account-work"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            book.selected(Kind::Codex, "c:\\work\\app\\"),
+            "account-work"
+        );
+        assert_eq!(book.selected(Kind::Codex, " "), "account-work");
+    }
+
+    #[test]
     fn saving_a_selection_does_not_freeze_desktop_names_or_resurrect_removed_accounts() {
         let accounts = json!({"codex":[{"id":"account-work","label":"Work"},{"id":"account-old","label":"Old"}]});
         let source = Book::from_desktop(&accounts, &json!({})).unwrap();

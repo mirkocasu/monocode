@@ -32,9 +32,7 @@ pub fn star() -> Result<(), String> {
 }
 
 fn root() -> PathBuf {
-    crate::scm::shell::dirs_home()
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+    crate::util::env::home().unwrap_or_else(std::env::temp_dir)
 }
 
 fn status_from_result(result: Result<String, String>) -> StarStatus {

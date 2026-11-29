@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const MAX_BYTES: u64 = 1024 * 1024;
 
@@ -58,7 +58,7 @@ impl PiUsageProvider {
 pub(super) fn fetch_pi_usage(provider: PiUsageProvider) -> PiUsageResult {
     let Some(dir) = agent_dir(
         std::env::var_os("PI_CODING_AGENT_DIR"),
-        crate::accounts::home().map(|p| p.to_string_lossy().into_owned()),
+        crate::util::env::home().map(|p| p.to_string_lossy().into_owned()),
     ) else {
         return unavailable(
             "Pi usage needs an absolute configuration directory. Check PI_CODING_AGENT_DIR.",
@@ -89,12 +89,6 @@ fn error(message: &str) -> PiUsageResult {
     PiUsageResult::Error {
         message: message.into(),
     }
-}
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 fn bounded_text(reader: impl Read) -> Result<String, ()> {
     let mut text = String::new();
@@ -165,7 +159,7 @@ fn credential(dir: &Path, provider: PiUsageProvider) -> Result<PiOAuth, PiUsageR
             "Pi credentials are invalid. Sign in through Pi again.",
         ));
     };
-    if expires <= now_ms() {
+    if expires <= crate::time::now_ms() {
         return Err(unavailable(
             "Pi sign-in expired. Resume or sign in through Pi, then refresh usage.",
         ));
@@ -322,8 +316,8 @@ mod tests {
     struct Fixture(std::path::PathBuf);
     impl Fixture {
         fn new(value: serde_json::Value) -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("monocode-pi-usage-{}", crate::mono::new_id()));
+            let dir = std::env::temp_dir()
+                .join(format!("monocode-pi-usage-{}", crate::util::ids::new_id()));
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("auth.json"), value.to_string()).unwrap();
             Self(dir)

@@ -6,9 +6,6 @@ use std::path::{Component, Path, PathBuf};
 const TITLE_MAX: usize = 200;
 const TAG_MAX: usize = 48;
 const TAGS_MAX: usize = 20;
-fn now_millis() -> i64 {
-    crate::time::now_ms().min(i64::MAX as u64) as i64
-}
 pub fn ensure_notes_table(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS notes (
@@ -124,7 +121,7 @@ pub(crate) fn upsert_content(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let now = now_millis();
+    let now = crate::time::now_ms() as i64;
 
     if let Some(existing) = get_content(conn, &note.id, kind)? {
         let project_cwd = source_cwd.map(str::to_string).or(existing.source_cwd);
@@ -330,7 +327,7 @@ fn unique_slug(conn: &Connection, title: &str) -> rusqlite::Result<String> {
             return Ok(candidate);
         }
     }
-    Ok(format!("{base}-{}", now_millis()))
+    Ok(format!("{base}-{}", crate::time::now_ms()))
 }
 
 fn valid_id(id: &str) -> Result<(), String> {

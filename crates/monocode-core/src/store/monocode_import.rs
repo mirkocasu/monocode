@@ -16,7 +16,7 @@ use std::{
 /// Tauri's application-data location, keyed by its bundle identifier.
 pub fn monocode_database() -> PathBuf {
     #[cfg(target_os = "macos")]
-    let base = crate::accounts::home()
+    let base = crate::util::env::home()
         .unwrap_or_default()
         .join("Library/Application Support");
     #[cfg(windows)]
@@ -25,7 +25,7 @@ pub fn monocode_database() -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            crate::accounts::home()
+            crate::util::env::home()
                 .unwrap_or_default()
                 .join(".local/share")
         });

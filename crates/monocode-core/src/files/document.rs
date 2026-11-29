@@ -2,6 +2,8 @@
 use super::*;
 use std::io::Read;
 
+use crate::util::limits::{HOST_PREVIEW_FILE_BYTES, HOST_TEXT_FILE_BYTES};
+
 pub const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_LINE_BYTES: usize = 16 * 1024;
 const MAX_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
@@ -64,14 +66,17 @@ pub fn resolve_path(path: &Path, cwd: &Path) -> PathBuf {
         return path.to_path_buf();
     }
     if super::remote::is_remote(cwd) {
-        if let Some(remote) = crate::remote::parse_remote_path(&cwd.to_string_lossy()) {
+        if let Some(remote) = crate::util::paths::parse_remote_path(&cwd.to_string_lossy()) {
             let path = path.to_string_lossy();
             let host = if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') {
                 path.into_owned()
             } else {
-                super::join_path(&remote.host_path, &path)
+                crate::util::paths::join_path(&remote.host_path, &path)
             };
-            return PathBuf::from(crate::remote::remote_path(&remote.environment_id, &host));
+            return PathBuf::from(crate::util::paths::remote_path(
+                &remote.environment_id,
+                &host,
+            ));
         }
     }
     let path = expand_home(path);
@@ -150,7 +155,7 @@ pub fn read_document(path: &Path) -> Result<Document, String> {
                 source: Some(source),
             });
         }
-        return document_from_bytes(path, bytes, 1024 * 1024);
+        return document_from_bytes(path, bytes, HOST_TEXT_FILE_BYTES);
     }
     let path = expand_home(path);
     let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
@@ -203,8 +208,11 @@ fn read_remote_bytes(path: &Path) -> Result<Vec<u8>, String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .map_err(|error| format!("Invalid remote file content: {error}"))?;
-    if bytes.len() > 10 * 1024 * 1024 {
-        return Err("File is too large to preview (maximum 10 MB).".into());
+    if bytes.len() > HOST_PREVIEW_FILE_BYTES {
+        return Err(format!(
+            "File is too large to preview (maximum {} MB).",
+            HOST_PREVIEW_FILE_BYTES / 1024 / 1024
+        ));
     }
     Ok(bytes)
 }
@@ -361,47 +369,19 @@ pub fn save_document(path: &Path, document: &TextDocument, text: &str) -> Result
     if !matches_disk(&destination, &document.disk)? {
         return Err("The file changed on disk. Reload it before saving your edits.".into());
     }
-    let parent = destination.parent().ok_or("File has no parent directory")?;
-    let name = destination
-        .file_name()
-        .ok_or("Invalid file name")?
-        .to_string_lossy();
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let temporary = parent.join(format!(
-        ".{name}.monocode-{}-{stamp}.tmp",
-        std::process::id()
-    ));
     let bytes = document.encode(text);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .map_err(|e| e.to_string())?;
-    let result = (|| {
-        file.write_all(&bytes).map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
-        let permissions = std::fs::metadata(&destination)
-            .map_err(|e| e.to_string())?
-            .permissions();
-        std::fs::set_permissions(&temporary, permissions).map_err(|e| e.to_string())?;
-        // Check again after writing, so an edit during the save is also caught.
-        if !matches_disk(&destination, &document.disk)? {
-            return Err("The file changed on disk. Reload it before saving your edits.".into());
-        }
-        drop(file);
-        std::fs::rename(&temporary, &destination).map_err(|e| e.to_string())?;
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-        Ok(bytes)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+    let mut staged = crate::util::fsx::Staged::beside(&destination).map_err(|e| e.to_string())?;
+    staged.file().write_all(&bytes).map_err(|e| e.to_string())?;
+    let permissions = std::fs::metadata(&destination)
+        .map_err(|e| e.to_string())?
+        .permissions();
+    std::fs::set_permissions(staged.path(), permissions).map_err(|e| e.to_string())?;
+    // Check again after writing, so an edit during the save is also caught.
+    if !matches_disk(&destination, &document.disk)? {
+        return Err("The file changed on disk. Reload it before saving your edits.".into());
     }
-    result
+    staged.commit().map_err(|e| e.to_string())?;
+    Ok(bytes)
 }
 
 fn matches_disk(path: &Path, expected: &[u8]) -> Result<bool, String> {

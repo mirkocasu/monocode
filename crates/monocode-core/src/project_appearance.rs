@@ -1,9 +1,8 @@
 //! Project appearance and the image treatments from React's background worker.
-use image::{imageops, ImageReader, RgbaImage};
+use image::{imageops, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
-    io::Cursor,
     path::{Path, PathBuf},
 };
 pub type SourceImage = RgbaImage;
@@ -205,16 +204,7 @@ pub fn read_image(path: &Path) -> Result<RgbaImage, String> {
         return Err("Choose an image smaller than 30 MB.".into());
     }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let mut reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(16_384);
-    limits.max_image_height = Some(16_384);
-    limits.max_alloc = Some(256 * 1024 * 1024);
-    reader.limits(limits);
-    let image = reader
-        .decode()
+    let image = crate::util::image::decode(&bytes, 16_384, 256 * 1024 * 1024)
         .map_err(|_| "Choose a PNG, JPEG, GIF, WebP, or BMP image.".to_owned())?;
     Ok(if image.width() > 2048 || image.height() > 2048 {
         image.thumbnail(2048, 2048)
@@ -514,14 +504,6 @@ fn effect_pixels(
         }
     }
     output
-}
-
-pub fn png_bytes(image: RgbaImage) -> Result<Vec<u8>, String> {
-    let mut bytes = Cursor::new(Vec::new());
-    image
-        .write_to(&mut bytes, image::ImageFormat::Png)
-        .map_err(|e| e.to_string())?;
-    Ok(bytes.into_inner())
 }
 
 #[cfg(test)]

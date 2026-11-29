@@ -11,7 +11,7 @@ impl DesktopPreferences {
         #[cfg(target_os = "macos")]
         {
             let _ = data_dir;
-            crate::accounts::home()
+            crate::util::env::home()
                 .map(|home| {
                     Self::load_webkit(
                         &home.join("Library/WebKit/com.monocode.desktop/WebsiteData/Default"),

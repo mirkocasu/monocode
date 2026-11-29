@@ -6,14 +6,14 @@
 //! without inferring which process owns individual lines. Synchronous: callers
 //! run these on a background executor.
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
-use crate::scm::{expand_home, path_to_js, MAX_TEXT_FILE_BYTES};
+use crate::util::limits::MAX_TEXT_FILE_BYTES;
+use crate::util::{env::expand_home, paths::path_to_js};
 
 #[cfg(test)]
 mod tests;
@@ -899,7 +899,7 @@ fn git_command(root: &Path, args: &[&str]) -> Command {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_LITERAL_PATHSPECS", "1")
-        .env("PATH", crate::scm::shell::cached_gui_search_path());
+        .env("PATH", crate::util::env::cached_gui_search_path());
     for name in [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -938,8 +938,10 @@ fn capture_workspace(root: &Path, reference: &str) -> Result<String, String> {
     {
         return Err("Workspace checkpoints are unavailable for sparse checkouts".into());
     }
-    let index =
-        PrivateIndex(std::env::temp_dir().join(format!("monocode-checkpoint-{}", unique_id())));
+    let index = PrivateIndex(std::env::temp_dir().join(format!(
+        "monocode-checkpoint-{}",
+        crate::util::ids::new_id()
+    )));
     let run = |args: &[&str]| {
         checked_output(
             git_command(root, args)
@@ -999,8 +1001,10 @@ fn overlay_baseline(
     files: &[(String, Option<Blob>)],
     reference: &str,
 ) -> Result<String, String> {
-    let index =
-        PrivateIndex(std::env::temp_dir().join(format!("monocode-checkpoint-{}", unique_id())));
+    let index = PrivateIndex(std::env::temp_dir().join(format!(
+        "monocode-checkpoint-{}",
+        crate::util::ids::new_id()
+    )));
     let run = |args: &[&str]| {
         checked_output(
             git_command(root, args)
@@ -1270,27 +1274,13 @@ fn write_review(dir: &Path, review: &TurnReview) -> Result<(), String> {
 fn write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
     let parent = path.parent().ok_or("Invalid checkpoint metadata path")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-    file.write_all(&serde_json::to_vec(value).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())?;
-    drop(file);
-    std::fs::rename(tmp, path).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    std::fs::File::open(parent)
-        .and_then(|dir| dir.sync_all())
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-fn unique_id() -> String {
-    format!("{:032x}", rand::random::<u128>())
+    let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    crate::util::fsx::write_private(path, &bytes).map_err(|e| e.to_string())
 }
 
 /// A turn id for `begin_turn`.
 pub fn new_turn_id() -> String {
-    unique_id()
+    crate::util::ids::new_id()
 }
 
 fn project_root(cwd: &str) -> Result<PathBuf, String> {

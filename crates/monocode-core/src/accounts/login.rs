@@ -43,14 +43,14 @@ pub fn authenticate(
     let binary =
         provider::resolve(kind).ok_or_else(|| format!("{} CLI not installed", kind.label()))?;
     let mut command = Command::new(binary);
-    crate::scm::shell::apply_gui_env(&mut command);
+    crate::util::env::apply_gui_env(&mut command);
     profile.apply(kind, &mut command)?;
     command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    if let Some(home) = super::home() {
+    if let Some(home) = crate::util::env::home() {
         command.current_dir(home);
     }
     process::isolate(&mut command);
@@ -130,7 +130,7 @@ pub(crate) fn cli_output(kind: Kind, args: &[&str], profile: &Profile) -> Result
     let binary =
         provider::resolve(kind).ok_or_else(|| format!("{} CLI not found", kind.label()))?;
     let mut command = Command::new(binary);
-    crate::scm::shell::apply_gui_env(&mut command);
+    crate::util::env::apply_gui_env(&mut command);
     profile.apply(kind, &mut command)?;
     command
         .args(args)

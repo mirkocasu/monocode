@@ -251,26 +251,17 @@ fn path_has_dotdot(path: &str) -> bool {
 }
 
 fn github_auth_token() -> Option<String> {
-    let home = crate::accounts::home()?;
+    let home = crate::util::env::home()?;
     super::run_gh(&home, &["auth", "token"], false).ok()
 }
 
 /// Decode bounded image bytes before handing them to the native image cache.
 pub fn png(url: &str) -> Result<Vec<u8>, String> {
     let bytes = fetch(url)?;
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|_| "Unsupported image".to_string())?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(16_384);
-    limits.max_image_height = Some(16_384);
-    limits.max_alloc = Some(128 * 1024 * 1024);
-    reader.limits(limits);
-    let image = reader
-        .decode()
+    let image = crate::util::image::decode(&bytes, 16_384, 128 * 1024 * 1024)
         .map_err(|_| "Unsupported image".to_string())?;
     // Keep document images clear at 2x display scale without retaining huge bitmaps.
-    crate::project_appearance::png_bytes(image.thumbnail(2304, 1792).into_rgba8())
+    crate::util::image::png_bytes(image.thumbnail(2304, 1792).into_rgba8())
 }
 
 #[cfg(test)]

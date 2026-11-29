@@ -60,12 +60,12 @@ pub fn prompt(input: &Value) -> Result<String, String> {
     Ok(prompt)
 }
 pub fn fingerprint(action: &str, input: &Value) -> String {
-    crate::mono::files::content_hash(&format!("{action}:{input}"))
+    crate::util::ids::content_hash(&format!("{action}:{input}"))
 }
 pub fn receipt_key(caller: i64, request: &str) -> String {
     format!(
         "operator-app-receipt:{caller}:{}",
-        crate::mono::files::content_hash(request)
+        crate::util::ids::content_hash(request)
     )
 }
 
@@ -285,10 +285,13 @@ pub fn launch_checkout(
         let selected = snapshot
             .worktrees
             .into_iter()
-            .find(|w| !w.missing && crate::files::path_key(&w.path) == crate::files::path_key(&cwd))
+            .find(|w| {
+                !w.missing
+                    && crate::util::paths::path_key(&w.path) == crate::util::paths::path_key(&cwd)
+            })
             .ok_or("Worktree is unavailable in this project; run worktrees.list")?;
-        settings.worktree_cwd = (crate::files::path_key(&selected.path)
-            != crate::files::path_key(project))
+        settings.worktree_cwd = (crate::util::paths::path_key(&selected.path)
+            != crate::util::paths::path_key(project))
         .then_some(selected.path);
     } else if input["workspaceMode"] == "worktree" {
         settings.worktree_cwd = Some(
@@ -382,7 +385,7 @@ pub fn notes_action(
         note.source_cwd.as_deref().is_none_or(|cwd| {
             projects
                 .iter()
-                .any(|p| crate::files::path_key(p) == crate::files::path_key(cwd))
+                .any(|p| crate::util::paths::path_key(p) == crate::util::paths::path_key(cwd))
         })
     };
     let id = input
@@ -445,7 +448,7 @@ pub fn notes_action(
     let id = current.map(|n| n.id.clone()).or(id).unwrap_or_else(|| {
         format!(
             "app-note-{caller}-{}",
-            crate::mono::files::content_hash(request)
+            crate::util::ids::content_hash(request)
         )
     });
     let note = store.upsert_note(&crate::notes::NoteUpsert {

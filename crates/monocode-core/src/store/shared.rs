@@ -577,7 +577,7 @@ impl Store {
         Ok(result)
     }
     pub(super) fn shared_create(&self, provider: &str, cwd: &str) -> Result<Session, String> {
-        self.shared_create_named(provider, cwd, &crate::accounts::request_id())
+        self.shared_create_named(provider, cwd, &uuid::Uuid::new_v4().to_string())
             .map(|(session, _)| session)
     }
     pub(super) fn shared_create_named(
@@ -603,7 +603,7 @@ impl Store {
                 .find(|s| s.id == id)
                 .ok_or("The session created by this request was removed")?;
             if existing.provider != provider
-                || crate::files::path_key(&existing.cwd) != crate::files::path_key(cwd)
+                || crate::util::paths::path_key(&existing.cwd) != crate::util::paths::path_key(cwd)
             {
                 return Err("Request ID was already used for another session".into());
             }
@@ -1534,7 +1534,7 @@ impl Store {
         for mut session in self.shared_sessions()? {
             let mut settings = self.shared_agent(session.id)?.unwrap_or_default();
             let execution = settings.worktree_cwd.as_deref().unwrap_or(&session.cwd);
-            if !crate::files::is_equal_or_inside(execution, path) {
+            if !crate::util::paths::is_equal_or_inside(execution, path) {
                 continue;
             }
             settings.worktree_cwd = Some(execution.into());
@@ -1542,7 +1542,7 @@ impl Store {
             settings.revision += 1;
             settings.new_worktree = false;
             settings.worktree_base = None;
-            if crate::files::is_equal_or_inside(&session.cwd, path) {
+            if crate::util::paths::is_equal_or_inside(&session.cwd, path) {
                 session.cwd = main.into();
             }
             session.provider_id = None;

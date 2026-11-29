@@ -163,22 +163,6 @@ pub fn timestamp_ms(value: &str) -> i64 {
         .map(|at| at.timestamp_millis())
         .unwrap_or(0)
 }
-pub fn relative_time(value: &str) -> String {
-    let at = timestamp_ms(value);
-    if at == 0 {
-        return String::new();
-    }
-    let seconds = ((crate::time::now_ms() as i64 - at).max(0)) / 1000;
-    match seconds {
-        0..60 => "now".into(),
-        60..3600 => format!("{}m", seconds / 60),
-        3600..86400 => format!("{}h", seconds / 3600),
-        86400..604800 => format!("{}d", seconds / 86400),
-        _ => chrono::DateTime::from_timestamp_millis(at)
-            .map(|d| d.format("%b %-d").to_string())
-            .unwrap_or_default(),
-    }
-}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Details {
@@ -438,7 +422,7 @@ impl ViewState {
     pub fn fetch_scope(&self, projects: &[PathBuf]) -> String {
         let mut paths = projects
             .iter()
-            .map(|p| crate::files::path_key(&p.to_string_lossy()))
+            .map(|p| crate::util::paths::path_key(&p.to_string_lossy()))
             .collect::<Vec<_>>();
         paths.sort();
         paths.dedup();
@@ -555,7 +539,9 @@ impl NotificationTracker {
                         &item.team_id
                     }
                 ),
-                _ if !item.project_path.is_empty() => crate::files::path_key(&item.project_path),
+                _ if !item.project_path.is_empty() => {
+                    crate::util::paths::path_key(&item.project_path)
+                }
                 _ => format!("{}:{}", item.provider, item.repo.to_lowercase()),
             };
             let id = if item.id.is_empty() {
@@ -617,7 +603,7 @@ impl Service {
             "gitlab" => convert(gitlab::gitlab_status(self.data_dir.clone())?),
             "azuredevops" => convert(azure_devops::azure_devops_status(self.data_dir.clone())?),
             _ => {
-                let installed = crate::scm::resolve_gui_binary("gh").is_some();
+                let installed = crate::util::env::resolve_gui_binary("gh").is_some();
                 let authenticated = installed
                     && run_gh(
                         &self.cwd,
@@ -994,13 +980,11 @@ pub fn github_work_item_details(
     )?)
 }
 fn gh_root(cwd: &Path) -> PathBuf {
-    let cwd = crate::scm::expand_home(cwd);
+    let cwd = crate::util::env::expand_home(cwd);
     if cwd.is_dir() {
         cwd
     } else {
-        crate::scm::shell::dirs_home()
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
+        crate::util::env::home().unwrap_or_else(std::env::temp_dir)
     }
 }
 pub(super) fn run_gh(root: &Path, args: &[&str], allow_empty: bool) -> Result<String, String> {
@@ -1012,7 +996,7 @@ fn run_command(
     args: &[&str],
     allow_empty: bool,
 ) -> Result<String, String> {
-    let binary = crate::scm::resolve_gui_binary(program).ok_or_else(|| {
+    let binary = crate::util::env::resolve_gui_binary(program).ok_or_else(|| {
         format!(
             "{} is not installed. Install {} and check again.",
             if program == "gh" {
@@ -1031,7 +1015,7 @@ fn run_command(
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_PAGER", "cat")
         .env("GIT_PAGER", "cat");
-    crate::scm::shell::apply_gui_env(&mut command);
+    crate::util::env::apply_gui_env(&mut command);
     crate::process::configure_child(&mut command);
     let output = command.output().map_err(|e| e.to_string())?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();

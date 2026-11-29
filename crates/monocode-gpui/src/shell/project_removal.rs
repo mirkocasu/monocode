@@ -172,12 +172,10 @@ impl Shell {
         self.workspace.projects.retain(|p| p != path);
         self.workspace.project_rail_pinned.remove(path);
         if self.workspace.project == path {
-            let next = self
-                .workspace
-                .projects
-                .first()
-                .cloned()
-                .unwrap_or_else(|| std::env::var("HOME").unwrap_or_else(|_| "/".into()));
+            let next = self.workspace.projects.first().cloned().unwrap_or_else(|| {
+                monocode_core::util::env::home()
+                    .map_or("/".into(), |home| home.display().to_string())
+            });
             if !self.workspace.projects.contains(&next) {
                 self.workspace.add_project(&next);
             }

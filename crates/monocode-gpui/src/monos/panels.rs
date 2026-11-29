@@ -1547,7 +1547,7 @@ impl Monos {
         if rows.is_empty() {
             return empty_state("list-bullet", "No activity in this turn yet.");
         }
-        let key = mono::files::content_hash(&format!("{rows:?}"));
+        let key = monocode_core::util::ids::content_hash(&format!("{rows:?}"));
         if self.activity.as_ref().is_none_or(|(old, _)| old != &key) {
             self.activity = Some((
                 key,
@@ -1874,7 +1874,7 @@ impl Monos {
                     let remove=project.clone();
                     let appearance=self.owner.upgrade().and_then(|o|o.read(cx).workspace.project_appearance.get(project).cloned()).unwrap_or_default();
                     let label=appearance.label(project);
-                    let pretty=std::env::var("HOME").ok().and_then(|home|project.strip_prefix(&home).map(|rest|format!("~{rest}"))).unwrap_or_else(||project.clone());
+                    let pretty=monocode_core::util::paths::tilde(project);
                     let group:SharedString=format!("mono-project-{ix}").into();
                     div().id(("mono-project",ix)).group(group.clone()).min_h(px(48.)).flex().items_center().gap_3().px_3().py_2()
                         .when(ix>0,|d|d.border_t_1().border_color(content(0.04)))

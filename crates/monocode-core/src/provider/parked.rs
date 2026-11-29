@@ -506,10 +506,10 @@ fn park_cancelled(wire: Wire, protocol: Protocol, binding: &Binding, epoch: u64)
 pub fn discard_worktree(path: &Path) {
     let root = path.to_string_lossy();
     idle_pool().lock().unwrap().retain(|p| {
-        !crate::files::is_equal_or_inside(&p.protocol.request.cwd.to_string_lossy(), &root)
+        !crate::util::paths::is_equal_or_inside(&p.protocol.request.cwd.to_string_lossy(), &root)
     });
     for (binding, epoch) in epochs().lock().unwrap().iter_mut() {
-        if crate::files::is_equal_or_inside(&binding.cwd.to_string_lossy(), &root) {
+        if crate::util::paths::is_equal_or_inside(&binding.cwd.to_string_lossy(), &root) {
             *epoch += 1;
         }
     }

@@ -50,7 +50,7 @@ fn transfer_claude(from: &Path, to: &Path, id: &str) -> Result<(), String> {
         &from.join("file-history").join(id),
         &to.join("file-history").join(id),
     )?;
-    copy_durable(&project.join(&name), &dest_project.join(&name))
+    crate::util::fsx::copy_atomic(&project.join(&name), &dest_project.join(&name))
         .map_err(|e| format!("Could not carry the Claude conversation over: {e}"))
 }
 
@@ -68,7 +68,7 @@ fn copy_tree(source: &Path, dest: &Path) -> Result<(), String> {
         if kind.is_dir() {
             copy_tree(&entry.path(), &target)?;
         } else if kind.is_file() {
-            copy_durable(&entry.path(), &target).map_err(|e| e.to_string())?;
+            crate::util::fsx::copy_atomic(&entry.path(), &target).map_err(|e| e.to_string())?;
         }
     }
     Ok(())
@@ -131,7 +131,7 @@ fn transfer_codex(from: &Path, to: &Path, id: &str) -> Result<(), String> {
 
     for path in files.iter().rev() {
         let dest = rollout_dest(to, path)?;
-        copy_durable(path, &dest)
+        crate::util::fsx::copy_atomic(path, &dest)
             .map_err(|e| format!("Could not carry the Codex conversation over: {e}"))?;
     }
     // Closed agents are recorded only in SQLite. Without them, resuming would

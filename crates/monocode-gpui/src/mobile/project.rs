@@ -158,10 +158,10 @@ fn read_text(path: &Path) -> Result<String, String> {
     if !meta.is_file() {
         return Err("Not a file".into());
     }
-    if meta.len() > scm::MAX_TEXT_FILE_BYTES {
+    if meta.len() > monocode_core::util::limits::MAX_TEXT_FILE_BYTES {
         return Err(format!(
             "File is too large to edit (maximum {} MB).",
-            scm::MAX_TEXT_FILE_BYTES / 1024 / 1024
+            monocode_core::util::limits::MAX_TEXT_FILE_BYTES / 1024 / 1024
         ));
     }
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;

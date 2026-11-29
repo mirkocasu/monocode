@@ -4,6 +4,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use monocode_core::{
     agent::{Decision, Question, QuestionItem, QuestionOption},
     store::{RemoteSession, RemoteUpload},
+    util::limits::{HOST_ATTACHMENT_BYTES, HOST_ATTACHMENT_CHUNK_BYTES},
 };
 use serde_json::{Value, json};
 use std::{
@@ -41,7 +42,7 @@ fn update(status: impl Into<String>, finished: bool) -> Update {
     }
 }
 fn command(kind: &str, session_id: Option<&str>) -> Value {
-    let mut value = json!({"type":kind,"commandId":monocode_core::mono::new_id()});
+    let mut value = json!({"type":kind,"commandId":monocode_core::util::ids::new_id()});
     if let Some(id) = session_id {
         value["sessionId"] = json!(id);
     }
@@ -205,8 +206,6 @@ fn dispatch_outbox(
     }
     Ok(())
 }
-const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
-const ATTACHMENT_CHUNK_BYTES: usize = 512 * 1024;
 
 fn attachment_type(path: &std::path::Path) -> (&'static str, &'static str) {
     match path
@@ -245,7 +244,7 @@ fn prepare_attachments(
             return Err(format!("{} is not a file", path.display()));
         }
         let size = metadata.len();
-        if size > MAX_ATTACHMENT_BYTES {
+        if size > HOST_ATTACHMENT_BYTES as u64 {
             return Err(format!(
                 "{} is too large to send to a remote machine (20 MB maximum)",
                 path.display()
@@ -325,7 +324,7 @@ fn upload_pending(
         let metadata = file.metadata().map_err(|e| e.to_string())?;
         if !metadata.is_file()
             || metadata.len() != upload.size
-            || upload.size > MAX_ATTACHMENT_BYTES
+            || upload.size > HOST_ATTACHMENT_BYTES as u64
         {
             return Err(
                 "Attachment changed before upload. Restore the original file before retrying."
@@ -334,7 +333,7 @@ fn upload_pending(
         }
         let mut offset = 0u64;
         loop {
-            let mut data = vec![0; ATTACHMENT_CHUNK_BYTES];
+            let mut data = vec![0; HOST_ATTACHMENT_CHUNK_BYTES];
             let read = file.read(&mut data).map_err(|e| e.to_string())?;
             data.truncate(read);
             if read == 0 && offset > 0 {
@@ -571,7 +570,7 @@ pub(crate) fn run_with_client(
                 create["modelSettings"] = json!(model_settings(&summary.provider, &settings));
                 create["runtimeMode"] = json!(settings.access.id());
                 if let Some(path) = &settings.worktree_cwd {
-                    let remote = monocode_core::remote::parse_remote_path(path)
+                    let remote = monocode_core::util::paths::parse_remote_path(path)
                         .ok_or("Invalid remote worktree")?;
                     if remote.environment_id != binding.project.environment_id {
                         return Err("Worktree belongs to another machine".into());

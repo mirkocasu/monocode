@@ -9,6 +9,9 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::util::env::expand_home;
+use crate::util::json::trimmed_field;
+
 const DEFAULT_LIMIT: u32 = 40;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
@@ -379,7 +382,7 @@ fn azure_devops_work_item_comment_for(
         WIT_COMMENTS_API_VERSION
     );
     let response = azure_post_json(config, &path, json!({ "text": body }))?;
-    Ok(string_field(&response.value, "url").unwrap_or_default())
+    Ok(trimmed_field(&response.value, "url").unwrap_or_default())
 }
 
 fn azure_devops_mr_diff_for(
@@ -703,11 +706,11 @@ fn parse_pr(row: &Value, repo: &str, base_url: &str) -> Option<AzureDevOpsWorkIt
     if number <= 0 {
         return None;
     }
-    let status = string_field(row, "status").unwrap_or_default();
+    let status = trimmed_field(row, "status").unwrap_or_default();
     Some(AzureDevOpsWorkItem {
         kind: "pr".into(),
         number,
-        title: string_field(row, "title").unwrap_or_default(),
+        title: trimmed_field(row, "title").unwrap_or_default(),
         // List responses often omit `_links.web` and even `remoteUrl`, so the
         // last resort builds the standard web URL from request-side data.
         url: pr_link(row)
@@ -715,8 +718,8 @@ fn parse_pr(row: &Value, repo: &str, base_url: &str) -> Option<AzureDevOpsWorkIt
             .or_else(|| pr_url_from_parts(repo, base_url, number))
             .unwrap_or_default(),
         state: normalize_pr_state(&status),
-        updated_at: string_field(row, "closedDate")
-            .or_else(|| string_field(row, "creationDate"))
+        updated_at: trimmed_field(row, "closedDate")
+            .or_else(|| trimmed_field(row, "creationDate"))
             .unwrap_or_default(),
         labels: parse_pr_labels(row),
         assignees: parse_pr_assignees(row),
@@ -732,22 +735,22 @@ fn parse_pr_details(value: &Value) -> Result<AzureDevOpsWorkItemDetails, String>
     }
     let creator = value.get("createdBy");
     Ok(AzureDevOpsWorkItemDetails {
-        body: string_field(value, "description").unwrap_or_default(),
+        body: trimmed_field(value, "description").unwrap_or_default(),
         author: creator
-            .and_then(|user| string_field(user, "displayName"))
+            .and_then(|user| trimmed_field(user, "displayName"))
             .unwrap_or_default(),
         author_avatar_url: creator
-            .and_then(|user| string_field(user, "imageUrl"))
+            .and_then(|user| trimmed_field(user, "imageUrl"))
             .or_else(|| {
                 creator.and_then(|user| {
                     user.get("_links")
                         .and_then(|links| links.get("avatar"))
-                        .and_then(|avatar| string_field(avatar, "href"))
+                        .and_then(|avatar| trimmed_field(avatar, "href"))
                 })
             })
             .unwrap_or_default(),
-        base_ref_name: short_ref(&string_field(value, "targetRefName").unwrap_or_default()),
-        head_ref_name: short_ref(&string_field(value, "sourceRefName").unwrap_or_default()),
+        base_ref_name: short_ref(&trimmed_field(value, "targetRefName").unwrap_or_default()),
+        head_ref_name: short_ref(&trimmed_field(value, "sourceRefName").unwrap_or_default()),
         review_decision: String::new(),
     })
 }
@@ -768,7 +771,7 @@ fn parse_pr_thread(
             .and_then(Value::as_i64)
             .map(|id| id.to_string())
             .unwrap_or_default();
-        let status = string_field(thread, "status").unwrap_or_default();
+        let status = trimmed_field(thread, "status").unwrap_or_default();
         let resolved = matches!(
             status.to_ascii_lowercase().as_str(),
             "fixed" | "closed" | "resolved"
@@ -784,7 +787,7 @@ fn parse_pr_thread(
             {
                 continue;
             }
-            let body = string_field(comment, "content").unwrap_or_default();
+            let body = trimmed_field(comment, "content").unwrap_or_default();
             if body.is_empty() {
                 continue;
             }
@@ -802,14 +805,14 @@ fn parse_pr_thread(
                 },
                 kind: "comment".into(),
                 author: author
-                    .and_then(|user| string_field(user, "displayName"))
+                    .and_then(|user| trimmed_field(user, "displayName"))
                     .unwrap_or_default(),
                 author_avatar_url: author
-                    .and_then(|user| string_field(user, "imageUrl"))
+                    .and_then(|user| trimmed_field(user, "imageUrl"))
                     .unwrap_or_default(),
                 body,
-                created_at: string_field(comment, "publishedDate")
-                    .or_else(|| string_field(comment, "lastUpdatedDate"))
+                created_at: trimmed_field(comment, "publishedDate")
+                    .or_else(|| trimmed_field(comment, "lastUpdatedDate"))
                     .unwrap_or_default(),
                 url: pr_url.into(),
                 state: String::new(),
@@ -837,19 +840,19 @@ fn parse_wit(row: &Value) -> Option<AzureDevOpsWorkItem> {
         return None;
     }
     let fields = row.get("fields")?;
-    let project = string_field(fields, "System.TeamProject").unwrap_or_default();
+    let project = trimmed_field(fields, "System.TeamProject").unwrap_or_default();
     Some(AzureDevOpsWorkItem {
         kind: "issue".into(),
         number,
-        title: string_field(fields, "System.Title").unwrap_or_default(),
+        title: trimmed_field(fields, "System.Title").unwrap_or_default(),
         url: row
             .get("_links")
             .and_then(|links| links.get("html"))
-            .and_then(|html| string_field(html, "href"))
+            .and_then(|html| trimmed_field(html, "href"))
             .unwrap_or_default(),
-        state: normalize_wit_state(&string_field(fields, "System.State").unwrap_or_default()),
-        updated_at: string_field(fields, "System.ChangedDate")
-            .or_else(|| string_field(fields, "System.CreatedDate"))
+        state: normalize_wit_state(&trimmed_field(fields, "System.State").unwrap_or_default()),
+        updated_at: trimmed_field(fields, "System.ChangedDate")
+            .or_else(|| trimmed_field(fields, "System.CreatedDate"))
             .unwrap_or_default(),
         labels: parse_wit_labels(fields),
         assignees: parse_wit_assignees(fields),
@@ -868,12 +871,12 @@ fn parse_wit_details(value: &Value) -> Result<AzureDevOpsWorkItemDetails, String
         .ok_or_else(|| "Azure DevOps did not return that work item".to_string())?;
     let creator = fields.get("System.CreatedBy");
     Ok(AzureDevOpsWorkItemDetails {
-        body: string_field(fields, "System.Description").unwrap_or_default(),
+        body: trimmed_field(fields, "System.Description").unwrap_or_default(),
         author: creator
-            .and_then(|user| string_field(user, "displayName"))
+            .and_then(|user| trimmed_field(user, "displayName"))
             .unwrap_or_default(),
         author_avatar_url: creator
-            .and_then(|user| string_field(user, "imageUrl"))
+            .and_then(|user| trimmed_field(user, "imageUrl"))
             .unwrap_or_default(),
         base_ref_name: String::new(),
         head_ref_name: String::new(),
@@ -893,7 +896,7 @@ fn parse_wit_thread(value: &Value, truncated: bool) -> Result<AzureDevOpsWorkIte
                 .get("commentId")
                 .or_else(|| row.get("id"))
                 .and_then(Value::as_i64)?;
-            let body = string_field(row, "text").unwrap_or_default();
+            let body = trimmed_field(row, "text").unwrap_or_default();
             if body.is_empty() {
                 return None;
             }
@@ -902,14 +905,14 @@ fn parse_wit_thread(value: &Value, truncated: bool) -> Result<AzureDevOpsWorkIte
                 id: id.to_string(),
                 kind: "comment".into(),
                 author: author
-                    .and_then(|user| string_field(user, "displayName"))
+                    .and_then(|user| trimmed_field(user, "displayName"))
                     .unwrap_or_default(),
                 author_avatar_url: author
-                    .and_then(|user| string_field(user, "imageUrl"))
+                    .and_then(|user| trimmed_field(user, "imageUrl"))
                     .unwrap_or_default(),
                 body,
-                created_at: string_field(row, "createdDate").unwrap_or_default(),
-                url: string_field(row, "url").unwrap_or_default(),
+                created_at: trimmed_field(row, "createdDate").unwrap_or_default(),
+                url: trimmed_field(row, "url").unwrap_or_default(),
                 state: String::new(),
                 path: String::new(),
                 line: None,
@@ -948,7 +951,7 @@ fn parse_iteration_change_list(value: &Value) -> Vec<IterationChange> {
     for entry in &entries {
         let item = entry.get("item");
         let path = item
-            .and_then(|item| string_field(item, "path"))
+            .and_then(|item| trimmed_field(item, "path"))
             .unwrap_or_default();
         let is_folder = item
             .and_then(|item| item.get("isFolder"))
@@ -963,7 +966,7 @@ fn parse_iteration_change_list(value: &Value) -> Vec<IterationChange> {
         }
         changes.push(IterationChange {
             path: clean,
-            change_type: string_field(entry, "changeType").unwrap_or_default(),
+            change_type: trimmed_field(entry, "changeType").unwrap_or_default(),
         });
     }
     changes.sort_by(|a, b| a.path.cmp(&b.path));
@@ -1151,10 +1154,7 @@ fn sniff_content(bytes: &[u8]) -> FileContent {
 /// owner-only permissions, so other local users on a shared machine cannot
 /// guess or read the diff scratch files.
 fn create_secure_tmp_dir() -> Option<PathBuf> {
-    let dir = std::env::temp_dir().join(format!(
-        "monocode-ado-diff-{}",
-        crate::accounts::request_id()
-    ));
+    let dir = std::env::temp_dir().join(format!("monocode-ado-diff-{}", uuid::Uuid::new_v4()));
     if fs::create_dir(&dir).is_err() {
         return None;
     }
@@ -1199,7 +1199,7 @@ fn git_unified_hunks(old: Option<&[u8]>, new: Option<&[u8]>) -> Option<(i64, i64
     let null_file: &Path = Path::new(null_device);
     let mut cmd = Command::new("git");
     crate::process::configure_child(&mut cmd);
-    crate::scm::shell::apply_gui_env(&mut cmd);
+    crate::util::env::apply_gui_env(&mut cmd);
     let output = cmd
         .args([
             "-c",
@@ -1291,7 +1291,7 @@ fn parse_pr_labels(row: &Value) -> Vec<AzureDevOpsLabel> {
             labels
                 .iter()
                 .filter_map(|label| {
-                    let name = string_field(label, "name")?;
+                    let name = trimmed_field(label, "name")?;
                     if name.is_empty() {
                         return None;
                     }
@@ -1313,24 +1313,24 @@ fn parse_pr_assignees(row: &Value) -> Vec<AzureDevOpsAssignee> {
             reviewers
                 .iter()
                 .filter_map(|reviewer| {
-                    let login = string_field(reviewer, "displayName")?;
+                    let login = trimmed_field(reviewer, "displayName")?;
                     if login.is_empty() {
                         return None;
                     }
                     Some(AzureDevOpsAssignee {
                         login,
-                        avatar_url: string_field(reviewer, "imageUrl").unwrap_or_default(),
+                        avatar_url: trimmed_field(reviewer, "imageUrl").unwrap_or_default(),
                     })
                 })
                 .collect()
         })
         .unwrap_or_default();
     if let Some(creator) = row.get("createdBy") {
-        if let Some(login) = string_field(creator, "displayName").filter(|name| !name.is_empty()) {
+        if let Some(login) = trimmed_field(creator, "displayName").filter(|name| !name.is_empty()) {
             if !people.iter().any(|person| person.login == login) {
                 people.push(AzureDevOpsAssignee {
                     login,
-                    avatar_url: string_field(creator, "imageUrl").unwrap_or_default(),
+                    avatar_url: trimmed_field(creator, "imageUrl").unwrap_or_default(),
                 });
             }
         }
@@ -1339,7 +1339,7 @@ fn parse_pr_assignees(row: &Value) -> Vec<AzureDevOpsAssignee> {
 }
 
 fn parse_wit_labels(fields: &Value) -> Vec<AzureDevOpsLabel> {
-    string_field(fields, "System.Tags")
+    trimmed_field(fields, "System.Tags")
         .map(|tags| {
             tags.split(';')
                 .map(str::trim)
@@ -1357,13 +1357,13 @@ fn parse_wit_assignees(fields: &Value) -> Vec<AzureDevOpsAssignee> {
     let assigned = fields.get("System.AssignedTo");
     assigned
         .and_then(|user| {
-            let login = string_field(user, "displayName")?;
+            let login = trimmed_field(user, "displayName")?;
             if login.is_empty() {
                 return None;
             }
             Some(vec![AzureDevOpsAssignee {
                 login,
-                avatar_url: string_field(user, "imageUrl").unwrap_or_default(),
+                avatar_url: trimmed_field(user, "imageUrl").unwrap_or_default(),
             }])
         })
         .unwrap_or_default()
@@ -1390,14 +1390,14 @@ fn normalize_wit_state(state: &str) -> String {
 fn pr_link(row: &Value) -> Option<String> {
     row.get("_links")
         .and_then(|links| links.get("web"))
-        .and_then(|web| string_field(web, "href"))
+        .and_then(|web| trimmed_field(web, "href"))
         .filter(|href| !href.is_empty())
 }
 
 fn pr_url_from_repository(row: &Value, number: i64) -> Option<String> {
     let remote = row
         .get("repository")
-        .and_then(|repo| string_field(repo, "remoteUrl"))
+        .and_then(|repo| trimmed_field(repo, "remoteUrl"))
         .filter(|url| !url.is_empty())?;
     Some(format!(
         "{}/pullrequest/{number}",
@@ -1422,8 +1422,8 @@ fn pr_repo_parts(row: &Value) -> (Option<String>, Option<String>) {
     let repository = row.get("repository");
     let project = repository
         .and_then(|repo| repo.get("project"))
-        .and_then(|project| string_field(project, "name"));
-    let repo_name = repository.and_then(|repo| string_field(repo, "name"));
+        .and_then(|project| trimmed_field(project, "name"));
+    let repo_name = repository.and_then(|repo| trimmed_field(repo, "name"));
     (project, repo_name)
 }
 
@@ -1454,7 +1454,7 @@ fn latest_iteration_commits(value: &Value) -> Option<(i64, String, String)> {
     let id = row.get("id").and_then(Value::as_i64)?;
     let commit_id = |key: &str| {
         row.get(key)
-            .and_then(|commit| string_field(commit, "commitId"))
+            .and_then(|commit| trimmed_field(commit, "commitId"))
             .unwrap_or_default()
     };
     let source = commit_id("sourceRefCommit");
@@ -1579,12 +1579,12 @@ fn azure_current_user_id(config: &AzureDevOpsConfig) -> Result<String, String> {
     let id = response
         .value
         .get("authenticatedUser")
-        .and_then(|user| string_field(user, "id"))
+        .and_then(|user| trimmed_field(user, "id"))
         .or_else(|| {
             response
                 .value
                 .get("authorizedUser")
-                .and_then(|user| string_field(user, "id"))
+                .and_then(|user| trimmed_field(user, "id"))
         })
         .unwrap_or_default();
     if id.trim().is_empty() {
@@ -1682,13 +1682,6 @@ fn azure_http_error(status: u16, body: &str) -> String {
             .map(str::to_string)
     });
     message.unwrap_or_else(|| format!("Azure DevOps request failed ({status})"))
-}
-
-fn string_field(value: &Value, key: &str) -> Option<String> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .map(|value| value.trim().to_string())
 }
 
 // ---- URLs / remotes ----
@@ -1793,7 +1786,7 @@ fn encode_segment(value: &str) -> String {
 fn azure_devops_repo_for(root: &Path, organization_url: &str) -> Result<String, String> {
     let mut cmd = Command::new("git");
     crate::process::configure_child(&mut cmd);
-    crate::scm::shell::apply_gui_env(&mut cmd);
+    crate::util::env::apply_gui_env(&mut cmd);
     let output = cmd
         .args(["config", "--get-regexp", r"^remote\..*\.url$"])
         .current_dir(root)
@@ -1995,7 +1988,7 @@ fn write_config(app: &Path, config: &AzureDevOpsConfig) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     let value = serde_json::to_string(config).map_err(|error| error.to_string())?;
-    write_secret_file(&path, &value)
+    crate::util::fsx::write_private(&path, value.as_bytes()).map_err(|error| error.to_string())
 }
 
 fn delete_config(app: &Path) -> Result<(), String> {
@@ -2005,41 +1998,4 @@ fn delete_config(app: &Path) -> Result<(), String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.to_string()),
     }
-}
-
-fn write_secret_file(path: &Path, value: &str) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|error| error.to_string())?;
-        file.write_all(value.as_bytes())
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, value).map_err(|error| error.to_string())
-    }
-}
-
-fn expand_home(input: &str) -> PathBuf {
-    if input == "~" {
-        return crate::scm::shell::dirs_home()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(input));
-    }
-    if let Some(rest) = input.strip_prefix("~/") {
-        return crate::scm::shell::dirs_home()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("~"))
-            .join(rest);
-    }
-    PathBuf::from(input)
 }

@@ -169,7 +169,7 @@ impl Monos {
                 format!(
                     "memory-edit:{}:{}",
                     mono.id,
-                    mono::files::content_hash(line)
+                    monocode_core::util::ids::content_hash(line)
                 )
             })
             .unwrap_or_else(|| "memory-fact".into());
@@ -318,7 +318,7 @@ impl Monos {
                                 let key = format!(
                                     "memory-edit:{}:{}",
                                     this.active.as_deref().unwrap_or_default(),
-                                    mono::files::content_hash(&edit)
+                                    monocode_core::util::ids::content_hash(&edit)
                                 );
                                 let field =
                                     this.field(&key, "Edit memory", memory::fact(&edit), false, cx);
@@ -348,7 +348,9 @@ impl Monos {
                                             let key = format!(
                                                 "memory-edit:{}:{}",
                                                 this.active.as_deref().unwrap_or_default(),
-                                                mono::files::content_hash(&edit_button)
+                                                monocode_core::util::ids::content_hash(
+                                                    &edit_button
+                                                )
                                             );
                                             let field = this.field(
                                                 &key,

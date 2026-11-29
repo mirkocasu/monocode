@@ -487,7 +487,10 @@ impl Accounts {
             .items_center()
             .gap_3()
             .children(snapshot.windows.iter().map(|w| {
-                let used = if w.resets_at.is_some_and(|at| at <= usage::now_ms()) {
+                let used = if w
+                    .resets_at
+                    .is_some_and(|at| at <= monocode_core::time::now_ms() as i64)
+                {
                     0.
                 } else {
                     w.used_percent
@@ -592,7 +595,7 @@ impl Accounts {
         if adding {
             return self.editor_row(cx);
         }
-        let now = usage::now_ms();
+        let now = monocode_core::time::now_ms() as i64;
         let mut rows = div()
             .id("provider-account-choices")
             .role(Role::Group)
@@ -879,7 +882,7 @@ fn meter(w: &usage::Window, now: i64, show_remaining: bool) -> Div {
     let reset = match w.resets_at {
         None => w.label(),
         Some(at) if at <= now => "reset due".into(),
-        Some(at) => usage::duration(at - now),
+        Some(at) => monocode_core::time::duration(at - now),
     };
     div()
         .flex_1()

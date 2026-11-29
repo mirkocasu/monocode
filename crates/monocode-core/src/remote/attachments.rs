@@ -3,9 +3,9 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 
+use crate::util::limits::{HOST_ATTACHMENT_BYTES, HOST_ATTACHMENT_CHUNK_BYTES};
+
 const PREFIX: &str = "remote-attachment://";
-const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
-const MAX_CHUNK_BYTES: usize = 512 * 1024;
 
 fn encode(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
@@ -31,7 +31,7 @@ pub fn parse_source(value: &str) -> Option<AttachmentSource> {
     let size = size
         .parse::<usize>()
         .ok()
-        .filter(|size| *size <= MAX_ATTACHMENT_BYTES)?;
+        .filter(|size| *size <= HOST_ATTACHMENT_BYTES)?;
     let mut parts = path.split('/');
     let environment = decode(parts.next()?)?;
     let session = decode(parts.next()?)?;
@@ -77,7 +77,7 @@ pub fn qualify_snapshot(snapshot: &mut Value, environment: &str, session_id: &st
                         .zip(
                             file["size"]
                                 .as_u64()
-                                .filter(|size| *size <= MAX_ATTACHMENT_BYTES as u64),
+                                .filter(|size| *size <= HOST_ATTACHMENT_BYTES as u64),
                         )
                         .filter(|_| !environment.is_empty() && !session_id.is_empty())
                         .map(|(id, size)| {
@@ -115,7 +115,7 @@ fn download(
     size: usize,
     mut request: impl FnMut(usize) -> Result<Value, String>,
 ) -> Result<Vec<u8>, String> {
-    if size > MAX_ATTACHMENT_BYTES {
+    if size > HOST_ATTACHMENT_BYTES {
         return Err("Image is larger than 20 MB.".into());
     }
     let mut bytes = Vec::with_capacity(size);
@@ -123,7 +123,7 @@ fn download(
         let chunk = request(bytes.len())?;
         let encoded = chunk["data"]
             .as_str()
-            .filter(|data| data.len() <= MAX_CHUNK_BYTES.div_ceil(3) * 4)
+            .filter(|data| data.len() <= HOST_ATTACHMENT_CHUNK_BYTES.div_ceil(3) * 4)
             .ok_or("Invalid image transfer")?;
         let offset = chunk["offset"]
             .as_u64()
@@ -135,7 +135,7 @@ fn download(
         if chunk["size"].as_u64() != Some(size as u64)
             || offset <= bytes.len()
             || offset > size
-            || data.len() > MAX_CHUNK_BYTES
+            || data.len() > HOST_ATTACHMENT_CHUNK_BYTES
             || data.len() != offset - bytes.len()
             || (offset < size && data.len() % 3 != 0)
         {
@@ -209,6 +209,6 @@ mod tests {
         assert!(download(3, |_| Ok(json!({"size":4,"offset":3,"data":"YWJj"}))).is_err());
         assert!(download(3, |_| Ok(json!({"size":3,"offset":0,"data":""}))).is_err());
         assert!(download(4, |_| Ok(json!({"size":4,"offset":2,"data":"YWI="}))).is_err());
-        assert!(download(MAX_ATTACHMENT_BYTES + 1, |_| unreachable!()).is_err());
+        assert!(download(HOST_ATTACHMENT_BYTES + 1, |_| unreachable!()).is_err());
     }
 }

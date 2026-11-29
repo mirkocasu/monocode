@@ -17,7 +17,7 @@ use monocode_core::mobile::Status;
 use std::{
     collections::HashSet,
     sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 /// Tailwind's amber-500 and emerald-500.
@@ -104,12 +104,6 @@ pub(super) fn short_fingerprint(fingerprint: &str) -> String {
     } else {
         short
     }
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 impl SettingsView {
@@ -820,7 +814,9 @@ impl SettingsView {
             return None;
         }
         let invite = self.ctx.mobile_invite.clone()?;
-        let left = invite.expires.saturating_sub(now());
+        let left = invite
+            .expires
+            .saturating_sub(monocode_core::time::now_ms() / 1000);
         let expired = left == 0;
         let busy = self.mobile.pairing.is_some();
         let qr = self.invite_qr(&invite.url);
@@ -1322,7 +1318,7 @@ mod tests {
                                     mobile: Some(Status::default()),
                                     mobile_invite: Some(monocode_core::mobile::Invite {
                                         url: format!("monocode://pair?i={}", "A".repeat(600)),
-                                        expires: now() + 900,
+                                        expires: monocode_core::time::now_ms() / 1000 + 900,
                                     }),
                                     ..Default::default()
                                 },

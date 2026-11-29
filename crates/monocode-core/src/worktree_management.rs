@@ -34,7 +34,7 @@ pub fn status(cwd: &Path, tree: &crate::git::Worktree) -> (bool, Option<bool>, u
 }
 pub fn check(cwd: &Path, path: &Path) -> Result<crate::git::Worktree, String> {
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let key = crate::files::path_key(&canonical.to_string_lossy());
+    let key = crate::util::paths::path_key(&canonical.to_string_lossy());
     let tree = crate::git::snapshot(cwd)?
         .worktrees
         .into_iter()
@@ -42,7 +42,7 @@ pub fn check(cwd: &Path, path: &Path) -> Result<crate::git::Worktree, String> {
             let canonical = Path::new(&t.path)
                 .canonicalize()
                 .unwrap_or_else(|_| PathBuf::from(&t.path));
-            crate::files::path_key(&canonical.to_string_lossy()) == key
+            crate::util::paths::path_key(&canonical.to_string_lossy()) == key
         })
         .ok_or("This path is not a registered worktree of this repository")?;
     if tree.main {

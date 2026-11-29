@@ -743,7 +743,7 @@ impl QuickComposer {
             let dir = paste_staging_dir();
             let path = dir.join(format!(
                 "pasted-{}.{}",
-                monocode_core::mono::new_id(),
+                monocode_core::util::ids::new_id(),
                 image.format().extension()
             ));
             match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, image.bytes())) {
@@ -786,7 +786,10 @@ impl QuickComposer {
         crate::traffic_lights::hide(window);
         let path = std::env::temp_dir()
             .join("monocode-quick-composer")
-            .join(format!("screenshot-{}.png", monocode_core::mono::new_id()));
+            .join(format!(
+                "screenshot-{}.png",
+                monocode_core::util::ids::new_id()
+            ));
         let work = cx.background_executor().spawn({
             let path = path.clone();
             async move {
@@ -929,9 +932,6 @@ fn pill(
 /// Tailwind's amber-400, which marks full access and fast mode.
 fn amber(alpha: f32) -> gpui::Hsla {
     gpui::Hsla::from(gpui::rgb(0xfbbf24)).opacity(alpha)
-}
-fn effort_name(value: &str) -> String {
-    crate::conversation::effort_name(value)
 }
 impl QuickComposer {
     fn header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1688,7 +1688,7 @@ impl QuickComposer {
             }
         };
         let pick_down = pick.clone();
-        let effort_label: SharedString = effort_name(&selected).into();
+        let effort_label: SharedString = crate::conversation::effort_name(&selected).into();
         Some(
             div()
                 .flex_shrink_0()

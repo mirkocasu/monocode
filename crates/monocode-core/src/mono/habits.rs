@@ -156,7 +156,7 @@ impl Habit {
         }
         let next_run_at = schedule.next(now)?;
         Ok(Self {
-            id: super::new_id(),
+            id: crate::util::ids::new_id(),
             name: name.trim().into(),
             instructions: instructions.trim().into(),
             schedule,

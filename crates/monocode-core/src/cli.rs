@@ -33,7 +33,7 @@ pub fn output(
     timeout: Duration,
 ) -> Result<String, String> {
     let mut command = Command::new(binary);
-    crate::scm::shell::apply_gui_env(&mut command);
+    crate::util::env::apply_gui_env(&mut command);
     command
         .args(args)
         .current_dir(cwd)
@@ -98,9 +98,7 @@ pub fn inspect(kind: Kind, path: Option<&str>) -> Result<Inspection, String> {
     if !path.is_file() {
         return Err("CLI executable does not exist.".into());
     }
-    let cwd = crate::scm::shell::dirs_home()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"));
+    let cwd = crate::util::env::home().unwrap_or_else(|| PathBuf::from("/"));
     let version = output(&path, &["--version".into()], &cwd, Duration::from_secs(10))?;
     if kind == Kind::Codex
         && !regex::Regex::new(r"^codex-cli\s+\d+\.\d+\.\d+")

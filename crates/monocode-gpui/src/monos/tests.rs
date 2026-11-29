@@ -308,7 +308,10 @@ fn detail_pages_slide_over_the_overview_and_back_without_recreating_content(
     }
 }
 fn setup(cx: &mut TestAppContext) -> Setup {
-    let dir = std::env::temp_dir().join(format!("native-monos-{}", mono::new_id()));
+    let dir = std::env::temp_dir().join(format!(
+        "native-monos-{}",
+        monocode_core::util::ids::new_id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let project = dir.to_string_lossy().to_string();
     let store = Arc::new(Mutex::new(Store::open(&dir.join("native.sqlite")).unwrap()));
@@ -758,7 +761,7 @@ fn durable_app_receipts_survive_cache_eviction_and_invalid_receipts_do_not_repea
     let key = format!(
         "mono-app-receipt:{}:{}",
         s.session,
-        mono::files::content_hash("corrupt-habit")
+        monocode_core::util::ids::content_hash("corrupt-habit")
     );
     locked(&s.store)
         .unwrap()
@@ -994,7 +997,7 @@ fn mono_app_launch_visibility_can_be_toggled_and_survives_roster_reload(cx: &mut
 #[gpui::test]
 fn queued_messages_are_saved_before_dispatch_and_do_not_run_while_blocked(cx: &mut TestAppContext) {
     let s = setup(cx);
-    let message = mono::new_id();
+    let message = monocode_core::util::ids::new_id();
     cx.update(|cx| {
         s.manager.update(cx, |m, cx| {
             m.roster.get_mut(&s.id).unwrap().outbox.push(Message {

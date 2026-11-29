@@ -4,6 +4,7 @@ mod webview;
 mod workspace_preferences;
 mod workspace_snapshot;
 
+use crate::util::paths::normalize;
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -201,7 +202,7 @@ impl DesktopPreferences {
                         }
                     }
                     (
-                        crate::files::path_key(path),
+                        crate::util::paths::path_key(path),
                         json!({
                             "provider":provider,
                             "models":models,
@@ -233,13 +234,14 @@ impl DesktopPreferences {
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default()
             .iter()
-            .filter_map(|v| v["path"].as_str().map(crate::files::path_key))
+            .filter_map(|v| v["path"].as_str().map(crate::util::paths::path_key))
             .collect();
         let mut candidates = Vec::new();
         for item in recents {
             if let Some(path) = item["path"].as_str().filter(|p| project_path(p)) {
-                let path = normalize_path(path);
-                if !archived.contains(&crate::files::path_key(&path)) && !candidates.contains(&path)
+                let path = normalize(path);
+                if !archived.contains(&crate::util::paths::path_key(&path))
+                    && !candidates.contains(&path)
                 {
                     candidates.push(path);
                 }
@@ -256,20 +258,20 @@ impl DesktopPreferences {
         let pinned: HashSet<String> = pinned
             .iter()
             .filter_map(Value::as_str)
-            .map(crate::files::path_key)
+            .map(crate::util::paths::path_key)
             .collect();
         let mut ordered = Vec::new();
         for path in order
             .iter()
             .filter_map(Value::as_str)
-            .map(normalize_path)
+            .map(normalize)
             .chain(candidates.iter().cloned())
         {
             if candidates.contains(&path) && !ordered.contains(&path) {
                 ordered.push(path);
             }
         }
-        ordered.sort_by_key(|path| !pinned.contains(&crate::files::path_key(path)));
+        ordered.sort_by_key(|path| !pinned.contains(&crate::util::paths::path_key(path)));
         Some(ordered)
     }
 
@@ -315,7 +317,7 @@ impl DesktopPreferences {
                     json!(value)
                 };
                 let matching: Vec<String> = if path.contains('/') || path.contains('\\') {
-                    vec![normalize_path(path)]
+                    vec![normalize(path)]
                 } else {
                     projects
                         .iter()
@@ -402,7 +404,7 @@ impl DesktopPreferences {
                         .contains(s)
                     })
                     .unwrap_or("none");
-                out.entry(normalize_path(path)).or_insert_with(|| json!({})).as_object_mut().unwrap().insert("background".into(), json!({"path":path_value, "empty_opacity":empty, "session_opacity":session, "scope":scope, "effect":effect}));
+                out.entry(normalize(path)).or_insert_with(|| json!({})).as_object_mut().unwrap().insert("background".into(), json!({"path":path_value, "empty_opacity":empty, "session_opacity":session, "scope":scope, "effect":effect}));
             }
         }
         out
@@ -456,29 +458,14 @@ fn reconcile_value(
     source.cloned()
 }
 
-fn normalize_path(path: &str) -> String {
-    let path = if path.contains('\\')
-        && (path.as_bytes().get(1) == Some(&b':') || path.starts_with("\\\\"))
-    {
-        path.replace('\\', "/")
-    } else {
-        path.to_owned()
-    };
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() {
-        "/".into()
-    } else {
-        trimmed.into()
-    }
-}
 fn project_path(path: &str) -> bool {
-    let path = normalize_path(path);
+    let path = normalize(path);
     !path.is_empty()
         && path != "/"
         && path != "~"
         && !path.contains(".app/")
         && !(path.len() == 2 && path.ends_with(':'))
-        && crate::accounts::home().is_none_or(|home| Path::new(&path) != home)
+        && crate::util::env::home().is_none_or(|home| Path::new(&path) != home)
 }
 fn merge_projects(old: Option<&Value>, current: &Value, source: &Value) -> Value {
     let Some(old) = old.and_then(Value::as_array) else {
@@ -744,7 +731,7 @@ mod tests {
             return;
         };
         let linux = dir.join("localstorage/tauri_localhost_0.localstorage");
-        let macos = crate::accounts::home()
+        let macos = crate::util::env::home()
             .map(|home| home.join("Library/WebKit/com.monocode.desktop/WebsiteData/Default"));
         if !linux.is_file() && macos.as_ref().is_none_or(|root| !root.is_dir()) {
             return;

@@ -147,16 +147,14 @@ pub fn resolve_auto(kind: Kind) -> Option<PathBuf> {
     if let Some(path) = std::env::var_os(key).filter(|s| !s.is_empty()) {
         return Some(path.into());
     }
-    let mut candidates: Vec<PathBuf> = Some(std::ffi::OsString::from(
-        crate::scm::shell::gui_search_path(),
-    ))
-    .into_iter()
-    .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
-    .filter(|p| !p.as_os_str().is_empty())
-    .map(|p| p.join(kind.binary_name()))
-    .collect();
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        let home = PathBuf::from(home);
+    let mut candidates: Vec<PathBuf> =
+        Some(std::ffi::OsString::from(crate::util::env::gui_search_path()))
+            .into_iter()
+            .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join(kind.binary_name()))
+            .collect();
+    if let Some(home) = crate::util::env::home() {
         for dir in kind.install_dirs().iter().copied().chain([
             ".local/bin",
             ".bun/bin",
@@ -1339,10 +1337,8 @@ pub fn run_text(mut request: Request, cancel: Arc<AtomicBool>) -> Result<String,
 
 pub(crate) fn catalog_for(kind: Kind, account: crate::accounts::Profile) -> Result<Value, String> {
     let binary = resolve(kind).ok_or_else(|| kind.unavailable_hint())?;
-    let cwd = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or(std::env::current_dir().map_err(|e| e.to_string())?);
+    let cwd =
+        crate::util::env::home().unwrap_or(std::env::current_dir().map_err(|e| e.to_string())?);
     run_process(
         Request {
             kind,
@@ -1406,7 +1402,7 @@ fn run_operation(
         }
     }
     let mut command = Command::new(&request.binary);
-    crate::scm::shell::apply_gui_env(&mut command);
+    crate::util::env::apply_gui_env(&mut command);
     command.envs(&request.settings.environment);
     request.settings.account.apply(request.kind, &mut command)?;
     match request.kind {

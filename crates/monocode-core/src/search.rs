@@ -121,23 +121,6 @@ pub fn project_name(path: &str) -> String {
         .unwrap_or(path)
         .to_owned()
 }
-fn pretty_path(path: &str) -> String {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .and_then(|home| {
-            std::path::Path::new(path)
-                .strip_prefix(home)
-                .ok()
-                .map(|relative| {
-                    if relative.as_os_str().is_empty() {
-                        "~".into()
-                    } else {
-                        format!("~/{}", relative.display())
-                    }
-                })
-        })
-        .unwrap_or_else(|| path.to_owned())
-}
 /// Port of shared/lib/fuzzy.ts. Positions are native UTF-8 byte ranges.
 pub fn fuzzy(query: &str, text: &str) -> Option<(i64, Vec<Range<usize>>)> {
     let chars: Vec<_> = text
@@ -212,7 +195,7 @@ pub fn projects(paths: &[String], query: &str) -> Vec<Hit> {
                 id: format!("project:{path}"),
                 target: Target::Project(path.clone()),
                 title,
-                meta: pretty_path(path),
+                meta: crate::util::paths::tilde(path),
                 provider: String::new(),
                 highlights,
                 score,

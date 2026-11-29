@@ -285,7 +285,7 @@ impl Monos {
             },
             Err(error) => (
                 Roster::default(),
-                std::env::temp_dir().join(mono::new_id()),
+                std::env::temp_dir().join(monocode_core::util::ids::new_id()),
                 Some(error),
             ),
         };
@@ -693,9 +693,8 @@ impl Monos {
                     .collect::<Vec<_>>();
                 return Ok::<_, String>((summary, None, delivered));
             }
-            let home = std::env::var("HOME")
-                .or_else(|_| std::env::var("USERPROFILE"))
-                .unwrap_or_else(|_| ".".into());
+            let home = monocode_core::util::env::home()
+                .map_or(".".into(), |home| home.display().to_string());
             let provider = prefs
                 .default_provider
                 .as_deref()
@@ -920,7 +919,7 @@ impl Monos {
     ) {
         if let Some(mono) = self.roster.get_mut(id) {
             mono.outbox.push(Message {
-                id: mono::new_id(),
+                id: monocode_core::util::ids::new_id(),
                 text,
                 sent_at: Some(monocode_core::time::now_ms()),
                 internal,
@@ -1053,7 +1052,7 @@ impl Monos {
                         if let Some(queued) = mono.outbox.iter_mut().find(|m| m.id == sent.id) {
                             queued.error = Some(status);
                         } else {
-                            sent.id = mono::new_id();
+                            sent.id = monocode_core::util::ids::new_id();
                             sent.error = Some(status);
                             mono.outbox.insert(0, sent);
                         }

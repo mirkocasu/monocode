@@ -60,7 +60,7 @@ pub fn rewind_last_turn(
     // It must not later resume with a pre-revert in-memory context.
     parked::discard_session(&request);
     let mut command = Command::new(&request.binary);
-    crate::scm::shell::apply_gui_env(&mut command);
+    crate::util::env::apply_gui_env(&mut command);
     command.envs(&request.settings.environment);
     request.settings.account.apply(request.kind, &mut command)?;
     if request.kind == Kind::Codex {

@@ -6,7 +6,7 @@ impl Store {
     /// provider accepts it. Queue delivery uses this same stable message ID.
     pub fn prepare_app_prompt(&self, id: i64, request: &str, prompt: &str) -> Result<(), String> {
         let mut state = self.follow_ups(id)?;
-        let message_id = format!("app-prompt-{}", crate::mono::files::content_hash(request));
+        let message_id = format!("app-prompt-{}", crate::util::ids::content_hash(request));
         if state.draft.is_none() && !state.messages.iter().any(|m| m.id == message_id) {
             state.revision += 1;
             state.draft = Some(crate::follow_up::Message {
@@ -31,7 +31,7 @@ impl Store {
     ) -> Result<(Session, bool), String> {
         let key = format!(
             "operator-app-launch:{caller}:{}",
-            crate::mono::files::content_hash(request)
+            crate::util::ids::content_hash(request)
         );
         let previous = self
             .setting(&key)?
@@ -55,7 +55,7 @@ impl Store {
             self.save_setting(&key, &json!({"fingerprint":fingerprint}).to_string())?;
             let original = format!(
                 "operator-{}",
-                crate::mono::files::content_hash(&format!("{caller}:{request}"))
+                crate::util::ids::content_hash(&format!("{caller}:{request}"))
             );
             let result = self.shared_create_named(provider, project, &original)?;
             self.save_setting(

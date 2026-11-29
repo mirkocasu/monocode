@@ -27,10 +27,10 @@ struct State {
 }
 
 pub(crate) fn init() {
-    let Some(home) = std::env::var_os("HOME") else {
+    let Some(home) = monocode_core::util::env::home() else {
         return;
     };
-    let directory = PathBuf::from(home).join("Library/Logs/Monocode Native");
+    let directory = home.join("Library/Logs/Monocode Native");
     if std::fs::create_dir_all(&directory).is_err() {
         return;
     }

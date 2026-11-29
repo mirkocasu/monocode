@@ -33,7 +33,7 @@ fn flag(v: &Value, key: &str, default: bool) -> bool {
     v.get(key).and_then(Value::as_bool).unwrap_or(default)
 }
 fn fingerprint(call: &Call) -> String {
-    files::content_hash(&format!("{}:{}", call.action, call.input))
+    monocode_core::util::ids::content_hash(&format!("{}:{}", call.action, call.input))
 }
 impl Monos {
     fn app_caller(&self, call: &Call) -> Result<Mono, String> {
@@ -69,7 +69,7 @@ impl Monos {
         let receipt_key = format!(
             "mono-app-receipt:{}:{}",
             call.session,
-            files::content_hash(&call.request_id)
+            monocode_core::util::ids::content_hash(&call.request_id)
         );
         let receipt =
             serde_json::to_string(&(fingerprint(&call), result.clone())).unwrap_or_default();
@@ -191,7 +191,7 @@ impl Monos {
         let receipt_key = format!(
             "mono-app-receipt:{}:{}",
             call.session,
-            files::content_hash(&call.request_id)
+            monocode_core::util::ids::content_hash(&call.request_id)
         );
         let store = self.store.clone();
         let lookup = cx.background_executor().spawn(async move {
@@ -550,7 +550,9 @@ impl Monos {
                     .map(|o| o.read(cx).mono_groups(&project))
                     .unwrap_or_default();
                 if let Some(name) = input.get("newFolderName").and_then(Value::as_str) {
-                    if let Some(folder) = groups.create_folder(&[session], mono::new_id()) {
+                    if let Some(folder) =
+                        groups.create_folder(&[session], monocode_core::util::ids::new_id())
+                    {
                         groups.rename_folder(&folder, name);
                     }
                 } else if let Some(folder) = input.get("folderId").and_then(Value::as_str) {
@@ -604,7 +606,7 @@ impl Monos {
                         return;
                     }
                 };
-                card["id"] = json!(mono::new_id());
+                card["id"] = json!(monocode_core::util::ids::new_id());
                 if card["type"] == "session" {
                     let session = card["sessionId"].as_i64().unwrap();
                     let view = self
@@ -630,10 +632,10 @@ impl Monos {
                     });
                 }
                 if card["type"] == "pr" {
-                    let cwd =
-                        mono.projects.first().cloned().unwrap_or_else(|| {
-                            std::env::var("HOME").unwrap_or_else(|_| ".".into())
-                        });
+                    let cwd = mono.projects.first().cloned().unwrap_or_else(|| {
+                        monocode_core::util::env::home()
+                            .map_or(".".into(), |home| home.display().to_string())
+                    });
                     self.call_work(
                         call,
                         target,
@@ -677,7 +679,7 @@ impl Monos {
                                 .get("id")
                                 .and_then(Value::as_str)
                                 .map(str::to_owned)
-                                .unwrap_or_else(mono::new_id);
+                                .unwrap_or_else(monocode_core::util::ids::new_id);
                             let now = now_ms();
                             let document = Document {
                                 id: id.clone(),
@@ -708,7 +710,7 @@ impl Monos {
                             }
                             self.documents.remove(&id);
                             self.html_documents.remove(&id);
-                            self.hold_card(call.session,&mono.id,json!({"id":mono::new_id(),"type":"document","documentId":id,"title":document.title,"summary":document.summary}));
+                            self.hold_card(call.session,&mono.id,json!({"id":monocode_core::util::ids::new_id(),"type":"document","documentId":id,"title":document.title,"summary":document.summary}));
                             self.save(cx);
                             Ok(json!(document))
                         }
@@ -770,7 +772,7 @@ if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=ena
             .iter()
             .find(|f| f.name == mono.label())
             .map(|f| f.id.clone())
-            .or_else(|| groups.create_folder(&[session], mono::new_id()));
+            .or_else(|| groups.create_folder(&[session], monocode_core::util::ids::new_id()));
         if let Some(folder) = folder {
             groups.rename_folder(&folder, &mono.label());
             let color = mono::COLORS_MONO

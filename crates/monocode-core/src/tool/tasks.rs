@@ -1,5 +1,6 @@
 //! Structured task and delegated-run presentation. Never infer work from prose.
 use super::{ToolCall, ToolState};
+use crate::util::json::as_text;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -80,8 +81,9 @@ impl TaskList {
             .filter_map(|row| {
                 let text = ["content", "activeForm", "text", "step"]
                     .iter()
-                    .find_map(|key| string(&row[*key]))?;
-                let id = string(&row["id"]).or_else(|| row["id"].as_i64().map(|id| id.to_string()));
+                    .find_map(|key| as_text(&row[*key]))?;
+                let id =
+                    as_text(&row["id"]).or_else(|| row["id"].as_i64().map(|id| id.to_string()));
                 Some(Task {
                     id,
                     text,
@@ -91,7 +93,7 @@ impl TaskList {
             .collect();
         Some(Self {
             items,
-            explanation: string(&value["explanation"]).unwrap_or_default(),
+            explanation: as_text(&value["explanation"]).unwrap_or_default(),
         })
     }
 }
@@ -147,7 +149,7 @@ impl AgentStep {
             display["nativePanel"] = serde_json::to_value(panel).unwrap_or(Value::Null);
         }
         let text = format!("{action} {target}").trim().to_owned();
-        let tool_kind = string(&display["kind"])
+        let tool_kind = as_text(&display["kind"])
             .filter(|kind| kind != "other")
             .or_else(|| matches!(call.panel(), Some(Panel::Agent(_))).then(|| "agent".into()))
             .unwrap_or_else(|| call.name.clone());
@@ -187,7 +189,7 @@ impl AgentStep {
         if let Some(preview) = &self.preview {
             display["preview"] = preview.clone();
         }
-        let name = string(&display["nativeName"])
+        let name = as_text(&display["nativeName"])
             .or_else(|| {
                 self.tool_kind
                     .as_deref()
@@ -244,13 +246,13 @@ impl AgentStep {
 impl AgentRun {
     pub fn from_input(input: &Value) -> Self {
         Self {
-            name: string(&input["name"])
-                .or_else(|| string(&input["agentName"]))
+            name: as_text(&input["name"])
+                .or_else(|| as_text(&input["agentName"]))
                 .or_else(|| agent_path_name(input)),
-            model: string(&input["model"]),
-            agent_type: string(&input["subagent_type"]),
-            brief: string(&input["description"])
-                .or_else(|| string(&input["prompt"]))
+            model: as_text(&input["model"]),
+            agent_type: as_text(&input["subagent_type"]),
+            brief: as_text(&input["description"])
+                .or_else(|| as_text(&input["prompt"]))
                 .unwrap_or_default(),
             ..Self::default()
         }
@@ -442,18 +444,10 @@ pub fn bound(text: &mut String, limit: usize) {
         *text = format!("… earlier content omitted …\n{}", &text[at..]);
     }
 }
-fn string(value: &Value) -> Option<String> {
-    value
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
-
 /// Codex reports task names as paths in both collaboration item formats.
 /// Match the retained Tauri adapter's leaf formatting and "subagent" suffix.
 fn agent_path_name(input: &Value) -> Option<String> {
-    let path = string(&input["agentPath"]).or_else(|| string(&input["agent_path"]))?;
+    let path = as_text(&input["agentPath"]).or_else(|| as_text(&input["agent_path"]))?;
     let leaf = path.split(['/', '\\']).rfind(|part| !part.is_empty())?;
     static SEPARATORS: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"[_-]+").unwrap());
@@ -614,13 +608,13 @@ pub fn from_desktop(block: &Value) -> Option<Panel> {
         return TaskList::from_value(&block["taskList"]).map(Panel::Tasks);
     }
     let agent = &block["agentRun"];
-    let title = string(&block["text"])
-        .or_else(|| string(&block["tool"]["title"]))
+    let title = as_text(&block["text"])
+        .or_else(|| as_text(&block["tool"]["title"]))
         .unwrap_or_default();
     if !agent.is_object() && !is_agent_tool(block["tool"]["kind"].as_str(), &title) {
         return None;
     }
-    let mut name = agent.get("name").and_then(string);
+    let mut name = agent.get("name").and_then(as_text);
     if name
         .as_deref()
         .is_none_or(|name| name.eq_ignore_ascii_case("Subagent"))
@@ -642,7 +636,7 @@ pub fn from_desktop(block: &Value) -> Option<Panel> {
     }
     let brief = agent
         .get("nativeBrief")
-        .and_then(string)
+        .and_then(as_text)
         .unwrap_or_else(|| if name.is_none() { title } else { String::new() });
     let mut run = AgentRun {
         ids: agent
@@ -650,11 +644,11 @@ pub fn from_desktop(block: &Value) -> Option<Panel> {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter_map(string)
+            .filter_map(as_text)
             .collect(),
         name,
-        model: agent.get("model").and_then(string),
-        agent_type: agent.get("agentType").and_then(string),
+        model: agent.get("model").and_then(as_text),
+        agent_type: agent.get("agentType").and_then(as_text),
         brief,
         ..AgentRun::default()
     };
@@ -664,7 +658,7 @@ pub fn from_desktop(block: &Value) -> Option<Panel> {
         .into_iter()
         .flatten()
     {
-        let Some(id) = string(&step["id"]) else {
+        let Some(id) = as_text(&step["id"]) else {
             continue;
         };
         let mut display = step
@@ -691,8 +685,8 @@ pub fn from_desktop(block: &Value) -> Option<Panel> {
         // stored result while projecting it into the native transcript.
         run.steps.push(AgentStep {
             id,
-            kind: string(&step["kind"]).unwrap_or_else(|| "tool".into()),
-            text: string(&step["text"]).unwrap_or_default(),
+            kind: as_text(&step["kind"]).unwrap_or_else(|| "tool".into()),
+            text: as_text(&step["text"]).unwrap_or_default(),
             state: step["status"].as_str().map(|status| match status {
                 "completed" | "success" => ToolState::Completed,
                 "failed" | "error" => ToolState::Failed,
@@ -700,7 +694,7 @@ pub fn from_desktop(block: &Value) -> Option<Panel> {
                 _ => ToolState::Running,
             }),
             detail,
-            tool_kind: string(&step["toolKind"]).or_else(|| string(&display["kind"])),
+            tool_kind: as_text(&step["toolKind"]).or_else(|| as_text(&display["kind"])),
             preview: step
                 .get("preview")
                 .filter(|value| value.is_object())

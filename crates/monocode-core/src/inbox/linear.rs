@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::util::json::trimmed_field;
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -368,9 +369,9 @@ fn parse_linear_teams(data: &Value) -> Result<Vec<LinearTeam>, String> {
     Ok(nodes
         .iter()
         .filter_map(|node| {
-            let id = string_field(node, "id")?;
-            let key = string_field(node, "key").unwrap_or_default();
-            let name = string_field(node, "name").unwrap_or_else(|| key.clone());
+            let id = trimmed_field(node, "id")?;
+            let key = trimmed_field(node, "key").unwrap_or_default();
+            let name = trimmed_field(node, "name").unwrap_or_else(|| key.clone());
             if id.is_empty() {
                 return None;
             }
@@ -388,28 +389,28 @@ fn parse_linear_issues(data: &Value) -> Result<Vec<LinearIssue>, String> {
 }
 
 fn parse_linear_issue(node: &Value) -> Option<LinearIssue> {
-    let id = string_field(node, "id")?;
+    let id = trimmed_field(node, "id")?;
     if id.is_empty() {
         return None;
     }
-    let identifier = string_field(node, "identifier").unwrap_or_default();
+    let identifier = trimmed_field(node, "identifier").unwrap_or_default();
     let number = node.get("number").and_then(Value::as_i64).unwrap_or(0);
     let team = node.get("team");
     let team_id = team
-        .and_then(|value| string_field(value, "id"))
+        .and_then(|value| trimmed_field(value, "id"))
         .unwrap_or_default();
     let team_key = team
-        .and_then(|value| string_field(value, "key"))
+        .and_then(|value| trimmed_field(value, "key"))
         .unwrap_or_default();
     let team_name = team
-        .and_then(|value| string_field(value, "name"))
+        .and_then(|value| trimmed_field(value, "name"))
         .unwrap_or_else(|| team_key.clone());
     let project = node.get("project");
     let project_id = project
-        .and_then(|value| string_field(value, "id"))
+        .and_then(|value| trimmed_field(value, "id"))
         .unwrap_or_default();
     let project_name = project
-        .and_then(|value| string_field(value, "name"))
+        .and_then(|value| trimmed_field(value, "name"))
         .unwrap_or_default();
     let state = node.get("state");
     Some(LinearIssue {
@@ -418,15 +419,15 @@ fn parse_linear_issue(node: &Value) -> Option<LinearIssue> {
         id,
         identifier,
         number,
-        title: string_field(node, "title").unwrap_or_default(),
-        url: string_field(node, "url").unwrap_or_default(),
+        title: trimmed_field(node, "title").unwrap_or_default(),
+        url: trimmed_field(node, "url").unwrap_or_default(),
         state: state
-            .and_then(|value| string_field(value, "name"))
+            .and_then(|value| trimmed_field(value, "name"))
             .unwrap_or_else(|| "Open".into()),
         state_type: state
-            .and_then(|value| string_field(value, "type"))
+            .and_then(|value| trimmed_field(value, "type"))
             .unwrap_or_default(),
-        updated_at: string_field(node, "updatedAt").unwrap_or_default(),
+        updated_at: trimmed_field(node, "updatedAt").unwrap_or_default(),
         labels: parse_labels(node),
         assignees: parse_assignees(node),
         draft: false,
@@ -451,7 +452,7 @@ fn parse_linear_issue_details(data: &Value) -> Result<LinearIssueDetails, String
         assignee
     };
     Ok(LinearIssueDetails {
-        body: string_field(issue, "description").unwrap_or_default(),
+        body: trimmed_field(issue, "description").unwrap_or_default(),
         author: author.unwrap_or_default(),
         author_avatar_url,
     })
@@ -489,11 +490,11 @@ struct ParsedLinearComment {
 }
 
 fn parse_linear_comment(node: &Value) -> Option<ParsedLinearComment> {
-    let id = string_field(node, "id").filter(|value| !value.is_empty())?;
+    let id = trimmed_field(node, "id").filter(|value| !value.is_empty())?;
     let (author, author_avatar_url) = person_fields(node.get("user"));
     let parent_id = node
         .get("parent")
-        .and_then(|parent| string_field(parent, "id"))
+        .and_then(|parent| trimmed_field(parent, "id"))
         .unwrap_or_default();
     Some(ParsedLinearComment {
         id: id.clone(),
@@ -503,9 +504,9 @@ fn parse_linear_comment(node: &Value) -> Option<ParsedLinearComment> {
             kind: "comment".into(),
             author: author.unwrap_or_default(),
             author_avatar_url,
-            body: string_field(node, "body").unwrap_or_default(),
-            created_at: string_field(node, "createdAt").unwrap_or_default(),
-            url: string_field(node, "url").unwrap_or_default(),
+            body: trimmed_field(node, "body").unwrap_or_default(),
+            created_at: trimmed_field(node, "createdAt").unwrap_or_default(),
+            url: trimmed_field(node, "url").unwrap_or_default(),
             state: String::new(),
             path: String::new(),
             line: None,
@@ -568,7 +569,7 @@ fn parse_linear_comment_create(data: &Value) -> Result<String, String> {
     }
     Ok(payload
         .get("comment")
-        .and_then(|comment| string_field(comment, "url"))
+        .and_then(|comment| trimmed_field(comment, "url"))
         .unwrap_or_default())
 }
 
@@ -588,8 +589,8 @@ fn parse_labels(node: &Value) -> Vec<LinearLabel> {
             nodes
                 .iter()
                 .filter_map(|label| {
-                    let name = string_field(label, "name")?;
-                    let color = string_field(label, "color")
+                    let name = trimmed_field(label, "name")?;
+                    let color = trimmed_field(label, "color")
                         .unwrap_or_default()
                         .trim_start_matches('#')
                         .to_string();
@@ -612,23 +613,16 @@ fn person_fields(node: Option<&Value>) -> (Option<String>, String) {
     };
     (
         display_name(Some(node)),
-        string_field(node, "avatarUrl").unwrap_or_default(),
+        trimmed_field(node, "avatarUrl").unwrap_or_default(),
     )
 }
 
 fn display_name(node: Option<&Value>) -> Option<String> {
     let node = node?;
-    string_field(node, "displayName")
+    trimmed_field(node, "displayName")
         .filter(|value| !value.is_empty())
-        .or_else(|| string_field(node, "name"))
+        .or_else(|| trimmed_field(node, "name"))
         .filter(|value| !value.is_empty())
-}
-
-fn string_field(value: &Value, key: &str) -> Option<String> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .map(|text| text.trim().to_string())
 }
 
 fn token_path(app: &Path) -> Result<PathBuf, String> {
@@ -660,7 +654,7 @@ fn write_token(app: &Path, token: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    write_secret_file(&path, token)
+    crate::util::fsx::write_private(&path, token.as_bytes()).map_err(|error| error.to_string())
 }
 
 fn delete_token(app: &Path) -> Result<(), String> {
@@ -672,24 +666,26 @@ fn delete_token(app: &Path) -> Result<(), String> {
     }
 }
 
-fn write_secret_file(path: &std::path::Path, token: &str) -> Result<(), String> {
+#[cfg(test)]
+mod tests {
+    use super::*;
+
     #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|error| error.to_string())?;
-        file.write_all(token.as_bytes())
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, token).map_err(|error| error.to_string())
+    #[test]
+    fn reconnecting_makes_an_old_readable_token_file_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let app = tempfile::tempdir().unwrap();
+        let path = token_path(app.path()).unwrap();
+        fs::write(&path, "old-token").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_token(app.path(), "new-token").unwrap();
+        assert_eq!(
+            read_token(app.path()).unwrap().as_deref(),
+            Some("new-token")
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }

@@ -21,8 +21,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::util::ids::content_hash;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 /// Where Monos lived before they had their name; moved on first use.
 const INDEX_FILE: &str = "index.json";
@@ -122,40 +122,10 @@ fn topics(dir: &Path) -> Vec<String> {
     names
 }
 
-pub fn content_hash(text: &str) -> String {
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-/// Write beside the target and rename over it, so a crash mid-write leaves
-/// the old file whole. Owner-only, since memory can hold personal details.
-fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
-    use std::io::Write;
-
-    let temp = path.with_extension("md.tmp");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&temp)
-        .map_err(|e| format!("{}: {e}", temp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // A temporary file left by an older version may have wider permissions.
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("{}: {e}", temp.display()))?;
-    }
-    file.write_all(text.as_bytes())
-        .map_err(|e| format!("{}: {e}", temp.display()))?;
-    drop(file);
-    std::fs::rename(&temp, path).map_err(|e| format!("{}: {e}", path.display()))
+/// Owner-only, since memory can hold personal details.
+fn write_private(path: &Path, text: &str) -> Result<(), String> {
+    crate::util::fsx::write_private(path, text.as_bytes())
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn read_optional(path: &Path) -> Result<Option<String>, String> {
@@ -194,7 +164,7 @@ fn agent_dir(root: &Path, mono: &str, legacy_project: Option<&str>) -> Result<Pa
     std::fs::create_dir_all(dir.join(MEMORY_DIR)).map_err(|e| format!("{}: {e}", dir.display()))?;
     let memory = dir.join(MEMORY_FILE);
     if !memory.exists() {
-        write_atomic(&memory, "")?;
+        write_private(&memory, "")?;
     }
     Ok(dir)
 }
@@ -278,7 +248,7 @@ pub fn save(
             return Err(CONFLICT.into());
         }
     }
-    write_atomic(&path, text)?;
+    write_private(&path, text)?;
     Ok(content_hash(text))
 }
 
@@ -287,7 +257,7 @@ mod tests {
     use super::*;
 
     fn temp_root() -> PathBuf {
-        let root = std::env::temp_dir().join(format!("mono-{}", crate::mono::new_id()));
+        let root = std::env::temp_dir().join(format!("mono-{}", crate::util::ids::new_id()));
         std::fs::create_dir_all(&root).unwrap();
         root
     }
@@ -362,30 +332,21 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn writes_private_files_even_with_a_leftover_public_temp_file() {
+    fn saved_memory_is_private_even_over_a_public_file() {
         use std::os::unix::fs::PermissionsExt;
 
         let root = temp_root();
-        let path = root.join(MEMORY_FILE);
-        write_atomic(&path, "private memory").unwrap();
+        let dir = root.join("m");
+        std::fs::create_dir_all(dir.join(MEMORY_DIR)).unwrap();
+        let path = dir.join(MEMORY_FILE);
+        std::fs::write(&path, "- a").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        save(&root, "m", None, MEMORY_FILE, "- private", None).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "- private");
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-
-        let temp = path.with_extension("md.tmp");
-        std::fs::write(&temp, "leftover").unwrap();
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o644)).unwrap();
-        write_atomic(&path, "new private memory").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "new private memory"
-        );
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert!(!temp.exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
