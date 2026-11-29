@@ -274,6 +274,8 @@ pub(crate) struct Changes {
     /// rather than a group-hover `display`, so layout and paint always agree.
     hovered: Option<usize>,
     lines: Vec<Line>,
+    /// `lines` predate the current snapshot: the panel was hidden when it came.
+    stale: bool,
     menu: Option<OpenMenu>,
     branch_anchor: AnchorSlot,
     commit_anchor: AnchorSlot,
@@ -320,6 +322,7 @@ impl Changes {
             selected: None,
             hovered: None,
             lines: Vec::new(),
+            stale: false,
             menu: None,
             branch_anchor: AnchorSlot::default(),
             commit_anchor: AnchorSlot::default(),
@@ -377,7 +380,10 @@ impl Changes {
                 .update(cx, |m, cx| m.set_text(String::new(), cx));
         }
         if !self.enabled {
-            // set_enabled catches up when the panel is shown.
+            // set_enabled catches up when the panel is shown, and render when
+            // the panel is drawn first, as while the right panel slides in.
+            self.stale = true;
+            cx.notify();
             return;
         }
         let branch = index.as_ref().and_then(|i| i.branch.clone());
@@ -440,6 +446,11 @@ impl Changes {
         )
     }
     fn rebuild(&mut self, cx: &mut Context<Self>) {
+        self.build_lines(cx);
+        cx.notify();
+    }
+    fn build_lines(&mut self, cx: &App) {
+        self.stale = false;
         let index = self.git.read(cx).index.clone();
         let (staged, unstaged) = Self::staged_unstaged(index.as_ref());
         let files = index.as_ref().map_or(&[][..], |i| &i.files[..]);
@@ -471,7 +482,6 @@ impl Changes {
         // reports hover only when it changes.
         self.hovered = self.hovered.filter(|&ix| ix < lines.len());
         self.lines = lines;
-        cx.notify();
     }
     fn push_dir(&self, dir: &ChangeDir, kind: Kind2, depth: usize, lines: &mut Vec<Line>) {
         for child in &dir.dirs {
@@ -1963,6 +1973,9 @@ impl Render for Changes {
                 .child("No project folder")
                 .into_any_element();
         }
+        if self.stale {
+            self.build_lines(cx);
+        }
         let index = self.git.read(cx).index.clone();
         let empty = match &index {
             None => Some("Loading changes…".to_owned()),
@@ -2163,18 +2176,69 @@ mod tests {
         });
     }
 
+    /// A pane that holds a Changes panel and draws it only when `drawn`.
+    struct Holder {
+        changes: Entity<Changes>,
+        drawn: bool,
+    }
+    impl Render for Holder {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .when(self.drawn, |d| d.child(self.changes.clone()))
+        }
+    }
+    fn open_held(
+        project: String,
+        drawn: bool,
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        gpui::WindowHandle<Holder>,
+        Entity<Changes>,
+        Entity<ProjectGit>,
+    ) {
+        let mut held = None;
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                let git = cx.new(|cx| ProjectGit::new(project, cx));
+                let changes = cx.new(|cx| Changes::new(git.clone(), window, cx));
+                held = Some((changes.clone(), git));
+                cx.new(|_| Holder { changes, drawn })
+            })
+            .unwrap()
+        });
+        let (changes, git) = held.unwrap();
+        (window, changes, git)
+    }
+
     #[gpui::test]
     fn a_hidden_panel_rebuilds_its_rows_only_when_shown(cx: &mut gpui::TestAppContext) {
-        let (window, git) = open("/nonexistent/monocode-changes-hidden".into(), cx);
+        let (_window, changes, git) =
+            open_held("/nonexistent/monocode-changes-hidden".into(), false, cx);
         cx.run_until_parked();
         set_index(&git, snapshot("main", &["a.rs", "b.rs"]), cx);
-        window
-            .update(cx, |changes, _, cx| {
-                assert!(changes.lines.is_empty(), "hidden: no rows were built");
-                changes.set_enabled(true, cx);
-                assert_eq!(changes.lines.len(), 3);
-            })
-            .unwrap();
+        cx.run_until_parked();
+        changes.update(cx, |changes, cx| {
+            assert!(changes.lines.is_empty(), "hidden: no rows were built");
+            changes.set_enabled(true, cx);
+            assert_eq!(changes.lines.len(), 3);
+        });
+    }
+
+    #[gpui::test]
+    fn a_panel_drawn_before_it_is_shown_lists_the_current_files(cx: &mut gpui::TestAppContext) {
+        let (window, _changes, git) =
+            open_held("/nonexistent/monocode-changes-sliding".into(), true, cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        set_index(&git, snapshot("main", &["a.rs", "b.rs"]), visual);
+        visual.run_until_parked();
+        assert!(
+            visual.debug_bounds("change-row-2").is_some(),
+            "a panel still sliding in shows the files it will list once shown"
+        );
     }
 
     #[gpui::test]
