@@ -186,6 +186,42 @@ fn status_color(status: &str) -> Hsla {
     })
     .into()
 }
+/// `window.alert`.
+pub(crate) fn fail(error: String, window: &mut Window, cx: &mut App) {
+    drop(window.prompt(PromptLevel::Critical, &error, None, &["OK"], cx));
+}
+/// confirmNative: Tauri's `ask` with the OK label it was given.
+pub(crate) fn confirm(
+    message: String,
+    ok: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui::Task<bool> {
+    let answer = window.prompt(
+        PromptLevel::Warning,
+        &message,
+        None,
+        &[
+            gpui::PromptButton::ok(ok),
+            gpui::PromptButton::cancel("Cancel"),
+        ],
+        cx,
+    );
+    cx.background_executor()
+        .spawn(async move { matches!(answer.await, Ok(0)) })
+}
+/// The question and button that confirm discarding one file's changes.
+pub(crate) fn discard_question(file: &ChangedFile) -> (String, &'static str) {
+    let name = basename(&file.relative);
+    if file.status == "untracked" {
+        (format!("Delete untracked file {name}?"), "Delete")
+    } else {
+        (
+            format!("Discard changes in {name}? This cannot be undone."),
+            "Discard",
+        )
+    }
+}
 fn sync_status_label(index: &DiffIndex) -> String {
     let plural = |n: i64| if n == 1 { "" } else { "s" };
     if index.ahead > 0 && index.behind > 0 {
@@ -475,30 +511,6 @@ impl Changes {
     fn mutated(&mut self, cx: &mut Context<Self>) {
         self.git.update(cx, |git, cx| git.changed(cx));
     }
-    /// `window.alert`.
-    fn fail(error: String, window: &mut Window, cx: &mut App) {
-        drop(window.prompt(PromptLevel::Critical, &error, None, &["OK"], cx));
-    }
-    /// confirmNative: Tauri's `ask` with the OK label it was given.
-    fn confirm(
-        message: String,
-        ok: &'static str,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> gpui::Task<bool> {
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &message,
-            None,
-            &[
-                gpui::PromptButton::ok(ok),
-                gpui::PromptButton::cancel("Cancel"),
-            ],
-            cx,
-        );
-        cx.background_executor()
-            .spawn(async move { matches!(answer.await, Ok(0)) })
-    }
     /// Runs `work` against the checkout with `busy` held, then rereads.
     fn run_git(
         &mut self,
@@ -522,7 +534,7 @@ impl Changes {
                 this.mutated(cx);
                 match result {
                     Ok(()) => then(this, window, cx),
-                    Err(error) => Self::fail(error, window, cx),
+                    Err(error) => fail(error, window, cx),
                 }
                 cx.notify();
             });
@@ -558,18 +570,8 @@ impl Changes {
             start(self, window, cx);
             return;
         }
-        let name = basename(&file.relative).to_owned();
-        let untracked = file.status == "untracked";
-        let ask = Self::confirm(
-            if untracked {
-                format!("Delete untracked file {name}?")
-            } else {
-                format!("Discard changes in {name}? This cannot be undone.")
-            },
-            if untracked { "Delete" } else { "Discard" },
-            window,
-            cx,
-        );
+        let (question, ok) = discard_question(&file);
+        let ask = confirm(question, ok, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             if ask.await {
                 let _ = this.update_in(cx, start);
@@ -608,25 +610,16 @@ impl Changes {
         let Some(index) = index.filter(|_| !unstaged.is_empty()) else {
             return;
         };
-        let only = &index.files[unstaged[0]];
         let n = unstaged.len();
-        let untracked_only = n == 1 && only.status == "untracked";
-        let message = if untracked_only {
-            format!("Delete untracked file {}?", basename(&only.relative))
-        } else if n == 1 {
-            format!(
-                "Discard changes in {}? This cannot be undone.",
-                basename(&only.relative)
-            )
+        let (message, ok) = if n == 1 {
+            discard_question(&index.files[unstaged[0]])
         } else {
-            format!("Discard all unstaged changes in {n} files? This cannot be undone.")
+            (
+                format!("Discard all unstaged changes in {n} files? This cannot be undone."),
+                "Discard",
+            )
         };
-        let ask = Self::confirm(
-            message,
-            if untracked_only { "Delete" } else { "Discard" },
-            window,
-            cx,
-        );
+        let ask = confirm(message, ok, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             if ask.await {
                 let _ = this.update_in(cx, start);
@@ -716,7 +709,7 @@ impl Changes {
                 this.busy = None;
                 match result {
                     Ok(message) => this.message.update(cx, |m, cx| m.set_text(message, cx)),
-                    Err(error) => Self::fail(error, window, cx),
+                    Err(error) => fail(error, window, cx),
                 }
                 cx.notify();
             });
@@ -746,7 +739,7 @@ impl Changes {
                     ));
                     cx.notify();
                 }
-                Err(error) => Self::fail(error, window, cx),
+                Err(error) => fail(error, window, cx),
             });
         })
         .detach();
@@ -790,8 +783,7 @@ impl Changes {
         self.menu = None;
         cx.spawn_in(window, async move |this, cx| {
             for (question, ok) in questions {
-                let Ok(ask) =
-                    this.update_in(cx, |_, window, cx| Self::confirm(question, ok, window, cx))
+                let Ok(ask) = this.update_in(cx, |_, window, cx| confirm(question, ok, window, cx))
                 else {
                     return;
                 };
@@ -857,7 +849,7 @@ impl Changes {
                 this.load_pr(cx);
                 match result {
                     Ok(url) => cx.open_url(url.trim()),
-                    Err(error) => Self::fail(error, window, cx),
+                    Err(error) => fail(error, window, cx),
                 }
                 cx.notify();
             });
@@ -888,9 +880,9 @@ impl Changes {
         let harness = self.text_harness(cx);
         cx.spawn_in(window, async move |this, cx| {
             if let Some(question) = question {
-                let Ok(ask) = this.update_in(cx, |_, window, cx| {
-                    Self::confirm(question, "OK", window, cx)
-                }) else {
+                let Ok(ask) =
+                    this.update_in(cx, |_, window, cx| confirm(question, "OK", window, cx))
+                else {
                     return;
                 };
                 if !ask.await {
