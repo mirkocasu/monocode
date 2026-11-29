@@ -1,7 +1,7 @@
 //! Last successful checkout metadata shared by conversations and Git pickers.
 use monocode_core::{
     files::path_key,
-    git::{self, Snapshot},
+    git::{self, Snapshot, Worktree},
 };
 use std::{
     collections::HashMap,
@@ -10,6 +10,21 @@ use std::{
 };
 
 const LIMIT: usize = 24;
+
+/// A detached HEAD's short name.
+pub(crate) fn short_head(head: &str) -> String {
+    head.chars().take(7).collect()
+}
+/// A worktree's name in the pickers: its branch, else its detached HEAD.
+pub(crate) fn worktree_label(tree: &Worktree) -> String {
+    tree.branch
+        .clone()
+        .unwrap_or_else(|| format!("Detached {}", short_head(&tree.head)))
+}
+/// A linked worktree still on disk, listed apart from the project folder.
+pub(crate) fn is_linked(tree: &Worktree) -> bool {
+    !tree.main && !tree.missing
+}
 #[derive(Default)]
 struct Memory {
     clock: u64,
@@ -42,10 +57,7 @@ impl Memory {
             && path_key(&main.path) != path_key(cwd)
         {
             let mut root = state.clone();
-            root.current = main
-                .branch
-                .clone()
-                .or_else(|| Some(main.head.chars().take(7).collect()));
+            root.current = main.branch.clone().or_else(|| Some(short_head(&main.head)));
             root.detached = main.branch.is_none();
             root.linked = false;
             self.put(&main.path, root);
