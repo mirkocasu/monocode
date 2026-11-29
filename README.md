@@ -16,6 +16,7 @@
 > - **PDF preview** in the file viewer (macOS): paged reader, zoom, and automatic reload when the file is rebuilt.
 > - File panes that stay with the session they were opened in.
 > - Images that keep their zoom and position when the file changes on disk.
+> - File links in chat that open even when the agent wrote them relative to another folder, or by file name alone.
 >
 > This fork publishes no binaries. To build Monocode Native from source, run `node scripts/build-native.mjs`. The `main` branch mirrors upstream.
 
