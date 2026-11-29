@@ -7,6 +7,19 @@ use crate::{
     theme::*,
 };
 use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};
+use monocode_core::mcp::ServerHealth;
+use std::time::{Duration, Instant};
+
+/// How long one `claude mcp list` answer stands for the next.
+pub(in crate::settings) const HEALTH_TTL: Duration = Duration::from_secs(120);
+
+/// Claude's last answer about a project's servers.
+pub(in crate::settings) struct McpHealth {
+    pub cwd: String,
+    pub at: Instant,
+    pub result: Result<Vec<ServerHealth>, String>,
+}
+
 impl SettingsView {
     pub(super) fn mcp_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let project = self.project_picker(cx);
@@ -309,7 +322,18 @@ impl SettingsView {
         page.push(note("Live connection status is available for Claude Code."));
         page
     }
-    pub(crate) fn refresh_mcp_health(&mut self, cx: &mut Context<Self>) {
+    /// Shows Claude's view of its servers for the selected project. A fresh
+    /// answer is reused: `claude mcp list` starts every stdio server it checks.
+    pub(crate) fn mcp_health(&mut self, cx: &mut Context<Self>) {
+        if self.mcp_health_cache.as_ref().is_some_and(|cache| {
+            cache.cwd == self.selected_project && cache.at.elapsed() < HEALTH_TTL
+        }) {
+            self.apply_mcp_health();
+            return;
+        }
+        if self.mcp_health.is_some() {
+            return;
+        }
         let cwd = self.selected_project.clone();
         let expected = cwd.clone();
         let work = cx
@@ -318,67 +342,53 @@ impl SettingsView {
         self.mcp_health = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
+                this.mcp_health = None;
                 if this.selected_project != expected {
                     return;
                 }
-                match result {
-                    Ok(output) => {
-                        for line in output.lines() {
-                            let Some((name, detail)) = line.split_once(": ") else {
-                                continue;
-                            };
-                            let name = name.trim();
-                            if name.is_empty()
-                                || !name
-                                    .bytes()
-                                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                            {
-                                continue;
-                            }
-                            let lower = detail.to_lowercase();
-                            let status = if lower.contains("connected") {
-                                "Connected"
-                            } else if lower.contains("authentication")
-                                || lower.contains("needs auth")
-                            {
-                                "Needs authentication"
-                            } else if lower.contains("failed") {
-                                "Failed"
-                            } else if lower.contains("disabled") {
-                                "Disabled"
-                            } else {
-                                "Configured"
-                            };
-                            let mut found = false;
-                            for server in &mut this.discovery.mcp {
-                                if server.provider == "claude" && server.name == name {
-                                    if server.status != "Disabled" {
-                                        server.status = status.into();
-                                    }
-                                    found = true;
-                                }
-                            }
-                            if !found {
-                                this.discovery.mcp.push(super::super::data::McpServer {
-                                    name: name.into(),
-                                    provider: "claude".into(),
-                                    scope: "local".into(),
-                                    path: Default::default(),
-                                    transport: if lower.contains("http") { "http" } else { "" }
-                                        .into(),
-                                    status: status.into(),
-                                });
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        this.discovery.mcp_error =
-                            Some(format!("Claude connection status unavailable: {e}"))
-                    }
-                }
+                this.mcp_health_cache = Some(McpHealth {
+                    cwd: expected,
+                    at: Instant::now(),
+                    result,
+                });
+                this.apply_mcp_health();
                 cx.notify();
             });
         }));
+    }
+    fn apply_mcp_health(&mut self) {
+        let Some(cache) = &self.mcp_health_cache else {
+            return;
+        };
+        let servers = match &cache.result {
+            Ok(servers) => servers,
+            Err(e) => {
+                self.discovery.mcp_error =
+                    Some(format!("Claude connection status unavailable: {e}"));
+                return;
+            }
+        };
+        for health in servers {
+            let mut found = false;
+            for server in &mut self.discovery.mcp {
+                if server.provider == "claude" && server.name == health.name {
+                    if server.status != "Disabled" {
+                        server.status = health.status.into();
+                    }
+                    found = true;
+                }
+            }
+            if !found {
+                self.discovery.mcp.push(super::super::data::McpServer {
+                    name: health.name.clone(),
+                    provider: "claude".into(),
+                    scope: "local".into(),
+                    path: Default::default(),
+                    transport: if health.http { "http" } else { "" }.into(),
+                    status: health.status.into(),
+                });
+            }
+        }
     }
     fn mcp_action(
         &mut self,

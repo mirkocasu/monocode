@@ -14,6 +14,8 @@ pub(super) enum Target {
 }
 pub(super) struct Editor {
     pub target: Target,
+    /// The page the form belongs to and shows on.
+    pub section: Section,
     pub name: Entity<Input>,
     pub body: Entity<Input>,
     pub provider: String,
@@ -106,6 +108,7 @@ impl SettingsView {
         .into();
         self.management = Some(Editor {
             target: target.clone(),
+            section: self.section,
             name,
             body,
             provider,
@@ -781,7 +784,12 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let target = self.management.as_ref()?.target.clone();
+        let target = self
+            .management
+            .as_ref()
+            .filter(|e| e.section == self.section)?
+            .target
+            .clone();
         if matches!(target, Target::Skill) {
             return None;
         }

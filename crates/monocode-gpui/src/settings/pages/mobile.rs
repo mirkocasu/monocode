@@ -110,10 +110,6 @@ impl SettingsView {
     /// Status and the router change on their own, and the code counts down:
     /// read them every second while the page is open.
     pub(in crate::settings) fn watch_mobile(&mut self, cx: &mut Context<Self>) {
-        if self.section != Section::Connections {
-            self.mobile.poll = None;
-            return;
-        }
         cx.emit(SettingsEvent::MobileRefresh);
         self.mobile.poll = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -142,9 +138,7 @@ impl SettingsView {
 
     /// Leaving the page closes its code, as unmounting MobileSettings did.
     pub(in crate::settings) fn leave_mobile(&mut self, cx: &mut Context<Self>) {
-        if self.section != Section::Connections {
-            return;
-        }
+        self.mobile.poll = None;
         if self.ctx.mobile_invite.is_some() {
             cx.emit(SettingsEvent::MobileCancelInvite);
         }

@@ -17,12 +17,34 @@ pub(super) use appearance::parse_hex;
 pub(crate) use appearance::{ACCENTS, swatch};
 pub(super) use connections::ConnectionsState;
 pub(crate) use keybindings::command_shortcut;
+#[cfg(test)]
+pub(super) use mcp::HEALTH_TTL;
+pub(super) use mcp::McpHealth;
 pub(super) use mobile::MobileState;
 
 use super::{Section, SettingsView};
 use gpui::{AnyElement, Context, Window};
 
 impl SettingsView {
+    /// Starts what the page on show keeps live while it shows.
+    pub(super) fn enter_page(&mut self, cx: &mut Context<Self>) {
+        self.discover_page(cx);
+        match self.section {
+            Section::Connections => {
+                self.watch_mobile(cx);
+                self.watch_connections(cx);
+            }
+            Section::Mcp => self.mcp_health(cx),
+            _ => {}
+        }
+    }
+    /// Stops it again as another page takes over.
+    pub(super) fn leave_page(&mut self, cx: &mut Context<Self>) {
+        if self.section == Section::Connections {
+            self.leave_mobile(cx);
+            self.pause_connections(cx);
+        }
+    }
     pub(super) fn page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         match self.section {
             Section::General => self.general_page(cx),

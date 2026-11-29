@@ -344,3 +344,118 @@ fn search_results_are_found_once_per_query(cx: &mut TestAppContext) {
         })
         .unwrap();
 }
+
+#[gpui::test]
+fn a_management_job_finishes_after_a_page_switch(cx: &mut TestAppContext) {
+    let window = window(Section::Monos, cx);
+    let visual = &mut VisualTestContext::from_window(window.into(), cx);
+    let mono = MonoSetting {
+        id: "switch-mono".into(),
+        name: "Big Boss".into(),
+        mascot: "ghost".into(),
+        color: 0xee99bb,
+        projects: Vec::new(),
+        show: true,
+        folders: false,
+    };
+    window
+        .update(visual, |view, window, cx| {
+            view.ctx.monos = vec![mono.clone()];
+            view.open_management(management::Target::ResetMono(mono), window, cx);
+            view.submit_management(cx);
+            assert!(view.management.as_ref().unwrap().busy);
+            view.select_section(Section::General, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("settings-management-dialog").is_none(),
+        "the form stays with its page"
+    );
+    window
+        .update(visual, |view, _, cx| {
+            view.management_finished(Err("The mono is busy.".into()), cx);
+            view.select_section(Section::Monos, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("settings-management-dialog").is_some());
+    window
+        .update(visual, |view, _, cx| {
+            let editor = view.management.as_ref().unwrap();
+            assert_eq!(editor.error.as_deref(), Some("The mono is busy."));
+            assert!(!editor.busy);
+            view.select_section(Section::General, cx);
+            assert!(
+                view.management.is_none(),
+                "an idle form closes with its page"
+            );
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn pages_find_what_they_list_once(cx: &mut TestAppContext) {
+    let window = window(Section::General, cx);
+    window
+        .update(cx, |view, _, cx| {
+            view.refresh(cx);
+            assert!(
+                view.discovery_task.is_none(),
+                "General lists nothing found on disk"
+            );
+            view.select_section(Section::Skills, cx);
+            assert_eq!(view.discovering, Some(data::Part::Skills));
+            // Finish it by hand, so nothing reads the real skill folders.
+            view.discovery_task = None;
+            view.discovering = None;
+            view.discovery_loading = false;
+            view.discovered.insert(data::Part::Skills);
+            view.select_section(Section::General, cx);
+            view.select_section(Section::Skills, cx);
+            assert!(view.discovery_task.is_none(), "found once, shown again");
+            view.refresh(cx);
+            assert_eq!(
+                view.discovering,
+                Some(data::Part::Skills),
+                "a refresh finds it again"
+            );
+            view.discovery_task = None;
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn claude_is_asked_about_mcp_health_once_until_the_answer_is_stale(cx: &mut TestAppContext) {
+    let window = window(Section::General, cx);
+    window
+        .update(cx, |view, _, cx| {
+            view.mcp_health_cache = Some(pages::McpHealth {
+                cwd: view.selected_project.clone(),
+                at: std::time::Instant::now(),
+                result: Ok(vec![monocode_core::mcp::ServerHealth {
+                    name: "docs".into(),
+                    status: "Connected",
+                    http: false,
+                }]),
+            });
+            view.select_section(Section::Mcp, cx);
+            // Nothing here reads the real MCP configs or runs the CLI.
+            view.discovery_task = None;
+            assert!(view.mcp_health.is_none(), "a fresh answer is reused");
+            assert!(
+                view.discovery
+                    .mcp
+                    .iter()
+                    .any(|server| server.name == "docs" && server.status == "Connected")
+            );
+            view.select_section(Section::General, cx);
+            let cache = view.mcp_health_cache.as_mut().unwrap();
+            cache.at = cache.at.checked_sub(pages::HEALTH_TTL).unwrap();
+            view.select_section(Section::Mcp, cx);
+            view.discovery_task = None;
+            assert!(view.mcp_health.is_some(), "a stale answer is asked again");
+            view.mcp_health = None;
+        })
+        .unwrap();
+}

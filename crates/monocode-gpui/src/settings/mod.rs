@@ -182,7 +182,12 @@ pub(crate) struct SettingsView {
     mcp_remove_scopes: HashMap<String, String>,
     mcp_busy: bool,
     mcp_health: Option<Task<()>>,
+    mcp_health_cache: Option<pages::McpHealth>,
     discovery: data::Discovery,
+    /// The parts found for the selected project since the last refresh.
+    discovered: std::collections::HashSet<data::Part>,
+    /// The part being found, which `discovery_loading` shows.
+    discovering: Option<data::Part>,
     discovery_loading: bool,
     discovery_task: Option<Task<()>>,
     selected_project: String,
@@ -293,6 +298,7 @@ impl SettingsView {
         if let Some(center) = crate::accounts::get(cx) {
             subscriptions.push(cx.observe(&center, |_, _, cx| cx.notify()));
         }
+        subscriptions.push(cx.on_release(|this, cx| this.connections.cancel_job(cx)));
         let recorder = cx.weak_entity();
         subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
             let _ = recorder.update(cx, |this, cx| {
@@ -342,7 +348,10 @@ impl SettingsView {
             mcp_remove_scopes: HashMap::new(),
             mcp_busy: false,
             mcp_health: None,
+            mcp_health_cache: None,
             discovery: data::Discovery::default(),
+            discovered: Default::default(),
+            discovering: None,
             discovery_loading: false,
             discovery_task: None,
             selected_project,
@@ -364,16 +373,28 @@ impl SettingsView {
             mobile: pages::MobileState::default(),
             _subscriptions: subscriptions,
         };
-        this.watch_mobile(cx);
-        this.watch_connections(cx);
+        this.load_providers(cx);
+        this.enter_page(cx);
         if this.prefs.notifications {
             this.probe_notification_permission(false, cx);
         }
         this.notification_deadline(cx);
-        this.refresh(cx);
         this
     }
+    /// Find everything again: after a project change, an edit, or a click
+    /// on Refresh. Pages not on show find theirs when they next show.
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.load_providers(cx);
+        self.discovered.clear();
+        self.discovering = None;
+        self.discovery_task = None;
+        self.discovery_loading = false;
+        self.mcp_health = None;
+        self.mcp_health_cache = None;
+        self.discover_page(cx);
+        cx.notify();
+    }
+    fn load_providers(&mut self, cx: &mut Context<Self>) {
         if self.section == Section::Providers
             && let Some(center) = crate::accounts::get(cx)
         {
@@ -383,24 +404,36 @@ impl SettingsView {
                 }
             });
         }
+    }
+    /// Find what the page on show lists, unless it has been found already.
+    pub(super) fn discover_page(&mut self, cx: &mut Context<Self>) {
+        let Some(part) = data::Part::of(self.section) else {
+            return;
+        };
+        if self.discovered.contains(&part) || self.discovering == Some(part) {
+            return;
+        }
         let cwd = self.selected_project.clone();
+        self.discovering = Some(part);
         self.discovery_loading = true;
         let work = cx
             .background_executor()
-            .spawn(async move { data::discover(&cwd) });
+            .spawn(async move { data::discover(&cwd, part) });
         self.discovery_task = Some(cx.spawn(async move |this, cx| {
-            let data = work.await;
+            let found = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.skill_documents.clear();
-                this.discovery = data;
+                this.discovery.store(found);
+                this.discovered.insert(part);
+                this.discovering = None;
                 this.discovery_loading = false;
-                if this.section == Section::Mcp {
-                    this.refresh_mcp_health(cx);
+                match part {
+                    data::Part::Skills => this.skill_documents.clear(),
+                    data::Part::Mcp => this.mcp_health(cx),
+                    _ => {}
                 }
                 cx.notify();
             });
         }));
-        cx.notify();
     }
     pub(crate) fn set_context(&mut self, ctx: SettingsContext, cx: &mut Context<Self>) {
         if self.ctx != ctx {
@@ -412,7 +445,7 @@ impl SettingsView {
             self.ctx = ctx;
             self.mobile_context_changed(cx);
             if remote_changed {
-                self.leave_connections(cx);
+                self.reset_connections(cx);
                 self.watch_connections(cx);
             }
             cx.notify();
@@ -430,16 +463,19 @@ impl SettingsView {
             if let Some(center) = crate::accounts::get(cx) {
                 center.update(cx, |center, _| center.hide_emails());
             }
-            self.management = None;
-            self.management_generation += 1;
-            self.leave_mobile(cx);
-            self.leave_connections(cx);
-            self.section = section;
-            self.watch_mobile(cx);
-            self.watch_connections(cx);
-            if section == Section::Mcp {
-                self.refresh_mcp_health(cx);
+            // A form waiting on its job stays, hidden, until the job ends;
+            // one left on another page waits there to show its error.
+            if self
+                .management
+                .as_ref()
+                .is_some_and(|e| e.section == self.section && !e.busy)
+            {
+                self.management = None;
+                self.management_generation += 1;
             }
+            self.leave_page(cx);
+            self.section = section;
+            self.enter_page(cx);
             self.select_open = None;
             self.recording = None;
             self.scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -480,7 +516,11 @@ impl SettingsView {
             cx.notify();
             return true;
         }
-        if self.management.is_some() {
+        if self
+            .management
+            .as_ref()
+            .is_some_and(|e| e.section == self.section)
+        {
             self.close_management(window, cx);
             return true;
         }

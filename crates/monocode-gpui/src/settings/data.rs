@@ -44,32 +44,73 @@ pub(super) struct ResultTrees {
     pub main: String,
     pub error: Option<String>,
 }
-pub(super) fn discover(cwd: &str) -> Discovery {
-    let mut data = Discovery {
-        binaries: Kind::ALL
-            .into_iter()
-            .map(|k| (k, provider::resolve(k)))
-            .collect(),
-        ..Default::default()
-    };
-    data.skills = monocode_core::skills::list_skills(cwd.into(), None)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|s| {
-            let path = PathBuf::from(s.path);
-
-            Skill {
-                name: s.name,
-                description: s.description,
-                path,
-                scope: s.scope,
-                provider: s.source,
+/// What a page lists from disk, the CLIs and Git, found when it first shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Part {
+    Binaries,
+    Skills,
+    Mcp,
+    Worktrees,
+}
+impl Part {
+    pub(super) fn of(section: super::Section) -> Option<Part> {
+        use super::Section;
+        match section {
+            Section::Providers => Some(Part::Binaries),
+            Section::Skills => Some(Part::Skills),
+            Section::Mcp => Some(Part::Mcp),
+            Section::Worktrees => Some(Part::Worktrees),
+            _ => None,
+        }
+    }
+}
+/// One part's findings, for [`Discovery::store`].
+pub(super) enum Found {
+    Binaries(Vec<(Kind, Option<PathBuf>)>),
+    Skills(Vec<Skill>),
+    Mcp(Result<Vec<McpServer>, String>),
+    Worktrees(ResultTrees),
+}
+impl Discovery {
+    pub(super) fn store(&mut self, found: Found) {
+        match found {
+            Found::Binaries(binaries) => self.binaries = binaries,
+            Found::Skills(skills) => self.skills = skills,
+            Found::Mcp(Ok(servers)) => {
+                self.mcp = servers;
+                self.mcp_error = None;
             }
-        })
-        .collect();
-    match monocode_core::mcp::mcp_discover(cwd.into()) {
-        Ok(servers) => {
-            data.mcp = servers
+            Found::Mcp(Err(error)) => {
+                self.mcp = Vec::new();
+                self.mcp_error = Some(error);
+            }
+            Found::Worktrees(worktrees) => self.worktrees = worktrees,
+        }
+    }
+}
+pub(super) fn discover(cwd: &str, part: Part) -> Found {
+    match part {
+        Part::Binaries => Found::Binaries(
+            Kind::ALL
+                .into_iter()
+                .map(|k| (k, provider::resolve(k)))
+                .collect(),
+        ),
+        Part::Skills => Found::Skills(
+            monocode_core::skills::list_skills(cwd.into(), None)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| Skill {
+                    name: s.name,
+                    description: s.description,
+                    path: PathBuf::from(s.path),
+                    scope: s.scope,
+                    provider: s.source,
+                })
+                .collect(),
+        ),
+        Part::Mcp => Found::Mcp(monocode_core::mcp::mcp_discover(cwd.into()).map(|servers| {
+            servers
                 .into_iter()
                 .map(|s| McpServer {
                     name: s.name,
@@ -80,36 +121,39 @@ pub(super) fn discover(cwd: &str) -> Discovery {
                     status: if s.enabled { "Configured" } else { "Disabled" }.into(),
                 })
                 .collect()
-        }
-        Err(e) => data.mcp_error = Some(e),
+        })),
+        Part::Worktrees => Found::Worktrees(worktrees(cwd)),
     }
-    if !cwd.is_empty() {
-        match git::snapshot(Path::new(cwd)) {
-            Ok(s) => {
-                if let Some(main) = s.worktrees.first() {
-                    data.worktrees.main = main.path.clone();
-                    data.worktrees.default_root =
-                        monocode_core::worktree_management::default_root(Path::new(&main.path));
-                }
-                data.worktrees.branches = s.branches;
-                data.worktrees.trees = s
-                    .worktrees
-                    .into_iter()
-                    .filter(|t| !t.main)
-                    .map(|tree| {
-                        let status =
-                            monocode_core::worktree_management::status(Path::new(cwd), &tree);
-                        Tree {
-                            tree,
-                            locked: status.0,
-                            dirty: status.1,
-                            unpushed: status.2,
-                        }
-                    })
-                    .collect();
+}
+fn worktrees(cwd: &str) -> ResultTrees {
+    let mut found = ResultTrees::default();
+    if cwd.is_empty() {
+        return found;
+    }
+    match git::snapshot(Path::new(cwd)) {
+        Ok(s) => {
+            if let Some(main) = s.worktrees.first() {
+                found.main = main.path.clone();
+                found.default_root =
+                    monocode_core::worktree_management::default_root(Path::new(&main.path));
             }
-            Err(e) => data.worktrees.error = Some(e),
+            found.branches = s.branches;
+            found.trees = s
+                .worktrees
+                .into_iter()
+                .filter(|t| !t.main)
+                .map(|tree| {
+                    let status = monocode_core::worktree_management::status(Path::new(cwd), &tree);
+                    Tree {
+                        tree,
+                        locked: status.0,
+                        dirty: status.1,
+                        unpushed: status.2,
+                    }
+                })
+                .collect();
         }
+        Err(e) => found.error = Some(e),
     }
-    data
+    found
 }
