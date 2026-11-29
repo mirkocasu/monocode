@@ -4,7 +4,7 @@
 //! every file operation run off the UI thread.
 use crate::{
     file_icons::file_type_icon,
-    git_status::{GitChanged, ProjectGit},
+    git_status::{GitChanged, ProjectGit, checkout},
     input::{self, Input},
     popover::{Anchor, Menu, MenuAction, MenuEvent, MenuItem, menu_popover},
     project_search::{ProjectSearch, SearchEvent},
@@ -19,11 +19,13 @@ use gpui::{
 };
 use monocode_core::files::{self, DirEntry, NameIssueKind, Severity};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     time::Instant,
 };
 
+/// Projects whose listings and tree state survive switching away.
+const KEPT_PROJECTS: usize = 8;
 const MOD: &str = if cfg!(target_os = "macos") {
     "⌘"
 } else {
@@ -206,6 +208,8 @@ pub(crate) struct Explorer {
     search: Option<Entity<ProjectSearch>>,
     search_events: Option<Subscription>,
     drag_over: Option<String>,
+    /// Projects whose listings are kept, the current one first.
+    recent: VecDeque<String>,
     op_error: Option<String>,
     lines: Vec<Line>,
     list: ListState,
@@ -260,7 +264,6 @@ impl Explorer {
                 if this.enabled {
                     cx.notify();
                 }
-                let _ = this;
             }),
             cx.subscribe_in(
                 &name_input,
@@ -269,7 +272,7 @@ impl Explorer {
             ),
             cx.subscribe(&name_input, |this, _, _: &input::Changed, cx| {
                 this.name_error = None;
-                this.rebuild(cx);
+                this.rebuild_name(cx);
             }),
             cx.on_blur(&name_focus, window, |this, window, cx| {
                 if this.naming.is_some() && !this.name_busy {
@@ -298,6 +301,7 @@ impl Explorer {
             search: None,
             search_events: None,
             drag_over: None,
+            recent: VecDeque::new(),
             op_error: None,
             lines: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(300.)),
@@ -408,12 +412,32 @@ impl Explorer {
         self.menu = None;
         self.set_operation_error(None, cx);
         self.list.scroll_to(gpui::ListOffset::default());
-        self.read_dir(root, cx);
+        self.forget_old_projects();
+        // Restored folders may hold listings from the last visit.
+        self.refresh_loaded(cx);
         self.rebuild(cx);
         true
     }
+    /// Listings and tree state are kept for the few most recent projects.
+    fn forget_old_projects(&mut self) {
+        self.recent.retain(|project| project != &self.cwd);
+        self.recent.push_front(self.cwd.clone());
+        while self.recent.len() > KEPT_PROJECTS {
+            let Some(old) = self.recent.pop_back() else {
+                break;
+            };
+            self.saved.remove(&old);
+            let prefix = format!("{old}/");
+            let current = format!("{}/", self.cwd);
+            self.dirs.retain(|path, _| {
+                (path != &old && !path.starts_with(&prefix))
+                    || path == &self.cwd
+                    || path.starts_with(&current)
+            });
+        }
+    }
     fn available(&self) -> bool {
-        !self.cwd.is_empty() && self.cwd != "~"
+        checkout(&self.cwd).is_some()
     }
     fn read_dir(&mut self, path: String, cx: &mut Context<Self>) {
         if !self.reading.insert(path.clone()) {
@@ -427,9 +451,24 @@ impl Explorer {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.reading.remove(&path);
+                // Subfolders left open under a renamed or moved folder have
+                // no listing of their own yet.
+                let unlisted: Vec<String> = result
+                    .iter()
+                    .flatten()
+                    .filter(|entry| {
+                        entry.is_dir
+                            && this.expanded.contains(&entry.path)
+                            && !this.dirs.contains_key(&entry.path)
+                    })
+                    .map(|entry| entry.path.clone())
+                    .collect();
                 if this.dirs.get(&path) != Some(&result) {
                     this.dirs.insert(path, result);
                     this.rebuild(cx);
+                }
+                for child in unlisted {
+                    this.read_dir(child, cx);
                 }
             });
         })
@@ -490,6 +529,27 @@ impl Explorer {
         files::validate_file_name(&value, &siblings)
     }
 
+    /// Typing in the name field changes only its own row and issue note.
+    fn rebuild_name(&mut self, cx: &mut Context<Self>) {
+        let Some(at) = self
+            .lines
+            .iter()
+            .position(|l| matches!(l, Line::Name { .. }))
+        else {
+            self.rebuild(cx);
+            return;
+        };
+        let Line::Name { depth, is_dir } = self.lines[at] else {
+            return;
+        };
+        let end = at + 1 + usize::from(matches!(self.lines.get(at + 1), Some(Line::Issue { .. })));
+        let mut lines = Vec::new();
+        self.push_name(depth, is_dir, &mut lines, cx);
+        let count = lines.len();
+        self.lines.splice(at..end, lines);
+        self.list.splice(at..end, count);
+        cx.notify();
+    }
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let mut lines = Vec::new();
         if self.available() && self.expanded.contains(&self.cwd) {
@@ -726,7 +786,6 @@ impl Explorer {
         }
         let raw = self.name_input.read(cx).content.to_string();
         let name = files::well_formed_file_name(&raw);
-        let cwd = self.cwd.clone();
         match mode {
             NameMode::Rename { path, is_dir } => {
                 if name.is_empty() || (name == basename(&path) && !raw.contains(['/', '\\'])) {
@@ -782,7 +841,6 @@ impl Explorer {
                             }
                             this.expand(&touched, cx);
                             this.selected = Some(created);
-                            let _ = cwd;
                             this.after_op(window, cx);
                         }
                         Err(error) => this.name_failed(error, cx),
@@ -1156,9 +1214,8 @@ impl Explorer {
             self.focus_row(path, cx);
         }
     }
-    fn page(&self, window: &Window) -> isize {
+    fn page(&self) -> isize {
         let height = self.list.viewport_bounds().size.height.as_f32();
-        let _ = window;
         ((height / ROW).floor() as isize - 1).max(1)
     }
     fn current(&self) -> (String, bool) {
@@ -1475,6 +1532,10 @@ impl Focusable for Explorer {
 
 impl Render for Explorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A drag that ended or left the window without a drop here.
+        if !cx.has_active_drag() {
+            self.drag_over = None;
+        }
         if let Some(search) = &self.search {
             return search
                 .clone()
@@ -1511,14 +1572,22 @@ impl Render for Explorer {
             .flex()
             .flex_col()
             .on_key_down(cx.listener(Self::on_key))
+            .on_drag_move::<ExternalPaths>(cx.listener(
+                |this, event: &gpui::DragMoveEvent<ExternalPaths>, _, cx| {
+                    if !event.bounds.contains(&event.event.position) && this.drag_over.is_some() {
+                        this.drag_over = None;
+                        cx.notify();
+                    }
+                },
+            ))
             .on_action(cx.listener(|this, _: &Down, _, cx| this.step(1, cx)))
             .on_action(cx.listener(|this, _: &Up, _, cx| this.step(-1, cx)))
-            .on_action(cx.listener(|this, _: &PageDown, window, cx| {
-                let n = this.page(window);
+            .on_action(cx.listener(|this, _: &PageDown, _, cx| {
+                let n = this.page();
                 this.step(n, cx)
             }))
-            .on_action(cx.listener(|this, _: &PageUp, window, cx| {
-                let n = this.page(window);
+            .on_action(cx.listener(|this, _: &PageUp, _, cx| {
+                let n = this.page();
                 this.step(-n, cx)
             }))
             .on_action(cx.listener(|this, _: &First, _, cx| this.step(-isize::MAX / 2, cx)))
@@ -1566,8 +1635,7 @@ impl Render for Explorer {
                     cx.propagate();
                 }
             }))
-            .on_action(cx.listener(|this, action: &CopyEntry, _, cx| {
-                let _ = action;
+            .on_action(cx.listener(|this, _: &CopyEntry, _, cx| {
                 let (path, is_dir) = this.current();
                 if path != this.cwd {
                     this.clip = Some(Clip {
@@ -1737,5 +1805,227 @@ impl Render for Explorer {
             )
             .children(menu)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Folder(PathBuf);
+    impl Folder {
+        fn new(files: &[&str]) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "monocode-explorer-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::SeqCst)
+            ));
+            for file in files {
+                let path = root.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "x\n").unwrap();
+            }
+            std::fs::create_dir_all(&root).unwrap();
+            Self(root)
+        }
+        fn root(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+        fn path(&self, relative: &str) -> String {
+            self.0.join(relative).to_string_lossy().into_owned()
+        }
+    }
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn open(
+        project: String,
+        cx: &mut gpui::TestAppContext,
+    ) -> (gpui::WindowHandle<Explorer>, Entity<ProjectGit>) {
+        let mut git = None;
+        let window = cx.update(|cx| {
+            crate::input::bind(cx);
+            cx.open_window(Default::default(), |window, cx| {
+                let project_git = cx.new(|cx| ProjectGit::new(project, cx));
+                git = Some(project_git.clone());
+                cx.new(|cx| Explorer::new(project_git, window, cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |explorer, _, cx| explorer.set_enabled(true, cx))
+            .unwrap();
+        cx.run_until_parked();
+        (window, git.unwrap())
+    }
+
+    fn shown(window: gpui::WindowHandle<Explorer>, cx: &mut gpui::TestAppContext) -> Vec<String> {
+        window
+            .update(cx, |explorer, _, _| {
+                explorer
+                    .lines
+                    .iter()
+                    .filter_map(|line| match line {
+                        Line::Entry { entry, .. } => Some(entry.path.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap()
+    }
+
+    fn toggle(window: gpui::WindowHandle<Explorer>, path: String, cx: &mut gpui::TestAppContext) {
+        window
+            .update(cx, |explorer, _, cx| explorer.toggle(&path, cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_renamed_folder_lists_its_open_subfolders(cx: &mut gpui::TestAppContext) {
+        let folder = Folder::new(&["old/sub/file.txt"]);
+        let (window, _) = open(folder.root(), cx);
+        toggle(window, folder.path("old"), cx);
+        toggle(window, folder.path("old/sub"), cx);
+        assert!(shown(window, cx).contains(&folder.path("old/sub/file.txt")));
+        window
+            .update(cx, |explorer, window, cx| {
+                explorer.start_rename(folder.path("old"), window, cx);
+                explorer
+                    .name_input
+                    .update(cx, |input, cx| input.set_text("new".into(), cx));
+                explorer.finish_name(true, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            shown(window, cx).contains(&folder.path("new/sub/file.txt")),
+            "the open subfolder shows its files, not a loading note"
+        );
+    }
+
+    #[gpui::test]
+    fn returning_to_a_project_rereads_its_open_folders(cx: &mut gpui::TestAppContext) {
+        let first = Folder::new(&["sub/one.txt"]);
+        let second = Folder::new(&["other.txt"]);
+        let (window, git) = open(first.root(), cx);
+        toggle(window, first.path("sub"), cx);
+        assert!(shown(window, cx).contains(&first.path("sub/one.txt")));
+        git.update(cx, |git, cx| git.set_project(second.root(), cx));
+        cx.run_until_parked();
+        std::fs::write(first.0.join("sub/two.txt"), "x\n").unwrap();
+        git.update(cx, |git, cx| git.set_project(first.root(), cx));
+        cx.run_until_parked();
+        assert!(shown(window, cx).contains(&first.path("sub/two.txt")));
+    }
+
+    #[gpui::test]
+    fn listings_of_projects_left_long_ago_are_dropped(cx: &mut gpui::TestAppContext) {
+        let folders: Vec<Folder> = (0..KEPT_PROJECTS + 2)
+            .map(|_| Folder::new(&["sub/file.txt"]))
+            .collect();
+        let (window, git) = open(folders[0].root(), cx);
+        toggle(window, folders[0].path("sub"), cx);
+        for folder in &folders[1..] {
+            git.update(cx, |git, cx| git.set_project(folder.root(), cx));
+            cx.run_until_parked();
+        }
+        window
+            .update(cx, |explorer, _, _| {
+                let gone = folders[0].root();
+                assert!(explorer.saved.len() < KEPT_PROJECTS);
+                assert!(!explorer.saved.contains_key(&gone));
+                assert!(
+                    explorer
+                        .dirs
+                        .keys()
+                        .all(|path| path != &gone && !path.starts_with(&format!("{gone}/")))
+                );
+                assert!(
+                    explorer
+                        .dirs
+                        .contains_key(&folders[KEPT_PROJECTS + 1].root())
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn typing_a_new_name_leaves_the_rest_of_the_tree_in_place(cx: &mut gpui::TestAppContext) {
+        let names: Vec<String> = (0..120).map(|ix| format!("d{ix:03}/file.txt")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let folder = Folder::new(&names);
+        let (window, _) = open(folder.root(), cx);
+        window
+            .update(cx, |explorer, window, cx| {
+                explorer.start_create(false, None, window, cx)
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        let top = |visual: &mut gpui::VisualTestContext| {
+            window
+                .update(visual, |explorer, _, _| {
+                    let top = explorer.list.logical_scroll_top();
+                    (top.item_ix, top.offset_in_item)
+                })
+                .unwrap()
+        };
+        window
+            .update(visual, |explorer, _, cx| {
+                explorer.list.scroll_to(gpui::ListOffset {
+                    item_ix: 60,
+                    offset_in_item: px(0.),
+                });
+                cx.notify();
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let revealed = top(visual);
+        assert_eq!(revealed.0, 60);
+        window
+            .update(visual, |explorer, _, cx| {
+                explorer
+                    .name_input
+                    .update(cx, |input, cx| input.set_text("new.txt".into(), cx));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert_eq!(
+            top(visual),
+            revealed,
+            "typing neither rebuilds nor scrolls the rows around the name"
+        );
+    }
+
+    #[gpui::test]
+    fn a_drag_that_leaves_the_window_clears_its_drop_highlight(cx: &mut gpui::TestAppContext) {
+        let folder = Folder::new(&["sub/file.txt"]);
+        let (window, _) = open(folder.root(), cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        let row = window
+            .update(visual, |explorer, _, _| explorer.list.bounds_for_item(0))
+            .unwrap()
+            .unwrap();
+        visual.simulate_event(gpui::FileDropEvent::Entered {
+            position: row.center(),
+            paths: ExternalPaths(vec![folder.0.join("sub/file.txt")].into()),
+        });
+        visual.run_until_parked();
+        let over = |visual: &mut gpui::VisualTestContext| {
+            window
+                .update(visual, |explorer, _, _| explorer.drag_over.clone())
+                .unwrap()
+        };
+        assert_eq!(over(visual), Some(folder.path("sub")));
+        visual.simulate_event(gpui::FileDropEvent::Exited);
+        visual.run_until_parked();
+        assert_eq!(over(visual), None);
     }
 }
