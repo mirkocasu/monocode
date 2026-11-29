@@ -112,7 +112,7 @@ fn autosave_refuses_external_edits_even_before_the_file_poll(cx: &mut TestAppCon
     window
         .update(cx, |e, _, _| {
             assert!(e.dirty);
-            assert!(e.error.as_ref().unwrap().contains("changed on disk"));
+            assert!(e.notice.as_ref().unwrap().contains("changed on disk"));
         })
         .unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "external\n");
@@ -145,5 +145,234 @@ fn saving_a_clean_file_still_applies_the_format_on_save_preference(cx: &mut Test
         std::fs::read_to_string(&path).unwrap(),
         "{ \"value\": 1 }\n"
     );
+    std::fs::remove_file(path).unwrap();
+}
+
+fn open(cx: &mut TestAppContext, path: &std::path::Path) -> gpui::WindowHandle<FileEditor> {
+    let file = path.to_string_lossy().into_owned();
+    cx.update(|cx| {
+        cx.open_window(Default::default(), |_, cx| {
+            let git = cx
+                .new(|cx| ProjectGit::new(std::env::temp_dir().to_string_lossy().into_owned(), cx));
+            cx.new(|cx| FileEditor::new(file, git, cx))
+        })
+        .unwrap()
+    })
+}
+
+#[gpui::test]
+fn a_save_whose_text_was_replaced_by_a_load_fails_and_ends(cx: &mut TestAppContext) {
+    let path = std::env::temp_dir().join(format!("monocode-save-swap-{}.txt", std::process::id()));
+    std::fs::write(&path, "text\n").unwrap();
+    cx.update(|cx| {
+        cx.set_global(crate::settings::Preferences {
+            format_on_save: false,
+            ..Default::default()
+        })
+    });
+    let window = open(cx, &path);
+    cx.run_until_parked();
+    let failed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let editor = window.root(cx).unwrap();
+    let _events = cx.update(|cx| {
+        let failed = failed.clone();
+        cx.subscribe(&editor, move |_, event: &FileEvent, _| {
+            if matches!(event, FileEvent::SaveFailed) {
+                failed.set(true);
+            }
+        })
+    });
+    window
+        .update(cx, |e, _, cx| {
+            e.save(cx);
+            let png = include_bytes!("../../assets/monocode.png").to_vec();
+            let image = Document::Image {
+                original_size: png.len(),
+                bytes: png,
+                format: "png",
+                width: 1,
+                height: 1,
+            };
+            e.show(media::prepare(image).unwrap(), false, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window.update(cx, |e, _, _| assert!(!e.saving)).unwrap();
+    assert!(failed.get());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[gpui::test]
+fn polls_of_an_unchanged_file_notify_nobody_and_loads_switch_modes(cx: &mut TestAppContext) {
+    let path = std::env::temp_dir().join(format!("monocode-modes-{}.bin", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let window = open(cx, &path);
+    cx.run_until_parked();
+    let editor = window.root(cx).unwrap();
+    let notified = std::rc::Rc::new(std::cell::Cell::new(0));
+    let events = std::rc::Rc::new(std::cell::Cell::new(0));
+    let _watch = cx.update(|cx| {
+        let (notified, events) = (notified.clone(), events.clone());
+        (
+            cx.observe(&editor, move |_, _| notified.set(notified.get() + 1)),
+            cx.subscribe(&editor, move |_, _: &FileEvent, _| {
+                events.set(events.get() + 1)
+            }),
+        )
+    });
+    let poll = |cx: &mut TestAppContext, force: bool| {
+        window.update(cx, |e, _, cx| e.load(force, cx)).unwrap();
+        cx.run_until_parked();
+    };
+    let body = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |e, _, cx| match &e.body {
+                Body::Opening => "opening".to_string(),
+                Body::Text(_) => format!("text {}", e.input.read(cx).content),
+                Body::Media { preview, .. } if preview.read(cx).is_image() => "image".into(),
+                Body::Media { .. } => "media".into(),
+                Body::Unsupported(_) => "unsupported".into(),
+                Body::Failed(_) => "failed".into(),
+            })
+            .unwrap()
+    };
+    assert_eq!(body(cx), "failed");
+    poll(cx, false);
+    assert_eq!((notified.get(), events.get()), (0, 0));
+
+    std::fs::write(&path, [0u8, 159, 146, 150]).unwrap();
+    poll(cx, false);
+    assert_eq!(body(cx), "unsupported");
+    notified.set(0);
+    poll(cx, false);
+    // A read error leaves the placeholder that is up.
+    std::fs::remove_file(&path).unwrap();
+    poll(cx, false);
+    assert_eq!(body(cx), "unsupported");
+    assert_eq!((notified.get(), events.get()), (0, 0));
+
+    std::fs::write(&path, "first\n").unwrap();
+    poll(cx, false);
+    assert_eq!(body(cx), "text first\n");
+    std::fs::write(&path, include_bytes!("../../assets/monocode.png")).unwrap();
+    poll(cx, false);
+    assert_eq!(body(cx), "image");
+    notified.set(0);
+    poll(cx, false);
+    std::fs::remove_file(&path).unwrap();
+    poll(cx, false);
+    assert_eq!(body(cx), "image");
+    assert_eq!((notified.get(), events.get()), (0, 0));
+    window
+        .update(cx, |e, _, _| assert_eq!(e.notice, None))
+        .unwrap();
+
+    std::fs::write(&path, "again\n").unwrap();
+    poll(cx, true);
+    assert_eq!(body(cx), "text again\n");
+    window
+        .update(cx, |e, _, cx| {
+            assert!(!e.dirty);
+            assert!(e.media().is_none());
+            assert!(e.input.read(cx).content.as_ref() == "again\n");
+        })
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[gpui::test]
+fn autosave_waits_for_composition_without_rearming_its_timer(cx: &mut TestAppContext) {
+    let path = std::env::temp_dir().join(format!("monocode-ime-save-{}.txt", std::process::id()));
+    std::fs::write(&path, "a\n").unwrap();
+    cx.update(|cx| {
+        cx.set_global(crate::settings::Preferences {
+            autosave: true,
+            format_on_save: false,
+            ..Default::default()
+        })
+    });
+    let window = open(cx, &path);
+    cx.run_until_parked();
+    window
+        .update(cx, |e, w, cx| {
+            e.input.update(cx, |i, cx| {
+                i.replace_and_mark_text_in_range(None, "か", None, w, cx)
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    window
+        .update(cx, |e, _, _| {
+            assert!(e.autosave_waiting);
+            assert!(e.autosave.is_none(), "no timer runs during composition");
+        })
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "a\n");
+    window
+        .update(cx, |e, w, cx| {
+            e.input.update(cx, |i, cx| i.unmark_text(w, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "かa\n");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[gpui::test]
+fn quick_edits_share_one_analysis_pass_after_the_one_in_flight(cx: &mut TestAppContext) {
+    let path = std::env::temp_dir().join(format!("monocode-passes-{}.rs", std::process::id()));
+    std::fs::write(&path, "fn a() {}\n").unwrap();
+    let window = open(cx, &path);
+    cx.run_until_parked();
+    window
+        .update(cx, |e, w, cx| {
+            e.analysis_passes = 0;
+            for _ in 0..5 {
+                e.input
+                    .update(cx, |i, cx| i.replace_text_in_range(None, "x", w, cx));
+            }
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |e, _, cx| {
+            assert_eq!(e.analysis_passes, 2);
+            assert!(e.analysis.is_none());
+            let input = e.input.read(cx);
+            assert!(input.content.starts_with("xxxxx"));
+            assert!(!input.editor_analysis().tokens.is_empty());
+        })
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[gpui::test]
+fn a_long_hidden_tab_lets_go_of_its_parse(cx: &mut TestAppContext) {
+    let path = std::env::temp_dir().join(format!("monocode-hidden-{}.rs", std::process::id()));
+    std::fs::write(&path, "fn a() {}\n").unwrap();
+    let window = open(cx, &path);
+    window
+        .update(cx, |e, _, cx| e.set_visible(true, cx))
+        .unwrap();
+    cx.run_until_parked();
+    let parsed = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |e, _, _| e.syntax.lock().unwrap().is_some())
+            .unwrap()
+    };
+    assert!(parsed(cx));
+    window
+        .update(cx, |e, _, cx| e.set_visible(false, cx))
+        .unwrap();
+    cx.executor().advance_clock(RELEASE_HIDDEN / 2);
+    cx.run_until_parked();
+    assert!(parsed(cx));
+    cx.executor().advance_clock(RELEASE_HIDDEN);
+    cx.run_until_parked();
+    assert!(!parsed(cx));
     std::fs::remove_file(path).unwrap();
 }

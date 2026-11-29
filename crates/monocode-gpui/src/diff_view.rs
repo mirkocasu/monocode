@@ -4,6 +4,7 @@
 //! per-hunk staging, and line comments for the chat. Highlighting runs off
 //! the UI thread, one file at a time, only for files that are on screen.
 use crate::{
+    file_editor::limits::MAX_DIFF_HIGHLIGHT_CHARS,
     file_icons::file_type_icon,
     input::{self, Input},
     popover::{AnchorSlot, Side, popover},
@@ -32,7 +33,6 @@ const HUNK: f32 = 28.;
 const NOTICE: f32 = 44.;
 /// `--code-font-size`.
 const CODE_SIZE: f32 = 12.5;
-const MAX_HIGHLIGHT_CHARS: usize = 250_000;
 
 actions!(diff_review, [PreviousHunk, NextHunk]);
 
@@ -235,7 +235,7 @@ fn highlight_file(path: &str, blocks: &[Block]) -> Option<Vec<Vec<Vec<HighlightS
                 new_chars += text.len() + 1;
                 new.push((b, i, text));
             }
-            if old_chars > MAX_HIGHLIGHT_CHARS || new_chars > MAX_HIGHLIGHT_CHARS {
+            if old_chars > MAX_DIFF_HIGHLIGHT_CHARS || new_chars > MAX_DIFF_HIGHLIGHT_CHARS {
                 return None;
             }
         }

@@ -466,7 +466,7 @@ impl ReviewPane {
         };
         let editor_events = editor.as_ref().map(|editor| {
             cx.subscribe(editor, |this, editor, event: &FileEvent, cx| {
-                if matches!(event, FileEvent::Dirty) {
+                if matches!(event, FileEvent::DirtyChanged) {
                     let editor = editor.read(cx);
                     if editor.dirty && this.preview_path.as_ref() == Some(&editor.path) {
                         this.preview_path = None;

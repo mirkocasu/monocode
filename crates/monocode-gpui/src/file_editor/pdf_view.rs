@@ -152,44 +152,22 @@ impl MediaPreview {
         cx: &mut Context<Self>,
     ) -> Self {
         let local = source.is_none();
-        let mut this = Self {
-            format: "pdf".into(),
-            path: path.clone(),
-            image: None,
-            decoded: None,
-            width: 0,
-            height: 0,
-            size: bytes,
-            zoom: None,
-            bounds: Default::default(),
-            scroll: Default::default(),
-            pointer: None,
-            visible: true,
-            copied: false,
-            modified,
-            duration: None,
-            failed: false,
-            menu: None,
-            #[cfg(target_os = "macos")]
-            video: None,
-            pdf: Some(PdfState {
-                document: None,
-                generation: 0,
-                rasters: HashMap::new(),
-                unrenderable: HashSet::new(),
-                wanted: Vec::new(),
-                working: false,
-                loading: false,
-                page: 1,
-                device_scale: 2.,
-                last_scale: 0.,
-            }),
-            decode: 0,
-            _poll: None,
-            _source: source,
+        let state = PdfState {
+            document: None,
+            generation: 0,
+            rasters: HashMap::new(),
+            unrenderable: HashSet::new(),
+            wanted: Vec::new(),
+            working: false,
+            loading: false,
+            page: 1,
+            device_scale: 2.,
+            last_scale: 0.,
         };
+        let mut this = Self::new(path.clone(), Kind::Pdf(state), bytes, "pdf".into(), cx);
+        this.modified = modified;
+        this._source = source;
         this.pdf_load(cx);
-        cx.on_release(|this, cx| this.pdf_release(cx)).detach();
         // The editor re-reads every two seconds; a local PDF is also watched
         // here, more often, so a LaTeX rebuild shows up almost at once.
         if local {
@@ -217,9 +195,7 @@ impl MediaPreview {
                         continue;
                     };
                     if this
-                        .update(cx, |this, cx| {
-                            this.pdf_changed(size, modified, None, false, cx)
-                        })
+                        .update(cx, |this, cx| this.pdf_changed(size, modified, None, cx))
                         .is_err()
                     {
                         break;
@@ -229,9 +205,6 @@ impl MediaPreview {
         }
         this
     }
-    pub(in crate::file_editor) fn is_pdf(&self) -> bool {
-        self.pdf.is_some()
-    }
     /// Reloads the document when its size or modification time moved and
     /// the writer has gone quiet; the previous pages stay up meanwhile.
     pub(in crate::file_editor) fn pdf_changed(
@@ -239,17 +212,15 @@ impl MediaPreview {
         size: u64,
         modified: Option<std::time::SystemTime>,
         source: Option<Arc<document::TemporaryMedia>>,
-        force: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(state) = &self.pdf else { return };
-        if state.loading || (!force && self.size == size && self.modified == modified) {
+        let Kind::Pdf(state) = &self.kind else { return };
+        if state.loading || (self.size == size && self.modified == modified) {
             return;
         }
-        if !force
-            && modified
-                .and_then(|m| std::time::SystemTime::now().duration_since(m).ok())
-                .is_some_and(|age| age < SETTLE)
+        if modified
+            .and_then(|m| std::time::SystemTime::now().duration_since(m).ok())
+            .is_some_and(|age| age < SETTLE)
         {
             return;
         }
@@ -261,7 +232,9 @@ impl MediaPreview {
         self.pdf_load(cx);
     }
     fn pdf_load(&mut self, cx: &mut Context<Self>) {
-        let Some(state) = &mut self.pdf else { return };
+        let Kind::Pdf(state) = &mut self.kind else {
+            return;
+        };
         state.loading = true;
         let file = self
             ._source
@@ -275,7 +248,9 @@ impl MediaPreview {
         cx.spawn(async move |this, cx| {
             let document = work.await;
             let _ = this.update(cx, |this, cx| {
-                let Some(state) = &mut this.pdf else { return };
+                let Kind::Pdf(state) = &mut this.kind else {
+                    return;
+                };
                 state.loading = false;
                 match document {
                     Some(document) => {
@@ -294,15 +269,14 @@ impl MediaPreview {
     }
     /// Gives every page raster and its GPU sprite back.
     pub(super) fn pdf_release(&mut self, cx: &mut App) {
-        if let Some(state) = &mut self.pdf {
+        if let Kind::Pdf(state) = &mut self.kind {
             state.wanted.clear();
             let images = state.rasters.drain().map(|(_, r)| r.image).collect();
             release(images, cx);
         }
     }
     fn pdf_sizes(&self) -> &[(f32, f32)] {
-        self.pdf
-            .as_ref()
+        self.pdf_state()
             .and_then(|state| state.document.as_deref())
             .map_or(&[][..], |document| document.pages())
     }
@@ -324,7 +298,7 @@ impl MediaPreview {
             self.pdf_sizes(),
             self.pdf_scale(),
             self.pdf_view(),
-            self.pdf.as_ref().map_or(1., |state| state.device_scale),
+            self.pdf_state().map_or(1., |state| state.device_scale),
         )
     }
     /// Changes the zoom (None fits the width) around a window position,
@@ -355,7 +329,7 @@ impl MediaPreview {
                 (at.y - px(after.resolve(place))).min(px(0.)),
             ));
         }
-        if let Some(state) = &mut self.pdf {
+        if let Kind::Pdf(state) = &mut self.kind {
             state.last_scale = scale;
         }
         if (scale - old_scale).abs() > f32::EPSILON {
@@ -402,7 +376,7 @@ impl MediaPreview {
     }
     /// The next wanted page whose raster is missing, stale or the wrong size.
     fn pdf_next(&self) -> Option<(Arc<PdfDocument>, u64, usize, u32, u32)> {
-        let state = self.pdf.as_ref()?;
+        let state = self.pdf_state()?;
         let document = state.document.clone()?;
         state
             .wanted
@@ -424,7 +398,9 @@ impl MediaPreview {
         pixels: Option<Vec<u8>>,
         cx: &mut Context<Self>,
     ) {
-        let Some(state) = &mut self.pdf else { return };
+        let Kind::Pdf(state) = &mut self.kind else {
+            return;
+        };
         // Drawn from a document that has been replaced since.
         if generation != state.generation {
             return;
@@ -461,7 +437,9 @@ impl MediaPreview {
         device_scale: f32,
         cx: &mut Context<Self>,
     ) {
-        let Some(state) = &mut self.pdf else { return };
+        let Kind::Pdf(state) = &mut self.kind else {
+            return;
+        };
         let gone: Vec<usize> = state
             .rasters
             .keys()
@@ -486,7 +464,7 @@ impl MediaPreview {
         if state.working || self.pdf_next().is_none() {
             return;
         }
-        if let Some(state) = &mut self.pdf {
+        if let Kind::Pdf(state) = &mut self.kind {
             state.working = true;
         }
         cx.spawn(async move |this, cx| {
@@ -514,7 +492,7 @@ impl MediaPreview {
                 }
             }
             let _ = this.update(cx, |this, _| {
-                if let Some(state) = &mut this.pdf {
+                if let Kind::Pdf(state) = &mut this.kind {
                     state.working = false;
                 }
             });
@@ -522,7 +500,7 @@ impl MediaPreview {
         .detach();
     }
     pub(super) fn pdf_pages(&self) -> Option<String> {
-        let state = self.pdf.as_ref()?;
+        let state = self.pdf_state()?;
         let pages = state.document.as_ref()?.pages().len();
         Some(format!("Page {} of {pages}", state.page.clamp(1, pages)))
     }
@@ -539,10 +517,13 @@ impl MediaPreview {
                 .into_any_element();
         }
         let scale = self.pdf_scale();
-        let last_scale = self.pdf.as_mut().map_or(0., |state| {
-            state.device_scale = window.scale_factor();
-            std::mem::replace(&mut state.last_scale, scale)
-        });
+        let last_scale = match &mut self.kind {
+            Kind::Pdf(state) => {
+                state.device_scale = window.scale_factor();
+                std::mem::replace(&mut state.last_scale, scale)
+            }
+            _ => 0.,
+        };
         let layout = self.pdf_layout();
         let view = self.pdf_view().1;
         // The wheel can leave the offset past either end until GPUI clamps
@@ -575,7 +556,7 @@ impl MediaPreview {
             window.scale_factor(),
             cx,
         );
-        let Some(state) = &mut self.pdf else {
+        let Kind::Pdf(state) = &mut self.kind else {
             return div().into_any_element();
         };
         state.page = focus + 1;
@@ -741,7 +722,7 @@ mod tests {
         settle(cx);
         window
             .update(cx, |m, w, _| {
-                let state = m.pdf.as_ref().unwrap();
+                let state = m.pdf_state().unwrap();
                 assert!(!m.failed);
                 assert_eq!(state.generation, 1);
                 let fit = (m.bounds.get().unwrap().size.width.as_f32() - PAD * 2.) / 100.;
@@ -758,7 +739,7 @@ mod tests {
         settle(cx);
         window
             .update(cx, |m, w, _| {
-                let raster = &m.pdf.as_ref().unwrap().rasters[&0];
+                let raster = &m.pdf_state().unwrap().rasters[&0];
                 assert_eq!(raster.width, (150. * w.scale_factor()).round() as u32);
                 assert_eq!(m.zoom, Some(1.5));
             })
@@ -767,13 +748,13 @@ mod tests {
         std::fs::write(&path, b"%PDF-1.4\n1 0 obj").unwrap();
         window
             .update(cx, |m, _, cx| {
-                m.pdf_changed(17, Some(old + Duration::from_secs(1)), None, false, cx)
+                m.pdf_changed(17, Some(old + Duration::from_secs(1)), None, cx)
             })
             .unwrap();
         settle(cx);
         window
             .update(cx, |m, _, _| {
-                let state = m.pdf.as_ref().unwrap();
+                let state = m.pdf_state().unwrap();
                 assert_eq!((m.failed, state.generation, m.size), (false, 1, 17));
                 assert!(state.rasters.contains_key(&0));
             })
@@ -782,13 +763,7 @@ mod tests {
         std::fs::write(&path, pdf::tests::sample(200, 0)).unwrap();
         window
             .update(cx, |m, _, cx| {
-                m.pdf_changed(
-                    length(&path),
-                    Some(std::time::SystemTime::now()),
-                    None,
-                    false,
-                    cx,
-                )
+                m.pdf_changed(length(&path), Some(std::time::SystemTime::now()), None, cx)
             })
             .unwrap();
         settle(cx);
@@ -796,33 +771,27 @@ mod tests {
         // The finished rebuild replaces the pages and keeps the zoom.
         window
             .update(cx, |m, _, cx| {
-                m.pdf_changed(
-                    length(&path),
-                    Some(old + Duration::from_secs(2)),
-                    None,
-                    false,
-                    cx,
-                )
+                m.pdf_changed(length(&path), Some(old + Duration::from_secs(2)), None, cx)
             })
             .unwrap();
         settle(cx);
         window
             .update(cx, |m, w, cx| {
-                let state = m.pdf.as_ref().unwrap();
+                let state = m.pdf_state().unwrap();
                 assert_eq!((state.generation, m.zoom), (2, Some(1.5)));
                 let raster = &state.rasters[&0];
                 assert_eq!(raster.generation, 2);
                 assert_eq!(raster.width, (300. * w.scale_factor()).round() as u32);
                 // A hidden tab holds no page pixels.
                 m.set_visible(false, cx);
-                assert!(m.pdf.as_ref().unwrap().rasters.is_empty());
+                assert!(m.pdf_state().unwrap().rasters.is_empty());
                 m.set_visible(true, cx);
             })
             .unwrap();
         settle(cx);
         window
             .update(cx, |m, _, _| {
-                assert!(m.pdf.as_ref().unwrap().rasters.contains_key(&0))
+                assert!(m.pdf_state().unwrap().rasters.contains_key(&0))
             })
             .unwrap();
         std::fs::remove_file(path).unwrap();

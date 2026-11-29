@@ -99,9 +99,7 @@ impl FileEditor {
         let at = change.from;
         let cursor = at;
         let line_ending = if original.is_empty() {
-            self.document
-                .as_ref()
-                .map_or(LineEnding::Lf, |d| d.line_ending)
+            self.document().map_or(LineEnding::Lf, |d| d.line_ending)
         } else {
             self.git_line_ending
         };
@@ -135,7 +133,7 @@ impl FileEditor {
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     if let Err(error) = result {
-                        this.error = Some(error);
+                        this.notice = Some(error);
                     } else {
                         this.git.update(cx, |git, cx| git.changed(cx));
                         this.refresh_git(cx);
