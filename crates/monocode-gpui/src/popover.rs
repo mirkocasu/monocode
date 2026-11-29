@@ -223,6 +223,11 @@ impl AnchorSlot {
     /// A probe for sizes the next render lays out from: a change of size
     /// renders the view holding the probe again, so nothing waits on
     /// unrelated input to catch up.
+    ///
+    /// Read the slot from that view, an ancestor or an uncached view inside
+    /// it; a cached view inside it keeps its last render. Give each probe its
+    /// own slot: two probes of different sizes sharing one would ask for a
+    /// frame on every frame.
     pub(crate) fn layout_probe(&self) -> impl IntoElement {
         let slot = self.clone();
         canvas(
@@ -1905,6 +1910,58 @@ mod tests {
             "the frame after a resize lays out at the measured size"
         );
         assert_eq!(next_frame(cx), 0, "an unchanged size asks for no frame");
+    }
+
+    /// Shows a probing view behind a cache, as Shell shows a conversation.
+    struct CachedProbe(Entity<ProbedHost>);
+    impl Render for CachedProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                self.0
+                    .clone()
+                    .cached(gpui::StyleRefinement::default().size_full()),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_layout_probe_lays_a_cached_view_out_again_at_a_new_size(cx: &mut gpui::TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(400.), px(300.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    let probed = cx.new(|_| ProbedHost {
+                        slot: AnchorSlot::default(),
+                        laid_out: None,
+                    });
+                    cx.new(|_| CachedProbe(probed))
+                },
+            )
+            .unwrap()
+        });
+        let probed = window.read_with(cx, |host, _| host.0.clone()).unwrap();
+        let settle = |cx: &mut gpui::TestAppContext| {
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.simulate_next_frame(cx)
+            })
+            .unwrap();
+            cx.run_until_parked();
+            probed.read_with(cx, |host, _| host.laid_out)
+        };
+        assert_eq!(settle(cx), Some(px(400.)));
+        cx.simulate_window_resize(window.into(), size(px(250.), px(300.)));
+        assert_eq!(
+            settle(cx),
+            Some(px(250.)),
+            "the cached view holding the probe renders again, not only the window root"
+        );
     }
 
     #[gpui::test]
