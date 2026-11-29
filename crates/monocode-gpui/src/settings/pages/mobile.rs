@@ -471,14 +471,17 @@ impl SettingsView {
                     .into_any_element(),
             );
         }
-        controls.push(self.toggle(
-            "mobile-enabled",
-            "Accept connections",
-            status.enabled,
-            false,
-            cx,
-            move |this, on, cx| this.configure_mobile(on, open_router, remote.clone(), cx),
-        ));
+        controls.push(
+            self.toggle(
+                "mobile-enabled",
+                "Accept connections",
+                status.enabled,
+                false,
+                cx,
+                move |this, on, cx| this.configure_mobile(on, open_router, remote.clone(), cx),
+            )
+            .into_any_element(),
+        );
         div()
             .mt_5()
             .overflow_hidden()

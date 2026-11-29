@@ -147,10 +147,7 @@ pub(crate) struct SettingsView {
     ctx: SettingsContext,
     focus: FocusHandle,
     scroll: ScrollHandle,
-    /// The row or group search just landed on, flashing for 1.8s.
-    revealed: Option<String>,
-    pending_scroll: bool,
-    _reveal: Option<Task<()>>,
+    reveal: Option<Reveal>,
     targets: RefCell<HashMap<&'static str, AnchorSlot>>,
     slider_tracks: RefCell<HashMap<SliderKind, AnchorSlot>>,
     /// The held slider and its value when the drag began.
@@ -165,6 +162,8 @@ pub(crate) struct SettingsView {
     select_anchors: RefCell<HashMap<&'static str, AnchorSlot>>,
     search: Entity<Input>,
     search_query: String,
+    /// The query last searched and what it found, reused until it changes.
+    search_results: RefCell<(String, Vec<model::SearchResult>)>,
     search_active: usize,
     search_anchor: AnchorSlot,
     /// Where the search last drew, so its text follows the nav rows' size.
@@ -206,6 +205,17 @@ pub(crate) struct SettingsView {
     _subscriptions: Vec<Subscription>,
 }
 impl EventEmitter<SettingsEvent> for SettingsView {}
+
+/// How long the row or group search lands on stays highlighted.
+const REVEAL_FLASH: Duration = Duration::from_millis(1800);
+
+/// The row or group search just landed on.
+struct Reveal {
+    setting: &'static str,
+    /// Still to be scrolled into view, once it has been laid out.
+    scroll: bool,
+    _clear: Task<()>,
+}
 impl Focusable for SettingsView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -264,7 +274,7 @@ impl SettingsView {
                 cx.notify();
             }),
             cx.subscribe(&search, |this, _, _: &input::Submitted, cx| {
-                let results = model::search(&this.search_query, cx.compositor_name());
+                let results = this.search_results(cx.compositor_name());
                 if let Some(result) = results.get(this.search_active).cloned() {
                     this.go(result, cx);
                 }
@@ -302,9 +312,7 @@ impl SettingsView {
             ctx,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
-            revealed: None,
-            pending_scroll: false,
-            _reveal: None,
+            reveal: None,
             targets: Default::default(),
             slider_tracks: Default::default(),
             slider_drag: None,
@@ -317,6 +325,7 @@ impl SettingsView {
             select_anchors: Default::default(),
             search,
             search_query: String::new(),
+            search_results: Default::default(),
             search_active: 0,
             search_anchor: AnchorSlot::default(),
             search_in_nav: None,
@@ -501,32 +510,34 @@ impl SettingsView {
             self.select_section(result.section, cx);
             cx.emit(SettingsEvent::Section(result.section));
         }
-        self.revealed = result.setting.map(str::to_owned);
-        self.pending_scroll = self.revealed.is_some();
+        self.reveal = result.setting.map(|setting| Reveal {
+            setting,
+            scroll: true,
+            _clear: cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(REVEAL_FLASH).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.reveal = None;
+                    cx.notify();
+                });
+            }),
+        });
         self.search_query.clear();
         self.search
             .update(cx, |input, cx| input.set_text(String::new(), cx));
-        self._reveal = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(1800))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.revealed = None;
-                this.pending_scroll = false;
-                cx.notify();
-            });
-        }));
         cx.notify();
     }
     /// Centre the revealed row in the page once it has been laid out.
     fn scroll_to_revealed(&mut self) {
-        let Some(id) = self.revealed.clone() else {
-            self.pending_scroll = false;
+        let Some(reveal) = self.reveal.as_mut().filter(|reveal| reveal.scroll) else {
             return;
         };
-        let target = self.targets.borrow().get(id.as_str()).and_then(|s| s.get());
+        reveal.scroll = false;
+        let target = self
+            .targets
+            .borrow()
+            .get(reveal.setting)
+            .and_then(|s| s.get());
         let viewport = self.scroll.bounds();
-        self.pending_scroll = false;
         let Some(target) = target else {
             return;
         };
@@ -629,11 +640,22 @@ impl SettingsView {
         if self.search_query.trim().is_empty() {
             return false;
         }
-        let count = model::search(&self.search_query, cx.compositor_name()).len();
+        let count = self.search_results(cx.compositor_name()).len();
         let last = count.saturating_sub(1);
         self.search_active = self.search_active.saturating_add_signed(delta).min(last);
         cx.notify();
         true
+    }
+
+    fn search_results(&self, compositor: &str) -> Vec<model::SearchResult> {
+        let mut cache = self.search_results.borrow_mut();
+        if cache.0 != self.search_query {
+            *cache = (
+                self.search_query.clone(),
+                model::search(&self.search_query, compositor),
+            );
+        }
+        cache.1.clone()
     }
 
     /// What the search field shows, so a cached rail can tell it changed.
@@ -644,7 +666,7 @@ impl SettingsView {
     /// The settings search: atop the settings nav, or in the header while
     /// the nav is collapsed.
     pub(crate) fn search_field(&mut self, in_nav: bool, cx: &mut Context<Self>) -> AnyElement {
-        let results = model::search(&self.search_query, cx.compositor_name());
+        let results = self.search_results(cx.compositor_name());
         let open = !self.search_query.trim().is_empty();
         let weak = cx.weak_entity();
         if self.search_in_nav != Some(in_nav) {
@@ -726,22 +748,13 @@ impl SettingsView {
                 if this.search_query.trim().is_empty() {
                     return;
                 }
-                match event.keystroke.key.as_str() {
-                    "down" => {
-                        this.step_search(1, cx);
-                    }
-                    "up" => {
-                        this.step_search(-1, cx);
-                    }
-                    "escape" => {
-                        this.search_query.clear();
-                        this.search
-                            .update(cx, |i, cx| i.set_text(String::new(), cx));
-                    }
-                    _ => return,
+                if event.keystroke.key == "escape" {
+                    this.search_query.clear();
+                    this.search
+                        .update(cx, |i, cx| i.set_text(String::new(), cx));
+                    cx.stop_propagation();
+                    cx.notify();
                 }
-                cx.stop_propagation();
-                cx.notify();
             }))
             .when(open, |d| {
                 let active = self.search_active;
@@ -1002,7 +1015,7 @@ pub(crate) fn nav(
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.pending_scroll {
+        if self.reveal.as_ref().is_some_and(|reveal| reveal.scroll) {
             let weak = cx.weak_entity();
             window.on_next_frame(move |_, cx| {
                 let _ = weak.update(cx, |this, cx| {
@@ -1014,13 +1027,8 @@ impl Render for SettingsView {
         self.notification_window_state(window, cx);
         self.connections_window_state(window, cx);
         let page = self.page(window, cx);
-        let narrow = self
-            .scroll
-            .bounds()
-            .size
-            .width
-            .as_f32()
-            .finite_and(|w| w > 0. && w < 560.);
+        let width = self.scroll.bounds().size.width.as_f32();
+        let narrow = width.is_finite() && width > 0. && width < 560.;
         div()
             .id("settings-view")
             .debug_selector(|| "settings-view".into())
@@ -1072,14 +1080,5 @@ impl Render for SettingsView {
             })
             .children(self.management_overlay(window, cx))
             .children(self.notification_overlay(cx))
-    }
-}
-
-trait FiniteAnd {
-    fn finite_and(self, f: impl FnOnce(f32) -> bool) -> bool;
-}
-impl FiniteAnd for f32 {
-    fn finite_and(self, f: impl FnOnce(f32) -> bool) -> bool {
-        self.is_finite() && f(self)
     }
 }

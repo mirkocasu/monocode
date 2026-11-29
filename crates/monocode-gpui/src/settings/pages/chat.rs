@@ -25,56 +25,56 @@ impl SettingsView {
                 false,
                 "Anchor prompts to top",
                 Some("Place new prompts at the top, with replies below.".into()),
-                vec![self.toggle(
+                self.toggle(
                     "anchor-prompts",
                     "Anchor prompts to top",
                     p.anchor_prompts,
                     false,
                     cx,
                     |this, on, cx| this.update(cx, |p| p.anchor_prompts = on),
-                )],
+                ),
             ),
             self.row(
                 Some("paced-reveal"),
                 false,
                 "Smooth text reveal",
                 Some("Reveal incoming text gradually.".into()),
-                vec![self.toggle(
+                self.toggle(
                     "paced-reveal",
                     "Smooth text reveal",
                     p.paced_reveal,
                     false,
                     cx,
                     |this, on, cx| this.update(cx, |p| p.paced_reveal = on),
-                )],
+                ),
             ),
             self.row(
                 Some("collapse-tool-groups"),
                 false,
                 "Collapse tool groups",
                 Some("Keep tool groups closed, even while they run. Click a group to see its steps.".into()),
-                vec![self.toggle(
+                self.toggle(
                     "collapse-tool-groups",
                     "Collapse tool groups",
                     p.collapse_tool_groups,
                     false,
                     cx,
                     |this, on, cx| this.update(cx, |p| p.collapse_tool_groups = on),
-                )],
+                ),
             ),
             self.row(
                 Some("fold-finished-work"),
                 false,
                 "Fold finished work",
                 Some("Fold a finished reply's tool calls under \"worked for\". Turn off to keep text and tool groups inline.".into()),
-                vec![self.toggle(
+                self.toggle(
                     "fold-finished-work",
                     "Fold finished work",
                     p.fold_finished_work,
                     false,
                     cx,
                     |this, on, cx| this.update(cx, |p| p.fold_finished_work = on),
-                )],
+                ),
             ),
         ];
         let composer = vec![
@@ -111,14 +111,14 @@ impl SettingsView {
                 false,
                 "Autocorrect",
                 Some("Spell check and autocorrect prompts.".into()),
-                vec![self.toggle(
+                self.toggle(
                     "composer-autocorrect",
                     "Autocorrect",
                     p.autocorrect,
                     false,
                     cx,
                     |this, on, cx| this.update(cx, |p| p.autocorrect = on),
-                )],
+                ),
             ),
         ];
         let editor = vec![self.row(
@@ -126,14 +126,14 @@ impl SettingsView {
             true,
             "Format on save",
             Some("Format supported files with Prettier before saving.".into()),
-            vec![self.toggle(
+            self.toggle(
                 "format-on-save",
                 "Format on save",
                 p.format_on_save,
                 false,
                 cx,
                 |this, on, cx| this.update(cx, |p| p.format_on_save = on),
-            )],
+            ),
         )];
         let review = vec![self.row(
             Some("diff-view"),
@@ -155,14 +155,14 @@ impl SettingsView {
                 true,
                 "Composer mascot",
                 Some("Show the project mascot while an agent works.".into()),
-                vec![self.toggle(
+                self.toggle(
                     "composer-mascot",
                     "Composer mascot",
                     p.composer_mascot,
                     false,
                     cx,
                     |this, on, cx| this.update(cx, |p| p.composer_mascot = on),
-                )],
+                ),
             ),
             self.row(
                 Some("empty-session"),

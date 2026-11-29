@@ -107,7 +107,8 @@ fn button_base(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stat
         .whitespace_nowrap()
 }
 
-/// Borderless, square icon actions used by SkillsPage and MonoRow.
+/// Borderless, square icon actions used by SkillsPage and MonoRow, with 6px
+/// corners a caller can round differently.
 pub(super) fn icon_action(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -127,7 +128,7 @@ pub(super) fn icon_action(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(if side == 20. { 4. } else { 6. }))
+        .rounded(px(6.))
         .text_color(content(alpha))
         .when(disabled, |d| d.opacity(0.4))
         .when(!disabled, |d| {
@@ -165,9 +166,42 @@ pub(crate) fn primary_button(
         })
 }
 
+/// A row's controls. A switch keeps its place beside the label at any
+/// width; anything wider moves below the label on a narrow page.
+pub(super) enum Controls {
+    Switch(Vec<AnyElement>),
+    Wide(Vec<AnyElement>),
+}
+impl From<Vec<AnyElement>> for Controls {
+    fn from(controls: Vec<AnyElement>) -> Self {
+        Controls::Wide(controls)
+    }
+}
+impl From<Switch> for Controls {
+    fn from(switch: Switch) -> Self {
+        Controls::Switch(vec![switch.0])
+    }
+}
+
+/// What [`SettingsView::toggle`] draws.
+pub(super) struct Switch(AnyElement);
+impl Switch {
+    /// The switch with a hint or permission prompt before it.
+    pub(super) fn after(self, mut lead: Vec<AnyElement>) -> Controls {
+        lead.push(self.0);
+        Controls::Switch(lead)
+    }
+}
+impl IntoElement for Switch {
+    type Element = AnyElement;
+    fn into_element(self) -> AnyElement {
+        self.0
+    }
+}
+
 impl SettingsView {
     pub(super) fn flashing(&self, id: Option<&str>) -> bool {
-        id.is_some() && self.revealed.as_deref() == id
+        id.is_some() && self.reveal.as_ref().map(|reveal| reveal.setting) == id
     }
 
     /// Group: a titled card. `first` drops the `pt-8` the CSS `first:` does.
@@ -241,43 +275,16 @@ impl SettingsView {
         first: bool,
         label: impl IntoElement,
         description: Option<SharedString>,
-        controls: Vec<AnyElement>,
+        controls: impl Into<Controls>,
     ) -> AnyElement {
         let flash = self.flashing(id);
         let narrow =
             self.scroll.bounds().size.width > px(0.) && self.scroll.bounds().size.width < px(560.);
-        let toggle_only = id.is_some_and(|id| {
-            matches!(
-                id,
-                "sounds"
-                    | "notifications"
-                    | "tab-animations"
-                    | "notes"
-                    | "quick-composer"
-                    | "working-agents"
-                    | "action-opens-terminal"
-                    | "close-to-tray"
-                    | "main-pane-glass"
-                    | "show-excluded-files"
-                    | "anchor-prompts"
-                    | "paced-reveal"
-                    | "collapse-tool-groups"
-                    | "fold-finished-work"
-                    | "composer-autocorrect"
-                    | "format-on-save"
-                    | "composer-mascot"
-                    | "empty-session-games"
-                    | "show-remaining-usage"
-                    | "mask-emails"
-                    | "claude-hooks"
-                    | "claude-entrypoint"
-                    | "monos-enabled"
-                    | "rail-monos-pinned"
-                    | "mono-menu-bar-icon"
-                    | "show-archived"
-            )
-        });
-        let stacked = narrow && !toggle_only;
+        let (stacks, controls) = match controls.into() {
+            Controls::Switch(controls) => (false, controls),
+            Controls::Wide(controls) => (true, controls),
+        };
+        let stacked = narrow && stacks;
         div()
             .debug_selector(|| format!("settings-row-{}", id.unwrap_or("anonymous")))
             .relative()
@@ -366,38 +373,40 @@ impl SettingsView {
         disabled: bool,
         cx: &mut Context<Self>,
         change: impl Fn(&mut Self, bool, &mut Context<Self>) + 'static,
-    ) -> AnyElement {
-        div()
-            .id(SharedString::from(format!("toggle-{id}")))
-            .debug_selector(move || format!("settings-toggle-{id}"))
-            .role(Role::Switch)
-            .aria_label(label.into())
-            .aria_toggled(if on {
-                gpui::Toggled::True
-            } else {
-                gpui::Toggled::False
-            })
-            .relative()
-            .h(px(20.))
-            .w(px(36.))
-            .flex_shrink_0()
-            .rounded_full()
-            .bg(if on { accent_color() } else { content(0.2) })
-            .when(disabled, |d| d.opacity(0.4))
-            .child(
-                div()
-                    .absolute()
-                    .top(px(2.))
-                    .left(px(if on { 18. } else { 2. }))
-                    .size(px(16.))
-                    .rounded_full()
-                    .bg(rgb(0xffffff)),
-            )
-            .when(!disabled, |d| {
-                d.cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| change(this, !on, cx)))
-            })
-            .into_any_element()
+    ) -> Switch {
+        Switch(
+            div()
+                .id(SharedString::from(format!("toggle-{id}")))
+                .debug_selector(move || format!("settings-toggle-{id}"))
+                .role(Role::Switch)
+                .aria_label(label.into())
+                .aria_toggled(if on {
+                    gpui::Toggled::True
+                } else {
+                    gpui::Toggled::False
+                })
+                .relative()
+                .h(px(20.))
+                .w(px(36.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(if on { accent_color() } else { content(0.2) })
+                .when(disabled, |d| d.opacity(0.4))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(2.))
+                        .left(px(if on { 18. } else { 2. }))
+                        .size(px(16.))
+                        .rounded_full()
+                        .bg(rgb(0xffffff)),
+                )
+                .when(!disabled, |d| {
+                    d.cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| change(this, !on, cx)))
+                })
+                .into_any_element(),
+        )
     }
 
     /// Segmented: equal-width options in a hairline frame.

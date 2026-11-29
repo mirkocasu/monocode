@@ -237,3 +237,110 @@ fn a_slider_drag_previews_each_step_and_keeps_the_value_once(cx: &mut TestAppCon
         })
         .unwrap();
 }
+
+#[gpui::test]
+fn search_lands_only_on_rows_the_pages_draw(cx: &mut TestAppContext) {
+    let window = window(Section::General, cx);
+    let visual = &mut VisualTestContext::from_window(window.into(), cx);
+    for section in Section::all() {
+        window
+            .update(visual, |view, _, cx| {
+                view.ctx.mobile = Some(Default::default());
+                view.select_section(section, cx);
+                // Nothing here asks the installed CLIs or reads their folders.
+                view.mcp_health = None;
+                view.discovery_task = None;
+                view.discovery_loading = false;
+            })
+            .unwrap();
+        visual.run_until_parked();
+    }
+    window
+        .update(visual, |view, _, cx| {
+            let compositor = cx.compositor_name();
+            let drawn: std::collections::BTreeSet<&str> =
+                view.targets.borrow().keys().copied().collect();
+            let indexed: std::collections::BTreeSet<&str> = model::INDEX
+                .iter()
+                .map(|entry| entry.0)
+                .chain(
+                    model::COMPOSITOR_INDEX
+                        .iter()
+                        .filter(|(only, _)| *only == compositor)
+                        .map(|(_, entry)| entry.0),
+                )
+                .collect();
+            // No page draws the collapsed rail setting any more (B7).
+            let undrawn = ["collapsed-project-rail"];
+            // Rows search does not offer yet.
+            let unindexed = ["mono-menu-bar-icon", "new-layout-style", "search-panel"];
+            let missing: Vec<_> = indexed
+                .difference(&drawn)
+                .filter(|id| !undrawn.contains(id))
+                .collect();
+            let hidden: Vec<_> = drawn
+                .difference(&indexed)
+                .filter(|id| !unindexed.contains(id))
+                .collect();
+            assert!(missing.is_empty(), "indexed but never drawn: {missing:?}");
+            assert!(hidden.is_empty(), "drawn but not indexed: {hidden:?}");
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_switch_stays_beside_its_label_on_a_narrow_page(cx: &mut TestAppContext) {
+    let window = window(Section::General, cx);
+    let visual = &mut VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(size(px(520.), px(800.)));
+    visual.run_until_parked();
+    // Deliver the frame that applies the measured width.
+    visual.update(|window, cx| window.simulate_next_frame(cx));
+    visual.run_until_parked();
+    let mut offset = |row: &'static str, control: &'static str| {
+        let row = visual.debug_bounds(row).unwrap();
+        visual.debug_bounds(control).unwrap().top() - row.top()
+    };
+    let tabs = offset("settings-row-file-tabs", "settings-file-tabs-pane");
+    assert!(
+        tabs > px(30.),
+        "wide controls move below the label: {tabs:?}"
+    );
+    for (row, switch) in [
+        (
+            "settings-row-file-word-wrap",
+            "settings-toggle-file-word-wrap",
+        ),
+        ("settings-row-search-panel", "settings-toggle-search-panel"),
+        ("settings-row-sounds", "settings-toggle-sounds"),
+        (
+            "settings-row-notifications",
+            "settings-toggle-notifications",
+        ),
+    ] {
+        let top = offset(row, switch);
+        assert!(top < px(16.), "{row}: {top:?}");
+    }
+}
+
+#[gpui::test]
+fn search_results_are_found_once_per_query(cx: &mut TestAppContext) {
+    let window = window(Section::General, cx);
+    window
+        .update(cx, |view, _, cx| {
+            let compositor = cx.compositor_name();
+            view.search_query = "theme".into();
+            let found = view.search_results(compositor);
+            assert!(found.len() > 1);
+            // Frames list what the cache holds rather than searching again.
+            view.search_results.borrow_mut().1.truncate(1);
+            assert_eq!(view.search_results(compositor), found[..1]);
+            view.search_query = "hue".into();
+            assert!(
+                view.search_results(compositor)
+                    .iter()
+                    .any(|result| result.setting == Some("hue"))
+            );
+        })
+        .unwrap();
+}

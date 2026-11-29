@@ -141,14 +141,14 @@ impl SettingsView {
                 false,
                 "Wayland window decorations",
                 Some("Show compositor decorations. Monocode's title bar stays visible.".into()),
-                vec![self.toggle(
+                self.toggle(
                     "wayland-window-decorations",
                     "Wayland window decorations",
                     p.wayland_window_decorations,
                     false,
                     cx,
                     |this, on, cx| this.update(cx, |p| p.wayland_window_decorations = on),
-                )],
+                ),
             ));
         }
         let accent_picker = self.accent_picker(cx);
@@ -234,14 +234,14 @@ impl SettingsView {
                     false,
                     "Main pane glass",
                     Some("Extend the translucent treatment to the main pane behind sessions and editors.".into()),
-                    vec![self.toggle(
+                    self.toggle(
                         "main-pane-glass",
                         "Main pane glass",
                         p.body_glass,
                         light,
                         cx,
                         |this, on, cx| this.update(cx, |p| p.body_glass = on),
-                    )],
+                    ),
                 ),
             ];
         page.push(self.group(
@@ -306,14 +306,14 @@ impl SettingsView {
                 false,
                 "Show excluded files",
                 Some("Show files and folders Git excludes, such as build output and dependencies, in the explorer.".into()),
-                vec![self.toggle(
+                self.toggle(
                     "show-excluded-files",
                     "Show excluded files",
                     p.show_excluded_files,
                     false,
                     cx,
                     |this, on, cx| this.update(cx, |p| p.show_excluded_files = on),
-                )],
+                ),
             ),
         ];
         if inset {

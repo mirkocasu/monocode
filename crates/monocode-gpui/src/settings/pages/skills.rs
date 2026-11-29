@@ -471,6 +471,7 @@ impl SettingsView {
                                         false,
                                     )
                                     .debug_selector(|| "skill-preview-action".into())
+                                    .rounded(px(4.))
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
                                             this.preview_skill(path.clone(), cx);
@@ -489,6 +490,7 @@ impl SettingsView {
                                         false,
                                     )
                                     .debug_selector(|| "skill-copy-action".into())
+                                    .rounded(px(4.))
                                     .on_click(
                                         move |_, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
@@ -508,6 +510,7 @@ impl SettingsView {
                                         false,
                                     )
                                     .debug_selector(|| "skill-reveal-action".into())
+                                    .rounded(px(4.))
                                     .on_click(move |_, _, cx| cx.reveal_path(&reveal)),
                                 ),
                         )
