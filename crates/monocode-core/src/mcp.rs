@@ -387,8 +387,7 @@ fn write_json_config(
     lock.lock().map_err(|e| e.to_string())?;
     let mut root: Value = if path.exists() {
         let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-        serde_json::from_str(&raw)
-            .or_else(|_| serde_json::from_str(&strip_jsonc(&raw)))
+        crate::util::jsonc::parse(&raw)
             .map_err(|e| format!("Existing config is invalid JSON: {e}"))?
     } else {
         serde_json::json!({})
@@ -638,75 +637,7 @@ fn transport(config: &Value) -> &str {
 }
 
 fn read_json(path: &Path) -> Option<Value> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw)
-        .or_else(|_| serde_json::from_str(&strip_jsonc(&raw)))
-        .ok()
-}
-
-/// Remove JSONC comments and trailing commas without touching quoted text.
-fn strip_jsonc(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut clean = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    let mut quoted = false;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if quoted {
-            clean.push(byte);
-            if byte == b'\\' && index + 1 < bytes.len() {
-                index += 1;
-                clean.push(bytes[index]);
-            } else if byte == b'"' {
-                quoted = false;
-            }
-        } else if byte == b'"' {
-            quoted = true;
-            clean.push(byte);
-        } else if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
-            index += 2;
-            while index < bytes.len() && bytes[index] != b'\n' {
-                index += 1;
-            }
-            clean.push(b'\n');
-        } else if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
-            index += 2;
-            while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/') {
-                index += 1;
-            }
-            index = (index + 1).min(bytes.len() - 1);
-        } else {
-            clean.push(byte);
-        }
-        index += 1;
-    }
-    let mut result = Vec::with_capacity(clean.len());
-    quoted = false;
-    let mut escaped = false;
-    for (index, byte) in clean.iter().enumerate() {
-        if quoted {
-            if escaped {
-                escaped = false;
-            } else if *byte == b'\\' {
-                escaped = true;
-            } else if *byte == b'"' {
-                quoted = false;
-            }
-        } else if *byte == b'"' {
-            quoted = true;
-        }
-        if !quoted
-            && *byte == b','
-            && clean[index + 1..]
-                .iter()
-                .find(|b| !b.is_ascii_whitespace())
-                .is_some_and(|b| *b == b'}' || *b == b']')
-        {
-            continue;
-        }
-        result.push(*byte);
-    }
-    String::from_utf8(result).unwrap_or_default()
+    crate::util::jsonc::parse(&std::fs::read_to_string(path).ok()?).ok()
 }
 
 use std::time::Duration;
@@ -1269,17 +1200,6 @@ mod tests {
         assert_eq!(value["mcpServers"]["old"]["command"], "node");
         assert_eq!(value["mcpServers"]["new"]["command"], "npx");
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn jsonc_preserves_urls_and_removes_comments_and_trailing_commas() {
-        let input = r#"{"mcp":{"servers":{"docs":{"url":"https://example.com/mcp",},},}, // comment
-        }"#;
-        let value: Value = serde_json::from_str(&strip_jsonc(input)).unwrap();
-        assert_eq!(
-            value["mcp"]["servers"]["docs"]["url"],
-            "https://example.com/mcp"
-        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! The same live model catalogs the React model picker queries. No inference.
 mod claude;
+pub(crate) mod devin;
 use crate::{
     process,
     provider::{self, Kind},
@@ -289,7 +290,7 @@ pub fn models_for(kind: Kind, account: &crate::accounts::Profile) -> Result<Vec<
     let mut models: Vec<_> = if kind == Kind::Fx {
         fx_models(&value)
     } else if kind == Kind::Devin {
-        provider::devin::catalog_models(&value)
+        devin::catalog_models(&value)
     } else if kind.is_acp() {
         acp_models(&value)
     } else if kind.is_pi() {

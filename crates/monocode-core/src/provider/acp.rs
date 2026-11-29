@@ -399,7 +399,7 @@ impl Protocol {
             .unwrap_or_default();
         let selected_model = self.request.model.as_ref().map(|model| {
             if kind == Kind::Devin {
-                let (model, spent) = super::devin::model_value(setup, model, settings);
+                let (model, spent) = crate::catalog::devin::model_value(setup, model, settings);
                 self.acp.spent_effort = spent;
                 model
             } else {
@@ -866,7 +866,7 @@ impl Protocol {
                                     || option["category"] == "thought_level"
                             })
                         }) {
-                            self.acp.probe_models = super::devin::model_choices(result)
+                            self.acp.probe_models = crate::catalog::devin::model_choices(result)
                                 .into_iter()
                                 .map(|(value, _)| value)
                                 .filter(|value| !value.starts_with("fusion-"))
