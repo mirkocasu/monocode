@@ -632,10 +632,10 @@ impl Monos {
                     });
                 }
                 if card["type"] == "pr" {
-                    let cwd =
-                        mono.projects.first().cloned().unwrap_or_else(|| {
-                            std::env::var("HOME").unwrap_or_else(|_| ".".into())
-                        });
+                    let cwd = mono.projects.first().cloned().unwrap_or_else(|| {
+                        monocode_core::util::env::home()
+                            .map_or(".".into(), |home| home.display().to_string())
+                    });
                     self.call_work(
                         call,
                         target,

@@ -144,7 +144,8 @@ fn data_dir() -> PathBuf {
         return path.into();
     }
     #[cfg(target_os = "macos")]
-    let base = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+    let base = monocode_core::util::env::home()
+        .unwrap_or_default()
         .join("Library/Application Support");
     #[cfg(windows)]
     let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default());
@@ -152,7 +153,9 @@ fn data_dir() -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share")
+            monocode_core::util::env::home()
+                .unwrap_or_default()
+                .join(".local/share")
         });
     base.join("Monocode Development")
 }
@@ -364,7 +367,9 @@ fn main() {
         db.sessions()
             .ok()
             .and_then(|sessions| sessions.into_iter().map(|s| s.cwd).find(|c| c != &cwd))
-            .unwrap_or_else(|| std::env::var("HOME").unwrap_or(cwd))
+            .unwrap_or_else(|| {
+                monocode_core::util::env::home().map_or(cwd, |home| home.display().to_string())
+            })
     };
     if fixture {
         let s = db.create("codex", &cwd).expect("create fixture");

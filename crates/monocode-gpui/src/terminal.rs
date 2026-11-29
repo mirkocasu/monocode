@@ -1376,18 +1376,12 @@ fn default_title(cwd: &str) -> String {
         name
     }
 }
-fn home() -> Option<std::path::PathBuf> {
-    std::env::var_os("HOME").map(std::path::PathBuf::from)
-}
 fn working_dir(cwd: &str) -> std::path::PathBuf {
-    let path = match cwd.strip_prefix("~") {
-        Some(rest) => home().map_or_else(|| cwd.into(), |h| h.join(rest.trim_start_matches('/'))),
-        None => std::path::PathBuf::from(cwd),
-    };
+    let path = monocode_core::util::env::expand_home(cwd);
     if path.is_dir() {
         path
     } else {
-        home().unwrap_or(path)
+        monocode_core::util::env::home().unwrap_or(path)
     }
 }
 /// pty.rs's foreground_label: the command holding the terminal, unless it

@@ -1531,7 +1531,8 @@ impl Monos {
         let target = id.to_string();
         let work = cx.background_executor().spawn(async move {
             let db = locked(&store)?;
-            let cwd = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+            let cwd = monocode_core::util::env::home()
+                .map_or(".".into(), |home| home.display().to_string());
             let mut s = db.create(&provider, &cwd)?;
             s.title = format!("{} · {}", mono.label(), name);
             db.title(s.id, &s.title)?;
