@@ -233,7 +233,7 @@ impl Shell {
                 .left_0()
                 .size_full()
                 .child(watch)
-                .child(self.peek_backdrop(progress, cx))
+                .child(Self::peek_backdrop(progress))
                 .child(self.peek_panel(progress, window))
                 .into_any_element(),
         )
@@ -241,16 +241,9 @@ impl Shell {
 
     /// The rest of the window dims behind the panel. It takes no hitbox, so
     /// the pointer still reaches the toggle beneath it.
-    fn peek_backdrop(&self, progress: f32, cx: &mut Context<Self>) -> gpui::Div {
-        let p = &self.workspace.preferences;
-        let light = p.theme == "light"
-            || (p.theme == "system"
-                && matches!(
-                    cx.window_appearance(),
-                    gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight
-                ));
+    fn peek_backdrop(progress: f32) -> gpui::Div {
         let mut dim: gpui::Hsla = rgba(0x000000ff).into();
-        dim.a = if light { 0.18 } else { 0.4 } * progress;
+        dim.a = if is_light() { 0.18 } else { 0.4 } * progress;
         div().absolute().top_0().left_0().size_full().bg(dim)
     }
 

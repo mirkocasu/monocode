@@ -1,3 +1,4 @@
+use crate::settings::SliderKind;
 use gpui::{AnyElement, Div, Hsla, Role, Stateful, Svg, div, img, prelude::*, px, rgb, rgba, svg};
 // Shared appearance tokens. Interaction fills use translucent content ink
 // rather than opaque replacement greys.
@@ -75,7 +76,7 @@ pub(crate) fn configure_project(
     system_light: bool,
     animate: bool,
 ) -> bool {
-    let light = p.theme == "light" || (p.theme == "system" && system_light);
+    let light = light_theme(p, system_light);
     let (workspace_theme, accent_color, hue, saturation, dark_lightness) = match project {
         Some(t) => (
             t.workspace_theme.as_str(),
@@ -96,15 +97,15 @@ pub(crate) fn configure_project(
     let glass = window_glass(p, system_light);
     // Both layouts derive their surface roles from the same saved settings.
     let shell = gpui::hsla(
-        hue.min(360) as f32 / 360.,
-        saturation.min(100) as f32 / 100.,
+        SliderKind::Hue.clamp(hue) as f32 / 360.,
+        SliderKind::Saturation.clamp(saturation) as f32 / 100.,
         if light {
             0.97
         } else {
-            dark_lightness.min(30) as f32 / 100.
+            SliderKind::DarkLightness.clamp(dark_lightness) as f32 / 100.
         },
         if glass {
-            p.sidebar_opacity.clamp(15, 100) as f32 / 100.
+            SliderKind::SidebarOpacity.clamp(p.sidebar_opacity) as f32 / 100.
         } else {
             1.
         },
@@ -205,7 +206,12 @@ impl Tokens {
 /// stays opaque rather than exposing the raw desktop.
 pub(crate) const GLASS_PLATFORM: bool = cfg!(any(target_os = "macos", target_os = "windows"));
 pub(crate) fn window_glass(p: &crate::settings::Preferences, system_light: bool) -> bool {
-    GLASS_PLATFORM && p.theme != "light" && !(p.theme == "system" && system_light)
+    GLASS_PLATFORM && !light_theme(p, system_light)
+}
+/// Whether `p` asks for the light theme while the OS shows `system_light`.
+/// Views drawn after the shell's render read [`is_light`] instead.
+pub(crate) fn light_theme(p: &crate::settings::Preferences, system_light: bool) -> bool {
+    p.theme == "light" || (p.theme == "system" && system_light)
 }
 /// What the compositor puts behind a window that does or doesn't paint glass.
 pub(crate) fn window_backdrop(glass: bool) -> gpui::WindowBackgroundAppearance {

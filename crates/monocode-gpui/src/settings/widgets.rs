@@ -1,6 +1,6 @@
 //! SettingsView.tsx's building blocks: PageHeader, Group, Row, Toggle,
 //! Segmented, Slider, Select and SecondaryButton, at their Tailwind metrics.
-use super::{SettingsView, SliderKind};
+use super::{SettingsEvent, SettingsView, SliderKind, slider};
 use crate::{
     popover::{Align, Anchor, AnchorSlot, Side, popover},
     theme::*,
@@ -463,13 +463,6 @@ impl SettingsView {
         disabled: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (min, max) = kind.range();
-        let value = kind.get(&self.prefs);
-        let fraction = if max > min {
-            (value.saturating_sub(min)) as f32 / (max - min) as f32
-        } else {
-            0.
-        };
         let slot = self
             .slider_tracks
             .borrow_mut()
@@ -484,34 +477,18 @@ impl SettingsView {
             .gap_3()
             .when(disabled, |d| d.opacity(0.4))
             .child(
-                div()
+                slider::track(&slot, kind.fraction(kind.get(&self.prefs)))
                     .id(SharedString::from(format!("slider-{}", kind.id())))
                     .debug_selector(move || format!("settings-slider-{}", kind.id()))
                     .role(Role::Slider)
                     .aria_label(kind.label())
                     .min_w_0()
                     .flex_1()
-                    .h(px(12.))
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .child(slot.layout_probe())
-                    .child(div().w_full().h(px(4.)).rounded_full().bg(content(0.15)))
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left(relative(fraction))
-                            .ml(px(-6. + 12. * (0.5 - fraction)))
-                            .size(px(12.))
-                            .rounded_full()
-                            .bg(content(1.)),
-                    )
                     .when(!disabled, |d| {
                         d.cursor_pointer().on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                this.slider_drag = Some(kind);
+                                this.slider_drag = Some((kind, kind.get(&this.prefs)));
                                 this.slide(kind, event.position.x, cx);
                                 cx.stop_propagation();
                             }),
@@ -530,17 +507,30 @@ impl SettingsView {
             )
             .into_any_element()
     }
-    pub(super) fn slide(&mut self, kind: SliderKind, x: gpui::Pixels, cx: &mut Context<Self>) {
+    /// Shows the value under the pointer; the shell keeps it on release.
+    fn slide(&mut self, kind: SliderKind, x: gpui::Pixels, cx: &mut Context<Self>) {
         let Some(bounds) = self.slider_tracks.borrow().get(&kind).and_then(|s| s.get()) else {
             return;
         };
-        let (min, max) = kind.range();
-        // A range input's thumb travels the track less its own width.
-        let travel = (bounds.size.width.as_f32() - 12.).max(1.);
-        let fraction = ((x - bounds.left()).as_f32() - 6.).clamp(0., travel) / travel;
-        let value = min + ((max - min) as f32 * fraction).round() as u32;
+        let value = kind.value_at(bounds, x);
         if kind.get(&self.prefs) != value {
-            self.update(cx, |p| kind.set(p, value));
+            kind.set(&mut self.prefs, value);
+            cx.emit(SettingsEvent::Preview(Box::new(self.prefs.clone())));
+            cx.notify();
+        }
+    }
+    pub(super) fn drag_slider(&mut self, x: Option<gpui::Pixels>, cx: &mut Context<Self>) {
+        let Some((kind, start)) = self.slider_drag else {
+            return;
+        };
+        match x {
+            Some(x) => self.slide(kind, x, cx),
+            None => {
+                self.slider_drag = None;
+                if kind.get(&self.prefs) != start {
+                    self.update(cx, |_| {});
+                }
+            }
         }
     }
 

@@ -181,6 +181,11 @@ impl Shell {
                     this.invalidate_chrome(cx);
                     cx.notify();
                 }
+                SettingsEvent::Preview(prefs) => {
+                    this.workspace.preferences = *prefs.clone();
+                    this.invalidate_chrome(cx);
+                    cx.notify();
+                }
                 SettingsEvent::NewLayout(on) => {
                     if this.workspace.classic_layout == *on {
                         this.toggle_layout(cx);

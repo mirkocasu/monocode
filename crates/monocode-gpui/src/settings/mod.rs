@@ -12,7 +12,9 @@ mod pages;
 mod palettes;
 mod preferences;
 mod skill_document;
-pub(crate) use palettes::{PALETTES, palette};
+pub(crate) mod slider;
+pub(crate) use palettes::{PALETTES, palette, preset_tint};
+pub(crate) use slider::SliderKind;
 pub(crate) mod widgets;
 
 pub(crate) use keymap::apply as apply_keybindings;
@@ -26,9 +28,8 @@ use crate::{
     theme::*,
 };
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, MouseButton,
-    MouseMoveEvent, Role, ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*,
-    px,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, MouseButton, Role,
+    ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use std::{cell::RefCell, collections::HashMap, time::Duration};
 
@@ -106,6 +107,9 @@ pub(crate) enum SettingsEvent {
     CheckHarnessUpdates,
     ManageInboxProvider(String),
     Changed(Box<Preferences>),
+    /// A slider on the move: show these preferences, but keep them only
+    /// once `Changed` follows on release.
+    Preview(Box<Preferences>),
     /// The Appearance page's Layout picker: true for Focused, false for Classic.
     NewLayout(bool),
     NewLayoutBoxy(bool),
@@ -136,67 +140,6 @@ pub(crate) enum SettingsEvent {
     MobileRevoke(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum SliderKind {
-    Hue,
-    Saturation,
-    DarkLightness,
-    SidebarOpacity,
-    BackgroundEmpty,
-    BackgroundSession,
-}
-impl SliderKind {
-    fn id(self) -> &'static str {
-        match self {
-            SliderKind::Hue => "hue",
-            SliderKind::Saturation => "saturation",
-            SliderKind::DarkLightness => "dark-lightness",
-            SliderKind::SidebarOpacity => "sidebar-opacity",
-            SliderKind::BackgroundEmpty => "background-empty",
-            SliderKind::BackgroundSession => "background-session",
-        }
-    }
-    fn label(self) -> &'static str {
-        match self {
-            SliderKind::Hue => "Hue",
-            SliderKind::Saturation => "Saturation",
-            SliderKind::DarkLightness => "Dark-mode lightness",
-            SliderKind::SidebarOpacity => "Sidebar opacity",
-            SliderKind::BackgroundEmpty => "Empty chat background visibility",
-            SliderKind::BackgroundSession => "Session background visibility",
-        }
-    }
-    fn range(self) -> (u32, u32) {
-        match self {
-            SliderKind::Hue => (0, 360),
-            SliderKind::Saturation => (0, 100),
-            SliderKind::DarkLightness => (0, 30),
-            SliderKind::SidebarOpacity => (15, 100),
-            SliderKind::BackgroundEmpty | SliderKind::BackgroundSession => (5, 65),
-        }
-    }
-    fn get(self, p: &Preferences) -> u32 {
-        match self {
-            SliderKind::Hue => p.theme_hue,
-            SliderKind::Saturation => p.theme_saturation,
-            SliderKind::DarkLightness => p.theme_dark_lightness,
-            SliderKind::SidebarOpacity => p.sidebar_opacity,
-            SliderKind::BackgroundEmpty => p.chat_background_empty,
-            SliderKind::BackgroundSession => p.chat_background_session,
-        }
-    }
-    fn set(self, p: &mut Preferences, value: u32) {
-        match self {
-            SliderKind::Hue => p.theme_hue = value,
-            SliderKind::Saturation => p.theme_saturation = value,
-            SliderKind::DarkLightness => p.theme_dark_lightness = value,
-            SliderKind::SidebarOpacity => p.sidebar_opacity = value,
-            SliderKind::BackgroundEmpty => p.chat_background_empty = value,
-            SliderKind::BackgroundSession => p.chat_background_session = value,
-        }
-    }
-}
-
 pub(crate) struct SettingsView {
     pub(crate) section: Section,
     prefs: Preferences,
@@ -210,7 +153,8 @@ pub(crate) struct SettingsView {
     _reveal: Option<Task<()>>,
     targets: RefCell<HashMap<&'static str, AnchorSlot>>,
     slider_tracks: RefCell<HashMap<SliderKind, AnchorSlot>>,
-    slider_drag: Option<SliderKind>,
+    /// The held slider and its value when the drag began.
+    slider_drag: Option<(SliderKind, u32)>,
     select_open: Option<&'static str>,
     select_active: usize,
     select_focus: FocusHandle,
@@ -1094,19 +1038,7 @@ impl Render for SettingsView {
             .flex()
             .flex_col()
             .text_color(content(1.))
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                if let Some(kind) = this.slider_drag {
-                    if event.pressed_button == Some(MouseButton::Left) {
-                        this.slide(kind, event.position.x, cx);
-                    } else {
-                        this.slider_drag = None;
-                    }
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.slider_drag = None),
-            )
+            .child(slider::drag_watch(cx.weak_entity(), Self::drag_slider))
             .children(if self.section == Section::Skills {
                 page
             } else {

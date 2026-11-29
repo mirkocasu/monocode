@@ -125,16 +125,9 @@ impl Shell {
         }
         self.close_menu(cx);
         self.close_preview(cx);
-        let prefs = &self.workspace.preferences;
-        let light = prefs.theme == "light"
-            || (prefs.theme == "system"
-                && matches!(
-                    window.appearance(),
-                    gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight
-                ));
-        let app = prefs.project_theme();
+        let app = self.workspace.preferences.project_theme();
         let appearance = self.appearance(&path);
-        let view = cx.new(|cx| ThemeDialog::new(path.clone(), appearance, app, light, cx));
+        let view = cx.new(|cx| ThemeDialog::new(path.clone(), appearance, app, cx));
         let events = self.project_dialog_events(&view, path, window, cx);
         window.focus(&view.focus_handle(cx), cx);
         self.background_dialog = Some(OpenBackground {

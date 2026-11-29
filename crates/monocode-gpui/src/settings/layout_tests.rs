@@ -194,3 +194,46 @@ fn mono_mascot_is_beside_name_and_sidebar_switch_stays_visible(cx: &mut TestAppC
     assert_eq!(switch.size, size(px(36.), px(20.)));
     assert!(switch.right() <= px(700.));
 }
+
+#[gpui::test]
+fn a_slider_drag_previews_each_step_and_keeps_the_value_once(cx: &mut TestAppContext) {
+    let window = window(Section::Appearance, cx);
+    let view = window.root(cx).unwrap();
+    let events = std::rc::Rc::new(RefCell::new(Vec::new()));
+    let seen = events.clone();
+    cx.update(|cx| {
+        cx.subscribe(&view, move |_, event: &SettingsEvent, _| match event {
+            SettingsEvent::Changed(p) => seen.borrow_mut().push(("changed", p.theme_hue)),
+            SettingsEvent::Preview(p) => seen.borrow_mut().push(("preview", p.theme_hue)),
+            _ => {}
+        })
+        .detach()
+    });
+    let visual = &mut VisualTestContext::from_window(window.into(), cx);
+    let track = visual.debug_bounds("settings-slider-hue").unwrap();
+    let y = track.center().y;
+    let mods = gpui::Modifiers::none();
+    visual.simulate_mouse_down(point(track.left(), y), MouseButton::Left, mods);
+    for step in 1..=4 {
+        let x = track.left() + px(6. + 30. * step as f32);
+        visual.simulate_mouse_move(point(x, y), MouseButton::Left, mods);
+    }
+    let away = point(track.right() + px(200.), y - px(200.));
+    visual.simulate_mouse_move(away, MouseButton::Left, mods);
+    visual.simulate_mouse_up(away, MouseButton::Left, mods);
+    visual.run_until_parked();
+    let events = events.borrow();
+    let previews = events.iter().filter(|(kind, _)| *kind == "preview").count();
+    let changes: Vec<_> = events
+        .iter()
+        .filter(|(kind, _)| *kind == "changed")
+        .collect();
+    assert!(previews >= 5, "{events:?}");
+    assert_eq!(changes, [&("changed", 360)], "{events:?}");
+    window
+        .update(visual, |view, _, _| {
+            assert_eq!(view.prefs.theme_hue, 360);
+            assert!(view.slider_drag.is_none());
+        })
+        .unwrap();
+}

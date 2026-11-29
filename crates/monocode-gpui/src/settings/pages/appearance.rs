@@ -88,12 +88,7 @@ impl SettingsView {
     ) -> Vec<AnyElement> {
         let p = self.prefs.clone();
         let inset = !self.ctx.classic;
-        let light = p.theme == "light"
-            || (p.theme == "system"
-                && matches!(
-                    cx.window_appearance(),
-                    gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight
-                ));
+        let light = is_light();
         let mut theme = vec![self.row(
             Some("theme"),
             true,
