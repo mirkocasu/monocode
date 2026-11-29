@@ -17,7 +17,7 @@ use serde_json::json;
 
 pub use review::{
     commit_file_diff, commit_files, diff_files, file_diff, file_diff_versions, review_index,
-    stage_contents, FileDiff, FileDiffVersion, MAX_TEXT_FILE_BYTES,
+    stage_contents, FileDiff, FileDiffVersion,
 };
 pub use text::{commit_message_prompt, parse_commit_message, parse_pr_content, pr_content_prompt};
 

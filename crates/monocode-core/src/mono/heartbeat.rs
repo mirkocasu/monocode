@@ -460,11 +460,7 @@ fn more(out: &mut String, n: usize) {
 }
 
 fn clip(text: &str, n: usize) -> String {
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.chars().count() <= n {
-        return text;
-    }
-    text.chars().take(n).collect::<String>() + "…"
+    crate::util::text::truncate(&text.split_whitespace().collect::<Vec<_>>().join(" "), n)
 }
 fn tail(text: &str, n: usize) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");

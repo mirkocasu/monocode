@@ -1,5 +1,6 @@
 //! Visual-only tool captions shared by restored desktop blocks and live tools.
 use super::{ToolCall, ToolState};
+use crate::util::json::first_text;
 use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,7 +108,7 @@ pub(super) fn present(call: &ToolCall, fallback_cwd: Option<&str>) -> ToolPresen
     if let Some(step) = visual_tool(&call.name) {
         let running = call.state == ToolState::Running;
         let input = serde_json::from_str::<Value>(&call.input).unwrap_or(Value::Null);
-        let title = string(&input, &["title"]).unwrap_or_else(|| "a chart".into());
+        let title = first_text(&input, &["title"]).unwrap_or_else(|| "a chart".into());
         let (action, target) = match step {
             VisualStep::Docs => (
                 if running { "Planning" } else { "Planned" },
@@ -152,7 +153,8 @@ pub(super) fn present(call: &ToolCall, fallback_cwd: Option<&str>) -> ToolPresen
     let mut records = Vec::new();
     inputs(&input, 0, &mut records);
     inputs(desktop, 0, &mut records);
-    let field = |keys: &[&str]| -> Option<String> { records.iter().find_map(|v| string(v, keys)) };
+    let field =
+        |keys: &[&str]| -> Option<String> { records.iter().find_map(|v| first_text(v, keys)) };
     let cwd = field(&["cwd", "workingDirectory", "working_directory"])
         .or_else(|| fallback_cwd.map(str::to_owned));
     let path = field(&[
@@ -167,8 +169,10 @@ pub(super) fn present(call: &ToolCall, fallback_cwd: Option<&str>) -> ToolPresen
         "uri",
         "file",
     ])
-    .or_else(|| string(preview, &["path", "fileName"]))
-    .or_else(|| location(desktop).and_then(|v| string(v, &["path", "filePath", "uri", "file"])));
+    .or_else(|| first_text(preview, &["path", "fileName"]))
+    .or_else(|| {
+        location(desktop).and_then(|v| first_text(v, &["path", "filePath", "uri", "file"]))
+    });
     let query = field(&[
         "pattern",
         "query",
@@ -177,16 +181,16 @@ pub(super) fn present(call: &ToolCall, fallback_cwd: Option<&str>) -> ToolPresen
         "search_term",
         "regex",
     ])
-    .or_else(|| string(preview, &["query"]));
+    .or_else(|| first_text(preview, &["query"]));
     let start_line = records
         .iter()
         .find_map(|v| number(v, &["line", "offset", "startLine"]))
         .or_else(|| number(preview, &["startLine"]))
         .or_else(|| location(desktop).and_then(|v| number(v, &["line"])));
-    let title = string(desktop, &["title"]).unwrap_or_else(|| call.name.clone());
-    let kind = string(desktop, &["kind"])
+    let title = first_text(desktop, &["title"]).unwrap_or_else(|| call.name.clone());
+    let kind = first_text(desktop, &["kind"])
         .filter(|kind| kind != "other")
-        .or_else(|| string(preview, &["kind"]))
+        .or_else(|| first_text(preview, &["kind"]))
         .unwrap_or_default();
     let name = call.name.to_lowercase();
     let execute = matches!(
@@ -200,8 +204,8 @@ pub(super) fn present(call: &ToolCall, fallback_cwd: Option<&str>) -> ToolPresen
                 .iter()
                 .find_map(|key| command_value(&v[*key]))
         })
-        .or_else(|| string(&input, &["__command"]))
-        .or_else(|| execute.then(|| string(preview, &["title"])).flatten())
+        .or_else(|| first_text(&input, &["__command"]))
+        .or_else(|| execute.then(|| first_text(preview, &["title"])).flatten())
         .or_else(|| (execute && !input.is_object()).then(|| call.input.clone()));
     let command = raw_command
         .as_deref()
@@ -235,16 +239,16 @@ pub(super) fn present(call: &ToolCall, fallback_cwd: Option<&str>) -> ToolPresen
                 .flatten()
                 .rev()
             {
-                let path = string(action, &["path"]);
+                let path = first_text(action, &["path"]);
                 let verb = match action["type"].as_str() {
                     Some("read") if path.is_some() => "Read",
                     Some("listFiles" | "list_files") if path.is_some() => "List",
-                    Some("search") if string(action, &["query"]).is_some() => "Find",
+                    Some("search") if first_text(action, &["query"]).is_some() => "Find",
                     _ => continue,
                 };
                 shown.action = verb.into();
                 shown.target = if verb == "Find" {
-                    string(action, &["query"]).unwrap()
+                    first_text(action, &["query"]).unwrap()
                 } else {
                     display_path(path.as_deref().unwrap(), cwd.as_deref())
                 };
@@ -483,15 +487,6 @@ fn inputs<'a>(value: &'a Value, depth: usize, out: &mut Vec<&'a Value>) {
     ] {
         inputs(&value[key], depth + 1, out);
     }
-}
-fn string(value: &Value, keys: &[&str]) -> Option<String> {
-    keys.iter().find_map(|key| {
-        value[*key]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    })
 }
 fn number(value: &Value, keys: &[&str]) -> Option<u64> {
     keys.iter()

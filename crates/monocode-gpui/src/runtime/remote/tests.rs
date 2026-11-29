@@ -237,7 +237,7 @@ fn attachment_upload_is_bounded_journaled_and_retries_the_same_uuid() {
     let store = dir.store();
     let mut binding = binding(&store);
     let file = dir.0.join("image.png");
-    std::fs::write(&file, vec![b'x'; ATTACHMENT_CHUNK_BYTES + 13]).unwrap();
+    std::fs::write(&file, vec![b'x'; HOST_ATTACHMENT_CHUNK_BYTES + 13]).unwrap();
     let (references, uploads) = prepare_attachments(std::slice::from_ref(&file), "send").unwrap();
     let id = references[0]["id"].as_str().unwrap().to_owned();
     assert_eq!(id.len(), 36);
@@ -262,7 +262,7 @@ fn attachment_upload_is_bounded_journaled_and_retries_the_same_uuid() {
             .unwrap();
         assert_eq!(params["id"], durable.uploads[0].id);
         let data = STANDARD.decode(params["data"].as_str().unwrap()).unwrap();
-        assert!(data.len() <= ATTACHMENT_CHUNK_BYTES);
+        assert!(data.len() <= HOST_ATTACHMENT_CHUNK_BYTES);
         let offset = params["offset"].as_u64().unwrap() as usize;
         let mut bytes = received.lock().unwrap();
         if offset == bytes.len() {
@@ -285,11 +285,14 @@ fn attachment_upload_is_bounded_journaled_and_retries_the_same_uuid() {
         .unwrap();
     upload_pending(&host.client, &host.machine.id, &store, &mut restored).unwrap();
     assert!(restored.uploads.is_empty());
-    assert_eq!(bytes.lock().unwrap().len(), ATTACHMENT_CHUNK_BYTES + 13);
+    assert_eq!(
+        bytes.lock().unwrap().len(),
+        HOST_ATTACHMENT_CHUNK_BYTES + 13
+    );
     let huge = dir.0.join("huge.bin");
     std::fs::File::create(&huge)
         .unwrap()
-        .set_len(MAX_ATTACHMENT_BYTES + 1)
+        .set_len(HOST_ATTACHMENT_BYTES as u64 + 1)
         .unwrap();
     assert!(prepare_attachments(&[huge], "too-big").is_err());
     assert!(prepare_attachments(&vec![file; 21], "too-many").is_err());

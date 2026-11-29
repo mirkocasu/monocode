@@ -109,12 +109,7 @@ impl Note {
                 break;
             }
         }
-        let text = parts.join(" ");
-        if text.chars().count() > 120 {
-            format!("{}…", text.chars().take(119).collect::<String>())
-        } else {
-            text
-        }
+        crate::util::text::truncate(&parts.join(" "), 120)
     }
 }
 

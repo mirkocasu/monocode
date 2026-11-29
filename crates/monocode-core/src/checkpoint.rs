@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
-use crate::scm::MAX_TEXT_FILE_BYTES;
+use crate::util::limits::MAX_TEXT_FILE_BYTES;
 use crate::util::{env::expand_home, paths::path_to_js};
 
 #[cfg(test)]

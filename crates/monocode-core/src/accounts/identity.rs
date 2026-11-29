@@ -1,5 +1,6 @@
 use super::Profile;
 use crate::provider::Kind;
+use crate::util::json::text_field;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,15 +25,6 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
-fn text(value: &Value, key: &str) -> Option<String> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-}
-
 fn capitalize(value: &str) -> String {
     let mut chars = value.chars();
     chars
@@ -53,13 +45,13 @@ fn claude_identity(dir: Option<PathBuf>) -> Option<Identity> {
 fn parse_claude_identity(config: &Value) -> Option<Identity> {
     let account = config.get("oauthAccount")?;
     // organizationType is e.g. "claude_max", "claude_pro", "claude_team".
-    let plan = text(account, "organizationType")
+    let plan = text_field(account, "organizationType")
         .map(|kind| capitalize(kind.strip_prefix("claude_").unwrap_or(&kind)));
     Some(Identity {
-        email: text(account, "emailAddress"),
-        name: text(account, "displayName").or_else(|| text(account, "fullName")),
+        email: text_field(account, "emailAddress"),
+        name: text_field(account, "displayName").or_else(|| text_field(account, "fullName")),
         plan,
-        organization: text(account, "organizationName"),
+        organization: text_field(account, "organizationName"),
     })
 }
 
@@ -89,16 +81,16 @@ fn parse_codex_identity(auth: &Value) -> Option<Identity> {
             orgs.iter()
                 .find(|org| org.get("is_default").and_then(Value::as_bool) == Some(true))
         })
-        .and_then(|org| text(org, "title"));
+        .and_then(|org| text_field(org, "title"));
     Some(Identity {
-        email: text(&claims, "email").or_else(|| {
+        email: text_field(&claims, "email").or_else(|| {
             claims
                 .get("https://api.openai.com/profile")
-                .and_then(|profile| text(profile, "email"))
+                .and_then(|profile| text_field(profile, "email"))
         }),
-        name: text(&claims, "name"),
+        name: text_field(&claims, "name"),
         plan: openai
-            .and_then(|auth| text(auth, "chatgpt_plan_type"))
+            .and_then(|auth| text_field(auth, "chatgpt_plan_type"))
             .map(|plan| capitalize(&plan)),
         organization,
     })

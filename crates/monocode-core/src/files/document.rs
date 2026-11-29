@@ -2,6 +2,8 @@
 use super::*;
 use std::io::Read;
 
+use crate::util::limits::{HOST_PREVIEW_FILE_BYTES, HOST_TEXT_FILE_BYTES};
+
 pub const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_LINE_BYTES: usize = 16 * 1024;
 const MAX_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
@@ -153,7 +155,7 @@ pub fn read_document(path: &Path) -> Result<Document, String> {
                 source: Some(source),
             });
         }
-        return document_from_bytes(path, bytes, 1024 * 1024);
+        return document_from_bytes(path, bytes, HOST_TEXT_FILE_BYTES);
     }
     let path = expand_home(path);
     let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
@@ -206,8 +208,11 @@ fn read_remote_bytes(path: &Path) -> Result<Vec<u8>, String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .map_err(|error| format!("Invalid remote file content: {error}"))?;
-    if bytes.len() > 10 * 1024 * 1024 {
-        return Err("File is too large to preview (maximum 10 MB).".into());
+    if bytes.len() > HOST_PREVIEW_FILE_BYTES {
+        return Err(format!(
+            "File is too large to preview (maximum {} MB).",
+            HOST_PREVIEW_FILE_BYTES / 1024 / 1024
+        ));
     }
     Ok(bytes)
 }

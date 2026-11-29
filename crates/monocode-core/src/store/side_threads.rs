@@ -4,6 +4,7 @@ use super::{shared, Store};
 use crate::{
     provider::Kind,
     transcript::{Row, Transcript},
+    util::text::truncate,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -27,17 +28,6 @@ pub struct DesktopSideThread {
 
 fn normalized(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n").trim().into()
-}
-fn clipped(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.into();
-    }
-    let mut text: String = text.chars().take(limit.saturating_sub(1)).collect();
-    text.truncate(text.trim_end().len());
-    if limit > 0 {
-        text.push('…');
-    }
-    text
 }
 fn block_text(block: &Value) -> String {
     let role = block["role"].as_str().unwrap_or("");
@@ -151,8 +141,8 @@ fn snapshot(blocks: &[Value], end: usize) -> Option<String> {
             )
     }) {
         let text = block_text(block);
-        let bounded = clipped(&text, 8_000);
-        let text = clipped(&bounded, remaining);
+        let bounded = truncate(&text, 8_000);
+        let text = truncate(&bounded, remaining);
         if text.is_empty() {
             break;
         }

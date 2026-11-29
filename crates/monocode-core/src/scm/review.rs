@@ -2,6 +2,7 @@
 //! staging. Ported from fs.rs `git_file_diff_for`, `git_commit_files_for`,
 //! `git_commit_file_diff_for` and `git_stage_contents_for`.
 use super::*;
+use crate::util::limits::MAX_TEXT_FILE_BYTES;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -9,9 +10,6 @@ use std::{
     path::Path,
     process::Stdio,
 };
-
-/// fs.rs `MAX_TEXT_FILE_BYTES`: larger sides show as too large to diff.
-pub const MAX_TEXT_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]

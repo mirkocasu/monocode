@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::util::env::expand_home;
+use crate::util::json::trimmed_field;
 
 const DEFAULT_GITLAB_URL: &str = "https://gitlab.com";
 const DEFAULT_LIMIT: u32 = 40;
@@ -408,19 +409,19 @@ fn parse_todos(value: &Value, kind: &str) -> Result<Vec<GitlabWorkItem>, String>
         .filter_map(|row| {
             let repo = row
                 .get("project")
-                .and_then(|project| string_field(project, "path_with_namespace"))?;
+                .and_then(|project| trimmed_field(project, "path_with_namespace"))?;
             if !valid_project_path(&repo) {
                 return None;
             }
             let target = row.get("target")?;
             let mut item = parse_work_item(target, kind, &repo)?;
             if item.url.is_empty() {
-                item.url = string_field(row, "target_url").unwrap_or_default();
+                item.url = trimmed_field(row, "target_url").unwrap_or_default();
             }
             if item.updated_at.is_empty() {
-                item.updated_at = string_field(row, "created_at").unwrap_or_default();
+                item.updated_at = trimmed_field(row, "created_at").unwrap_or_default();
             }
-            item.attention_reason = string_field(row, "action_name").unwrap_or_default();
+            item.attention_reason = trimmed_field(row, "action_name").unwrap_or_default();
             Some(item)
         })
         .collect())
@@ -431,7 +432,7 @@ fn parse_work_item(row: &Value, kind: &str, repo: &str) -> Option<GitlabWorkItem
     if number <= 0 {
         return None;
     }
-    let title = string_field(row, "title").unwrap_or_default();
+    let title = trimmed_field(row, "title").unwrap_or_default();
     let title_lower = title.to_ascii_lowercase();
     let draft = kind == "pr"
         && (row.get("draft").and_then(Value::as_bool).unwrap_or(false)
@@ -445,9 +446,9 @@ fn parse_work_item(row: &Value, kind: &str, repo: &str) -> Option<GitlabWorkItem
         kind: kind.into(),
         number,
         title,
-        url: string_field(row, "web_url").unwrap_or_default(),
-        state: normalize_state(&string_field(row, "state").unwrap_or_default()),
-        updated_at: string_field(row, "updated_at").unwrap_or_default(),
+        url: trimmed_field(row, "web_url").unwrap_or_default(),
+        state: normalize_state(&trimmed_field(row, "state").unwrap_or_default()),
+        updated_at: trimmed_field(row, "updated_at").unwrap_or_default(),
         labels: parse_labels(row),
         assignees: parse_assignees(row),
         draft,
@@ -471,21 +472,21 @@ fn parse_work_item_details(value: &Value, kind: &str) -> Result<GitlabWorkItemDe
     }
     let author = value.get("author");
     Ok(GitlabWorkItemDetails {
-        body: string_field(value, "description").unwrap_or_default(),
+        body: trimmed_field(value, "description").unwrap_or_default(),
         author: author
-            .and_then(|author| string_field(author, "username"))
-            .or_else(|| author.and_then(|author| string_field(author, "name")))
+            .and_then(|author| trimmed_field(author, "username"))
+            .or_else(|| author.and_then(|author| trimmed_field(author, "name")))
             .unwrap_or_default(),
         author_avatar_url: author
-            .and_then(|author| string_field(author, "avatar_url"))
+            .and_then(|author| trimmed_field(author, "avatar_url"))
             .unwrap_or_default(),
         base_ref_name: if kind == "pr" {
-            string_field(value, "target_branch").unwrap_or_default()
+            trimmed_field(value, "target_branch").unwrap_or_default()
         } else {
             String::new()
         },
         head_ref_name: if kind == "pr" {
-            string_field(value, "source_branch").unwrap_or_default()
+            trimmed_field(value, "source_branch").unwrap_or_default()
         } else {
             String::new()
         },
@@ -514,14 +515,14 @@ fn parse_work_item_thread(
                 id: id.to_string(),
                 kind: "comment".into(),
                 author: author
-                    .and_then(|author| string_field(author, "username"))
-                    .or_else(|| author.and_then(|author| string_field(author, "name")))
+                    .and_then(|author| trimmed_field(author, "username"))
+                    .or_else(|| author.and_then(|author| trimmed_field(author, "name")))
                     .unwrap_or_default(),
                 author_avatar_url: author
-                    .and_then(|author| string_field(author, "avatar_url"))
+                    .and_then(|author| trimmed_field(author, "avatar_url"))
                     .unwrap_or_default(),
-                body: string_field(row, "body").unwrap_or_default(),
-                created_at: string_field(row, "created_at").unwrap_or_default(),
+                body: trimmed_field(row, "body").unwrap_or_default(),
+                created_at: trimmed_field(row, "created_at").unwrap_or_default(),
                 url: note_url(base_url, repo, kind, number, id),
                 state: String::new(),
                 path: String::new(),
@@ -556,8 +557,8 @@ fn parse_mr_diff(value: &Value, has_next_page: bool) -> Result<GitlabMrDiff, Str
     let mut truncated = has_next_page;
 
     for row in rows {
-        let old_path = string_field(row, "old_path").unwrap_or_default();
-        let new_path = string_field(row, "new_path").unwrap_or_else(|| old_path.clone());
+        let old_path = trimmed_field(row, "old_path").unwrap_or_default();
+        let new_path = trimmed_field(row, "new_path").unwrap_or_else(|| old_path.clone());
         if new_path.is_empty() && old_path.is_empty() {
             continue;
         }
@@ -690,10 +691,10 @@ fn parse_labels(row: &Value) -> Vec<GitlabLabel> {
                             color: String::new(),
                         });
                     }
-                    let name = string_field(label, "name")?;
+                    let name = trimmed_field(label, "name")?;
                     Some(GitlabLabel {
                         name,
-                        color: string_field(label, "color")
+                        color: trimmed_field(label, "color")
                             .unwrap_or_default()
                             .trim_start_matches('#')
                             .to_string(),
@@ -720,13 +721,13 @@ fn parse_assignees(row: &Value) -> Vec<GitlabAssignee> {
         .into_iter()
         .filter_map(|person| {
             let login =
-                string_field(person, "username").or_else(|| string_field(person, "name"))?;
+                trimmed_field(person, "username").or_else(|| trimmed_field(person, "name"))?;
             if login.is_empty() {
                 return None;
             }
             Some(GitlabAssignee {
                 login,
-                avatar_url: string_field(person, "avatar_url").unwrap_or_default(),
+                avatar_url: trimmed_field(person, "avatar_url").unwrap_or_default(),
             })
         })
         .collect()
@@ -749,13 +750,6 @@ fn note_url(base_url: &str, repo: &str, kind: &str, number: i64, id: i64) -> Str
         "{}/{repo}/-/{item}/{number}#note_{id}",
         base_url.trim_end_matches('/')
     )
-}
-
-fn string_field(value: &Value, key: &str) -> Option<String> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .map(|value| value.trim().to_string())
 }
 
 fn string_field_preserve(value: &Value, key: &str) -> Option<String> {
