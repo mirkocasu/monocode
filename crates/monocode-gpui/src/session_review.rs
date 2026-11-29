@@ -2,13 +2,14 @@
 //! reply, with Undo, Keep and Review. The checkpoint runs off the UI thread.
 use crate::{
     file_icons::file_type_icon,
+    git_status::checkout,
     right_panel::{DIFF_ADD, DIFF_DEL, format_integer, tabular},
     theme::*,
 };
 use gpui::{
     Context, EventEmitter, FontWeight, Role, SharedString, Task, Window, div, prelude::*, px, rgb,
 };
-use monocode_core::checkpoint::{CheckpointFile, CheckpointStatus};
+use monocode_core::checkpoint::{CheckpointFile, CheckpointStatus, Store};
 
 /// The card shows this many files until expanded.
 const COLLAPSED: usize = 3;
@@ -38,7 +39,11 @@ pub(crate) struct SessionReview {
     /// Another session is running in this project.
     undo_locked: bool,
     generation: u64,
+    store: Option<&'static Store>,
     _load: Option<Task<()>>,
+    /// Undo or Keep, which a reread or a new turn must not cancel: only its
+    /// completion clears `acting`.
+    _action: Option<Task<()>>,
 }
 impl EventEmitter<SessionReviewEvent> for SessionReview {}
 
@@ -54,14 +59,16 @@ impl SessionReview {
             busy: false,
             undo_locked: false,
             generation: 0,
+            store: monocode_core::checkpoint::store(),
             _load: None,
+            _action: None,
         }
     }
     pub(crate) fn session(&self) -> (i64, &str) {
         (self.session, &self.cwd)
     }
     fn valid(&self) -> bool {
-        !self.cwd.is_empty() && self.cwd != "~"
+        checkout(&self.cwd).is_some()
     }
     /// The checkout the session works in; a worktree replaces the project.
     pub(crate) fn set_cwd(&mut self, cwd: String, cx: &mut Context<Self>) {
@@ -100,7 +107,7 @@ impl SessionReview {
         if !self.valid() || self.busy {
             return;
         }
-        let Some(store) = monocode_core::checkpoint::store() else {
+        let Some(store) = self.store else {
             return;
         };
         self.generation += 1;
@@ -136,7 +143,7 @@ impl SessionReview {
         if self.acting.is_some() {
             return;
         }
-        let Some(store) = monocode_core::checkpoint::store() else {
+        let Some(store) = self.store else {
             return;
         };
         self.acting = Some(action);
@@ -150,7 +157,7 @@ impl SessionReview {
                 Action::Undo => s.undo(&session, &cwd, None),
             })
         });
-        self._load = Some(cx.spawn(async move |this, cx| {
+        self._action = Some(cx.spawn(async move |this, cx| {
             let status = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.acting = None;
@@ -384,12 +391,10 @@ impl SessionReview {
                     |n| n.to_string_lossy().into_owned(),
                 );
             let path = file.path.clone();
-            let group: SharedString = format!("session-review-file-{ix}").into();
             div()
                 .id(("session-review-file", ix))
                 .role(Role::Button)
                 .aria_label(SharedString::from(file.relative.clone()))
-                .group(group.clone())
                 .h(px(32.))
                 .w_full()
                 .min_w_0()
@@ -492,5 +497,42 @@ impl SessionReview {
 impl Render for SessionReview {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.contents(card(), cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn a_new_turn_does_not_strand_a_running_keep(cx: &mut gpui::TestAppContext) {
+        let root =
+            std::env::temp_dir().join(format!("monocode-session-review-{}", std::process::id()));
+        let store: &'static Store = Box::leak(Box::new(Store::new(root.join("checkpoints"))));
+        let cwd = root.to_string_lossy().into_owned();
+        let review = cx.new(|_| {
+            let mut review = SessionReview::new(1, cwd);
+            review.store = Some(store);
+            review
+        });
+        let changed = std::rc::Rc::new(std::cell::Cell::new(0));
+        let _events = cx.update(|cx| {
+            let changed = changed.clone();
+            cx.subscribe(&review, move |_, event: &SessionReviewEvent, _| {
+                if matches!(event, SessionReviewEvent::Changed) {
+                    changed.set(changed.get() + 1);
+                }
+            })
+        });
+        review.update(cx, |review, cx| {
+            review.run(Action::Keep, cx);
+            review.set_busy(true, cx);
+        });
+        cx.run_until_parked();
+        review.read_with(cx, |review, _| {
+            assert!(review.acting.is_none(), "Undo and Keep are enabled again");
+        });
+        assert_eq!(changed.get(), 1, "the git views hear about the rewrite");
+        let _ = std::fs::remove_dir_all(root);
     }
 }
