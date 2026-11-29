@@ -1353,6 +1353,7 @@ impl DiffView {
                 d.child(
                     div()
                         .id("diff-horizontal-thumb")
+                        .debug_selector(|| "diff-horizontal-thumb".into())
                         .absolute()
                         .top(px(4.))
                         .h(px(6.))
@@ -1484,7 +1485,6 @@ impl Render for DiffView {
         self.request_highlights(&visible, cx);
         let entity = cx.entity();
         let viewport = self.viewport.clone();
-        let view_id = cx.entity_id();
         let weak = cx.weak_entity();
         let sticky = self.sticky_header(cx);
         let comment = self.comment.as_ref().map(|c| {
@@ -1669,12 +1669,17 @@ impl Render for DiffView {
                     .pr(px(crate::editor_scrollbar::WIDTH))
                     .child(
                         canvas(
-                            move |bounds, _, cx| {
-                                // A new width moves the scroll limits: lay out again.
-                                if viewport.get().is_none_or(|old| old.size != bounds.size) {
-                                    cx.notify(view_id);
+                            {
+                                let weak = weak.clone();
+                                move |bounds, window, _| {
+                                    // A new width moves the scroll limits: lay out again.
+                                    if viewport.get().is_none_or(|old| old.size != bounds.size) {
+                                        crate::frame::after_paint(&weak, window, |_, cx| {
+                                            cx.notify()
+                                        });
+                                    }
+                                    viewport.set(Some(bounds));
                                 }
-                                viewport.set(Some(bounds));
                             },
                             move |bounds, _, window, _| {
                                 let weak = weak.clone();
@@ -1810,6 +1815,58 @@ mod tests {
             can_discard: true,
             can_stage_hunk: true,
         }
+    }
+    #[gpui::test]
+    fn narrowing_the_pane_resizes_the_sideways_thumb_without_more_input(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let wide: String = (0..40)
+            .map(|i| format!("{i} {}\n", "x".repeat(300)))
+            .collect();
+        let edited = wide.replacen("1 x", "1 y", 1);
+        let window = cx.update(|cx| {
+            cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(Bounds::new(
+                        gpui::point(px(0.), px(0.)),
+                        gpui::size(px(900.), px(400.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(DiffView::new),
+            )
+            .unwrap()
+        });
+        window
+            .update(cx, |view, _, cx| {
+                view.set_files(vec![file("wide.rs", &wide, &edited)], cx)
+            })
+            .unwrap();
+        let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        // The painted thumb after the frame that follows a draw, and the lane
+        // that draw measured.
+        let thumb_for_lane = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.simulate_next_frame(cx)
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let painted = cx.debug_bounds("diff-horizontal-thumb").unwrap().size.width;
+            let lane = window.update(cx, |view, _, _| view.lane_width()).unwrap();
+            (painted, lane)
+        };
+        let (wide_thumb, wide_lane) = thumb_for_lane(cx);
+        cx.simulate_resize(gpui::size(px(500.), px(400.)));
+        let (narrow_thumb, narrow_lane) = thumb_for_lane(cx);
+        assert!(narrow_lane < wide_lane);
+        let code = window.update(cx, |view, _, _| view.code_width()).unwrap();
+        let expected = (narrow_lane / code * narrow_lane).max(24.);
+        assert!(
+            (narrow_thumb.as_f32() - expected).abs() < 1.,
+            "the thumb must follow the narrower lane: {narrow_thumb:?} vs {expected}"
+        );
+        assert!(narrow_thumb < wide_thumb);
     }
     #[gpui::test]
     fn sideways_swipes_end_jumps_and_never_scroll_the_list(cx: &mut gpui::TestAppContext) {

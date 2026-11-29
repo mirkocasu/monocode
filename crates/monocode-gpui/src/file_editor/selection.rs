@@ -165,9 +165,8 @@ impl FileEditor {
         {
             // Layout first, then capture the caret after any scroll-to-selection.
             self.selection.scheduled = true;
-            let view = cx.entity().downgrade();
-            window.on_next_frame(move |_, cx| {
-                let _ = view.update(cx, |this, cx| this.capture_code_selection(cx));
+            crate::frame::after_paint(&cx.entity().downgrade(), window, |this, cx| {
+                this.capture_code_selection(cx)
             });
         }
         let target = self.selection.target.clone()?;
@@ -227,17 +226,13 @@ impl FileEditor {
         let slot = self.selection.surface.clone();
         let weak = cx.entity().downgrade();
         gpui::canvas(
-            move |bounds, _, cx| {
+            move |bounds, window, _| {
                 if slot.get().is_some_and(|old| old != bounds) {
-                    let _ = weak.update(cx, |this, cx| {
+                    crate::frame::after_paint(&weak, window, |this, cx| {
                         let was_open = this.selection.target.is_some();
                         this.selection.dismiss();
                         if was_open {
-                            // A notification sent while drawing is dropped.
-                            let weak = cx.entity().downgrade();
-                            cx.defer(move |cx| {
-                                let _ = weak.update(cx, |_, cx| cx.notify());
-                            });
+                            cx.notify();
                         }
                     });
                 }

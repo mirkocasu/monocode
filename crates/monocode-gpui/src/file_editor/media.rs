@@ -400,14 +400,6 @@ impl MediaPreview {
         }
     }
 }
-/// A notification sent while painting is dropped: the frame that would
-/// honour it is the one being drawn. Size probes report on the next one.
-fn notify_after_paint(entity: &gpui::WeakEntity<MediaPreview>, window: &mut Window) {
-    let entity = entity.clone();
-    window.on_next_frame(move |_, cx| {
-        let _ = entity.update(cx, |_, cx| cx.notify());
-    });
-}
 impl gpui::Render for MediaPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_image = self.image.is_some();
@@ -474,7 +466,7 @@ impl gpui::Render for MediaPreview {
                             let b = viewport_scroll.bounds();
                             if bounds.get() != Some(b) {
                                 bounds.set(Some(b));
-                                notify_after_paint(&entity, w);
+                                crate::frame::after_paint(&entity, w, |_, cx| cx.notify());
                             }
                             let tile = 8.;
                             for row in 0..(b.size.height.as_f32() / tile).ceil() as usize {

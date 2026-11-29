@@ -1459,11 +1459,7 @@ impl Monos {
                         Some(view) => Some(view.clone()),
                         None => serde_json::from_str(&document.body).ok().map(|visual| {
                             // The page header already titles it.
-                            let view = cx.new(|cx| {
-                                let mut view = crate::visuals::VisualView::new(visual, cx);
-                                view.set_inline(Some(String::new()), cx);
-                                view
-                            });
+                            let view = cx.new(|cx| crate::visuals::VisualView::new(visual, cx));
                             self.visual_documents.insert(id.clone(), view.clone());
                             view
                         }),

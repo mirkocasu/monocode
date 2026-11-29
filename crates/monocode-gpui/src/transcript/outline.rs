@@ -89,14 +89,18 @@ impl TranscriptView {
     }
     /// Read after the list lays out, like the React rail's deferred measure.
     pub(super) fn update_outline(&mut self, cx: &mut Context<Self>) {
-        if self.mono || !self.visible || self.viewport.size.height <= px(0.) {
-            return;
-        }
-        let active = self.measure_active();
-        if self.outline.active != active {
+        if let Some(active) = self.outline_change() {
             self.outline.active = active;
             cx.notify();
         }
+    }
+    /// The prompt the rail should mark, when scrolling moved it.
+    pub(super) fn outline_change(&self) -> Option<Option<usize>> {
+        if self.mono || !self.visible || self.viewport.size.height <= px(0.) {
+            return None;
+        }
+        let active = self.measure_active();
+        (self.outline.active != active).then_some(active)
     }
     fn measure_active(&self) -> Option<usize> {
         let prompts = &self.outline.prompts;
@@ -252,6 +256,7 @@ impl TranscriptView {
             rail = rail.child(
                 div()
                     .id(("prompt-bar", prompt))
+                    .when(lit, |d| d.debug_selector(|| "prompt-bar-lit".into()))
                     .role(Role::Button)
                     .aria_label(prompt_label(&self.message_text(prompt)))
                     .relative()

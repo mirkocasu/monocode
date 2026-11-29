@@ -5755,12 +5755,16 @@ impl TranscriptView {
             .into_any_element()
     }
     fn update_jump(&mut self, cx: &mut Context<Self>) {
-        let show =
-            !self.list.is_following_tail() && self.list.max_offset_for_scrollbar().y > px(1.);
-        if self.show_jump != show {
+        if let Some(show) = self.jump_change() {
             self.show_jump = show;
             cx.notify();
         }
+    }
+    /// Whether the jump button should show, when the list moved it.
+    fn jump_change(&self) -> Option<bool> {
+        let show =
+            !self.list.is_following_tail() && self.list.max_offset_for_scrollbar().y > px(1.);
+        (self.show_jump != show).then_some(show)
     }
     pub(crate) fn set_jump_beside_pill(&mut self, beside: bool, cx: &mut Context<Self>) {
         if self.jump_beside_pill != beside {
@@ -5967,11 +5971,18 @@ impl Render for TranscriptView {
             )
             .child(
                 canvas(
-                    move |_, _, cx| {
-                        let _ = after.update(cx, |this, cx| {
-                            this.update_jump(cx);
-                            this.update_outline(cx);
+                    move |_, window, cx| {
+                        // The list settles its scroll position as it lays out, before this runs.
+                        let moved = after.upgrade().is_some_and(|view| {
+                            let view = view.read(cx);
+                            view.jump_change().is_some() || view.outline_change().is_some()
                         });
+                        if moved {
+                            crate::frame::after_paint(&after, window, |this, cx| {
+                                this.update_jump(cx);
+                                this.update_outline(cx);
+                            });
+                        }
                     },
                     |bounds, _, window, _| paint_edge_fade(bounds, false, window),
                 )
@@ -6012,6 +6023,7 @@ impl Render for TranscriptView {
                                 .child(
                                     div()
                                         .id("jump-to-bottom")
+                                        .debug_selector(|| "jump-to-bottom".into())
                                         .child(self.jump_anchor.probe())
                                         .role(Role::Button)
                                         .aria_label("Scroll to bottom")
@@ -6179,6 +6191,125 @@ mod scroll_tests {
         view.prompt_rise = None;
         view.motions.clear();
         view.rebuild(0, cx);
+    }
+
+    /// Delivers frames as the display would, until the window asks for none.
+    fn display_frames(visual: &mut gpui::VisualTestContext) {
+        for _ in 0..10 {
+            visual.run_until_parked();
+            if visual.update(|window, cx| window.simulate_next_frame(cx)) == 0 {
+                break;
+            }
+        }
+        visual.run_until_parked();
+    }
+    /// Three prompts with long answers, scrolled to the end.
+    fn three_long_turns(cx: &mut TestAppContext, width: f32) -> gpui::WindowHandle<TranscriptView> {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(width), px(600.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| TranscriptView::new()),
+            )
+            .unwrap()
+        });
+        window
+            .update(cx, |view, _, cx| {
+                let answer = "A paragraph of the answer, long enough to wrap.\n\n".repeat(40);
+                view.patch(
+                    0,
+                    vec![
+                        row("user", "First question"),
+                        row("assistant", &answer),
+                        row("user", "Second question"),
+                        row("assistant", &answer),
+                        row("user", "Third question"),
+                        row("assistant", &answer),
+                    ],
+                    cx,
+                );
+                settle(view, cx);
+            })
+            .unwrap();
+        window
+    }
+    fn scroll_to_top(
+        visual: &mut gpui::VisualTestContext,
+        window: gpui::WindowHandle<TranscriptView>,
+    ) {
+        window
+            .update(visual, |view, _, cx| {
+                view.list.scroll_to(ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                });
+                cx.notify();
+            })
+            .unwrap();
+        display_frames(visual);
+    }
+    fn scroll_to_end(
+        visual: &mut gpui::VisualTestContext,
+        window: gpui::WindowHandle<TranscriptView>,
+    ) {
+        window
+            .update(visual, |view, _, cx| {
+                view.list.scroll_by(px(100_000.));
+                cx.notify();
+            })
+            .unwrap();
+        display_frames(visual);
+    }
+
+    #[gpui::test]
+    fn scrolling_away_and_back_shows_and_hides_the_jump_button_without_more_input(
+        cx: &mut TestAppContext,
+    ) {
+        // Too narrow for the prompt rail, whose easing would draw more frames.
+        let window = three_long_turns(cx, 800.);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        display_frames(visual);
+        assert!(visual.debug_bounds("prompt-outline").is_none());
+        assert!(visual.debug_bounds("jump-to-bottom").is_none());
+        scroll_to_top(visual, window);
+        assert!(
+            visual.debug_bounds("jump-to-bottom").is_some(),
+            "scrolling away from the end shows the jump button"
+        );
+        scroll_to_end(visual, window);
+        assert!(
+            visual.debug_bounds("jump-to-bottom").is_none(),
+            "back at the end the jump button goes"
+        );
+    }
+
+    #[gpui::test]
+    fn scrolling_moves_the_rail_mark_without_more_input(cx: &mut TestAppContext) {
+        let window = three_long_turns(cx, 1000.);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        // The rail's bars ease for 200ms even with reduced motion, and the
+        // frames they draw would cover for a missing one.
+        let rail_at_rest = |visual: &mut gpui::VisualTestContext| {
+            display_frames(visual);
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            display_frames(visual);
+        };
+        rail_at_rest(visual);
+        let newest = visual.debug_bounds("prompt-bar-lit").unwrap();
+        scroll_to_top(visual, window);
+        assert!(
+            visual.debug_bounds("prompt-bar-lit").unwrap().top() < newest.top(),
+            "the rail marks the first prompt"
+        );
+        rail_at_rest(visual);
+        scroll_to_end(visual, window);
+        assert_eq!(visual.debug_bounds("prompt-bar-lit").unwrap(), newest);
     }
 
     #[gpui::test]
