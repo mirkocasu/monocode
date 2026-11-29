@@ -7,6 +7,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::util::env::expand_home;
+
 const DEFAULT_GITLAB_URL: &str = "https://gitlab.com";
 const DEFAULT_LIMIT: u32 = 40;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -904,7 +906,7 @@ fn encode_path_component(value: &str) -> String {
 fn gitlab_repo_for(root: &Path, gitlab_url: &str) -> Result<String, String> {
     let mut cmd = Command::new("git");
     crate::process::configure_child(&mut cmd);
-    crate::scm::shell::apply_gui_env(&mut cmd);
+    crate::util::env::apply_gui_env(&mut cmd);
     let output = cmd
         .args(["config", "--get-regexp", r"^remote\..*\.url$"])
         .current_dir(root)
@@ -1071,19 +1073,4 @@ fn write_secret_file(path: &Path, value: &str) -> Result<(), String> {
     {
         fs::write(path, value).map_err(|error| error.to_string())
     }
-}
-
-fn expand_home(input: &str) -> PathBuf {
-    if input == "~" {
-        return crate::scm::shell::dirs_home()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(input));
-    }
-    if let Some(rest) = input.strip_prefix("~/") {
-        return crate::scm::shell::dirs_home()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("~"))
-            .join(rest);
-    }
-    PathBuf::from(input)
 }

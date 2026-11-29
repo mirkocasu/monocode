@@ -19,9 +19,6 @@ pub(super) fn read(profile: &Profile, kind: Kind) -> Option<Identity> {
         _ => None,
     }
 }
-fn home() -> Option<PathBuf> {
-    super::home()
-}
 
 fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
@@ -47,7 +44,7 @@ fn capitalize(value: &str) -> String {
 fn claude_identity(dir: Option<PathBuf>) -> Option<Identity> {
     let path = match dir {
         Some(dir) => dir.join(".claude.json"),
-        None => home()?.join(".claude.json"),
+        None => crate::util::env::home()?.join(".claude.json"),
     };
     parse_claude_identity(&read_json(&path)?)
 }
@@ -71,7 +68,7 @@ fn codex_identity(dir: Option<PathBuf>) -> Option<Identity> {
         Some(dir) => dir,
         None => std::env::var_os("CODEX_HOME")
             .map(PathBuf::from)
-            .or_else(|| home().map(|home| home.join(".codex")))?,
+            .or_else(|| crate::util::env::home().map(|home| home.join(".codex")))?,
     };
     parse_codex_identity(&read_json(&dir.join("auth.json"))?)
 }

@@ -82,11 +82,7 @@ fn credentials(config: Option<PathBuf>) -> Option<Value> {
             return credential_blob(&raw);
         }
     }
-    let dir = config.or_else(|| {
-        std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(|home| PathBuf::from(home).join(".claude"))
-    })?;
+    let dir = config.or_else(|| crate::util::env::home().map(|home| home.join(".claude")))?;
     let raw = std::fs::read_to_string(dir.join(".credentials.json")).ok()?;
     credential_blob(&raw)
 }

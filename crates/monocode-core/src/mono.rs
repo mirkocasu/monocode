@@ -156,15 +156,13 @@ impl Mono {
     pub fn works_on(&self, project: &str) -> bool {
         self.projects
             .iter()
-            .any(|p| crate::files::path_key(p) == crate::files::path_key(project))
+            .any(|p| crate::util::paths::path_key(p) == crate::util::paths::path_key(project))
     }
     pub fn project(&self, requested: Option<&str>) -> Result<String, String> {
         if let Some(requested) = requested {
-            if let Some(path) = self
-                .projects
-                .iter()
-                .find(|path| crate::files::path_key(path) == crate::files::path_key(requested))
-            {
+            if let Some(path) = self.projects.iter().find(|path| {
+                crate::util::paths::path_key(path) == crate::util::paths::path_key(requested)
+            }) {
                 return Ok(path.clone());
             }
             let named: Vec<_> = self
@@ -197,7 +195,7 @@ impl Mono {
         }
         let mut seen = HashSet::new();
         self.projects
-            .retain(|p| !p.trim().is_empty() && seen.insert(crate::files::path_key(p)));
+            .retain(|p| !p.trim().is_empty() && seen.insert(crate::util::paths::path_key(p)));
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

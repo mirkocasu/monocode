@@ -95,46 +95,6 @@ pub fn default_connections() -> Result<Arc<Connections>, String> {
         .ok_or_else(|| "Remote connections are unavailable".into())
 }
 
-pub const REMOTE_PATH_PREFIX: &str = "remote://";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RemotePath {
-    pub environment_id: String,
-    pub host_path: String,
-}
-
-/// Qualifies a host path without losing Windows drive letters or UNC roots.
-pub fn remote_path(environment_id: &str, host_path: &str) -> String {
-    let path = host_path.replace('\\', "/");
-    let path = if path.starts_with("//") {
-        &path[1..]
-    } else {
-        path.trim_start_matches('/')
-    };
-    format!("{REMOTE_PATH_PREFIX}{environment_id}/{path}")
-}
-
-pub fn parse_remote_path(path: &str) -> Option<RemotePath> {
-    let path = path.strip_prefix(REMOTE_PATH_PREFIX)?.replace('\\', "/");
-    let (environment_id, host_path) = path.split_once('/')?;
-    if environment_id.is_empty() {
-        return None;
-    }
-    let bytes = host_path.as_bytes();
-    let drive = bytes.len() >= 2
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes.len() == 2 || bytes[2] == b'/');
-    Some(RemotePath {
-        environment_id: environment_id.into(),
-        host_path: if drive {
-            host_path.into()
-        } else {
-            format!("/{host_path}")
-        },
-    })
-}
-
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredMachine {
@@ -882,37 +842,6 @@ mod tests {
             std::fs::read_to_string(connections.store_path()).unwrap(),
             "invalid"
         );
-    }
-
-    #[test]
-    fn remote_paths_round_trip_unix_drives_and_unc_roots() {
-        for (host, normalized, qualified) in [
-            (
-                "/home/user/repo",
-                "/home/user/repo",
-                "remote://env/home/user/repo",
-            ),
-            (
-                r"C:\Users\Nick\repo",
-                "C:/Users/Nick/repo",
-                "remote://env/C:/Users/Nick/repo",
-            ),
-            (
-                r"\\server\share\repo",
-                "//server/share/repo",
-                "remote://env//server/share/repo",
-            ),
-            ("/", "/", "remote://env/"),
-            ("C:", "C:", "remote://env/C:"),
-        ] {
-            assert_eq!(remote_path("env", host), qualified);
-            let parsed = parse_remote_path(qualified).unwrap();
-            assert_eq!(parsed.environment_id, "env");
-            assert_eq!(parsed.host_path, normalized);
-        }
-        assert!(parse_remote_path("/local/repo").is_none());
-        assert!(parse_remote_path("remote://env").is_none());
-        assert!(parse_remote_path("remote:///repo").is_none());
     }
 
     #[test]

@@ -12,7 +12,7 @@ impl DesktopPreferences {
             return None;
         }
         let projects = self.json("monocode.projectProviderSettings.v1");
-        let key = crate::files::path_key(cwd);
+        let key = crate::util::paths::path_key(cwd);
         let project = projects.as_ref().and_then(|values| values.get(&key));
         let defaults = self.json("monocode.defaultModels");
         let last = self.json("monocode.lastModel");

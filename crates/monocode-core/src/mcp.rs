@@ -3,9 +3,13 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::scm::shell::dirs_home;
-fn expand_home(path: &str) -> PathBuf {
-    crate::scm::expand_home(Path::new(path))
+use crate::util::env::{expand_home, home, xdg_config_home};
+
+/// OpenCode reads its user config through xdg-basedir on every platform.
+fn opencode_user_dir() -> Result<PathBuf, String> {
+    xdg_config_home()
+        .map(|dir| dir.join("opencode"))
+        .ok_or_else(|| "Home directory not found".into())
 }
 
 fn claude_desktop_config(home: &Path) -> PathBuf {
@@ -101,7 +105,7 @@ pub fn mcp_add(
     let binary_path = crate::provider::resolve(crate::provider::Kind::from_id(&provider))
         .map(|p| p.to_string_lossy().into_owned());
     {
-        let home = dirs_home().ok_or("Home directory not found")?;
+        let home = home().ok_or("Home directory not found")?;
         let project = expand_home(&cwd);
         if !project.is_dir() {
             return Err("Project directory does not exist".into());
@@ -109,9 +113,9 @@ pub fn mcp_add(
         match provider.as_str() {
             "cursor" | "claude_desktop" => {
                 let path = match (provider.as_str(), scope.as_str()) {
-                    ("cursor", "user") => Path::new(&home).join(".cursor/mcp.json"),
+                    ("cursor", "user") => home.join(".cursor/mcp.json"),
                     ("cursor", "project") => project.join(".cursor/mcp.json"),
-                    ("claude_desktop", "user") => claude_desktop_config(Path::new(&home)),
+                    ("claude_desktop", "user") => claude_desktop_config(&home),
                     _ => return Err("Unsupported scope for this provider".into()),
                 };
                 if provider == "claude_desktop" && server.get("command").is_none() {
@@ -126,7 +130,7 @@ pub fn mcp_add(
                 let major = opencode_major_version(&cwd, binary_path.as_deref())?;
                 let override_path = std::env::var_os("OPENCODE_CONFIG").map(PathBuf::from);
                 let path = opencode_config_path(
-                    Path::new(&home),
+                    &opencode_user_dir()?,
                     &project,
                     &scope,
                     override_path.as_deref(),
@@ -147,7 +151,7 @@ pub fn mcp_add(
 }
 
 fn opencode_config_path(
-    home: &Path,
+    user_dir: &Path,
     project: &Path,
     scope: &str,
     override_path: Option<&Path>,
@@ -158,7 +162,7 @@ fn opencode_config_path(
         }
     }
     let directory = if scope == "user" {
-        home.join(".config/opencode")
+        user_dir.to_path_buf()
     } else {
         project.to_path_buf()
     };
@@ -431,16 +435,17 @@ pub struct McpConnection {
 
 pub fn mcp_discover(cwd: String) -> Result<Vec<McpConnection>, String> {
     {
-        let home = dirs_home().ok_or("Home directory not found")?;
+        let home = home().ok_or("Home directory not found")?;
         let project = expand_home(&cwd);
         let codex_home = std::env::var_os("CODEX_HOME").map(PathBuf::from);
-        let desktop_config = claude_desktop_config(Path::new(&home));
+        let desktop_config = claude_desktop_config(&home);
         let opencode_config = std::env::var_os("OPENCODE_CONFIG").map(PathBuf::from);
         Ok(discover(
-            Path::new(&home),
+            &home,
             &project,
             codex_home.as_deref(),
             &desktop_config,
+            &opencode_user_dir()?,
             opencode_config.as_deref(),
         ))
     }
@@ -451,6 +456,7 @@ fn discover(
     project: &Path,
     codex_home_override: Option<&Path>,
     desktop_config: &Path,
+    opencode_user_dir: &Path,
     opencode_config: Option<&Path>,
 ) -> Vec<McpConnection> {
     let mut connections = Vec::new();
@@ -499,7 +505,7 @@ fn discover(
             &mut connections,
             "opencode",
             "user",
-            &home.join(".config/opencode").join(file),
+            &opencode_user_dir.join(file),
             "mcp",
         );
     }
@@ -1176,6 +1182,40 @@ mod tests {
     }
 
     #[test]
+    fn opencode_user_servers_live_in_the_xdg_config_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let xdg = root.path().join("cfg/opencode");
+        let project = root.path().join("project");
+        std::fs::create_dir_all(home.join(".config/opencode")).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(root.path().join(".git")).unwrap();
+        let server =
+            |name: &str| format!(r#"{{"mcp":{{"{name}":{{"type":"local","command":["node"]}}}}}}"#);
+        std::fs::write(xdg.join("opencode.json"), server("xdg")).unwrap();
+        std::fs::write(
+            home.join(".config/opencode/opencode.json"),
+            server("unread"),
+        )
+        .unwrap();
+        let found = discover(
+            &home,
+            &project,
+            None,
+            &root.path().join("desktop.json"),
+            &xdg,
+            None,
+        );
+        let names: Vec<_> = found.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ["xdg"]);
+        assert_eq!(
+            opencode_config_path(&xdg, &project, "user", None),
+            xdg.join("opencode.json")
+        );
+    }
+
+    #[test]
     fn concurrent_additions_keep_every_server() {
         let root =
             std::env::temp_dir().join(format!("monocode-mcp-lock-{}", rand::random::<u128>()));
@@ -1296,7 +1336,14 @@ mod tests {
         let codex_config: toml::Value = toml::from_str(&codex_raw).unwrap();
         assert!(codex_config.get("mcp_servers").is_some());
         std::fs::write(home.join(".config/opencode/opencode.jsonc"), "{\"mcp\": {\"servers\": {\"four\": {\"type\": \"remote\", \"url\": \"https://example.com\",},},}}").unwrap();
-        let found = discover(&home, &project, None, &desktop, None);
+        let found = discover(
+            &home,
+            &project,
+            None,
+            &desktop,
+            &home.join(".config/opencode"),
+            None,
+        );
         let names: Vec<_> = found
             .iter()
             .map(|entry| (entry.provider.as_str(), entry.name.as_str()))
@@ -1423,7 +1470,14 @@ mod tests {
             r#"{"mcpServers":{"servers":{"command":"npx"},"docs":{"command":"node"}}}"#,
         )
         .unwrap();
-        let found = discover(&root, &project, None, &root.join("desktop.json"), None);
+        let found = discover(
+            &root,
+            &project,
+            None,
+            &root.join("desktop.json"),
+            &root.join(".config/opencode"),
+            None,
+        );
         assert_eq!(found.len(), 2);
         assert!(found.iter().all(|server| server.scope == "user"));
         assert!(found.iter().any(|server| server.name == "servers"));

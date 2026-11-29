@@ -85,7 +85,7 @@ pub(super) fn discard_worktree(cwd: &Path) {
         let mut retired = Vec::new();
         let mut index = 0;
         while index < pool.len() {
-            if crate::files::is_equal_or_inside(
+            if crate::util::paths::is_equal_or_inside(
                 &pool[index].cwd.to_string_lossy(),
                 &cwd.to_string_lossy(),
             ) {
@@ -156,7 +156,7 @@ fn park(server: Server, request: &Request, session: String) {
 }
 fn command(request: &Request) -> Result<Command, String> {
     let mut command = Command::new(&request.binary);
-    crate::scm::shell::apply_gui_env(&mut command);
+    crate::util::env::apply_gui_env(&mut command);
     command.envs(&request.settings.environment);
     request.settings.account.apply(request.kind, &mut command)?;
     command

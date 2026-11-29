@@ -524,11 +524,8 @@ fn looks_path(path: &str) -> bool {
 }
 fn display_path(path: &str, cwd: Option<&str>) -> String {
     let path = path.strip_prefix("file://").unwrap_or(path);
-    cwd.and_then(|cwd| path.strip_prefix(cwd.trim_end_matches(['/', '\\'])))
-        .and_then(|rest| rest.strip_prefix('/').or_else(|| rest.strip_prefix('\\')))
-        .filter(|rest| !rest.is_empty())
-        .unwrap_or(path)
-        .into()
+    cwd.and_then(|cwd| crate::util::paths::relative_to(path, cwd))
+        .unwrap_or_else(|| path.into())
 }
 /// Render argv faithfully enough to preserve quoted filenames in details.
 fn command_value(value: &Value) -> Option<String> {
@@ -945,6 +942,22 @@ mod tests {
             display_path("/repository/file", Some("/repo")),
             "/repository/file"
         );
+    }
+    #[test]
+    fn a_session_at_the_filesystem_root_keeps_absolute_targets() {
+        let shown = call("Read", json!({"file_path":"/etc/hosts","cwd":"/"})).presentation();
+        assert_eq!(shown.target, "/etc/hosts");
+        let shown = call("Read", json!({"file_path":"C:\\x\\y.txt","cwd":"C:\\"})).presentation();
+        assert_eq!(shown.target, "C:\\x\\y.txt");
+    }
+    #[test]
+    fn targets_inside_the_project_ignore_windows_drive_case() {
+        let shown = call(
+            "Read",
+            json!({"file_path":"c:/Repo/src/a.rs","cwd":"C:/repo"}),
+        )
+        .presentation();
+        assert_eq!(shown.target, "src/a.rs");
     }
     #[test]
     fn read_supports_nested_arguments_and_line() {

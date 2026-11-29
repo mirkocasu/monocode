@@ -1,7 +1,6 @@
 //! Source control for the Changes and History panes, ported from
 //! src-tauri/src/fs.rs. Synchronous: callers run these on a background executor.
 mod review;
-pub(crate) mod shell;
 pub(crate) mod text;
 
 use std::collections::HashMap;
@@ -11,6 +10,8 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::files::remote as remote_workspace;
+use crate::util::env::{self, expand_home};
+use crate::util::paths::path_to_js;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -18,17 +19,6 @@ pub use review::{
     commit_file_diff, commit_files, diff_files, file_diff, file_diff_versions, review_index,
     stage_contents, FileDiff, FileDiffVersion, MAX_TEXT_FILE_BYTES,
 };
-pub(crate) use shell::{expand_home, path_to_js};
-
-/// The PATH a login terminal would have, for shells the app starts: a
-/// Finder-launched app inherits launchd's bare PATH.
-pub fn terminal_search_path() -> String {
-    shell::gui_search_path()
-}
-/// Resolve a CLI using the login-shell PATH available to Finder-launched apps.
-pub fn resolve_gui_binary(name: &str) -> Option<std::path::PathBuf> {
-    shell::resolve_gui_binary(name)
-}
 pub use text::{commit_message_prompt, parse_commit_message, parse_pr_content, pr_content_prompt};
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -1092,7 +1082,7 @@ fn parse_gh_pr_list(json: &str) -> Option<Pr> {
 }
 
 fn gh_run(root: &Path, args: &[&str]) -> Result<String, String> {
-    let program = shell::resolve_gui_binary("gh")
+    let program = env::resolve_gui_binary("gh")
         .ok_or_else(|| "GitHub CLI (`gh`) is not installed.".to_string())?;
     let mut cmd = Command::new(&program);
     cmd.current_dir(root)
@@ -1101,7 +1091,7 @@ fn gh_run(root: &Path, args: &[&str]) -> Result<String, String> {
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_PAGER", "cat")
         .env("GIT_PAGER", "cat");
-    shell::apply_gui_env(&mut cmd);
+    env::apply_gui_env(&mut cmd);
     crate::process::configure_child(&mut cmd);
     let output = cmd.output().map_err(|error| {
         if error.kind() == ErrorKind::NotFound {
@@ -1151,7 +1141,7 @@ fn resolve_repo_path(root: &Path, relative: &str) -> Result<String, String> {
 pub(crate) fn git_cmd() -> Command {
     let mut cmd = Command::new("git");
     crate::process::configure_child(&mut cmd);
-    cmd.env("PATH", shell::cached_gui_search_path())
+    cmd.env("PATH", env::cached_gui_search_path())
         .env("GIT_TERMINAL_PROMPT", "0");
     cmd
 }
@@ -1170,7 +1160,7 @@ fn git_cmd_for_args_with_path(args: &[&str], gui_path: impl FnOnce() -> String) 
 }
 
 fn git_cmd_for_args(args: &[&str]) -> Command {
-    git_cmd_for_args_with_path(args, shell::gui_search_path)
+    git_cmd_for_args_with_path(args, env::gui_search_path)
 }
 
 fn git_checked(root: &Path, args: &[&str]) -> Result<(), String> {

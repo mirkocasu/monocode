@@ -1,10 +1,8 @@
 use crate::provider::devin::jsonc::strip_jsonc_comments;
+use crate::util::env::home;
 use serde::Serialize;
 use serde_json::Value;
 use std::{path::PathBuf, time::Duration};
-fn dirs_home() -> Option<String> {
-    crate::accounts::home().map(|p| p.to_string_lossy().into_owned())
-}
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Serialize)]
 pub struct OpencodeGoUsageFetch {
@@ -100,10 +98,7 @@ fn opencode_data_dir() -> Option<PathBuf> {
     if let Some(xdg) = env_var("XDG_DATA_HOME") {
         return Some(PathBuf::from(xdg).join(app));
     }
-    let home = dirs_home().or_else(|| {
-        std::env::var_os("USERPROFILE").map(|value| value.to_string_lossy().into_owned())
-    })?;
-    Some(PathBuf::from(home).join(".local/share").join(app))
+    Some(home()?.join(".local/share").join(app))
 }
 
 fn env_var(name: &str) -> Option<String> {
@@ -134,17 +129,13 @@ fn read_opencode_go_api_key() -> Option<String> {
     let raw = std::fs::read_to_string(&primary)
         .or_else(|_| {
             // Legacy macOS location.
-            dirs_home()
-                .or_else(|| {
-                    std::env::var_os("USERPROFILE")
-                        .map(|value| value.to_string_lossy().into_owned())
-                })
+            home()
                 .ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::NotFound, "no home directory")
                 })
                 .and_then(|home| {
                     std::fs::read_to_string(
-                        PathBuf::from(home).join("Library/Application Support/opencode/auth.json"),
+                        home.join("Library/Application Support/opencode/auth.json"),
                     )
                 })
         })
@@ -181,10 +172,8 @@ fn opencode_config_paths() -> Vec<PathBuf> {
         paths.push(root.join("opencode.jsonc"));
         paths.push(root.join("opencode.json"));
     }
-    if let Some(home) = dirs_home().or_else(|| {
-        std::env::var_os("USERPROFILE").map(|value| value.to_string_lossy().into_owned())
-    }) {
-        let root = PathBuf::from(home).join(".config/opencode");
+    if let Some(home) = home() {
+        let root = home.join(".config/opencode");
         paths.push(root.join("opencode.jsonc"));
         paths.push(root.join("opencode.json"));
     }

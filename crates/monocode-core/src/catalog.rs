@@ -25,7 +25,7 @@ pub struct RemoteCatalog {
 }
 
 pub fn remote_catalog(cwd: &str) -> Result<RemoteCatalog, String> {
-    let remote = crate::remote::parse_remote_path(cwd).ok_or("Invalid remote project")?;
+    let remote = crate::util::paths::parse_remote_path(cwd).ok_or("Invalid remote project")?;
     let connections = crate::remote::default_connections()?;
     let machine = connections.machine_for_environment(&remote.environment_id)?;
     let descriptor = connections.request(&machine.id, "environment.describe", json!({"supportedProviders":Kind::ALL.into_iter().map(|kind|kind.id()).collect::<Vec<_>>()}))?;
@@ -41,7 +41,7 @@ pub fn remote_catalog(cwd: &str) -> Result<RemoteCatalog, String> {
         .ok_or("Invalid remote projects response")?;
     let mut project = projects.iter().find(|project| {
         project["cwd"].as_str().is_some_and(|path| {
-            crate::files::path_key(path) == crate::files::path_key(&remote.host_path)
+            crate::util::paths::path_key(path) == crate::util::paths::path_key(&remote.host_path)
         })
     });
     if project.is_none() {
@@ -59,8 +59,8 @@ pub fn remote_catalog(cwd: &str) -> Result<RemoteCatalog, String> {
                     trees.iter().any(|tree| {
                         tree["missing"] != true
                             && tree["path"].as_str().is_some_and(|path| {
-                                crate::files::path_key(path)
-                                    == crate::files::path_key(&remote.host_path)
+                                crate::util::paths::path_key(path)
+                                    == crate::util::paths::path_key(&remote.host_path)
                             })
                     })
                 })
@@ -620,7 +620,7 @@ fn cli_json(kind: Kind, args: &[&str]) -> Result<Value, String> {
     let binary =
         provider::resolve(kind).ok_or_else(|| format!("{} CLI not installed", kind.label()))?;
     let mut command = Command::new(binary);
-    crate::scm::shell::apply_gui_env(&mut command);
+    crate::util::env::apply_gui_env(&mut command);
     command
         .args(args)
         .stdin(Stdio::null())
@@ -709,7 +709,7 @@ fn query_provider(
     let binary =
         provider::resolve(kind).ok_or_else(|| format!("{} CLI not installed", kind.label()))?;
     let mut command = Command::new(binary);
-    crate::scm::shell::apply_gui_env(&mut command);
+    crate::util::env::apply_gui_env(&mut command);
     account.apply(kind, &mut command)?;
     if kind == Kind::Codex {
         command.arg("app-server");

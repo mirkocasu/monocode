@@ -1,6 +1,7 @@
 //! Branch and worktree RPCs shared with the original remote project pickers.
 use super::{Branch, Snapshot, Worktree};
-use crate::remote::{default_connections, parse_remote_path, remote_path, Connections};
+use crate::remote::{default_connections, Connections};
+use crate::util::paths::{parse_remote_path, remote_path};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{path::Path, sync::Arc};
@@ -92,7 +93,7 @@ fn context(cwd: &Path) -> Result<Context, String> {
     })
 }
 fn key(path: &str) -> String {
-    crate::files::path_key(path)
+    crate::util::paths::path_key(path)
 }
 
 pub(super) fn snapshot(cwd: &Path) -> Result<Snapshot, String> {

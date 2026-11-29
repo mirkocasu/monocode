@@ -78,7 +78,9 @@ impl Note {
         self.source_cwd
             .as_deref()
             .filter(|cwd| is_project(cwd))
-            .is_none_or(|cwd| crate::files::path_key(cwd) == crate::files::path_key(scope))
+            .is_none_or(|cwd| {
+                crate::util::paths::path_key(cwd) == crate::util::paths::path_key(scope)
+            })
     }
 
     pub fn preview(&self) -> String {
@@ -117,7 +119,7 @@ impl Note {
 }
 
 pub fn is_project(cwd: &str) -> bool {
-    let path = crate::files::path_key(cwd);
+    let path = crate::util::paths::path_key(cwd);
     if path.trim().is_empty()
         || path == "~"
         || path == "/"
@@ -139,8 +141,8 @@ pub fn is_project(cwd: &str) -> bool {
     {
         return false;
     }
-    crate::accounts::home()
-        .is_none_or(|home| crate::files::path_key(&home.to_string_lossy()) != path)
+    crate::util::env::home()
+        .is_none_or(|home| crate::util::paths::path_key(&home.to_string_lossy()) != path)
 }
 
 pub fn normalize_tags(tags: &[String]) -> Vec<String> {

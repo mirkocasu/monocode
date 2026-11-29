@@ -168,7 +168,7 @@ fn spawn(cwd: &str, size: GridSize, id: u64) -> Spawned {
     };
     let term = Arc::new(FairMutex::new(Term::new(config, &size, listener.clone())));
     let workdir = working_dir(cwd);
-    let search_path = monocode_core::scm::terminal_search_path();
+    let search_path = monocode_core::util::env::gui_search_path();
     let (program, args) = default_shell(&search_path);
     let mut env = HashMap::new();
     for (key, value) in [

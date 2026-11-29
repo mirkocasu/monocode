@@ -3,9 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-#[cfg(target_os = "macos")]
-use crate::scm::shell::dirs_home;
-use crate::scm::shell::{apply_gui_env, expand_home, resolve_gui_binary};
+use crate::util::env::{apply_gui_env, expand_home, resolve_gui_binary};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExternalEditor {
@@ -135,7 +133,7 @@ fn definition(id: &str) -> Option<&'static EditorDefinition> {
 
 #[cfg(target_os = "macos")]
 fn installed_mac_app(editor: &EditorDefinition) -> Option<PathBuf> {
-    let user_applications = dirs_home().map(|home| PathBuf::from(home).join("Applications"));
+    let user_applications = crate::util::env::home().map(|home| home.join("Applications"));
     editor.mac_apps.iter().find_map(|name| {
         user_applications
             .as_ref()

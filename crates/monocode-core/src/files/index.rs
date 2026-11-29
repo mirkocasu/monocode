@@ -1,7 +1,11 @@
 //! Bounded, cancellable project listing shared by mentions and Quick Open.
 //! Ported from the retired Tauri filesystem service.
 use super::Ignore;
-use crate::scm::{expand_home, git_cmd, path_to_js, shell::dirs_home};
+use crate::scm::git_cmd;
+use crate::util::{
+    env::{expand_home, home},
+    paths::path_to_js,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     io::Read,
@@ -389,8 +393,8 @@ fn is_private_dir(path: &Path) -> bool {
         return false;
     }
     let guarded = [
-        dirs_home().map(|home| PathBuf::from(home).join("Library")),
-        dirs_home().map(|home| PathBuf::from(home).join(".Trash")),
+        home().map(|home| home.join("Library")),
+        home().map(|home| home.join(".Trash")),
         Some(PathBuf::from("/Library")),
         Some(PathBuf::from("/System")),
     ];
@@ -411,7 +415,7 @@ pub(crate) fn is_indexable_root(root: &Path) -> bool {
         return false;
     }
     let too_broad = [
-        dirs_home().map(PathBuf::from),
+        home(),
         Some(PathBuf::from("/Users")),
         Some(PathBuf::from("/Applications")),
         Some(PathBuf::from("/Volumes")),

@@ -1095,7 +1095,7 @@ impl Store {
         for mut session in sessions {
             let mut settings = self.agent_settings(session.id)?.unwrap_or_default();
             let execution = settings.worktree_cwd.as_deref().unwrap_or(&session.cwd);
-            if !crate::files::is_equal_or_inside(execution, path) {
+            if !crate::util::paths::is_equal_or_inside(execution, path) {
                 continue;
             }
             settings.worktree_cwd = Some(execution.to_owned());
@@ -1103,7 +1103,7 @@ impl Store {
             settings.revision += 1;
             settings.new_worktree = false;
             settings.worktree_base = None;
-            if crate::files::is_equal_or_inside(&session.cwd, path) {
+            if crate::util::paths::is_equal_or_inside(&session.cwd, path) {
                 session.cwd = main.into();
             }
             session.provider_id = None;

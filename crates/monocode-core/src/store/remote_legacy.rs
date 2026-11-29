@@ -53,7 +53,8 @@ impl Store {
         let Some(project) = projects
             .values()
             .find(|project| {
-                crate::files::path_key(&project.key) == crate::files::path_key(&summary.cwd)
+                crate::util::paths::path_key(&project.key)
+                    == crate::util::paths::path_key(&summary.cwd)
             })
             .cloned()
         else {
@@ -207,7 +208,7 @@ impl Store {
                     .parse()
                     .map_err(|error: std::num::ParseIntError| error.to_string())?
             };
-            if crate::files::path_key(&cwd) == crate::files::path_key(&project.key)
+            if crate::util::paths::path_key(&cwd) == crate::util::paths::path_key(&project.key)
                 && tabs[&original].as_str().is_none_or(str::is_empty)
                 && !hidden.contains(&id)
                 && stored
@@ -332,10 +333,10 @@ impl Store {
         Ok(cwd
             .filter(|cwd| cwd != &remote.project.cwd)
             .and_then(|cwd| {
-                if let Some(path) = crate::remote::parse_remote_path(&cwd) {
+                if let Some(path) = crate::util::paths::parse_remote_path(&cwd) {
                     (path.environment_id == remote.project.environment_id).then_some(cwd)
                 } else {
-                    Some(crate::remote::remote_path(
+                    Some(crate::util::paths::remote_path(
                         &remote.project.environment_id,
                         &cwd,
                     ))

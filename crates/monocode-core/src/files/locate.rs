@@ -5,7 +5,7 @@
 //! against the session's folder, such a link names nothing. These helpers find
 //! the file the agent meant from the folders the session has mentioned.
 use super::index::list_project_files;
-use crate::scm::expand_home;
+use crate::util::env::expand_home;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};

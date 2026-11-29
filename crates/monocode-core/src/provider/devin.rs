@@ -13,11 +13,6 @@ use serde_json::{json, Value};
 
 use jsonc::strip_jsonc_comments;
 pub(crate) mod jsonc;
-fn dirs_home() -> Option<String> {
-    std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .ok()
-}
 
 pub(crate) const ASK_EDITS_RULE: &str = "Write(**)";
 
@@ -26,7 +21,7 @@ pub(super) fn supervised_args() -> Result<Vec<String>, String> {
     let config = ask_before_edits(read_user_config()?.as_deref())?;
     let dir = std::env::var_os("MONOCODE_NATIVE_DATA_DIR")
         .map(PathBuf::from)
-        .or_else(|| dirs_home().map(|home| PathBuf::from(home).join(".cache/monocode-native")))
+        .or_else(|| crate::util::env::home().map(|home| home.join(".cache/monocode-native")))
         .ok_or("No user data directory available for Devin's supervised config")?
         .join("devin");
     let path = write_once(&dir, &config)?;
@@ -34,7 +29,7 @@ pub(super) fn supervised_args() -> Result<Vec<String>, String> {
 }
 
 pub(super) fn api_key() -> Option<String> {
-    let home = dirs_home()?;
+    let home = crate::util::env::home()?;
     let mut candidates = Vec::new();
     for key in ["APPDATA", "XDG_DATA_HOME", "XDG_CONFIG_HOME"] {
         if let Some(dir) = std::env::var_os(key) {
@@ -46,7 +41,7 @@ pub(super) fn api_key() -> Option<String> {
         ".local/share/devin/credentials.toml",
         ".config/devin/credentials.toml",
     ] {
-        candidates.push(Path::new(&home).join(path));
+        candidates.push(home.join(path));
     }
     for path in candidates {
         if let Ok(text) = std::fs::read_to_string(path) {
@@ -579,16 +574,12 @@ pub(crate) fn catalog_models(raw: &Value) -> Vec<crate::catalog::Model> {
 
 /// The user config file Devin itself reads.
 fn user_config_path() -> Option<PathBuf> {
-    let env = |key: &str| {
-        std::env::var_os(key)
+    let dir = if cfg!(windows) {
+        std::env::var_os("APPDATA")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
-    };
-    let dir = if cfg!(windows) {
-        env("APPDATA")
     } else {
-        env("XDG_CONFIG_HOME")
-            .or_else(|| dirs_home().map(|home| PathBuf::from(home).join(".config")))
+        crate::util::env::xdg_config_home()
     }?;
     Some(dir.join("devin").join("config.json"))
 }

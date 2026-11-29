@@ -1,6 +1,7 @@
 //! Translate supported persisted desktop viewport state without source writes.
-use super::{normalize_path, workspace_preferences::valid_hex, DesktopPreferences};
+use super::{workspace_preferences::valid_hex, DesktopPreferences};
 use crate::session_groups::{Folder, Groups};
+use crate::util::paths::normalize;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -16,12 +17,12 @@ impl DesktopPreferences {
         if !self.is_available() {
             return None;
         }
-        let key = crate::files::path_key(&normalize_path(cwd));
+        let key = crate::util::paths::path_key(cwd);
         let project = |value: Value| {
             value.as_object().and_then(|values| {
                 values
                     .iter()
-                    .find(|(path, _)| crate::files::path_key(&normalize_path(path)) == key)
+                    .find(|(path, _)| crate::util::paths::path_key(path) == key)
                     .map(|(_, value)| value.clone())
             })
         };
@@ -97,7 +98,7 @@ impl DesktopPreferences {
             .as_str()
             .filter(|p| !p.trim().is_empty())
             .unwrap_or("~");
-        let mut workspace = json!({"project":normalize_path(project), "projects":[normalize_path(project)], "desktop_workspace_snapshot":snapshot});
+        let mut workspace = json!({"project":normalize(project), "projects":[normalize(project)], "desktop_workspace_snapshot":snapshot});
         let mut tabs = Vec::new();
         let mut layouts = Map::new();
         let mut focused = Map::new();
@@ -170,7 +171,7 @@ impl DesktopPreferences {
                     .copied()
                     .or_else(|| tab_keys.get(id).map(|(_, focus)| *focus))
             }) {
-                project_focus.insert(normalize_path(path), json!(focus));
+                project_focus.insert(normalize(path), json!(focus));
             }
         }
         workspace["project_focus"] = json!(project_focus);
@@ -191,7 +192,7 @@ impl DesktopPreferences {
                 .filter_map(|file| {
                     file["cwd"]
                         .as_str()
-                        .map(|cwd| (file["id"].as_str(), normalize_path(cwd)))
+                        .map(|cwd| (file["id"].as_str(), normalize(cwd)))
                 })
                 .collect();
             if terminals.is_empty() {
@@ -213,7 +214,7 @@ impl DesktopPreferences {
                 } else {
                     360.
                 });
-            docks.insert(normalize_path(project), json!({"side":side, "size":size, "open":dock["open"] == true, "terminals":terminals.iter().map(|(_, cwd)| cwd).collect::<Vec<_>>(), "active":active}));
+            docks.insert(normalize(project), json!({"side":side, "size":size, "open":dock["open"] == true, "terminals":terminals.iter().map(|(_, cwd)| cwd).collect::<Vec<_>>(), "active":active}));
         }
         workspace["docks"] = json!(docks);
         workspace

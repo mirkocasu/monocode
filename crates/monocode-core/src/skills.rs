@@ -4,10 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::scm::shell::dirs_home;
-fn expand_home(path: &str) -> PathBuf {
-    crate::scm::expand_home(Path::new(path))
-}
+use crate::util::env::{expand_home, home};
 
 const MAX_SKILLS: usize = 5_000;
 const MAX_FRONTMATTER_BYTES: usize = 16 * 1024;
@@ -89,7 +86,7 @@ pub fn list_skills(
     disabled_paths: Option<Vec<String>>,
 ) -> Result<Vec<DiscoveredSkill>, String> {
     let project = expand_home(&cwd);
-    let home = dirs_home().map(PathBuf::from);
+    let home = home();
     let mut skills = list_skills_from(&project, home.as_deref(), disabled_paths.as_deref());
     let disabled = DisabledFilter::new(disabled_paths.as_deref());
     let codex_home = std::env::var_os("CODEX_HOME")
@@ -431,7 +428,7 @@ fn scan_root(root: &Path, scope: &str, source: &str) -> Vec<DiscoveredSkill> {
         out.push(DiscoveredSkill {
             name,
             description,
-            path: crate::scm::path_to_js(&skill_md),
+            path: crate::util::paths::path_to_js(&skill_md),
             scope: scope.to_string(),
             source: source.to_string(),
         });
@@ -612,7 +609,7 @@ pub fn create_blank(cwd: &str, raw: &str, personal: bool) -> Result<PathBuf, Str
         return Err("Use a lowercase name with letters, numbers, and hyphens.".into());
     }
     let root = if personal || cwd.is_empty() || cwd == "~" {
-        PathBuf::from(dirs_home().ok_or("Home directory not found")?)
+        home().ok_or("Home directory not found")?
     } else {
         expand_home(cwd)
     };
@@ -1198,9 +1195,9 @@ mod tests {
         );
 
         let project_skill_path =
-            crate::scm::path_to_js(&project.0.join(".agents/skills/review/SKILL.md"));
+            crate::util::paths::path_to_js(&project.0.join(".agents/skills/review/SKILL.md"));
         let personal_skill_path =
-            crate::scm::path_to_js(&home.0.join(".agents/skills/review/SKILL.md"));
+            crate::util::paths::path_to_js(&home.0.join(".agents/skills/review/SKILL.md"));
 
         // 1. When neither is disabled, project skill wins.
         let enabled_skills = list_skills_from(&project.0, Some(&home.0), None);
@@ -1295,7 +1292,7 @@ mod tests {
         assert!(skill_with_bs_dir.join("SKILL.md").exists());
         assert!(nested_file.exists());
 
-        let nested_path = crate::scm::path_to_js(&nested_file);
+        let nested_path = crate::util::paths::path_to_js(&nested_file);
         let skills = list_skills_from(&project.0, None, Some(&[nested_path]));
         let slash_skill = skills.iter().find(|s| s.name == "slash-skill");
         assert!(

@@ -19,14 +19,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::scm::{expand_home, path_to_js};
+pub use crate::util::paths::{
+    display_path, is_equal_or_inside, join_path, parent_path, path_key, rebase_path,
+};
+use crate::util::{env::expand_home, paths::path_to_js};
 pub use name::{
     leaf_name, validate_file_name, well_formed_file_name, NameIssue, NameIssueKind, Severity,
 };
-pub use paths::{
-    create_parent_of, dirs_touched_by_create, dirs_touched_by_move, display_path,
-    is_equal_or_inside, join_path, parent_path, path_key, rebase_path,
-};
+pub use paths::{create_parent_of, dirs_touched_by_create, dirs_touched_by_move};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

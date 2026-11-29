@@ -90,7 +90,10 @@ fn host_settings(project: &RemoteProject, host: &Value) -> Settings {
         .get("thinking")
         .and_then(|value| value.parse::<bool>().ok());
     if let Some(cwd) = host["cwd"].as_str().filter(|cwd| *cwd != project.cwd) {
-        settings.worktree_cwd = Some(crate::remote::remote_path(&project.environment_id, cwd));
+        settings.worktree_cwd = Some(crate::util::paths::remote_path(
+            &project.environment_id,
+            cwd,
+        ));
     }
     settings
 }
@@ -137,7 +140,7 @@ impl Store {
             .as_str()
             .ok_or("Host project has no identity")?;
         let remote = RemoteProject {
-            key: crate::remote::remote_path(
+            key: crate::util::paths::remote_path(
                 environment_id,
                 cwd.replace('\\', "/").trim_end_matches('/'),
             ),
@@ -262,7 +265,7 @@ impl Store {
             .into_values()
             .find(|project| {
                 project.key.trim_end_matches('/') == cwd.trim_end_matches('/')
-                    || crate::remote::remote_path(
+                    || crate::util::paths::remote_path(
                         &project.environment_id,
                         project.cwd.replace('\\', "/").trim_end_matches('/'),
                     )

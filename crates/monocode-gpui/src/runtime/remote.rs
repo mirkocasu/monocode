@@ -571,7 +571,7 @@ pub(crate) fn run_with_client(
                 create["modelSettings"] = json!(model_settings(&summary.provider, &settings));
                 create["runtimeMode"] = json!(settings.access.id());
                 if let Some(path) = &settings.worktree_cwd {
-                    let remote = monocode_core::remote::parse_remote_path(path)
+                    let remote = monocode_core::util::paths::parse_remote_path(path)
                         .ok_or("Invalid remote worktree")?;
                     if remote.environment_id != binding.project.environment_id {
                         return Err("Worktree belongs to another machine".into());

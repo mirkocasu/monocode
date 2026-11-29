@@ -46,7 +46,7 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
     parts(a).cmp(&parts(b))
 }
 fn cwd() -> PathBuf {
-    crate::accounts::home().unwrap_or_else(|| PathBuf::from("/"))
+    crate::util::env::home().unwrap_or_else(|| PathBuf::from("/"))
 }
 fn installed(kind: Kind) -> Result<String, String> {
     let path = provider::resolve(kind).ok_or("CLI could not be resolved")?;

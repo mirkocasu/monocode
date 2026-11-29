@@ -2474,7 +2474,7 @@ fn start_model(
 /// Providers the phone's model sheet leaves out. Remote projects list them all,
 /// as the desktop model picker does.
 fn hidden_providers(prefs: &crate::settings::Preferences, cwd: &str) -> Vec<String> {
-    if monocode_core::remote::parse_remote_path(cwd).is_some() {
+    if monocode_core::util::paths::parse_remote_path(cwd).is_some() {
         return Vec::new();
     }
     prefs.hidden_for(cwd)

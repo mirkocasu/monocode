@@ -210,9 +210,9 @@ impl Digest {
 }
 
 fn in_projects(cwd: &str, projects: &[String]) -> bool {
-    let cwd = crate::files::path_key(cwd);
+    let cwd = crate::util::paths::path_key(cwd);
     projects.iter().any(|p| {
-        let p = crate::files::path_key(p);
+        let p = crate::util::paths::path_key(p);
         cwd == p || cwd.starts_with(&format!("{}/", p.trim_end_matches('/')))
     })
 }
