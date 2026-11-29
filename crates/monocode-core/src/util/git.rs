@@ -6,7 +6,7 @@
 //! another repository.
 //!
 //! Each run blocks until git exits: call it from a worker. Output is returned
-//! byte for byte; paths in it are never trimmed.
+//! byte for byte, so paths in it keep their spaces.
 use super::run::{Failure, Keep, Output, Run};
 use std::{ffi::OsStr, path::Path, sync::atomic::AtomicBool, time::Duration};
 
@@ -65,9 +65,10 @@ impl<'a> Git<'a> {
         self.env("PATH", super::env::gui_search_path())
     }
 
-    /// Pathspecs as globs and with magic such as `:(exclude)`, for patterns a
-    /// person typed.
-    pub fn glob_pathspecs(mut self) -> Self {
+    /// Pathspecs as git reads them by default, globs and magic such as
+    /// `:(exclude)` included: for patterns a person typed, and for commands
+    /// that start hooks, which inherit the setting and may rely on globs.
+    pub fn default_pathspecs(mut self) -> Self {
         self.run = self.run.env_remove("GIT_LITERAL_PATHSPECS");
         self
     }
@@ -183,7 +184,7 @@ mod tests {
             names
         };
         assert_eq!(listed(git(dir.path())), [":notes", "a[1].rs"]);
-        assert!(listed(git(dir.path()).glob_pathspecs()).contains(&"a1.rs".to_owned()));
+        assert!(listed(git(dir.path()).default_pathspecs()).contains(&"a1.rs".to_owned()));
     }
 
     #[test]

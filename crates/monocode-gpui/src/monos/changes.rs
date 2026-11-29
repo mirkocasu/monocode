@@ -91,35 +91,13 @@ fn selected_root(selected: Option<&str>, projects: &[Project]) -> Option<String>
 }
 
 /// Locate a file by walking directory metadata, without reading its contents or
-/// diffing the repository. Linked worktrees point back through `commondir`.
+/// diffing the repository.
 fn repository(path: &Path) -> Option<(String, String)> {
-    for folder in path.ancestors() {
-        let marker = folder.join(".git");
-        if marker.is_dir() {
-            let root = folder.to_string_lossy().into_owned();
-            return Some((root.clone(), root));
-        }
-        if marker.is_file() {
-            let text = std::fs::read_to_string(&marker).ok()?;
-            let gitdir = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
-            let gitdir = if gitdir.is_absolute() {
-                gitdir
-            } else {
-                folder.join(gitdir)
-            };
-            let main = std::fs::read_to_string(gitdir.join("commondir"))
-                .ok()
-                .and_then(|common| gitdir.join(common.trim()).canonicalize().ok())
-                .filter(|common| common.file_name().is_some_and(|n| n == ".git"))
-                .and_then(|common| common.parent().map(Path::to_path_buf))
-                .unwrap_or_else(|| folder.to_path_buf());
-            return Some((
-                folder.to_string_lossy().into_owned(),
-                main.to_string_lossy().into_owned(),
-            ));
-        }
-    }
-    None
+    let checkout = monocode_core::git::Checkout::find(path)?;
+    Some((
+        checkout.root.to_string_lossy().into_owned(),
+        checkout.main_root().to_string_lossy().into_owned(),
+    ))
 }
 
 fn group_files(

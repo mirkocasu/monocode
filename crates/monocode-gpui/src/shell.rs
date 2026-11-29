@@ -5647,9 +5647,10 @@ impl Shell {
                     .get(&self.workspace.project)
                     .and_then(|focus| focus.branch.clone())
                     .or_else(|| {
-                        crate::conversation::git_branch(std::path::Path::new(
+                        monocode_core::git::Checkout::find(std::path::Path::new(
                             &self.workspace.project,
-                        ))
+                        ))?
+                        .branch()
                     });
                 let worktree = MenuAction::new("switch-worktree", "Switch worktree")
                     .icon("folder-tree")

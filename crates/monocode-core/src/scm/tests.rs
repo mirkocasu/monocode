@@ -1,5 +1,5 @@
 use super::*;
-use std::path::PathBuf;
+use std::process::Command;
 
 fn tmp() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
@@ -52,6 +52,14 @@ fn init_git_commit(dir: &Path, files: &[(&str, &str)]) -> bool {
 
 fn init_bare(dir: &Path) -> bool {
     git(dir, &["init", "--bare"])
+}
+
+fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
+    crate::util::git::git(dir).args(args).value()
+}
+
+fn git_run(dir: &Path, args: &[&str]) -> Option<String> {
+    crate::util::git::git(dir).args(args).text()
 }
 
 fn index(dir: &Path) -> DiffIndex {
@@ -885,53 +893,219 @@ fn pr_create_rejects_empty_title() {
     );
 }
 
-fn git_cmd_path(cmd: &Command) -> Vec<PathBuf> {
-    let path = cmd
-        .get_envs()
-        .find(|(key, _)| *key == std::ffi::OsStr::new("PATH"))
-        .and_then(|(_, value)| value)
-        .expect("git should get an explicit PATH");
-    std::env::split_paths(path).collect()
+fn statuses(files: &[ChangedFile]) -> Vec<(String, String)> {
+    files
+        .iter()
+        .map(|file| (file.relative.clone(), file.status.clone()))
+        .collect()
 }
 
 #[test]
-fn read_only_git_cmd_path_adds_fixed_dirs_to_inherited_path() {
-    let path = git_cmd_path(&git_cmd());
-    assert!(path.contains(&PathBuf::from("/opt/homebrew/bin")));
-    assert!(path.contains(&PathBuf::from("/usr/local/bin")));
-    if let Some(inherited) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&inherited) {
-            assert!(path.contains(&dir), "missing inherited {dir:?}");
+fn changes_review_and_commits_read_status_the_same_way() {
+    let dir = tmp();
+    let dir = dir.path();
+    assert!(init_git_commit(
+        dir,
+        &[("keep.txt", "one\n"), ("gone.txt", "bye\n")]
+    ));
+    std::fs::write(dir.join("keep.txt"), "two\n").unwrap();
+    std::fs::remove_file(dir.join("gone.txt")).unwrap();
+    std::fs::write(dir.join("new.txt"), "new\n").unwrap();
+    stage_file(dir, "new.txt").unwrap();
+    std::fs::write(dir.join("intent.txt"), "later\n").unwrap();
+    assert!(git(dir, &["add", "-N", "intent.txt"]));
+    let changes = statuses(&index(dir).files);
+    assert_eq!(
+        changes,
+        [
+            ("gone.txt".to_owned(), "deleted".to_owned()),
+            ("intent.txt".into(), "added".into()),
+            ("keep.txt".into(), "modified".into()),
+            ("new.txt".into(), "added".into()),
+        ]
+    );
+    assert_eq!(statuses(&review_index(dir, None).unwrap().files), changes);
+    stage_all(dir).unwrap();
+    commit(dir, "second", false).unwrap();
+    let head = git_stdout(dir, &["rev-parse", "HEAD"]).unwrap();
+    assert_eq!(statuses(&commit_files(dir, &head).unwrap()), changes);
+}
+
+#[test]
+fn listing_changes_costs_two_git_runs_and_sync_reads_each_base_once() {
+    let (repo, origin) = (tmp(), tmp());
+    let repo = repo.path();
+    assert!(init_git_commit(
+        repo,
+        &[("a.txt", "alpha\n"), ("b.txt", "beta\n")]
+    ));
+    with_origin(repo, origin.path());
+    std::fs::write(repo.join("a.txt"), "changed\n").unwrap();
+    std::fs::write(repo.join("b.txt"), "staged\n").unwrap();
+    stage_file(repo, "b.txt").unwrap();
+    std::fs::write(repo.join("c.txt"), "new\n").unwrap();
+
+    let before = crate::util::run::spawned();
+    let listed = diff_files(repo).unwrap();
+    assert_eq!(crate::util::run::spawned() - before, 2);
+    assert_eq!(listed.files.len(), 3);
+
+    let before = crate::util::run::spawned();
+    let index = index(repo);
+    let used = crate::util::run::spawned() - before;
+    assert!(used <= 8, "{used} git runs");
+    assert_eq!(index.files, listed.files);
+    assert_eq!(index.upstream.as_deref(), Some("origin/main"));
+}
+
+#[test]
+fn discard_all_restores_every_tracked_file_in_one_git_run() {
+    let dir = tmp();
+    let dir = dir.path();
+    let names: Vec<String> = (0..20).map(|n| format!("f{n}.txt")).collect();
+    let files: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "base\n")).collect();
+    assert!(init_git_commit(dir, &files));
+    for name in &names {
+        std::fs::write(dir.join(name), "edited\n").unwrap();
+    }
+    std::fs::write(dir.join("untracked.txt"), "new\n").unwrap();
+    let before = crate::util::run::spawned();
+    discard_all(dir).unwrap();
+    let used = crate::util::run::spawned() - before;
+    assert!(used <= 2, "{used} git runs");
+    for name in &names {
+        assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), "base\n");
+    }
+    assert!(!dir.join("untracked.txt").exists());
+    assert!(index(dir).files.is_empty());
+}
+
+#[test]
+fn discard_takes_file_names_literally() {
+    let dir = tmp();
+    let dir = dir.path();
+    let names = [
+        "app/[id]/page.tsx",
+        "app/i/page.tsx",
+        "app/d/page.tsx",
+        "notes?.md",
+        "notes1.md",
+        ":name",
+        "name",
+        "-x",
+    ];
+    std::fs::create_dir_all(dir.join("app/[id]")).unwrap();
+    std::fs::create_dir_all(dir.join("app/i")).unwrap();
+    std::fs::create_dir_all(dir.join("app/d")).unwrap();
+    let files: Vec<(&str, &str)> = names.iter().map(|name| (*name, "base\n")).collect();
+    assert!(init_git_commit(dir, &files));
+    for name in names {
+        std::fs::write(dir.join(name), "edited\n").unwrap();
+    }
+    for name in ["app/[id]/page.tsx", "notes?.md", ":name", "-x"] {
+        discard_file(dir, name).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), "base\n");
+    }
+    for name in ["app/i/page.tsx", "app/d/page.tsx", "notes1.md", "name"] {
+        assert_eq!(
+            std::fs::read_to_string(dir.join(name)).unwrap(),
+            "edited\n",
+            "{name} was not selected"
+        );
+    }
+}
+
+#[test]
+fn paths_keep_their_spaces_and_arrows() {
+    let dir = tmp();
+    let dir = dir.path();
+    let names = ["notes.md ", " lead.txt", "a => b.txt", "notes.md", "b.txt"];
+    let files: Vec<(&str, &str)> = names.iter().map(|name| (*name, "base\n")).collect();
+    assert!(init_git_commit(dir, &files));
+    for name in ["notes.md ", " lead.txt", "a => b.txt"] {
+        std::fs::write(dir.join(name), "edited\n").unwrap();
+    }
+    assert_eq!(
+        statuses(&index(dir).files),
+        [
+            (" lead.txt".to_owned(), "modified".to_owned()),
+            ("a => b.txt".into(), "modified".into()),
+            ("notes.md ".into(), "modified".into()),
+        ]
+    );
+    stage_file(dir, "a => b.txt").unwrap();
+    stage_file(dir, "notes.md ").unwrap();
+    let staged: Vec<String> = index(dir)
+        .files
+        .into_iter()
+        .filter(|file| file.staged)
+        .map(|file| file.relative)
+        .collect();
+    assert_eq!(staged, ["a => b.txt", "notes.md "]);
+    let diff = file_diff(dir, " lead.txt", false).unwrap();
+    assert_eq!(
+        (diff.original.as_str(), diff.current.as_str()),
+        ("base\n", "edited\n")
+    );
+}
+
+#[test]
+fn a_staged_rename_counts_as_the_deletion_and_addition_it_lists() {
+    let dir = tmp();
+    let dir = dir.path();
+    assert!(init_git_commit(dir, &[("old.txt", "one\ntwo\nthree\n")]));
+    assert!(git(dir, &["mv", "old.txt", "new.txt"]));
+    let listed: Vec<_> = index(dir)
+        .files
+        .into_iter()
+        .map(|file| (file.relative, file.status, file.additions, file.deletions))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("new.txt".to_owned(), "added".to_owned(), 3, 0),
+            ("old.txt".into(), "deleted".into(), 0, 3),
+        ]
+    );
+    assert_eq!(
+        diff_stats(dir).unwrap(),
+        DiffStats {
+            files: 2,
+            additions: 3,
+            deletions: 3,
         }
-    }
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn untracked_line_counts_are_read_once_per_file_version() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tmp();
+    let dir = dir.path();
+    assert!(init_git(dir, "main"));
+    let notes = dir.join("notes.txt");
+    std::fs::write(&notes, "a\nb\n").unwrap();
+    assert_eq!(file(dir, "notes.txt").additions, 2);
+    std::fs::set_permissions(&notes, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unread = file(dir, "notes.txt").additions;
+    std::fs::set_permissions(&notes, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(unread, 2, "counted without reading the file again");
+    std::fs::write(&notes, "a\nb\nc\n").unwrap();
+    assert_eq!(file(dir, "notes.txt").additions, 3);
 }
 
 #[test]
-fn local_git_never_resolves_login_shell_path() {
-    for action in ["status", "diff", "add", "restore", "cat-file"] {
-        let cmd = git_cmd_for_args_with_path(&[action], || {
-            panic!("local git must not resolve the login-shell PATH")
-        });
-        assert!(git_cmd_path(&cmd).contains(&PathBuf::from("/opt/homebrew/bin")));
-    }
-}
-
-#[test]
-fn git_actions_that_need_helpers_use_login_shell_path() {
-    for args in [
-        &["commit"][..],
-        &["push"],
-        &["pull"],
-        &["fetch"],
-        &["clone"],
-        &["--literal-pathspecs", "commit"],
-    ] {
-        let cmd = git_cmd_for_args_with_path(args, || "gui-git-path".into());
-        assert!(cmd.get_envs().any(|(key, value)| {
-            key == std::ffi::OsStr::new("PATH")
-                && value == Some(std::ffi::OsStr::new("gui-git-path"))
-        }));
-    }
+fn one_listing_reads_a_bounded_amount_of_untracked_text() {
+    let dir = tmp();
+    let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+    std::fs::write(&a, "1234\n6789\n").unwrap();
+    std::fs::write(&b, "1234\n6789\n").unwrap();
+    let mut listing = LineCounter { budget: 15 };
+    assert_eq!(listing.count(&a), 2);
+    assert_eq!(listing.count(&b), 0, "past this listing's budget");
+    assert_eq!(LineCounter { budget: 15 }.count(&b), 2);
+    assert_eq!(LineCounter { budget: 0 }.count(&a), 2, "already counted");
 }
 
 #[test]
