@@ -12,9 +12,10 @@ use gpui::{
     ImageFormat, ImageSource, KeyBinding, ObjectFit, PromptLevel, RenderImage, Role, SharedString,
     Subscription, Task, Window, actions, div, img, prelude::*, px, rgb,
 };
-use monocode_core::files::document::{self, Document, TextDocument};
+use monocode_core::files::document::{self, Document, LineEnding, TextDocument};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
+pub(crate) mod analysis;
 mod chrome;
 mod diff;
 mod media;
@@ -23,6 +24,7 @@ mod media;
 mod parity_tests;
 mod search;
 mod selection;
+mod syntax;
 
 actions!(
     file_editor,
@@ -132,11 +134,11 @@ pub(crate) struct FileEditor {
     cwd: String,
     git_original: Option<String>,
     git_staged: bool,
-    git_line_ending: &'static str,
+    git_line_ending: LineEnding,
     git_task: Option<Task<()>>,
     analysis: Option<Task<()>>,
     /// The Tree-sitter parser and last tree, reused by each incremental pass.
-    syntax: Arc<std::sync::Mutex<Option<crate::editor_syntax::Session>>>,
+    syntax: Arc<std::sync::Mutex<Option<crate::file_editor::syntax::Session>>>,
     focus: FocusHandle,
     pub input: Entity<Input>,
     selection: selection::Selection,
@@ -149,7 +151,7 @@ pub(crate) struct FileEditor {
     regex: bool,
     search_invalid: bool,
     search_task: Option<Task<()>>,
-    matches: Vec<crate::editor_analysis::SearchMatch>,
+    matches: Vec<crate::file_editor::analysis::SearchMatch>,
     autosave: Option<Task<()>>,
     formatting: Option<Task<()>>,
     pub show_diff: bool,
@@ -277,7 +279,7 @@ impl FileEditor {
             git,
             git_original: None,
             git_staged: false,
-            git_line_ending: "\n",
+            git_line_ending: LineEnding::Lf,
             git_task: None,
             analysis: None,
             syntax: Default::default(),
@@ -643,24 +645,12 @@ impl FileEditor {
                 .find(|f| f.relative == relative)
                 .is_some_and(|f| f.staged && !f.unstaged);
             let diff = monocode_core::scm::file_diff(&cwd, &relative, staged).ok()?;
-            (!diff.binary && !diff.too_large).then(|| {
-                (
-                    diff.original.replace("\r\n", "\n").replace('\r', "\n"),
-                    staged,
-                    if diff.original.contains("\r\n") {
-                        "\r\n"
-                    } else if diff.original.contains('\r') {
-                        "\r"
-                    } else {
-                        "\n"
-                    },
-                )
-            })
+            (!diff.binary && !diff.too_large).then(|| (LineEnding::split(&diff.original), staged))
         });
         self.git_task = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                let original = result.map(|(original, staged, line_ending)| {
+                let original = result.map(|((original, line_ending), staged)| {
                     this.git_staged = staged;
                     this.git_line_ending = line_ending;
                     original
@@ -676,7 +666,7 @@ impl FileEditor {
         let text = self.input.read(cx).content.clone();
         let original = self.git_original.clone();
         let path = self.path.clone();
-        let syntax = crate::editor_syntax::supports(&path).then(|| self.syntax.clone());
+        let syntax = crate::file_editor::syntax::supports(&path).then(|| self.syntax.clone());
         self.analysis = Some(cx.spawn(async move |this, cx| {
             // An incremental parse costs about a frame, so native analysis
             // runs per edit. The QuickJS fallback reparses everything, so it
@@ -690,10 +680,13 @@ impl FileEditor {
             let base = original.clone();
             let work = cx.background_executor().spawn(async move {
                 match syntax {
-                    Some(syntax) => {
-                        crate::editor_syntax::analyze(&syntax, &path, &source, base.as_deref())
-                    }
-                    None => crate::editor_analysis::analyze(&path, &source, base.as_deref()),
+                    Some(syntax) => crate::file_editor::syntax::analyze(
+                        &syntax,
+                        &path,
+                        &source,
+                        base.as_deref(),
+                    ),
+                    None => crate::file_editor::analysis::analyze(&path, &source, base.as_deref()),
                 }
             });
             let result = work.await;
@@ -755,7 +748,7 @@ impl FileEditor {
             let text = source.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { crate::editor_analysis::format(&path, &text, at) })
+                .spawn(async move { crate::file_editor::analysis::format(&path, &text, at) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.input.read(cx).content == source
@@ -787,7 +780,7 @@ impl FileEditor {
                 let text = source.clone();
                 let result = cx
                     .background_executor()
-                    .spawn(async move { crate::editor_analysis::format(&path, &text, at) })
+                    .spawn(async move { crate::file_editor::analysis::format(&path, &text, at) })
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     if this.input.read(cx).content == source
@@ -953,7 +946,14 @@ impl FileEditor {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    crate::editor_analysis::search(&text, &query, &replacement, case, word, regex)
+                    crate::file_editor::analysis::search(
+                        &text,
+                        &query,
+                        &replacement,
+                        case,
+                        word,
+                        regex,
+                    )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {

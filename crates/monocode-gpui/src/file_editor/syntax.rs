@@ -2,7 +2,7 @@
 //! errors and the git gutter, in the `Analysis` shape the editor renders. A
 //! session keeps its last tree, so an edit reparses and re-highlights only the
 //! lines it touched. Languages without a grammar here use the QuickJS path.
-use crate::editor_analysis::{Analysis, Change, Diagnostic, Edit, Fold, Token};
+use crate::file_editor::analysis::{Analysis, Change, Diagnostic, Edit, Fold, Token};
 use gpui::SharedString;
 use std::{
     collections::HashMap,

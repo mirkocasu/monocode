@@ -157,7 +157,7 @@ impl Notes {
     fn highlight_source(&self, cx: &mut Context<Self>) {
         let text = self.body.read(cx).content.clone();
         let mut at = 0;
-        let mut analysis = crate::editor_analysis::Analysis::default();
+        let mut analysis = crate::file_editor::analysis::Analysis::default();
         for line in text.split_inclusive('\n') {
             let start = at;
             at += line.len();
@@ -167,7 +167,7 @@ impl Notes {
                 && (1..=6).contains(&count)
                 && trimmed[count..].starts_with(char::is_whitespace)
             {
-                analysis.tokens.push(crate::editor_analysis::Token {
+                analysis.tokens.push(crate::file_editor::analysis::Token {
                     from: start,
                     to: at - usize::from(line.ends_with('\n')),
                     kind: "var(--color-markdown-heading)".into(),

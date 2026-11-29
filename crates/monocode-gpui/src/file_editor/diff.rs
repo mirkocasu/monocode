@@ -99,15 +99,9 @@ impl FileEditor {
         let at = change.from;
         let cursor = at;
         let line_ending = if original.is_empty() {
-            self.document.as_ref().map_or("\n", |d| {
-                if d.crlf {
-                    "\r\n"
-                } else if d.cr {
-                    "\r"
-                } else {
-                    "\n"
-                }
-            })
+            self.document
+                .as_ref()
+                .map_or(LineEnding::Lf, |d| d.line_ending)
         } else {
             self.git_line_ending
         };
@@ -123,16 +117,16 @@ impl FileEditor {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    crate::editor_analysis::chunk_action(&original, &text, at, selection, stage)
+                    crate::file_editor::analysis::chunk_action(
+                        &original, &text, at, selection, stage,
+                    )
                 })
                 .await;
             let Ok(Some(mut text)) = result else {
                 return;
             };
             if stage {
-                if line_ending != "\n" {
-                    text = text.replace('\n', line_ending);
-                }
+                text = line_ending.apply(&text);
                 let result = cx
                     .background_executor()
                     .spawn(async move {
