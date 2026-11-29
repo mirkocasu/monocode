@@ -1,6 +1,7 @@
 //! ProjectSearch.tsx: content search inside the Explorer, scoped to its checkout.
 use crate::{
     file_icons::file_type_icon,
+    git_status::checkout,
     input::{self, Input},
     right_panel::{RED_400, spinner, stroke, tabular},
     theme::*,
@@ -36,6 +37,8 @@ pub(crate) enum SearchEvent {
 }
 
 struct Match {
+    /// The match's place in the whole result, unique across groups.
+    id: usize,
     source: SearchMatch,
     highlight: Option<Range<usize>>,
 }
@@ -177,7 +180,7 @@ impl ProjectSearch {
         self.error = None;
         self.truncated = false;
         let options = self.options(cx);
-        if options.query.is_empty() || self.cwd.is_empty() || self.cwd == "~" {
+        if options.query.is_empty() || checkout(&self.cwd).is_none() {
             self.groups.clear();
             self.count = 0;
             self.scroll.set_offset(point(px(0.), px(0.)));
@@ -209,7 +212,7 @@ impl ProjectSearch {
             let mut groups: Vec<Group> = Vec::new();
             let mut by_path = HashMap::new();
             let count = result.matches.len();
-            for (source, highlight) in result.matches.into_iter().zip(ranges) {
+            for (id, (source, highlight)) in result.matches.into_iter().zip(ranges).enumerate() {
                 let index = *by_path.entry(source.path.clone()).or_insert_with(|| {
                     let index = groups.len();
                     groups.push(Group {
@@ -224,7 +227,11 @@ impl ProjectSearch {
                     });
                     index
                 });
-                groups[index].matches.push(Match { source, highlight });
+                groups[index].matches.push(Match {
+                    id,
+                    source,
+                    highlight,
+                });
             }
             Ok::<_, String>((groups, count, result.truncated))
         });
@@ -311,7 +318,7 @@ impl ProjectSearch {
 
 impl Render for ProjectSearch {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.cwd.is_empty() || self.cwd == "~" {
+        if checkout(&self.cwd).is_none() {
             return div()
                 .px_3()
                 .py_2()
@@ -400,7 +407,7 @@ impl Render for ProjectSearch {
                                 )
                             }));
                         div()
-                            .id(("project-search-match", group_index * 501 + index))
+                            .id(("project-search-match", matched.id))
                             .role(Role::Button)
                             .aria_label(format!(
                                 "{}:{} {}",

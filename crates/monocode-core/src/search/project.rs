@@ -58,9 +58,7 @@ pub fn preview_ranges(
     matches
         .iter()
         .map(|m| {
-            matcher
-                .as_ref()?
-                .find(m.preview.trim_end())
+            first_match(m.preview.trim_end(), matcher.as_ref()?, options.whole_word)
                 .map(|found| found.range())
         })
         .collect()
@@ -318,11 +316,17 @@ fn find_on_line(line: &str, needle: &str, options: &SearchOptions) -> Option<u32
 }
 
 fn find_with_matcher(line: &str, matcher: &regex::Regex, whole_word: bool) -> Option<u32> {
-    let result = matcher
+    first_match(line, matcher, whole_word).map(|m| (line[..m.start()].chars().count() + 1) as u32)
+}
+
+fn first_match<'a>(
+    line: &'a str,
+    matcher: &regex::Regex,
+    whole_word: bool,
+) -> Option<regex::Match<'a>> {
+    matcher
         .find_iter(line)
         .find(|m| !whole_word || is_word_boundary(line, m.start(), m.len()))
-        .map(|m| (line[..m.start()].chars().count() + 1) as u32);
-    result
 }
 
 fn is_word_boundary(line: &str, start: usize, len: usize) -> bool {
@@ -476,6 +480,23 @@ mod tests {
             .unwrap()
             .matches
             .is_empty());
+    }
+    #[test]
+    fn whole_word_highlight_skips_occurrences_inside_words() {
+        let found = SearchMatch {
+            path: String::new(),
+            relative: String::new(),
+            line: 1,
+            column: 10,
+            preview: "foobar = foo\n".into(),
+        };
+        let mut opts = options("foo");
+        assert_eq!(
+            preview_ranges(std::slice::from_ref(&found), &opts),
+            vec![Some(0..3)]
+        );
+        opts.whole_word = true;
+        assert_eq!(preview_ranges(&[found], &opts), vec![Some(9..12)]);
     }
     #[test]
     fn whole_word_unicode_does_not_slice_inside_utf8() {
