@@ -455,7 +455,7 @@ impl Shell {
     }
 
     fn classic_workspace_tabs(&self, cx: &Context<Self>) -> AnyElement {
-        let stats = self.git.read(cx).stats.as_ref();
+        let stats = self.git.read(cx).stats();
         let (additions, deletions) =
             stats.map_or((0, 0), |s| (s.additions.max(0), s.deletions.max(0)));
         let changes = additions > 0 || deletions > 0;
@@ -1068,11 +1068,9 @@ mod tests {
                 .update(visual, |shell, _, cx| {
                     shell.workspace.sidebar_width = width;
                     shell.git.update(cx, |git, cx| {
-                        git.stats = Some(monocode_core::scm::DiffStats {
-                            files: 1,
-                            additions,
-                            deletions,
-                        });
+                        git.index = Some(crate::git_status::tests::index_with(
+                            1, additions, deletions,
+                        ));
                         cx.notify();
                     });
                     shell.notify_sidebar(cx);
