@@ -3,6 +3,7 @@ use crate::{
     project_background::ProjectBackground,
     project_settings::{AppearanceControls, BackgroundDialog, Event, project_icon},
     project_theme::ThemeDialog,
+    settings::SliderKind,
 };
 use monocode_core::project_appearance::ProjectAppearance;
 
@@ -256,8 +257,11 @@ impl Shell {
                 } else {
                     Scope::All
                 },
-                empty_opacity: p.chat_background_empty.clamp(5, 65) as f32 / 100.,
-                session_opacity: p.chat_background_session.clamp(5, 65) as f32 / 100.,
+                empty_opacity: SliderKind::BackgroundEmpty.clamp(p.chat_background_empty) as f32
+                    / 100.,
+                session_opacity: SliderKind::BackgroundSession.clamp(p.chat_background_session)
+                    as f32
+                    / 100.,
             });
         }
         let classic = self.workspace.boxy_layout();
