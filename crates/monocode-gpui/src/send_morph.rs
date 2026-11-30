@@ -134,7 +134,7 @@ impl Morph {
             width,
             open: ((width - SQUARE) / span).clamp(0., 1.),
             roll,
-            moving: grow < 1. || roll.is_some(),
+            moving: (grow < 1. && from != goal) || roll.is_some(),
         }
     }
 }
@@ -372,4 +372,39 @@ pub(crate) fn button(
             )
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SEND: Face = Face {
+        label: "Send",
+        glyph: "send",
+        stop: false,
+        expanded: false,
+    };
+
+    #[test]
+    fn only_a_change_of_size_or_action_asks_for_more_frames() {
+        let grown = Face {
+            expanded: true,
+            ..SEND
+        };
+        let mut morph = Morph::default();
+        assert!(!morph.frame(SEND, 60., true).moving, "first render");
+        assert!(!morph.frame(SEND, 60., true).moving, "same face");
+        assert!(morph.frame(grown, 60., true).moving, "growing into a pill");
+        let queue = Face {
+            label: "Queue",
+            ..grown
+        };
+        let mut morph = Morph::default();
+        morph.frame(grown, 60., false);
+        assert!(morph.frame(queue, 60., true).moving, "rolling to Queue");
+        assert!(
+            !Morph::default().frame(grown, 60., false).moving,
+            "reduced motion"
+        );
+    }
 }
