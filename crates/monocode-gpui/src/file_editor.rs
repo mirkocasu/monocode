@@ -170,6 +170,8 @@ pub(crate) struct FileEditor {
     regex: bool,
     search_problem: Option<search::Problem>,
     search_task: Option<Task<()>>,
+    #[cfg(test)]
+    searches: usize,
     matches: Vec<crate::file_editor::analysis::SearchMatch>,
     autosave: Option<Task<()>>,
     /// An autosave came due during IME composition or a save.
@@ -323,6 +325,8 @@ impl FileEditor {
             regex: false,
             search_problem: None,
             search_task: None,
+            #[cfg(test)]
+            searches: 0,
             autosave: None,
             autosave_waiting: false,
             formatting: None,
@@ -943,21 +947,24 @@ impl FileEditor {
         }
         self.preview = false;
         if !self.search_open {
+            self.search_open = true;
             let input = self.input.read(cx);
             let selected = input.content[input.selection_range()].to_owned();
             if !selected.is_empty() && !selected.contains('\n') {
                 self.search.update(cx, |i, cx| i.set_text(selected, cx));
+            } else if !self.search.read(cx).content.is_empty() {
+                // Closing Find dropped the matches of the query still in it.
+                self.find_matches(cx);
             }
-        }
-        let reopened = !self.search_open;
-        self.search_open = true;
-        if reopened {
-            self.find_matches(cx);
         }
         window.focus(&self.search.focus_handle(cx), cx);
         cx.notify();
     }
     fn find_matches(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.searches += 1;
+        }
         let source = self.input.read(cx).content.clone();
         let query = self.search.read(cx).content.clone();
         let replacement = self.replacement.read(cx).content.clone();
@@ -1149,7 +1156,7 @@ impl gpui::Render for FileEditor {
                     .text_size(px(12.))
                     .text_color(content(0.5))
                     .child(message)
-                    .when(!self.loading, |d| {
+                    .when(!(self.loading && matches!(self.body, Body::Opening)), |d| {
                         d.when(local, |d| {
                             d.child(
                                 file_actions::button("open-file-externally", "Open externally")

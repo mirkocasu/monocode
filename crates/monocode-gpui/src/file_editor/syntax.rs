@@ -14,7 +14,6 @@ use streaming_iterator::StreamingIterator;
 use tree_sitter::{InputEdit, Language, Node, Parser, Point, Query, QueryCursor, Tree};
 use tree_sitter_language::LanguageFn;
 
-/// Mirrors editorLint.ts: past this a file is a viewer, not linted.
 /// One bad character can strand the rest of the file behind follow-on errors.
 const MAX_DIAGNOSTICS: usize = 50;
 const MAX_TOKEN_CHARS: usize = 24;

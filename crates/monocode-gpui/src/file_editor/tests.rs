@@ -376,3 +376,67 @@ fn a_long_hidden_tab_lets_go_of_its_parse(cx: &mut TestAppContext) {
     assert!(!parsed(cx));
     std::fs::remove_file(path).unwrap();
 }
+
+#[gpui::test]
+fn a_poll_of_an_unreadable_file_leaves_its_actions_up(cx: &mut TestAppContext) {
+    let path = std::env::temp_dir().join(format!("monocode-unreadable-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let window = open(cx, &path);
+    let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("retry-file").is_some());
+    // A frame drawn while the poll reads; the read fails the same way, which
+    // draws nothing new.
+    window
+        .update(cx, |e, _, cx| {
+            e.load(false, cx);
+            cx.notify();
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("retry-file").is_some());
+}
+
+#[gpui::test]
+fn find_searches_once_as_it_opens_and_only_for_a_query(cx: &mut TestAppContext) {
+    let path = std::env::temp_dir().join(format!("monocode-find-once-{}.txt", std::process::id()));
+    std::fs::write(&path, "alpha beta alpha\n").unwrap();
+    let window = open(cx, &path);
+    cx.run_until_parked();
+    let searches = |cx: &mut TestAppContext| window.update(cx, |e, _, _| e.searches).unwrap();
+    window
+        .update(cx, |e, w, cx| {
+            e.input.update(cx, |i, cx| i.select_range(0..5, cx));
+            e.open_search(w, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(searches(cx), 1, "the selection becomes the query once");
+    window
+        .update(cx, |e, w, cx| {
+            assert_eq!(e.matches.len(), 2);
+            e.dismiss_search(w, cx);
+            e.input.update(cx, |i, cx| i.select_range(0..0, cx));
+            e.open_search(w, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(searches(cx), 2, "the kept query is searched again");
+    window
+        .update(cx, |e, _, cx| {
+            assert_eq!(e.matches.len(), 2);
+            e.search.update(cx, |i, cx| i.set_text(String::new(), cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |e, w, cx| {
+            e.dismiss_search(w, cx);
+            e.input.update(cx, |i, cx| i.select_range(0..0, cx));
+            e.open_search(w, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(searches(cx), 3, "an empty query is not searched on opening");
+    std::fs::remove_file(path).unwrap();
+}

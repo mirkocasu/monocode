@@ -31,6 +31,11 @@ pub(crate) const FILE_HEADER: f32 = 40.;
 const LINE: f32 = 20.;
 const HUNK: f32 = 28.;
 const NOTICE: f32 = 44.;
+/// How far past the viewport the list draws rows.
+const OVERDRAW: f32 = 600.;
+/// Drawn lines stay cached this many rows around the viewport, more than the
+/// list draws, so hovering never lays one out again.
+const KEEP_DRAWN_ROWS: usize = 2 * (OVERDRAW / LINE) as usize;
 /// `--code-font-size`.
 const CODE_SIZE: f32 = 12.5;
 
@@ -331,7 +336,8 @@ pub(crate) struct DiffView {
     comment: Option<Comment>,
     action_slots: HashMap<usize, AnchorSlot>,
     /// Each drawn line's tab-expanded text and colours, kept until the rows
-    /// or their highlights change: a hover re-renders every visible row.
+    /// or their highlights change or it scrolls far away: a hover re-renders
+    /// every visible row.
     lines: HashMap<usize, DrawnLine>,
     focus: FocusHandle,
 }
@@ -344,7 +350,7 @@ impl Focusable for DiffView {
 
 impl DiffView {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
-        let list = ListState::new(0, ListAlignment::Top, px(600.));
+        let list = ListState::new(0, ListAlignment::Top, px(OVERDRAW));
         let weak = cx.weak_entity();
         list.set_scroll_handler(move |_, _, cx| {
             let _ = weak.update(cx, |this, cx| {
@@ -1513,6 +1519,8 @@ impl Render for DiffView {
         let end = self
             .offsets
             .partition_point(|o| *o <= self.offsets.get(top).copied().unwrap_or(0.) + height);
+        let near = top.saturating_sub(KEEP_DRAWN_ROWS)..end + KEEP_DRAWN_ROWS;
+        self.lines.retain(|ix, _| near.contains(ix));
         let mut visible: Vec<usize> = self.rows[top.min(self.rows.len())..end.min(self.rows.len())]
             .iter()
             .filter(|r| matches!(r.kind, RowKind::Line { .. }))
@@ -1950,6 +1958,40 @@ mod tests {
             .update(cx, |view, _, cx| {
                 view.set_files(vec![file("b.rs", "x\n", "y\n")], cx);
                 assert!(view.lines.is_empty() && view.action_slots.is_empty());
+            })
+            .unwrap();
+    }
+    #[gpui::test]
+    fn lines_scrolled_far_away_give_back_their_drawn_copies(cx: &mut gpui::TestAppContext) {
+        let original: String = (0..2000).map(|i| format!("a{i}\n")).collect();
+        let current: String = (0..2000).map(|i| format!("b{i}\n")).collect();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| cx.new(DiffView::new))
+                .unwrap()
+        });
+        let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.set_files(vec![file("a.rs", &original, &current)], cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.lines.keys().any(|&ix| ix < 100));
+                view.list.scroll_to(ListOffset {
+                    item_ix: 3000,
+                    offset_in_item: px(0.),
+                });
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(view.lines.contains_key(&3000));
+                assert!(!view.lines.keys().any(|&ix| ix < 100));
+                assert!(view.lines.len() < 4 * KEEP_DRAWN_ROWS);
             })
             .unwrap();
     }
