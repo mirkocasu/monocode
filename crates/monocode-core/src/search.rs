@@ -240,15 +240,27 @@ pub fn filenames(files: &[ProjectFile], query: &str, recent: &[String]) -> Vec<H
     hits.truncate(40);
     hits
 }
-pub fn literal_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
-    if query.is_empty() {
-        return vec![];
+/// A case-insensitive literal query, compiled once for many texts.
+pub struct LiteralMatcher(Option<regex::Regex>);
+impl LiteralMatcher {
+    pub fn new(query: &str) -> Self {
+        Self(if query.is_empty() {
+            None
+        } else {
+            regex::RegexBuilder::new(&regex::escape(query))
+                .case_insensitive(true)
+                .build()
+                .ok()
+        })
     }
-    regex::RegexBuilder::new(&regex::escape(query))
-        .case_insensitive(true)
-        .build()
-        .map(|r| r.find_iter(text).map(|m| m.range()).collect())
-        .unwrap_or_default()
+    pub fn ranges(&self, text: &str) -> Vec<Range<usize>> {
+        self.0.as_ref().map_or_else(Vec::new, |regex| {
+            regex.find_iter(text).map(|m| m.range()).collect()
+        })
+    }
+}
+pub fn literal_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
+    LiteralMatcher::new(query).ranges(text)
 }
 pub fn snippet(text: &str, query: &str) -> String {
     let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");

@@ -4458,6 +4458,7 @@ impl TranscriptView {
         fence: Arc<Fence>,
         lines: std::ops::Range<usize>,
         ix: usize,
+        prepared: Option<&markdown::PreparedRow>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         self.highlight(&fence, cx);
@@ -4467,13 +4468,23 @@ impl TranscriptView {
         let code = fence.code.clone();
         let copied = self.copied == Some(key);
         let file_link = fence.path.as_ref().map(|raw| {
-            let (path, location) = crate::file_editor::file_location(
+            markdown::file_target(
                 raw,
                 self.file_link_base.as_deref().unwrap_or(""),
-            );
-            let (line, column) = location.unwrap_or((fence.start_line, 1));
-            format!("{path}:{line}:{column}")
+                Some(fence.start_line),
+            )
         });
+        let row_key = self.rows[ix].key;
+        let message = &self.messages[self.rows[ix].message];
+        let (message_start, assistant) = (message.start, message.role == "assistant");
+        let selection = self
+            .text_selection(row_key, message_start, assistant, cx)
+            .map(|selection| {
+                selection.with_text(prepared.map_or_else(
+                    || markdown::code_text(&fence, lines.clone()).into(),
+                    |prepared| prepared.selection.clone(),
+                ))
+            });
         div()
             .relative()
             .w_full()
@@ -4589,26 +4600,21 @@ impl TranscriptView {
                 div()
                     .id(("code-scroll", ix))
                     .overflow_x_scroll()
+                    .when_some(prepared.and_then(|p| p.scroll.as_ref()), |d, scroll| {
+                        d.track_scroll(scroll)
+                    })
                     .w_full()
                     .py(px(10.))
                     .pr_2()
                     .when(first && !fence.label.is_empty(), |d| {
                         d.border_t_1().border_color(content(0.1))
                     })
-                    .child(markdown::code_lines_selected(
+                    .child(markdown::code_lines(
                         &fence,
                         lines,
                         self.highlights.get(&key).and_then(|v| v.as_deref()),
-                        self.search_match.as_ref().map_or("", |(_, q)| q.as_str()),
-                        self.search_match
-                            .as_ref()
-                            .is_some_and(|(start, _)| *start == self.rows[ix].key.0),
-                        self.text_selection(
-                            self.rows[ix].key,
-                            self.messages[self.rows[ix].message].start,
-                            self.messages[self.rows[ix].message].role == "assistant",
-                            cx,
-                        ),
+                        self.markdown_cache.search_for(row_key.0),
+                        selection,
                     )),
             )
             .into_any_element()
@@ -5186,11 +5192,11 @@ impl TranscriptView {
                 let prepared = self.markdown_cache.get(row.key, md);
                 let md = &prepared.row;
                 let body = if let Part::Code { fence, lines } = &md.part {
-                    self.code(fence.clone(), lines.clone(), ix, cx)
+                    self.code(fence.clone(), lines.clone(), ix, Some(&prepared), cx)
                 } else if let Part::Visual { id, caption } = &md.part {
                     self.placed_visual(id, caption, cx)
                 } else {
-                    markdown::body_selected(
+                    markdown::body(
                         md,
                         format!("md-{ix}").into(),
                         if reasoning {
@@ -5201,7 +5207,6 @@ impl TranscriptView {
                             markdown::Tone::Normal
                         },
                         self.reveals.get(&message_start).map(|r| &r.fades),
-                        self.frame_now,
                         if reasoning {
                             None
                         } else {
@@ -5363,12 +5368,7 @@ impl TranscriptView {
                                             .with_highlights(markdown::mark_styles(
                                                 &text,
                                                 vec![],
-                                                self.search_match
-                                                    .as_ref()
-                                                    .map_or("", |(_, q)| q.as_str()),
-                                                self.search_match.as_ref().is_some_and(
-                                                    |(start, _)| *start == message_start,
-                                                ),
+                                                self.markdown_cache.search_for(message_start),
                                             ));
                                         let layout = styled.layout().clone();
                                         let child = styled.into_any_element();
@@ -7715,5 +7715,52 @@ mod scroll_tests {
                 assert!(!view.show_jump && view.list.is_following_tail());
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_parts_of_one_code_fence_scroll_sideways_together(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(800.), px(1400.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| TranscriptView::new()),
+            )
+            .unwrap()
+        });
+        let line = format!("let wide = \"{}\";\n", "w".repeat(300));
+        let answer = format!("```rust\n{}```", line.repeat(30));
+        window
+            .update(cx, |view, _, cx| {
+                view.patch(0, vec![row("user", "Show"), row("assistant", &answer)], cx);
+                settle(view, cx);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        display_frames(visual);
+        let x = |visual: &mut gpui::VisualTestContext, line: &'static str| {
+            visual.debug_bounds(line).unwrap().origin.x
+        };
+        let (first, second) = (x(visual, "code-line-0"), x(visual, "code-line-24"));
+        let target = visual.debug_bounds("code-line-0").unwrap().origin + point(px(100.), px(10.));
+        visual.simulate_event(gpui::ScrollWheelEvent {
+            position: target,
+            delta: gpui::ScrollDelta::Pixels(point(px(-120.), px(0.))),
+            ..Default::default()
+        });
+        display_frames(visual);
+        assert!(
+            x(visual, "code-line-0") < first,
+            "the wheel scrolls the first part"
+        );
+        assert_eq!(
+            x(visual, "code-line-24") - second,
+            x(visual, "code-line-0") - first
+        );
     }
 }

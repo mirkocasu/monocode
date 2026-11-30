@@ -37,11 +37,11 @@ fn activate_link(event: &ClickEvent, selection: Option<&TextSelection>) -> bool 
         && !event.modifiers().shift
         && !selection.is_some_and(TextSelection::has_selection)
 }
+use monocode_core::search::LiteralMatcher;
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     sync::Arc,
-    time::Instant,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -78,6 +78,8 @@ pub(crate) struct Fence {
     pub start_line: usize,
     pub numbered: bool,
     pub lines: Vec<Range<usize>>,
+    /// The widest line, in chars: every chunk of the fence is this wide.
+    pub longest: usize,
     pub key: u64,
 }
 impl Fence {
@@ -111,9 +113,12 @@ impl Fence {
             {
                 label = value.trim_matches(['\'', '"']).to_owned();
                 path = Some(label.clone());
-            } else if word.contains('/') || word.contains('.') {
-                label = word.trim_matches(['\'', '"']).to_owned();
-                path = Some(label.clone());
+            } else {
+                let word = word.trim_matches(['\'', '"']);
+                if names_a_file(word) {
+                    label = word.to_owned();
+                    path = Some(label.clone());
+                }
             }
         }
         if matches!(language.as_str(), "" | "text" | "plaintext" | "txt") {
@@ -132,6 +137,11 @@ impl Fence {
         if lines.is_empty() {
             lines.push(0..0);
         }
+        let longest = lines
+            .iter()
+            .map(|line| code[line.clone()].chars().count())
+            .max()
+            .unwrap_or(0);
         Self {
             code: code.to_owned().into(),
             language,
@@ -140,6 +150,7 @@ impl Fence {
             start_line,
             numbered: !info.contains("noLineNumbers"),
             lines,
+            longest,
             key: hash.finish(),
         }
     }
@@ -164,6 +175,8 @@ pub(crate) enum Part {
         align: Vec<TableAlign>,
         header: bool,
         last: bool,
+        /// This part's index among the table's parts.
+        chunk: usize,
     },
     Rule,
     Math(String),
@@ -277,6 +290,7 @@ fn flatten(
                         align: align.clone(),
                         header: ix == 0,
                         last: (ix + 1) * PART_LINES >= all.len(),
+                        chunk: ix,
                     },
                     if ix == 0 { 16. } else { 0. },
                 );
@@ -376,25 +390,27 @@ pub(crate) fn word_count(row: &MarkdownRow) -> usize {
     }
 }
 #[allow(clippy::too_many_arguments)]
-fn inline_selected(
+fn inline(
     runs: &[InlineRun],
     id: SharedString,
     tone: Tone,
     fade: Option<&crate::reveal::WordFades>,
-    now: Instant,
     word_base: usize,
     font_size: f32,
+    heading: bool,
     selection: Option<TextSelection>,
     prepared: Option<&cache::PreparedInline>,
 ) -> AnyElement {
     if runs.iter().any(|r| r.style.code) {
-        return rich_inline(runs, id, tone, fade, now, word_base, font_size, selection);
+        return rich_inline(
+            runs, id, tone, fade, word_base, font_size, heading, selection,
+        );
     }
     let uncached;
     let prepared = if let Some(prepared) = prepared {
         prepared
     } else {
-        uncached = cache::PreparedInline::new(runs, false);
+        uncached = cache::PreparedInline::new(runs, heading);
         &uncached
     };
     let mut highlights = Vec::new();
@@ -495,15 +511,36 @@ fn rich_inline(
     id: SharedString,
     tone: Tone,
     fade: Option<&crate::reveal::WordFades>,
-    _now: Instant,
     mut word: usize,
     font_size: f32,
+    heading: bool,
     selection: Option<TextSelection>,
 ) -> AnyElement {
     let mut children = Vec::new();
     let mut offset = 0;
     for (run_ix, run) in runs.iter().enumerate() {
         let style = &run.style;
+        if let Some(task) = &style.task {
+            let glyph = task_glyph(task);
+            let styled = StyledText::new(glyph);
+            let layout = styled.layout().clone();
+            let child = styled.into_any_element();
+            let child = match &selection {
+                Some(selection) => selection.offset(offset).wrap(glyph.into(), layout, child),
+                None => child,
+            };
+            children.push(
+                div()
+                    .debug_selector(|| "markdown-task".into())
+                    .text_size(px(font_size))
+                    .line_height(px(24.))
+                    .text_color(content(tone.prose()))
+                    .child(child)
+                    .into_any_element(),
+            );
+            children.push(div().w(px(font_size * 0.25)).h(px(1.)).into_any_element());
+            offset += glyph.len() + 1;
+        }
         if style.code {
             let text = run.text.clone();
             let file = is_file_chip(&text);
@@ -574,9 +611,10 @@ fn rich_inline(
                     word += 1;
                     value
                 };
+                let bold = style.bold || heading;
                 let color = if style.link.is_some() {
                     accent_color()
-                } else if style.bold || style.italic {
+                } else if bold || style.italic {
                     content(tone.strong())
                 } else {
                     content(tone.prose())
@@ -588,7 +626,7 @@ fn rich_inline(
                     color: Some(opaque_color),
                     background_color: style.search.map(search::search_background),
                     fade_out: Some(1. - base_opacity),
-                    font_weight: style.bold.then_some(FontWeight::SEMIBOLD),
+                    font_weight: bold.then_some(FontWeight::SEMIBOLD),
                     font_style: style.italic.then_some(FontStyle::Italic),
                     strikethrough: style.strikethrough.then_some(StrikethroughStyle {
                         thickness: px(1.),
@@ -661,12 +699,83 @@ fn rich_inline(
         .children(children)
         .into_any_element()
 }
+/// Inline code that names a file: one word whose last segment has an
+/// extension and that is a path, a dotfile or a known file type. Calls,
+/// fields, numbers and domains (`cx.notify()`, `self.rows`, `0.5`) are not.
 fn is_file_chip(text: &str) -> bool {
-    !text.chars().any(char::is_whitespace)
-        && text
-            .rsplit('/')
-            .next()
-            .is_some_and(|name| name.contains('.'))
+    if text.is_empty() || text.contains(char::is_whitespace) || text.contains(['(', ')']) {
+        return false;
+    }
+    let mut path = text.split_once("#L").map_or(text, |(path, _)| path);
+    for _ in 0..2 {
+        if let Some((head, tail)) = path.rsplit_once(':')
+            && !tail.is_empty()
+            && tail.bytes().all(|b| b.is_ascii_digit())
+        {
+            path = head;
+        }
+    }
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let Some((stem, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if extension.is_empty() {
+        return false;
+    }
+    let dotfile = stem.is_empty()
+        && extension.bytes().any(|b| b.is_ascii_alphabetic())
+        && extension
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    path.len() > name.len() || dotfile || crate::file_icons::file_icon_name(name) != "file"
+}
+/// A code fence info word that names the file its code comes from.
+fn names_a_file(word: &str) -> bool {
+    word.bytes().any(|b| b.is_ascii_alphabetic())
+        && (word.contains(['/', '\\']) && !word.contains(['(', ')']) || is_file_chip(word))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum LinkKind {
+    Web,
+    File,
+    /// Anchors, queries and schemes nothing here opens.
+    Inert,
+}
+/// How a link target opens. Web schemes match in any case; `file://` only as
+/// `file_editor::file_location` strips it.
+pub(crate) fn link_kind(url: &str) -> LinkKind {
+    let scheme = |prefix: &str| {
+        url.as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    };
+    if scheme("https://") || scheme("http://") || scheme("mailto:") {
+        LinkKind::Web
+    } else if url.is_empty()
+        || url.starts_with(['#', '?'])
+        || (url.contains("://") && !url.starts_with("file://"))
+    {
+        LinkKind::Inert
+    } else {
+        LinkKind::File
+    }
+}
+/// The `path[:line:column]` target `OpenPath` reads.
+pub(crate) fn location_target(path: &str, location: Option<(usize, usize)>) -> String {
+    match location {
+        Some((line, column)) => format!("{path}:{line}:{column}"),
+        None => path.to_owned(),
+    }
+}
+/// `raw` resolved against `base`, as an `OpenPath` target; `line` stands in
+/// when `raw` carries no location.
+pub(crate) fn file_target(raw: &str, base: &str, line: Option<usize>) -> String {
+    let (path, location) = crate::file_editor::file_location(raw, base);
+    match (location, line) {
+        (None, Some(line)) => format!("{path}:{line}"),
+        (location, _) => location_target(&path, location),
+    }
 }
 /// Bind preview links to their document, independent of the focused pane.
 pub(crate) fn resolve_file_links(row: &mut MarkdownRow, base: &str) {
@@ -677,15 +786,9 @@ pub(crate) fn resolve_file_links(row: &mut MarkdownRow, base: &str) {
                     (run.style.code && is_file_chip(&run.text)).then(|| run.text.clone())
                 });
             if let Some(target) = target
-                && !target.starts_with('#')
-                && !target.starts_with("mailto:")
-                && (!target.contains("://") || target.starts_with("file://"))
+                && link_kind(&target) == LinkKind::File
             {
-                let (path, location) = crate::file_editor::file_location(&target, base);
-                run.style.link = Some(location.map_or_else(
-                    || path.clone(),
-                    |(line, col)| format!("{path}:{line}:{col}"),
-                ));
+                run.style.link = Some(file_target(&target, base, None));
             }
         }
     }
@@ -701,10 +804,12 @@ pub(crate) fn resolve_file_links(row: &mut MarkdownRow, base: &str) {
 }
 
 fn open_link(url: &str, window: &mut Window, cx: &mut App) {
-    if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") {
-        cx.open_url(url);
-    } else if !url.starts_with('#') && (!url.contains("://") || url.starts_with("file://")) {
-        window.dispatch_action(Box::new(crate::file_editor::OpenPath(url.into())), cx);
+    match link_kind(url) {
+        LinkKind::Web => cx.open_url(url),
+        LinkKind::File => {
+            window.dispatch_action(Box::new(crate::file_editor::OpenPath(url.into())), cx)
+        }
+        LinkKind::Inert => {}
     }
 }
 
@@ -713,16 +818,6 @@ pub(crate) fn body(
     id: SharedString,
     tone: Tone,
     fade: Option<&crate::reveal::WordFades>,
-    now: Instant,
-) -> AnyElement {
-    body_selected(row, id, tone, fade, now, None, None)
-}
-pub(crate) fn body_selected(
-    row: &MarkdownRow,
-    id: SharedString,
-    tone: Tone,
-    fade: Option<&crate::reveal::WordFades>,
-    now: Instant,
     selection: Option<TextSelection>,
     prepared: Option<&PreparedRow>,
 ) -> AnyElement {
@@ -741,36 +836,28 @@ pub(crate) fn body_selected(
         .line_height(px(24.));
     match &row.part {
         Part::Text { runs, heading } => {
-            let mut runs = std::borrow::Cow::Borrowed(runs.as_slice());
-            if *heading > 0 && prepared.and_then(|p| p.inline.as_ref()).is_none() {
-                for run in runs.to_mut() {
-                    run.style.bold = true;
-                }
-            }
+            let bold = *heading > 0;
             let heading = if tone == Tone::Work { 0 } else { *heading };
+            let (size, line) = match heading {
+                0 => (14., 24.),
+                1 => (22., 30.),
+                2 => (18., 27.),
+                _ => (16., 27.),
+            };
             if heading > 0 {
                 body = body
-                    .text_size(px(match heading {
-                        1 => 22.,
-                        2 => 18.,
-                        _ => 16.,
-                    }))
+                    .text_size(px(size))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .line_height(px(if heading == 1 { 30. } else { 27. }));
+                    .line_height(px(line));
             }
-            body.child(inline_selected(
-                &runs,
+            body.child(inline(
+                runs,
                 id,
                 tone,
                 fade,
-                now,
                 row.word_start,
-                match heading {
-                    1 => 22.,
-                    2 => 18.,
-                    0 => 14.,
-                    _ => 16.,
-                },
+                size,
+                bold,
                 selection,
                 prepared.and_then(|prepared| prepared.inline.as_ref()),
             ))
@@ -810,64 +897,80 @@ pub(crate) fn body_selected(
             align,
             header,
             last,
-        } => body
-            .id(id.clone())
-            .overflow_x_scroll()
-            .rounded_t(px(if *header { 10. } else { 0. }))
-            .rounded_b(px(if *last { 10. } else { 0. }))
-            .border_1()
-            .border_color(content(0.1))
-            .bg(content(0.06))
-            .child(
-                div()
-                    .w_full()
-                    .min_w(px(columns.len() as f32 * 160.))
-                    .flex()
-                    .flex_col()
-                    .children(cells.iter().enumerate().map(|(ix, cells)| {
-                        div()
-                            .w_full()
-                            .flex()
-                            .when(ix > 0 || !*header, |d| {
-                                d.border_t_1().border_color(content(0.05))
-                            })
-                            .children(columns.iter().enumerate().map(|(col, width)| {
-                                let cell = cells.get(col).map(Vec::as_slice).unwrap_or_default();
-                                div()
-                                    .w(px(*width))
-                                    .min_w(px(160.))
-                                    .flex_grow(*width)
-                                    .flex_shrink_1()
-                                    .px(px(10.))
-                                    .py_2()
-                                    .text_size(px(12.))
-                                    .line_height(px(18.))
-                                    .when(*header && ix == 0, |d| {
-                                        d.font_weight(FontWeight::SEMIBOLD)
-                                    })
-                                    .when(align.get(col) == Some(&TableAlign::Center), |d| {
-                                        d.text_center()
-                                    })
-                                    .when(align.get(col) == Some(&TableAlign::Right), |d| {
-                                        d.text_right()
-                                    })
-                                    .child(inline_selected(
-                                        cell,
-                                        format!("{id}-{ix}-{col}").into(),
-                                        tone,
-                                        None,
-                                        now,
-                                        0,
-                                        12.,
-                                        selection.as_ref().map(|selection| {
-                                            selection.offset(table_offset(&row.part, ix, col))
-                                        }),
-                                        None,
-                                    ))
-                            }))
-                    })),
-            )
-            .into_any_element(),
+            ..
+        } => {
+            let uncached;
+            let prepared_cells = if let Some(prepared) = prepared {
+                &prepared.cells
+            } else {
+                uncached = cache::table_cells(cells);
+                &uncached
+            };
+            body.id(id.clone())
+                .overflow_x_scroll()
+                .when_some(prepared.and_then(|p| p.scroll.as_ref()), |d, scroll| {
+                    d.track_scroll(scroll)
+                })
+                .rounded_t(px(if *header { 10. } else { 0. }))
+                .rounded_b(px(if *last { 10. } else { 0. }))
+                .border_1()
+                .border_color(content(0.1))
+                .bg(content(0.06))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(columns.len() as f32 * 160.))
+                        .flex()
+                        .flex_col()
+                        .children(cells.iter().enumerate().map(|(ix, cells)| {
+                            div()
+                                .w_full()
+                                .flex()
+                                .when(ix > 0 || !*header, |d| {
+                                    d.border_t_1().border_color(content(0.05))
+                                })
+                                .children(columns.iter().enumerate().map(|(col, width)| {
+                                    let cell =
+                                        cells.get(col).map(Vec::as_slice).unwrap_or_default();
+                                    let prepared = prepared_cells[ix].get(col);
+                                    div()
+                                        .w(px(*width))
+                                        .min_w(px(160.))
+                                        .flex_grow(*width)
+                                        .flex_shrink_1()
+                                        .px(px(10.))
+                                        .py_2()
+                                        .text_size(px(12.))
+                                        .line_height(px(18.))
+                                        .when(*header && ix == 0, |d| {
+                                            d.font_weight(FontWeight::SEMIBOLD)
+                                        })
+                                        .when(align.get(col) == Some(&TableAlign::Center), |d| {
+                                            d.text_center()
+                                        })
+                                        .when(align.get(col) == Some(&TableAlign::Right), |d| {
+                                            d.text_right()
+                                        })
+                                        .child(inline(
+                                            cell,
+                                            format!("{id}-{ix}-{col}").into(),
+                                            tone,
+                                            None,
+                                            0,
+                                            12.,
+                                            false,
+                                            selection.as_ref().zip(prepared).map(
+                                                |(selection, prepared)| {
+                                                    selection.offset(prepared.offset)
+                                                },
+                                            ),
+                                            prepared.and_then(|prepared| prepared.inline.as_ref()),
+                                        ))
+                                }))
+                        })),
+                )
+                .into_any_element()
+        }
         Part::Code { .. } => body.into_any_element(),
         Part::Mermaid { fence } => body
             .child(mermaid::Diagram {
@@ -879,42 +982,24 @@ pub(crate) fn body_selected(
     }
 }
 
+/// A code chunk's lines as one selectable text.
+pub(crate) fn code_text(fence: &Fence, range: Range<usize>) -> String {
+    range
+        .map(|ix| &fence.code[fence.lines[ix].clone()])
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+/// `selection` must already hold the chunk's `code_text`.
 pub(crate) fn code_lines(
     fence: &Fence,
     range: Range<usize>,
     highlighted: Option<&HighlightedDocument>,
-    query: &str,
-    current: bool,
-) -> Div {
-    code_lines_selected(fence, range, highlighted, query, current, None)
-}
-pub(crate) fn code_lines_selected(
-    fence: &Fence,
-    range: Range<usize>,
-    highlighted: Option<&HighlightedDocument>,
-    query: &str,
-    current: bool,
+    search: Option<(&LiteralMatcher, bool)>,
     selection: Option<TextSelection>,
 ) -> Div {
-    let selection = selection.map(|selection| {
-        selection.with_text(
-            range
-                .clone()
-                .map(|ix| fence.code[fence.lines[ix].clone()].to_owned())
-                .collect::<Vec<_>>()
-                .join("\n")
-                .into(),
-        )
-    });
-    let start = range.start;
-    let longest = fence
-        .lines
-        .iter()
-        .map(|r| fence.code[r.clone()].chars().count())
-        .max()
-        .unwrap_or(0);
+    let mut offset = 0;
     div()
-        .w(px(longest as f32 * 7.3 + 48.))
+        .w(px(fence.longest as f32 * 7.3 + 48.))
         .min_w_full()
         .flex()
         .flex_col()
@@ -934,7 +1019,7 @@ pub(crate) fn code_lines_selected(
                     )
                 })
                 .collect();
-            let styles = mark_styles(line, styles, query, current);
+            let styles = mark_styles(line, styles, search);
             let text: SharedString = if line.is_empty() {
                 " ".into()
             } else {
@@ -944,12 +1029,13 @@ pub(crate) fn code_lines_selected(
             let layout = styled.layout().clone();
             let child = styled.into_any_element();
             let child = if let Some(selection) = selection.as_ref() {
-                let offset = (start..ix).map(|line| fence.lines[line].len() + 1).sum();
                 selection.offset(offset).wrap(text, layout, child)
             } else {
                 child
             };
+            offset += line.len() + 1;
             div()
+                .debug_selector(|| format!("code-line-{ix}"))
                 .flex()
                 .min_w_full()
                 .line_height(px(20.))
@@ -972,46 +1058,19 @@ pub(crate) fn code_lines_selected(
         }))
 }
 
-fn table_offset(part: &Part, row: usize, col: usize) -> usize {
-    let Part::Table { cells, .. } = part else {
-        return 0;
-    };
-    cells
-        .iter()
-        .take(row)
-        .map(|row| {
-            row.iter().map(|cell| runs_text(cell).len()).sum::<usize>()
-                + row.len().saturating_sub(1)
-                + 1
-        })
-        .sum::<usize>()
-        + cells[row]
-            .iter()
-            .take(col)
-            .map(|cell| runs_text(cell).len() + 1)
-            .sum::<usize>()
+fn task_glyph(task: &crate::markdown_model::TaskMarker) -> &'static str {
+    if task.checked { "☑" } else { "☐" }
 }
 fn runs_text(runs: &[InlineRun]) -> String {
-    let rich = runs.iter().any(|run| run.style.code);
-    runs.iter()
-        .map(|run| {
-            format!(
-                "{}{}",
-                if rich {
-                    String::new()
-                } else {
-                    run.style.task.as_ref().map_or(String::new(), |task| {
-                        if task.checked {
-                            "☑ ".into()
-                        } else {
-                            "☐ ".into()
-                        }
-                    })
-                },
-                run.text
-            )
-        })
-        .collect()
+    let mut text = String::new();
+    for run in runs {
+        if let Some(task) = &run.style.task {
+            text.push_str(task_glyph(task));
+            text.push(' ');
+        }
+        text.push_str(&run.text);
+    }
+    text
 }
 pub(crate) fn selection_text(row: &MarkdownRow) -> String {
     match &row.part {
@@ -1026,6 +1085,7 @@ pub(crate) fn selection_text(row: &MarkdownRow) -> String {
             })
             .collect::<Vec<_>>()
             .join("\n"),
+        Part::Code { fence, lines } => code_text(fence, lines.clone()),
         _ => row_text(row),
     }
 }
@@ -1099,5 +1159,158 @@ mod fence_highlight_tests {
             }
         }
         assert_eq!(Fence::new("javascript", source).language, "javascript");
+    }
+}
+
+#[cfg(test)]
+mod inline_tests {
+    use super::*;
+    use crate::markdown_model::parse_full;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    fn first_row(text: &str) -> MarkdownRow {
+        parse_full(text)
+            .blocks
+            .iter()
+            .flat_map(|block| rows(&block.block))
+            .next()
+            .unwrap()
+    }
+
+    struct Probe(MarkdownRow);
+    impl gpui::Render for Probe {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            div().size_full().child(body(
+                &self.0,
+                "probe".into(),
+                Tone::Normal,
+                None,
+                None,
+                None,
+            ))
+        }
+    }
+
+    #[gpui::test]
+    fn task_items_with_inline_code_draw_their_checkbox(cx: &mut TestAppContext) {
+        let row = first_row("- [x] Update `src/main.rs`");
+        assert!(selection_text(&row).starts_with("☑ "));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| cx.new(|_| Probe(row)))
+                .unwrap()
+        });
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("markdown-task").is_some());
+    }
+
+    #[test]
+    fn only_file_like_code_spans_become_file_chips() {
+        for file in [
+            "src/main.rs",
+            "main.rs",
+            "Cargo.toml",
+            "README.md",
+            ".env",
+            ".bashrc",
+            "src/main.rs:12",
+            "src/main.rs:12:4",
+            "docs/notes.unknown",
+            "lib.rs#L4",
+        ] {
+            assert!(is_file_chip(file), "{file}");
+        }
+        for code in [
+            "cx.notify()",
+            "self.rows",
+            "0.5",
+            "example.com",
+            "e.g.",
+            "v1.2.3",
+            "notes.unknown",
+            "a b.rs",
+            "",
+        ] {
+            assert!(!is_file_chip(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn fence_info_words_name_a_file_only_when_they_look_like_one() {
+        assert_eq!(Fence::new("python 3.11", "pass\n").path, None);
+        assert_eq!(Fence::new("text v1.2", "x\n").path, None);
+        assert_eq!(
+            Fence::new("rust src/main.rs", "fn main() {}\n")
+                .path
+                .as_deref(),
+            Some("src/main.rs")
+        );
+        assert_eq!(
+            Fence::new("sh ./run", "echo\n").path.as_deref(),
+            Some("./run")
+        );
+        assert_eq!(
+            Fence::new("toml 'Cargo.toml'", "[package]\n")
+                .path
+                .as_deref(),
+            Some("Cargo.toml")
+        );
+    }
+
+    #[test]
+    fn link_schemes_are_classified_in_any_case() {
+        for web in [
+            "https://a.dev",
+            "HTTPS://A.dev",
+            "Http://a",
+            "MAILTO:me@a.dev",
+        ] {
+            assert_eq!(link_kind(web), LinkKind::Web, "{web}");
+        }
+        for inert in ["", "#heading", "?q=1", "ftp://a", "FILE:///tmp/a"] {
+            assert_eq!(link_kind(inert), LinkKind::Inert, "{inert}");
+        }
+        for file in ["src/main.rs", "/tmp/a.rs:3", "file:///tmp/a.rs"] {
+            assert_eq!(link_kind(file), LinkKind::File, "{file}");
+        }
+    }
+
+    #[test]
+    fn file_targets_keep_their_location_or_take_the_given_line() {
+        assert_eq!(file_target("a.rs:3:2", "/p", Some(9)), "/p/a.rs:3:2");
+        assert_eq!(file_target("a.rs", "/p", Some(9)), "/p/a.rs:9");
+        assert_eq!(file_target("a.rs", "/p", None), "/p/a.rs");
+        assert_eq!(location_target("/p/a.rs", Some((3, 1))), "/p/a.rs:3:1");
+    }
+
+    #[test]
+    fn cached_table_parts_prepare_their_cells_once() {
+        let row = Arc::new(first_row("| a | **b** |\n|---|---|\n| c | d |\n"));
+        let mut cache = RenderCache::default();
+        cache.begin_frame(&None, &None);
+        let prepared = cache.get((1, 16), &row);
+        let Part::Table { cells, .. } = &prepared.row.part else {
+            panic!("a table part")
+        };
+        for (row, prepared_row) in cells.iter().zip(&prepared.cells) {
+            for (cell, prepared_cell) in row.iter().zip(prepared_row) {
+                assert!(prepared.selection[prepared_cell.offset..].starts_with(&runs_text(cell)));
+            }
+        }
+        let count = || cache::PREPARED.with(std::cell::Cell::get);
+        let before = count();
+        for _ in 0..3 {
+            let _ = body(
+                &prepared.row,
+                "t".into(),
+                Tone::Normal,
+                None,
+                None,
+                Some(&prepared),
+            );
+        }
+        assert_eq!(count(), before, "rendering reuses the prepared cells");
+        let _ = body(&row, "t".into(), Tone::Normal, None, None, None);
+        assert_eq!(count(), before + 4, "an uncached table prepares each cell");
     }
 }

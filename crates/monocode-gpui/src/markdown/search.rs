@@ -18,21 +18,17 @@ pub(crate) fn row_text(row: &MarkdownRow) -> String {
             .flatten()
             .map(|r| r.text.as_str())
             .collect(),
-        Part::Code { fence, lines } => lines
-            .clone()
-            .map(|ix| fence.code[fence.lines[ix].clone()].to_owned())
-            .collect::<Vec<_>>()
-            .join("\n"),
+        Part::Code { fence, lines } => code_text(fence, lines.clone()),
         Part::Math(text) => text.clone(),
         Part::Mermaid { fence } => fence.code.to_string(),
         Part::Visual { caption, .. } => caption.clone(),
         Part::Rule => String::new(),
     }
 }
-pub(crate) fn mark_row(row: &mut MarkdownRow, query: &str, current: bool) {
+pub(crate) fn mark_row(row: &mut MarkdownRow, matcher: &LiteralMatcher, current: bool) {
     let mark = |runs: &mut Vec<InlineRun>| {
         let text = runs.iter().map(|r| r.text.as_str()).collect::<String>();
-        let matches = monocode_core::search::literal_ranges(&text, query);
+        let matches = matcher.ranges(&text);
         if matches.is_empty() {
             return;
         }
@@ -76,13 +72,16 @@ pub(crate) fn mark_row(row: &mut MarkdownRow, query: &str, current: bool) {
     }
 }
 /// Compose matches with syntax colours without overlapping shaped text runs.
+/// `search` is the query and whether this text holds the current match.
 pub(crate) fn mark_styles(
     text: &str,
     styles: Vec<(Range<usize>, HighlightStyle)>,
-    query: &str,
-    current: bool,
+    search: Option<(&LiteralMatcher, bool)>,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
-    let matches = monocode_core::search::literal_ranges(text, query);
+    let Some((matcher, current)) = search else {
+        return styles;
+    };
+    let matches = matcher.ranges(text);
     if matches.is_empty() {
         return styles;
     }
@@ -142,7 +141,7 @@ mod tests {
             gap: 0.,
             word_start: 0,
         };
-        mark_row(&mut row, "café", true);
+        mark_row(&mut row, &LiteralMatcher::new("café"), true);
         assert_eq!(row_text(&row), "Find café here");
         let Part::Text { runs, .. } = row.part else {
             unreachable!()
@@ -163,8 +162,7 @@ mod tests {
                     ..Default::default()
                 },
             )],
-            "needle",
-            true,
+            Some((&LiteralMatcher::new("needle"), true)),
         );
         assert_eq!(styles.last().unwrap().0, 3..9);
         assert!(styles.last().unwrap().1.background_color.is_some());

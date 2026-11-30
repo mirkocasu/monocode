@@ -10,7 +10,7 @@ use gpui::{
     SharedString, Style, TextStyle, Window, div, img, point, prelude::*, px, size,
 };
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-use std::{path::PathBuf, sync::Arc, time::Instant};
+use std::{path::PathBuf, sync::Arc};
 
 enum Row {
     Markdown(MarkdownRow, Pixels),
@@ -234,7 +234,7 @@ impl InboxDocument {
                             ),
                         })
                         .into_any_element(),
-                    _ => markdown::body(row, id, Tone::Normal, None, Instant::now()),
+                    _ => markdown::body(row, id, Tone::Normal, None, None, None),
                 };
                 div()
                     .w_full()
@@ -519,8 +519,8 @@ impl Element for CodeLines {
             &self.fence,
             self.lines.start + start..self.lines.start + end,
             None,
-            "",
-            false,
+            None,
+            None,
         )
         .into_any_element();
         body.layout_as_root(

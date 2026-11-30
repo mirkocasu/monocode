@@ -283,13 +283,14 @@ impl RenderOnce for Diagram {
                 .size_full()
                 .overflow_scroll()
                 .py_2()
-                .child(code_lines_selected(
+                .child(code_lines(
                     &fence,
                     0..fence.lines.len(),
                     None,
-                    "",
-                    false,
-                    self.selection,
+                    None,
+                    self.selection.map(|selection| {
+                        selection.with_text(code_text(&fence, 0..fence.lines.len()).into())
+                    }),
                 ))
                 .into_any_element()
         } else if let Some(Ok(image)) = &preview.result {

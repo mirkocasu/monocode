@@ -142,32 +142,20 @@ impl TranscriptView {
             matches!(shown.action.as_str(), "Find" | "Search") && !shown.target.is_empty();
         let action = if is_search { "Search" } else { &shown.action };
         let is_file = matches!(shown.action.as_str(), "Read" | "Edit" | "Write" | "List");
-        let target_path = if is_file {
-            shown.file_path.as_deref().map(|path| {
-                let (path, location) = crate::file_editor::file_location(
-                    path,
-                    self.file_link_base.as_deref().unwrap_or(""),
-                );
-                if location.is_none() {
-                    shown
-                        .start_line
-                        .map_or(path.clone(), |line| format!("{path}:{line}"))
-                } else {
-                    location.map_or(path.clone(), |(line, col)| format!("{path}:{line}:{col}"))
-                }
-            })
-        } else {
-            None
-        };
         let link = |path: &str, line: Option<u64>| {
-            let (path, location) = crate::file_editor::file_location(
+            crate::markdown::file_target(
                 path,
                 self.file_link_base.as_deref().unwrap_or(""),
-            );
-            match location {
-                Some((line, col)) => format!("{path}:{line}:{col}"),
-                None => line.map_or(path.clone(), |line| format!("{path}:{line}")),
-            }
+                line.map(|line| line as usize),
+            )
+        };
+        let target_path = if is_file {
+            shown
+                .file_path
+                .as_deref()
+                .map(|path| link(path, shown.start_line))
+        } else {
+            None
         };
         let chain = shown.action == "Run" && !shown.steps.is_empty();
         let caption = match (&shown.description, chain) {

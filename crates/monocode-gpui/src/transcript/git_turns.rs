@@ -456,10 +456,12 @@ impl TranscriptView {
             let path = base.as_deref().map_or_else(
                 || file.path.clone(),
                 |base| {
-                    std::path::Path::new(base)
-                        .join(&file.path)
-                        .to_string_lossy()
-                        .into_owned()
+                    monocode_core::files::document::resolve_path(
+                        std::path::Path::new(&file.path),
+                        std::path::Path::new(base),
+                    )
+                    .to_string_lossy()
+                    .into_owned()
                 },
             );
             div()

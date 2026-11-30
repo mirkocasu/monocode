@@ -69,10 +69,7 @@ impl TranscriptView {
             highlights: markdown::mark_styles(
                 text,
                 vec![],
-                self.search_match.as_ref().map_or("", |(_, q)| q.as_str()),
-                self.search_match
-                    .as_ref()
-                    .is_some_and(|(start, _)| *start == message_start),
+                self.markdown_cache.search_for(message_start),
             ),
             selection: self
                 .text_selection(row, message_start, false, cx)

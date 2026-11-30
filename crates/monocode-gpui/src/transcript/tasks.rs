@@ -984,14 +984,15 @@ fn markdown_text(
             markdown::resolve_file_links(&mut row, base);
         }
         let rendered = if let markdown::Part::Code { fence, lines } = &row.part {
-            view.code(fence.clone(), lines.clone(), fence.key as usize, cx)
+            view.code(fence.clone(), lines.clone(), fence.key as usize, None, cx)
         } else {
             markdown::body(
                 &row,
                 format!("agent-md:{identity}:{index}").into(),
                 tone,
                 None,
-                Instant::now(),
+                None,
+                None,
             )
         };
         body = body.child(
