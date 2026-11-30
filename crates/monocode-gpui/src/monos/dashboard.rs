@@ -4,6 +4,7 @@
 use super::*;
 use crate::right_panel::{DIFF_ADD, DIFF_DEL, format_integer, tabular};
 use crate::runtime::{Database, locked};
+use crate::shell::monos::MonoSession;
 use crate::visuals::dither::{
     Align, CELL, Grid, Label, Motion, glow, hoverable, inked, pointer, readout,
 };
@@ -411,6 +412,114 @@ fn graph(days: Arc<Vec<Day>>, tint: Hsla, motion: Motion) -> AnyElement {
         .into_any_element()
 }
 
+/// What the Overview tab and the phone's profile both tell of a Mono.
+pub(super) struct Profile<'a> {
+    /// Working too while sessions it started are.
+    pub(super) state: MonoStatus,
+    /// The live line under its name, and whether it tells of work under way.
+    pub(super) ticker: String,
+    pub(super) live: bool,
+    pub(super) sessions_today: usize,
+    pub(super) habits_ran: usize,
+    /// Habits still to run today.
+    pub(super) habits_due: usize,
+    /// Running habits first, then by when they run next.
+    pub(super) upcoming: Vec<(Option<u64>, &'a Habit)>,
+}
+impl Monos {
+    pub(super) fn profile<'a>(
+        &self,
+        mono: &Mono,
+        sessions: &[MonoSession],
+        habits: &'a [Habit],
+        now: u64,
+        today: NaiveDate,
+        cx: &App,
+    ) -> Profile<'a> {
+        let busy: Vec<_> = sessions.iter().filter(|v| v.busy).collect();
+        let state = match MonoStatus::of(self.chats.get(&mono.id), cx) {
+            MonoStatus::Idle if !busy.is_empty() => MonoStatus::Working,
+            state => state,
+        };
+        let (live, ticker) = match (state, busy.first()) {
+            (MonoStatus::NeedsYou, _) => (true, "Waiting for your input".to_string()),
+            (_, Some(v)) if busy.len() > 1 => (
+                true,
+                format!("Working on {} +{} more", v.title, busy.len() - 1),
+            ),
+            (_, Some(v)) => (true, format!("Working on {}", v.title)),
+            (MonoStatus::Working, None) => (true, "Thinking…".to_string()),
+            _ => match sessions
+                .iter()
+                .map(|v| v.updated_at)
+                .max()
+                .filter(|t| *t > 0)
+            {
+                Some(at) => (
+                    false,
+                    format!("Idle · last active {} ago", relative(at, now)),
+                ),
+                None => (false, "Idle".to_string()),
+            },
+        };
+        let mut upcoming: Vec<_> = habits
+            .iter()
+            .filter(|h| h.enabled || self.habit_running_since(h).is_some())
+            .map(|h| (self.habit_running_since(h), h))
+            .collect();
+        upcoming.sort_by_key(|(running, h)| (running.is_none(), h.next_run_at));
+        Profile {
+            state,
+            ticker,
+            live,
+            sessions_today: sessions
+                .iter()
+                .filter(|v| local_day(v.updated_at) == Some(today))
+                .count(),
+            habits_ran: habits
+                .iter()
+                .map(|h| {
+                    h.runs
+                        .iter()
+                        .filter(|r| local_day(r.at) == Some(today))
+                        .count()
+                })
+                .sum(),
+            habits_due: habits
+                .iter()
+                .filter(|h| {
+                    h.enabled && h.next_run_at > now && local_day(h.next_run_at) == Some(today)
+                })
+                .count(),
+            upcoming,
+        }
+    }
+}
+/// How long a habit has run, or when it runs next: today's runs give their
+/// time, later ones their weekday.
+pub(super) fn habit_when(
+    running: Option<u64>,
+    habit: &Habit,
+    now: u64,
+    today: NaiveDate,
+) -> String {
+    if let Some(since) = running {
+        return format!("Running · {}", relative(since, now));
+    }
+    let day = DateTime::from_timestamp_millis(habit.next_run_at as i64)
+        .map(|t| {
+            let today = local_day(habit.next_run_at) == Some(today);
+            t.with_timezone(&Local)
+                .format(if today { "%H:%M" } else { "%a" })
+                .to_string()
+        })
+        .unwrap_or_default();
+    match relative(now, habit.next_run_at.max(now)) {
+        soon if soon == "now" => format!("{day} · soon"),
+        later => format!("{day} · in {later}"),
+    }
+}
+
 /// How far list rows reach past the section's edge: their hover fill gets
 /// room around the content, which still lines up with the section labels.
 const ROW_HANG: f32 = 6.;
@@ -423,14 +532,7 @@ fn section(title: &'static str) -> Div {
         .flex()
         .flex_col()
         .gap_2()
-        .child(
-            div()
-                .px_1()
-                .text_size(px(11.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(content(0.4))
-                .child(title),
-        )
+        .child(super::panels::section_title(title).px_1())
 }
 
 fn tile(value: AnyElement, label: &'static str) -> Div {
@@ -554,34 +656,16 @@ impl Monos {
             .upgrade()
             .map(|owner| owner.read(cx).mono_launch_views(mono, cx))
             .unwrap_or_default();
-        let state = self
-            .chats
-            .get(&mono.id)
-            .map(|chat| chat.read(cx).mono_status())
-            .unwrap_or("idle");
-        let busy: Vec<_> = mine.iter().filter(|v| v.busy).collect();
-        let state = match state {
-            "idle" if !busy.is_empty() => "working",
-            s => s,
-        };
-
-        // Identity, with a live line about what it is doing right now.
-        let (live, ticker) = match (state, busy.first()) {
-            ("needs-you", _) => (true, "Waiting for your input".to_string()),
-            (_, Some(v)) if busy.len() > 1 => (
-                true,
-                format!("Working on {} +{} more", v.title, busy.len() - 1),
-            ),
-            (_, Some(v)) => (true, format!("Working on {}", v.title)),
-            ("working", None) => (true, "Thinking…".to_string()),
-            _ => match mine.iter().map(|v| v.updated_at).max().filter(|t| *t > 0) {
-                Some(at) => (
-                    false,
-                    format!("Idle · last active {} ago", relative(at, now)),
-                ),
-                None => (false, "Idle".to_string()),
-            },
-        };
+        let (days, merged_today) = self.contributions_for(mono, today, cx);
+        let Profile {
+            state,
+            ticker,
+            live,
+            sessions_today,
+            habits_ran: ran_today,
+            habits_due: still_today,
+            upcoming,
+        } = self.profile(mono, &mine, &self.habits, now, today, cx);
         let header = div()
             .flex_shrink_0()
             .w_full()
@@ -602,9 +686,9 @@ impl Monos {
                     .child(avatar::avatar(
                         &mono.mascot,
                         mono.color,
-                        state,
+                        state.id(),
                         44.,
-                        state == "idle",
+                        state == MonoStatus::Idle,
                     )),
             )
             .child(
@@ -631,14 +715,14 @@ impl Monos {
                             .items_center()
                             .gap_1p5()
                             .text_size(px(12.))
-                            .text_color(if state == "needs-you" {
+                            .text_color(if state == MonoStatus::NeedsYou {
                                 accent_color()
                             } else {
                                 content(0.55)
                             })
                             .when(live, |d| {
                                 d.child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(
-                                    if state == "needs-you" {
+                                    if state == MonoStatus::NeedsYou {
                                         accent_color()
                                     } else {
                                         tint
@@ -650,7 +734,6 @@ impl Monos {
             );
 
         // Contributions: placeholder history until they are recorded.
-        let (days, merged_today) = self.contributions_for(mono, today, cx);
         let total: u32 = days.iter().map(Day::count).sum();
         let streak = streak(&days);
         let today_stats = *days.last().expect("the graph always includes today");
@@ -689,25 +772,6 @@ impl Monos {
             .child(graph(days, accent_color(), Motion(shown)));
 
         // Today's numbers: code from contributions, work from the Mono.
-        let sessions_today = mine
-            .iter()
-            .filter(|v| local_day(v.updated_at) == Some(today))
-            .count();
-        let ran_today: usize = self
-            .habits
-            .iter()
-            .map(|h| {
-                h.runs
-                    .iter()
-                    .filter(|r| local_day(r.at) == Some(today))
-                    .count()
-            })
-            .sum();
-        let still_today = self
-            .habits
-            .iter()
-            .filter(|h| h.enabled && h.next_run_at > now && local_day(h.next_run_at) == Some(today))
-            .count();
         let lines = div()
             .flex()
             .items_end()
@@ -753,13 +817,6 @@ impl Monos {
             );
 
         // Up next: the soonest scheduled habits, running ones first.
-        let mut upcoming: Vec<_> = self
-            .habits
-            .iter()
-            .filter(|h| h.enabled || self.habit_running_since(h).is_some())
-            .map(|h| (self.habit_running_since(h), h))
-            .collect();
-        upcoming.sort_by_key(|(running, h)| (running.is_none(), h.next_run_at));
         let up_next = section("Up next").children(upcoming.is_empty().then(|| {
             div()
                 .px_1()
@@ -774,24 +831,7 @@ impl Monos {
         }));
         let up_next = up_next.children(upcoming.into_iter().take(3).map(|(running, h)| {
             let id = h.id.clone();
-            let at = local_day(h.next_run_at);
-            // Today's runs give their time, later ones their weekday.
-            let when = match running {
-                Some(since) => format!("Running · {}", relative(since, now)),
-                None => {
-                    let day = DateTime::from_timestamp_millis(h.next_run_at as i64)
-                        .map(|t| {
-                            let t = t.with_timezone(&Local);
-                            t.format(if at == Some(today) { "%H:%M" } else { "%a" })
-                                .to_string()
-                        })
-                        .unwrap_or_default();
-                    match relative(now, h.next_run_at.max(now)) {
-                        soon if soon == "now" => format!("{day} · soon"),
-                        later => format!("{day} · in {later}"),
-                    }
-                }
-            };
+            let when = habit_when(running, h, now, today);
             div()
                 .id(SharedString::from(format!("mono-dashboard-habit-{id}")))
                 .role(Role::Button)

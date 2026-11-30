@@ -39,22 +39,6 @@ fn header_button(
         .size(px(28.))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
-fn status_label(state: &str) -> &'static str {
-    match state {
-        "working" => "Working",
-        "needs-you" => "Needs you",
-        _ => "Idle",
-    }
-}
-/// MonoStatusDot and MonoStatus's dot: accent when it needs you, the Mono's
-/// color while it works, grey at rest.
-fn status_fill(state: &str, color: u32) -> gpui::Hsla {
-    match state {
-        "working" => rgb(color).into(),
-        "needs-you" => accent_color(),
-        _ => content(0.3),
-    }
-}
 impl Floating {
     fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = id.clone();
@@ -84,16 +68,9 @@ impl Floating {
     }
     fn rail(&self, roster: Vec<Mono>, cx: &mut Context<Self>) -> impl IntoElement {
         let owner = self.owner.read(cx);
-        let states: HashMap<String, String> = roster
+        let states: HashMap<String, MonoStatus> = roster
             .iter()
-            .map(|m| {
-                let state = owner
-                    .chats
-                    .get(&m.id)
-                    .map(|c| c.read(cx).mono_status().to_owned())
-                    .unwrap_or_else(|| "idle".into());
-                (m.id.clone(), state)
-            })
+            .map(|m| (m.id.clone(), MonoStatus::of(owner.chats.get(&m.id), cx)))
             .collect();
         div()
             .id("floating-mono-rail")
@@ -114,7 +91,7 @@ impl Floating {
             .children(roster.into_iter().map(|mono| {
                 let id = mono.id.clone();
                 let selected = id == self.selected;
-                let state = states[&id].clone();
+                let state = states[&id];
                 div()
                     .id(SharedString::from(format!("floating-mono-{id}")))
                     .group("floating-mono-row")
@@ -171,7 +148,7 @@ impl Floating {
                             .rounded_full()
                             .border_1()
                             .border_color(shell_fill())
-                            .bg(status_fill(&state, mono.color)),
+                            .bg(state.fill(mono.color)),
                     )
             }))
             .child(
@@ -215,7 +192,7 @@ impl Floating {
     fn header(
         &self,
         mono: &Mono,
-        state: &str,
+        state: MonoStatus,
         busy: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -232,9 +209,9 @@ impl Floating {
             .child(avatar::avatar(
                 &mono.mascot,
                 mono.color,
-                state,
+                state.id(),
                 28.,
-                state == "idle",
+                state == MonoStatus::Idle,
             ))
             .child(
                 div()
@@ -265,9 +242,9 @@ impl Floating {
                                     .size(px(8.))
                                     .flex_shrink_0()
                                     .rounded_full()
-                                    .bg(status_fill(state, mono.color)),
+                                    .bg(state.fill(mono.color)),
                             )
-                            .child(status_label(state)),
+                            .child(state.label()),
                     ),
             )
             .when(busy, |d| {
@@ -328,10 +305,8 @@ impl gpui::Render for Floating {
         let roster = owner.roster.monos.clone();
         let mono = owner.roster.get(&self.selected).cloned();
         let failure = owner.error.clone();
-        let (state, busy) = chat.as_ref().map_or(("idle".to_owned(), false), |c| {
-            let c = c.read(cx);
-            (c.mono_status().to_owned(), c.busy)
-        });
+        let state = MonoStatus::of(chat.as_ref(), cx);
+        let busy = chat.as_ref().is_some_and(|c| c.read(cx).busy);
         let light = is_light();
         div()
             .id("floating-mono")
@@ -364,7 +339,7 @@ impl gpui::Render for Floating {
                             .overflow_hidden()
                             .bg(floating_fill())
                             .when_some(mono.clone(), |d, mono| {
-                                d.child(self.header(&mono, &state, busy, cx))
+                                d.child(self.header(&mono, state, busy, cx))
                             })
                             .map(|d| match (chat, mono) {
                                 (Some(chat), Some(_)) => {

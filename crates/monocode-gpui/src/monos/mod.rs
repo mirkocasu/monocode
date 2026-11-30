@@ -63,6 +63,47 @@ pub(crate) struct OverviewChrome {
     routed: bool,
     counts: (usize, usize, usize, usize),
 }
+/// A Mono at a glance, as its rail dot, its title and its floating panel
+/// show it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MonoStatus {
+    Working,
+    NeedsYou,
+    Idle,
+}
+impl MonoStatus {
+    fn of(chat: Option<&Entity<Conversation>>, cx: &App) -> Self {
+        match chat.map(|c| c.read(cx).mono_status()) {
+            Some("working") => Self::Working,
+            Some("needs-you") => Self::NeedsYou,
+            _ => Self::Idle,
+        }
+    }
+    /// The name the avatar animates by.
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::NeedsYou => "needs-you",
+            Self::Idle => "idle",
+        }
+    }
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Working => "Working",
+            Self::NeedsYou => "Needs you",
+            Self::Idle => "Idle",
+        }
+    }
+    /// MonoStatusDot and MonoStatus's dot: accent when it needs you, the
+    /// Mono's color while it works, grey at rest.
+    pub(crate) fn fill(self, color: u32) -> gpui::Hsla {
+        match self {
+            Self::Working => rgb(color).into(),
+            Self::NeedsYou => accent_color(),
+            Self::Idle => content(0.3),
+        }
+    }
+}
 struct RunningHabit {
     mono: String,
     habit: String,
@@ -521,16 +562,7 @@ impl Monos {
         let Some(mono) = self.current() else {
             return div().flex_1().min_w_0().into_any_element();
         };
-        let state = self
-            .chats
-            .get(&mono.id)
-            .map(|chat| chat.read(cx).mono_status())
-            .unwrap_or("idle");
-        let status = match state {
-            "working" => "Working",
-            "needs-you" => "Needs you",
-            _ => "Idle",
-        };
+        let state = MonoStatus::of(self.chats.get(&mono.id), cx);
         div()
             .id("original-mono-title")
             .debug_selector(|| "original-mono-title".into())
@@ -545,9 +577,9 @@ impl Monos {
             .child(avatar::avatar(
                 &mono.mascot,
                 mono.color,
-                state,
+                state.id(),
                 16.,
-                state == "idle",
+                state == MonoStatus::Idle,
             ))
             .child(
                 div()
@@ -565,12 +597,12 @@ impl Monos {
                     .flex_shrink_0()
                     .text_size(px(12.))
                     .font_weight(gpui::FontWeight::NORMAL)
-                    .text_color(if state == "needs-you" {
+                    .text_color(if state == MonoStatus::NeedsYou {
                         accent_color()
                     } else {
                         content(0.45)
                     })
-                    .child(status),
+                    .child(state.label()),
             )
             .into_any_element()
     }
@@ -1334,11 +1366,8 @@ impl Monos {
             })
             .children(roster.into_iter().enumerate().map(|(index, mono)| {
                 let active = self.active.as_deref() == Some(&mono.id);
-                let state = self
-                    .chats
-                    .get(&mono.id)
-                    .map(|v| v.read(cx).mono_status())
-                    .unwrap_or("idle");
+                let status = MonoStatus::of(self.chats.get(&mono.id), cx);
+                let state = status.id();
                 let unread = self
                     .chats
                     .get(&mono.id)
@@ -1409,13 +1438,7 @@ impl Monos {
                                         .rounded_full()
                                         .border_1()
                                         .border_color(rgb(crate::right_panel::BACKGROUND_BASE))
-                                        .bg(if state == "working" {
-                                            rgb(mono.color).into()
-                                        } else if state == "needs-you" {
-                                            accent_color()
-                                        } else {
-                                            content(0.3)
-                                        }),
+                                        .bg(status.fill(mono.color)),
                                 )
                             }),
                     )

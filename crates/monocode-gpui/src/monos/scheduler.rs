@@ -1,4 +1,4 @@
-use super::panels::{button, empty_state, matches_query, search_bar};
+use super::panels::{button, empty_note, empty_state, matches_query, search_bar, section_title};
 use super::*;
 use monocode_core::mono::habits::{Run, Schedule};
 use monocode_core::mono::heartbeat;
@@ -194,7 +194,8 @@ pub(super) struct HabitUi {
     saving: bool,
     revision: u64,
     error: Option<String>,
-    expanded: HashSet<(String, u64)>,
+    /// The runs shown open, with their reports parsed once.
+    pub(super) expanded: HashMap<(String, u64), Vec<crate::markdown::MarkdownRow>>,
 }
 
 fn duration(ms: u64) -> String {
@@ -279,14 +280,7 @@ fn section(title: &'static str) -> gpui::Div {
         .flex()
         .flex_col()
         .gap_2()
-        .child(
-            div()
-                .px_2()
-                .text_size(px(11.))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(content(0.4))
-                .child(title),
-        )
+        .child(section_title(title).px_2())
 }
 fn property(label: &'static str, value: impl IntoElement) -> gpui::Div {
     div()
@@ -408,9 +402,7 @@ impl Monos {
             .flex_1().min_h_0().min_w_0().overflow_y_scroll().p_2().flex().flex_col().gap_4()
             .when(no_matches, |d| d.child(empty_state("search-01", "No habits match this search.")))
             .when(self.habits.is_empty(), |d| d.child(
-                div().flex_1().min_h(px(160.)).flex().flex_col().items_center().justify_center()
-                    .gap_3().px_6().py_10().text_center().text_size(px(12.)).line_height(px(18.))
-                    .text_color(content(0.55)).child(icon("clock", 18.))
+                empty_note("clock").flex_1().min_h(px(160.))
                     .child(format!("Ask {} to put recurring work on a schedule, like a morning digest or a weekly report.", mono.label()))))
             .children(["Up next today", "Done today", "Later"].into_iter().zip(groups).filter(|(_, items)| !items.is_empty()).map(|(title, items)| {
                 div().flex_shrink_0().w_full().min_w_0().flex().flex_col().gap_1p5()
@@ -757,7 +749,7 @@ impl Monos {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = (h.id.clone(), run.at);
-        let expanded = self.habit_ui.expanded.contains(&key);
+        let expanded = self.habit_ui.expanded.contains_key(&key);
         let detail = run
             .report
             .as_ref()
@@ -823,14 +815,19 @@ impl Monos {
                             .text_color(content(0.4))
                             .child(time),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if detail {
-                            if !this.habit_ui.expanded.remove(&key) {
-                                this.habit_ui.expanded.insert(key.clone());
+                    .on_click({
+                        let key = key.clone();
+                        let project = mono.projects.first().cloned().unwrap_or_default();
+                        cx.listener(move |this, _, _, cx| {
+                            if detail {
+                                if this.habit_ui.expanded.remove(&key).is_none() {
+                                    let rows = this.report_rows(&key, &project);
+                                    this.habit_ui.expanded.insert(key.clone(), rows);
+                                }
+                                cx.notify();
                             }
-                            cx.notify();
-                        }
-                    })),
+                        })
+                    }),
             );
         if expanded && detail {
             let mut body = div()
@@ -852,20 +849,12 @@ impl Monos {
                 .pb_3()
                 .text_size(px(12.))
                 .line_height(px(20.));
-            if let Some(report) = &run.report {
-                for (ix, mut row) in crate::markdown_model::parse_full(report)
-                    .blocks
-                    .iter()
-                    .flat_map(|b| crate::markdown::rows(&b.block))
-                    .enumerate()
-                {
-                    crate::markdown::resolve_file_links(
-                        &mut row,
-                        &mono.projects.first().cloned().unwrap_or_default(),
-                    );
+            if run.report.is_some() {
+                let rows = self.habit_ui.expanded.get(&key).into_iter().flatten();
+                for (ix, row) in rows.enumerate() {
                     body = body.child(div().w_full().min_w_0().flex_shrink_0().child(
                         crate::markdown::body(
-                            &row,
+                            row,
                             format!("habit-report-{}-{}-{ix}", h.id, run.at).into(),
                             crate::markdown::Tone::Normal,
                             None,
@@ -879,6 +868,30 @@ impl Monos {
             card = card.child(body);
         }
         card.into_any_element()
+    }
+    fn report_rows(
+        &self,
+        (habit, at): &(String, u64),
+        project: &str,
+    ) -> Vec<crate::markdown::MarkdownRow> {
+        let Some(report) = self
+            .habits
+            .iter()
+            .find(|h| &h.id == habit)
+            .and_then(|h| h.runs.iter().find(|r| r.at == *at))
+            .and_then(|r| r.report.as_deref())
+        else {
+            return Vec::new();
+        };
+        crate::markdown_model::parse_full(report)
+            .blocks
+            .iter()
+            .flat_map(|b| crate::markdown::rows(&b.block))
+            .map(|mut row| {
+                crate::markdown::resolve_file_links(&mut row, project);
+                row
+            })
+            .collect()
     }
     fn new_habit_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let fresh = !self.fields.contains_key(&Field::Habit(HabitField::Name));

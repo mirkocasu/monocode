@@ -2110,6 +2110,66 @@ fn habit_detail_preserves_long_content_history_and_actions_without_edit_fields(
 }
 
 #[gpui::test]
+fn an_open_run_report_is_parsed_once_and_dropped_when_closed(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let mut h = Habit::new(
+        "Report".into(),
+        "Report on the project.".into(),
+        habits::Schedule::default(),
+        monocode_core::time::now_ms(),
+    )
+    .unwrap();
+    h.id = "parsed-report".into();
+    let at = monocode_core::time::now_ms() - 60_000;
+    h.runs.push(habits::Run {
+        at,
+        duration_ms: 1_000,
+        outcome: "posted".into(),
+        report: Some("**Result**\n\nAll good.\n\n- one\n- two".into()),
+        error: None,
+    });
+    s.window
+        .update(cx, |_, _, cx| {
+            s.manager.update(cx, |m, cx| {
+                m.settings = None;
+                m.overview_tab = OverviewTab::Habits;
+                m.habits = vec![h.clone()];
+                m.route = Some(Route::Habit(h.id.clone()));
+                cx.notify();
+            });
+        })
+        .unwrap();
+    let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
+    visual.run_until_parked();
+    let row_id: &'static str = format!("mono-habit-history-{}-{at}", h.id).leak();
+    let key = (h.id.clone(), at);
+    let row = visual.debug_bounds(row_id).unwrap();
+    visual.simulate_click(row.center(), Default::default());
+    visual.run_until_parked();
+    let parsed = s.manager.read_with(visual, |m, _| {
+        let rows = &m.habit_ui.expanded[&key];
+        assert!(!rows.is_empty());
+        rows.as_ptr() as usize
+    });
+    s.manager.update(visual, |_, cx| cx.notify());
+    visual.run_until_parked();
+    assert_eq!(
+        s.manager
+            .read_with(visual, |m, _| m.habit_ui.expanded[&key].as_ptr() as usize),
+        parsed,
+        "a redraw reuses the parsed report"
+    );
+    let row = visual.debug_bounds(row_id).unwrap();
+    visual.simulate_click(row.center(), Default::default());
+    visual.run_until_parked();
+    assert!(
+        s.manager
+            .read_with(visual, |m, _| m.habit_ui.expanded.is_empty())
+    );
+}
+
+#[gpui::test]
 fn new_habit_click_transfers_composer_focus_after_the_animated_page_mounts(
     cx: &mut TestAppContext,
 ) {

@@ -2,13 +2,13 @@
 //! tab's numbers without its drawing, its habits and documents. And the look
 //! the phone edits (`mono.update`), saved as the desktop's own editor does,
 //! and its soul and memory as Markdown (`mono.file`, `mono.saveFile`).
-use super::dashboard::{Day, levels, local_day, streak};
+use super::dashboard::{Day, habit_when, levels, streak};
 use super::*;
 use crate::shell::monos::MonoSession;
-use chrono::{DateTime, Local};
+use chrono::Local;
 use monocode_core::mono::files;
 use monocode_core::project_appearance::MASCOTS;
-use monocode_core::time::{now_ms, relative};
+use monocode_core::time::now_ms;
 use serde_json::{Value, json};
 
 impl Monos {
@@ -29,35 +29,6 @@ impl Monos {
             .ok_or("Mono is no longer available")?;
         let now = now_ms();
         let today = Local::now().date_naive();
-        let mine: Vec<&MonoSession> = views
-            .iter()
-            .filter(|v| mono.launches.iter().any(|l| l.session_id == v.id))
-            .collect();
-        let state = self
-            .chats
-            .get(&mono.id)
-            .map(|chat| chat.read(cx).mono_status().to_string())
-            .unwrap_or_else(|| "idle".into());
-        let busy: Vec<_> = mine.iter().filter(|v| v.busy).collect();
-        let state = match state.as_str() {
-            "idle" if !busy.is_empty() => "working",
-            s => s,
-        }
-        .to_string();
-        // The dashboard's live line, word for word.
-        let status = match (state.as_str(), busy.first()) {
-            ("needs-you", _) => "Waiting for your input".to_string(),
-            (_, Some(v)) if busy.len() > 1 => {
-                format!("Working on {} +{} more", v.title, busy.len() - 1)
-            }
-            (_, Some(v)) => format!("Working on {}", v.title),
-            ("working", None) => "Thinking…".to_string(),
-            _ => match mine.iter().map(|v| v.updated_at).max().filter(|t| *t > 0) {
-                Some(at) => format!("Idle · last active {} ago", relative(at, now)),
-                None => "Idle".to_string(),
-            },
-        };
-
         let (days, merged_today) = self.contributions_for(&mono, today, cx);
         let today_stats = days.last().copied();
         let habits: Vec<Habit> = if self.active.as_deref() == Some(id) {
@@ -65,50 +36,13 @@ impl Monos {
         } else {
             habits::load(&self.root, id).unwrap_or_default()
         };
-        let ran_today: usize = habits
-            .iter()
-            .map(|h| {
-                h.runs
-                    .iter()
-                    .filter(|r| local_day(r.at) == Some(today))
-                    .count()
-            })
-            .sum();
-        let still_today = habits
-            .iter()
-            .filter(|h| h.enabled && h.next_run_at > now && local_day(h.next_run_at) == Some(today))
-            .count();
-        let mut upcoming: Vec<_> = habits
-            .iter()
-            .filter(|h| h.enabled || self.habit_running_since(h).is_some())
-            .map(|h| (self.habit_running_since(h), h))
-            .collect();
-        upcoming.sort_by_key(|(running, h)| (running.is_none(), h.next_run_at));
-        let when = |running: Option<u64>, habit: &Habit| match running {
-            Some(since) => format!("Running · {}", relative(since, now)),
-            None => {
-                let day = DateTime::from_timestamp_millis(habit.next_run_at as i64)
-                    .map(|t| {
-                        let format = if local_day(habit.next_run_at) == Some(today) {
-                            "%H:%M"
-                        } else {
-                            "%a"
-                        };
-                        t.with_timezone(&Local).format(format).to_string()
-                    })
-                    .unwrap_or_default();
-                match relative(now, habit.next_run_at.max(now)) {
-                    soon if soon == "now" => format!("{day} · soon"),
-                    later => format!("{day} · in {later}"),
-                }
-            }
-        };
+        let profile = self.profile(&mono, views, &habits, now, today, cx);
         let mut documents = mono.documents.clone();
         documents.sort_by_key(|d| std::cmp::Reverse(d.updated_at.max(d.created_at)));
 
         Ok(json!({
-            "status": status,
-            "state": state,
+            "status": profile.ticker,
+            "state": profile.state.id(),
             "contributions": {
                 "total": days.iter().map(Day::count).sum::<u32>(),
                 "streak": streak(&days),
@@ -119,15 +53,15 @@ impl Monos {
                 "merged": merged_today,
                 "additions": today_stats.map_or(0, |d| d.additions),
                 "deletions": today_stats.map_or(0, |d| d.deletions),
-                "sessions": mine.iter().filter(|v| local_day(v.updated_at) == Some(today)).count(),
-                "habitsRan": ran_today,
-                "habitsTotal": ran_today + still_today,
+                "sessions": profile.sessions_today,
+                "habitsRan": profile.habits_ran,
+                "habitsTotal": profile.habits_ran + profile.habits_due,
             },
-            "upNext": upcoming.iter().take(3).map(|(running, h)| json!({
+            "upNext": profile.upcoming.iter().take(3).map(|(running, h)| json!({
                 "id": h.id,
                 "name": h.name,
                 "schedule": h.schedule.label(),
-                "when": when(*running, h),
+                "when": habit_when(*running, h, now, today),
                 "running": running.is_some(),
             })).collect::<Vec<_>>(),
             // Each habit whole for its page, its latest runs first.
@@ -137,7 +71,7 @@ impl Monos {
                 "instructions": h.instructions,
                 "schedule": h.schedule.label(),
                 "enabled": h.enabled,
-                "when": when(self.habit_running_since(h), h),
+                "when": habit_when(self.habit_running_since(h), h, now, today),
                 "running": self.habit_running_since(h).is_some(),
                 "lastRunAt": h.last_run_at,
                 "lastOutcome": h.last_outcome,

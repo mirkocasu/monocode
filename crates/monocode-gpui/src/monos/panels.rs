@@ -397,10 +397,10 @@ pub(super) fn matches_query(query: &str, haystack: &str) -> bool {
         .to_lowercase()
         .contains(&query.trim().to_lowercase())
 }
-/// monoPanelParts' EmptyState: an icon over a short, centred note.
-pub(super) fn empty_state(glyph: &'static str, message: &str) -> AnyElement {
+/// The icon and text style every empty state shares; the caller sizes it
+/// and adds its note.
+pub(super) fn empty_note(glyph: &'static str) -> gpui::Div {
     div()
-        .size_full()
         .flex()
         .flex_col()
         .items_center()
@@ -409,16 +409,25 @@ pub(super) fn empty_state(glyph: &'static str, message: &str) -> AnyElement {
         .px_6()
         .py_10()
         .text_center()
-        .child(icon(glyph, 18.).text_color(content(0.55)))
-        .child(
-            div()
-                .max_w(px(288.))
-                .text_size(px(12.))
-                .line_height(px(18.))
-                .text_color(content(0.55))
-                .child(message.to_string()),
-        )
+        .text_size(px(12.))
+        .line_height(px(18.))
+        .text_color(content(0.55))
+        .child(icon(glyph, 18.))
+}
+/// monoPanelParts' EmptyState: an icon over a short, centred note.
+pub(super) fn empty_state(glyph: &'static str, message: &str) -> AnyElement {
+    empty_note(glyph)
+        .size_full()
+        .child(div().max_w(px(288.)).child(message.to_string()))
         .into_any_element()
+}
+/// The small grey heading over a section of a Mono page.
+pub(super) fn section_title(title: &'static str) -> gpui::Div {
+    div()
+        .text_size(px(11.))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(content(0.4))
+        .child(title)
 }
 fn empty(message: &str) -> AnyElement {
     div()
@@ -435,10 +444,13 @@ struct LookChanged {
 }
 /// Enter in the name field: MonoMenu commits the name and closes.
 struct LookSubmitted;
+/// The names of `mono::COLORS_MONO`, in order.
+const COLOR_NAMES: [&str; 9] = [
+    "Blue", "Coral", "Yellow", "Green", "Pink", "Purple", "Teal", "Orange", "Indigo",
+];
 struct LookEditor {
     mono: Mono,
     name: Entity<Input>,
-    color: Entity<Input>,
     settings: bool,
     custom_open: bool,
     custom: Entity<super::color_picker::ColorPicker>,
@@ -454,24 +466,13 @@ impl LookEditor {
             f.set_text(mono.name.clone(), cx);
             f
         });
-        let color = cx.new(|cx| {
-            let mut f = Input::field("Custom Mono color", "#rrggbb", content(0.4), cx);
-            f.set_text(format!("#{:06x}", mono.color), cx);
-            f
-        });
         let custom = cx.new(|cx| super::color_picker::ColorPicker::new(mono.color, cx));
         let events = vec![
             cx.subscribe(
                 &custom,
                 |this, _, event: &super::color_picker::Picked, cx| {
                     this.mono.color = event.0;
-                    this.color.update(cx, |field, cx| {
-                        field.set_text(format!("#{:06x}", event.0), cx)
-                    });
-                    cx.emit(LookChanged {
-                        mono: this.mono.clone(),
-                    });
-                    cx.notify();
+                    this.look_changed(cx);
                 },
             ),
             cx.subscribe(&name, |this, input, _: &input::Changed, cx| {
@@ -483,31 +484,33 @@ impl LookEditor {
             cx.subscribe(&name, |_, _, _: &input::Submitted, cx| {
                 cx.emit(LookSubmitted)
             }),
-            cx.subscribe(&color, |this, input, _: &input::Changed, cx| {
-                let text = input.read(cx).content.trim();
-                if text.len() == 7
-                    && let Ok(color) = u32::from_str_radix(text.trim_start_matches('#'), 16)
-                {
-                    this.mono.color = color;
-                    this.custom
-                        .update(cx, |picker, cx| picker.set_color(color, cx));
-                    cx.emit(LookChanged {
-                        mono: this.mono.clone(),
-                    });
-                    cx.notify();
-                }
-            }),
         ];
         Self {
             mono,
             name,
-            color,
             settings: false,
             custom_open: false,
             custom,
             focus: cx.focus_handle(),
             _events: events,
         }
+    }
+    fn look_changed(&mut self, cx: &mut Context<Self>) {
+        cx.emit(LookChanged {
+            mono: self.mono.clone(),
+        });
+        cx.notify();
+    }
+    fn pick_mascot(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.mono.mascot = name.into();
+        self.look_changed(cx);
+    }
+    fn pick_color(&mut self, color: u32, cx: &mut Context<Self>) {
+        self.mono.color = color;
+        self.custom_open = false;
+        self.custom
+            .update(cx, |picker, cx| picker.set_color(color, cx));
+        self.look_changed(cx);
     }
 }
 impl gpui::Render for LookEditor {
@@ -517,9 +520,6 @@ impl gpui::Render for LookEditor {
         }
         // MonoMenu: the name, MascotPicker and the inline ColorPicker, each
         // ten columns wide.
-        const COLOR_NAMES: [&str; 9] = [
-            "Blue", "Coral", "Yellow", "Green", "Pink", "Purple", "Teal", "Orange", "Indigo",
-        ];
         let preset = mono::COLORS_MONO.contains(&self.mono.color);
         let swatch = |id: gpui::ElementId, label: SharedString, ring: bool, dot: AnyElement| {
             div()
@@ -597,13 +597,11 @@ impl gpui::Render for LookEditor {
                                         20.,
                                         !selected,
                                     ))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.mono.mascot = (*name).into();
-                                        cx.emit(LookChanged {
-                                            mono: this.mono.clone(),
-                                        });
-                                        cx.notify();
-                                    }))
+                                    .on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.pick_mascot(name, cx)
+                                        }),
+                                    )
                             })),
                     )
                     .child(
@@ -631,15 +629,7 @@ impl gpui::Render for LookEditor {
                                             .debug_selector(move || format!("mono-color-{ix}"))
                                             .on_click(
                                                 cx.listener(move |this, _, _, cx| {
-                                                    this.mono.color = color;
-                                                    this.custom_open = false;
-                                                    this.custom.update(cx, |picker, cx| {
-                                                        picker.set_color(color, cx)
-                                                    });
-                                                    cx.emit(LookChanged {
-                                                        mono: this.mono.clone(),
-                                                    });
-                                                    cx.notify();
+                                                    this.pick_color(color, cx)
                                                 }),
                                             )
                                         },
@@ -695,9 +685,6 @@ impl gpui::Render for LookEditor {
 }
 impl LookEditor {
     fn settings_controls(&self, cx: &mut Context<Self>) -> AnyElement {
-        const COLOR_NAMES: [&str; 9] = [
-            "Blue", "Coral", "Yellow", "Green", "Pink", "Purple", "Teal", "Orange", "Indigo",
-        ];
         div()
             .id("mono-settings-look-picker")
             .debug_selector(|| "mono-settings-look-picker".into())
@@ -745,13 +732,11 @@ impl LookEditor {
                                         32.,
                                         !selected,
                                     ))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.mono.mascot = (*name).into();
-                                        cx.emit(LookChanged {
-                                            mono: this.mono.clone(),
-                                        });
-                                        cx.notify();
-                                    }))
+                                    .on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.pick_mascot(name, cx)
+                                        }),
+                                    )
                             },
                         ))
                     })),
@@ -799,19 +784,11 @@ impl LookEditor {
                                                 div().size(px(28.)).rounded_full().bg(rgb(color)),
                                             ),
                                     )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.mono.color = color;
-                                        this.custom_open = false;
-                                        this.custom
-                                            .update(cx, |picker, cx| picker.set_color(color, cx));
-                                        this.color.update(cx, |f, cx| {
-                                            f.set_text(format!("#{color:06x}"), cx)
-                                        });
-                                        cx.emit(LookChanged {
-                                            mono: this.mono.clone(),
-                                        });
-                                        cx.notify();
-                                    }))
+                                    .on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.pick_color(color, cx)
+                                        }),
+                                    )
                                     .into_any_element()
                             } else {
                                 div()
