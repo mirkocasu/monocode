@@ -6,9 +6,17 @@ use std::time::Instant;
 impl Monos {
     pub(crate) fn native_detail_content(&self, cx: &App) -> bool {
         self.details.read(cx).native_content()
-            || matches!(&self.route, Some(Route::Document(id))
-                if self.current().is_some_and(|m| m.documents.iter().any(|d| &d.id == id && d.kind == "html")))
+            || self
+                .current()
+                .zip(self.route.as_ref())
+                .is_some_and(|(mono, route)| shows_html(mono, route))
     }
+}
+/// Whether `route` shows one of the Mono's legacy html documents: a native
+/// web view, which replaying cached quads would leave out of place.
+fn shows_html(mono: &Mono, route: &Route) -> bool {
+    matches!(route, Route::Document(id)
+        if mono.documents.iter().any(|d| &d.id == id && d.kind == "html"))
 }
 
 pub(crate) struct Overview {
@@ -113,9 +121,10 @@ impl Render for Overview {
             if frame.animating {
                 window.request_animation_frame();
             }
-            self.native_content = frame.pages.iter().any(|page| {
-                matches!(&page.route, Route::Document(id) if mono.documents.iter().any(|d| &d.id == id && d.kind == "html"))
-            });
+            self.native_content = frame
+                .pages
+                .iter()
+                .any(|page| shows_html(&mono, &page.route));
             let original = self.original_chrome;
             let _ = self.manager.update(cx, |m, cx| {
                 let content = m.overview_panel(&mono, window, cx);

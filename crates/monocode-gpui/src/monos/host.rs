@@ -32,6 +32,17 @@ fn id(v: &Value, key: &str) -> Result<i64, String> {
 fn flag(v: &Value, key: &str, default: bool) -> bool {
     v.get(key).and_then(Value::as_bool).unwrap_or(default)
 }
+/// A Mono's folder takes the same hue from the session-group palette, the
+/// project one. Indigo, the one Mono colour that palette lacks, files under
+/// purple.
+fn folder_color(color: u32) -> Option<usize> {
+    use monocode_core::project_appearance::COLORS;
+    const PURPLE: usize = 6;
+    COLORS
+        .iter()
+        .position(|c| *c == color)
+        .or(mono::COLORS_MONO.contains(&color).then_some(PURPLE))
+}
 fn fingerprint(call: &Call) -> String {
     monocode_core::util::ids::content_hash(&format!("{}:{}", call.action, call.input))
 }
@@ -73,11 +84,7 @@ impl Monos {
         );
         let receipt =
             serde_json::to_string(&(fingerprint(&call), result.clone())).unwrap_or_default();
-        let previous = self.writes.take();
-        self.writes = Some(cx.spawn(async move |_, cx| {
-            if let Some(previous) = previous {
-                previous.await;
-            }
+        self.writes.push(cx, async move |_, cx| {
             let work = cx
                 .background_executor()
                 .spawn(async move { locked(&store)?.save_setting(&receipt_key, &receipt) });
@@ -86,7 +93,7 @@ impl Monos {
                 .map(|_| ())
                 .map_err(|e| format!("Could not persist app result: {e}"));
             let _ = call.reply.send(reply.and(result));
-        }));
+        });
     }
     fn call_work(
         &mut self,
@@ -164,7 +171,7 @@ impl Monos {
         })
         .detach();
     }
-    pub(super) fn app_call(&mut self, call: Call, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn app_call(&mut self, call: Call, cx: &mut Context<Self>) {
         if let Err(error) = self.app_caller(&call) {
             let _ = call.reply.send(Err(error));
             return;
@@ -394,21 +401,21 @@ impl Monos {
                 return;
             }
             "sessions.list" | "sessions.read" => {
-                let views = self
+                let busy = self
                     .owner
                     .upgrade()
-                    .map(|owner| owner.read(cx).mono_session_views(cx))
+                    .map(|owner| owner.read(cx).mono_busy_sessions(cx))
                     .unwrap_or_default();
                 self.call_work(call,target,move|store|{
                     let db=locked(&store)?;let all=db.sessions()?;
                     let sessions:Vec<_>=all.iter().filter(|s|!hidden.contains(&s.id)&&s.cwd==project).collect();
                     let value=if action=="sessions.list" {
                         let drafts=db.draft_sessions()?;let metadata=db.mobile_session_metadata()?;
-                        json!({"cwd":project,"sessions":sessions.iter().map(|s|json!({"id":s.id,"sessionId":s.id,"title":s.title,"harness":s.provider,"model":metadata.get(&s.id).and_then(|m|m.model.clone()),"busy":views.iter().any(|v|v.id==s.id&&v.busy),"hasDraft":drafts.contains(&s.id),"archived":s.archived})).collect::<Vec<_>>()})
+                        json!({"cwd":project,"sessions":sessions.iter().map(|s|json!({"id":s.id,"sessionId":s.id,"title":s.title,"harness":s.provider,"model":metadata.get(&s.id).and_then(|m|m.model.clone()),"busy":busy.contains(&s.id),"hasDraft":drafts.contains(&s.id),"archived":s.archived})).collect::<Vec<_>>()})
                     }else{
                         let session=if let Some(id)=input["sessionId"].as_str(){db.resolve_session_id(id)?}else{id(&input,"sessionId")?};
                         if !sessions.iter().any(|s|s.id==session){return Err("Session is outside the assigned project".into());}
-                        db.app_conversation(session,&input,views.iter().any(|v|v.id==session&&v.busy),db.draft_sessions()?.contains(&session))?
+                        db.app_conversation(session,&input,busy.contains(&session),db.draft_sessions()?.contains(&session))?
                     };
                     Ok((value,Effect::None))
                 },cx);
@@ -423,17 +430,17 @@ impl Monos {
                         return;
                     }
                 };
-                let view = self
-                    .owner
-                    .upgrade()
-                    .and_then(|owner| {
-                        owner.update(cx, |owner, cx| owner.mono_ensure_session(session, cx))
-                    })
-                    .filter(|v| {
-                        monocode_core::files::path_key(&v.read(cx).summary.cwd)
-                            == monocode_core::files::path_key(&project)
-                    });
-                let Some(view) = view else {
+                let owner = self.owner.upgrade();
+                let inside = owner.as_ref().is_some_and(|owner| {
+                    owner
+                        .read(cx)
+                        .mono_session_view(session, cx)
+                        .is_some_and(|v| {
+                            monocode_core::files::path_key(&v.cwd)
+                                == monocode_core::files::path_key(&project)
+                        })
+                });
+                let Some(owner) = owner.filter(|_| inside) else {
                     self.finish_call(
                         call,
                         Err("Session is outside the assigned project".into()),
@@ -442,6 +449,17 @@ impl Monos {
                     return;
                 };
                 if action == "sessions.send" || action == "sessions.draft" {
+                    // Only a session it drives needs its conversation loaded.
+                    let Some(view) =
+                        owner.update(cx, |owner, cx| owner.mono_ensure_session(session, cx))
+                    else {
+                        self.finish_call(
+                            call,
+                            Err("Session is outside the assigned project".into()),
+                            cx,
+                        );
+                        return;
+                    };
                     if view.read(cx).busy
                         || view.read(cx).mono_external_pending()
                         || !view.read(cx).input.read(cx).content.trim().is_empty()
@@ -503,7 +521,9 @@ impl Monos {
                     }
                     self.save(cx);
                     if action == "sessions.stop" {
-                        view.update(cx, |v, cx| v.stop_if_busy(cx));
+                        if let Some(view) = owner.read(cx).mono_session_entity(session) {
+                            view.update(cx, |v, cx| v.stop_if_busy(cx));
+                        }
                     } else {
                         let delete = action == "sessions.delete";
                         let owner = self.owner.clone();
@@ -535,11 +555,11 @@ impl Monos {
                         return;
                     }
                 };
-                let allowed = self
-                    .owner
-                    .upgrade()
-                    .and_then(|o| o.update(cx, |owner, cx| owner.mono_ensure_session(session, cx)))
-                    .is_some_and(|v| v.read(cx).summary.cwd == project);
+                let allowed = self.owner.upgrade().is_some_and(|o| {
+                    o.read(cx)
+                        .mono_session_view(session, cx)
+                        .is_some_and(|v| v.cwd == project)
+                });
                 if !allowed {
                     self.finish_call(call, Err("Session is outside this project".into()), cx);
                     return;
@@ -612,10 +632,8 @@ impl Monos {
                     let view = self
                         .owner
                         .upgrade()
-                        .and_then(|o| {
-                            o.update(cx, |owner, cx| owner.mono_ensure_session(session, cx))
-                        })
-                        .filter(|v| mono.works_on(&v.read(cx).summary.cwd));
+                        .and_then(|o| o.read(cx).mono_session_view(session, cx))
+                        .filter(|v| mono.works_on(&v.cwd));
                     let Some(view) = view else {
                         self.finish_call(
                             call,
@@ -624,12 +642,8 @@ impl Monos {
                         );
                         return;
                     };
-                    card["title"] = json!(view.read(cx).summary.title);
-                    card["state"] = json!(if view.read(cx).busy {
-                        "Working"
-                    } else {
-                        "Saved"
-                    });
+                    card["title"] = json!(view.title);
+                    card["state"] = json!(if view.busy { "Working" } else { "Saved" });
                 }
                 if card["type"] == "pr" {
                     let cwd = mono.projects.first().cloned().unwrap_or_else(|| {
@@ -708,8 +722,7 @@ impl Monos {
                                     m.documents.push(document.clone());
                                 }
                             }
-                            self.documents.remove(&id);
-                            self.html_documents.remove(&id);
+                            self.forget_document(&id);
                             self.hold_card(call.session,&mono.id,json!({"id":monocode_core::util::ids::new_id(),"type":"document","documentId":id,"title":document.title,"summary":document.summary}));
                             self.save(cx);
                             Ok(json!(document))
@@ -775,29 +788,20 @@ if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=ena
             .or_else(|| groups.create_folder(&[session], monocode_core::util::ids::new_id()));
         if let Some(folder) = folder {
             groups.rename_folder(&folder, &mono.label());
-            let color = mono::COLORS_MONO
-                .iter()
-                .position(|c| *c == mono.color)
-                .map(|n| if n == 8 { 6 } else { n + 1 });
-            groups.set_color(&folder, color);
+            groups.set_color(&folder, folder_color(mono.color));
             groups.add_to_folder(&folder, session);
         }
         let _ = self.owner.update(cx, |o, cx| {
             o.mono_apply_groups(project.clone(), groups.clone(), cx)
         });
         let store = self.store.clone();
-        cx.background_executor()
-            .spawn(async move {
-                let _ = locked(&store).and_then(|db| db.save_groups(&project, &groups));
-            })
-            .detach();
+        let work = cx
+            .background_executor()
+            .spawn(async move { locked(&store)?.save_groups(&project, &groups) });
+        self.surface(work, cx);
     }
     pub(super) fn check_completions(&mut self, cx: &mut Context<Self>) {
-        let views = self
-            .owner
-            .upgrade()
-            .map(|o| o.read(cx).mono_session_views(cx))
-            .unwrap_or_default();
+        let owner = self.owner.upgrade();
         let mut ready = Vec::new();
         for mono in &self.roster.monos {
             let groups: HashSet<_> = mono
@@ -828,9 +832,9 @@ if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=ena
                     .collect();
                 if !children.is_empty()
                     && children.iter().all(|l| {
-                        views
-                            .iter()
-                            .find(|v| v.id == l.session_id)
+                        owner
+                            .as_ref()
+                            .and_then(|o| o.read(cx).mono_session_view(l.session_id, cx))
                             .is_none_or(|v| !v.busy && v.has_messages)
                     })
                     && !self.completion_work.contains(&(mono.id.clone(), group))
@@ -876,5 +880,23 @@ if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=ena
                 });
             }).detach();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mono_folders_keep_their_hue_in_the_group_palette() {
+        use monocode_core::project_appearance::COLORS;
+        for (n, &color) in mono::COLORS_MONO.iter().enumerate() {
+            let index = folder_color(color).unwrap();
+            assert_eq!(index, if n == 8 { 6 } else { n + 1 });
+            if n < 8 {
+                assert_eq!(COLORS[index], color);
+            }
+        }
+        assert_eq!(folder_color(0x123456), None);
     }
 }

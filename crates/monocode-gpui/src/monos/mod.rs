@@ -46,10 +46,11 @@ use monocode_core::{
     provider::Kind,
     store::Session,
 };
-use panels::{OpenPicker, OverviewTab, Route, SettingsSection};
+use panels::{Field, HabitField, OpenPicker, OverviewTab, Route, SettingsSection};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
 pub(crate) struct Changed;
@@ -63,6 +64,47 @@ pub(crate) struct OverviewChrome {
     routed: bool,
     counts: (usize, usize, usize, usize),
 }
+/// A Mono at a glance, as its rail dot, its title and its floating panel
+/// show it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MonoStatus {
+    Working,
+    NeedsYou,
+    Idle,
+}
+impl MonoStatus {
+    fn of(chat: Option<&Entity<Conversation>>, cx: &App) -> Self {
+        match chat.map(|c| c.read(cx).mono_status()) {
+            Some("working") => Self::Working,
+            Some("needs-you") => Self::NeedsYou,
+            _ => Self::Idle,
+        }
+    }
+    /// The name the avatar animates by.
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::NeedsYou => "needs-you",
+            Self::Idle => "idle",
+        }
+    }
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Working => "Working",
+            Self::NeedsYou => "Needs you",
+            Self::Idle => "Idle",
+        }
+    }
+    /// MonoStatusDot and MonoStatus's dot: accent when it needs you, the
+    /// Mono's color while it works, grey at rest.
+    pub(crate) fn fill(self, color: u32) -> gpui::Hsla {
+        match self {
+            Self::Working => rgb(color).into(),
+            Self::NeedsYou => accent_color(),
+            Self::Idle => content(0.3),
+        }
+    }
+}
 struct RunningHabit {
     mono: String,
     habit: String,
@@ -73,6 +115,26 @@ struct RunningHabit {
     waiting_since: Option<u64>,
     cards: Vec<serde_json::Value>,
     mailbox: Vec<String>,
+}
+/// Store writes that land in the order they were made. A bridge call's
+/// receipt and reply queue behind the roster save that call made, so an agent
+/// only hears a change succeeded once that change is on disk.
+#[derive(Default)]
+struct Writes(Option<gpui::Task<()>>);
+impl Writes {
+    fn push(
+        &mut self,
+        cx: &mut Context<Monos>,
+        write: impl AsyncFnOnce(WeakEntity<Monos>, &mut gpui::AsyncApp) + 'static,
+    ) {
+        let previous = self.0.take();
+        self.0 = Some(cx.spawn(async move |this, cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            write(this, cx).await;
+        }));
+    }
 }
 pub(crate) struct Monos {
     #[cfg(all(target_os = "macos", not(test)))]
@@ -89,8 +151,10 @@ pub(crate) struct Monos {
     observations: Vec<Subscription>,
     _bridge_task: Option<gpui::Task<()>>,
     _clock: Option<gpui::Task<()>>,
-    writes: Option<gpui::Task<()>>,
+    writes: Writes,
     loading_chats: HashSet<String>,
+    /// Bumped when a Mono's chat is replaced, so a load begun before is dropped.
+    chat_loads: HashMap<String, u64>,
     work: work::Cache,
     pub(crate) error: Option<String>,
     notice_region: AnchorSlot,
@@ -107,10 +171,12 @@ pub(crate) struct Monos {
     route: Option<Route>,
     settings: Option<SettingsSection>,
     settings_focus: gpui::FocusHandle,
-    fields: HashMap<String, Entity<Input>>,
+    fields: HashMap<panels::Field, Entity<Input>>,
+    /// Saves a name once typing pauses.
+    renaming: Option<gpui::Task<()>>,
     memory_edit: Option<String>,
     memory_adding: bool,
-    memory_pending: HashSet<String>,
+    memory_pending: HashSet<panels::Field>,
     field_blurs: HashSet<gpui::EntityId>,
     file_versions: HashMap<String, (String, String)>,
     saving_files: HashSet<String>,
@@ -133,11 +199,18 @@ pub(crate) struct Monos {
     visual_documents: HashMap<String, Entity<crate::visuals::VisualView>>,
     project_changes: changes::ProjectChanges,
     review: Option<Entity<crate::review::ReviewPane>>,
-    activity: Option<(String, Entity<crate::transcript::TranscriptView>)>,
-    activity_turn: Option<usize>,
+    activity: Option<(u64, Entity<crate::transcript::TranscriptView>)>,
+    /// The turn the Activity tab shows, counted from the newest loaded page:
+    /// older pages loading above it don't move it.
+    activity_turn: Option<isize>,
     rail_ids: Vec<String>,
     running: HashMap<i64, RunningHabit>,
     active_run: Option<i64>,
+    /// Habit settlements whose habits.json write hasn't landed yet.
+    finishing: usize,
+    run_hooks: scheduler::RunHooks,
+    /// The minute the clock labels were last drawn for.
+    clock_minute: u64,
     completion_work: HashSet<(String, u64)>,
     /// The open background dialog, centred in the window it opened in.
     background: Option<(
@@ -325,8 +398,9 @@ impl Monos {
             observations: Vec::new(),
             _bridge_task: None,
             _clock: None,
-            writes: None,
+            writes: Writes::default(),
             loading_chats: HashSet::new(),
+            chat_loads: HashMap::new(),
             work: work::Cache::default(),
             error: roster_error,
             notice_region,
@@ -342,6 +416,7 @@ impl Monos {
             settings: None,
             settings_focus: cx.focus_handle(),
             fields: HashMap::new(),
+            renaming: None,
             memory_edit: None,
             memory_adding: false,
             memory_pending: HashSet::new(),
@@ -371,6 +446,9 @@ impl Monos {
             rail_ids: Vec::new(),
             running: HashMap::new(),
             active_run: None,
+            finishing: 0,
+            run_hooks: Default::default(),
+            clock_minute: 0,
             completion_work: HashSet::new(),
             background: None,
             backgrounds: HashMap::new(),
@@ -391,10 +469,7 @@ impl Monos {
         if let Some(rx) = rx {
             this._bridge_task = Some(cx.spawn(async move |this, cx| {
                 while let Ok(call) = rx.recv().await {
-                    if this
-                        .update_in(cx, |this, window, cx| this.app_call(call, window, cx))
-                        .is_err()
-                    {
+                    if this.update(cx, |this, cx| this.app_call(call, cx)).is_err() {
                         break;
                     }
                 }
@@ -405,10 +480,7 @@ impl Monos {
                 cx.background_executor()
                     .timer(Duration::from_secs(10))
                     .await;
-                if this
-                    .update_in(cx, |this, window, cx| this.tick(window, cx))
-                    .is_err()
-                {
+                if this.update(cx, |this, cx| this.tick(cx)).is_err() {
                     break;
                 }
             }
@@ -491,16 +563,7 @@ impl Monos {
         let Some(mono) = self.current() else {
             return div().flex_1().min_w_0().into_any_element();
         };
-        let state = self
-            .chats
-            .get(&mono.id)
-            .map(|chat| chat.read(cx).mono_status())
-            .unwrap_or("idle");
-        let status = match state {
-            "working" => "Working",
-            "needs-you" => "Needs you",
-            _ => "Idle",
-        };
+        let state = MonoStatus::of(self.chats.get(&mono.id), cx);
         div()
             .id("original-mono-title")
             .debug_selector(|| "original-mono-title".into())
@@ -515,9 +578,9 @@ impl Monos {
             .child(avatar::avatar(
                 &mono.mascot,
                 mono.color,
-                state,
+                state.id(),
                 16.,
-                state == "idle",
+                state == MonoStatus::Idle,
             ))
             .child(
                 div()
@@ -535,12 +598,12 @@ impl Monos {
                     .flex_shrink_0()
                     .text_size(px(12.))
                     .font_weight(gpui::FontWeight::NORMAL)
-                    .text_color(if state == "needs-you" {
+                    .text_color(if state == MonoStatus::NeedsYou {
                         accent_color()
                     } else {
                         content(0.45)
                     })
-                    .child(status),
+                    .child(state.label()),
             )
             .into_any_element()
     }
@@ -566,16 +629,8 @@ impl Monos {
     pub(crate) fn open_chat(&self, id: &str) -> Option<Entity<Conversation>> {
         self.chats.get(id).cloned()
     }
-    /// A Mono's chat for a paired phone, opening it in the background when
-    /// it is not open yet.
-    pub(crate) fn mobile_chat(
-        &mut self,
-        id: &str,
-        cx: &mut Context<Self>,
-    ) -> Option<Entity<Conversation>> {
-        self.pane_chat(id, cx)
-    }
-    /// A Mono's chat for a split pane, loading it when it is not open yet.
+    /// A Mono's chat for a split pane or a paired phone, loading it in the
+    /// background when it is not open yet.
     pub(crate) fn pane_chat(
         &mut self,
         id: &str,
@@ -620,6 +675,18 @@ impl Monos {
             }
         }
     }
+    /// Shows a background write's failure in the error banner.
+    fn surface(&self, work: gpui::Task<Result<(), String>>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = work.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.error = Some(e);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.sync_status(cx);
         cx.emit(Changed);
@@ -638,11 +705,7 @@ impl Monos {
                 )
             })
             .collect::<Vec<_>>();
-        let previous = self.writes.take();
-        self.writes = Some(cx.spawn(async move |this, cx| {
-            if let Some(previous) = previous {
-                previous.await;
-            }
+        self.writes.push(cx, async move |this, cx| {
             let work = cx.background_executor().spawn(async move {
                 let db = locked(&store)?;
                 roster.save(&db)
@@ -660,7 +723,7 @@ impl Monos {
                     }
                 }
             });
-        }));
+        });
         self.changed(cx);
     }
     fn ensure_chat(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -670,6 +733,7 @@ impl Monos {
         let Some(mono) = self.roster.get(id).cloned() else {
             return;
         };
+        let load = self.chat_loads.get(id).copied().unwrap_or_default();
         let store = self.store.clone();
         let prefs = self.prefs.clone();
         let id = id.to_string();
@@ -719,6 +783,17 @@ impl Monos {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
+                if this.chat_loads.get(&id).copied().unwrap_or_default() != load {
+                    // A chat this load created has no Mono to belong to.
+                    if let Ok((summary, Some(_), _)) = result {
+                        let store = this.store.clone();
+                        let work = cx
+                            .background_executor()
+                            .spawn(async move { locked(&store)?.delete(summary.id) });
+                        this.surface(work, cx);
+                    }
+                    return;
+                }
                 this.loading_chats.remove(&id);
                 let (summary, settings, delivered) = match result {
                     Ok(value) => value,
@@ -823,27 +898,30 @@ impl Monos {
                 let source = id.clone();
                 this.observations.push(cx.subscribe(
                     &transcript,
-                    move |this, _, event: &crate::transcript::MonoResponseAction, cx| match event {
-                        crate::transcript::MonoResponseAction::Queue { id, remove } => {
-                            this.queue_changed(&source, id, *remove, cx)
-                        }
-                        crate::transcript::MonoResponseAction::Activity(turn) => {
-                            this.activity_turn = Some(*turn);
-                            this.show_overview(cx);
-                            this.route = None;
-                            this.overview_tab = OverviewTab::Activity;
-                            cx.notify();
-                        }
-                        crate::transcript::MonoResponseAction::Quote { text, window } => {
-                            let target = target.clone();
-                            let text = text.clone();
-                            let handle = *window;
-                            let app: &mut App = cx;
-                            app.defer(move |cx| {
-                                let _ = handle.update(cx, |_, window, cx| {
-                                    target.update(cx, |v, cx| v.mono_quote(&text, window, cx))
+                    move |this, transcript, event: &crate::transcript::MonoResponseAction, cx| {
+                        match event {
+                            crate::transcript::MonoResponseAction::Queue { id, remove } => {
+                                this.queue_changed(&source, id, *remove, cx)
+                            }
+                            crate::transcript::MonoResponseAction::Activity(turn) => {
+                                let base = panels::history_base(transcript.read(cx));
+                                this.activity_turn = Some(*turn as isize - base as isize);
+                                this.show_overview(cx);
+                                this.route = None;
+                                this.overview_tab = OverviewTab::Activity;
+                                cx.notify();
+                            }
+                            crate::transcript::MonoResponseAction::Quote { text, window } => {
+                                let target = target.clone();
+                                let text = text.clone();
+                                let handle = *window;
+                                let app: &mut App = cx;
+                                app.defer(move |cx| {
+                                    let _ = handle.update(cx, |_, window, cx| {
+                                        target.update(cx, |v, cx| v.mono_quote(&text, window, cx))
+                                    });
                                 });
-                            });
+                            }
                         }
                     },
                 ));
@@ -875,6 +953,11 @@ impl Monos {
             });
         })
         .detach();
+    }
+    fn forget_chat_load(&mut self, id: &str) {
+        if self.loading_chats.remove(id) {
+            *self.chat_loads.entry(id.to_string()).or_default() += 1;
+        }
     }
     /// Retry clears a queued message's error; discard drops it.
     fn queue_changed(&mut self, source: &str, id: &str, remove: bool, cx: &mut Context<Self>) {
@@ -1077,7 +1160,7 @@ impl Monos {
             self.pause_changes(cx);
             self.route = None;
             self.details.update(cx, |details, cx| details.reset(cx));
-            self.fields.retain(|k, _| k.starts_with("file:"));
+            self.fields.retain(|k, _| matches!(k, Field::File(_)));
             self.files = None;
             self.activity_turn = None;
             self.memory_adding = false;
@@ -1292,11 +1375,8 @@ impl Monos {
             })
             .children(roster.into_iter().enumerate().map(|(index, mono)| {
                 let active = self.active.as_deref() == Some(&mono.id);
-                let state = self
-                    .chats
-                    .get(&mono.id)
-                    .map(|v| v.read(cx).mono_status())
-                    .unwrap_or("idle");
+                let status = MonoStatus::of(self.chats.get(&mono.id), cx);
+                let state = status.id();
                 let unread = self
                     .chats
                     .get(&mono.id)
@@ -1367,13 +1447,7 @@ impl Monos {
                                         .rounded_full()
                                         .border_1()
                                         .border_color(rgb(crate::right_panel::BACKGROUND_BASE))
-                                        .bg(if state == "working" {
-                                            rgb(mono.color).into()
-                                        } else if state == "needs-you" {
-                                            accent_color()
-                                        } else {
-                                            content(0.3)
-                                        }),
+                                        .bg(status.fill(mono.color)),
                                 )
                             }),
                     )

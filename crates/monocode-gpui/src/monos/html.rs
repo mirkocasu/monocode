@@ -87,6 +87,43 @@ struct Hosted {
     web: Retained<WKWebView>,
     _guard: Retained<NavigationGuard>,
     markup: Arc<str>,
+    /// Where the last paint put the view; `None` while it is hidden.
+    placed: Option<Placement>,
+}
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Placement {
+    parent: usize,
+    clip: NSRect,
+    web: NSRect,
+    zoom: f32,
+}
+/// The AppKit calls a paint needs to move the view to a new placement.
+#[cfg(target_os = "macos")]
+#[derive(Debug, PartialEq)]
+struct Moves {
+    attach: bool,
+    clip: bool,
+    web: bool,
+    zoom: bool,
+}
+#[cfg(target_os = "macos")]
+impl Placement {
+    fn moves_from(&self, last: Option<&Placement>) -> Moves {
+        Moves {
+            attach: last.is_none_or(|l| l.parent != self.parent),
+            clip: last.is_none_or(|l| l.clip != self.clip),
+            web: last.is_none_or(|l| l.web != self.web),
+            zoom: last.is_none_or(|l| l.zoom != self.zoom),
+        }
+    }
+}
+#[cfg(target_os = "macos")]
+impl Hosted {
+    fn hide(&mut self) {
+        self.clip.setHidden(true);
+        self.placed = None;
+    }
 }
 #[cfg(target_os = "macos")]
 struct Markup {
@@ -170,8 +207,8 @@ impl Html {
     }
     pub(super) fn hide(&self) {
         #[cfg(target_os = "macos")]
-        if let Some(view) = self.view.borrow().as_ref() {
-            view.clip.setHidden(true);
+        if let Some(view) = self.view.borrow_mut().as_mut() {
+            view.hide();
         }
     }
 }
@@ -203,8 +240,8 @@ impl gpui::Render for Html {
                     let bounds = bounds.map(|v| v * zoom);
                     let mut view = view.borrow_mut();
                     if clipped.size.width <= gpui::px(0.) || clipped.size.height <= gpui::px(0.) {
-                        if let Some(view) = view.as_ref() {
-                            view.clip.setHidden(true);
+                        if let Some(view) = view.as_mut() {
+                            view.hide();
                         }
                         return;
                     }
@@ -265,6 +302,7 @@ impl gpui::Render for Html {
                                 web,
                                 _guard: guard,
                                 markup: html.clone(),
+                                placed: None,
                             }
                         };
                         *view = Some(hosted);
@@ -277,16 +315,34 @@ impl gpui::Render for Html {
                             }
                             view.markup = html.clone();
                         }
-                        parent.addSubview_positioned_relativeTo(
-                            &view.clip,
-                            NSWindowOrderingMode::Above,
-                            None,
-                        );
                         view.clip.ivars().set(interactive);
-                        view.clip.setFrame(rect);
-                        view.web.setFrame(web_rect);
-                        unsafe { view.web.setPageZoom(f64::from(zoom)) };
-                        view.clip.setHidden(false);
+                        let placement = Placement {
+                            parent: parent as *const NSView as usize,
+                            clip: rect,
+                            web: web_rect,
+                            zoom,
+                        };
+                        let moves = placement.moves_from(view.placed.as_ref());
+                        if moves.attach {
+                            parent.addSubview_positioned_relativeTo(
+                                &view.clip,
+                                NSWindowOrderingMode::Above,
+                                None,
+                            );
+                        }
+                        if moves.clip {
+                            view.clip.setFrame(rect);
+                        }
+                        if moves.web {
+                            view.web.setFrame(web_rect);
+                        }
+                        if moves.zoom {
+                            unsafe { view.web.setPageZoom(f64::from(zoom)) };
+                        }
+                        if view.placed.is_none() {
+                            view.clip.setHidden(false);
+                        }
+                        view.placed = Some(placement);
                     }
                 },
             )
@@ -319,5 +375,60 @@ mod tests {
         assert!(!html.contains("allow-same-origin"));
         assert!(html.contains("connect-src 'none'"));
         assert!(html.contains("&lt;script&gt;"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_paint_in_the_same_place_moves_nothing() {
+        let rect = |x| NSRect::new(NSPoint::new(x, 0.), NSSize::new(100., 50.));
+        let placed = Placement {
+            parent: 1,
+            clip: rect(0.),
+            web: rect(0.),
+            zoom: 1.,
+        };
+        let all = Moves {
+            attach: true,
+            clip: true,
+            web: true,
+            zoom: true,
+        };
+        assert_eq!(placed.moves_from(None), all);
+        assert_eq!(
+            placed.moves_from(Some(&placed)),
+            Moves {
+                attach: false,
+                clip: false,
+                web: false,
+                zoom: false,
+            }
+        );
+        let scrolled = Placement {
+            web: rect(-20.),
+            ..placed
+        };
+        assert_eq!(
+            scrolled.moves_from(Some(&placed)),
+            Moves {
+                attach: false,
+                clip: false,
+                web: true,
+                zoom: false,
+            }
+        );
+        let elsewhere = Placement {
+            parent: 2,
+            zoom: 1.25,
+            ..placed
+        };
+        assert_eq!(
+            elsewhere.moves_from(Some(&placed)),
+            Moves {
+                attach: true,
+                clip: false,
+                web: false,
+                zoom: true,
+            }
+        );
     }
 }

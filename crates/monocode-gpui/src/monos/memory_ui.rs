@@ -93,13 +93,8 @@ impl Monos {
                                 this.memory_edit = None;
                                 this.memory_adding = true;
                                 this.error = None;
-                                let editor = this.field(
-                                    "memory-fact",
-                                    "New memory",
-                                    String::new(),
-                                    false,
-                                    cx,
-                                );
+                                let editor =
+                                    this.field(Field::NewMemory, "New memory", String::new(), cx);
                                 editor.update(cx, |f, cx| f.set_text(String::new(), cx));
                                 window.focus(&editor.focus_handle(cx), cx);
                                 cx.notify();
@@ -164,24 +159,20 @@ impl Monos {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let key = original
-            .map(|line| {
-                format!(
-                    "memory-edit:{}:{}",
-                    mono.id,
-                    monocode_core::util::ids::content_hash(line)
-                )
-            })
-            .unwrap_or_else(|| "memory-fact".into());
+        let key = original.map_or(Field::NewMemory, |line| {
+            Field::MemoryEdit(
+                mono.id.clone(),
+                monocode_core::util::ids::content_hash(line),
+            )
+        });
         let editor = self.field(
-            &key,
+            key.clone(),
             if original.is_some() {
                 "Edit memory"
             } else {
                 "New memory"
             },
             original.map(memory::fact).unwrap_or_default(),
-            false,
             cx,
         );
         editor.update(cx, |f, cx| {
@@ -209,7 +200,7 @@ impl Monos {
             ));
         }
         div()
-            .id(SharedString::from(format!("memory-editor-{key}")))
+            .id(SharedString::from(format!("memory-editor-{key:?}")))
             .flex()
             .items_start()
             .gap_2p5()
@@ -315,13 +306,11 @@ impl Monos {
                                 this.memory_adding = false;
                                 this.memory_edit = Some(edit.clone());
                                 this.error = None;
-                                let key = format!(
-                                    "memory-edit:{}:{}",
-                                    this.active.as_deref().unwrap_or_default(),
-                                    monocode_core::util::ids::content_hash(&edit)
+                                let key = Field::MemoryEdit(
+                                    this.active.clone().unwrap_or_default(),
+                                    monocode_core::util::ids::content_hash(&edit),
                                 );
-                                let field =
-                                    this.field(&key, "Edit memory", memory::fact(&edit), false, cx);
+                                let field = this.field(key, "Edit memory", memory::fact(&edit), cx);
                                 window.focus(&field.focus_handle(cx), cx);
                                 cx.notify();
                             })),
@@ -345,18 +334,16 @@ impl Monos {
                                         move |this, _, window, cx| {
                                             this.memory_adding = false;
                                             this.memory_edit = Some(edit_button.clone());
-                                            let key = format!(
-                                                "memory-edit:{}:{}",
-                                                this.active.as_deref().unwrap_or_default(),
+                                            let key = Field::MemoryEdit(
+                                                this.active.clone().unwrap_or_default(),
                                                 monocode_core::util::ids::content_hash(
-                                                    &edit_button
-                                                )
+                                                    &edit_button,
+                                                ),
                                             );
                                             let field = this.field(
-                                                &key,
+                                                key,
                                                 "Edit memory",
                                                 memory::fact(&edit_button),
-                                                false,
                                                 cx,
                                             );
                                             window.focus(&field.focus_handle(cx), cx);
@@ -385,7 +372,7 @@ impl Monos {
     fn commit_memory_input(
         &mut self,
         id: &str,
-        key: &str,
+        key: &Field,
         original: Option<&str>,
         close: bool,
         cx: &mut Context<Self>,
@@ -412,13 +399,13 @@ impl Monos {
             cx.notify();
             return;
         }
-        if !self.memory_pending.insert(key.to_string()) {
+        if !self.memory_pending.insert(key.clone()) {
             return;
         }
         let (root, id, key, original) = (
             self.root.clone(),
             id.to_string(),
-            key.to_string(),
+            key.clone(),
             original.map(str::to_owned),
         );
         let (target, content) = (id.clone(), text.clone());

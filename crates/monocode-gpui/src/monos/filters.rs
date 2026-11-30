@@ -120,17 +120,16 @@ impl Monos {
                 };
                 let store = this.store.clone();
                 let text = serde_json::to_string(f).unwrap_or_default();
-                cx.background_executor()
-                    .spawn(async move {
-                        let _ = locked(&store)
-                            .and_then(|db| db.save_setting("mono-session-filters", &text));
-                    })
-                    .detach();
+                let work = cx.background_executor().spawn(async move {
+                    locked(&store)?.save_setting("mono-session-filters", &text)
+                });
+                this.surface(work, cx);
             }
             this.picker = None;
             cx.notify();
         });
         self.picker = Some(OpenPicker {
+            schedule: None,
             menu,
             anchor: Anchor::Slot(self.session_filter_anchor.clone()),
             width: 228.,

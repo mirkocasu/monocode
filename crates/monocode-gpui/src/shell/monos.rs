@@ -46,38 +46,64 @@ impl Shell {
     pub(crate) fn mono_quick_compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_quick_composer(window, cx);
     }
+    pub(crate) fn mono_details_open(&self) -> bool {
+        self.workspace.right_panel_open
+    }
     pub(super) fn mono_active(&self, cx: &App) -> bool {
         self.monos
             .as_ref()
             .is_some_and(|m| m.read(cx).active.is_some())
     }
-    pub(crate) fn mono_session_views(&self, cx: &App) -> Vec<MonoSession> {
-        // A Mono's launches are usually hidden from the sidebar, so they are
-        // known by summary only, outside the sidebar's order.
-        let listed: HashSet<_> = self.order.iter().collect();
-        let hidden = self
-            .session_summaries
-            .keys()
-            .filter(|id| !listed.contains(id));
-        self.order
+    /// A session as a Mono's panels show it. A Mono's launches are usually
+    /// hidden from the sidebar, so most are known by summary only.
+    pub(crate) fn mono_session_view(&self, id: i64, cx: &App) -> Option<MonoSession> {
+        if !self.sessions.contains_key(&id) && !self.session_summaries.contains_key(&id) {
+            return None;
+        }
+        let metadata = self.session_metadata(id, cx);
+        let live = self.sessions.get(&id).map(|v| v.read(cx));
+        Some(MonoSession {
+            id,
+            title: metadata.summary.title.clone(),
+            cwd: metadata.summary.cwd.clone(),
+            busy: metadata.busy || live.is_some_and(|v| v.mono_external_pending()),
+            has_messages: metadata.summary.has_messages,
+            archived: metadata.summary.archived,
+            updated_at: metadata.summary.updated_at,
+            needs_input: metadata.needs_approval(),
+            branch: live.and_then(|v| v.branch_name()).map(str::to_owned),
+            model: live.map(|v| v.mono_model_label()).unwrap_or_default(),
+        })
+    }
+    /// The sessions `mono` launched that this window knows, each once, in
+    /// launch order.
+    pub(crate) fn mono_launch_views(
+        &self,
+        mono: &monocode_core::mono::Mono,
+        cx: &App,
+    ) -> Vec<MonoSession> {
+        let mut seen = HashSet::new();
+        mono.launches
             .iter()
-            .chain(hidden)
-            .map(|&id| {
-                let metadata = self.session_metadata(id, cx);
-                let live = self.sessions.get(&id).map(|v| v.read(cx));
-                MonoSession {
-                    id,
-                    title: metadata.summary.title.clone(),
-                    cwd: metadata.summary.cwd.clone(),
-                    busy: metadata.busy || live.is_some_and(|v| v.mono_external_pending()),
-                    has_messages: metadata.summary.has_messages,
-                    archived: metadata.summary.archived,
-                    updated_at: metadata.summary.updated_at,
-                    needs_input: metadata.needs_approval(),
-                    branch: live.and_then(|v| v.branch_name()).map(str::to_owned),
-                    model: live.map(|v| v.mono_model_label()).unwrap_or_default(),
-                }
+            .filter(|l| seen.insert(l.session_id))
+            .filter_map(|l| self.mono_session_view(l.session_id, cx))
+            .collect()
+    }
+    /// The sessions working now, here or on a remote host.
+    pub(crate) fn mono_busy_sessions(&self, cx: &App) -> HashSet<i64> {
+        self.sessions
+            .iter()
+            .filter(|(_, v)| {
+                let v = v.read(cx);
+                v.busy || v.mono_external_pending()
             })
+            .map(|(&id, _)| id)
+            .chain(
+                self.remote_marks
+                    .iter()
+                    .filter(|(_, state)| state.0)
+                    .map(|(&id, _)| id),
+            )
             .collect()
     }
     /// Load the sessions a Mono launched that the sidebar hides, so its panel

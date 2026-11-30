@@ -9,6 +9,13 @@ pub(super) struct Cache {
     pub(super) documents: HashMap<String, mono::Document>,
     pub(super) loading_documents: HashSet<String>,
 }
+impl Cache {
+    pub(super) fn forget(&mut self, mono: &str) {
+        self.revisions.remove(mono);
+        self.pending.remove(mono);
+        self.checked.remove(mono);
+    }
+}
 impl Monos {
     pub(super) fn open_document(&mut self, id: &str, cx: &mut Context<Self>) {
         // Visual documents carry their whole body from the chat projection.
@@ -52,6 +59,13 @@ impl Monos {
             });
         })
         .detach();
+    }
+    /// Drops every copy and view of a document, so it next opens as written.
+    pub(super) fn forget_document(&mut self, id: &str) {
+        self.work.documents.remove(id);
+        self.documents.remove(id);
+        self.html_documents.remove(id);
+        self.visual_documents.remove(id);
     }
     pub(super) fn refresh_work(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.work.pending.contains(id)
