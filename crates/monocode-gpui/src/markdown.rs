@@ -399,6 +399,19 @@ fn split_runs(runs: &[InlineRun]) -> Vec<Vec<InlineRun>> {
     parts
 }
 
+/// The first text of `tree`, on one line.
+pub(crate) fn summary(tree: &crate::markdown_model::BlockTree) -> String {
+    tree.blocks
+        .iter()
+        .flat_map(|block| rows(&block.block))
+        .map(|row| row_text(&row))
+        .find(|text| !text.trim().is_empty())
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub(crate) fn word_count(row: &MarkdownRow) -> usize {
     let count = |runs: &[InlineRun]| {
         runs.iter()

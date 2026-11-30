@@ -641,16 +641,7 @@ fn phase_icon(kind: &str) -> &'static str {
     }
 }
 pub(crate) fn prose_summary(text: &str) -> String {
-    markdown_model::parse_full(text)
-        .blocks
-        .iter()
-        .flat_map(|block| markdown::rows(&block.block))
-        .map(|row| markdown::row_text(&row))
-        .find(|text| !text.trim().is_empty())
-        .unwrap_or_default()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    markdown::summary(&markdown_model::parse_full(text))
 }
 
 fn agent_trail(

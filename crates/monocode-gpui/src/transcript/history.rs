@@ -45,7 +45,7 @@ fn prepare_parsers(rows: &[Row], offset: usize, mono: bool) -> HashMap<usize, Ma
             .unwrap_or(rows.len());
         if rows[at].role == "assistant" || (!mono && rows[at].role == "reasoning") {
             let text: String = rows[at..end].iter().map(|row| row.text.as_str()).collect();
-            let mut parser = MarkdownParser::new();
+            let mut parser = MarkdownParser::default();
             parser.set_text(&text);
             parsers.insert(offset + at, parser);
         }

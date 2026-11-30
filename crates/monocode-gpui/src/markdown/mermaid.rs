@@ -835,7 +835,7 @@ mod tests {
     fn streamed_fences_preserve_literal_source_before_and_after_closing() {
         let code = "flowchart TD\n A[\"café **literal**\"] --> B\n";
         let open = format!("```mermaid\n{code}");
-        let mut parser = crate::markdown_model::MarkdownParser::new();
+        let mut parser = crate::markdown_model::MarkdownParser::default();
         for text in [open.clone(), format!("{open}```\n")] {
             parser.set_text(&text);
             let tree = parser.display_tree();

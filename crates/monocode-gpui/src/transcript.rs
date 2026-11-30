@@ -5149,18 +5149,10 @@ impl TranscriptView {
                     .into_any_element()
             }
             Body::Reasoning => {
-                let summary = self.messages[row.message]
-                    .parser
-                    .tree()
-                    .blocks
-                    .iter()
-                    .flat_map(|block| markdown::rows(&block.block))
-                    .map(|row| markdown::row_text(&row))
-                    .find(|text| !text.trim().is_empty())
-                    .unwrap_or_else(|| "Thinking…".into())
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let summary = match self.messages[row.message].parser.summary(markdown::summary) {
+                    "" => "Thinking…".to_owned(),
+                    summary => summary.to_owned(),
+                };
                 let open = self.expanded.contains(&message_start);
                 div()
                     .id(("thinking", message_start))
