@@ -41,19 +41,27 @@ impl Conversation {
         if self.input.read(cx).is_composing() {
             return;
         }
-        if self.busy || self.stopping || !self.follow_ups.state.messages.is_empty() {
+        if self.blocked_by(
+            &[Blocker::Busy, Blocker::Stopping, Blocker::QueuedMessages],
+            cx,
+        ) {
             self.status = "Wait for the current turn and queued messages before /visualize.".into();
             cx.notify();
             return;
         }
-        if !self.history_ready()
-            || self.attaching
-            || self.account_switching
-            || self.preparing_worktree
-            || self.is_remote()
-            || self.settings.mono.is_some()
-            || self.settings.worktree_removed
-        {
+        if self.blocked_by(
+            &[
+                Blocker::HistoryUnloaded,
+                Blocker::Loading,
+                Blocker::Attaching,
+                Blocker::AccountSwitch,
+                Blocker::PreparingWorktree,
+                Blocker::Remote,
+                Blocker::Mono,
+                Blocker::WorktreeRemoved,
+            ],
+            cx,
+        ) {
             self.status = "/visualize is not available in this session.".into();
             cx.notify();
             return;
@@ -75,18 +83,21 @@ impl Conversation {
             self.defer_history_action(|this, cx| this.compact_context(cx), cx);
             return;
         }
-        if self.editing_last_turn.pending()
-            || self.stopping
-            || self.attaching
-            || self.input.read(cx).is_composing()
-            || self.account_switching
-            || self.controls.is_some()
-            || self.needs_approval()
-            || !self.questions.is_empty()
-        {
+        if self.blocked_by(
+            &[
+                Blocker::EditingLastTurn,
+                Blocker::Stopping,
+                Blocker::Attaching,
+                Blocker::Composing,
+                Blocker::AccountSwitch,
+                Blocker::Controls,
+                Blocker::NeedsInput,
+            ],
+            cx,
+        ) {
             return;
         }
-        if self.busy || !self.follow_ups.state.messages.is_empty() {
+        if self.blocked_by(&[Blocker::Busy, Blocker::QueuedMessages], cx) {
             self.status =
                 "Wait for the current turn and queued messages before compacting context.".into();
             cx.notify();

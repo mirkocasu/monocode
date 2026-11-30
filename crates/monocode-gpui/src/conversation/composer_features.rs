@@ -4,6 +4,31 @@ use std::path::PathBuf;
 pub(crate) struct StartOrchestration(pub monocode_core::orchestration::Plan);
 pub(crate) struct StopOrchestration;
 
+const TURN_MODES: [input::Command; 3] = [
+    input::Command::Plan,
+    input::Command::Operator,
+    input::Command::Orchestrator,
+];
+/// The one mode `settings` sends the next turn in. Orchestrator outranks
+/// Plan and Plan outranks Operator where stored settings carry several.
+pub(super) fn turn_mode(settings: &Settings) -> Option<input::Command> {
+    if settings.orchestrator {
+        Some(input::Command::Orchestrator)
+    } else if settings.plan {
+        Some(input::Command::Plan)
+    } else if settings.operator {
+        Some(input::Command::Operator)
+    } else {
+        None
+    }
+}
+/// Draft is the composer's own selection and sets no turn mode.
+pub(super) fn set_turn_mode(settings: &mut Settings, mode: Option<input::Command>) {
+    settings.plan = mode == Some(input::Command::Plan);
+    settings.operator = mode == Some(input::Command::Operator);
+    settings.orchestrator = mode == Some(input::Command::Orchestrator);
+}
+
 impl Conversation {
     pub(crate) fn request_folder(&mut self, cx: &mut Context<Self>) {
         if self.settings.mono.is_none() {
@@ -27,30 +52,32 @@ impl Conversation {
     ) {
         self.app_environment = environment;
     }
-    pub(crate) fn enable_mode(&mut self, id: &str, cx: &mut Context<Self>) {
-        let enabled = match id {
-            "draft" => self.follow_ups.draft_selected,
-            "plan" => self.settings.plan,
-            "operator" => self.settings.operator,
-            "orchestrator" => self.settings.orchestrator,
-            _ => true,
-        };
-        if !enabled {
-            self.toggle_mode(id, cx);
+    /// The mode the next turn runs in.
+    pub(super) fn turn_mode(&self) -> Option<input::Command> {
+        turn_mode(&self.settings)
+    }
+    /// The composer's selection: Draft, or the next turn's mode.
+    pub(super) fn mode(&self) -> Option<input::Command> {
+        if self.follow_ups.draft_selected {
+            Some(input::Command::Draft)
+        } else {
+            self.turn_mode()
         }
     }
-    pub(crate) fn clear_mode(&mut self, id: &str, cx: &mut Context<Self>) {
-        let enabled = match id {
-            "draft" => &mut self.follow_ups.draft_selected,
-            "plan" => &mut self.settings.plan,
-            "operator" => &mut self.settings.operator,
-            "orchestrator" => &mut self.settings.orchestrator,
-            _ => return,
-        };
-        if *enabled {
+    pub(super) fn set_mode(&mut self, mode: Option<input::Command>) {
+        self.follow_ups.draft_selected = mode == Some(input::Command::Draft);
+        set_turn_mode(&mut self.settings, mode);
+    }
+    pub(crate) fn enable_mode(&mut self, mode: input::Command, cx: &mut Context<Self>) {
+        if self.mode() != Some(mode) {
+            self.toggle_mode(mode, cx);
+        }
+    }
+    pub(crate) fn clear_mode(&mut self, mode: input::Command, cx: &mut Context<Self>) {
+        if self.mode() == Some(mode) {
             // The input has already been edited. Clearing its old mode must
             // preserve the replacement text and the user's caret position.
-            *enabled = false;
+            self.set_mode(None);
             self.save_settings(cx);
             cx.notify();
         }
@@ -58,58 +85,26 @@ impl Conversation {
     pub(super) fn clear_submitted_mode(&mut self, cx: &mut Context<Self>) {
         // The accepted turn or queue item already owns its mode. The empty
         // composer starts a fresh draft, matching Composer.tsx's submit reset.
-        self.settings.plan = false;
-        self.settings.operator = false;
-        self.settings.orchestrator = false;
+        set_turn_mode(&mut self.settings, None);
         self.input
             .update(cx, |input, cx| input.selected_command(None, cx));
         self.save_settings(cx);
         cx.notify();
     }
-    pub(crate) fn toggle_mode(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.is_remote() && matches!(id, "operator" | "orchestrator") {
+    pub(crate) fn toggle_mode(&mut self, mode: input::Command, cx: &mut Context<Self>) {
+        if self.is_remote()
+            && matches!(
+                mode,
+                input::Command::Operator | input::Command::Orchestrator
+            )
+        {
             self.status = "This mode is not available on remote projects.".into();
             cx.notify();
             return;
         }
-        if id != "draft" {
-            self.follow_ups.draft_selected = false;
-        }
-        match id {
-            "draft" => {
-                self.follow_ups.draft_selected = !self.follow_ups.draft_selected;
-                self.settings.plan = false;
-                self.settings.operator = false;
-                self.settings.orchestrator = false;
-            }
-            "plan" => {
-                self.settings.plan = !self.settings.plan;
-                self.settings.orchestrator = false;
-                self.settings.operator = false;
-            }
-            "operator" => {
-                self.settings.operator = !self.settings.operator;
-                self.settings.plan = false;
-                self.settings.orchestrator = false;
-            }
-            "orchestrator" => {
-                self.settings.orchestrator = !self.settings.orchestrator;
-                self.settings.plan = false;
-                self.settings.operator = false;
-            }
-            _ => return,
-        }
-        let selected = if self.follow_ups.draft_selected {
-            Some("draft")
-        } else if self.settings.orchestrator {
-            Some("orchestrator")
-        } else if self.settings.plan {
-            Some("plan")
-        } else if self.settings.operator {
-            Some("operator")
-        } else {
-            None
-        };
+        let selected = (self.mode() != Some(mode)).then_some(mode);
+        self.set_mode(selected);
+        let selected = selected.map(input::Command::name);
         self.input.update(cx, |input, cx| {
             let leading = input::Command::leading(&input.content);
             if leading.map(input::Command::name) != selected {
@@ -129,28 +124,12 @@ impl Conversation {
         mut text: String,
         cx: &mut Context<Self>,
     ) -> String {
-        for mode in ["plan", "operator", "orchestrator"] {
-            if let Some(rest) = monocode_core::composer::consume_command(&text, mode) {
+        for mode in TURN_MODES {
+            if let Some(rest) = monocode_core::composer::consume_command(&text, mode.name()) {
                 let rest = rest.to_owned();
-                match mode {
-                    "plan" => {
-                        self.settings.plan = true;
-                        self.settings.orchestrator = false;
-                        self.settings.operator = false;
-                    }
-                    "operator" => {
-                        self.settings.operator = true;
-                        self.settings.plan = false;
-                        self.settings.orchestrator = false;
-                    }
-                    _ => {
-                        self.settings.orchestrator = true;
-                        self.settings.plan = false;
-                        self.settings.operator = false;
-                    }
-                }
+                set_turn_mode(&mut self.settings, Some(mode));
                 self.save_settings(cx);
-                text = if rest.is_empty() && mode == "operator" {
+                text = if rest.is_empty() && mode == input::Command::Operator {
                     "Explain what you can do in MonoCode with the app CLI.".into()
                 } else {
                     rest
@@ -215,7 +194,11 @@ impl Conversation {
                 || images.iter().map(|i| i.bytes().len() as u64).sum::<u64>()
                     > monocode_core::composer::MAX_EMBED_BYTES
             {
-                return Err("Attach up to 20 files totalling 20 MB.".to_owned());
+                return Err(format!(
+                    "Attach up to {} files totalling {} MB.",
+                    monocode_core::composer::MAX_ATTACHMENTS,
+                    monocode_core::composer::MAX_EMBED_BYTES / (1024 * 1024)
+                ));
             }
             // Kept with the conversation so deleting it removes them.
             let root = locked(&store)?
@@ -466,43 +449,58 @@ impl Conversation {
         )
     }
     pub(crate) fn ready_for_external(&self, cx: &gpui::App) -> bool {
-        self.history_ready()
-            && !self.editing_last_turn.pending()
-            && !self.busy
-            && !self.stopping
-            && !self.preparing_worktree
-            && !self.attaching
-            && self.input.read(cx).content.is_empty()
-            && self.attachments.is_empty()
+        !self.blocked_by(
+            &[
+                Blocker::HistoryUnloaded,
+                Blocker::Loading,
+                Blocker::EditingLastTurn,
+                Blocker::Busy,
+                Blocker::Stopping,
+                Blocker::PreparingWorktree,
+                Blocker::Attaching,
+                Blocker::ComposerText,
+                Blocker::Attachments,
+            ],
+            cx,
+        )
     }
     /// Managed runs must wait for history restoration and worktree setup as
     /// well as the provider, including submissions deferred by the editor.
-    pub(crate) fn external_submission_pending(&self) -> bool {
-        self.busy
-            || self.stopping
-            || self.preparing_worktree
-            || self.attaching
-            || self.account_switching
-            || self.loading
-            || (!self.history_actions.is_empty() && self.history_ready())
-            || self.editing_last_turn.pending()
-            || self.mono_external_pending()
+    pub(crate) fn external_submission_pending(&self, cx: &gpui::App) -> bool {
+        self.blocked_by(
+            &[
+                Blocker::Busy,
+                Blocker::Stopping,
+                Blocker::PreparingWorktree,
+                Blocker::Attaching,
+                Blocker::AccountSwitch,
+                Blocker::Loading,
+                Blocker::EditingLastTurn,
+                Blocker::ExternalPrompt,
+            ],
+            cx,
+        ) || (self.holds(Blocker::DeferredActions, cx) && self.history_ready())
     }
     /// An evicted history can be restored for a managed run; a user's draft
     /// or an already accepted message must keep ownership of this composer.
     pub(crate) fn available_for_managed_run(&self, cx: &gpui::App) -> bool {
-        !self.busy
-            && !self.stopping
-            && !self.preparing_worktree
-            && !self.attaching
-            && !self.account_switching
-            && !self.editing_last_turn.pending()
-            && !self.mono_external_pending()
-            && self.input.read(cx).content.is_empty()
-            && self.attachments.is_empty()
-            && self.follow_ups.state.messages.is_empty()
-            && self.follow_ups.state.draft.is_none()
-            && !self.settings.worktree_removed
+        !self.blocked_by(
+            &[
+                Blocker::Busy,
+                Blocker::Stopping,
+                Blocker::PreparingWorktree,
+                Blocker::Attaching,
+                Blocker::AccountSwitch,
+                Blocker::EditingLastTurn,
+                Blocker::ExternalPrompt,
+                Blocker::ComposerText,
+                Blocker::Attachments,
+                Blocker::QueuedMessages,
+                Blocker::SavedDraft,
+                Blocker::WorktreeRemoved,
+            ],
+            cx,
+        )
     }
     pub(crate) fn send_coordinator_report(&mut self, prompt: String, cx: &mut Context<Self>) {
         if !self.history_ready() || self.stopping {

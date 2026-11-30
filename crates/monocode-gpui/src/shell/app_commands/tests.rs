@@ -136,7 +136,9 @@ fn unsent_operator_selection_does_not_grant_app_access(cx: &mut TestAppContext) 
     let (window, _, caller) = crate::shell::tests::window(cx);
     window
         .update(cx, |shell, _, cx| {
-            shell.sessions[&caller].update(cx, |view, cx| view.enable_mode("operator", cx));
+            shell.sessions[&caller].update(cx, |view, cx| {
+                view.enable_mode(crate::input::Command::Operator, cx)
+            });
         })
         .unwrap();
     assert_eq!(

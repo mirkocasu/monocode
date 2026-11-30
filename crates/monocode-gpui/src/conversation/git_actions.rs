@@ -32,11 +32,6 @@ pub(crate) enum GitAction {
     Push,
 }
 
-/// The action the pill offers: the last one picked, across sessions.
-#[derive(Clone, Copy)]
-struct LastGitAction(GitAction);
-impl gpui::Global for LastGitAction {}
-
 impl GitAction {
     pub(crate) const ALL: [Self; 3] = [Self::Stage, Self::Commit, Self::CommitPush];
     const EVERY: [Self; 4] = [Self::Stage, Self::Commit, Self::CommitPush, Self::Push];
@@ -210,7 +205,7 @@ impl Conversation {
     /// The next steps for the session's work, the pill's default first:
     /// unstaged work offers every action, staged work skips Stage, and a
     /// committed but unpushed session offers only Push.
-    fn git_offers(&self, cx: &gpui::App) -> Vec<GitAction> {
+    fn git_offers(&self) -> Vec<GitAction> {
         let mut offers = if self.session_git.unstaged {
             GitAction::ALL.to_vec()
         } else if self.session_git.staged {
@@ -220,9 +215,7 @@ impl Conversation {
         } else {
             return Vec::new();
         };
-        let last = cx
-            .try_global::<LastGitAction>()
-            .map_or(GitAction::Commit, |last| last.0);
+        let last = self.last_git_action.unwrap_or(GitAction::Commit);
         let current = if offers.contains(&last) {
             last
         } else {
@@ -235,23 +228,28 @@ impl Conversation {
     /// Idle with nothing queued, so a click starts at once. Keep, Stage and
     /// turns without edits leave the pill available until the work is pushed
     /// or the files are clean.
-    fn git_actions_shown(&self) -> bool {
-        (self.session_git.uncommitted() || self.session_unpushed) && self.git_actions_ready()
+    fn git_actions_shown(&self, cx: &gpui::App) -> bool {
+        (self.session_git.uncommitted() || self.session_unpushed) && self.git_actions_ready(cx)
     }
     /// Everything the pill needs except work to act on: `/stage` and
     /// `/commit` may still ask, and the agent says when it changed nothing.
-    fn git_actions_ready(&self) -> bool {
-        self.history_loaded()
-            && !self.busy
-            && !self.stopping
-            && !self.preparing_worktree
-            && self.follow_ups.state.messages.is_empty()
-            && !self.is_remote()
-            && self.settings.mono.is_none()
-            && !self.settings.worktree_removed
+    fn git_actions_ready(&self, cx: &gpui::App) -> bool {
+        !self.blocked_by(
+            &[
+                Blocker::HistoryUnloaded,
+                Blocker::Busy,
+                Blocker::Stopping,
+                Blocker::PreparingWorktree,
+                Blocker::QueuedMessages,
+                Blocker::Remote,
+                Blocker::Mono,
+                Blocker::WorktreeRemoved,
+            ],
+            cx,
+        )
     }
-    pub(super) fn git_action_menu_items(&self, cx: &gpui::App) -> Vec<MenuItem> {
-        let offers = self.git_offers(cx);
+    pub(super) fn git_action_menu_items(&self) -> Vec<MenuItem> {
+        let offers = self.git_offers();
         let current = offers.first().copied();
         offers
             .into_iter()
@@ -272,7 +270,7 @@ impl Conversation {
         let Some(action) = id.strip_prefix("git-action:").and_then(GitAction::from_id) else {
             return false;
         };
-        if !self.git_offers(cx).contains(&action) {
+        if !self.git_offers().contains(&action) {
             return true;
         }
         self.run_git_action(action, cx);
@@ -282,7 +280,7 @@ impl Conversation {
     /// attachments; the transcript shows the short message, the agent gets
     /// the full prompt.
     pub(crate) fn run_git_action(&mut self, action: GitAction, cx: &mut Context<Self>) {
-        if !self.git_actions_shown() {
+        if !self.git_actions_shown(cx) {
             return;
         }
         self.start_git_action(action, cx);
@@ -303,8 +301,8 @@ impl Conversation {
         if self.input.read(cx).is_composing() {
             return true;
         }
-        if !self.git_actions_ready() {
-            self.status = if self.busy || !self.follow_ups.state.messages.is_empty() {
+        if !self.git_actions_ready(cx) {
+            self.status = if self.blocked_by(&[Blocker::Busy, Blocker::QueuedMessages], cx) {
                 format!(
                     "Wait for the current turn and queued messages before /{}.",
                     action.id()
@@ -326,7 +324,7 @@ impl Conversation {
     fn start_git_action(&mut self, action: GitAction, cx: &mut Context<Self>) {
         // Push is only ever the follow-up, never the pill's habit.
         if action != GitAction::Push {
-            cx.set_global(LastGitAction(action));
+            self.last_git_action = Some(action);
         }
         let mut message = self.message(action.message().to_owned(), Vec::new(), None, cx);
         message.prepared_prompt = Some(action.prompt());
@@ -336,10 +334,10 @@ impl Conversation {
     /// The split pill: run the current action, or pick another from the
     /// chevron, like the footer's Actions button.
     pub(super) fn git_action_pill(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.git_actions_shown() {
+        if !self.git_actions_shown(cx) {
             return None;
         }
-        let offers = self.git_offers(cx);
+        let offers = self.git_offers();
         let current = *offers.first()?;
         let has_menu = offers.len() > 1;
         let menu_open = self.menu_is(ComposerMenu::GitActions);
@@ -588,7 +586,7 @@ mod tests {
         visual.run_until_parked();
         visual.update(|_, cx| {
             assert!(
-                !other.read(cx).git_actions_shown(),
+                !other.read(cx).git_actions_shown(cx),
                 "a session with no edits never inherits the pill"
             )
         });
@@ -799,17 +797,17 @@ mod tests {
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         window
             .update(visual, |view, _, cx| {
-                cx.set_global(LastGitAction(GitAction::Stage));
+                view.last_git_action = Some(GitAction::Stage);
                 view.session_git = monocode_core::git::SessionChanges {
                     staged: false,
                     unstaged: true,
                 };
-                assert_eq!(view.git_offers(cx), GitAction::ALL, "the habit leads");
+                assert_eq!(view.git_offers(), GitAction::ALL, "the habit leads");
 
                 view.session_git.staged = true;
                 view.session_git.unstaged = false;
                 assert_eq!(
-                    view.git_offers(cx),
+                    view.git_offers(),
                     [GitAction::Commit, GitAction::CommitPush],
                     "staged work skips Stage"
                 );
@@ -817,15 +815,15 @@ mod tests {
                 assert!(!view.busy, "an action no longer offered does nothing");
 
                 view.session_git = Default::default();
-                assert!(!view.git_actions_shown());
+                assert!(!view.git_actions_shown(cx));
                 view.session_unpushed = true;
-                assert!(view.git_actions_shown());
-                assert_eq!(view.git_offers(cx), [GitAction::Push]);
+                assert!(view.git_actions_shown(cx));
+                assert_eq!(view.git_offers(), [GitAction::Push]);
                 view.run_git_action(GitAction::Push, cx);
                 assert!(view.busy);
                 assert_eq!(
-                    cx.global::<LastGitAction>().0,
-                    GitAction::Stage,
+                    view.last_git_action,
+                    Some(GitAction::Stage),
                     "Push never becomes the habit"
                 );
                 assert_eq!(
@@ -834,6 +832,41 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_pills_habit_stays_with_its_conversation(cx: &mut TestAppContext) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut summaries = ["/missing/git-habit-a", "/missing/git-habit-b"].map(|cwd| {
+            let mut summary = store.create("codex", cwd).unwrap();
+            summary.provider = "fixture".into();
+            summary
+        });
+        let store = Arc::new(Mutex::new(store));
+        let [first, second] = summaries.each_mut().map(|summary| {
+            let (summary, store) = (summary.clone(), store.clone());
+            cx.new(|cx| {
+                let mut view = Conversation::new(summary, store, cx);
+                view.loaded = true;
+                view.summary.has_messages = true;
+                view.session_git.unstaged = true;
+                view
+            })
+        });
+        first.update(cx, |view, cx| {
+            assert!(view.git_action_choice("git-action:commit-push", cx));
+            assert!(view.busy);
+        });
+        first.read_with(cx, |view, _| {
+            assert_eq!(view.git_offers()[0], GitAction::CommitPush);
+        });
+        second.read_with(cx, |view, _| {
+            assert_eq!(
+                view.git_offers()[0],
+                GitAction::Commit,
+                "another conversation keeps its own default"
+            );
+        });
     }
 
     #[gpui::test]
@@ -866,7 +899,7 @@ mod tests {
 
                 // Works without the pill: the agent finds its own changes.
                 view.busy = false;
-                assert!(!view.git_actions_shown());
+                assert!(!view.git_actions_shown(cx));
                 view.input
                     .update(cx, |input, cx| input.set_text("/Commit ".into(), cx));
                 view.send(cx);
@@ -880,7 +913,7 @@ mod tests {
                         .collect::<String>(),
                     "Commit your changes"
                 );
-                assert_eq!(cx.global::<LastGitAction>().0, GitAction::Commit);
+                assert_eq!(view.last_git_action, Some(GitAction::Commit));
             })
             .unwrap();
     }

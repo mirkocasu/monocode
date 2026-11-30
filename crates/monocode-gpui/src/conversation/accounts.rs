@@ -277,21 +277,7 @@ impl Conversation {
                 }
                 if !carried {
                     if this.settings.pending_provider_switch.is_none() {
-                        this.settings.pending_provider_switch =
-                            Some(monocode_core::agent::ProviderSwitch {
-                                from: this.summary.provider.clone(),
-                                model_label: this.model_label().to_string(),
-                                cwd: this.execution_cwd().to_owned(),
-                                model: this.model.clone(),
-                                model_settings: this.settings.model_settings.clone(),
-                                effort: this.settings.effort.clone(),
-                                fast: this.settings.fast,
-                                service_tier: this.settings.service_tier.clone(),
-                                thinking: this.settings.thinking,
-                                skip_outgoing_recap: limited,
-                                account: this.settings.account.clone(),
-                                provider_id: this.summary.provider_id.clone(),
-                            });
+                        this.settings.pending_provider_switch = Some(this.provider_switch(limited));
                     }
                     this.summary.provider_id = None;
                     let store = this.store.clone();
@@ -303,12 +289,7 @@ impl Conversation {
                                 .and_then(|s| s.reset_provider_id_if(id, expected.as_deref()));
                         })
                         .detach();
-                    this.settings.handoff = Some(monocode_core::agent::Handoff {
-                        from: this.summary.provider.clone(),
-                        brief: monocode_core::response::handoff(
-                            this.transcript.read(cx).source_rows(),
-                        ),
-                    });
+                    this.arm_handoff(this.summary.provider.clone(), cx);
                 } else if let Some(id) = &this.summary.provider_id {
                     monocode_core::provider::forget_session(
                         kind,

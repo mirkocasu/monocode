@@ -542,7 +542,7 @@ impl Shell {
             return;
         };
         let view = view.read(cx);
-        if view.external_submission_pending() {
+        if view.external_submission_pending(cx) {
             return;
         }
         let cancelled = view.notification_was_cancelled();

@@ -261,7 +261,9 @@ impl Conversation {
             cx.notify();
             return true;
         }
-        if self.settings.plan && !self.remote_state.capabilities.contains("sessions.plan") {
+        if self.turn_mode() == Some(input::Command::Plan)
+            && !self.remote_state.capabilities.contains("sessions.plan")
+        {
             self.status = "Update MonoCode Host in Connections settings to use Plan mode.".into();
             cx.notify();
             return true;
@@ -288,7 +290,10 @@ impl Conversation {
             cx.notify();
             return true;
         }
-        if self.settings.operator || self.settings.orchestrator {
+        if matches!(
+            self.turn_mode(),
+            Some(input::Command::Operator | input::Command::Orchestrator)
+        ) {
             self.status = "Operator and orchestration are not available on remote projects.".into();
             cx.notify();
             return true;

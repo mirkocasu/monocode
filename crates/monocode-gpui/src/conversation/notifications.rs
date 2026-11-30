@@ -75,14 +75,7 @@ impl Conversation {
             return false;
         }
         self.approvals.remove(index);
-        self.status = if !self.approvals.is_empty() {
-            "Waiting for approval"
-        } else if !self.questions.is_empty() {
-            "Waiting for your answer"
-        } else {
-            "Working…"
-        }
-        .into();
+        self.status = self.turn_status().into();
         // Request-level observers need an update even if another request remains.
         cx.emit(SessionChanged);
         cx.notify();

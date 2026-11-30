@@ -782,6 +782,10 @@ impl Overlay {
             }))
             .into_any_element()
     }
+    #[cfg(test)]
+    pub(crate) fn releasing(&self) -> Option<EntityId> {
+        self.leaving.as_ref().map(|(card, _)| card.entity_id())
+    }
     /// Keeps `card` painting while it fades out after being answered, then
     /// repaints `owner` so the faded card stops covering the composer.
     pub(crate) fn release<T: 'static>(&mut self, card: Entity<QuestionCard>, cx: &mut Context<T>) {

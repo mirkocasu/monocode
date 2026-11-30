@@ -1843,7 +1843,7 @@ impl Monos {
         let chat = self.chat();
         let model = chat
             .as_ref()
-            .map(|v| v.read(cx).mono_model_label())
+            .map(|v| v.read(cx).model_label())
             .unwrap_or_else(|| "Loading…".into());
         let provider = chat
             .as_ref()
