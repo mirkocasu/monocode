@@ -758,6 +758,8 @@ pub(crate) struct TranscriptView {
     expanded: HashSet<usize>,
     agent_panels: tasks::AgentPanels,
     tool_details: tools::ToolDetails,
+    /// The id of a tool the chat runs outside a turn (a manual compaction).
+    tool_outside_turn: Option<String>,
     /// User messages opened past their four-line clamp, by start.
     expanded_prompts: HashSet<usize>,
     /// Collapsed user messages whose later chunks are hidden, by start.
@@ -2531,6 +2533,7 @@ impl TranscriptView {
             expanded: HashSet::new(),
             agent_panels: Default::default(),
             tool_details: Default::default(),
+            tool_outside_turn: None,
             expanded_prompts: HashSet::new(),
             clamped_prompts: HashSet::new(),
             phases: HashMap::new(),

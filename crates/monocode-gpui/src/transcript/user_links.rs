@@ -60,23 +60,34 @@ impl WorkItems {
         make_room(&mut self.details, &key, now);
         self.details.insert(key, (details, now));
     }
-    /// The Inbox listed `items`: its GitHub ones are what chips show too.
-    pub(crate) fn remember_inbox(items: &[Item], cx: &mut App) {
-        let now = Instant::now();
-        let known = cx.default_global::<Self>();
-        for item in items {
+    /// The Inbox listed `items`: the ones chips looked up take the listed
+    /// state, so a chip and the Inbox agree. The rest stay out: a long list
+    /// would push the looked-up items out of the bounded cache.
+    pub(crate) fn refresh_from_inbox(items: &[Item], cx: &mut App) {
+        let Some(known) = cx.try_global::<Self>() else {
+            return;
+        };
+        let key = |item: &Item| {
             let kind = match item.kind.as_str() {
                 "pr" => "pr",
                 "issue" => "issue",
-                _ => continue,
+                _ => return None,
             };
-            if item.provider == "github" && !item.repo.is_empty() && item.number > 0 {
-                known.remember_item(
-                    (item.repo.to_lowercase(), kind, item.number as u64),
-                    item.clone(),
-                    now,
-                );
-            }
+            (item.provider == "github" && item.number > 0)
+                .then(|| (item.repo.to_lowercase(), kind, item.number as u64))
+                .filter(|key| known.items.contains_key(key))
+        };
+        let listed: Vec<_> = items
+            .iter()
+            .filter_map(|item| Some((key(item)?, item.clone())))
+            .collect();
+        if listed.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let known = cx.global_mut::<Self>();
+        for (key, item) in listed {
+            known.items.insert(key, (item, now));
         }
     }
 }
@@ -127,6 +138,7 @@ impl Cards {
     /// Forgets the chips of rows from source row `len` on.
     pub(super) fn retain_sources(&mut self, len: usize) {
         self.anchors.retain(|&start, _| start < len);
+        self.loads.retain(|_, (load, _)| *load == Load::Loading);
         if self.open.as_ref().is_some_and(|(start, _)| *start >= len) {
             self.open = None;
             self.opening = None;
@@ -990,22 +1002,34 @@ mod tests {
     #[gpui::test]
     fn chips_show_the_state_the_inbox_listed(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            let listed = Item {
+            let listed = |number: i64| Item {
                 provider: "github".into(),
                 kind: "pr".into(),
                 repo: "Acme/Cache-Test".into(),
-                number: 7,
+                number,
                 state: "closed".into(),
                 ..Default::default()
             };
             let linear = Item {
                 provider: "linear".into(),
                 kind: "issue".into(),
-                number: 8,
+                number: 7,
                 ..Default::default()
             };
-            WorkItems::remember_inbox(&[listed, linear], cx);
-            let item = peek_item(&key(&work(7)), cx).expect("the listed pull request");
+            let start = Instant::now();
+            cx.default_global::<WorkItems>().remember_item(
+                key(&work(7)),
+                Item {
+                    state: "open".into(),
+                    ..Default::default()
+                },
+                start,
+            );
+            // A list longer than the cache leaves the looked-up item in it.
+            let mut list: Vec<_> = (100..100 + 2 * CAPACITY as i64).map(listed).collect();
+            list.extend([linear, listed(7)]);
+            WorkItems::refresh_from_inbox(&list, cx);
+            let item = peek_item(&key(&work(7)), cx).expect("the looked-up pull request");
             assert_eq!(item.state, "closed");
             assert_eq!(cx.global::<WorkItems>().items.len(), 1);
         });

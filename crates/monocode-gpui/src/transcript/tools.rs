@@ -65,10 +65,17 @@ impl ToolDetails {
 }
 
 impl TranscriptView {
-    /// A tool still runs only while its turn streams: a row that an app
-    /// quit mid-turn left Running must not animate.
+    /// A tool still runs only while its turn streams, or while the chat runs
+    /// it outside a turn: a row that an app quit left Running must not
+    /// animate.
     pub(super) fn running_live(&self, tool: &ToolCall, start: usize) -> bool {
-        tool.state == ToolState::Running && self.streaming && start >= self.live_start
+        tool.state == ToolState::Running
+            && (self.streaming && start >= self.live_start
+                || self.tool_outside_turn.as_deref() == Some(tool.id.as_str()))
+    }
+    /// The chat starts the tool `id` with no turn streaming.
+    pub(crate) fn run_tool_outside_turn(&mut self, id: &str) {
+        self.tool_outside_turn = Some(id.to_owned());
     }
 
     /// `scope` and `width` place a step inside an agent panel. `tiled`: the
@@ -740,6 +747,58 @@ mod tests {
                 );
                 assert!(view.running_live(&call, 3));
                 assert!(!view.running_live(&call, 1));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_manual_compaction_runs_live_without_a_turn(cx: &mut TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| TranscriptView::new())
+            })
+            .unwrap()
+        });
+        let row = |role: &str, text: String| Row {
+            role: role.into(),
+            text,
+            first: true,
+            sent_at: None,
+        };
+        let stale = ToolCall::new("manual-compaction-1", "contextCompaction");
+        let compaction = ToolCall::new("manual-compaction-2", "contextCompaction");
+        window
+            .update(cx, |view, _, cx| {
+                view.patch(
+                    0,
+                    vec![
+                        row("user", "Work".into()),
+                        row("assistant", "Done".into()),
+                        row("tool", serde_json::to_string(&stale).unwrap()),
+                    ],
+                    cx,
+                );
+                view.run_tool_outside_turn(&compaction.id);
+                view.patch(
+                    3,
+                    vec![row("tool", serde_json::to_string(&compaction).unwrap())],
+                    cx,
+                );
+                assert!(!view.streaming);
+                assert!(view.running_live(&compaction, 3));
+                assert!(!view.running_live(&stale, 2));
+            })
+            .unwrap();
+        let mut done = compaction.clone();
+        done.state = ToolState::Completed;
+        window
+            .update(cx, |view, _, cx| {
+                view.patch(
+                    3,
+                    vec![row("tool", serde_json::to_string(&done).unwrap())],
+                    cx,
+                );
+                assert!(!view.running_live(&done, 3));
             })
             .unwrap();
     }
