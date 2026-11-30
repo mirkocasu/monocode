@@ -354,6 +354,23 @@ fn setup(cx: &mut TestAppContext) -> Setup {
     }
 }
 
+/// Runs reach no provider: no catalog probe, no turn.
+fn hold_runs(m: &mut Monos) {
+    m.run_hooks = scheduler::RunHooks {
+        models: |_, _| Vec::new(),
+        dispatch: |_, _, _| false,
+    };
+}
+/// The Mono's chat as the store has it while the chat isn't loaded.
+fn unload_chat(s: &Setup, provider: &str, settings: &Settings, cx: &mut TestAppContext) {
+    let db = s.store.lock().unwrap();
+    db.configure_agent(s.session, provider, settings).unwrap();
+    drop(db);
+    s.manager.update(cx, |m, _| {
+        m.chats.remove(&s.id);
+    });
+}
+
 #[gpui::test]
 fn heartbeat_runs_keep_the_monos_selected_permissions(cx: &mut TestAppContext) {
     for mode in [
@@ -365,12 +382,8 @@ fn heartbeat_runs_keep_the_monos_selected_permissions(cx: &mut TestAppContext) {
     ] {
         let s = setup(cx);
         s.manager.update(cx, |m, cx| {
-            m.chats[&s.id].update(cx, |chat, _| {
-                // Avoid catalog probes or provider requests: exercise the actual
-                // background runner, stopping before it dispatches a prompt.
-                chat.settings.access = mode;
-                chat.settings.usage_limit = Some(Default::default());
-            });
+            hold_runs(m);
+            m.chats[&s.id].update(cx, |chat, _| chat.settings.access = mode);
             m.start_heartbeat(&s.id, "Check for follow-ups".into(), cx);
         });
         cx.run_until_parked();
@@ -384,6 +397,291 @@ fn heartbeat_runs_keep_the_monos_selected_permissions(cx: &mut TestAppContext) {
             );
         });
     }
+}
+
+#[gpui::test]
+fn runs_of_a_mono_whose_chat_is_not_loaded_use_its_stored_settings(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let stored = Settings {
+        access: AccessMode::Supervised,
+        model: Some("stored-model".into()),
+        revision: 1_000,
+        ..Default::default()
+    };
+    unload_chat(&s, "claude", &stored, cx);
+    s.manager.update(cx, |m, cx| {
+        hold_runs(m);
+        m.start_heartbeat(&s.id, "Check for follow-ups".into(), cx);
+    });
+    cx.run_until_parked();
+    s.manager.read_with(cx, |m, cx| {
+        assert!(m.error.is_none(), "heartbeat failed: {:?}", m.error);
+        let run = m.running[&m.active_run.unwrap()].view.read(cx);
+        assert_eq!(run.summary.provider, "claude");
+        assert_eq!(run.settings.access, AccessMode::Supervised);
+        assert_eq!(run.settings.model.as_deref(), Some("stored-model"));
+    });
+}
+
+#[gpui::test]
+fn a_run_for_a_removed_mono_leaves_the_scheduler_free(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    s.manager.update(cx, |m, cx| {
+        hold_runs(m);
+        m.start_heartbeat("removed-mono", "Check for follow-ups".into(), cx);
+        assert_eq!(m.active_run, None);
+    });
+}
+
+#[gpui::test]
+fn heartbeat_candidates_share_one_skip_set(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    s.manager.update(cx, |m, cx| {
+        let mut other = m.roster.get(&s.id).unwrap().clone();
+        other.id = "second-mono".into();
+        m.roster.monos.push(other);
+        for mono in &mut m.roster.monos {
+            mono.heartbeat_minutes = 30;
+        }
+        let beats = m.heartbeat_candidates(cx);
+        assert_eq!(beats.len(), 2);
+        assert!(Arc::ptr_eq(&beats[0].skip, &beats[1].skip));
+    });
+}
+
+/// A session of the Mono's project known by summary only, as after a restart.
+fn summary_only_session(s: &Setup, cx: &mut TestAppContext) -> (i64, Entity<Shell>) {
+    let session = s
+        .store
+        .lock()
+        .unwrap()
+        .create("codex", &s.project)
+        .unwrap()
+        .id;
+    let owner = cx.update(|cx| s.manager.read(cx).owner.upgrade().unwrap());
+    owner.update(cx, |shell, cx| shell.mono_track_sessions(vec![session], cx));
+    cx.run_until_parked();
+    (session, owner)
+}
+
+#[gpui::test]
+fn checking_a_session_for_a_folder_or_card_does_not_load_it(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let (session, owner) = summary_only_session(&s, cx);
+    let moved = call(
+        &s,
+        "move",
+        "folders.move",
+        json!({"sessionId": session}),
+        cx,
+    );
+    assert_eq!(moved.recv().unwrap().unwrap()["moved"], true);
+    let card = call(
+        &s,
+        "card",
+        "chat.card",
+        json!({"type": "session", "sessionId": session}),
+        cx,
+    );
+    assert_eq!(card.recv().unwrap().unwrap()["state"], "Saved");
+    let stopped = call(
+        &s,
+        "stop",
+        "sessions.stop",
+        json!({"sessionId": session}),
+        cx,
+    );
+    assert!(stopped.recv().unwrap().is_ok());
+    cx.update(|cx| assert!(owner.read(cx).mono_session_entity(session).is_none()));
+}
+
+#[gpui::test]
+fn writing_an_artifact_drops_the_copy_opened_before(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    s.manager.update(cx, |m, _| {
+        m.work.documents.insert(
+            "plan".into(),
+            mono::Document {
+                id: "plan".into(),
+                kind: "document".into(),
+                title: "Old plan".into(),
+                summary: String::new(),
+                body: "Old steps".into(),
+                created_at: 1,
+                updated_at: 1,
+            },
+        );
+    });
+    let written = call(
+        &s,
+        "write",
+        "artifacts.write",
+        json!({"id": "plan", "title": "New plan", "body": "Steps"}),
+        cx,
+    );
+    assert!(written.recv().unwrap().is_ok());
+    s.manager.read_with(cx, |m, _| {
+        assert!(!m.work.documents.contains_key("plan"));
+    });
+}
+
+#[gpui::test]
+fn merged_pull_request_cards_are_not_polled(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.run_until_parked();
+    s.manager.update(cx, |m, cx| {
+        let chat = m.chats[&s.id].clone();
+        let card =
+            json!({"id": "pr-card", "type": "pr", "repo": "o/r", "number": 7, "state": "MERGED"});
+        chat.update(cx, |v, cx| v.mono_post("mono-card", card.to_string(), cx))
+            .unwrap();
+        m.refresh_cards(cx);
+        assert!(!m.card_refresh.contains_key("pr-card"));
+    });
+}
+
+#[gpui::test]
+fn closing_the_details_panel_stops_watching_git(cx: &mut TestAppContext) {
+    for still in [false, true] {
+        cx.update(|cx| cx.set_reduce_motion(still));
+        details_panel_stops_watching_git(cx);
+    }
+}
+fn details_panel_stops_watching_git(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let init = std::process::Command::new("git")
+        .args(["init", "-q", &s.project])
+        .status()
+        .unwrap();
+    assert!(init.success());
+    let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
+    s.manager
+        .update(visual, |m, cx| m.select_overview(OverviewTab::Changes, cx));
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    assert!(
+        s.manager
+            .read_with(visual, |m, _| m.project_changes.watching())
+    );
+    s.window
+        .update(visual, |shell, window, cx| {
+            shell.close_mono_overview(window, cx)
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    assert!(
+        !s.manager
+            .read_with(visual, |m, _| m.project_changes.watching())
+    );
+}
+
+#[gpui::test]
+fn an_unchanged_changes_summary_announces_nothing(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let reload = |cx: &mut TestAppContext| {
+        s.manager.update(cx, |m, cx| {
+            m.project_changes.expire();
+            let mono = m.current().unwrap().clone();
+            m.ensure_changes_summary(&mono, cx);
+        });
+        cx.run_until_parked();
+    };
+    reload(cx);
+    let events = Arc::new(Mutex::new(0));
+    let counter = events.clone();
+    let _changed = cx.update(|cx| {
+        cx.subscribe(&s.manager, move |_, _: &Changed, _| {
+            *counter.lock().unwrap() += 1
+        })
+    });
+    reload(cx);
+    assert_eq!(*events.lock().unwrap(), 0);
+}
+
+fn habits_file(s: &Setup) -> PathBuf {
+    let dir = mono::files::load(&s.root, &s.id, None).unwrap().dir;
+    PathBuf::from(dir).join("habits.json")
+}
+
+#[gpui::test]
+fn a_run_that_fails_to_start_gives_its_habit_back(cx: &mut TestAppContext) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let s = setup(cx);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let mut habit = Habit::new(
+        "Triage".into(),
+        "Look at the inbox".into(),
+        habits::Schedule::default(),
+        now,
+    )
+    .unwrap();
+    habit.next_run_at = now - 1_000;
+    habits::update(&s.root, &s.id, |all| {
+        all.push(habit.clone());
+        Ok(())
+    })
+    .unwrap();
+    unload_chat(&s, "codex", &Settings::default(), cx);
+    // The stored settings can't be read, so the run cannot start.
+    s.store
+        .lock()
+        .unwrap()
+        .save_setting(&format!("agent:{}", s.session), "not json")
+        .unwrap();
+    s.manager.update(cx, |m, cx| {
+        hold_runs(m);
+        m.tick(cx);
+    });
+    cx.run_until_parked();
+    s.manager.read_with(cx, |m, _| {
+        assert!(m.error.is_some());
+        assert_eq!(m.active_run, None);
+    });
+    let saved = habits::load(&s.root, &s.id).unwrap();
+    assert_eq!(saved[0].running_since, None);
+    assert!(saved[0].runs.is_empty(), "the next tick records nothing");
+}
+
+#[gpui::test]
+fn an_idle_tick_writes_no_habits_and_draws_no_frame(cx: &mut TestAppContext) {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let s = setup(cx);
+    s.manager.update(cx, |m, cx| m.tick(cx));
+    cx.run_until_parked();
+    assert!(!habits_file(&s).exists(), "no habits, no file");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let habit = Habit::new(
+        "Later".into(),
+        "Not yet".into(),
+        habits::Schedule::default(),
+        now,
+    )
+    .unwrap();
+    habits::update(&s.root, &s.id, |all| {
+        all.push(habit.clone());
+        Ok(())
+    })
+    .unwrap();
+    let written = std::fs::metadata(habits_file(&s)).unwrap().ino();
+    let frames = Arc::new(Mutex::new(0));
+    let counter = frames.clone();
+    let _observe =
+        cx.update(|cx| cx.observe(&s.manager, move |_, _| *counter.lock().unwrap() += 1));
+    s.manager.update(cx, |m, cx| {
+        m.clock_minute = monocode_core::time::now_ms() / 60_000;
+        m.tick(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(std::fs::metadata(habits_file(&s)).unwrap().ino(), written);
+    assert_eq!(*frames.lock().unwrap(), 0);
 }
 
 fn call(
@@ -401,12 +699,7 @@ fn call(
         input,
         reply,
     };
-    let handle: gpui::AnyWindowHandle = s.window.into();
-    handle
-        .update(cx, |_, w, cx| {
-            s.manager.update(cx, |m, cx| m.app_call(call, w, cx))
-        })
-        .unwrap();
+    s.manager.update(cx, |m, cx| m.app_call(call, cx));
     cx.run_until_parked();
     rx
 }
@@ -713,12 +1006,8 @@ fn app_receipt_lookup_does_not_wait_for_storage_on_the_ui_thread(cx: &mut TestAp
         input: json!({}),
         reply,
     };
-    s.window
-        .update(cx, |_, window, cx| {
-            s.manager
-                .update(cx, |manager, cx| manager.app_call(call, window, cx));
-        })
-        .unwrap();
+    s.manager
+        .update(cx, |manager, cx| manager.app_call(call, cx));
     assert!(response.try_recv().is_err());
     let _ = release.send(());
     assert!(
@@ -928,21 +1217,14 @@ fn sidebar_hidden_launches_still_list_in_the_mono_panel_after_a_restart(cx: &mut
     cx.update(|cx| {
         assert!(s.manager.read(cx).hidden_session(child));
         owner.update(cx, |shell, _| shell.mono_forget_session(child));
-        assert!(
-            !owner
-                .read(cx)
-                .mono_session_views(cx)
-                .iter()
-                .any(|v| v.id == child)
-        );
+        assert!(owner.read(cx).mono_session_view(child, cx).is_none());
     });
     s.manager.update(cx, |m, cx| m.configure_chat(&s.id, cx));
     cx.run_until_parked();
     cx.update(|cx| {
-        let views = owner.read(cx).mono_session_views(cx);
-        let view = views
-            .iter()
-            .find(|v| v.id == child)
+        let view = owner
+            .read(cx)
+            .mono_session_view(child, cx)
             .expect("the launch lists again");
         assert!(view.title.contains("Quiet review"), "{}", view.title);
         assert!(

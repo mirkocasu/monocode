@@ -1791,6 +1791,9 @@ impl Shell {
         let full = self.right_panel_width();
         let to = if open { full } else { 0. };
         self.workspace.right_panel_open = open;
+        if !open && let Some(monos) = &self.monos {
+            monos.update(cx, |monos, cx| monos.pause_changes(cx));
+        }
         let previous = self.right_slide.take();
         self.right_slide = (!cx.reduce_motion()).then(|| match previous {
             Some(slide) => slide.retarget(to, std::time::Instant::now()),

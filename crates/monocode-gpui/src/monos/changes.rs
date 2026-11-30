@@ -50,6 +50,16 @@ pub(super) struct ProjectChanges {
     surfaces: HashMap<(String, String), Surface>,
 }
 impl ProjectChanges {
+    #[cfg(test)]
+    pub(super) fn watching(&self) -> bool {
+        self.surfaces.values().any(|s| s.enabled)
+    }
+    #[cfg(test)]
+    pub(super) fn expire(&mut self) {
+        for summary in self.summaries.values_mut() {
+            summary.loaded = None;
+        }
+    }
     pub(super) fn count(&self, mono: &str) -> usize {
         self.summaries
             .get(mono)
@@ -272,20 +282,29 @@ impl Monos {
                     return;
                 }
                 summary.loaded = Some(Instant::now());
-                match result {
+                let differs = match result {
                     Ok(projects) => {
+                        let differs = summary.projects != projects || summary.error.is_some();
                         summary.projects = projects;
                         summary.error = None;
+                        differs
                     }
-                    Err(error) => summary.error = Some(error),
+                    Err(error) => {
+                        let differs = summary.error.as_ref() != Some(&error);
+                        summary.error = Some(error);
+                        differs
+                    }
+                };
+                if differs {
+                    this.changed(cx);
                 }
-                this.changed(cx);
             });
         })
         .detach();
     }
 
-    pub(super) fn pause_changes(&mut self, cx: &mut Context<Self>) {
+    /// Stops watching git while nothing shows the Changes tab.
+    pub(crate) fn pause_changes(&mut self, cx: &mut Context<Self>) {
         for surface in self.project_changes.surfaces.values_mut() {
             if surface.enabled {
                 surface.enabled = false;

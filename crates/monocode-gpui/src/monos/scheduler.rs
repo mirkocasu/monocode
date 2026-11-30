@@ -9,10 +9,81 @@ enum Claimed {
     Heartbeat(String),
 }
 /// What a worker needs to decide whether a Mono's heartbeat is due.
-struct HeartbeatCandidate {
+pub(super) struct HeartbeatCandidate {
     mono: Mono,
     /// The Mono's own chat, habit runs and other app-hidden sessions.
-    skip: HashSet<i64>,
+    pub(super) skip: Arc<HashSet<i64>>,
+}
+/// What one scheduling pass did to a Mono's habits.
+#[derive(Debug, Default)]
+struct Pass {
+    /// False when the habits were left as they were: nothing to write.
+    changed: bool,
+    claimed: Option<Habit>,
+}
+/// Records the runs a restart interrupted, moves habits missed beyond the
+/// grace period to their next slot, and claims the first due habit.
+fn schedule_pass(all: &mut [Habit], now: u64) -> Result<Pass, String> {
+    let mut changed = false;
+    for h in all.iter_mut() {
+        // A process restart cannot resume an old provider turn.
+        // Record the interruption instead of leaving it claimed forever.
+        if let Some(start) = h.running_since {
+            h.finish(Run {
+                at: start,
+                duration_ms: now.saturating_sub(start),
+                outcome: "interrupted".into(),
+                report: None,
+                error: Some("The app closed before this run finished".into()),
+            })?;
+            changed = true;
+        }
+        if h.enabled && h.next_run_at < now && now - h.next_run_at > habits::GRACE_MS {
+            h.next_run_at = h.schedule.next(now)?;
+            changed = true;
+        }
+    }
+    let Some(h) = all.iter_mut().find(|h| h.due(now)) else {
+        return Ok(Pass {
+            changed,
+            claimed: None,
+        });
+    };
+    h.running_since = Some(now);
+    let manual = std::mem::take(&mut h.run_requested);
+    if !manual || h.next_run_at <= now {
+        h.next_run_at = h.schedule.next(now)?;
+    }
+    Ok(Pass {
+        changed: true,
+        claimed: Some(h.clone()),
+    })
+}
+/// Claims `id`'s first due habit, writing habits.json only when the pass
+/// changes it.
+fn claim_habit(root: &std::path::Path, id: &str, now: u64) -> Result<Option<Habit>, String> {
+    if !schedule_pass(&mut habits::load(root, id)?, now)?.changed {
+        return Ok(None);
+    }
+    habits::update(root, id, |all| Ok(schedule_pass(all, now)?.claimed))
+}
+/// How a habit or heartbeat run reaches outside the app. Tests swap these so
+/// a run neither probes a provider's model catalog nor starts a provider turn.
+#[derive(Clone, Copy)]
+pub(super) struct RunHooks {
+    pub(super) models:
+        fn(Kind, &monocode_core::accounts::Profile) -> Vec<monocode_core::catalog::Model>,
+    pub(super) dispatch: fn(&mut Conversation, &Message, &mut Context<Conversation>) -> bool,
+}
+impl Default for RunHooks {
+    fn default() -> Self {
+        Self {
+            models: |kind, account| {
+                monocode_core::catalog::models_for_blocking(kind, account).unwrap_or_default()
+            },
+            dispatch: Conversation::mono_dispatch,
+        }
+    }
 }
 /// The user's inbox across the Mono's projects. Fetched without holding the
 /// database: providers are network calls.
@@ -1281,7 +1352,7 @@ impl Monos {
                     this.error = Some(error);
                 }
                 this.reload_files(&mono, cx);
-                this.check_habits(cx);
+                this.check_habits(now_ms(), cx);
                 this.changed(cx);
             });
         })
@@ -1323,12 +1394,13 @@ impl Monos {
         .detach();
     }
     /// Monos whose chat is idle with nothing queued; habits run first.
-    fn heartbeat_candidates(&self, cx: &App) -> Vec<HeartbeatCandidate> {
+    pub(super) fn heartbeat_candidates(&self, cx: &App) -> Vec<HeartbeatCandidate> {
         let mut skip: HashSet<i64> = self.roster.hidden_sessions.iter().copied().collect();
         for m in &self.roster.monos {
             skip.extend(m.session_id);
             skip.extend(m.habit_sessions.iter().copied());
         }
+        let skip = Arc::new(skip);
         self.roster
             .monos
             .iter()
@@ -1337,7 +1409,7 @@ impl Monos {
             .filter(|m| !self.inflight.contains_key(&m.id))
             .map(|m| HeartbeatCandidate {
                 mono: m.clone(),
-                skip: skip.clone(),
+                skip: Arc::clone(&skip),
             })
             .collect()
     }
@@ -1349,20 +1421,31 @@ impl Monos {
         self.roster.hidden_sessions.retain(|&s| s != session);
         self.save(cx);
         let store = self.store.clone();
-        cx.background_executor()
-            .spawn(async move {
-                if let Ok(mut db) = locked(&store) {
-                    let _ = db.delete(session);
-                }
-            })
-            .detach();
+        let work = cx
+            .background_executor()
+            .spawn(async move { locked(&store)?.delete(session) });
+        self.surface(work, cx);
     }
-    pub(super) fn tick(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.check_habits(cx);
-        cx.notify();
-    }
-    fn check_habits(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn tick(&mut self, cx: &mut Context<Self>) {
+        if !self.prefs.monos {
+            return;
+        }
         let now = now_ms();
+        self.check_habits(now, cx);
+        if self.clock_labels_moved(now) {
+            cx.notify();
+        }
+    }
+    /// Whether a label that counts time could read differently than when the
+    /// clock last redrew: a run's duration counts seconds, every other one
+    /// minutes. Nothing else on the Mono pages moves with the clock.
+    fn clock_labels_moved(&mut self, now: u64) -> bool {
+        let minute = now / 60_000;
+        let rolled = std::mem::replace(&mut self.clock_minute, minute) != minute;
+        let shown = self.active.is_some() || !self.floating.is_empty();
+        shown && (rolled || !self.running.is_empty())
+    }
+    fn check_habits(&mut self, now: u64, cx: &mut Context<Self>) {
         if let Some(id) = self.active.clone() {
             self.refresh_work(&id, cx);
         }
@@ -1416,7 +1499,9 @@ impl Monos {
             self.habit_changed(id, cx);
         }
         self.check_completions(cx);
-        if self.scheduling || self.active_run.is_some() {
+        // A finished run's habits.json write may not have landed yet; a pass
+        // now would record that run as interrupted.
+        if self.scheduling || self.active_run.is_some() || self.finishing > 0 {
             return;
         }
         self.scheduling = true;
@@ -1426,36 +1511,7 @@ impl Monos {
         let store = self.store.clone();
         let work = cx.background_executor().spawn(async move {
             for id in ids {
-                let claimed = habits::update(&root, &id, |all| {
-                    // A process restart cannot resume an old provider turn.
-                    // Record the interruption instead of leaving it claimed forever.
-                    for h in all.iter_mut() {
-                        if let Some(start) = h.running_since {
-                            h.finish(Run {
-                                at: start,
-                                duration_ms: now.saturating_sub(start),
-                                outcome: "interrupted".into(),
-                                report: None,
-                                error: Some("The app closed before this run finished".into()),
-                            })?;
-                        }
-                        if h.enabled
-                            && h.next_run_at < now
-                            && now - h.next_run_at > habits::GRACE_MS
-                        {
-                            h.next_run_at = h.schedule.next(now)?;
-                        }
-                    }
-                    if let Some(h) = all.iter_mut().find(|h| h.due(now)) {
-                        h.running_since = Some(now);
-                        let manual = std::mem::take(&mut h.run_requested);
-                        if !manual || h.next_run_at <= now {
-                            h.next_run_at = h.schedule.next(now)?;
-                        }
-                        return Ok(Some(h.clone()));
-                    }
-                    Ok(None)
-                })?;
+                let claimed = claim_habit(&root, &id, now)?;
                 if let Some(h) = claimed {
                     return Ok::<_, String>(Some((id, Claimed::Habit(Box::new(h)))));
                 }
@@ -1512,25 +1568,37 @@ impl Monos {
         triage: bool,
         cx: &mut Context<Self>,
     ) {
-        self.active_run = Some(-1);
         let Some(mono) = self.roster.get(id).cloned() else {
             return;
         };
+        self.active_run = Some(-1);
         self.ensure_chat(id, cx);
-        let mut inherited = self
-            .chats
-            .get(id)
-            .map(|v| v.read(cx).settings.clone())
-            .unwrap_or_default();
-        let provider = self
-            .chats
-            .get(id)
-            .map(|v| v.read(cx).summary.provider.clone())
-            .unwrap_or_else(|| "codex".into());
+        // A chat that isn't loaded yet still has its settings in the store.
+        let live = self.chats.get(id).map(|v| {
+            let v = v.read(cx);
+            (v.summary.provider.clone(), v.settings.clone())
+        });
+        let default_provider = self
+            .prefs
+            .default_provider
+            .as_deref()
+            .and_then(Kind::parse)
+            .unwrap_or(Kind::Codex);
+        let hooks = self.run_hooks;
         let store = self.store.clone();
         let target = id.to_string();
+        let habit_id = (!triage).then(|| run_id.clone());
         let work = cx.background_executor().spawn(async move {
             let db = locked(&store)?;
+            let (provider, mut inherited) = match (live, mono.session_id) {
+                (Some(live), _) => live,
+                (None, Some(chat)) => (
+                    db.mono_session(chat)?
+                        .map_or_else(|| default_provider.id().to_string(), |s| s.provider),
+                    db.agent_settings(chat)?.unwrap_or_default(),
+                ),
+                (None, None) => (default_provider.id().to_string(), Settings::default()),
+            };
             let cwd = monocode_core::util::env::home()
                 .map_or(".".into(), |home| home.display().to_string());
             let mut s = db.create(&provider, &cwd)?;
@@ -1540,9 +1608,7 @@ impl Monos {
             if triage && inherited.usage_limit.is_none() {
                 // The catalog is cached for a few minutes; a miss keeps the Mono's model.
                 let models = Kind::parse(&provider)
-                    .and_then(|kind| {
-                        monocode_core::catalog::models_for_blocking(kind, &inherited.account).ok()
-                    })
+                    .map(|kind| (hooks.models)(kind, &inherited.account))
                     .unwrap_or_default();
                 if let Some((model, effort)) =
                     heartbeat::model(&provider, inherited.model.as_deref(), &models)
@@ -1563,6 +1629,9 @@ impl Monos {
                     Err(e) => {
                         this.active_run = None;
                         this.error = Some(e);
+                        if let Some(habit) = habit_id {
+                            this.release_habit(target, habit, cx);
+                        }
                     }
                     Ok((summary, mono, mut settings)) => {
                         let session = summary.id;
@@ -1616,7 +1685,7 @@ impl Monos {
                             error: None,
                             attachments: Vec::new(),
                         };
-                        view.update(cx, |v, cx| v.mono_dispatch(&message, cx));
+                        view.update(cx, |v, cx| (hooks.dispatch)(v, &message, cx));
                     }
                 }
                 this.changed(cx);
@@ -1641,6 +1710,7 @@ impl Monos {
             }
         }) {
             let view = self.running[&session].view.clone();
+            let dispatch = self.run_hooks.dispatch;
             let message = Message {
                 id: monocode_core::util::ids::new_id(),
                 text,
@@ -1649,7 +1719,7 @@ impl Monos {
                 error: None,
                 attachments: Vec::new(),
             };
-            view.update(cx, |v, cx| v.mono_dispatch(&message, cx));
+            view.update(cx, |v, cx| dispatch(v, &message, cx));
             return;
         }
         if self
@@ -1732,18 +1802,7 @@ impl Monos {
                 self.discard_quiet_heartbeat(&run.mono, session, cx);
             }
         } else {
-            self.file_work(
-                id.clone(),
-                move || {
-                    habits::update(&root, &id, |all| {
-                        if let Some(h) = all.iter_mut().find(|h| h.id == habit) {
-                            h.finish(result.clone())?;
-                        }
-                        Ok(())
-                    })
-                },
-                cx,
-            );
+            self.finish_habit(id, habit, move |h| h.finish(result.clone()), cx);
         }
         if let Some(report) = report {
             if let Some(m) = self.roster.get_mut(&run.mono) {
@@ -1761,6 +1820,52 @@ impl Monos {
             self.dispatch(&run.mono, cx);
         }
         self.changed(cx);
+    }
+    /// A run that never started gives its habit back to the schedule.
+    fn release_habit(&mut self, mono: String, habit: String, cx: &mut Context<Self>) {
+        self.finish_habit(
+            mono,
+            habit,
+            |h| {
+                h.running_since = None;
+                Ok(())
+            },
+            cx,
+        );
+    }
+    /// Settles a claimed habit in habits.json. Scheduling waits for the write.
+    fn finish_habit(
+        &mut self,
+        mono: String,
+        habit: String,
+        settle: impl Fn(&mut Habit) -> Result<(), String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let root = self.root.clone();
+        self.finishing += 1;
+        let work = cx.background_executor().spawn({
+            let mono = mono.clone();
+            async move {
+                habits::update(&root, &mono, |all| {
+                    if let Some(h) = all.iter_mut().find(|h| h.id == habit) {
+                        settle(h)?;
+                    }
+                    Ok(())
+                })
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.finishing -= 1;
+                match result {
+                    Ok(()) => this.reload_files(&mono, cx),
+                    Err(e) => this.error = Some(e),
+                }
+                this.changed(cx);
+            });
+        })
+        .detach();
     }
 }
 
@@ -1800,7 +1905,7 @@ mod tests {
                 projects: vec![project.clone()],
                 ..Default::default()
             },
-            skip: HashSet::from([chat]),
+            skip: Arc::new(HashSet::from([chat])),
         };
         let no_inbox: fn(&Database, &Mono) -> Vec<monocode_core::inbox::Item> = |_, _| Vec::new();
         let t = now_ms();

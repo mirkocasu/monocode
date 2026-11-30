@@ -53,6 +53,13 @@ impl Monos {
         })
         .detach();
     }
+    /// Drops every copy and view of a document, so it next opens as written.
+    pub(super) fn forget_document(&mut self, id: &str) {
+        self.work.documents.remove(id);
+        self.documents.remove(id);
+        self.html_documents.remove(id);
+        self.visual_documents.remove(id);
+    }
     pub(super) fn refresh_work(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.work.pending.contains(id)
             || self

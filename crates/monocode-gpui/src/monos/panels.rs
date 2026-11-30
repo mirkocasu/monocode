@@ -1115,7 +1115,12 @@ impl Monos {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.ensure_changes_summary(mono, cx);
-        if self.overview_tab == OverviewTab::Changes {
+        // The panel still draws while it slides closed.
+        let shown = self
+            .owner
+            .upgrade()
+            .is_some_and(|owner| owner.read(cx).mono_details_open());
+        if shown && self.overview_tab == OverviewTab::Changes {
             self.ensure_changes(mono, window, cx);
         } else {
             self.pause_changes(cx);
@@ -1143,35 +1148,31 @@ impl Monos {
             false,
             cx,
         );
-        let query = filter.read(cx).content.to_lowercase();
-        let views = self
+        let query = filter.read(cx).content.to_string();
+        let views: HashMap<i64, _> = self
             .owner
             .upgrade()
-            .map(|owner| owner.read(cx).mono_session_views(cx))
-            .unwrap_or_default();
+            .map(|owner| owner.read(cx).mono_launch_views(mono, cx))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|v| (v.id, v))
+            .collect();
         let mut launches: Vec<_> = mono
             .launches
             .iter()
             .rev()
             .filter(|l| {
-                self.session_filters
-                    .matches(l, views.iter().find(|v| v.id == l.session_id))
-                    && format!(
-                        "{} {} {}",
-                        views
-                            .iter()
-                            .find(|v| v.id == l.session_id)
-                            .map(|v| v.title.as_str())
-                            .unwrap_or(&l.title),
-                        views
-                            .iter()
-                            .find(|v| v.id == l.session_id)
-                            .map(|v| v.cwd.as_str())
-                            .unwrap_or(&l.cwd),
-                        l.harness
+                let view = views.get(&l.session_id);
+                self.session_filters.matches(l, view)
+                    && matches_query(
+                        &query,
+                        &format!(
+                            "{} {} {}",
+                            view.map_or(l.title.as_str(), |v| v.title.as_str()),
+                            view.map_or(l.cwd.as_str(), |v| v.cwd.as_str()),
+                            l.harness
+                        ),
                     )
-                    .to_lowercase()
-                    .contains(&query)
             })
             .cloned()
             .collect();
@@ -1180,8 +1181,7 @@ impl Monos {
         launches.sort_by_cached_key(|l| {
             std::cmp::Reverse(
                 views
-                    .iter()
-                    .find(|v| v.id == l.session_id)
+                    .get(&l.session_id)
                     .map(|v| (v.busy || v.needs_input, v.updated_at)),
             )
         });
@@ -1199,7 +1199,7 @@ impl Monos {
                 .when(no_matches,|d|d.child(empty_state("search-01",if query.trim().is_empty(){"No sub-agents match these filters."}else{"No sub-agents match this search."})))
                 .children(launches.into_iter().map(|launch|{
                     let id = launch.session_id;
-                    let state = views.iter().find(|v| v.id == id);
+                    let state = views.get(&id);
                     let title = state.map(|s| s.title.clone()).unwrap_or(launch.title.clone());
                     let cwd = state.map(|s| &s.cwd).unwrap_or(&launch.cwd);
                     let project = mono.projects.iter().find(|p| monocode_core::files::path_key(p) == monocode_core::files::path_key(cwd)).unwrap_or(cwd);

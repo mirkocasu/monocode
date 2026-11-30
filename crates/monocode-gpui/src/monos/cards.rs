@@ -381,8 +381,6 @@ pub(crate) fn launch_views(
     owner: &crate::shell::Shell,
     cx: &App,
 ) -> HashMap<i64, crate::transcript::LaunchView> {
-    // Saved summaries keep cards current without opening their providers.
-    let summaries = owner.mono_session_views(cx);
     // LaunchedSessionCard: each launch's live state, for the chat's cards.
     mono.launches
         .iter()
@@ -399,7 +397,9 @@ pub(crate) fn launch_views(
                     }
                 }
                 None => {
-                    let summary = summaries.iter().find(|s| s.id == launch.session_id);
+                    // Saved summaries keep cards current without opening their providers.
+                    let summary = owner.mono_session_view(launch.session_id, cx);
+                    let summary = summary.as_ref();
                     crate::transcript::LaunchView {
                         title: summary
                             .map(|s| s.title.clone())
@@ -485,10 +485,12 @@ impl Monos {
                     value["summary"] = json!(document.summary);
                 }
             } else if value["type"] == "pr" {
-                if self
-                    .card_refresh
-                    .get(&id)
-                    .is_some_and(|at| now.saturating_sub(*at) < 60000)
+                // A merged or closed pull request no longer changes.
+                if ["MERGED", "CLOSED"].contains(&value["state"].as_str().unwrap_or_default())
+                    || self
+                        .card_refresh
+                        .get(&id)
+                        .is_some_and(|at| now.saturating_sub(*at) < 60000)
                 {
                     continue;
                 }
@@ -505,7 +507,10 @@ impl Monos {
                         for key in ["title", "state", "url", "isDraft", "additions", "deletions"] {
                             value[key] = metadata[key].clone();
                         }
-                        let _ = view.update(cx, |v, cx| v.mono_patch_card(index, &id, value, cx));
+                        if value != original {
+                            let _ =
+                                view.update(cx, |v, cx| v.mono_patch_card(index, &id, value, cx));
+                        }
                     }
                 })
                 .detach();

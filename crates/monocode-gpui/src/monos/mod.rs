@@ -49,6 +49,7 @@ use panels::{OpenPicker, OverviewTab, Route, SettingsSection};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
 pub(crate) struct Changed;
@@ -73,6 +74,26 @@ struct RunningHabit {
     cards: Vec<serde_json::Value>,
     mailbox: Vec<String>,
 }
+/// Store writes that land in the order they were made. A bridge call's
+/// receipt and reply queue behind the roster save that call made, so an agent
+/// only hears a change succeeded once that change is on disk.
+#[derive(Default)]
+struct Writes(Option<gpui::Task<()>>);
+impl Writes {
+    fn push(
+        &mut self,
+        cx: &mut Context<Monos>,
+        write: impl AsyncFnOnce(WeakEntity<Monos>, &mut gpui::AsyncApp) + 'static,
+    ) {
+        let previous = self.0.take();
+        self.0 = Some(cx.spawn(async move |this, cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            write(this, cx).await;
+        }));
+    }
+}
 pub(crate) struct Monos {
     #[cfg(all(target_os = "macos", not(test)))]
     status: Option<status::Status>,
@@ -88,7 +109,7 @@ pub(crate) struct Monos {
     observations: Vec<Subscription>,
     _bridge_task: Option<gpui::Task<()>>,
     _clock: Option<gpui::Task<()>>,
-    writes: Option<gpui::Task<()>>,
+    writes: Writes,
     loading_chats: HashSet<String>,
     work: work::Cache,
     pub(crate) error: Option<String>,
@@ -137,6 +158,11 @@ pub(crate) struct Monos {
     rail_ids: Vec<String>,
     running: HashMap<i64, RunningHabit>,
     active_run: Option<i64>,
+    /// Habit settlements whose habits.json write hasn't landed yet.
+    finishing: usize,
+    run_hooks: scheduler::RunHooks,
+    /// The minute the clock labels were last drawn for.
+    clock_minute: u64,
     completion_work: HashSet<(String, u64)>,
     /// The open background dialog, centred in the window it opened in.
     background: Option<(
@@ -324,7 +350,7 @@ impl Monos {
             observations: Vec::new(),
             _bridge_task: None,
             _clock: None,
-            writes: None,
+            writes: Writes::default(),
             loading_chats: HashSet::new(),
             work: work::Cache::default(),
             error: roster_error,
@@ -370,6 +396,9 @@ impl Monos {
             rail_ids: Vec::new(),
             running: HashMap::new(),
             active_run: None,
+            finishing: 0,
+            run_hooks: Default::default(),
+            clock_minute: 0,
             completion_work: HashSet::new(),
             background: None,
             backgrounds: HashMap::new(),
@@ -390,10 +419,7 @@ impl Monos {
         if let Some(rx) = rx {
             this._bridge_task = Some(cx.spawn(async move |this, cx| {
                 while let Ok(call) = rx.recv().await {
-                    if this
-                        .update_in(cx, |this, window, cx| this.app_call(call, window, cx))
-                        .is_err()
-                    {
+                    if this.update(cx, |this, cx| this.app_call(call, cx)).is_err() {
                         break;
                     }
                 }
@@ -404,10 +430,7 @@ impl Monos {
                 cx.background_executor()
                     .timer(Duration::from_secs(10))
                     .await;
-                if this
-                    .update_in(cx, |this, window, cx| this.tick(window, cx))
-                    .is_err()
-                {
+                if this.update(cx, |this, cx| this.tick(cx)).is_err() {
                     break;
                 }
             }
@@ -619,6 +642,18 @@ impl Monos {
             }
         }
     }
+    /// Shows a background write's failure in the error banner.
+    fn surface(&self, work: gpui::Task<Result<(), String>>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = work.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.error = Some(e);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.sync_status(cx);
         cx.emit(Changed);
@@ -637,11 +672,7 @@ impl Monos {
                 )
             })
             .collect::<Vec<_>>();
-        let previous = self.writes.take();
-        self.writes = Some(cx.spawn(async move |this, cx| {
-            if let Some(previous) = previous {
-                previous.await;
-            }
+        self.writes.push(cx, async move |this, cx| {
             let work = cx.background_executor().spawn(async move {
                 let db = locked(&store)?;
                 roster.save(&db)
@@ -659,7 +690,7 @@ impl Monos {
                     }
                 }
             });
-        }));
+        });
         self.changed(cx);
     }
     fn ensure_chat(&mut self, id: &str, cx: &mut Context<Self>) {

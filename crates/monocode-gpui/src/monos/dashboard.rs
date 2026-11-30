@@ -549,15 +549,11 @@ impl Monos {
         let now = now_ms();
         let today = Local::now().date_naive();
         let tint: Hsla = rgb(mono.color).into();
-        let views = self
+        let mine = self
             .owner
             .upgrade()
-            .map(|owner| owner.read(cx).mono_session_views(cx))
+            .map(|owner| owner.read(cx).mono_launch_views(mono, cx))
             .unwrap_or_default();
-        let mine: Vec<_> = views
-            .iter()
-            .filter(|v| mono.launches.iter().any(|l| l.session_id == v.id))
-            .collect();
         let state = self
             .chats
             .get(&mono.id)

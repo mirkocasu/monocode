@@ -2123,7 +2123,12 @@ impl Shell {
             }
             result
         } else {
-            let views = self.mono_session_views(cx);
+            let views = monos
+                .read(cx)
+                .roster
+                .get(&id)
+                .map(|mono| self.mono_launch_views(mono, cx))
+                .unwrap_or_default();
             monos.update(cx, |monos, cx| monos.mobile_profile(&id, &views, cx))
         };
         request.reply(result);
