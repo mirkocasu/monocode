@@ -19,8 +19,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How often a cancel flag is checked while the child runs.
-const CANCEL_CHECK: Duration = Duration::from_millis(50);
+/// How often a cancel flag, or whether a supervised child has exited, is
+/// checked while the child runs.
+const CHECK_EVERY: Duration = Duration::from_millis(50);
 
 /// How much of one output stream to keep.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,7 +165,8 @@ impl<'a> Run<'a> {
         self
     }
 
-    /// Its own process group, stopped as a whole, and on the quit list.
+    /// Its own process group, stopped as a whole as soon as the child exits
+    /// or is stopped, and on the quit list.
     pub fn supervised(mut self) -> Self {
         self.supervised = true;
         self
@@ -248,8 +250,24 @@ impl<'a> Run<'a> {
         let mut open = stdout.is_some() as usize + stderr.is_some() as usize;
         let mut truncated = false;
         let mut stop = None;
+        let mut exited = None;
         while open > 0 && stop.is_none() {
-            let event = match limit.slice() {
+            let watch_leader = self.supervised && exited.is_none();
+            if watch_leader {
+                if let Ok(Some(status)) = child.try_wait() {
+                    // What the leader left running (an MCP server, a helper)
+                    // would hold the pipes open until it exits by itself.
+                    exited = Some(status);
+                    crate::process::terminate(&mut child);
+                }
+            }
+            let slice = match limit.slice() {
+                slice if watch_leader => {
+                    Some(slice.map_or(CHECK_EVERY, |slice| slice.min(CHECK_EVERY)))
+                }
+                slice => slice,
+            };
+            let event = match slice {
                 None => received.recv().ok(),
                 Some(slice) => match received.recv_timeout(slice) {
                     Ok(event) => Some(event),
@@ -293,7 +311,7 @@ impl<'a> Run<'a> {
             }
             None => match limit.wait(&mut child) {
                 Ok(status) => {
-                    if self.supervised {
+                    if self.supervised && exited.is_none() {
                         // Clear whatever the leader left running in its group.
                         crate::process::terminate(&mut child);
                     }
@@ -354,7 +372,7 @@ impl Limit<'_> {
         match (until_deadline, self.cancel) {
             (None, None) => None,
             (Some(left), None) => Some(left),
-            (left, Some(_)) => Some(left.map_or(CANCEL_CHECK, |left| left.min(CANCEL_CHECK))),
+            (left, Some(_)) => Some(left.map_or(CHECK_EVERY, |left| left.min(CHECK_EVERY))),
         }
     }
 
@@ -511,6 +529,32 @@ mod tests {
             }
             assert!(!alive(pid), "{pid} survived the deadline");
         }
+    }
+
+    #[test]
+    fn a_supervised_run_ends_with_its_child_and_stops_what_it_left_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("pid");
+        let output = sh(&format!(
+            "sleep 30 & echo $! > '{}'; echo done",
+            pid.display()
+        ))
+        .supervised()
+        .deadline(Duration::from_secs(20))
+        .run_blocking()
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"done\n");
+        let pid: i32 = std::fs::read_to_string(pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while alive(pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!alive(pid), "{pid} outlived the run");
     }
 
     #[test]
