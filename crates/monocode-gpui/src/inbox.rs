@@ -470,6 +470,7 @@ impl Inbox {
                     .sort_by_key(|item| std::cmp::Reverse(item.updated_ms()));
                 this.state.seen.seed(&snapshot.items);
                 this.snapshot = snapshot;
+                crate::transcript::WorkItems::remember_inbox(&this.snapshot.items, cx);
                 this.sessions = sessions;
                 if this.active
                     && let Some(item) = this.item()

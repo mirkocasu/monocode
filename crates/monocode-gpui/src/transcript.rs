@@ -22,6 +22,7 @@ pub(crate) mod selection;
 pub(crate) mod tasks;
 mod tools;
 mod user_links;
+pub(crate) use user_links::WorkItems;
 mod visuals;
 #[cfg(test)]
 pub(crate) use visuals::placements;
