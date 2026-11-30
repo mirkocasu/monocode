@@ -106,7 +106,7 @@ impl TranscriptView {
                         div()
                             .relative()
                             .min_w_0()
-                            .max_w(px(576.))
+                            .max_w(PROMPT_BUBBLE_MAX)
                             .rounded(px(12.))
                             .border_1()
                             .border_color(content(0.))

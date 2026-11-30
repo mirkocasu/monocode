@@ -136,7 +136,7 @@ impl TranscriptView {
         // Snapshot only this page. A render/scroll callback must never copy
         // the long-lived conversation or parse its Markdown synchronously.
         let rows = self.source[start..previous].to_vec();
-        let epoch = self.highlight_epoch;
+        let generation = self.history_generation;
         let mono = self.mono;
         let work = cx
             .background_executor()
@@ -144,7 +144,7 @@ impl TranscriptView {
         cx.spawn(async move |this, cx| {
             let parsers = work.await;
             let _ = this.update(cx, |this, cx| {
-                if epoch != this.highlight_epoch || this.history_start != previous {
+                if generation != this.history_generation || this.history_start != previous {
                     return;
                 }
                 this.history_loading = false;
@@ -167,7 +167,7 @@ impl TranscriptView {
         };
         self.history_loading = true;
         self.list.pause_following_tail();
-        let epoch = self.highlight_epoch;
+        let generation = self.history_generation;
         let mono = self.mono;
         let work = cx.background_executor().spawn(async move {
             let page = pager(before, all)?;
@@ -177,7 +177,7 @@ impl TranscriptView {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                if epoch != this.highlight_epoch || this.history_before != Some(before) {
+                if generation != this.history_generation || this.history_before != Some(before) {
                     return;
                 }
                 this.history_loading = false;
@@ -292,10 +292,10 @@ impl TranscriptView {
         pair(&mut self.hovered_action, f);
         pair(&mut self.target_action, f);
         pair(&mut self.prompt_rise, f);
-        self.copied = self
-            .copied
-            .and_then(|at| f(at as usize))
-            .map(|at| at as u64);
+        self.copied = match self.copied {
+            Some(Copied::Prompt(at)) => f(at).map(Copied::Prompt),
+            fence => fence,
+        };
         self.phase_toggle = self.phase_toggle.and_then(f);
         self.anchor_turn = self.anchor_turn.and_then(row);
         self.introduced_prompt = self.introduced_prompt.and_then(f);
@@ -363,6 +363,7 @@ impl TranscriptView {
         self.outline = Default::default();
         self.reflow = Default::default();
         self.follow = Default::default();
+        self.history_generation = self.history_generation.wrapping_add(1);
         self.highlight_epoch = self.highlight_epoch.wrapping_add(1);
         self.highlights.clear();
         self.highlighting.clear();
@@ -415,6 +416,7 @@ impl TranscriptView {
             following: self.list.is_following_tail(),
         });
         self.source = Vec::new();
+        self.response_prose = HashMap::new();
         self.published.clear();
         self.source_bytes = 0;
         self.history_start = 0;
@@ -442,6 +444,7 @@ impl TranscriptView {
         self.outline = Default::default();
         self.reflow = Default::default();
         self.follow = Default::default();
+        self.history_generation = self.history_generation.wrapping_add(1);
         // A running syntax task owns its input until completion; its old epoch
         // cannot repopulate this cache after suspension or after a quick reopen.
         self.highlight_epoch = self.highlight_epoch.wrapping_add(1);
@@ -467,6 +470,7 @@ impl TranscriptView {
         self.drop_older_history();
         // Reopening also handles a source that became empty in another window.
         self.source = Vec::new();
+        self.response_prose.clear();
         self.published.clear();
         self.source_bytes = 0;
         self.messages = Vec::new();
@@ -731,6 +735,24 @@ mod tests {
         view.update(cx, |view, _| {
             assert!(view.source.is_empty() && view.messages.is_empty());
             assert_eq!(view.history_start, 0);
+        });
+    }
+
+    #[gpui::test]
+    fn renumbering_rows_moves_a_copied_message_but_not_a_copied_code_block(
+        cx: &mut TestAppContext,
+    ) {
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |view, _| {
+            view.copied = Some(Copied::Prompt(4));
+            view.shift_rows(&|row| Some(row + 20));
+            assert!(view.copied == Some(Copied::Prompt(24)));
+            // A fence is known by its content, whatever rows come before it.
+            view.copied = Some(Copied::Fence(4));
+            view.shift_rows(&|row| Some(row + 20));
+            assert!(view.copied == Some(Copied::Fence(4)));
+            view.shift_rows(&|row| row.checked_sub(1_000));
+            assert!(view.copied == Some(Copied::Fence(4)));
         });
     }
 

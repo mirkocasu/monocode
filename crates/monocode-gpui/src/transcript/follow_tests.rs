@@ -354,7 +354,7 @@ fn mono_steered_bubbles_align_and_stay_together_after_the_answer_and_reload(
                 "both user messages stay before the Mono reply"
             );
             assert_eq!(view.mono_group_start(3), 1);
-            let (response, _) = view.response_rows(1);
+            let response = &view.source[view.response_range(1)];
             assert!(
                 response
                     .iter()
@@ -1531,7 +1531,7 @@ fn mono_notifications_show_only_the_final_message_live_and_after_reload(cx: &mut
                 assert!(!visible(view, opening));
                 assert!(!visible(view, progress));
                 assert!(visible(view, answer));
-                let activity = view.response_rows(view.mono_group_start(opening)).0;
+                let activity = &view.source[view.response_range(view.mono_group_start(opening))];
                 assert!(
                     activity
                         .iter()
@@ -2855,4 +2855,212 @@ fn a_reinstalled_history_keeps_following_the_tail(cx: &mut TestAppContext) {
         assert!(same, "the list stopped following the tail at {after:?}");
         assert!(consumed, "the suspended position is still pending");
     }
+}
+
+fn agent_run(state: ToolState) -> Row {
+    let mut call = ToolCall::new("agent", "Agent");
+    call.state = state;
+    call.panel = Some(monocode_core::tool::tasks::Panel::Agent(Default::default()));
+    row("tool", &serde_json::to_string(&call).unwrap())
+}
+
+#[gpui::test]
+fn a_saved_draft_survives_a_rebuild_beside_a_cancelled_agent_run(cx: &mut TestAppContext) {
+    let draft = |at| monocode_core::follow_up::Message {
+        id: "draft".into(),
+        text: "Try again with the other branch".into(),
+        at,
+        ..Default::default()
+    };
+    // Opening a chat restores the draft before its history arrives.
+    let view = cx.new(|_| TranscriptView::new());
+    view.update(cx, |view, cx| {
+        view.set_saved_draft(Some(draft(3)), cx);
+        view.patch(
+            0,
+            vec![
+                row("user", "Delegate it"),
+                agent_run(ToolState::Cancelled),
+                row("assistant", "The run was cancelled."),
+            ],
+            cx,
+        );
+        assert!(matches!(view.rows.last().unwrap().body, Body::SavedDraft));
+        assert!(
+            view.rows
+                .iter()
+                .any(|row| matches!(row.body, Body::Tool { .. })),
+            "the cancelled run keeps its row"
+        );
+    });
+    // Stopping a live run cancels it, then the unsent input is saved.
+    let view = cx.new(|_| TranscriptView::new());
+    view.update(cx, |view, cx| {
+        view.streaming(true, cx);
+        view.patch(
+            0,
+            vec![row("user", "Delegate it"), agent_run(ToolState::Running)],
+            cx,
+        );
+        view.stop_streaming(cx);
+        view.introduce_saved_draft(draft(2), cx);
+        assert!(matches!(view.rows.last().unwrap().body, Body::SavedDraft));
+    });
+}
+
+#[gpui::test]
+fn a_quick_stop_and_restart_leaves_one_working_clock(cx: &mut TestAppContext) {
+    let view = cx.new(|_| TranscriptView::new());
+    view.update(cx, |view, cx| {
+        view.patch(0, vec![row("user", "Question")], cx);
+        for _ in 0..3 {
+            view.streaming(true, cx);
+            view.streaming(false, cx);
+        }
+        view.streaming(true, cx);
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(1100));
+    cx.run_until_parked();
+    view.update(cx, |view, cx| {
+        assert_eq!(view.working_ticks, 1, "one tick a second while it runs");
+        view.streaming(false, cx);
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(3));
+    cx.run_until_parked();
+    view.update(cx, |view, _| assert_eq!(view.working_ticks, 1));
+}
+
+#[gpui::test]
+fn stopping_a_run_rebuilds_its_turn_once(cx: &mut TestAppContext) {
+    let view = cx.new(|_| TranscriptView::new());
+    view.update(cx, |view, cx| {
+        view.streaming(true, cx);
+        view.patch(0, vec![row("user", "Search"), tool(0, false)], cx);
+        let before = view.rebuild_passes;
+        view.stop_streaming(cx);
+        assert_eq!(view.rebuild_passes, before + 1);
+        let cancelled = tool_call(&view.source, 1).unwrap();
+        assert_eq!(cancelled.state, ToolState::Cancelled);
+        assert!(
+            matches!(
+                view.rows.iter().find_map(|row| match row.body {
+                    Body::Phase { active, .. } => Some(active),
+                    _ => None,
+                }),
+                Some(false)
+            ),
+            "the one rebuild shows the settled turn"
+        );
+
+        // A stop that arrives after the run has ended still settles its tools.
+        view.patch(2, vec![row("user", "Again"), tool(1, false)], cx);
+        let before = view.rebuild_passes;
+        view.stop_streaming(cx);
+        assert_eq!(view.rebuild_passes, before + 1);
+        assert_eq!(
+            tool_call(&view.source, 3).unwrap().state,
+            ToolState::Cancelled
+        );
+    });
+}
+
+#[gpui::test]
+fn a_settled_reply_reads_its_prose_once_across_frames_and_later_patches(cx: &mut TestAppContext) {
+    let window = chat_mode(cx, false);
+    window
+        .update(cx, |view, _, cx| {
+            view.smooth_reveal = false;
+            view.patch(
+                0,
+                vec![
+                    row("user", "First question"),
+                    tool(0, true),
+                    row("assistant", "First answer."),
+                ],
+                cx,
+            );
+        })
+        .unwrap();
+    for _ in 0..3 {
+        render(window, cx);
+    }
+    window
+        .update(cx, |view, _, cx| {
+            assert_eq!(view.prose_passes, 1);
+            assert_eq!(view.response_range(1), 0..3);
+            assert_eq!(view.response_prose(1).as_ref(), "First answer.");
+            view.streaming(true, cx);
+            view.patch(3, vec![row("user", "Second question")], cx);
+        })
+        .unwrap();
+    render(window, cx);
+    let settled = window.update(cx, |view, _, _| view.prose_passes).unwrap();
+    for text in ["Second", "Second answer", "Second answer, longer."] {
+        window
+            .update(cx, |view, _, cx| {
+                view.patch(4, vec![row("assistant", text)], cx)
+            })
+            .unwrap();
+        render(window, cx);
+    }
+    window
+        .update(cx, |view, _, cx| {
+            assert_eq!(
+                view.prose_passes, settled,
+                "the reply above is not read again while the next one streams"
+            );
+            view.streaming(false, cx);
+        })
+        .unwrap();
+    render(window, cx);
+    window
+        .update(cx, |view, _, cx| {
+            assert_eq!(view.response_prose(4).as_ref(), "Second answer, longer.");
+            // A rewritten reply is read again.
+            view.patch(2, vec![row("assistant", "First answer, edited.")], cx);
+            assert_eq!(view.response_prose(1).as_ref(), "First answer, edited.");
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn resizing_the_pane_keeps_the_selected_text(cx: &mut TestAppContext) {
+    let window = chat_mode(cx, false);
+    window
+        .update(cx, |view, _, cx| {
+            view.patch(
+                0,
+                vec![
+                    row("user", "Question"),
+                    row("assistant", "An answer with words to select."),
+                ],
+                cx,
+            );
+        })
+        .unwrap();
+    render(window, cx);
+    window
+        .update(cx, |view, _, _| {
+            let answer = view
+                .rows
+                .iter()
+                .find(|row| matches!(row.body, Body::Markdown(_)))
+                .unwrap()
+                .key;
+            view.select_for_test(answer, 3..9);
+            assert_eq!(view.selected_text().as_deref(), Some("answer"));
+        })
+        .unwrap();
+    let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(size(px(640.), px(480.)));
+    visual.run_until_parked();
+    window
+        .update(visual, |view, _, _| {
+            assert_eq!(view.viewport.size.width, px(640.));
+            assert_eq!(view.selected_text().as_deref(), Some("answer"));
+            assert!(view.selection_menu_hidden_for_test());
+        })
+        .unwrap();
 }
