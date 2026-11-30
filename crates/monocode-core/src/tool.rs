@@ -74,6 +74,21 @@ impl ToolAction {
             Self::Other(caption) => caption,
         }
     }
+    /// The verb a caption spells, or the caption itself.
+    pub(crate) fn from_caption(caption: &str) -> Self {
+        match caption {
+            "Read" => Self::Read,
+            "Write" => Self::Write,
+            "Edit" => Self::Edit,
+            "List" => Self::List,
+            "Find" => Self::Find,
+            "Search" => Self::Search,
+            "Run" => Self::Run,
+            "Agent" => Self::Agent,
+            "Tasks" => Self::Tasks,
+            other => Self::Other(other.into()),
+        }
+    }
     /// Changes a file.
     pub fn is_edit(&self) -> bool {
         matches!(self, Self::Edit | Self::Write)
@@ -101,8 +116,8 @@ impl ToolOutput {
     const KEEP: usize = 48 * 1024;
     const OMITTED: &'static str = "… earlier output omitted …\n";
 
-    /// The complete text of an agent's report, which restored history holds
-    /// in full and shows as a document.
+    /// Text that restored history holds in full and shows whole: an agent's
+    /// report, or the detail of one of its steps.
     pub fn whole(text: String) -> Self {
         Self(text)
     }

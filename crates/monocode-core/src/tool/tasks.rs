@@ -241,12 +241,12 @@ impl AgentStep {
             .unwrap_or_else(|| "{}".into());
         let mut call = ToolCall::new(&self.id, &name);
         call.input = input;
-        call.output = if self.detail.is_empty() {
+        // Live steps are bounded by `bound`; a restored step shows its saved detail whole.
+        call.output = super::ToolOutput::whole(if self.detail.is_empty() {
             desktop_detail(&display)
         } else {
             self.detail.clone()
-        }
-        .into();
+        });
         display["detailOmitted"] = Value::Bool(self.detail_omitted && call.output.is_empty());
         call.state = self.state.clone().unwrap_or(ToolState::Completed);
         call.panel = display
@@ -646,6 +646,18 @@ impl ToolCall {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn a_restored_step_shows_its_saved_detail_whole() {
+        let detail = format!("first line\n{}", "x".repeat(100 * 1024));
+        let step = AgentStep {
+            id: "read".into(),
+            kind: "tool".into(),
+            text: "Read source.rs".into(),
+            detail: detail.clone(),
+            ..AgentStep::default()
+        };
+        assert_eq!(step.to_tool_call().output, detail.as_str());
+    }
     #[test]
     fn agent_input_names_keep_explicit_names_and_prompt_fallbacks() {
         for (input, expected) in [

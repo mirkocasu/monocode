@@ -318,7 +318,7 @@ pub(super) fn present(call: &ToolCall, fallback_cwd: Option<&str>) -> ToolPresen
             "write" => ToolAction::Write,
             "edit" => ToolAction::Edit,
             "search" => ToolAction::Find,
-            _ => ToolAction::Other(call.name.clone()),
+            _ => ToolAction::from_caption(&call.name),
         }),
     };
     if matches!(
@@ -1047,6 +1047,15 @@ mod tests {
             serde_json::from_str::<Value>(&call.input_detail()).unwrap(),
             input
         );
+    }
+    #[test]
+    fn a_tool_named_after_a_verb_is_sorted_as_that_verb() {
+        let shown = call("Search", json!({"query":"release notes"})).presentation();
+        assert_eq!(shown.action, ToolAction::Search);
+        assert!(shown.action.is_research());
+        assert_eq!(shown.target, "release notes");
+        let other = call("Deploy", json!({})).presentation();
+        assert_eq!(other.action, ToolAction::Other("Deploy".into()));
     }
     #[test]
     fn claude_multi_and_notebook_edits_read_as_edits_of_their_file() {
