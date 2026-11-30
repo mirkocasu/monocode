@@ -9,7 +9,7 @@ use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
 
 impl SettingsView {
     pub(super) fn general_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let p = self.prefs.clone();
+        let p = &self.prefs;
         let alerts = vec![
             self.row(
                 Some("sounds"),
@@ -104,7 +104,7 @@ impl SettingsView {
                 "Quick composer",
                 Some(format!(
                     "Press {} from any app. Return starts a session in the background; ⌘Return opens it. Change the shortcut in Keybindings.",
-                    super::keybindings::quick_composer_label(&p)
+                    super::keybindings::quick_composer_label(p)
                 ).into()),
                 self.toggle(
                     "quick-composer",

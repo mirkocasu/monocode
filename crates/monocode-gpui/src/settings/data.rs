@@ -25,6 +25,9 @@ pub(super) struct McpServer {
 pub(super) struct Discovery {
     pub binaries: Vec<(Kind, Option<PathBuf>)>,
     pub skills: Vec<Skill>,
+    /// Counts the times `skills` was found, so a filter of it knows when
+    /// to filter again.
+    pub skills_found: u64,
     pub mcp: Vec<McpServer>,
     pub mcp_error: Option<String>,
     pub worktrees: ResultTrees,
@@ -75,7 +78,10 @@ impl Discovery {
     pub(super) fn store(&mut self, found: Found) {
         match found {
             Found::Binaries(binaries) => self.binaries = binaries,
-            Found::Skills(skills) => self.skills = skills,
+            Found::Skills(skills) => {
+                self.skills = skills;
+                self.skills_found += 1;
+            }
             Found::Mcp(Ok(servers)) => {
                 self.mcp = servers;
                 self.mcp_error = None;

@@ -550,7 +550,7 @@ impl SettingsView {
         id: &'static str,
         label: &'static str,
         value: &str,
-        options: Vec<(String, SharedString, Option<AnyElement>)>,
+        options: Vec<(String, SharedString, Option<OptionIcon>)>,
         width: Option<f32>,
         cx: &mut Context<Self>,
         change: impl Fn(&mut Self, String, &mut Context<Self>) + Clone + 'static,
@@ -566,8 +566,8 @@ impl SettingsView {
         let mut options = options;
         let (trigger_label, trigger_icon) = match selected {
             Some(ix) => {
-                let (_, text, icon) = &mut options[ix];
-                (text.clone(), icon.take())
+                let (_, text, icon) = &options[ix];
+                (text.clone(), icon.as_ref().map(|icon| icon()))
             }
             None => (SharedString::from(value.to_owned()), None),
         };
@@ -702,12 +702,15 @@ impl SettingsView {
                             .when_some(icon_el, |d, icon_el| {
                                 d.child(
                                     div()
+                                        .debug_selector(move || {
+                                            format!("settings-option-icon-{id}-{ix}")
+                                        })
                                         .size_4()
                                         .flex_shrink_0()
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .child(icon_el),
+                                        .child(icon_el()),
                                 )
                             })
                             .child(div().min_w_0().flex_1().truncate().child(text))
@@ -833,6 +836,10 @@ impl SettingsView {
     }
 }
 
+/// Draws a select option's icon: in the list, and again in the trigger
+/// while the option is the selected one.
+pub(super) type OptionIcon = Box<dyn Fn() -> AnyElement>;
+
 /// Selects with more options than this get a filter field.
 const SEARCHABLE_SELECT: usize = 8;
 
@@ -846,7 +853,7 @@ impl SettingsView {
                 (
                     path.clone(),
                     SharedString::from(label.clone()),
-                    Some(icon("folder", 14.).into_any_element()),
+                    Some(Box::new(|| icon("folder", 14.).into_any_element()) as OptionIcon),
                 )
             })
             .collect();

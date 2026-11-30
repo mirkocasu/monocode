@@ -203,9 +203,13 @@ pub(crate) struct SettingsView {
     skill_surface: AnchorSlot,
     skill_filter: Entity<Input>,
     skill_query: String,
+    /// The query, the `skills_found` count and the matches last filtered.
+    skill_matches: RefCell<Option<(String, u64, Vec<usize>)>>,
     accent_custom: Entity<Input>,
     accent_custom_open: bool,
     accent_anchor: AnchorSlot,
+    /// The chat background last checked and whether its file was there.
+    chat_background_file: RefCell<Option<(String, bool)>>,
     mobile: pages::MobileState,
     _subscriptions: Vec<Subscription>,
 }
@@ -367,9 +371,11 @@ impl SettingsView {
             skill_surface: AnchorSlot::default(),
             skill_filter,
             skill_query: String::new(),
+            skill_matches: RefCell::default(),
             accent_custom,
             accent_custom_open: false,
             accent_anchor: AnchorSlot::default(),
+            chat_background_file: RefCell::default(),
             mobile: pages::MobileState::default(),
             _subscriptions: subscriptions,
         };
@@ -391,6 +397,7 @@ impl SettingsView {
         self.discovery_loading = false;
         self.mcp_health = None;
         self.mcp_health_cache = None;
+        self.chat_background_file.take();
         self.discover_page(cx);
         cx.notify();
     }

@@ -6,7 +6,7 @@ use crate::{
 use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};
 impl SettingsView {
     pub(super) fn monos_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let p = self.prefs.clone();
+        let p = &self.prefs;
         let mut rows=vec![
             self.row(Some("monos-enabled"),true,"Show monos",Some("Agents of your own on the project rail. Each works on the projects you give it, remembers what matters and picks up habits it runs on its own. Turn this off to hide them.".into()),self.toggle("monos-enabled","Show monos",p.monos,false,cx,|this,on,cx|this.update(cx,|p|p.monos=on))),
             self.row(Some("rail-monos-pinned"),false,"Pin monos to the icon rail",Some("When the project rail is collapsed to icons, show each Mono at the top of the rail, above a divider, instead of inside the project picker.".into()),self.toggle("rail-monos-pinned","Pin monos to the icon rail",p.rail_monos_pinned,!p.monos,cx,|this,on,cx|this.update(cx,|p|p.rail_monos_pinned=on)))];

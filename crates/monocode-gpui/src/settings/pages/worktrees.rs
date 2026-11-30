@@ -167,8 +167,11 @@ impl SettingsView {
                                     false,
                                     t.missing,
                                 )
+                                .debug_selector(move || format!("settings-reveal-tree-{ix}"))
                                 .child(icon("folder-open", 16.))
-                                .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                                .when(!t.missing, |d| {
+                                    d.on_click(move |_, _, cx| cx.reveal_path(&path))
+                                }),
                             )
                             .child(
                                 secondary_button(

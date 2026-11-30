@@ -4,7 +4,7 @@ use gpui::{AnyElement, Context};
 
 impl SettingsView {
     pub(super) fn chat_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let p = self.prefs.clone();
+        let p = &self.prefs;
         let transcript = vec![
             self.row(
                 Some("transcript-layout"),

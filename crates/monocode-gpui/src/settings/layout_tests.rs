@@ -74,13 +74,13 @@ fn skills_document_has_its_own_full_height_pane_and_compact_actions(cx: &mut Tes
     window
         .update(cx, |view, _, cx| {
             let path = std::path::PathBuf::from("/project/.agents/skills/review/SKILL.md");
-            view.discovery.skills = vec![data::Skill {
+            view.discovery.store(data::Found::Skills(vec![data::Skill {
                 name: "review".into(),
                 description: "Review changes".into(),
                 path: path.clone(),
                 scope: "project".into(),
                 provider: "agents".into(),
-            }];
+            }]));
             view.skill_preview = Some(path);
             view.skill_preview_text = Some(Ok(skill_document::DocumentData::new(format!(
                 "---\nname: review\n---\n# Review\n\n{}",
@@ -458,4 +458,155 @@ fn claude_is_asked_about_mcp_health_once_until_the_answer_is_stale(cx: &mut Test
             view.mcp_health = None;
         })
         .unwrap();
+}
+
+#[gpui::test]
+fn the_selected_option_keeps_its_icon_in_the_open_list(cx: &mut TestAppContext) {
+    let window = window(Section::Appearance, cx);
+    let visual = &mut VisualTestContext::from_window(window.into(), cx);
+    let trigger = visual
+        .debug_bounds("settings-select-workspace-theme")
+        .unwrap();
+    visual.simulate_click(trigger.center(), Default::default());
+    visual.run_until_parked();
+    window
+        .update(visual, |view, _, _| {
+            assert_eq!(view.prefs.workspace_theme, PALETTES[0].0)
+        })
+        .unwrap();
+    for option in [
+        "settings-option-icon-workspace-theme-0",
+        "settings-option-icon-workspace-theme-1",
+    ] {
+        assert!(visual.debug_bounds(option).is_some(), "{option}");
+    }
+}
+
+#[gpui::test]
+fn the_mute_menu_follows_its_trigger(cx: &mut TestAppContext) {
+    let window = window(Section::Inbox, cx);
+    window
+        .update(cx, |view, _, cx| {
+            view.ctx.cwd = "/work/monocode".into();
+            view.prefs.notification_projects = serde_json::json!([{
+                "id": "local:/work/monocode",
+                "name": "monocode",
+                "detail": "/work/monocode",
+                "kind": "local",
+                "paths": ["/work/monocode"],
+            }]);
+            cx.notify();
+        })
+        .unwrap();
+    let visual = &mut VisualTestContext::from_window(window.into(), cx);
+    visual.run_until_parked();
+    let trigger = visual.debug_bounds("settings-mute-project-0").unwrap();
+    visual.simulate_click(trigger.center(), Default::default());
+    visual.run_until_parked();
+    visual.simulate_resize(size(px(700.), px(800.)));
+    visual.run_until_parked();
+    let moved = visual.debug_bounds("settings-mute-project-0").unwrap();
+    assert_ne!(moved, trigger);
+    window
+        .update(visual, |view, _, _| {
+            let anchor = view.mute_menu_anchor().unwrap();
+            assert_eq!(anchor.center(), moved.center());
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_missing_worktree_cannot_be_revealed(cx: &mut TestAppContext) {
+    let window = window(Section::Worktrees, cx);
+    window
+        .update(cx, |view, _, cx| {
+            view.selected_project = "/work/monocode".into();
+            view.discovery.worktrees = data::ResultTrees {
+                main: "/work/monocode".into(),
+                trees: vec![data::Tree {
+                    tree: monocode_core::git::Worktree {
+                        path: "/work/gone".into(),
+                        branch: Some("gone".into()),
+                        head: "abc".into(),
+                        main: false,
+                        missing: true,
+                    },
+                    locked: false,
+                    dirty: None,
+                    unpushed: 0,
+                }],
+                ..Default::default()
+            };
+            cx.notify();
+        })
+        .unwrap();
+    let visual = &mut VisualTestContext::from_window(window.into(), cx);
+    visual.run_until_parked();
+    let reveal = visual.debug_bounds("settings-reveal-tree-0").unwrap();
+    // The test platform cannot reveal a path, so a click that tried would
+    // fail here.
+    visual.simulate_click(reveal.center(), Default::default());
+    visual.run_until_parked();
+}
+
+#[gpui::test]
+fn the_skills_filter_runs_once_per_query_and_list(cx: &mut TestAppContext) {
+    let window = window(Section::General, cx);
+    let skill = |name: &str| data::Skill {
+        name: name.into(),
+        description: String::new(),
+        path: format!("/project/.agents/skills/{name}/SKILL.md").into(),
+        scope: "project".into(),
+        provider: "agents".into(),
+    };
+    window
+        .update(cx, |view, _, _| {
+            view.discovery
+                .store(data::Found::Skills(vec![skill("review"), skill("deploy")]));
+            view.skill_query = "Review".into();
+            assert_eq!(view.skill_matches(), [0]);
+            // Frames reuse what the cache holds rather than filtering again.
+            view.skill_matches.borrow_mut().as_mut().unwrap().2 = vec![1];
+            assert_eq!(view.skill_matches(), [1]);
+            view.skill_query = "deploy".into();
+            assert_eq!(view.skill_matches(), [1]);
+            view.discovery
+                .store(data::Found::Skills(vec![skill("deploy"), skill("review")]));
+            assert_eq!(view.skill_matches(), [0]);
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn the_chat_background_is_looked_up_once_per_path(cx: &mut TestAppContext) {
+    let window = window(Section::General, cx);
+    let dir = std::env::temp_dir().join(format!(
+        "monocode-settings-background-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let image = dir.join("background.png");
+    std::fs::write(&image, b"").unwrap();
+    let image = image.display().to_string();
+    let gone = dir.join("gone.png").display().to_string();
+    window
+        .update(cx, |view, _, cx| {
+            view.prefs.chat_background = Some(image.clone());
+            assert_eq!(view.chat_background_image(), Some(image.clone()));
+            std::fs::remove_file(&image).unwrap();
+            assert_eq!(
+                view.chat_background_image(),
+                Some(image.clone()),
+                "frames reuse the first look"
+            );
+            view.select_section(Section::Appearance, cx);
+            assert_eq!(view.chat_background_image(), None, "the page looks again");
+            view.prefs.chat_background = Some(gone.clone());
+            *view.chat_background_file.borrow_mut() = Some((gone.clone(), true));
+            assert_eq!(view.chat_background_image(), Some(gone.clone()));
+            view.refresh(cx);
+            assert_eq!(view.chat_background_image(), None, "Refresh looks again");
+        })
+        .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }

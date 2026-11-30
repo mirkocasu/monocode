@@ -1,8 +1,9 @@
 //! AppearancePage, ChatBackgroundCard, workspace themes and AccentColorPicker.
 use crate::popover::{Align, Anchor, Side, popover};
 use crate::settings::{
-    SettingsEvent, SettingsView, SliderKind, preferences::UI_SCALE_PERCENTS,
-    widgets::secondary_button,
+    SettingsEvent, SettingsView, SliderKind,
+    preferences::UI_SCALE_PERCENTS,
+    widgets::{OptionIcon, secondary_button},
 };
 use crate::theme::*;
 use gpui::{
@@ -86,7 +87,7 @@ impl SettingsView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let p = self.prefs.clone();
+        let p = &self.prefs;
         let inset = !self.ctx.classic;
         let light = is_light();
         let mut theme = vec![self.row(
@@ -110,12 +111,14 @@ impl SettingsView {
                 (
                     id.to_owned(),
                     SharedString::from(label),
-                    Some(swatch(
-                        palette.surface,
-                        palette.panel,
-                        palette.solid,
-                        palette.accent,
-                    )),
+                    Some(Box::new(move || {
+                        swatch(
+                            palette.surface,
+                            palette.panel,
+                            palette.solid,
+                            palette.accent,
+                        )
+                    }) as OptionIcon),
                 )
             })
             .collect();
@@ -348,7 +351,7 @@ impl SettingsView {
     }
 
     /// AccentColorPicker: Default plus six presets and a custom color.
-    fn accent_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn accent_picker(&self, cx: &mut Context<Self>) -> AnyElement {
         let value = self.prefs.accent_color.clone();
         let preset = match &value {
             None => Some(0),
@@ -500,13 +503,22 @@ impl SettingsView {
             .into_any_element()
     }
 
+    /// The chosen chat background, if its file is there: looked up once per
+    /// path, and again after a Refresh.
+    pub(in crate::settings) fn chat_background_image(&self) -> Option<String> {
+        let path = self.prefs.chat_background.as_ref()?;
+        let mut checked = self.chat_background_file.borrow_mut();
+        if checked.as_ref().is_none_or(|(seen, _)| seen != path) {
+            *checked = Some((path.clone(), std::path::Path::new(path).is_file()));
+        }
+        let exists = checked.as_ref().is_some_and(|(_, exists)| *exists);
+        exists.then(|| path.clone())
+    }
+
     /// ChatBackgroundCard: the global image behind every chat pane.
-    fn chat_background_card(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let p = self.prefs.clone();
-        let image = p
-            .chat_background
-            .clone()
-            .filter(|path| std::path::Path::new(path).is_file());
+    fn chat_background_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.prefs;
+        let image = self.chat_background_image();
         let empty = p.chat_background_empty;
         let session = p.chat_background_session;
         let preview = div()

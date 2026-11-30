@@ -1,7 +1,7 @@
 use crate::{
     settings::{
         ModelChoice, SettingsView,
-        widgets::{note, secondary_button},
+        widgets::{OptionIcon, note, secondary_button},
     },
     theme::*,
 };
@@ -9,7 +9,7 @@ use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};
 use monocode_core::provider::Kind;
 impl SettingsView {
     pub(super) fn providers_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let p = self.prefs.clone();
+        let p = &self.prefs;
         let accounts = if let Some(center) = crate::accounts::get(cx) {
             center.update(cx, |center, cx| {
                 center.mask_emails = p.mask_emails;
@@ -55,13 +55,13 @@ impl SettingsView {
         let mut options = vec![(
             "global".into(),
             SharedString::from("Global"),
-            Some(icon("globe", 14.).into_any_element()),
+            Some(Box::new(|| icon("globe", 14.).into_any_element()) as OptionIcon),
         )];
         options.extend(self.ctx.projects.iter().map(|(path, label)| {
             (
                 path.clone(),
                 SharedString::from(label.clone()),
-                Some(icon("folder", 14.).into_any_element()),
+                Some(Box::new(|| icon("folder", 14.).into_any_element()) as OptionIcon),
             )
         }));
         let scope = self.provider_scope.clone();
@@ -278,7 +278,7 @@ impl SettingsView {
         let mut background = vec![(
             "auto".to_owned(),
             SharedString::from("Automatic"),
-            None::<AnyElement>,
+            None::<OptionIcon>,
         )];
         for kind in Kind::ALL {
             let installed = binaries.iter().any(|(k, p)| *k == kind && p.is_some());
@@ -290,13 +290,13 @@ impl SettingsView {
                     (
                         format!("{}:{id}", kind.id()),
                         SharedString::from(format!("{} · {name}", kind.label())),
-                        Some(provider_icon(kind.id(), 14.).into_any_element()),
+                        Some(provider_option_icon(kind.id().into())),
                     )
                 })),
                 None => background.push((
                     format!("{}:", kind.id()),
                     SharedString::from(format!("{} · Default model", kind.label())),
-                    Some(provider_icon(kind.id(), 14.).into_any_element()),
+                    Some(provider_option_icon(kind.id().into())),
                 )),
             }
         }
@@ -318,7 +318,7 @@ impl SettingsView {
                     Kind::from_id(&choice.provider).label(),
                     choice.model.as_deref().unwrap_or("Default model")
                 )),
-                Some(provider_icon(&choice.provider, 14.).into_any_element()),
+                Some(provider_option_icon(choice.provider.clone().into())),
             ));
         }
         let background = vec![self.row(
@@ -378,4 +378,8 @@ impl SettingsView {
             self.group(None, false, "Advanced", None, None, advanced),
         ]
     }
+}
+
+fn provider_option_icon(provider: SharedString) -> OptionIcon {
+    Box::new(move || provider_icon(&provider, 14.).into_any_element())
 }

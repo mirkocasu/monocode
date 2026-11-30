@@ -177,13 +177,24 @@ impl SettingsView {
         }));
         cx.notify();
     }
-    pub(super) fn skills_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// Where the skills the filter matches are in the list found, kept
+    /// until the query changes or the skills are found again.
+    pub(in crate::settings) fn skill_matches(&self) -> Vec<usize> {
         let query = self.skill_query.trim().to_lowercase();
-        let skills = self
+        let found = self.discovery.skills_found;
+        let mut cached = self.skill_matches.borrow_mut();
+        if let Some((q, f, matches)) = &*cached
+            && *q == query
+            && *f == found
+        {
+            return matches.clone();
+        }
+        let matches: Vec<usize> = self
             .discovery
             .skills
             .iter()
-            .filter(|s| {
+            .enumerate()
+            .filter(|(_, s)| {
                 format!(
                     "{} {} {} {}",
                     s.name,
@@ -194,7 +205,16 @@ impl SettingsView {
                 .to_lowercase()
                 .contains(&query)
             })
-            .cloned()
+            .map(|(ix, _)| ix)
+            .collect();
+        *cached = Some((query, found, matches.clone()));
+        matches
+    }
+    pub(super) fn skills_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let skills = self
+            .skill_matches()
+            .into_iter()
+            .map(|ix| self.discovery.skills[ix].clone())
             .collect::<Vec<_>>();
         let adding = self
             .management

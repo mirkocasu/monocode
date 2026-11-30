@@ -13,7 +13,8 @@ use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, TimeZone};
 use gpui::{AnyElement, Context, Entity, Role, Subscription, Task, Window, div, prelude::*, px};
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    cell::RefCell,
+    collections::{HashMap, HashSet},
     sync::mpsc::{Receiver, TryRecvError},
     time::Duration,
 };
@@ -228,6 +229,9 @@ pub(super) struct State {
     expanded: Option<String>,
     menu: Option<MuteMenu>,
     custom: Option<CustomMute>,
+    /// Each Mute trigger's place, kept across renders so an open menu
+    /// follows its trigger as the page scrolls.
+    mute_anchors: RefCell<HashMap<String, AnchorSlot>>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -242,6 +246,7 @@ impl Default for State {
             expanded: None,
             menu: None,
             custom: None,
+            mute_anchors: RefCell::default(),
         }
     }
 }
@@ -557,9 +562,10 @@ impl SettingsView {
                 None => "Muted until resumed".into(),
             }
         };
-        let anchor = AnchorSlot::default();
+        let anchor = self.mute_anchor(&key);
         let trigger = anchor.clone();
         let resume_ids = ids.clone();
+        let selector = format!("settings-mute-{key}");
         div()
             .flex()
             .items_center()
@@ -602,6 +608,7 @@ impl SettingsView {
                     false,
                     ids.is_empty(),
                 )
+                .debug_selector(move || selector)
                 .relative()
                 .child(anchor.probe())
                 .child(icon("bell-off", 14.))
@@ -612,6 +619,18 @@ impl SettingsView {
                 })),
             )
             .into_any_element()
+    }
+    #[cfg(test)]
+    pub(super) fn mute_menu_anchor(&self) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.notification_state.menu.as_ref()?.anchor.get()
+    }
+    fn mute_anchor(&self, key: &str) -> AnchorSlot {
+        self.notification_state
+            .mute_anchors
+            .borrow_mut()
+            .entry(key.to_owned())
+            .or_default()
+            .clone()
     }
     pub(super) fn project_notification_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let projects = self.notification_projects();

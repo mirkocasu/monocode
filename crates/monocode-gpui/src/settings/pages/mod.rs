@@ -35,6 +35,8 @@ impl SettingsView {
                 self.watch_connections(cx);
             }
             Section::Mcp => self.mcp_health(cx),
+            // The background may have moved since the page last showed.
+            Section::Appearance => drop(self.chat_background_file.take()),
             _ => {}
         }
     }

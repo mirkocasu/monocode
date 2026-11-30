@@ -21,55 +21,89 @@ pub(crate) enum Event {
     Close,
 }
 
-// The original 8x8 project sprites from projectMascots.ts.
-const SPRITES: [[&str; 8]; 10] = [
-    [
-        "..#..#..", ".######.", "##.##.##", "########", ".######.", ".#.##.#.", "#.#..#.#",
-        "........",
-    ],
-    [
-        "..####..", ".######.", "##.##.##", "########", "########", "########", "########",
-        "#.##.##.",
-    ],
-    [
-        "...#....", ".######.", ".#.##.#.", ".######.", ".#....#.", ".######.", "..#..#..",
-        "........",
-    ],
-    [
-        ".#....#.", ".##..##.", "########", "#.####.#", "########", "###..###", ".######.",
-        "..#..#..",
-    ],
-    [
-        ".######.", "########", "##.##.##", "########", ".##..##.", ".######.", ".#.##.#.",
-        "........",
-    ],
-    [
-        "#......#", ".#....#.", ".######.", "##.##.##", "########", "#.####.#", "#......#",
-        "........",
-    ],
-    [
-        "..####..", ".######.", "########", "##.##.##", "########", "...##...", "...##...",
-        "..####..",
-    ],
-    [
-        "...##...", "..####..", "..#..#..", "..####..", ".######.", ".######.", "##....##",
-        "..####..",
-    ],
-    [
-        "...#####", "...##.##", "...#####", ".#######", "########", "#####...", ".##.##..",
-        "..#..#..",
-    ],
-    [
-        "........", "##....##", "#.####.#", "########", "########", ".######.", "##....##",
-        "........",
-    ],
+// The original 8x8 project sprites from projectMascots.ts, by MASCOTS name.
+const SPRITES: [(&str, [&str; 8]); 10] = [
+    (
+        "invader",
+        [
+            "..#..#..", ".######.", "##.##.##", "########", ".######.", ".#.##.#.", "#.#..#.#",
+            "........",
+        ],
+    ),
+    (
+        "ghost",
+        [
+            "..####..", ".######.", "##.##.##", "########", "########", "########", "########",
+            "#.##.##.",
+        ],
+    ),
+    (
+        "robot",
+        [
+            "...#....", ".######.", ".#.##.#.", ".######.", ".#....#.", ".######.", "..#..#..",
+            "........",
+        ],
+    ),
+    (
+        "cat",
+        [
+            ".#....#.", ".##..##.", "########", "#.####.#", "########", "###..###", ".######.",
+            "..#..#..",
+        ],
+    ),
+    (
+        "skull",
+        [
+            ".######.", "########", "##.##.##", "########", ".##..##.", ".######.", ".#.##.#.",
+            "........",
+        ],
+    ),
+    (
+        "crab",
+        [
+            "#......#", ".#....#.", ".######.", "##.##.##", "########", "#.####.#", "#......#",
+            "........",
+        ],
+    ),
+    (
+        "mushroom",
+        [
+            "..####..", ".######.", "########", "##.##.##", "########", "...##...", "...##...",
+            "..####..",
+        ],
+    ),
+    (
+        "rocket",
+        [
+            "...##...", "..####..", "..#..#..", "..####..", ".######.", ".######.", "##....##",
+            "..####..",
+        ],
+    ),
+    (
+        "dino",
+        [
+            "...#####", "...##.##", "...#####", ".#######", "########", "#####...", ".##.##..",
+            "..#..#..",
+        ],
+    ),
+    (
+        "frog",
+        [
+            "........", "##....##", "#.####.#", "########", "########", ".######.", "##....##",
+            "........",
+        ],
+    ),
 ];
-fn mascot(index: usize, side: f32, color: gpui::Hsla) -> AnyElement {
+fn mascot(name: &str, side: f32, color: gpui::Hsla) -> AnyElement {
+    let sprite = SPRITES
+        .iter()
+        .find(|(id, _)| *id == name)
+        .map_or(&SPRITES[0].1, |(_, sprite)| sprite);
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
             let unit = bounds.size.width / 8.;
-            for (y, row) in SPRITES[index].iter().enumerate() {
+            for (y, row) in sprite.iter().enumerate() {
                 for (x, pixel) in row.bytes().enumerate() {
                     if pixel == b'#' {
                         window.paint_quad(gpui::fill(
@@ -101,7 +135,7 @@ pub(crate) fn project_icon(appearance: &ProjectAppearance, project: &str, side: 
             .flex_shrink_0()
             .into_any_element(),
         None => mascot(
-            appearance.mascot(project),
+            MASCOTS[appearance.mascot(project)],
             side,
             rgb(appearance.color(project)).into(),
         ),
@@ -477,7 +511,7 @@ impl Render for AppearanceControls {
                                         d.bg(content(0.1)).border_1().border_color(content(0.3))
                                     })
                                     .hover(|s| s.bg(content(0.08)))
-                                    .child(mascot(ix, 12., content(0.75)))
+                                    .child(mascot(name, 12., content(0.75)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.appearance.mascot = Some(name.into());
                                         this.save(cx);
@@ -1062,6 +1096,14 @@ impl Render for BackgroundDialog {
 mod tests {
     use super::*;
     use gpui::{Modifiers, TestAppContext, point};
+
+    #[test]
+    fn every_mascot_has_its_own_sprite() {
+        for name in MASCOTS {
+            assert!(SPRITES.iter().any(|(id, _)| *id == name), "{name}");
+        }
+        assert_eq!(SPRITES.len(), MASCOTS.len());
+    }
 
     #[gpui::test]
     fn a_held_visibility_thumb_follows_the_pointer_off_its_track(cx: &mut TestAppContext) {

@@ -593,12 +593,16 @@ const SYNTAX_KEYS: [&str; 11] = [
     "keyword", "callable", "string", "type", "tag", "number", "comment", "property", "meta",
     "invalid", "heading",
 ];
-fn syntax_palette(theme: &str, light: bool) -> [u32; 11] {
+/// The editor colors of every workspace preset, by preset id, mode and key.
+fn editor_palettes() -> &'static serde_json::Value {
     static PALETTES: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
-    let palettes = PALETTES.get_or_init(|| {
+    PALETTES.get_or_init(|| {
         serde_json::from_str(include_str!("../assets/editor-palettes.json"))
             .expect("bundled editor palettes")
-    });
+    })
+}
+fn syntax_palette(theme: &str, light: bool) -> [u32; 11] {
+    let palettes = editor_palettes();
     let palette = palettes.get(theme).unwrap_or(&palettes["default"]);
     let palette = &palette[if light { "light" } else { "dark" }];
     SYNTAX_KEYS.map(|key| {
@@ -667,6 +671,23 @@ pub(crate) fn diff_background(add: bool, gutter: bool) -> Hsla {
 #[cfg(test)]
 mod composer_tests {
     use super::*;
+
+    #[test]
+    fn every_preset_has_every_editor_color() {
+        for &(id, ..) in crate::settings::PALETTES {
+            for mode in ["dark", "light"] {
+                for key in SYNTAX_KEYS {
+                    let color = editor_palettes()[id][mode][key].as_str();
+                    assert!(
+                        color.is_some_and(|c| c.len() == 7
+                            && c.starts_with('#')
+                            && u32::from_str_radix(&c[1..], 16).is_ok()),
+                        "{id} {mode} {key}: {color:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn composer_surface_matches_react_dark_ink_and_solid_light_background() {
