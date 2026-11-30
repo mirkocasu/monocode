@@ -1101,11 +1101,44 @@ fn one_listing_reads_a_bounded_amount_of_untracked_text() {
     let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
     std::fs::write(&a, "1234\n6789\n").unwrap();
     std::fs::write(&b, "1234\n6789\n").unwrap();
-    let mut listing = LineCounter { budget: 15 };
+    let mut listing = LineCounter {
+        budget: 15,
+        files: 10,
+    };
     assert_eq!(listing.count(&a), 2);
     assert_eq!(listing.count(&b), 0, "past this listing's budget");
-    assert_eq!(LineCounter { budget: 15 }.count(&b), 2);
-    assert_eq!(LineCounter { budget: 0 }.count(&a), 2, "already counted");
+    let mut next = LineCounter {
+        budget: 15,
+        files: 10,
+    };
+    assert_eq!(next.count(&b), 2);
+    let mut spent = LineCounter {
+        budget: 0,
+        files: 0,
+    };
+    assert_eq!(spent.count(&a), 2, "already counted");
+}
+
+#[test]
+fn one_listing_opens_a_bounded_number_of_untracked_files() {
+    let dir = tmp();
+    let names: Vec<PathBuf> = (0..3)
+        .map(|n| dir.path().join(format!("{n}.txt")))
+        .collect();
+    for name in &names {
+        std::fs::write(name, "x\n").unwrap();
+    }
+    let mut listing = LineCounter {
+        budget: u64::MAX,
+        files: 2,
+    };
+    let counted: Vec<i64> = names.iter().map(|name| listing.count(name)).collect();
+    assert_eq!(counted, [1, 1, 0], "past this listing's file budget");
+    let mut next = LineCounter {
+        budget: u64::MAX,
+        files: 2,
+    };
+    assert_eq!(next.count(&names[2]), 1);
 }
 
 #[test]

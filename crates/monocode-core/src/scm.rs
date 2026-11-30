@@ -753,8 +753,9 @@ fn add_numstat_map(text: &str, files: &mut HashMap<String, Counts>) {
     }
 }
 
-/// Bytes of untracked files one listing reads to count their lines.
+/// Bytes, and files, one listing reads to count untracked files' lines.
 const MAX_FRESH_UNTRACKED_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_FRESH_UNTRACKED_FILES: usize = 2_000;
 const MAX_CACHED_LINE_COUNTS: usize = 20_000;
 
 type LineCache = HashMap<PathBuf, (u64, Option<SystemTime>, i64)>;
@@ -766,15 +767,18 @@ fn line_cache() -> &'static Mutex<LineCache> {
 
 /// Counts untracked files' lines for one listing. A file is read again only
 /// when its size or modification time changed, and a listing reads at most
-/// `budget` bytes: files past it count as empty until a later refresh.
+/// `budget` bytes from at most `files` files: the rest count as empty until a
+/// later refresh.
 struct LineCounter {
     budget: u64,
+    files: usize,
 }
 
 impl LineCounter {
     fn new() -> Self {
         Self {
             budget: MAX_FRESH_UNTRACKED_BYTES,
+            files: MAX_FRESH_UNTRACKED_FILES,
         }
     }
 
@@ -797,10 +801,11 @@ impl LineCounter {
                 return lines;
             }
         }
-        if meta.len() > self.budget {
+        if meta.len() > self.budget || self.files == 0 {
             return 0;
         }
         self.budget -= meta.len();
+        self.files -= 1;
         let lines = std::fs::read(path).map_or(0, |bytes| text_line_count(&bytes));
         let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
         if cache.len() >= MAX_CACHED_LINE_COUNTS {
