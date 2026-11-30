@@ -14,7 +14,7 @@ pub use remote::run_remote_command;
 use std::collections::HashSet;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -139,28 +139,19 @@ fn git_ignored_names(dir: &Path, names: &[&str]) -> Option<HashSet<String>> {
     if names.is_empty() {
         return Some(HashSet::new());
     }
-    let mut child = crate::scm::git_cmd()
-        .arg("-C")
-        .arg(dir)
-        .args(["check-ignore", "--stdin", "-z"])
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
     let mut input = Vec::with_capacity(names.iter().map(|n| n.len() + 1).sum());
     for name in names {
         input.extend_from_slice(name.as_bytes());
         input.push(0);
     }
-    let mut stdin = child.stdin.take()?;
-    // Write on a separate thread: a large listing can fill the stdout pipe
-    // while git still waits for stdin, which would deadlock a serial writer.
-    let writer = std::thread::spawn(move || stdin.write_all(&input));
-    let output = child.wait_with_output().ok()?;
-    writer.join().ok()?.ok()?;
+    // check-ignore takes names, not pathspecs, and refuses the literal setting.
+    let output = crate::util::git::git(dir)
+        .default_pathspecs()
+        .args(["check-ignore", "--stdin", "-z"])
+        .input(input)
+        .stderr(crate::util::run::Keep::Nothing)
+        .output()
+        .ok()?;
 
     if !matches!(
         output.status.code(),
@@ -778,9 +769,7 @@ mod tests {
     fn list_dir_marks_ignored_with_git_semantics() {
         let dir = tmp();
         let dir = dir.path();
-        let init = Command::new("git").args(["init"]).current_dir(dir).output();
-        let Ok(init) = init else { return };
-        if !init.status.success() {
+        if !crate::util::git::git(dir).args(["init", "-q"]).succeeds() {
             return;
         }
         std::fs::write(

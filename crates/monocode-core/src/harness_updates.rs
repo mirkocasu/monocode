@@ -50,7 +50,7 @@ fn cwd() -> PathBuf {
 }
 fn installed(kind: Kind) -> Result<String, String> {
     let path = provider::resolve(kind).ok_or("CLI could not be resolved")?;
-    let output = cli::output(
+    let output = cli::output_blocking(
         &path,
         &["--version".into()],
         &cwd(),
@@ -107,7 +107,7 @@ pub fn run_update(update: &Update) -> Result<String, String> {
         _ => return Err("No updater for harness".into()),
     };
     let path = provider::resolve(update.harness).ok_or("CLI could not be resolved")?;
-    cli::output(
+    cli::output_blocking(
         &path,
         &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
         &cwd(),
@@ -129,7 +129,7 @@ pub fn run_update(update: &Update) -> Result<String, String> {
     // default account here would start a cold CLI on an account that may not
     // be in use, and that start may refresh (and rotate) its OAuth token.
     if update.harness != Kind::Claude {
-        catalog::models(update.harness)?;
+        catalog::models_blocking(update.harness)?;
     }
     Ok(version)
 }

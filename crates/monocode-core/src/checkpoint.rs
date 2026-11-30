@@ -7,11 +7,11 @@
 //! run these on a background executor.
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
+use crate::util::git::Git;
 use crate::util::limits::MAX_TEXT_FILE_BYTES;
 use crate::util::{env::expand_home, paths::path_to_js};
 
@@ -184,7 +184,9 @@ impl Store {
         validate_id(session_id, "session")?;
         validate_id(id, "turn")?;
         let root = std::fs::canonicalize(project_root(cwd)?).map_err(|e| e.to_string())?;
-        let discovered = run_git(&root, &["rev-parse", "--show-toplevel"]);
+        let discovered = git_command(&root, &["rev-parse", "--show-toplevel"])
+            .c_locale()
+            .checked();
         if let Err(error) = &discovered {
             if error.contains("not a git repository")
                 && read_review(&self.session_dir(session_id))?.is_none()
@@ -884,43 +886,14 @@ fn resolve_edit_path(workspace: &Path, root: &Path, path: &str) -> Result<String
     resolve_turn_path(&relative)
 }
 
-fn git_command(root: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new("git");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    command
-        .args(["--no-pager", "-C"])
-        .arg(root)
+fn git_command<'a>(root: &Path, args: &[&str]) -> Git<'a> {
+    crate::util::git::git(root)
         .args(["-c", "core.fsmonitor=false"])
         .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_LITERAL_PATHSPECS", "1")
-        .env("PATH", crate::util::env::cached_gui_search_path());
-    for name in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_COMMON_DIR",
-        "GIT_INDEX_FILE",
-    ] {
-        command.env_remove(name);
-    }
-    command
-}
-
-fn checked_output(command: &mut Command) -> Result<Vec<u8>, String> {
-    let output = command.output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
-    }
-    Ok(output.stdout)
 }
 
 fn run_git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    checked_output(&mut git_command(root, args))
+    git_command(root, args).checked()
 }
 
 struct PrivateIndex(PathBuf);
@@ -943,14 +916,13 @@ fn capture_workspace(root: &Path, reference: &str) -> Result<String, String> {
         crate::util::ids::new_id()
     )));
     let run = |args: &[&str]| {
-        checked_output(
-            git_command(root, args)
-                .env("GIT_INDEX_FILE", &index.0)
-                .env("GIT_AUTHOR_NAME", "MonoCode")
-                .env("GIT_AUTHOR_EMAIL", "checkpoint@monocode.local")
-                .env("GIT_COMMITTER_NAME", "MonoCode")
-                .env("GIT_COMMITTER_EMAIL", "checkpoint@monocode.local"),
-        )
+        git_command(root, args)
+            .env("GIT_INDEX_FILE", &index.0)
+            .env("GIT_AUTHOR_NAME", "MonoCode")
+            .env("GIT_AUTHOR_EMAIL", "checkpoint@monocode.local")
+            .env("GIT_COMMITTER_NAME", "MonoCode")
+            .env("GIT_COMMITTER_EMAIL", "checkpoint@monocode.local")
+            .checked()
     };
     if run_git(root, &["rev-parse", "--verify", "HEAD"]).is_ok() {
         run(&["read-tree", "HEAD"])?;
@@ -1006,14 +978,13 @@ fn overlay_baseline(
         crate::util::ids::new_id()
     )));
     let run = |args: &[&str]| {
-        checked_output(
-            git_command(root, args)
-                .env("GIT_INDEX_FILE", &index.0)
-                .env("GIT_AUTHOR_NAME", "MonoCode")
-                .env("GIT_AUTHOR_EMAIL", "checkpoint@monocode.local")
-                .env("GIT_COMMITTER_NAME", "MonoCode")
-                .env("GIT_COMMITTER_EMAIL", "checkpoint@monocode.local"),
-        )
+        git_command(root, args)
+            .env("GIT_INDEX_FILE", &index.0)
+            .env("GIT_AUTHOR_NAME", "MonoCode")
+            .env("GIT_AUTHOR_EMAIL", "checkpoint@monocode.local")
+            .env("GIT_COMMITTER_NAME", "MonoCode")
+            .env("GIT_COMMITTER_EMAIL", "checkpoint@monocode.local")
+            .checked()
     };
     run(&["read-tree", fresh])?;
     for (relative, blob) in files {
@@ -1111,16 +1082,13 @@ fn changes(root: &Path, turn: &RecordedTurn) -> Result<Vec<Change>, String> {
             })
         };
         let (additions, deletions) = stats.remove(path).ok_or("Missing checkpoint line counts")?;
+        let before = blob(&fields[0][1..], fields[2]);
+        let after = blob(fields[1], fields[3]);
         out.push(Change {
             relative: String::from_utf8(path.to_vec()).map_err(|e| e.to_string())?,
-            before: blob(&fields[0][1..], fields[2]),
-            after: blob(fields[1], fields[3]),
-            status: match fields[4] {
-                "A" => "added",
-                "D" => "deleted",
-                _ => "modified",
-            }
-            .into(),
+            status: crate::scm::change_status(before.is_some(), after.is_some()).into(),
+            before,
+            after,
             additions,
             deletions,
         });

@@ -12,23 +12,16 @@ pub enum StarStatus {
     Unavailable,
 }
 
-/// Blocks on `gh`; call from a background task.
-pub fn status() -> StarStatus {
-    status_from_result(crate::inbox::run_gh(
-        &root(),
-        &["api", "--silent", STAR_ENDPOINT],
-        true,
-    ))
+pub fn status_blocking() -> StarStatus {
+    status_from_result(gh(&["api", "--silent", STAR_ENDPOINT]))
 }
 
-/// Blocks on `gh`; call from a background task.
-pub fn star() -> Result<(), String> {
-    crate::inbox::run_gh(
-        &root(),
-        &["api", "--silent", "--method", "PUT", STAR_ENDPOINT],
-        true,
-    )
-    .map(|_| ())
+pub fn star_blocking() -> Result<(), String> {
+    gh(&["api", "--silent", "--method", "PUT", STAR_ENDPOINT]).map(|_| ())
+}
+
+fn gh(args: &[&str]) -> Result<String, String> {
+    crate::util::gh::gh(&root())?.args(args).run()
 }
 
 fn root() -> PathBuf {

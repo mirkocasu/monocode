@@ -85,29 +85,23 @@ pub fn parse(v: &Value) -> Result<Value, String> {
     Ok(result)
 }
 pub fn pull_request(cwd: &str, repo: Option<&str>, number: u64) -> Result<Value, String> {
-    let binary = crate::util::env::resolve_gui_binary("gh").ok_or("GitHub CLI not found")?;
-    let mut cmd = std::process::Command::new(binary);
-    cmd.current_dir(cwd).args([
+    let number = number.to_string();
+    let mut args = vec![
         "pr",
         "view",
-        &number.to_string(),
+        &number,
         "--json",
         "title,state,url,isDraft,additions,deletions",
-    ]);
+    ];
     if let Some(repo) = repo {
-        cmd.args(["--repo", repo]);
+        args.extend(["--repo", repo]);
     }
-    cmd.env("GH_PROMPT_DISABLED", "1");
-    crate::util::env::apply_gui_env(&mut cmd);
-    crate::process::configure_child(&mut cmd);
-    let output = cmd.output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr)
-            .chars()
-            .take(1000)
-            .collect());
-    }
-    serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())
+    let output = crate::util::gh::gh(std::path::Path::new(cwd))
+        .map_err(|_| "GitHub CLI not found")?
+        .args(args)
+        .run()
+        .map_err(|error| error.chars().take(1000).collect::<String>())?;
+    serde_json::from_str(&output).map_err(|e| e.to_string())
 }
 #[cfg(test)]
 mod tests {

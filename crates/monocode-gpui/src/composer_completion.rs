@@ -460,6 +460,7 @@ impl Completion {
             };
             monocode_core::provider::discover_commands(
                 monocode_core::provider::Request {
+                    owner: None,
                     kind: provider,
                     binary,
                     cwd: cwd.into(),

@@ -16,7 +16,6 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
-    process::Command,
 };
 
 pub const PROVIDERS: [&str; 5] = ["github", "linear", "jira", "gitlab", "azuredevops"];
@@ -950,9 +949,6 @@ impl Service {
         Ok(updated)
     }
 }
-pub(super) fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
-    run_command("git", root, args, true)
-}
 /// githubWorkItem: one GitHub issue or pull request a message links to,
 /// looked up with `gh` from `cwd` (any folder, when the session's is gone).
 pub fn github_work_item(cwd: &Path, repo: &str, kind: &str, number: i64) -> Result<Item, String> {
@@ -987,46 +983,28 @@ fn gh_root(cwd: &Path) -> PathBuf {
         crate::util::env::home().unwrap_or_else(std::env::temp_dir)
     }
 }
-pub(super) fn run_gh(root: &Path, args: &[&str], allow_empty: bool) -> Result<String, String> {
-    run_command("gh", root, args, allow_empty)
-}
-fn run_command(
-    program: &str,
-    root: &Path,
-    args: &[&str],
-    allow_empty: bool,
-) -> Result<String, String> {
-    let binary = crate::util::env::resolve_gui_binary(program).ok_or_else(|| {
-        format!(
-            "{} is not installed. Install {} and check again.",
-            if program == "gh" {
-                "GitHub CLI (`gh`)"
-            } else {
-                program
-            },
-            program
-        )
-    })?;
-    let mut command = Command::new(binary);
-    command
-        .current_dir(root)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GH_PAGER", "cat")
-        .env("GIT_PAGER", "cat");
-    crate::util::env::apply_gui_env(&mut command);
-    crate::process::configure_child(&mut command);
-    let output = command.output().map_err(|e| e.to_string())?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(if stderr.is_empty() { stdout } else { stderr });
+/// Inbox reads must fail, not hang the list (and the Mono habits that fetch
+/// it), when git stalls.
+pub(super) const GIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+pub(super) fn git_failure(failure: crate::util::run::Failure) -> String {
+    match failure {
+        crate::util::run::Failure::Start(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            "git is not installed. Install git and check again.".into()
+        }
+        failure => format!("git failed: {failure}"),
     }
-    if stdout.is_empty() && !allow_empty {
-        Err(format!("{program} returned no output"))
+}
+
+pub(super) fn run_gh(root: &Path, args: &[&str], allow_empty: bool) -> Result<String, String> {
+    let output = crate::util::gh::gh(root)
+        .map_err(|missing| format!("{missing} Install gh and check again."))?
+        .args(args)
+        .run()?;
+    if output.is_empty() && !allow_empty {
+        Err("gh returned no output".into())
     } else {
-        Ok(stdout)
+        Ok(output)
     }
 }
 

@@ -141,18 +141,22 @@ fn git_grep_capped(
     args.push("--".to_string());
     args.extend(pathspecs(&options.include, &options.exclude));
 
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (mut raw, mut truncated) =
-        match crate::files::git_output_capped(root, &args, max_bytes, Some(cancel)) {
-            Some(output) => output,
-            None if cancel.load(Ordering::Acquire) => {
-                return Some(SearchResult {
-                    matches: Vec::new(),
-                    truncated: false,
-                });
-            }
-            None => return None,
-        };
+    let git = crate::util::git::git(root).default_pathspecs().args(&args);
+    let output = match crate::files::git_output_capped(git, max_bytes, Some(cancel)) {
+        Some(output) => output,
+        None if cancel.load(Ordering::Acquire) => {
+            return Some(SearchResult {
+                matches: Vec::new(),
+                truncated: false,
+            });
+        }
+        None => return None,
+    };
+    // Exit code 1 is grep's "no match".
+    if !output.truncated && !output.status.success() && output.status.code() != Some(1) {
+        return None;
+    }
+    let (mut raw, mut truncated) = (output.stdout, output.truncated);
     if truncated {
         // The cap can land inside a match record. Keep only complete lines so the
         // parser never invents a match from a partial path, number, or preview.

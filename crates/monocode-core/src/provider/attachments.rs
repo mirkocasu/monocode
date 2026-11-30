@@ -58,6 +58,7 @@ mod tests {
         let path = temp.path().join("image.png");
         std::fs::write(&path, [137, 80, 78, 71]).unwrap();
         let mut request = Request {
+            owner: None,
             kind: Kind::Codex,
             binary: "unused".into(),
             cwd: temp.path().into(),

@@ -305,29 +305,23 @@ pub fn resolve(found: &Found, session: i64, cwd: &Path, at: u64) -> Contribution
 }
 
 /// When a pull request named `owner/repo#123` merged, if it has (Unix ms).
-/// Asks GitHub through `gh`, so it is for background checks only.
-pub fn merged_at(pull_request: &str) -> Result<Option<u64>, String> {
+/// Asks GitHub through `gh`.
+pub fn merged_at_blocking(pull_request: &str) -> Result<Option<u64>, String> {
     let (repo, number) = pull_request.split_once('#').ok_or("Not a pull request")?;
-    let binary = crate::util::env::resolve_gui_binary("gh").ok_or("GitHub CLI not found")?;
-    let mut cmd = std::process::Command::new(binary);
-    cmd.args([
-        "pr",
-        "view",
-        number,
-        "--repo",
-        repo,
-        "--json",
-        "state,mergedAt",
-    ])
-    .env("GH_PROMPT_DISABLED", "1");
-    crate::util::env::apply_gui_env(&mut cmd);
-    crate::process::configure_child(&mut cmd);
-    let output = cmd.output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
-    }
-    let value: serde_json::Value =
-        serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
+    let root = crate::util::env::home().unwrap_or_else(std::env::temp_dir);
+    let output = crate::util::gh::gh(&root)
+        .map_err(|_| "GitHub CLI not found")?
+        .args([
+            "pr",
+            "view",
+            number,
+            "--repo",
+            repo,
+            "--json",
+            "state,mergedAt",
+        ])
+        .run()?;
+    let value: serde_json::Value = serde_json::from_str(&output).map_err(|e| e.to_string())?;
     if value["state"] != "MERGED" {
         return Ok(None);
     }

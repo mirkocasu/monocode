@@ -254,7 +254,7 @@ fn timestamp(value: &str) -> i64 {
 fn api(endpoint: &str) -> Result<Value, String> {
     let binary =
         monocode_core::util::env::resolve_gui_binary("gh").ok_or("GitHub CLI not found")?;
-    let text = monocode_core::cli::output(
+    let text = monocode_core::cli::output_blocking(
         &binary,
         &[
             "api".into(),
@@ -294,7 +294,7 @@ fn summaries(items: &[(String, u64)]) -> Option<HashMap<(String, u64), Value>> {
         }
         query.push('}');
         let binary = monocode_core::util::env::resolve_gui_binary("gh")?;
-        let text = monocode_core::cli::output(
+        let text = monocode_core::cli::output_blocking(
             &binary,
             &[
                 "api".into(),

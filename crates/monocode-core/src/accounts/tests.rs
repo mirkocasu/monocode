@@ -193,22 +193,27 @@ for line in sys.stdin:
         let model = profile.home(Kind::Codex).unwrap().join("model");
         std::fs::write(&model, "first").unwrap();
         assert_eq!(
-            catalog::models_for(Kind::Codex, &profile).unwrap()[0].id,
+            catalog::models_for_blocking(Kind::Codex, &profile).unwrap()[0].id,
             format!("{name}-first")
         );
-        assert_eq!(catalog::models_for(Kind::Codex, &profile).unwrap().len(), 2);
-        assert!(catalog::models_for(Kind::Codex, &profile)
+        assert_eq!(
+            catalog::models_for_blocking(Kind::Codex, &profile)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(catalog::models_for_blocking(Kind::Codex, &profile)
             .unwrap()
             .iter()
             .any(|m| m.id == format!("{name}-page2")));
         std::fs::write(&model, "second").unwrap();
         assert_eq!(
-            catalog::models_for(Kind::Codex, &profile).unwrap()[0].id,
+            catalog::models_for_blocking(Kind::Codex, &profile).unwrap()[0].id,
             format!("{name}-first")
         );
         catalog::invalidate(Kind::Codex, &profile);
         assert_eq!(
-            catalog::models_for(Kind::Codex, &profile).unwrap()[0].id,
+            catalog::models_for_blocking(Kind::Codex, &profile).unwrap()[0].id,
             format!("{name}-second")
         );
         assert_eq!(
@@ -223,6 +228,7 @@ for line in sys.stdin:
             "reset"
         );
         let request = Request {
+            owner: None,
             kind: Kind::Codex,
             binary: binary.clone(),
             cwd: fixture.path().into(),

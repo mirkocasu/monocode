@@ -891,3 +891,39 @@ fn checkpoints_scope_nested_workspaces_and_repositories_without_head() {
     f.store.undo("unborn", cwd, None).unwrap();
     assert!(!unborn.join("new.txt").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_folder_without_git_records_nothing_whatever_the_language() {
+    const CHILD: &str = "MONOCODE_CHECKPOINT_LOCALE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // Gettext builds of git (Homebrew's) answer in the inherited locale.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "checkpoint::tests::a_folder_without_git_records_nothing_whatever_the_language",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("LC_ALL", "it_IT.UTF-8")
+            .env("LANG", "it_IT.UTF-8")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    let store = Store::new(dir.path().join("checkpoints"));
+    store
+        .begin_turn("session", plain.to_str().unwrap(), "first")
+        .unwrap();
+    assert!(read_review(&store.session_dir("session"))
+        .unwrap()
+        .is_none());
+}

@@ -237,6 +237,7 @@ impl Conversation {
         let mut settings = self.settings.clone();
         settings.environment.extend(self.app_environment.clone());
         let request = provider::Request {
+            owner: None,
             kind,
             binary,
             cwd: PathBuf::from(self.execution_cwd()),

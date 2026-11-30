@@ -4,10 +4,7 @@ pub mod naming;
 mod remote;
 pub mod report;
 use serde::Deserialize;
-use std::{
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Branch {
@@ -32,23 +29,70 @@ pub struct Snapshot {
     pub branches: Vec<Branch>,
     pub worktrees: Vec<Worktree>,
 }
+/// Pathspecs keep git's default reading: `switch` and `worktree add` start
+/// checkout hooks, which inherit it. Callers that pass paths say
+/// `--literal-pathspecs`.
 pub(crate) fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
     if crate::files::remote::is_remote(cwd) {
         return Err("This isn’t available for projects on another machine yet.".into());
     }
-    let mut command = Command::new("git");
-    command
-        .current_dir(cwd)
+    let out = crate::util::git::git(cwd)
+        .default_pathspecs()
         .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0");
-    crate::process::configure_child(&mut command);
-    let out = command
-        .output()
-        .map_err(|e| format!("Could not run Git: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+        .checked()?;
+    String::from_utf8(out).map_err(|e| e.to_string())
+}
+/// A checkout found from the folders above a path, without running git.
+pub struct Checkout {
+    pub root: PathBuf,
+    /// Where HEAD lives: `.git`, or a linked worktree's own folder in the
+    /// shared one.
+    pub git_dir: PathBuf,
+}
+
+impl Checkout {
+    /// The checkout holding `path`. A linked worktree's `.git` is a file
+    /// naming its Git directory.
+    pub fn find(path: &Path) -> Option<Self> {
+        let (root, marker) = path
+            .ancestors()
+            .map(|dir| (dir, dir.join(".git")))
+            .find(|(_, marker)| marker.exists())?;
+        let git_dir = if marker.is_file() {
+            let text = std::fs::read_to_string(&marker).ok()?;
+            root.join(text.strip_prefix("gitdir:")?.trim())
+        } else {
+            marker
+        };
+        Some(Self {
+            root: root.to_owned(),
+            git_dir,
+        })
     }
-    String::from_utf8(out.stdout).map_err(|e| e.to_string())
+
+    /// The branch HEAD names, or a detached HEAD's short hash.
+    pub fn branch(&self) -> Option<String> {
+        let head = std::fs::read_to_string(self.git_dir.join("HEAD")).ok()?;
+        let head = head.trim();
+        Some(match head.strip_prefix("ref: ") {
+            Some(reference) => reference
+                .strip_prefix("refs/heads/")
+                .unwrap_or(reference)
+                .to_owned(),
+            None => head.chars().take(7).collect(),
+        })
+    }
+
+    /// The main checkout: for a linked worktree, the folder holding the
+    /// shared `.git`.
+    pub fn main_root(&self) -> PathBuf {
+        std::fs::read_to_string(self.git_dir.join("commondir"))
+            .ok()
+            .and_then(|common| self.git_dir.join(common.trim()).canonicalize().ok())
+            .filter(|common| common.file_name().is_some_and(|name| name == ".git"))
+            .and_then(|common| common.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| self.root.clone())
+    }
 }
 /// Where a session's own paths stand against `HEAD`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -98,24 +142,21 @@ pub fn session_changes(cwd: &Path, paths: &[String]) -> SessionChanges {
         return changes;
     }
     let mut args = vec![
-        "--no-optional-locks",
         "--literal-pathspecs",
         "status",
-        "--porcelain",
+        "--porcelain=v2",
+        "-z",
         "--untracked-files=all",
+        "--no-renames",
         "--",
     ];
     args.extend(inside.iter().map(String::as_str));
     let Ok(out) = git(&root, &args) else {
         return changes;
     };
-    for line in out.lines() {
-        let mut status = line.chars();
-        let (Some(index), Some(tree)) = (status.next(), status.next()) else {
-            continue;
-        };
-        changes.staged |= !matches!(index, ' ' | '?');
-        changes.unstaged |= tree != ' ';
+    for entry in crate::scm::parse_status(&out).1 {
+        changes.staged |= entry.staged;
+        changes.unstaged |= entry.unstaged;
     }
     changes
 }
@@ -126,12 +167,7 @@ pub fn unpushed(cwd: &Path, commit: &str) -> bool {
     }
     let on_branch = git(cwd, &["symbolic-ref", "-q", "HEAD"]).is_ok()
         && git(cwd, &["merge-base", "--is-ancestor", commit, "HEAD"]).is_ok();
-    on_branch
-        && git(
-            cwd,
-            &["--no-optional-locks", "branch", "-r", "--contains", commit],
-        )
-        .is_ok_and(|out| out.trim().is_empty())
+    on_branch && crate::scm::pushed(cwd, commit) == Some(false)
 }
 /// One file of a commit, as `git show --numstat` counts it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,29 +185,22 @@ pub fn commit_files(cwd: &Path, commit: &str) -> Result<Vec<CommitFile>, String>
     let out = git(
         cwd,
         &[
-            "-c",
-            "core.quotepath=false",
-            "--no-optional-locks",
             "show",
+            "-z",
             "--no-renames",
+            "--raw",
             "--numstat",
             "--format=",
             commit,
             "--",
         ],
     )?;
-    Ok(out
-        .lines()
-        .filter_map(|line| {
-            let mut parts = line.splitn(3, '\t');
-            let additions = parts.next()?.parse().ok();
-            let deletions = parts.next()?.parse().ok();
-            let path = parts.next()?.to_owned();
-            Some(CommitFile {
-                path,
-                additions,
-                deletions,
-            })
+    Ok(crate::scm::parse_tree_changes(&out)
+        .into_iter()
+        .map(|change| CommitFile {
+            path: change.path,
+            additions: change.additions.and_then(|n| u64::try_from(n).ok()),
+            deletions: change.deletions.and_then(|n| u64::try_from(n).ok()),
         })
         .collect())
 }
@@ -553,6 +582,80 @@ mod tests {
         git(&cwd, &["push", "-u", "origin", "main"]).unwrap();
         assert!(!unpushed(&cwd, &head), "pushed");
         assert!(!unpushed(&cwd, "--all"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkout_hooks_find_tools_on_the_app_search_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("project");
+        std::fs::create_dir(&cwd).unwrap();
+        git(&cwd, &["init", "-b", "main"]).unwrap();
+        git(&cwd, &["config", "user.name", "Native test"]).unwrap();
+        git(&cwd, &["config", "user.email", "native@example.invalid"]).unwrap();
+        git(&cwd, &["config", "commit.gpgsign", "false"]).unwrap();
+        std::fs::write(cwd.join("file"), "base\n").unwrap();
+        git(&cwd, &["add", "file"]).unwrap();
+        git(&cwd, &["commit", "-m", "Base"]).unwrap();
+        let hooks = temp.path().join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        git(&cwd, &["config", "core.hooksPath", hooks.to_str().unwrap()]).unwrap();
+        let seen = temp.path().join("hook-path");
+        let hook = hooks.join("post-checkout");
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\nprintf '%s' \"$PATH\" > '{}'\n", seen.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        create_branch(&cwd, "feature").unwrap();
+        let seen = std::fs::read_to_string(&seen).unwrap();
+        let seen: Vec<PathBuf> = std::env::split_paths(&seen).collect();
+        // Never on a Mac's own PATH: only the app's search path adds it.
+        let added = crate::util::env::home()
+            .unwrap()
+            .join("AppData/Roaming/npm");
+        for dir in [added, "/opt/homebrew/bin".into(), "/usr/local/bin".into()] {
+            assert!(seen.contains(&dir), "{dir:?} missing from {seen:?}");
+        }
+    }
+
+    #[test]
+    fn checkouts_are_found_with_their_branch_and_main_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let nested = repo.join("src/deep");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feature/x\n").unwrap();
+        let found = Checkout::find(&nested).unwrap();
+        assert_eq!(found.root, repo);
+        assert_eq!(found.branch().as_deref(), Some("feature/x"));
+        assert_eq!(found.main_root(), repo);
+
+        let linked = temp.path().join("linked");
+        let meta = repo.join(".git/worktrees/linked");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::create_dir_all(&meta).unwrap();
+        std::fs::write(
+            linked.join(".git"),
+            "gitdir: ../repo/.git/worktrees/linked\n",
+        )
+        .unwrap();
+        std::fs::write(meta.join("HEAD"), "0123456789abcdef\n").unwrap();
+        std::fs::write(meta.join("commondir"), "../..\n").unwrap();
+        let found = Checkout::find(&linked).unwrap();
+        assert_eq!(found.branch().as_deref(), Some("0123456"));
+        assert_eq!(
+            found.main_root(),
+            std::fs::canonicalize(&repo).unwrap(),
+            "a linked worktree belongs to the main checkout"
+        );
+        std::fs::write(meta.join("HEAD"), "ref: refs/remotes/origin/main\n").unwrap();
+        assert_eq!(found.branch().as_deref(), Some("refs/remotes/origin/main"));
+        assert!(Checkout::find(&temp.path().join("elsewhere")).is_none());
     }
 
     #[test]

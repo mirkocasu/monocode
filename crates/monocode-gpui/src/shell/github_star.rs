@@ -42,7 +42,7 @@ impl Shell {
         let initial = state.phase == Phase::Loading;
         let work = cx
             .background_executor()
-            .spawn(async move { github_star::status() });
+            .spawn(async move { github_star::status_blocking() });
         state.task = Some(cx.spawn(async move |this, cx| {
             let status = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -69,7 +69,7 @@ impl Shell {
         self.github_star.phase = Phase::Starring;
         let work = cx
             .background_executor()
-            .spawn(async move { github_star::star() });
+            .spawn(async move { github_star::star_blocking() });
         self.github_star.task = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {

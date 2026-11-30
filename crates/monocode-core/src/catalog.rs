@@ -4,12 +4,12 @@ pub(crate) mod devin;
 use crate::{
     process,
     provider::{self, Kind},
+    util::run::{Failure, Keep, Run},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    process::{Command, Stdio},
     sync::{mpsc, Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
@@ -25,7 +25,7 @@ pub struct RemoteCatalog {
     pub errors: std::collections::HashMap<Kind, String>,
 }
 
-pub fn remote_catalog(cwd: &str) -> Result<RemoteCatalog, String> {
+pub fn remote_catalog_blocking(cwd: &str) -> Result<RemoteCatalog, String> {
     let remote = crate::util::paths::parse_remote_path(cwd).ok_or("Invalid remote project")?;
     let connections = crate::remote::default_connections()?;
     let machine = connections.machine_for_environment(&remote.environment_id)?;
@@ -80,9 +80,9 @@ pub fn remote_catalog(cwd: &str) -> Result<RemoteCatalog, String> {
     remote_catalog_response(&response, providers)
 }
 
-pub fn remote_models(cwd: &str, provider: &str) -> Result<Vec<Model>, String> {
+pub fn remote_models_blocking(cwd: &str, provider: &str) -> Result<Vec<Model>, String> {
     let kind = Kind::parse(provider).ok_or("Unknown remote provider")?;
-    let mut catalog = remote_catalog(cwd)?;
+    let mut catalog = remote_catalog_blocking(cwd)?;
     if !catalog.providers.contains(&kind) {
         return Err(format!(
             "{} CLI is not installed on this machine",
@@ -258,10 +258,13 @@ pub fn cached_models_for(kind: Kind, account: &crate::accounts::Profile) -> Opti
         .find(|(k, profile, _, _)| *k == kind && profile == account)
         .map(|(_, _, models, _)| models.clone())
 }
-pub fn models(kind: Kind) -> Result<Vec<Model>, String> {
-    models_for(kind, &crate::accounts::Profile::default())
+pub fn models_blocking(kind: Kind) -> Result<Vec<Model>, String> {
+    models_for_blocking(kind, &crate::accounts::Profile::default())
 }
-pub fn models_for(kind: Kind, account: &crate::accounts::Profile) -> Result<Vec<Model>, String> {
+pub fn models_for_blocking(
+    kind: Kind,
+    account: &crate::accounts::Profile,
+) -> Result<Vec<Model>, String> {
     let cache = cache();
     let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, _, rows, _)) = guard.entries.iter().find(|(k, profile, _, at)| {
@@ -620,43 +623,25 @@ fn fx_models(value: &Value) -> Vec<Model> {
 fn cli_json(kind: Kind, args: &[&str]) -> Result<Value, String> {
     let binary =
         provider::resolve(kind).ok_or_else(|| format!("{} CLI not installed", kind.label()))?;
-    let mut command = Command::new(binary);
-    crate::util::env::apply_gui_env(&mut command);
-    command
+    let output = Run::gui(binary)
         .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    process::isolate(&mut command);
-    let mut child = command.spawn().map_err(|e| e.to_string())?;
-    let _registration = process::register(child.id());
-    let stdout = child.stdout.take().unwrap();
-    let (tx, rx) = mpsc::sync_channel(1);
-    let reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let result = stdout
-            .take((CATALOG_BYTES + 1) as u64)
-            .read_to_end(&mut bytes);
-        let _ = tx.send(result.map(|_| bytes));
-    });
-    let result = (|| {
-        let bytes = rx
-            .recv_timeout(Duration::from_secs(20))
-            .map_err(|_| "Model discovery timed out".to_string())?
-            .map_err(|e| e.to_string())?;
-        if bytes.len() > CATALOG_BYTES {
-            return Err("Model catalog exceeded 2 MiB".into());
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        let start = text
-            .find(['{', '['])
-            .ok_or("Provider returned no JSON model catalog")?;
-        serde_json::from_str(&text[start..]).map_err(|e| format!("Invalid model catalog: {e}"))
-    })();
-    process::terminate(&mut child);
-    drop(rx);
-    let _ = reader.join();
-    result
+        .stdout(Keep::Head(CATALOG_BYTES))
+        .stderr(Keep::Nothing)
+        .deadline(Duration::from_secs(20))
+        .supervised()
+        .run_blocking()
+        .map_err(|failure| match failure {
+            Failure::TimedOut => "Model discovery timed out".to_owned(),
+            failure => failure.to_string(),
+        })?;
+    if output.truncated {
+        return Err("Model catalog exceeded 2 MiB".into());
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let start = text
+        .find(['{', '['])
+        .ok_or("Provider returned no JSON model catalog")?;
+    serde_json::from_str(&text[start..]).map_err(|e| format!("Invalid model catalog: {e}"))
 }
 fn pi_models(kind: Kind, value: &Value) -> Vec<Model> {
     let mut seen = std::collections::HashSet::new();
@@ -694,7 +679,7 @@ fn send(out: &mut impl Write, v: Value) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 /// Read-only account probes use the same bounded, supervised app-server transport.
-pub fn codex_request(
+pub fn codex_request_blocking(
     account: &crate::accounts::Profile,
     method: &str,
     params: Value,
@@ -709,13 +694,12 @@ fn query_provider(
 ) -> Result<Value, String> {
     let binary =
         provider::resolve(kind).ok_or_else(|| format!("{} CLI not installed", kind.label()))?;
-    let mut command = Command::new(binary);
-    crate::util::env::apply_gui_env(&mut command);
-    account.apply(kind, &mut command)?;
-    if kind == Kind::Codex {
-        command.arg("app-server");
+    let mut run = Run::gui(binary);
+    account.apply(kind, run.command_mut())?;
+    let run = if kind == Kind::Codex {
+        run.arg("app-server")
     } else {
-        command.args([
+        run.args([
             "--print",
             "--verbose",
             "--no-session-persistence",
@@ -728,15 +712,9 @@ fn query_provider(
             "{\"mcpServers\":{}}",
             "--settings",
             "{\"disableAllHooks\":true}",
-        ]);
-    }
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    process::isolate(&mut command);
-    let mut child = command.spawn().map_err(|e| e.to_string())?;
-    let _registration = process::register(child.id());
+        ])
+    };
+    let (mut child, _registration) = run.spawn_piped().map_err(|e| e.to_string())?;
     let _account_process = crate::accounts::track(child.id(), kind, account);
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());

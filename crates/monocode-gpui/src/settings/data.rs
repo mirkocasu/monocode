@@ -97,8 +97,10 @@ pub(super) fn discover(cwd: &str) -> Discovery {
                     .into_iter()
                     .filter(|t| !t.main)
                     .map(|tree| {
-                        let status =
-                            monocode_core::worktree_management::status(Path::new(cwd), &tree);
+                        let status = monocode_core::worktree_management::status_blocking(
+                            Path::new(cwd),
+                            &tree,
+                        );
                         Tree {
                             tree,
                             locked: status.0,

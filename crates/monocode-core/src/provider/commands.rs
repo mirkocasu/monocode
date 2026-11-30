@@ -268,6 +268,7 @@ mod tests {
     fn pi_command_probe_never_starts_or_resumes_a_user_prompt() {
         for kind in [Kind::Pi, Kind::Omp] {
             let mut protocol = Protocol::new(Request {
+                owner: None,
                 kind,
                 binary: "unused".into(),
                 cwd: "/tmp".into(),
@@ -296,6 +297,7 @@ mod tests {
     fn pi_compaction_is_an_rpc_and_its_acknowledgement_reports_context() {
         for kind in [Kind::Pi, Kind::Omp] {
             let mut protocol = Protocol::new(Request {
+                owner: None,
                 kind,
                 binary: "unused".into(),
                 cwd: "/tmp".into(),
@@ -335,6 +337,7 @@ mod tests {
     #[test]
     fn codex_compaction_resumes_without_starting_a_prompt_turn() {
         let mut protocol = Protocol::new(Request {
+            owner: None,
             kind: Kind::Codex,
             binary: "unused".into(),
             cwd: "/tmp".into(),

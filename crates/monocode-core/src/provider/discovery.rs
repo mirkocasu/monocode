@@ -29,29 +29,16 @@ pub(super) fn matches(kind: Kind, path: &Path) -> bool {
     if cache.lock().unwrap().get(&key) == Some(&modified) {
         return true;
     }
-    let mut command = Command::new(path);
-    command
+    use crate::util::run::{Keep, Run};
+    let text = Run::gui(path)
         .arg("--help")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    crate::util::env::apply_gui_env(&mut command);
-    process::isolate(&mut command);
-    let Ok(mut child) = command.spawn() else {
-        return false;
-    };
-    let _registration = process::register(child.id());
-    let stdout = child.stdout.take().unwrap();
-    let (tx, rx) = mpsc::sync_channel(1);
-    let reader = thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stdout.take(64 * 1024).read_to_string(&mut text);
-        let _ = tx.send(text);
-    });
-    let text = rx.recv_timeout(Duration::from_secs(3)).unwrap_or_default();
-    process::terminate(&mut child);
-    drop(rx);
-    let _ = reader.join();
+        .stdout(Keep::Head(64 * 1024))
+        .stderr(Keep::Nothing)
+        .deadline(Duration::from_secs(3))
+        .supervised()
+        .run_blocking()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
     let valid = help_matches(kind, &text.to_lowercase());
     if valid {
         cache.lock().unwrap().insert(key, modified);

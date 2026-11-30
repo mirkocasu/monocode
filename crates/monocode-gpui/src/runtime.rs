@@ -583,6 +583,7 @@ fn run_turn_using(
             }
         }
         let request = Request {
+            owner: Some(summary.id),
             kind,
             binary,
             cwd: settings
@@ -596,9 +597,11 @@ fn run_turn_using(
             settings,
         };
         let mut tool_rows = std::collections::HashMap::new();
-        // The running-work list attributes the provider and its tools to this session.
-        let result = monocode_core::process::owned_by(summary.id, || {
-            provider::run_with_controls(request, cancel.clone(), Some(controls), |events| {
+        let result = provider::run_with_controls(
+            request,
+            cancel.clone(),
+            Some(controls),
+            |events| {
                 // Cancellation freezes the transcript, even while the native
                 // provider drains its interrupt acknowledgement.
                 if cancel.load(Ordering::Relaxed) {
@@ -909,8 +912,8 @@ fn run_turn_using(
                     let _ = publication.reply.send(result);
                 }
                 publication_result
-            })
-        });
+            },
+        );
         if result.is_ok()
             && let Some((fingerprint, rules)) = &mono_fingerprint
         {

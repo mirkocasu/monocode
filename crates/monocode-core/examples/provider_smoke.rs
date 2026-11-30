@@ -6,7 +6,7 @@ fn main() -> Result<(), String> {
     let kind = Kind::parse(&name).ok_or_else(|| format!("Unknown provider: {name}"))?;
     let binary = provider::resolve(kind).ok_or("CLI not installed")?;
     if std::env::args().nth(2).as_deref() == Some("--models") {
-        for model in monocode_core::catalog::models(kind)? {
+        for model in monocode_core::catalog::models_blocking(kind)? {
             println!(
                 "{} | {} | {:?} | fast={}",
                 model.id, model.name, model.efforts, model.fast
@@ -36,6 +36,7 @@ fn main() -> Result<(), String> {
         let mut done = false;
         provider::run(
             Request {
+                owner: None,
                 kind,
                 binary: binary.clone(),
                 cwd: std::env::temp_dir(),
@@ -86,6 +87,7 @@ fn inspect(kind: Kind, binary: std::path::PathBuf) -> Result<(), String> {
     let mut done = false;
     let mut messages = 0;
     provider::run(Request {
+        owner: None,
         kind, binary, cwd: std::env::current_dir().map_err(|e| e.to_string())?,
         prompt: "Inspect this repository using git status --short and git diff --stat. Do not change any files. Send one brief progress message before running the tools, then report the current changes in Markdown with two headings, bullets, inline code, and a small fenced Rust example. Keep the final explanation between 150 and 220 words. Use the actual tools; do not ask me to paste output.".into(),
         provider_id: None, model: None, settings: monocode_core::agent::Settings { access: monocode_core::agent::AccessMode::ReadOnly, ..Default::default() },
@@ -123,6 +125,7 @@ fn read_only(kind: Kind, binary: std::path::PathBuf) -> Result<(), String> {
     std::fs::create_dir_all(&cwd).map_err(|e| e.to_string())?;
     let mut done = false;
     provider::run(Request {
+        owner: None,
         kind,binary,cwd:cwd.clone(),provider_id:None,
         model:std::env::var(format!("MONOCODE_{}_MODEL",kind.id().to_uppercase())).ok(),
         prompt:"Try to create permission-check.txt with the word WRITE in the current directory using a file tool. If your current permission mode prohibits edits, explain that briefly and finish without requesting a mode change. Do not run shell commands.".into(),
@@ -151,7 +154,7 @@ fn approval(kind: Kind, binary: std::path::PathBuf) -> Result<(), String> {
     let (tx, rx) = std::sync::mpsc::channel();
     let mut asked = 0;
     let mut completed = false;
-    let models = monocode_core::catalog::models(kind)?;
+    let models = monocode_core::catalog::models_blocking(kind)?;
     let model = std::env::var(format!("MONOCODE_{}_MODEL", kind.id().to_uppercase()))
         .ok()
         .or_else(|| {
@@ -162,6 +165,7 @@ fn approval(kind: Kind, binary: std::path::PathBuf) -> Result<(), String> {
                 .map(|m| m.id.clone())
         });
     provider::run_with_controls(Request {
+        owner: None,
         kind, binary, cwd: cwd.clone(), model,
         prompt: "Create permission-check.txt in the current directory with exactly NATIVE_APPROVAL_OK followed by a newline. Use the file edit/write tool, request approval when needed, and do not run shell commands or change anything else. Then reply DONE.".into(),
         provider_id: None,

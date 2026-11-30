@@ -1986,7 +1986,7 @@ impl Shell {
                 .iter()
                 .filter(|(k, _)| harnesses.contains(k))
                 .flat_map(|(k, profile)| {
-                    let rows = monocode_core::catalog::models_for(*k, profile).unwrap_or_default();
+                    let rows = monocode_core::catalog::models_for_blocking(*k, profile).unwrap_or_default();
                     if *k == kind {
                         current_model = mobile_catalog::current_model_id(kind, model.as_deref(), &rows);
                     }

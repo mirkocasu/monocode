@@ -543,8 +543,10 @@ pub(crate) fn run_with_client(
                 .as_deref()
                 .is_none_or(|value| value.trim().is_empty())
             {
-                let models =
-                    monocode_core::catalog::remote_models(&summary.cwd, &summary.provider)?;
+                let models = monocode_core::catalog::remote_models_blocking(
+                    &summary.cwd,
+                    &summary.provider,
+                )?;
                 if let Some(model) = models
                     .iter()
                     .find(|model| model.default)

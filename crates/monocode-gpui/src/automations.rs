@@ -669,7 +669,7 @@ impl Automations {
             .unwrap_or_default();
         let work = cx
             .background_executor()
-            .spawn(async move { monocode_core::catalog::models_for(kind, &profile) });
+            .spawn(async move { monocode_core::catalog::models_for_blocking(kind, &profile) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {

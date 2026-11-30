@@ -5,12 +5,13 @@ pub(crate) mod text;
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::SystemTime;
 
 use crate::files::remote as remote_workspace;
-use crate::util::env::{self, expand_home};
+use crate::util::env::expand_home;
+use crate::util::git::{git, Git};
 use crate::util::paths::path_to_js;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -132,7 +133,13 @@ pub fn diff_index(cwd: &Path) -> Result<DiffIndex, String> {
     if remote_workspace::is_remote(cwd) {
         return remote_workspace::command("git_diff_index", json!({"cwd":cwd}));
     }
-    Ok(diff_index_with(&expand_home(cwd), true))
+    let root = expand_home(cwd);
+    Ok(list_changes(&root)
+        .map(|mut index| {
+            sync_for(&root).apply(&mut index);
+            index
+        })
+        .unwrap_or_default())
 }
 
 /// Recent commits for the Graph view: HEAD, upstream, and the default branch.
@@ -151,7 +158,7 @@ pub fn stage_file(cwd: &Path, relative: &str) -> Result<(), String> {
     }
     let root = expand_home(cwd);
     let relative = resolve_repo_path(&root, relative)?;
-    git_checked(&root, &["--literal-pathspecs", "add", "--", &relative])
+    run(git(&root).args(["add", "--", &relative]))
 }
 
 /// Unstage a file or folder (`git restore --staged`).
@@ -164,16 +171,7 @@ pub fn unstage_file(cwd: &Path, relative: &str) -> Result<(), String> {
     }
     let root = expand_home(cwd);
     let relative = resolve_repo_path(&root, relative)?;
-    git_checked(
-        &root,
-        &[
-            "--literal-pathspecs",
-            "restore",
-            "--staged",
-            "--",
-            &relative,
-        ],
-    )
+    run(git(&root).args(["restore", "--staged", "--", &relative]))
 }
 
 /// Discard unstaged changes so the file matches the index (or delete if untracked).
@@ -192,7 +190,7 @@ pub fn stage_all(cwd: &Path) -> Result<(), String> {
     if remote_workspace::is_remote(cwd) {
         return remote_workspace::command("git_stage_all", json!({"cwd":cwd}));
     }
-    git_checked(&expand_home(cwd), &["add", "-A", "--", "."])
+    run(git(&expand_home(cwd)).args(["add", "-A", "--", "."]))
 }
 
 /// Unstage every staged file.
@@ -200,7 +198,7 @@ pub fn unstage_all(cwd: &Path) -> Result<(), String> {
     if remote_workspace::is_remote(cwd) {
         return remote_workspace::command("git_unstage_all", json!({"cwd":cwd}));
     }
-    git_checked(&expand_home(cwd), &["restore", "--staged", "--", "."])
+    run(git(&expand_home(cwd)).args(["restore", "--staged", "--", "."]))
 }
 
 /// Discard every unstaged change (restore tracked files; delete untracked).
@@ -209,16 +207,29 @@ pub fn discard_all(cwd: &Path) -> Result<(), String> {
         return remote_workspace::command("git_discard_all", json!({"cwd":cwd}));
     }
     let root = expand_home(cwd);
-    let files: Vec<String> = diff_index_with(&root, true)
-        .files
-        .into_iter()
-        .filter(|file| file.unstaged)
-        .map(|file| file.relative)
-        .collect();
-    for relative in files {
-        discard_file_for(&root, &relative)?;
+    let Some(status) = read_status(&root) else {
+        return Ok(());
+    };
+    let mut tracked = Vec::new();
+    for file in status.files.into_iter().filter(|file| file.unstaged) {
+        if file.status == "untracked" {
+            discard_untracked(&root, &resolve_repo_path(&root, &file.relative)?)?;
+        } else {
+            tracked.extend_from_slice(file.relative.as_bytes());
+            tracked.push(0);
+        }
     }
-    Ok(())
+    if tracked.is_empty() {
+        return Ok(());
+    }
+    run(git(&root)
+        .args([
+            "restore",
+            "--worktree",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ])
+        .input(tracked))
 }
 
 /// Create a commit from the current index, or rewrite HEAD with it when `amend` is set.
@@ -238,7 +249,9 @@ pub fn head_message(cwd: &Path) -> Result<String, String> {
     if remote_workspace::is_remote(cwd) {
         return remote_workspace::command("git_head_message", json!({"cwd":cwd}));
     }
-    git_stdout(&expand_home(cwd), &["log", "-1", "--pretty=%B"])
+    git(&expand_home(cwd))
+        .args(["log", "-1", "--pretty=%B"])
+        .value()
         .ok_or_else(|| "No commits yet".to_string())
 }
 
@@ -255,7 +268,7 @@ pub fn pull(cwd: &Path) -> Result<(), String> {
     if remote_workspace::is_remote(cwd) {
         return remote_workspace::command("git_pull", json!({"cwd":cwd}));
     }
-    git_checked(&expand_home(cwd), &["pull", "--ff-only"])
+    run(with_helpers(&expand_home(cwd)).args(["pull", "--ff-only"]))
 }
 
 /// Pull incoming commits, then push local commits.
@@ -264,9 +277,9 @@ pub fn sync(cwd: &Path) -> Result<(), String> {
         return remote_workspace::command("git_sync", json!({"cwd":cwd}));
     }
     let root = expand_home(cwd);
-    if git_stdout(&root, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_some() {
-        git_checked(&root, &["pull", "--no-edit", "--ff"]).map_err(with_signing_hint)?;
-        return git_checked(&root, &["push"]);
+    if upstream(&root).is_some() {
+        run(with_helpers(&root).args(["pull", "--no-edit", "--ff"])).map_err(with_signing_hint)?;
+        return run(with_helpers(&root).arg("push"));
     }
     push_for(&root)
 }
@@ -278,14 +291,14 @@ pub fn staged_context(cwd: &Path) -> Result<StagedContext, String> {
     }
     let root = expand_home(cwd);
     let root = root.as_path();
-    let mut summary = git_run(root, &["diff", "--cached", "--stat", "--", "."]).unwrap_or_default();
-    let mut patch =
-        git_run(root, &["diff", "--cached", "--no-ext-diff", "--", "."]).unwrap_or_default();
+    let text = |args: &[&str]| git(root).args(args).text();
+    let mut summary = text(&["diff", "--cached", "--stat", "--", "."]).unwrap_or_default();
+    let mut patch = text(&["diff", "--cached", "--no-ext-diff", "--", "."]).unwrap_or_default();
 
     if summary.trim().is_empty() && patch.trim().is_empty() {
-        summary = git_run(root, &["diff", "HEAD", "--stat", "--", "."]).unwrap_or_default();
-        patch = git_run(root, &["diff", "HEAD", "--no-ext-diff", "--", "."]).unwrap_or_default();
-        if let Some(untracked) = git_run(root, &["ls-files", "--others", "--exclude-standard"]) {
+        summary = text(&["diff", "HEAD", "--stat", "--", "."]).unwrap_or_default();
+        patch = text(&["diff", "HEAD", "--no-ext-diff", "--", "."]).unwrap_or_default();
+        if let Some(untracked) = text(&["ls-files", "--others", "--exclude-standard"]) {
             let names = untracked.trim();
             if !names.is_empty() {
                 if !summary.trim().is_empty() {
@@ -316,7 +329,7 @@ pub fn range_context(cwd: &Path) -> Result<RangeContext, String> {
     let root = expand_home(cwd);
     let root = root.as_path();
     let head = git_branch(root).ok_or_else(|| "Not on a branch".to_string())?;
-    let remote = git_remote_name(root);
+    let remote = preferred_remote(&git_remote_names(root));
     let default_branch = git_default_branch(root, remote.as_deref())
         .ok_or_else(|| "Could not resolve the default branch".to_string())?;
     let base_ref = match &remote {
@@ -328,10 +341,10 @@ pub fn range_context(cwd: &Path) -> Result<RangeContext, String> {
         _ => default_branch.clone(),
     };
     let spec = format!("{base_ref}...HEAD");
-    let commit_summary =
-        git_run(root, &["log", "--format=%s", &format!("{base_ref}..HEAD")]).unwrap_or_default();
-    let diff_summary = git_run(root, &["diff", "--stat", &spec]).unwrap_or_default();
-    let diff_patch = git_run(root, &["diff", "--no-ext-diff", &spec]).unwrap_or_default();
+    let text = |args: &[&str]| git(root).args(args).text().unwrap_or_default();
+    let commit_summary = text(&["log", "--format=%s", &format!("{base_ref}..HEAD")]);
+    let diff_summary = text(&["diff", "--stat", &spec]);
+    let diff_patch = text(&["diff", "--no-ext-diff", &spec]);
     if commit_summary.trim().is_empty() && diff_patch.trim().is_empty() {
         return Err("No commits to include in a pull request".into());
     }
@@ -417,239 +430,322 @@ fn diff_stats_for(root: &Path) -> DiffStats {
     if !git_is_work_tree(root) {
         return DiffStats::default();
     }
-    let mut files: HashMap<String, FileAcc> = HashMap::new();
-    if let Some(text) = git_run(
-        root,
-        &[
-            "diff",
-            "-z",
-            "--no-ext-diff",
-            "--numstat",
-            "HEAD",
-            "--",
-            ".",
-        ],
-    ) {
-        add_numstat_map(&text, &mut files);
-    } else {
-        if let Some(text) = git_run(
-            root,
-            &["diff", "-z", "--no-ext-diff", "--numstat", "--", "."],
-        ) {
-            add_numstat_map(&text, &mut files);
+    let mut files = numstat(root, true);
+    if let Some(text) = git(root)
+        .args(["ls-files", "-o", "--exclude-standard", "-z", "--", "."])
+        .text()
+    {
+        let mut lines = LineCounter::new();
+        for rel in text.split('\0').filter(|rel| !rel.is_empty()) {
+            let counts = files.entry(path_to_js(Path::new(rel))).or_default();
+            if counts.additions == 0 {
+                counts.additions = lines.count(&root.join(rel));
+            }
         }
-        if let Some(text) = git_run(
-            root,
-            &[
-                "diff",
-                "-z",
-                "--no-ext-diff",
-                "--cached",
-                "--numstat",
-                "--",
-                ".",
-            ],
-        ) {
-            add_numstat_map(&text, &mut files);
-        }
-    }
-    add_untracked_map(root, &mut files);
-    let mut additions = 0i64;
-    let mut deletions = 0i64;
-    for acc in files.values() {
-        additions += acc.additions;
-        deletions += acc.deletions;
     }
     DiffStats {
         files: files.len() as i64,
-        additions,
-        deletions,
+        additions: files.values().map(|counts| counts.additions).sum(),
+        deletions: files.values().map(|counts| counts.deletions).sum(),
     }
 }
 
-#[derive(Clone, Default)]
-struct FileAcc {
+#[derive(Clone, Copy, Default)]
+struct Counts {
     additions: i64,
     deletions: i64,
-    untracked: bool,
-    staged: bool,
-    unstaged: bool,
 }
 
-fn diff_index_with(root: &Path, include_sync: bool) -> DiffIndex {
-    let mut files: HashMap<String, FileAcc> = HashMap::new();
-    let mut statuses: HashMap<String, &'static str> = HashMap::new();
-
-    if let Some(text) = git_run(
-        root,
-        &[
-            "diff",
-            "-z",
-            "--relative",
-            "--no-ext-diff",
-            "--numstat",
-            "HEAD",
-            "--",
-            ".",
-        ],
-    ) {
-        add_numstat_map(&text, &mut files);
-        if let Some(names) = git_run(
-            root,
-            &[
-                "diff",
-                "-z",
-                "--relative",
-                "--no-ext-diff",
-                "--name-status",
-                "--no-renames",
-                "HEAD",
-                "--",
-                ".",
-            ],
-        ) {
-            add_name_status(&names, &mut statuses);
-        }
-    } else {
-        if let Some(text) = git_run(
-            root,
-            &[
-                "diff",
-                "-z",
-                "--relative",
-                "--no-ext-diff",
-                "--numstat",
-                "--",
-                ".",
-            ],
-        ) {
-            add_numstat_map(&text, &mut files);
-        }
-        if let Some(text) = git_run(
-            root,
-            &[
-                "diff",
-                "-z",
-                "--relative",
-                "--no-ext-diff",
-                "--cached",
-                "--numstat",
-                "--",
-                ".",
-            ],
-        ) {
-            add_numstat_map(&text, &mut files);
-        }
-        if let Some(names) = git_run(
-            root,
-            &[
-                "diff",
-                "-z",
-                "--relative",
-                "--no-ext-diff",
-                "--name-status",
-                "--no-renames",
-                "--",
-                ".",
-            ],
-        ) {
-            add_name_status(&names, &mut statuses);
-        }
-        if let Some(names) = git_run(
-            root,
-            &[
-                "diff",
-                "-z",
-                "--relative",
-                "--no-ext-diff",
-                "--cached",
-                "--name-status",
-                "--no-renames",
-                "--",
-                ".",
-            ],
-        ) {
-            add_name_status(&names, &mut statuses);
+/// The files that changed under `root`, with their line counts, branch and
+/// HEAD, but none of the upstream and remote reads; `None` outside a
+/// repository.
+fn list_changes(root: &Path) -> Option<DiffIndex> {
+    let mut index = read_status(root)?;
+    let mut counts = numstat(root, index.head.is_some());
+    let mut lines = LineCounter::new();
+    for file in &mut index.files {
+        let found = counts.remove(&file.relative).unwrap_or_default();
+        file.additions = found.additions;
+        file.deletions = found.deletions;
+        if file.status == "untracked" && file.additions == 0 {
+            file.additions = lines.count(&root.join(&file.relative));
         }
     }
-    add_untracked_map(root, &mut files);
-    mark_cached_and_unstaged(root, &mut files);
-
-    let mut out = Vec::with_capacity(files.len());
-    let mut additions = 0i64;
-    let mut deletions = 0i64;
-    for (relative, acc) in files {
-        additions += acc.additions;
-        deletions += acc.deletions;
+    for (relative, found) in counts {
         let abs = root.join(&relative);
-        let status = if acc.untracked {
-            "untracked"
-        } else if let Some(status) = statuses.get(&relative) {
-            *status
-        } else if !abs.exists() {
-            "deleted"
-        } else {
-            "modified"
-        };
-        out.push(ChangedFile {
+        index.files.push(ChangedFile {
             path: path_to_js(&abs),
+            status: if abs.exists() { "modified" } else { "deleted" }.into(),
             relative,
-            status: status.to_string(),
-            additions: acc.additions,
-            deletions: acc.deletions,
-            staged: acc.staged,
-            unstaged: acc.untracked || acc.unstaged,
+            additions: found.additions,
+            deletions: found.deletions,
+            staged: false,
+            unstaged: false,
         });
     }
-    out.sort_by(|a, b| a.relative.cmp(&b.relative));
-    let sync = if include_sync {
-        sync_for(root)
-    } else {
-        Sync::default()
-    };
-    DiffIndex {
-        branch: git_branch(root),
-        head: git_stdout(root, &["rev-parse", "HEAD"]),
-        files: out,
-        additions,
-        deletions,
-        remote: sync.remote,
-        upstream: sync.upstream,
-        default_branch: sync.default_branch,
-        ahead: sync.ahead,
-        behind: sync.behind,
-        ahead_of_default: sync.ahead_of_default,
-        head_pushed: sync.head_pushed,
+    index.files.sort_by(|a, b| a.relative.cmp(&b.relative));
+    index.additions = index.files.iter().map(|file| file.additions).sum();
+    index.deletions = index.files.iter().map(|file| file.deletions).sum();
+    Some(index)
+}
+
+/// One `git status`: the changed files under `root`, what each change did and
+/// whether it is staged, plus the branch and HEAD; no line counts.
+fn read_status(root: &Path) -> Option<DiffIndex> {
+    let text = git(root)
+        .args([
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+            "--no-ahead-behind",
+            "--untracked-files=all",
+            "--no-renames",
+            "--",
+            ".",
+        ])
+        .text()?;
+    let prefix = repo_prefix(root);
+    let (branch, entries) = parse_status(&text);
+    let files = entries
+        .into_iter()
+        .filter_map(|entry| {
+            let relative = path_to_js(Path::new(entry.path.strip_prefix(prefix.as_str())?));
+            Some(ChangedFile {
+                path: path_to_js(&root.join(&relative)),
+                relative,
+                status: entry.status.into(),
+                additions: 0,
+                deletions: 0,
+                staged: entry.staged,
+                unstaged: entry.unstaged,
+            })
+        })
+        .collect();
+    let detached = branch.head.is_none() && branch.oid.is_some();
+    Some(DiffIndex {
+        branch: branch.head.or_else(|| {
+            detached
+                .then(|| git(root).args(["rev-parse", "--short", "HEAD"]).value())
+                .flatten()
+        }),
+        head: branch.oid,
+        files,
+        ..Default::default()
+    })
+}
+
+/// Where `root` sits in its checkout, as status paths begin: empty at the top.
+fn repo_prefix(root: &Path) -> String {
+    if root.join(".git").exists() {
+        return String::new();
+    }
+    git(root)
+        .args(["rev-parse", "--show-prefix"])
+        .text()
+        .map(|text| text.strip_suffix('\n').unwrap_or(&text).to_owned())
+        .unwrap_or_default()
+}
+
+/// A file mode in git's raw formats when the path is absent on that side.
+const ABSENT: &str = "000000";
+
+/// What a change did to a path, from whether it existed before and after it:
+/// the one reading the Changes pane, the review, commits and checkpoints share.
+pub(crate) fn change_status(before: bool, after: bool) -> &'static str {
+    match (before, after) {
+        (false, true) => "added",
+        (true, true) => "modified",
+        (_, false) => "deleted",
     }
 }
 
-fn add_numstat_map(text: &str, files: &mut HashMap<String, FileAcc>) {
-    // `git diff -z --numstat` ends each record with NUL. A rename is
-    // `add <TAB> del <TAB> <NUL> old <NUL> new <NUL>`; every other record is
-    // `add <TAB> del <TAB> path <NUL>`.
-    let mut fields = text.split('\0');
-    while let Some(record) = fields.next() {
-        if record.is_empty() {
+#[derive(Default)]
+pub(crate) struct BranchHeader {
+    oid: Option<String>,
+    head: Option<String>,
+}
+
+pub(crate) struct StatusEntry {
+    /// From the top of the checkout.
+    pub path: String,
+    pub status: &'static str,
+    pub staged: bool,
+    pub unstaged: bool,
+}
+
+/// `git status --porcelain=v2 -z --no-renames`, with its `--branch` header
+/// when there is one. A path listed twice (its deletion staged, the file back
+/// as untracked) is one untracked entry.
+pub(crate) fn parse_status(text: &str) -> (BranchHeader, Vec<StatusEntry>) {
+    let mut branch = BranchHeader::default();
+    let mut entries: Vec<StatusEntry> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for record in text.split('\0') {
+        let entry = if let Some(header) = record.strip_prefix("# ") {
+            if let Some(oid) = header.strip_prefix("branch.oid ") {
+                branch.oid = (oid != "(initial)").then(|| oid.to_owned());
+            } else if let Some(head) = header.strip_prefix("branch.head ") {
+                branch.head = (head != "(detached)").then(|| head.to_owned());
+            }
             continue;
-        }
-        let mut parts = record.splitn(3, '\t');
-        let Some(add) = parts.next() else { continue };
-        let Some(del) = parts.next() else { continue };
-        let Some(path) = parts.next() else { continue };
-        let path = if path.is_empty() {
-            let _previous = fields.next();
-            match fields.next() {
-                Some(destination) if !destination.is_empty() => destination,
-                _ => continue,
+        } else if let Some(path) = record.strip_prefix("? ") {
+            StatusEntry {
+                path: path.to_owned(),
+                status: "untracked",
+                staged: false,
+                unstaged: true,
+            }
+        } else if let Some(fields) = record.strip_prefix("1 ") {
+            // XY sub mH mI mW hH hI path
+            let fields: Vec<&str> = fields.splitn(8, ' ').collect();
+            let [xy, _, head, _, tree, _, _, path] = fields[..] else {
+                continue;
+            };
+            StatusEntry {
+                path: path.to_owned(),
+                status: change_status(head != ABSENT, tree != ABSENT),
+                staged: !xy.starts_with('.'),
+                unstaged: !xy.ends_with('.'),
+            }
+        } else if let Some(fields) = record.strip_prefix("u ") {
+            // XY sub m1 m2 m3 mW h1 h2 h3 path, where stage 2 is HEAD's side.
+            let fields: Vec<&str> = fields.splitn(10, ' ').collect();
+            let [_, _, _, ours, _, tree, _, _, _, path] = fields[..] else {
+                continue;
+            };
+            StatusEntry {
+                path: path.to_owned(),
+                status: change_status(ours != ABSENT, tree != ABSENT),
+                staged: true,
+                unstaged: true,
             }
         } else {
-            path
+            continue;
         };
-        let relative = literal_diff_path(path);
-        if relative.is_empty() {
+        match seen.get(&entry.path) {
+            Some(&ix) => {
+                let kept = &mut entries[ix];
+                kept.staged |= entry.staged;
+                kept.unstaged |= entry.unstaged;
+                if entry.status == "untracked" {
+                    kept.status = entry.status;
+                }
+            }
+            None => {
+                seen.insert(entry.path.clone(), entries.len());
+                entries.push(entry);
+            }
+        }
+    }
+    (branch, entries)
+}
+
+/// One path of `git diff-tree` or `git show` output read with
+/// `-z --raw --numstat --no-renames`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TreeChange {
+    /// From the top of the checkout.
+    pub path: String,
+    pub status: &'static str,
+    /// `None` for binary files.
+    pub additions: Option<i64>,
+    pub deletions: Option<i64>,
+}
+
+pub(crate) fn parse_tree_changes(text: &str) -> Vec<TreeChange> {
+    let mut changes: Vec<TreeChange> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut records = text.split('\0');
+    while let Some(record) = records.next() {
+        let (path, status, counts) = if let Some(raw) = record.strip_prefix(':') {
+            // :old_mode new_mode old_oid new_oid status, then the path.
+            let mut modes = raw.split(' ');
+            let (Some(before), Some(after)) = (modes.next(), modes.next()) else {
+                continue;
+            };
+            let Some(path) = records.next() else {
+                break;
+            };
+            (
+                path,
+                Some(change_status(before != ABSENT, after != ABSENT)),
+                None,
+            )
+        } else {
+            let mut fields = record.splitn(3, '\t');
+            let (Some(added), Some(deleted), Some(path)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            (path, None, Some((added.parse().ok(), deleted.parse().ok())))
+        };
+        if path.is_empty() {
             continue;
         }
-        let entry = files.entry(relative).or_default();
+        let ix = *seen.entry(path.to_owned()).or_insert_with(|| {
+            changes.push(TreeChange {
+                path: path.to_owned(),
+                status: "modified",
+                additions: None,
+                deletions: None,
+            });
+            changes.len() - 1
+        });
+        if let Some(status) = status {
+            changes[ix].status = status;
+        }
+        if let Some((additions, deletions)) = counts {
+            changes[ix].additions = additions;
+            changes[ix].deletions = deletions;
+        }
+    }
+    changes
+}
+
+/// Line counts against HEAD (against nothing before the first commit): what
+/// staged and unstaged changes add up to. A rename counts as the deletion and
+/// the addition the file list shows.
+fn numstat(root: &Path, born: bool) -> HashMap<String, Counts> {
+    let diff = |extra: &[&str]| {
+        git(root)
+            .args([
+                "diff",
+                "-z",
+                "--relative",
+                "--no-ext-diff",
+                "--no-renames",
+                "--numstat",
+            ])
+            .args(extra)
+            .args(["--", "."])
+            .text()
+    };
+    let mut files = HashMap::new();
+    if let Some(text) = born.then(|| diff(&["HEAD"])).flatten() {
+        add_numstat_map(&text, &mut files);
+    } else {
+        for extra in [&[][..], &["--cached"]] {
+            if let Some(text) = diff(extra) {
+                add_numstat_map(&text, &mut files);
+            }
+        }
+    }
+    files
+}
+
+/// `add <TAB> del <TAB> path <NUL>` records; binary files count nothing.
+fn add_numstat_map(text: &str, files: &mut HashMap<String, Counts>) {
+    for record in text.split('\0') {
+        let mut parts = record.splitn(3, '\t');
+        let (Some(add), Some(del), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let entry = files.entry(path_to_js(Path::new(path))).or_default();
         if add != "-" && del != "-" {
             entry.additions += add.parse::<i64>().unwrap_or(0);
             entry.deletions += del.parse::<i64>().unwrap_or(0);
@@ -657,146 +753,89 @@ fn add_numstat_map(text: &str, files: &mut HashMap<String, FileAcc>) {
     }
 }
 
-fn add_name_status(text: &str, statuses: &mut HashMap<String, &'static str>) {
-    // `--no-renames -z` is `status <NUL> path <NUL>`, repeated.
-    let mut fields = text.split('\0');
-    while let Some(code) = fields.next() {
-        if code.is_empty() {
-            continue;
+/// Bytes, and files, one listing reads to count untracked files' lines.
+const MAX_FRESH_UNTRACKED_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_FRESH_UNTRACKED_FILES: usize = 2_000;
+const MAX_CACHED_LINE_COUNTS: usize = 20_000;
+
+type LineCache = HashMap<PathBuf, (u64, Option<SystemTime>, i64)>;
+
+fn line_cache() -> &'static Mutex<LineCache> {
+    static CACHE: OnceLock<Mutex<LineCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Counts untracked files' lines for one listing. A file is read again only
+/// when its size or modification time changed, and a listing reads at most
+/// `budget` bytes from at most `files` files: the rest count as empty until a
+/// later refresh.
+struct LineCounter {
+    budget: u64,
+    files: usize,
+}
+
+impl LineCounter {
+    fn new() -> Self {
+        Self {
+            budget: MAX_FRESH_UNTRACKED_BYTES,
+            files: MAX_FRESH_UNTRACKED_FILES,
         }
-        let Some(path) = fields.next() else {
-            break;
+    }
+
+    fn count(&mut self, path: &Path) -> i64 {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return 0;
         };
-        let status = match code.as_bytes().first() {
-            Some(b'A') => "added",
-            Some(b'D') => "deleted",
-            Some(b'M' | b'T') => "modified",
-            _ => continue,
-        };
-        let relative = literal_diff_path(path);
-        if !relative.is_empty() {
-            statuses.insert(relative, status);
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_UNTRACKED_BYTES {
+            return 0;
         }
-    }
-}
-
-fn literal_diff_path(path: &str) -> String {
-    let path = path.trim();
-    if path.is_empty() {
-        String::new()
-    } else {
-        path_to_js(Path::new(path))
-    }
-}
-
-fn normalize_diff_path(path: &str) -> String {
-    let path = path.trim();
-    if path.is_empty() {
-        return String::new();
-    }
-    let path = if let Some((_, new)) = path.split_once(" => ") {
-        new.trim_end_matches('}')
-    } else {
-        path
-    };
-    path_to_js(Path::new(path))
-}
-
-fn add_untracked_map(root: &Path, files: &mut HashMap<String, FileAcc>) {
-    let Some(stdout) = git_run(
-        root,
-        &["ls-files", "-o", "--exclude-standard", "-z", "--", "."],
-    ) else {
-        return;
-    };
-    for rel in stdout.split('\0') {
-        if rel.is_empty() {
-            continue;
+        let version = (meta.len(), meta.modified().ok());
+        let cache = line_cache();
+        let known = cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(path)
+            .copied();
+        if let Some((len, modified, lines)) = known {
+            if (len, modified) == version {
+                return lines;
+            }
         }
-        let relative = path_to_js(Path::new(rel));
-        let entry = files.entry(relative.clone()).or_default();
-        entry.untracked = true;
-        if entry.additions == 0 {
-            entry.additions = text_line_count(&root.join(rel));
+        if meta.len() > self.budget || self.files == 0 {
+            return 0;
         }
+        self.budget -= meta.len();
+        self.files -= 1;
+        let lines = std::fs::read(path).map_or(0, |bytes| text_line_count(&bytes));
+        let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.len() >= MAX_CACHED_LINE_COUNTS {
+            cache.clear();
+        }
+        cache.insert(path.to_owned(), (version.0, version.1, lines));
+        lines
     }
 }
 
-fn text_line_count(path: &Path) -> i64 {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return 0;
-    };
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_UNTRACKED_BYTES {
-        return 0;
-    }
-    let Ok(bytes) = std::fs::read(path) else {
-        return 0;
-    };
+fn text_line_count(bytes: &[u8]) -> i64 {
     if bytes.contains(&0) {
         return 0;
     }
-    let mut lines = 1i64;
-    for byte in &bytes {
-        if *byte == b'\n' {
-            lines += 1;
-        }
-    }
+    let lines = bytes.iter().filter(|byte| **byte == b'\n').count() as i64 + 1;
     if bytes.last() == Some(&b'\n') {
-        lines -= 1;
-    }
-    lines
-}
-
-fn mark_cached_and_unstaged(root: &Path, files: &mut HashMap<String, FileAcc>) {
-    if let Some(names) = git_run(
-        root,
-        &[
-            "diff",
-            "-z",
-            "--relative",
-            "--cached",
-            "--name-only",
-            "--no-renames",
-            "--",
-            ".",
-        ],
-    ) {
-        for line in names.split('\0') {
-            let relative = literal_diff_path(line);
-            if !relative.is_empty() {
-                files.entry(relative).or_default().staged = true;
-            }
-        }
-    }
-    if let Some(names) = git_run(
-        root,
-        &[
-            "diff",
-            "-z",
-            "--relative",
-            "--name-only",
-            "--no-renames",
-            "--",
-            ".",
-        ],
-    ) {
-        for line in names.split('\0') {
-            let relative = literal_diff_path(line);
-            if !relative.is_empty() {
-                files.entry(relative).or_default().unstaged = true;
-            }
-        }
+        lines - 1
+    } else {
+        lines
     }
 }
 
 /// Tips for the Graph filter: current HEAD, its upstream, and the repo
 /// default branch. Omits `refs/stash` and unmerged local branches.
-fn history_tips(root: &Path) -> Vec<String> {
+fn history_tips(root: &Path, remotes: &[String]) -> Vec<String> {
     let mut tips = vec!["HEAD".to_string()];
-    if git_stdout(root, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_some() {
+    if upstream(root).is_some() {
         tips.push("@{upstream}".to_string());
     }
-    if let Some(remote) = git_remote_name(root) {
+    if let Some(remote) = preferred_remote(remotes) {
         if let Some(branch) = git_default_branch(root, Some(remote.as_str())) {
             let spec = format!("{remote}/{branch}");
             if git_ref_exists(root, &format!("refs/remotes/{spec}")) {
@@ -813,9 +852,9 @@ fn history_for(root: &Path, limit: Option<u32>) -> Result<History, String> {
     }
     let n = limit.unwrap_or(HISTORY_DEFAULT).clamp(1, HISTORY_MAX);
     let count = n.to_string();
-    let head = git_stdout(root, &["rev-parse", "HEAD"]);
+    let head = git(root).args(["rev-parse", "HEAD"]).value();
     let remotes = git_remote_names(root);
-    let tips = history_tips(root);
+    let tips = history_tips(root, &remotes);
     let mut args = vec![
         "log".to_string(),
         "--topo-order".to_string(),
@@ -825,8 +864,7 @@ fn history_for(root: &Path, limit: Option<u32>) -> Result<History, String> {
         "--format=%H%x00%h%x00%P%x00%an%x00%at%x00%D%x00%s%x1e".to_string(),
     ];
     args.extend(tips);
-    let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
-    let Some(text) = git_run(root, &args_ref) else {
+    let Some(text) = git(root).args(&args).text() else {
         return Ok(History {
             head,
             commits: Vec::new(),
@@ -936,7 +974,9 @@ fn parse_decorations(
 }
 
 fn git_remote_names(root: &Path) -> Vec<String> {
-    git_run(root, &["remote"])
+    git(root)
+        .arg("remote")
+        .text()
         .unwrap_or_default()
         .lines()
         .map(str::trim)
@@ -947,16 +987,23 @@ fn git_remote_names(root: &Path) -> Vec<String> {
 
 fn discard_file_for(root: &Path, relative: &str) -> Result<(), String> {
     let relative = resolve_repo_path(root, relative)?;
-    let abs = root.join(&relative);
-    if git_checked(root, &["ls-files", "--error-unmatch", "--", &relative]).is_err() {
-        if abs.is_file() {
-            std::fs::remove_file(&abs).map_err(|e| e.to_string())?;
-        } else if abs.exists() {
-            git_checked(root, &["clean", "-fd", "--", &relative])?;
-        }
-        return Ok(());
+    if !git(root)
+        .args(["ls-files", "--error-unmatch", "--", &relative])
+        .succeeds()
+    {
+        return discard_untracked(root, &relative);
     }
-    git_checked(root, &["restore", "--worktree", "--", &relative])
+    run(git(root).args(["restore", "--worktree", "--", &relative]))
+}
+
+fn discard_untracked(root: &Path, relative: &str) -> Result<(), String> {
+    let abs = root.join(relative);
+    if abs.is_file() {
+        std::fs::remove_file(&abs).map_err(|e| e.to_string())?;
+    } else if abs.exists() {
+        run(git(root).args(["clean", "-fd", "--", relative]))?;
+    }
+    Ok(())
 }
 
 fn commit_args(root: &Path, message: &str, extra: &[&str]) -> Result<(), String> {
@@ -964,10 +1011,11 @@ fn commit_args(root: &Path, message: &str, extra: &[&str]) -> Result<(), String>
     if message.is_empty() {
         return Err("Commit message cannot be empty".into());
     }
-    let mut args = vec!["commit"];
-    args.extend_from_slice(extra);
-    args.extend(["--cleanup=strip", "-m", message]);
-    git_checked(root, &args).map_err(with_signing_hint)
+    run(with_helpers(root)
+        .arg("commit")
+        .args(extra)
+        .args(["--cleanup=strip", "-m", message]))
+    .map_err(with_signing_hint)
 }
 
 /// Explain why signing fails here when the same commit works in a terminal.
@@ -982,11 +1030,12 @@ fn with_signing_hint(error: String) -> String {
 }
 
 fn push_for(root: &Path) -> Result<(), String> {
-    if git_stdout(root, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_some() {
-        return git_checked(root, &["push"]);
+    if upstream(root).is_some() {
+        return run(with_helpers(root).arg("push"));
     }
-    let remote = git_remote_name(root).ok_or_else(|| "No git remote to push to".to_string())?;
-    git_checked(root, &["push", "-u", &remote, "HEAD"])
+    let remote = preferred_remote(&git_remote_names(root))
+        .ok_or_else(|| "No git remote to push to".to_string())?;
+    run(with_helpers(root).args(["push", "-u", &remote, "HEAD"]))
 }
 
 fn pr_status_for(root: &Path) -> Option<Pr> {
@@ -1078,45 +1127,17 @@ fn parse_gh_pr_list(json: &str) -> Option<Pr> {
 }
 
 fn gh_run(root: &Path, args: &[&str]) -> Result<String, String> {
-    let program = env::resolve_gui_binary("gh")
-        .ok_or_else(|| "GitHub CLI (`gh`) is not installed.".to_string())?;
-    let mut cmd = Command::new(&program);
-    cmd.current_dir(root)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GH_PAGER", "cat")
-        .env("GIT_PAGER", "cat");
-    env::apply_gui_env(&mut cmd);
-    crate::process::configure_child(&mut cmd);
-    let output = cmd.output().map_err(|error| {
-        if error.kind() == ErrorKind::NotFound {
-            "GitHub CLI (`gh`) is not installed.".to_string()
-        } else {
-            error.to_string()
-        }
-    })?;
-    if output.status.success() {
-        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if text.is_empty() {
-            return Err("gh returned no output".into());
-        }
-        return Ok(text);
+    let text = crate::util::gh::gh(root)?.args(args).run()?;
+    if text.is_empty() {
+        return Err("gh returned no output".into());
     }
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let detail = if !stderr.is_empty() {
-        stderr
-    } else if !stdout.is_empty() {
-        stdout
-    } else {
-        format!("gh {} failed", args.join(" "))
-    };
-    Err(detail)
+    Ok(text)
 }
 
+/// A path the file list showed, checked to stay inside `root`. Taken as is:
+/// spaces at either end and ` => ` can be part of a file name.
 fn resolve_repo_path(root: &Path, relative: &str) -> Result<String, String> {
-    let relative = normalize_diff_path(relative);
+    let relative = path_to_js(Path::new(relative));
     if relative.is_empty()
         || relative.starts_with('/')
         || relative
@@ -1132,93 +1153,37 @@ fn resolve_repo_path(root: &Path, relative: &str) -> Result<String, String> {
     Ok(relative)
 }
 
-/// Any git can start a filter (git-lfs), which a Finder launch's bare PATH
-/// lacks. The cached search path finds it without waiting on the login shell.
-pub(crate) fn git_cmd() -> Command {
-    let mut cmd = Command::new("git");
-    crate::process::configure_child(&mut cmd);
-    cmd.env("PATH", env::cached_gui_search_path())
-        .env("GIT_TERMINAL_PROMPT", "0");
-    cmd
+fn run(git: Git<'_>) -> Result<(), String> {
+    git.checked().map(drop)
 }
 
-fn git_cmd_for_args_with_path(args: &[&str], gui_path: impl FnOnce() -> String) -> Command {
-    let mut cmd = git_cmd();
-    let args = args.strip_prefix(&["--literal-pathspecs"]).unwrap_or(args);
-    if matches!(
-        args.first().copied(),
-        Some("commit" | "push" | "pull" | "fetch" | "clone")
-    ) {
-        // Signers, hooks, and credential helpers may only be on the login-shell PATH.
-        cmd.env("PATH", gui_path());
-    }
-    cmd
-}
-
-fn git_cmd_for_args(args: &[&str]) -> Command {
-    git_cmd_for_args_with_path(args, env::gui_search_path)
-}
-
-fn git_checked(root: &Path, args: &[&str]) -> Result<(), String> {
-    let mut cmd = git_cmd_for_args(args);
-    let output = cmd
-        .arg("--no-pager")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
-        .map_err(|e| e.to_string())?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let msg = stderr.trim();
-    if !msg.is_empty() {
-        return Err(msg.to_string());
-    }
-    let msg = stdout.trim();
-    if !msg.is_empty() {
-        return Err(msg.to_string());
-    }
-    Err(format!("git {} failed", args.join(" ")))
-}
-
-fn git_run(root: &Path, args: &[&str]) -> Option<String> {
-    git_output(root, args).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-}
-
-fn git_output(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let output = git_cmd_for_args(args)
-        .arg("--no-pager")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
-        .ok()?;
-    if git_status_ok(&output.status, args) {
-        return Some(output.stdout);
-    }
-    None
-}
-
-fn git_status_ok(status: &std::process::ExitStatus, args: &[&str]) -> bool {
-    status.success()
-        || (status.code() == Some(1) && matches!(args.first().copied(), Some("diff" | "grep")))
+/// commit, push and pull start hooks, signers and credential helpers, which
+/// may be installed only on the login shell's PATH and read pathspecs their
+/// own way.
+fn with_helpers(root: &Path) -> Git<'static> {
+    git(root).login_path().default_pathspecs()
 }
 
 fn git_branch(root: &Path) -> Option<String> {
-    git_head_branch(root).or_else(|| git_stdout(root, &["rev-parse", "--short", "HEAD"]))
-}
-
-fn git_head_branch(root: &Path) -> Option<String> {
-    git_stdout(root, &["symbolic-ref", "--short", "HEAD"]).filter(|branch| branch != "HEAD")
+    git(root)
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .value()
+        .filter(|branch| branch != "HEAD")
+        .or_else(|| git(root).args(["rev-parse", "--short", "HEAD"]).value())
 }
 
 fn git_is_work_tree(root: &Path) -> bool {
-    git_stdout(root, &["rev-parse", "--is-inside-work-tree"]).as_deref() == Some("true")
+    git(root)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .value()
+        .as_deref()
+        == Some("true")
+}
+
+fn upstream(root: &Path) -> Option<String> {
+    git(root)
+        .args(["rev-parse", "--abbrev-ref", "@{upstream}"])
+        .value()
 }
 
 #[derive(Default)]
@@ -1232,9 +1197,22 @@ struct Sync {
     head_pushed: bool,
 }
 
+impl Sync {
+    fn apply(self, index: &mut DiffIndex) {
+        index.remote = self.remote;
+        index.upstream = self.upstream;
+        index.default_branch = self.default_branch;
+        index.ahead = self.ahead;
+        index.behind = self.behind;
+        index.ahead_of_default = self.ahead_of_default;
+        index.head_pushed = self.head_pushed;
+    }
+}
+
+/// Where HEAD stands against its upstream and the remote's default branch.
 fn sync_for(root: &Path) -> Sync {
-    let remote = git_remote_name(root);
-    let upstream = git_stdout(root, &["rev-parse", "--abbrev-ref", "@{upstream}"]);
+    let remote = preferred_remote(&git_remote_names(root));
+    let upstream = upstream(root);
     let default_branch = git_default_branch(root, remote.as_deref());
     let default_ref = match (&remote, &default_branch) {
         (Some(remote), Some(branch)) => Some(format!("{remote}/{branch}")),
@@ -1247,56 +1225,42 @@ fn sync_for(root: &Path) -> Sync {
     } else {
         (0, 0)
     };
-    let ahead_of_default = if let Some(base) = default_ref.as_deref() {
-        git_ahead_behind(root, base).0
-    } else {
-        ahead
+    let ahead_of_default = match default_ref.as_deref() {
+        Some(base) if upstream.is_some() && upstream.as_deref() != Some(base) => {
+            git_ahead_behind(root, base).0
+        }
+        _ => ahead,
     };
-    let head_pushed = git_stdout(
-        root,
-        &[
-            "for-each-ref",
-            "--count=1",
-            "--contains",
-            "HEAD",
-            "refs/remotes",
-        ],
-    )
-    .is_some();
     Sync {
+        head_pushed: pushed(root, "HEAD").unwrap_or(false),
         remote,
         upstream,
         default_branch,
         ahead,
         behind,
         ahead_of_default,
-        head_pushed,
     }
 }
 
-fn git_remote_name(root: &Path) -> Option<String> {
-    let remotes = git_stdout(root, &["remote"])?;
-    let mut names = remotes
-        .lines()
-        .map(str::trim)
-        .filter(|name| !name.is_empty());
-    let first = names.next()?.to_string();
-    if first == "origin" || names.any(|name| name == "origin") {
-        return Some("origin".into());
-    }
-    Some(first)
+/// `origin` when there is one, else the first remote.
+fn preferred_remote(remotes: &[String]) -> Option<String> {
+    remotes
+        .iter()
+        .find(|name| *name == "origin")
+        .or_else(|| remotes.first())
+        .cloned()
 }
 
 fn git_default_branch(root: &Path, remote: Option<&str>) -> Option<String> {
     if let Some(remote) = remote {
-        if let Some(head) = git_stdout(
-            root,
-            &[
+        if let Some(head) = git(root)
+            .args([
                 "symbolic-ref",
                 "--short",
                 &format!("refs/remotes/{remote}/HEAD"),
-            ],
-        ) {
+            ])
+            .value()
+        {
             if let Some((_, name)) = head.split_once('/') {
                 return Some(name.to_string());
             }
@@ -1317,12 +1281,17 @@ fn git_default_branch(root: &Path, remote: Option<&str>) -> Option<String> {
 }
 
 fn git_ref_exists(root: &Path, spec: &str) -> bool {
-    git_output(root, &["show-ref", "--verify", "--quiet", spec]).is_some()
+    git(root)
+        .args(["show-ref", "--verify", "--quiet", spec])
+        .succeeds()
 }
 
 fn git_ahead_behind(root: &Path, base: &str) -> (i64, i64) {
     let spec = format!("{base}...HEAD");
-    let Some(text) = git_stdout(root, &["rev-list", "--left-right", "--count", &spec]) else {
+    let Some(text) = git(root)
+        .args(["rev-list", "--left-right", "--count", &spec])
+        .value()
+    else {
         return (0, 0);
     };
     let mut parts = text.split_whitespace();
@@ -1337,36 +1306,42 @@ fn git_ahead_behind(root: &Path, base: &str) -> (i64, i64) {
     (ahead, behind)
 }
 
+/// Whether a remote-tracking branch contains `commit`: the one meaning of
+/// "pushed" the Changes pane and a session's commit share. `None` when git
+/// could not tell.
+pub(crate) fn pushed(root: &Path, commit: &str) -> Option<bool> {
+    git(root)
+        .args([
+            "for-each-ref",
+            "--count=1",
+            &format!("--contains={commit}"),
+            "refs/remotes",
+        ])
+        .text()
+        .map(|text| !text.trim().is_empty())
+}
+
 /// The checkout's Git directory and, for a linked worktree, the shared one:
 /// where HEAD, the index and refs live, for change watchers.
-pub fn git_dirs(root: &Path) -> Vec<std::path::PathBuf> {
-    let Some(text) = git_stdout(
-        root,
-        &[
+pub fn git_dirs(root: &Path) -> Vec<PathBuf> {
+    let Some(text) = git(root)
+        .args([
             "rev-parse",
             "--path-format=absolute",
             "--git-dir",
             "--git-common-dir",
-        ],
-    ) else {
+        ])
+        .text()
+    else {
         return Vec::new();
     };
-    let mut dirs: Vec<std::path::PathBuf> = text.lines().map(Into::into).collect();
+    let mut dirs: Vec<PathBuf> = text
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(Into::into)
+        .collect();
     dirs.dedup();
     dirs
-}
-
-fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
-    let output = git_cmd().arg("-C").arg(root).args(args).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if text.is_empty() {
-        None
-    } else {
-        Some(text)
-    }
 }
 
 #[cfg(test)]

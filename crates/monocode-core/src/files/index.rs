@@ -1,21 +1,16 @@
 //! Bounded, cancellable project listing shared by mentions and Quick Open.
 //! Ported from the retired Tauri filesystem service.
 use super::Ignore;
-use crate::scm::git_cmd;
 use crate::util::{
     env::{expand_home, home},
+    git::{git, Git},
     paths::path_to_js,
+    run::{Keep, Output},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    io::Read,
     path::{Path, PathBuf},
-    process::Stdio,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
-    thread,
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 const MAX_PROJECT_FILES: usize = 20_000;
@@ -89,20 +84,22 @@ fn git_ls_files(root: &Path, cancel: Option<&AtomicBool>) -> Option<Vec<ProjectF
     // before anything can look at it, so on a large monorepo it held ~100 MB
     // and ran to completion with no way to interrupt it — the exact cost the
     // walk's cancel check was added to avoid, one function earlier.
-    let (raw, truncated) = git_output_capped(
-        root,
-        &["ls-files", "-co", "--exclude-standard", "-z"],
+    let output = git_output_capped(
+        git(root).args(["ls-files", "-co", "--exclude-standard", "-z"]),
         MAX_LS_FILES_BYTES,
         cancel,
     )?;
-    if truncated {
+    if output.truncated {
         // A partial listing would silently hide files from search. Fall back to
         // the walk, which is bounded by its own budget.
         return None;
     }
 
+    if !output.status.success() {
+        return None;
+    }
     let mut files = Vec::new();
-    for rel in raw.split(|b| *b == 0) {
+    for rel in output.stdout.split(|b| *b == 0) {
         if cancel.is_some_and(|token| token.load(Ordering::Acquire)) {
             return Some(Vec::new());
         }
@@ -132,119 +129,20 @@ fn git_ls_files(root: &Path, cancel: Option<&AtomicBool>) -> Option<Vec<ProjectF
     Some(files)
 }
 
-pub(crate) fn git_output_capped(
-    root: &Path,
-    args: &[&str],
+/// What `git` printed, up to `max_bytes` (past them it is stopped and the
+/// output marked truncated), or `None` when it could not start, was cancelled
+/// or ran past 5 seconds.
+pub(crate) fn git_output_capped<'a>(
+    git: Git<'a>,
     max_bytes: usize,
-    cancel: Option<&AtomicBool>,
-) -> Option<(Vec<u8>, bool)> {
-    let mut child = git_cmd()
-        .arg("--no-pager")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let Some(mut stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    };
-    let (sender, receiver) = mpsc::sync_channel(8);
-    let reader = thread::Builder::new()
-        .name("git-output-reader".to_string())
-        .spawn(move || {
-            let mut chunk = vec![0u8; 8192];
-            loop {
-                match stdout.read(&mut chunk) {
-                    Ok(0) => {
-                        let _ = sender.send(Ok(Vec::new()));
-                        break;
-                    }
-                    Ok(read) => {
-                        if sender.send(Ok(chunk[..read].to_vec())).is_err() {
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        let _ = sender.send(Err(error));
-                        break;
-                    }
-                }
-            }
-        });
-    let mut reader = match reader {
-        Ok(reader) => Some(reader),
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-    };
-    let stop = |child: &mut std::process::Child, reader: &mut Option<thread::JoinHandle<()>>| {
-        let _ = child.kill();
-        let _ = child.wait();
-        // Dropping the handle detaches the reader. A killed git process can leave
-        // a shell descendant holding the pipe, so joining here would re-block the
-        // cancelled search until that unrelated descendant exits.
-        reader.take();
-    };
-
-    let mut buf = Vec::new();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        if std::time::Instant::now() >= deadline {
-            stop(&mut child, &mut reader);
-            return None;
-        }
-        if cancel.is_some_and(|token| token.load(Ordering::Acquire)) {
-            stop(&mut child, &mut reader);
-            return None;
-        }
-        match receiver.recv_timeout(Duration::from_millis(100)) {
-            Ok(Ok(chunk)) if chunk.is_empty() => break,
-            Ok(Ok(chunk)) => {
-                let remaining = max_bytes.saturating_sub(buf.len());
-                if chunk.len() > remaining {
-                    buf.extend_from_slice(&chunk[..remaining]);
-                    stop(&mut child, &mut reader);
-                    return Some((buf, true));
-                }
-                buf.extend_from_slice(&chunk);
-            }
-            Ok(Err(_)) => {
-                stop(&mut child, &mut reader);
-                return None;
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if cancel.is_some_and(|token| token.load(Ordering::Acquire)) {
-                    stop(&mut child, &mut reader);
-                    return None;
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                stop(&mut child, &mut reader);
-                return None;
-            }
-        }
-    }
-    let _ = reader.take().map(thread::JoinHandle::join);
-    let status = child.wait().ok()?;
-    if git_status_ok(&status, args) {
-        Some((buf, false))
-    } else {
-        None
-    }
-}
-
-fn git_status_ok(status: &std::process::ExitStatus, args: &[&str]) -> bool {
-    status.success()
-        || (status.code() == Some(1) && matches!(args.first().copied(), Some("diff" | "grep")))
+    cancel: Option<&'a AtomicBool>,
+) -> Option<Output> {
+    git.stdout(Keep::Head(max_bytes))
+        .stderr(Keep::Nothing)
+        .cancel(cancel)
+        .deadline(Duration::from_secs(5))
+        .output()
+        .ok()
 }
 
 /// When a file walk should stop early.
@@ -434,13 +332,7 @@ mod tests {
     fn indexes_untracked_files_respects_ignores_and_cancels() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        assert!(git_cmd()
-            .arg("init")
-            .arg("-q")
-            .arg(root)
-            .status()
-            .unwrap()
-            .success());
+        assert!(git(root).args(["init", "-q"]).succeeds());
         std::fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
         std::fs::write(root.join("visible.txt"), "context").unwrap();
         std::fs::write(root.join("ignored.txt"), "ignore").unwrap();

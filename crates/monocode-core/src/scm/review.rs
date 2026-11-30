@@ -4,12 +4,7 @@
 use super::*;
 use crate::util::limits::MAX_TEXT_FILE_BYTES;
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{HashMap, HashSet},
-    io::Write,
-    path::Path,
-    process::Stdio,
-};
+use std::{collections::HashMap, path::Path};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -28,7 +23,7 @@ pub fn diff_files(cwd: &Path) -> Result<DiffIndex, String> {
     if remote_workspace::is_remote(cwd) {
         return remote_workspace::command("git_diff_files", json!({"cwd":cwd}));
     }
-    Ok(diff_index_with(&expand_home(cwd), false))
+    Ok(list_changes(&expand_home(cwd)).unwrap_or_default())
 }
 
 /// Revalidate the review's file list without computing every file's line
@@ -38,60 +33,22 @@ pub fn review_index(cwd: &Path, previous: Option<&DiffIndex>) -> Result<DiffInde
         return diff_files(cwd);
     }
     let root = expand_home(cwd);
-    let status = git_run(
-        &root,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--no-renames",
-            "--",
-            ".",
-        ],
-    )
-    .ok_or_else(|| "Could not read Git status".to_string())?;
-    let prefix = git_stdout(&root, &["rev-parse", "--show-prefix"]).unwrap_or_default();
+    let mut index = read_status(&root).ok_or_else(|| "Could not read Git status".to_string())?;
     let previous: HashMap<_, _> = previous
         .into_iter()
         .flat_map(|i| &i.files)
         .map(|f| (f.relative.as_str(), f))
         .collect();
-    let mut files = Vec::new();
-    for record in status.split('\0').filter(|r| !r.is_empty()) {
-        let bytes = record.as_bytes();
-        if bytes.len() < 4 {
-            continue;
+    for file in &mut index.files {
+        if let Some(old) = previous.get(file.relative.as_str()) {
+            file.additions = old.additions;
+            file.deletions = old.deletions;
         }
-        let Some(relative) = record[3..].strip_prefix(&prefix) else {
-            continue;
-        };
-        let untracked = &bytes[..2] == b"??";
-        let (x, y) = (bytes[0], bytes[1]);
-        let old = previous.get(relative);
-        files.push(ChangedFile {
-            path: path_to_js(&root.join(relative)),
-            relative: relative.to_string(),
-            status: if untracked {
-                "untracked"
-            } else if x == b'D' || y == b'D' {
-                "deleted"
-            } else if x == b'A' {
-                "added"
-            } else {
-                "modified"
-            }
-            .into(),
-            additions: old.map_or(0, |f| f.additions),
-            deletions: old.map_or(0, |f| f.deletions),
-            staged: !untracked && x != b' ',
-            unstaged: untracked || y != b' ',
-        });
     }
-    files.sort_by(|a, b| a.relative.cmp(&b.relative));
+    index.files.sort_by(|a, b| a.relative.cmp(&b.relative));
     Ok(DiffIndex {
-        head: git_stdout(&root, &["rev-parse", "HEAD"]),
-        files,
+        head: index.head,
+        files: index.files,
         ..Default::default()
     })
 }
@@ -148,7 +105,9 @@ pub fn file_diff_versions(
         return Ok(versions);
     }
     let root = expand_home(cwd);
-    let listing = git_run(&root, &["ls-files", "--stage", "-z", "--", "."])
+    let listing = git(&root)
+        .args(["ls-files", "--stage", "-z", "--", "."])
+        .text()
         .ok_or_else(|| "Could not read Git index versions".to_string())?;
     let mut index: HashMap<&str, String> = HashMap::new();
     for record in listing.split('\0') {
@@ -217,7 +176,7 @@ pub fn file_diff(cwd: &Path, relative: &str, staged: bool) -> Result<FileDiff, S
     if !git_is_work_tree(&root) {
         return Err("Not a git repository".into());
     }
-    let prefix = git_stdout(&root, &["rev-parse", "--show-prefix"]).unwrap_or_default();
+    let prefix = repo_prefix(&root);
     let index_spec = format!(":{prefix}{relative}");
     let (original, current) = if staged {
         let head_spec = format!("HEAD:{prefix}{relative}");
@@ -229,10 +188,8 @@ pub fn file_diff(cwd: &Path, relative: &str, staged: bool) -> Result<FileDiff, S
         (git_blob(&root, &index_spec), current)
     };
     let status = match (original.is_some(), current.is_some()) {
-        (false, true) if staged => "added",
-        (false, true) => "untracked",
-        (true, false) => "deleted",
-        _ => "modified",
+        (false, true) if !staged => "untracked",
+        (before, after) => change_status(before, after),
     };
     Ok(text_diff(
         path_to_js(&abs),
@@ -253,50 +210,35 @@ pub fn commit_files(cwd: &Path, sha: &str) -> Result<Vec<ChangedFile>, String> {
         return Err("Not a git repository".into());
     }
     let sha = peel_commit(&root, sha)?;
-    let mut files: HashMap<String, FileAcc> = HashMap::new();
-    let mut statuses: HashMap<String, &'static str> = HashMap::new();
-    let tree = |kind: &str| {
-        git_run(
-            &root,
-            &[
-                "diff-tree",
-                "-z",
-                "--no-commit-id",
-                "-r",
-                "--root",
-                "--no-renames",
-                kind,
-                &sha,
-            ],
-        )
-    };
-    if let Some(text) = tree("--numstat") {
-        add_numstat_map(&text, &mut files);
-    }
-    if let Some(names) = tree("--name-status") {
-        add_name_status(&names, &mut statuses);
-    }
-    let mut out = Vec::with_capacity(files.len().max(statuses.len()));
-    let mut seen = HashSet::new();
-    let file = |relative: String, status: &str, additions, deletions| ChangedFile {
-        path: path_to_js(&root.join(&relative)),
-        relative,
-        status: status.to_string(),
-        additions,
-        deletions,
-        staged: false,
-        unstaged: false,
-    };
-    for (relative, acc) in files {
-        seen.insert(relative.clone());
-        let status = statuses.get(&relative).copied().unwrap_or("modified");
-        out.push(file(relative, status, acc.additions, acc.deletions));
-    }
-    for (relative, status) in statuses {
-        if !seen.contains(&relative) {
-            out.push(file(relative, status, 0, 0));
-        }
-    }
+    let text = git(&root)
+        .args([
+            "diff-tree",
+            "-z",
+            "--no-commit-id",
+            "-r",
+            "--root",
+            "--no-renames",
+            "--raw",
+            "--numstat",
+            &sha,
+        ])
+        .text()
+        .unwrap_or_default();
+    let mut out: Vec<ChangedFile> = parse_tree_changes(&text)
+        .into_iter()
+        .map(|change| {
+            let relative = path_to_js(Path::new(&change.path));
+            ChangedFile {
+                path: path_to_js(&root.join(&relative)),
+                relative,
+                status: change.status.into(),
+                additions: change.additions.unwrap_or(0),
+                deletions: change.deletions.unwrap_or(0),
+                staged: false,
+                unstaged: false,
+            }
+        })
+        .collect();
     out.sort_by(|a, b| a.relative.cmp(&b.relative));
     Ok(out)
 }
@@ -315,7 +257,9 @@ pub fn commit_file_diff(cwd: &Path, sha: &str, relative: &str) -> Result<FileDif
         return Err("Not a git repository".into());
     }
     let sha = peel_commit(&root, sha)?;
-    let parent = git_stdout(&root, &["rev-parse", "--verify", &format!("{sha}^")]);
+    let parent = git(&root)
+        .args(["rev-parse", "--verify", &format!("{sha}^")])
+        .value();
     let original = parent
         .and_then(|parent| git_blob(&root, &format!("{parent}:{relative}")))
         .unwrap_or_default();
@@ -353,17 +297,14 @@ pub fn stage_contents(cwd: &Path, relative: &str, contents: &[u8]) -> Result<(),
     }
     let hash = hash_object(&root, &relative, contents)?;
     let mode = index_mode(&root, &relative).unwrap_or_else(|| "100644".into());
-    git_checked(
-        &root,
-        &[
-            "update-index",
-            "--add",
-            "--cacheinfo",
-            &mode,
-            &hash,
-            &relative,
-        ],
-    )
+    run(git(&root).args([
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &mode,
+        &hash,
+        &relative,
+    ]))
 }
 
 fn text_diff(
@@ -395,55 +336,31 @@ fn text_diff(
     }
 }
 fn git_blob(root: &Path, spec: &str) -> Option<Vec<u8>> {
-    git_output(root, &["cat-file", "-p", spec])
+    git(root).args(["cat-file", "-p", spec]).read()
 }
 fn peel_commit(root: &Path, spec: &str) -> Result<String, String> {
     let spec = spec.trim();
     if spec.len() < 4 || spec.len() > 40 || !spec.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Invalid commit".into());
     }
-    git_stdout(
-        root,
-        &["rev-parse", "--verify", &format!("{spec}^{{commit}}")],
-    )
-    .ok_or_else(|| "Unknown commit".into())
+    git(root)
+        .args(["rev-parse", "--verify", &format!("{spec}^{{commit}}")])
+        .value()
+        .ok_or_else(|| "Unknown commit".into())
 }
 fn index_mode(root: &Path, relative: &str) -> Option<String> {
-    let out = git_run(root, &["ls-files", "--stage", "--", relative])?;
+    let out = git(root)
+        .args(["ls-files", "--stage", "--", relative])
+        .text()?;
     let mode = out.lines().next()?.split_whitespace().next()?;
     (mode.len() == 6 && mode.bytes().all(|b| b.is_ascii_digit())).then(|| mode.to_string())
 }
 fn hash_object(root: &Path, relative: &str, contents: &[u8]) -> Result<String, String> {
-    let mut command = git_cmd();
-    command
-        .arg("--no-pager")
-        .arg("-C")
-        .arg(root)
+    let output = git(root)
         .args(["hash-object", "-w", "--path", relative, "--stdin"])
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    crate::process::configure_child(&mut command);
-    let mut child = command.spawn().map_err(|e| e.to_string())?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "hash-object stdin".to_string())?;
-    stdin.write_all(contents).map_err(|e| e.to_string())?;
-    drop(stdin);
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        return Err([stderr.trim(), stdout.trim()]
-            .into_iter()
-            .find(|m| !m.is_empty())
-            .unwrap_or("git hash-object failed")
-            .to_string());
-    }
-    let hash = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        .input(contents)
+        .checked()?;
+    let hash = String::from_utf8_lossy(&output).trim().to_string();
     if hash.len() != 40 && hash.len() != 64 {
         return Err("git hash-object returned an invalid hash".into());
     }

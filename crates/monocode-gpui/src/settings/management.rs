@@ -146,7 +146,7 @@ impl SettingsView {
         let generation = self.management_generation;
         let work = cx
             .background_executor()
-            .spawn(async move { monocode_core::cli::inspect(kind, Some(&draft)) });
+            .spawn(async move { monocode_core::cli::inspect_blocking(kind, Some(&draft)) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {

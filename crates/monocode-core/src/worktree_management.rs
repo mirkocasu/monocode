@@ -6,7 +6,7 @@ pub fn default_root(main: &Path) -> PathBuf {
         main.file_name().unwrap_or_default().to_string_lossy()
     ))
 }
-pub fn status(cwd: &Path, tree: &crate::git::Worktree) -> (bool, Option<bool>, usize) {
+pub fn status_blocking(cwd: &Path, tree: &crate::git::Worktree) -> (bool, Option<bool>, usize) {
     let locked = crate::git::git(cwd, &["worktree", "list", "--porcelain", "-z"])
         .ok()
         .is_some_and(|s| {
@@ -32,7 +32,7 @@ pub fn status(cwd: &Path, tree: &crate::git::Worktree) -> (bool, Option<bool>, u
     .unwrap_or(0);
     (locked, dirty, unpushed)
 }
-pub fn check(cwd: &Path, path: &Path) -> Result<crate::git::Worktree, String> {
+pub fn check_blocking(cwd: &Path, path: &Path) -> Result<crate::git::Worktree, String> {
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let key = crate::util::paths::path_key(&canonical.to_string_lossy());
     let tree = crate::git::snapshot(cwd)?
@@ -51,13 +51,13 @@ pub fn check(cwd: &Path, path: &Path) -> Result<crate::git::Worktree, String> {
     if tree.branch.is_none() {
         return Err("Create a branch for this detached worktree before deleting it.".into());
     }
-    if status(cwd, &tree).0 {
+    if status_blocking(cwd, &tree).0 {
         return Err("This worktree is locked. Unlock it in Git before deleting it.".into());
     }
     Ok(tree)
 }
-pub fn remove(cwd: &Path, path: &Path) -> Result<(), String> {
-    let tree = check(cwd, path)?;
+pub fn remove_blocking(cwd: &Path, path: &Path) -> Result<(), String> {
+    let tree = check_blocking(cwd, path)?;
     crate::provider::discard_worktree(Path::new(&tree.path));
     crate::git::git(cwd, &["worktree", "remove", "--force", "--", &tree.path]).map(|_| ())
 }
@@ -79,15 +79,19 @@ mod tests {
     #[test]
     fn removal_guards_and_branch_retention() {
         let dir = repo();
-        assert!(check(dir.path(), dir.path()).unwrap_err().contains("main"));
+        assert!(check_blocking(dir.path(), dir.path())
+            .unwrap_err()
+            .contains("main"));
         let tree = crate::git::create_named_worktree(dir.path(), "settings-parity").unwrap();
         let path = Path::new(&tree.path);
         std::fs::write(path.join("untracked"), "discard in disposable test").unwrap();
-        assert_eq!(status(dir.path(), &tree).1, Some(true));
+        assert_eq!(status_blocking(dir.path(), &tree).1, Some(true));
         crate::git::git(dir.path(), &["worktree", "lock", "--", &tree.path]).unwrap();
-        assert!(check(dir.path(), path).unwrap_err().contains("locked"));
+        assert!(check_blocking(dir.path(), path)
+            .unwrap_err()
+            .contains("locked"));
         crate::git::git(dir.path(), &["worktree", "unlock", "--", &tree.path]).unwrap();
-        remove(dir.path(), path).unwrap();
+        remove_blocking(dir.path(), path).unwrap();
         assert!(!path.exists());
         assert!(crate::git::git(
             dir.path(),
@@ -111,7 +115,9 @@ mod tests {
             ],
         )
         .unwrap();
-        assert!(remove(dir.path(), &path).unwrap_err().contains("detached"));
+        assert!(remove_blocking(dir.path(), &path)
+            .unwrap_err()
+            .contains("detached"));
         crate::git::git(
             dir.path(),
             &["worktree", "remove", "--force", path.to_str().unwrap()],

@@ -1934,6 +1934,7 @@ fn text_prompt(
     cancel: Arc<AtomicBool>,
 ) -> Result<String, String> {
     let request = Request {
+        owner: None,
         kind,
         binary,
         cwd,

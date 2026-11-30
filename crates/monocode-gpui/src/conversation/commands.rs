@@ -171,6 +171,7 @@ impl Conversation {
                 locked(&store)?.write_rows(session, compact_start, &[compact_row.clone()])?;
                 let binary = provider::resolve(kind).ok_or_else(|| kind.unavailable_hint())?;
                 let request = Request {
+                    owner: None,
                     kind,
                     binary,
                     cwd: cwd.into(),
