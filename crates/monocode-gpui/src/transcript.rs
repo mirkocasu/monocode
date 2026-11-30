@@ -756,6 +756,7 @@ pub(crate) struct TranscriptView {
     pub(crate) file_link_base: Option<String>,
     expanded: HashSet<usize>,
     agent_panels: tasks::AgentPanels,
+    tool_details: tools::ToolDetails,
     /// User messages opened past their four-line clamp, by start.
     expanded_prompts: HashSet<usize>,
     /// Collapsed user messages whose later chunks are hidden, by start.
@@ -2528,6 +2529,7 @@ impl TranscriptView {
             file_link_base: None,
             expanded: HashSet::new(),
             agent_panels: Default::default(),
+            tool_details: Default::default(),
             expanded_prompts: HashSet::new(),
             clamped_prompts: HashSet::new(),
             phases: HashMap::new(),
@@ -5100,8 +5102,9 @@ impl TranscriptView {
                 // until whatever comes next arrives, so the hand-off to the
                 // group header never drops the loader.
                 let tiled = group.is_none() && !call.is_milestone() && call.panel().is_none();
-                let loading =
-                    tiled && (call.state == ToolState::Running || live) && !cx.reduce_motion();
+                let loading = tiled
+                    && (self.running_live(call.as_ref(), message_start) || live)
+                    && !cx.reduce_motion();
                 div()
                     .relative()
                     .w_full()
@@ -5142,7 +5145,7 @@ impl TranscriptView {
                         div()
                             .when(tiled, |d| d.min_w_0().flex_1())
                             .opacity(step_opacity)
-                            .child(self.tool(*call, message_start, tiled, cx)),
+                            .child(self.tool(*call, message_start, None, None, tiled, cx)),
                     )
                     .into_any_element()
             }

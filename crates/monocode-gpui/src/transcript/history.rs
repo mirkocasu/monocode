@@ -343,6 +343,8 @@ impl TranscriptView {
         self.elapsed.retain(|&start, _| start < len);
         self.expanded.retain(|&start| start < len);
         self.phases.retain(|&start, _| start < len);
+        self.agent_panels.retain_sources(len);
+        self.tool_details.retain_sources(len);
         self.phase_layouts.clear();
         self.attachment_images.clear();
         self.visuals.clear();

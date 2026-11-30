@@ -44,31 +44,37 @@ fn search_pill() -> Div {
         .bg(content(0.06))
 }
 
+/// Which tool rows show their steps or error. Opening one draws it at once,
+/// so it is plain state with no motion.
+#[derive(Default)]
+pub(super) struct ToolDetails(std::collections::HashSet<(usize, String)>);
+impl ToolDetails {
+    fn is_open(&self, start: usize, id: &str) -> bool {
+        self.0.contains(&(start, id.to_owned()))
+    }
+    fn toggle(&mut self, start: usize, id: &str) {
+        let key = (start, id.to_owned());
+        if !self.0.remove(&key) {
+            self.0.insert(key);
+        }
+    }
+    /// Forgets rows from source row `len` on.
+    pub(super) fn retain_sources(&mut self, len: usize) {
+        self.0.retain(|(start, _)| *start < len);
+    }
+}
+
 impl TranscriptView {
-    /// `tiled`: the row leads with its own tile, so the line drops the
-    /// inline logo a Monocode tool would otherwise carry.
+    /// A tool still runs only while its turn streams: a row that an app
+    /// quit mid-turn left Running must not animate.
+    pub(super) fn running_live(&self, tool: &ToolCall, start: usize) -> bool {
+        tool.state == ToolState::Running && self.streaming && start >= self.live_start
+    }
+
+    /// `scope` and `width` place a step inside an agent panel. `tiled`: the
+    /// row leads with its own tile, so the line drops the inline logo a
+    /// Monocode tool would otherwise carry.
     pub(super) fn tool(
-        &mut self,
-        tool: ToolCall,
-        start: usize,
-        tiled: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        self.tool_line(tool, start, None, None, tiled, cx)
-    }
-
-    pub(super) fn tool_in(
-        &mut self,
-        tool: ToolCall,
-        start: usize,
-        scope: Option<&str>,
-        width: Option<gpui::Pixels>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        self.tool_line(tool, start, scope, width, false, cx)
-    }
-
-    fn tool_line(
         &mut self,
         tool: ToolCall,
         start: usize,
@@ -82,7 +88,7 @@ impl TranscriptView {
         }
         let identity = scope.map_or_else(|| start.to_string(), |scope| format!("{start}:{scope}"));
         if tool.is_milestone() {
-            let running = tool.state == ToolState::Running;
+            let running = self.running_live(&tool, start);
             let failed = tool.state == ToolState::Failed;
             let label = tool.summary().0;
             return div()
@@ -169,8 +175,7 @@ impl TranscriptView {
             ToolState::Cancelled => "Cancelled",
         };
         // Chained commands and failures share one disclosure: steps, then error.
-        let error_key = format!("tool-detail:{start}:{}", tool.id);
-        let error_open = self.agent_panels.part_open(&error_key, false);
+        let error_open = self.tool_details.is_open(start, &tool.id);
         let has_error = failed && !tool.output.trim().is_empty();
         let has_detail = has_error || chain;
         let chips = if chain {
@@ -425,7 +430,7 @@ impl TranscriptView {
                 d.child(icon("close", 14.).text_color(rgb(0xff6467)).flex_shrink_0())
             })
             .when(has_detail, |d| {
-                let toggle_key = error_key.clone();
+                let id = tool.id.clone();
                 d.cursor_pointer()
                     .child(
                         div()
@@ -455,7 +460,8 @@ impl TranscriptView {
                             ),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_agent_part(toggle_key.clone(), !error_open, start, cx);
+                        this.tool_details.toggle(start, &id);
+                        this.resize_source_rows(start, cx);
                     }))
             });
         div()
@@ -643,6 +649,99 @@ mod tests {
         visual.run_until_parked();
         let steps = visual.debug_bounds("tool-steps-1").expect("expanded steps");
         assert!(steps.size.height >= px(100.));
+    }
+
+    #[gpui::test]
+    fn opening_tool_details_starts_no_panel_motion(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| TranscriptView::new())
+            })
+            .unwrap()
+        });
+        window.update(cx, |view, _, cx| {
+            let mut call = ToolCall::new("chain", "Bash");
+            call.input = serde_json::json!({
+                "command": "cd /repo && git status --short && cat package.json && sed -n '1,260p' scripts/build-native.mjs",
+            })
+            .to_string();
+            call.state = ToolState::Completed;
+            view.patch(0, vec![
+                Row { role: "user".into(), text: "Check the build".into(), first: true, sent_at: None },
+                Row { role: "tool".into(), text: serde_json::to_string(&call).unwrap(), first: true, sent_at: None },
+                Row { role: "assistant".into(), text: "Done".into(), first: true, sent_at: None },
+            ], cx);
+            view.work_folds.insert(1, true);
+            view.phases.insert(1, true);
+            view.rebuild(0, cx);
+        }).unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        let row = visual.debug_bounds("tool-1").expect("chain row");
+        visual.update(|_, cx| cx.set_reduce_motion(false));
+        visual.simulate_click(
+            point(row.right() - px(8.), row.center().y),
+            Default::default(),
+        );
+        window
+            .update(visual, |view, _, _| {
+                assert!(view.tool_details.is_open(1, "chain"));
+                assert!(!view.agent_panels.animating());
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("tool-steps-1").is_some());
+        window
+            .update(visual, |view, _, cx| {
+                view.replace_history(Vec::new(), cx);
+                assert!(!view.tool_details.is_open(1, "chain"));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_running_tool_left_by_an_interrupted_turn_is_not_live(cx: &mut TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| TranscriptView::new())
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |view, _, cx| {
+                let mut call = ToolCall::new("run", "Bash");
+                call.input = r#"{"command":"npm run build"}"#.into();
+                call.state = ToolState::Running;
+                let row = |role: &str, text: String| Row {
+                    role: role.into(),
+                    text,
+                    first: true,
+                    sent_at: None,
+                };
+                view.patch(
+                    0,
+                    vec![
+                        row("user", "Build".into()),
+                        row("tool", serde_json::to_string(&call).unwrap()),
+                    ],
+                    cx,
+                );
+                assert!(!view.running_live(&call, 1));
+                view.streaming(true, cx);
+                assert!(!view.running_live(&call, 1));
+                view.patch(
+                    2,
+                    vec![
+                        row("user", "Again".into()),
+                        row("tool", serde_json::to_string(&call).unwrap()),
+                    ],
+                    cx,
+                );
+                assert!(view.running_live(&call, 3));
+                assert!(!view.running_live(&call, 1));
+            })
+            .unwrap();
     }
 
     #[gpui::test]
