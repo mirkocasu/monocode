@@ -1222,7 +1222,7 @@ fn mono_badge_ticker_tracks_work_at_the_top_of_the_turn(cx: &mut TestAppContext)
                     id: "work".into(),
                     name: name.into(),
                     input: input.into(),
-                    output: String::new(),
+                    output: Default::default(),
                     state: ToolState::Running,
                     panel: None,
                     display: None,
@@ -1580,8 +1580,9 @@ fn a_notification_continuing_a_turn_does_not_move_the_chat(cx: &mut TestAppConte
     tool.input = serde_json::json!({
         "cmd": "'/Applications/Monocode Native.app/Contents/MacOS/monocode-gpui' app sessions.start --json '{}'"
     }).to_string();
-    tool.output =
-        serde_json::json!({"ok": true, "result": {"sessionId": 776, "accepted": true}}).to_string();
+    tool.output = serde_json::json!({"ok": true, "result": {"sessionId": 776, "accepted": true}})
+        .to_string()
+        .into();
     tool.state = ToolState::Completed;
     window
         .update(cx, |view, _, cx| {
@@ -2080,9 +2081,9 @@ fn tool(ix: usize, done: bool) -> Row {
             name: "Bash".into(),
             input: format!(r#"{{"command":"rg pattern-{ix} src"}}"#),
             output: if done {
-                "match\n".repeat(6)
+                "match\n".repeat(6).into()
             } else {
-                String::new()
+                Default::default()
             },
             state: if done {
                 ToolState::Completed

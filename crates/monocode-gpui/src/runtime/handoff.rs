@@ -23,12 +23,7 @@ pub(super) fn prepare(
     let has_edits = rows.iter().filter(|row| row.role == "tool").any(|row| {
         serde_json::from_str::<monocode_core::tool::ToolCall>(&row.text)
             .ok()
-            .is_some_and(|tool| {
-                matches!(
-                    tool.summary().0.as_str(),
-                    "Edit" | "Write" | "MultiEdit" | "NotebookEdit"
-                )
-            })
+            .is_some_and(|tool| tool.summary().0.is_edit())
     });
     if !source.skip_outgoing_recap
         && source.provider_id.is_some()

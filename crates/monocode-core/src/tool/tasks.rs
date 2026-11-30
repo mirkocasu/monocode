@@ -1,5 +1,5 @@
 //! Structured task and delegated-run presentation. Never infer work from prose.
-use super::{ToolCall, ToolState};
+use super::{keep_tail, ToolAction, ToolCall, ToolState};
 use crate::util::json::as_text;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -9,6 +9,25 @@ use serde_json::Value;
 pub enum Panel {
     Tasks(TaskList),
     Agent(AgentRun),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelKind {
+    Tasks,
+    Agent,
+}
+impl Panel {
+    pub fn kind(&self) -> PanelKind {
+        match self {
+            Self::Tasks(_) => PanelKind::Tasks,
+            Self::Agent(_) => PanelKind::Agent,
+        }
+    }
+    pub(super) fn summary(&self) -> (ToolAction, String) {
+        match self {
+            Self::Tasks(list) => (ToolAction::Tasks, list.progress()),
+            Self::Agent(run) => (ToolAction::Agent, run.title().into()),
+        }
+    }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskList {
@@ -151,12 +170,12 @@ impl AgentStep {
         let text = format!("{action} {target}").trim().to_owned();
         let tool_kind = as_text(&display["kind"])
             .filter(|kind| kind != "other")
-            .or_else(|| matches!(call.panel(), Some(Panel::Agent(_))).then(|| "agent".into()))
+            .or_else(|| (call.panel_kind() == Some(PanelKind::Agent)).then(|| "agent".into()))
             .unwrap_or_else(|| call.name.clone());
         let detail = if call.output.is_empty() {
             desktop_detail(&display)
         } else {
-            call.output.clone()
+            call.output.to_string()
         };
         let detail_omitted = detail.is_empty() && display["detailOmitted"] == true;
         Self {
@@ -191,18 +210,16 @@ impl AgentStep {
         }
         let name = as_text(&display["nativeName"])
             .or_else(|| {
-                self.tool_kind
-                    .as_deref()
-                    .map(|kind| match kind.to_lowercase().as_str() {
-                        "read" => "Read".into(),
-                        "write" => "Write".into(),
-                        "edit" => "Edit".into(),
-                        "search" => "Grep".into(),
-                        "execute" | "shell" | "bash" => "Bash".into(),
-                        "agent" => "Agent".into(),
-                        "task" => "Task".into(),
-                        _ => kind.to_owned(),
-                    })
+                self.tool_kind.as_deref().map(|kind| {
+                    let lower = kind.to_lowercase();
+                    super::native_name(&lower)
+                        .or(match lower.as_str() {
+                            "agent" => Some("Agent"),
+                            "task" => Some("Task"),
+                            _ => None,
+                        })
+                        .map_or_else(|| kind.to_owned(), str::to_owned)
+                })
             })
             .unwrap_or_else(|| self.text.clone());
         let input = display["nativeInput"]
@@ -228,7 +245,8 @@ impl AgentStep {
             desktop_detail(&display)
         } else {
             self.detail.clone()
-        };
+        }
+        .into();
         display["detailOmitted"] = Value::Bool(self.detail_omitted && call.output.is_empty());
         call.state = self.state.clone().unwrap_or(ToolState::Completed);
         call.panel = display
@@ -241,6 +259,15 @@ impl AgentStep {
             }
         }
         call
+    }
+}
+impl AgentStep {
+    const LIMIT: usize = 16 * 1024;
+    /// Bound child text and detail without claiming the retained window is the whole run.
+    pub fn bound(&mut self) {
+        const OMITTED: &str = "… earlier content omitted …\n";
+        keep_tail(&mut self.text, Self::LIMIT, Self::LIMIT, OMITTED);
+        keep_tail(&mut self.detail, Self::LIMIT, Self::LIMIT, OMITTED);
     }
 }
 impl AgentRun {
@@ -345,9 +372,7 @@ impl AgentRun {
             .or_else(|| Some(id.into()))
     }
     pub fn upsert(&mut self, mut step: AgentStep) {
-        // Bound child detail without claiming the retained window is the whole run.
-        bound(&mut step.text, 16 * 1024);
-        bound(&mut step.detail, 16 * 1024);
+        step.bound();
         if let Some(old) = self.steps.iter_mut().find(|old| old.id == step.id) {
             // A replayed start/progress event must not erase a finished result.
             if step.state == Some(ToolState::Running)
@@ -435,15 +460,6 @@ fn desktop_model_name(id: &str) -> Option<&'static str> {
         _ => return None,
     })
 }
-pub fn bound(text: &mut String, limit: usize) {
-    if text.len() > limit {
-        let mut at = text.len() - limit;
-        while !text.is_char_boundary(at) {
-            at += 1;
-        }
-        *text = format!("… earlier content omitted …\n{}", &text[at..]);
-    }
-}
 /// Codex reports task names as paths in both collaboration item formats.
 /// Match the retained Tauri adapter's leaf formatting and "subagent" suffix.
 fn agent_path_name(input: &Value) -> Option<String> {
@@ -477,7 +493,7 @@ fn agent_prefix_end(title: &str) -> Option<usize> {
 }
 
 /// Match the React transcript's delegated-tool recognition, including old rows.
-fn is_agent_tool(kind: Option<&str>, title: &str) -> bool {
+pub(crate) fn is_agent_tool(kind: Option<&str>, title: &str) -> bool {
     match kind.unwrap_or("").trim().to_lowercase().as_str() {
         "agent" | "task" | "subagent" => true,
         "" | "other" => agent_prefix_end(title.trim()).is_some(),
@@ -542,18 +558,49 @@ impl ToolCall {
             .filter(|report| !report.is_empty())
     }
     pub fn panel(&self) -> Option<Panel> {
+        self.panel.clone().or_else(|| self.derived_panel())
+    }
+    /// Which panel `panel()` would return, without copying a stored run.
+    pub fn panel_kind(&self) -> Option<PanelKind> {
         if let Some(panel) = &self.panel {
-            return Some(panel.clone());
+            return Some(panel.kind());
         }
+        if self.is_task_tool() {
+            let input: Value = serde_json::from_str(&self.input).unwrap_or_default();
+            return TaskList::from_value(&input).map(|_| PanelKind::Tasks);
+        }
+        let parsed;
+        let display = match &self.display {
+            Some(display) => display,
+            None if self.input.contains("__desktop") => {
+                parsed = serde_json::from_str::<Value>(&self.input).unwrap_or_default();
+                &parsed["__desktop"]
+            }
+            None => &Value::Null,
+        };
+        self.agent_title(display).map(|_| PanelKind::Agent)
+    }
+    pub(super) fn derived_panel(&self) -> Option<Panel> {
         let input: Value = serde_json::from_str(&self.input).unwrap_or_default();
-        let name = self.name.to_lowercase().replace([' ', '-', '_'], "");
-        if ["todowrite", "writetodos", "updatetodos", "updateplan"]
-            .iter()
-            .any(|suffix| name == *suffix || name.ends_with(&format!(":{suffix}")))
-        {
+        if self.is_task_tool() {
             return TaskList::from_value(&input).map(Panel::Tasks);
         }
         let display = self.display.as_ref().unwrap_or(&input["__desktop"]);
+        let title = self.agent_title(display)?;
+        let mut run = AgentRun::from_input(&input);
+        if run.name.is_none() && run.brief.is_empty() {
+            run.brief = title.into();
+        }
+        Some(Panel::Agent(run))
+    }
+    fn is_task_tool(&self) -> bool {
+        let name = self.name.to_lowercase().replace([' ', '-', '_'], "");
+        ["todowrite", "writetodos", "updatetodos", "updateplan"]
+            .iter()
+            .any(|suffix| name == *suffix || name.ends_with(&format!(":{suffix}")))
+    }
+    /// The title of a delegated run, when `display` describes this call as one.
+    fn agent_title<'a>(&'a self, display: &'a Value) -> Option<&'a str> {
         let title = display["title"].as_str().unwrap_or(&self.name);
         let kind = display["kind"].as_str();
         let native_agent = matches!(
@@ -563,14 +610,7 @@ impl ToolCall {
             self.name.trim().to_lowercase().as_str(),
             "agent" | "task" | "subagent"
         );
-        if is_agent_tool(kind, title) || native_agent {
-            let mut run = AgentRun::from_input(&input);
-            if run.name.is_none() && run.brief.is_empty() {
-                run.brief = title.into();
-            }
-            return Some(Panel::Agent(run));
-        }
-        None
+        (is_agent_tool(kind, title) || native_agent).then_some(title)
     }
     pub fn refresh_agent_input(&mut self) {
         if let Ok(value) = serde_json::from_str::<Value>(&self.input) {
@@ -593,7 +633,7 @@ impl ToolCall {
     }
     pub fn agent_mut(&mut self) -> Option<&mut AgentRun> {
         if self.panel.is_none() {
-            self.panel = self.panel();
+            self.panel = self.derived_panel();
         }
         match self.panel.as_mut() {
             Some(Panel::Agent(run)) => Some(run),
@@ -602,168 +642,10 @@ impl ToolCall {
     }
 }
 
-/// Adapt desktop metadata and recognize legacy delegated-tool captions.
-pub fn from_desktop(block: &Value) -> Option<Panel> {
-    if block["role"] == "tasks" {
-        return TaskList::from_value(&block["taskList"]).map(Panel::Tasks);
-    }
-    let agent = &block["agentRun"];
-    let title = as_text(&block["text"])
-        .or_else(|| as_text(&block["tool"]["title"]))
-        .unwrap_or_default();
-    if !agent.is_object() && !is_agent_tool(block["tool"]["kind"].as_str(), &title) {
-        return None;
-    }
-    let mut name = agent.get("name").and_then(as_text);
-    if name
-        .as_deref()
-        .is_none_or(|name| name.eq_ignore_ascii_case("Subagent"))
-    {
-        // Older native builds saved a placeholder but retained the Codex item.
-        // Recover its title on read without rewriting the stored transcript.
-        if let Some(input) = block["tool"]["nativeInput"]
-            .as_str()
-            .and_then(|input| serde_json::from_str::<Value>(input).ok())
-            .filter(|input| {
-                matches!(
-                    input["type"].as_str(),
-                    Some("collabAgentToolCall" | "subAgentActivity")
-                )
-            })
-        {
-            name = AgentRun::from_input(&input).name.or(name);
-        }
-    }
-    let brief = agent
-        .get("nativeBrief")
-        .and_then(as_text)
-        .unwrap_or_else(|| if name.is_none() { title } else { String::new() });
-    let mut run = AgentRun {
-        ids: agent
-            .get("nativeIds")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(as_text)
-            .collect(),
-        name,
-        model: agent.get("model").and_then(as_text),
-        agent_type: agent.get("agentType").and_then(as_text),
-        brief,
-        ..AgentRun::default()
-    };
-    for step in agent
-        .get("steps")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let Some(id) = as_text(&step["id"]) else {
-            continue;
-        };
-        let mut display = step
-            .get("nativePresentation")
-            .filter(|value| value.is_object())
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!({}));
-        for key in [
-            "nativeName",
-            "nativeInput",
-            "rawInput",
-            "raw_input",
-            "input",
-            "locations",
-            "location",
-        ] {
-            if let Some(value) = step.get(key) {
-                display[key] = value.clone();
-            }
-        }
-        let detail = desktop_detail(step);
-        let detail_omitted = detail.is_empty() && step["detailOmitted"] == true;
-        // Source history already contains the full payload. Do not truncate a
-        // stored result while projecting it into the native transcript.
-        run.steps.push(AgentStep {
-            id,
-            kind: as_text(&step["kind"]).unwrap_or_else(|| "tool".into()),
-            text: as_text(&step["text"]).unwrap_or_default(),
-            state: step["status"].as_str().map(|status| match status {
-                "completed" | "success" => ToolState::Completed,
-                "failed" | "error" => ToolState::Failed,
-                "cancelled" | "canceled" | "aborted" => ToolState::Cancelled,
-                _ => ToolState::Running,
-            }),
-            detail,
-            tool_kind: as_text(&step["toolKind"]).or_else(|| as_text(&display["kind"])),
-            preview: step
-                .get("preview")
-                .filter(|value| value.is_object())
-                .or_else(|| display.get("preview").filter(|value| value.is_object()))
-                .cloned(),
-            detail_omitted,
-            display: display
-                .as_object()
-                .is_some_and(|fields| !fields.is_empty())
-                .then_some(display),
-        });
-    }
-    Some(Panel::Agent(run))
-}
-
-pub fn desktop_agent(run: &AgentRun) -> Value {
-    serde_json::json!({
-        "name":run.name.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or_else(|| if run.brief.is_empty() { "Subagent" } else { &run.brief }),
-        "model":run.model, "agentType":run.agent_type, "nativeIds":run.ids, "nativeBrief":run.brief,
-        "steps":run.steps.iter().map(|step| {
-            let mut value = serde_json::json!({
-                "id":step.id,"kind":step.kind,"text":step.text,"detail":step.detail,
-                "status":step.state.as_ref().map(|state| match state { ToolState::Running=>"in_progress", ToolState::Completed=>"completed", ToolState::Failed=>"failed", ToolState::Cancelled=>"cancelled" })
-            });
-            if let Some(kind) = &step.tool_kind { value["toolKind"] = Value::String(kind.clone()); }
-            if let Some(preview) = &step.preview { value["preview"] = preview.clone(); }
-            value["detailOmitted"] = Value::Bool(step.detail_omitted);
-            if let Some(display) = &step.display { value["nativePresentation"] = display.clone(); }
-            value
-        }).collect::<Vec<_>>()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-    #[test]
-    fn codex_saved_placeholders_recover_path_titles_without_losing_steps() {
-        let mut block = json!({
-            "role":"tool", "text":"collabAgentToolCall",
-            "tool":{"kind":"agent", "nativeInput":json!({
-                "type":"collabAgentToolCall", "agentPath":"/root/explore-auth"
-            }).to_string()},
-            "agentRun":{"name":"Subagent", "model":"child-model", "steps":[{
-                "id":"read", "kind":"tool", "text":"Read source.rs", "status":"completed"
-            }]}
-        });
-        let original = block.clone();
-        let Some(Panel::Agent(run)) = from_desktop(&block) else {
-            panic!()
-        };
-        assert_eq!(run.display_name(), "Explore Auth subagent");
-        assert_eq!(run.model.as_deref(), Some("child-model"));
-        assert_eq!(run.steps.len(), 1);
-        assert_eq!(block, original);
-
-        block["agentRun"]["name"] = json!("Correctness review");
-        let Some(Panel::Agent(run)) = from_desktop(&block) else {
-            panic!()
-        };
-        assert_eq!(run.display_name(), "Correctness review");
-        block["agentRun"]["name"] = json!("Subagent");
-        block["tool"]["nativeInput"] = json!("invalid input");
-        let Some(Panel::Agent(run)) = from_desktop(&block) else {
-            panic!()
-        };
-        assert_eq!(run.display_name(), "Subagent");
-    }
     #[test]
     fn agent_input_names_keep_explicit_names_and_prompt_fallbacks() {
         for (input, expected) in [

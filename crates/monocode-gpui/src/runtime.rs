@@ -982,9 +982,14 @@ fn run_turn_using(
                 tool.output = if cancelled {
                     "Cancelled".into()
                 } else {
-                    result.as_ref().err().cloned().unwrap_or_else(|| {
-                        "No completion result was received before the turn ended.".into()
-                    })
+                    result
+                        .as_ref()
+                        .err()
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            "No completion result was received before the turn ended.".into()
+                        })
+                        .into()
                 };
             }
             row.text = serde_json::to_string(&tool).unwrap();
@@ -1106,10 +1111,7 @@ pub(crate) fn edited_paths(rows: &[Row]) -> Vec<String> {
             continue;
         }
         let shown = tool.presentation();
-        if matches!(
-            shown.action.as_str(),
-            "Edit" | "Write" | "MultiEdit" | "NotebookEdit"
-        ) {
+        if shown.action.is_edit() {
             let input = serde_json::from_str::<serde_json::Value>(&tool.input).unwrap_or_default();
             let many = input["paths"]
                 .as_array()
@@ -1201,5 +1203,20 @@ mod edited_paths_tests {
             ),
         ];
         assert_eq!(edited_paths(&rows), ["/repo/a.rs", "relative.rs"]);
+    }
+
+    #[test]
+    fn claude_notebook_edits_count_as_edited_files() {
+        let mut tool = ToolCall::new("tool", "NotebookEdit");
+        tool.state = ToolState::Completed;
+        tool.input =
+            json!({"notebook_path":"/repo/analysis.ipynb", "new_source":"x = 1"}).to_string();
+        let rows = [Row {
+            role: "tool".into(),
+            text: serde_json::to_string(&tool).unwrap(),
+            first: true,
+            sent_at: None,
+        }];
+        assert_eq!(edited_paths(&rows), ["/repo/analysis.ipynb"]);
     }
 }

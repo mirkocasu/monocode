@@ -1,8 +1,12 @@
 //! Lossless desktop block adaptation. Unknown fields and non-displayed blocks
 //! stay in the source document when native rows are appended or edited.
 use crate::{
-    tool::{tasks, ToolCall, ToolState},
+    tool::{
+        tasks::{self, AgentRun, AgentStep, Panel, PanelKind, TaskList},
+        ToolCall, ToolOutput, ToolState,
+    },
     transcript::{Row, Transcript},
+    util::json::as_text,
 };
 use serde_json::{json, Value};
 
@@ -76,8 +80,7 @@ fn tool(block: &Value) -> ToolCall {
             }
             input.to_string()
         });
-    let output = tasks::desktop_detail(meta);
-    ToolCall {
+    let mut call = ToolCall {
         id: block["taskList"]["nativeCallId"]
             .as_str()
             .or(meta["callId"].as_str())
@@ -86,29 +89,149 @@ fn tool(block: &Value) -> ToolCall {
             .into(),
         name: meta["nativeName"]
             .as_str()
-            .unwrap_or_else(|| match meta["kind"].as_str().unwrap_or("") {
-                "read" => "Read",
-                "write" => "Write",
-                "edit" => "Edit",
-                "search" => "Grep",
-                "execute" | "shell" | "bash" => "Bash",
-                _ => meta["title"]
-                    .as_str()
-                    .or(block["text"].as_str())
-                    .unwrap_or("Tool"),
-            })
+            .or_else(|| crate::tool::native_name(meta["kind"].as_str().unwrap_or("")))
+            .or(meta["title"].as_str())
+            .or(block["text"].as_str())
+            .unwrap_or("Tool")
             .into(),
         input,
-        output,
-        panel: tasks::from_desktop(block),
+        output: ToolOutput::default(),
+        panel: panel(block),
         display: presentation.is_object().then_some(presentation),
-        state: match meta["status"].as_str() {
-            Some("failed" | "error") => ToolState::Failed,
-            Some("cancelled" | "canceled" | "aborted") => ToolState::Cancelled,
-            Some("in_progress" | "running" | "pending") => ToolState::Running,
-            _ => ToolState::Completed,
-        },
+        state: meta["status"]
+            .as_str()
+            .and_then(ToolState::from_status)
+            .unwrap_or(ToolState::Completed),
+    };
+    let detail = tasks::desktop_detail(meta);
+    // Display output is bounded; the source block retains its complete payload.
+    call.output = if call.panel_kind() == Some(PanelKind::Agent) {
+        ToolOutput::whole(detail)
+    } else {
+        detail.into()
+    };
+    call
+}
+/// Adapt desktop metadata and recognize legacy delegated-tool captions.
+fn panel(block: &Value) -> Option<Panel> {
+    if block["role"] == "tasks" {
+        return TaskList::from_value(&block["taskList"]).map(Panel::Tasks);
     }
+    let agent = &block["agentRun"];
+    let title = as_text(&block["text"])
+        .or_else(|| as_text(&block["tool"]["title"]))
+        .unwrap_or_default();
+    if !agent.is_object() && !tasks::is_agent_tool(block["tool"]["kind"].as_str(), &title) {
+        return None;
+    }
+    let mut name = agent.get("name").and_then(as_text);
+    if name
+        .as_deref()
+        .is_none_or(|name| name.eq_ignore_ascii_case("Subagent"))
+    {
+        // Older native builds saved a placeholder but retained the Codex item.
+        // Recover its title on read without rewriting the stored transcript.
+        if let Some(input) = block["tool"]["nativeInput"]
+            .as_str()
+            .and_then(|input| serde_json::from_str::<Value>(input).ok())
+            .filter(|input| {
+                matches!(
+                    input["type"].as_str(),
+                    Some("collabAgentToolCall" | "subAgentActivity")
+                )
+            })
+        {
+            name = AgentRun::from_input(&input).name.or(name);
+        }
+    }
+    let brief = agent
+        .get("nativeBrief")
+        .and_then(as_text)
+        .unwrap_or_else(|| if name.is_none() { title } else { String::new() });
+    let mut run = AgentRun {
+        ids: agent
+            .get("nativeIds")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(as_text)
+            .collect(),
+        name,
+        model: agent.get("model").and_then(as_text),
+        agent_type: agent.get("agentType").and_then(as_text),
+        brief,
+        ..AgentRun::default()
+    };
+    for step in agent
+        .get("steps")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(id) = as_text(&step["id"]) else {
+            continue;
+        };
+        let mut display = step
+            .get("nativePresentation")
+            .filter(|value| value.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        for key in [
+            "nativeName",
+            "nativeInput",
+            "rawInput",
+            "raw_input",
+            "input",
+            "locations",
+            "location",
+        ] {
+            if let Some(value) = step.get(key) {
+                display[key] = value.clone();
+            }
+        }
+        let detail = tasks::desktop_detail(step);
+        let detail_omitted = detail.is_empty() && step["detailOmitted"] == true;
+        // Source history already contains the full payload. Do not truncate a
+        // stored result while projecting it into the native transcript.
+        run.steps.push(AgentStep {
+            id,
+            kind: as_text(&step["kind"]).unwrap_or_else(|| "tool".into()),
+            text: as_text(&step["text"]).unwrap_or_default(),
+            state: step["status"]
+                .as_str()
+                .map(|status| ToolState::from_status(status).unwrap_or(ToolState::Running)),
+            detail,
+            tool_kind: as_text(&step["toolKind"]).or_else(|| as_text(&display["kind"])),
+            preview: step
+                .get("preview")
+                .filter(|value| value.is_object())
+                .or_else(|| display.get("preview").filter(|value| value.is_object()))
+                .cloned(),
+            detail_omitted,
+            display: display
+                .as_object()
+                .is_some_and(|fields| !fields.is_empty())
+                .then_some(display),
+        });
+    }
+    Some(Panel::Agent(run))
+}
+fn desktop_agent(run: &AgentRun) -> Value {
+    json!({
+        "name":run.name.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or_else(|| if run.brief.is_empty() { "Subagent" } else { &run.brief }),
+        "model":run.model, "agentType":run.agent_type, "nativeIds":run.ids, "nativeBrief":run.brief,
+        "steps":run.steps.iter().map(|step| {
+            let mut value = json!({
+                "id":step.id,"kind":step.kind,"text":step.text,"detail":step.detail,
+                "status":step.state.as_ref().map(ToolState::status)
+            });
+            if let Some(kind) = &step.tool_kind { value["toolKind"] = Value::String(kind.clone()); }
+            if let Some(preview) = &step.preview { value["preview"] = preview.clone(); }
+            value["detailOmitted"] = Value::Bool(step.detail_omitted);
+            if let Some(display) = &step.display { value["nativePresentation"] = display.clone(); }
+            value
+        }).collect::<Vec<_>>()
+    })
 }
 fn project_content(block: &Value) -> Result<Vec<Row>, String> {
     if block["draft"] == true || (block["internal"] == true && block["role"] != "user") {
@@ -139,14 +262,11 @@ fn project_content(block: &Value) -> Result<Vec<Row>, String> {
         };
         t.begin("interjection");
         t.append(&super::encode(&note)?);
-    } else if role == "tool" || (role == "tasks" && tasks::from_desktop(block).is_some()) {
+    } else if role == "tool" || (role == "tasks" && panel(block).is_some()) {
         let mut call = tool(block);
         if role == "tasks" {
             call.name = "update_plan".into();
             call.input = block["taskList"].to_string();
-        }
-        if !matches!(call.panel(), Some(tasks::Panel::Agent(_))) {
-            call.bound_output();
         }
         t.begin("tool");
         t.rows[0].text = super::encode(&call)?;
@@ -272,7 +392,7 @@ fn update(old: Option<&Value>, rows: &[Row]) -> Result<Value, String> {
     } else if role == "tool" {
         let call: ToolCall = super::parse(&text)?;
         let previous = old.map(tool);
-        if let Some(tasks::Panel::Tasks(list)) = call.panel() {
+        if let Some(Panel::Tasks(list)) = call.panel() {
             block["role"] = json!("tasks");
             block["text"] = json!(list
                 .items
@@ -322,8 +442,8 @@ fn update(old: Option<&Value>, rows: &[Row]) -> Result<Value, String> {
             return Ok(block);
         }
         block["role"] = json!("tool");
-        if let Some(tasks::Panel::Agent(run)) = call.panel() {
-            let updated = tasks::desktop_agent(&run);
+        if let Some(Panel::Agent(run)) = call.panel() {
+            let updated = desktop_agent(&run);
             if !block["agentRun"].is_object() {
                 block["agentRun"] = json!({});
             }
@@ -395,19 +515,13 @@ fn update(old: Option<&Value>, rows: &[Row]) -> Result<Value, String> {
             }
         }
         if previous.as_ref().is_none_or(|p| {
-            let mut p = p.clone();
-            p.bound_output();
-            p.output != call.output
+            let shown: ToolOutput = p.output.as_str().into();
+            shown != call.output
         }) {
             block["tool"]["detail"] = json!(call.output);
         }
         if previous.as_ref().is_none_or(|p| p.state != call.state) {
-            block["tool"]["status"] = json!(match call.state {
-                ToolState::Running => "in_progress",
-                ToolState::Completed => "completed",
-                ToolState::Failed => "error",
-                ToolState::Cancelled => "cancelled",
-            });
+            block["tool"]["status"] = json!(call.state.status());
         }
     } else {
         // Plans and task lists keep their desktop role and associated metadata.
@@ -557,7 +671,6 @@ mod notice_tests {
 #[cfg(test)]
 mod panel_tests {
     use super::*;
-    use crate::tool::tasks::{AgentRun, AgentStep, Panel, TaskList};
     #[test]
     fn native_visuals_survive_chunking_storage_and_later_messages() {
         let document = crate::visual::VisualDocument {
@@ -657,6 +770,84 @@ mod panel_tests {
 }
 
 #[cfg(test)]
+mod agent_tests {
+    use super::*;
+    #[test]
+    fn codex_saved_placeholders_recover_path_titles_without_losing_steps() {
+        let mut block = json!({
+            "role":"tool", "text":"collabAgentToolCall",
+            "tool":{"kind":"agent", "nativeInput":json!({
+                "type":"collabAgentToolCall", "agentPath":"/root/explore-auth"
+            }).to_string()},
+            "agentRun":{"name":"Subagent", "model":"child-model", "steps":[{
+                "id":"read", "kind":"tool", "text":"Read source.rs", "status":"completed"
+            }]}
+        });
+        let original = block.clone();
+        let Some(Panel::Agent(run)) = panel(&block) else {
+            panic!()
+        };
+        assert_eq!(run.display_name(), "Explore Auth subagent");
+        assert_eq!(run.model.as_deref(), Some("child-model"));
+        assert_eq!(run.steps.len(), 1);
+        assert_eq!(block, original);
+
+        block["agentRun"]["name"] = json!("Correctness review");
+        let Some(Panel::Agent(run)) = panel(&block) else {
+            panic!()
+        };
+        assert_eq!(run.display_name(), "Correctness review");
+        block["agentRun"]["name"] = json!("Subagent");
+        block["tool"]["nativeInput"] = json!("invalid input");
+        let Some(Panel::Agent(run)) = panel(&block) else {
+            panic!()
+        };
+        assert_eq!(run.display_name(), "Subagent");
+    }
+    #[test]
+    fn saved_runs_keep_their_path_titles_and_steps() {
+        let mut run = AgentRun::from_input(&json!({"agentPath":"/root/explore-auth"}));
+        run.upsert(AgentStep {
+            id: "read".into(),
+            kind: "tool".into(),
+            text: "Read source.rs".into(),
+            state: Some(ToolState::Completed),
+            ..AgentStep::default()
+        });
+        let restored = panel(&json!({"role":"tool", "agentRun":desktop_agent(&run)})).unwrap();
+        assert_eq!(restored, Panel::Agent(run));
+    }
+    #[test]
+    fn failed_tools_and_steps_save_the_status_they_read_back() {
+        let mut call = ToolCall::new("call", "Agent");
+        call.input = json!({"description":"Review"}).to_string();
+        call.state = ToolState::Failed;
+        call.agent_mut().unwrap().upsert(AgentStep {
+            id: "step".into(),
+            kind: "tool".into(),
+            text: "Read source.rs".into(),
+            state: Some(ToolState::Failed),
+            ..AgentStep::default()
+        });
+        let row = Row {
+            role: "tool".into(),
+            text: serde_json::to_string(&call).unwrap(),
+            first: true,
+            sent_at: None,
+        };
+        let saved = merge(&[], 0, &[row]).unwrap();
+        assert_eq!(saved[0]["tool"]["status"], "failed");
+        assert_eq!(saved[0]["agentRun"]["steps"][0]["status"], "failed");
+        let loaded = tool(&saved[0]);
+        assert_eq!(loaded.state, ToolState::Failed);
+        let Some(Panel::Agent(run)) = loaded.panel else {
+            panic!()
+        };
+        assert_eq!(run.steps[0].state, Some(ToolState::Failed));
+    }
+}
+
+#[cfg(test)]
 mod card_tests {
     use super::*;
     #[test]
@@ -743,7 +934,7 @@ mod tool_presentation_tests {
         let call: ToolCall = serde_json::from_str(&projected[0].text).unwrap();
         let shown = call.presentation();
         assert_eq!(
-            (shown.action.as_str(), shown.target.as_str()),
+            (shown.action.label(), shown.target.as_str()),
             ("Read", "src/nested.rs")
         );
         assert_eq!(shown.start_line, Some(18));
@@ -757,7 +948,10 @@ mod tool_presentation_tests {
     fn restored_semantic_shell_caption_keeps_real_command_and_output() {
         let source = json!({"id":"read","role":"tool","text":"Read src/lib.rs","tool":{"kind":"execute","title":"Read src/lib.rs","status":"error","preview":{"kind":"shell","title":"/bin/zsh -lc \"cat src/lib.rs\"","path":"src/lib.rs"},"detail":"permission denied","rawInput":{"command":"cat src/lib.rs"},"future":{"keep":true}}});
         let call = tool(&source);
-        assert_eq!(call.summary(), ("Read".into(), "src/lib.rs".into()));
+        assert_eq!(
+            call.summary(),
+            (crate::tool::ToolAction::Read, "src/lib.rs".into())
+        );
         assert_eq!(
             call.presentation().command.as_deref(),
             Some("cat src/lib.rs")
@@ -776,7 +970,10 @@ mod tool_presentation_tests {
         let source = json!({"id":"run","role":"tool","tool":{"kind":"execute","nativeName":"Bash","nativeInput":raw,"preview":{"path":"/repo"}}});
         let call = tool(&source);
         assert_eq!(call.input, raw);
-        assert_eq!(call.summary(), ("Run".into(), "npm run build".into()));
+        assert_eq!(
+            call.summary(),
+            (crate::tool::ToolAction::Run, "npm run build".into())
+        );
         assert_eq!(call.presentation().file_path, None);
     }
     #[test]

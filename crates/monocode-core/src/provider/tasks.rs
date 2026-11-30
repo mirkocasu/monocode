@@ -20,19 +20,6 @@ pub(super) struct Activities {
 fn text(value: &Value) -> Option<&str> {
     value.as_str().filter(|s| !s.trim().is_empty())
 }
-fn state(status: &str) -> Option<ToolState> {
-    match status.to_lowercase().as_str() {
-        "completed" | "complete" | "done" | "finished" | "closed" | "stopped" => {
-            Some(ToolState::Completed)
-        }
-        "failed" | "error" | "errored" | "notfound" | "not_found" => Some(ToolState::Failed),
-        "interrupted" | "cancelled" | "canceled" | "killed" | "aborted" => {
-            Some(ToolState::Cancelled)
-        }
-        "running" | "inprogress" | "in_progress" | "pending" => Some(ToolState::Running),
-        _ => None,
-    }
-}
 impl Protocol {
     pub(super) fn activity(&mut self, value: &Value, events: &mut Vec<Event>) -> bool {
         match self.request.kind {
@@ -213,14 +200,13 @@ impl Protocol {
                     text(&item["error"]["message"]).or_else(|| text(&item["message"]))
                 {
                     tool.output = message.into();
-                    tool.bound_output();
                 }
             }
             events.push(Event::Tool(tool.clone()));
         }
         if let Some(states) = states {
             for (thread, reported) in states {
-                if let Some(status) = reported["status"].as_str().and_then(state) {
+                if let Some(status) = reported["status"].as_str().and_then(ToolState::from_status) {
                     self.settle_child(thread, status, text(&reported["message"]), events);
                 }
             }
@@ -306,7 +292,7 @@ impl Protocol {
                 text(&params["threadId"]).or_else(|| text(&params["thread_id"])),
                 params["turn"]["status"]
                     .as_str()
-                    .and_then(state)
+                    .and_then(ToolState::from_status)
                     .or_else(|| (method == "turn/aborted").then_some(ToolState::Cancelled)),
             ) {
                 self.settle_child(
@@ -368,7 +354,6 @@ impl Protocol {
         }
         if let Some(message) = message {
             tool.output = message.into();
-            tool.bound_output();
         }
         events.push(Event::Tool(tool.clone()));
     }
@@ -453,7 +438,7 @@ impl Protocol {
                             ToolState::Completed
                         });
                         step.detail = text_content(&block["content"]);
-                        crate::tool::tasks::bound(&mut step.detail, 16 * 1024);
+                        step.bound();
                         events.push(Event::Tool(tool.clone()));
                     }
                 }
@@ -526,7 +511,8 @@ impl Protocol {
                     } else if patch["is_backgrounded"] == false || subtype == "task_notification" {
                         self.activities.background_calls.remove(&tool.id);
                     }
-                    if let Some(status) = patch["status"].as_str().and_then(state) {
+                    if let Some(status) = patch["status"].as_str().and_then(ToolState::from_status)
+                    {
                         tool.state = status;
                     } else if subtype == "task_started" {
                         tool.state = ToolState::Running;
@@ -556,11 +542,9 @@ impl Protocol {
                     if subtype == "task_notification" {
                         if let Some(summary) = text(&value["summary"]) {
                             tool.output = summary.into();
-                            tool.bound_output();
                         }
                     } else if let Some(error) = text(&patch["error"]) {
                         tool.output = error.into();
-                        tool.bound_output();
                     }
                     events.push(Event::Tool(tool.clone()));
                 }
@@ -783,12 +767,6 @@ mod tests {
                 };
                 assert_eq!(run.display_name(), expected);
                 assert_eq!(run.steps.len(), 1);
-                // Desktop persistence carries the same label back to native.
-                let restored = crate::tool::tasks::from_desktop(&json!({
-                    "role":"tool", "agentRun":crate::tool::tasks::desktop_agent(&run)
-                }))
-                .unwrap();
-                assert_eq!(restored, Panel::Agent(run));
             }
         }
     }

@@ -209,7 +209,7 @@ impl Conversation {
             } else {
                 ToolState::Failed
             };
-            compact_tool.output = result.as_ref().err().cloned().unwrap_or_default();
+            compact_tool.output = result.as_ref().err().map_or("", String::as_str).into();
             compact_row.text = serde_json::to_string(&compact_tool).unwrap();
             let saved = locked(&store).and_then(|mut store| {
                 store.write_rows(session, compact_start, &[compact_row.clone()])

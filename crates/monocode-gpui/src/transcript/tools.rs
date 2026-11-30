@@ -2,11 +2,11 @@
 use super::{TranscriptView, tasks};
 use crate::theme::*;
 use gpui::{AnyElement, Context, Div, Role, div, prelude::*, px, rgb};
-use monocode_core::tool::{CommandStep, ToolCall, ToolState};
+use monocode_core::tool::{CommandStep, ToolAction, ToolCall, ToolState};
 
 /// Shell plumbing that says nothing about what a chained command was for.
 fn is_noise(step: &CommandStep) -> bool {
-    step.action == "Run"
+    step.action == ToolAction::Run
         && matches!(
             step.command.split_whitespace().next(),
             Some("cd" | "pwd" | "echo" | "printf" | "true" | "false" | "sleep" | "clear")
@@ -84,7 +84,7 @@ impl TranscriptView {
         if tool.is_milestone() {
             let running = tool.state == ToolState::Running;
             let failed = tool.state == ToolState::Failed;
-            let label = tool.summary().0;
+            let label = tool.summary().0.to_string();
             return div()
                 .id(gpui::SharedString::from(format!("tool:{identity}")))
                 .debug_selector(move || format!("tool-{start}"))
@@ -138,10 +138,17 @@ impl TranscriptView {
         let shown = tool.presentation_in(self.file_link_base.as_deref());
         let visual = tool.visual_step().is_some();
         let failed = matches!(tool.state, ToolState::Failed | ToolState::Cancelled);
-        let is_search =
-            matches!(shown.action.as_str(), "Find" | "Search") && !shown.target.is_empty();
-        let action = if is_search { "Search" } else { &shown.action };
-        let is_file = matches!(shown.action.as_str(), "Read" | "Edit" | "Write" | "List");
+        let is_search = matches!(shown.action, ToolAction::Find | ToolAction::Search)
+            && !shown.target.is_empty();
+        let action = if is_search {
+            "Search"
+        } else {
+            shown.action.label()
+        };
+        let is_file = matches!(
+            shown.action,
+            ToolAction::Read | ToolAction::Edit | ToolAction::Write | ToolAction::List
+        );
         let target_path = if is_file {
             shown.file_path.as_deref().map(|path| {
                 let (path, location) = crate::file_editor::file_location(
@@ -169,7 +176,7 @@ impl TranscriptView {
                 None => line.map_or(path.clone(), |line| format!("{path}:{line}")),
             }
         };
-        let chain = shown.action == "Run" && !shown.steps.is_empty();
+        let chain = shown.action == ToolAction::Run && !shown.steps.is_empty();
         let caption = match (&shown.description, chain) {
             (Some(description), true) => description.clone(),
             _ => format!("{action} {}", shown.target),
@@ -193,7 +200,7 @@ impl TranscriptView {
                 .filter(|step| !is_noise(step))
                 .filter_map(|step| {
                     let (label, path) = match step.action {
-                        "Read" | "List" => (
+                        ToolAction::Read | ToolAction::List => (
                             step.target
                                 .rsplit(['/', '\\'])
                                 .find(|part| !part.is_empty())
@@ -203,11 +210,14 @@ impl TranscriptView {
                                 .as_deref()
                                 .map(|path| link(path, step.start_line)),
                         ),
-                        "Find" => (step.target.clone(), None),
+                        ToolAction::Find => (step.target.clone(), None),
                         _ => (command_label(&step.command), None),
                     };
-                    seen.insert((step.action, label.clone()))
-                        .then_some((step.action, label, path))
+                    seen.insert((&step.action, label.clone())).then_some((
+                        &step.action,
+                        label,
+                        path,
+                    ))
                 })
                 .collect();
             chips
@@ -229,7 +239,7 @@ impl TranscriptView {
         } else {
             Vec::new()
         };
-        let error_detail = tool.output.clone();
+        let error_detail = tool.output.to_string();
         let summary = div()
             .id(gpui::SharedString::from(format!("tool:{identity}")))
             .debug_selector(move || format!("tool-{start}"))
@@ -247,7 +257,7 @@ impl TranscriptView {
             .when(visual && !tiled, |d| {
                 d.child(crate::activity::glyph("monocode", 14.))
             })
-            .when(shown.action != "Run", |d| {
+            .when(shown.action != ToolAction::Run, |d| {
                 d.child(
                     div()
                         .flex_shrink_0()
@@ -317,7 +327,7 @@ impl TranscriptView {
                         })
                         .when(is_file, |d| {
                             d.rounded(px(4.)).px_1().bg(content(0.06)).child(
-                                if shown.action == "List" {
+                                if shown.action == ToolAction::List {
                                     icon("folder", 16.).into_any_element()
                                 } else {
                                     crate::activity::file_icon(&shown.target, 16.)
@@ -372,14 +382,20 @@ impl TranscriptView {
                                             .text_size(px(12.))
                                             .gap_1()
                                             .px_1p5()
-                                            .when(matches!(action, "Read" | "List"), |d| {
-                                                d.child(if action == "List" {
-                                                    icon("folder", 14.).into_any_element()
-                                                } else {
-                                                    crate::activity::file_icon(&label, 14.)
-                                                })
-                                            })
-                                            .when(action == "Find", |d| {
+                                            .when(
+                                                matches!(
+                                                    action,
+                                                    ToolAction::Read | ToolAction::List
+                                                ),
+                                                |d| {
+                                                    d.child(if *action == ToolAction::List {
+                                                        icon("folder", 14.).into_any_element()
+                                                    } else {
+                                                        crate::activity::file_icon(&label, 14.)
+                                                    })
+                                                },
+                                            )
+                                            .when(*action == ToolAction::Find, |d| {
                                                 d.child(
                                                     icon("search", 12.)
                                                         .text_color(content(0.45))
@@ -720,7 +736,7 @@ mod tests {
                     })
                     .collect();
                 assert_eq!(calls.len(), 2);
-                assert_eq!(calls[0].presentation().action, "Read");
+                assert_eq!(calls[0].presentation().action, ToolAction::Read);
                 assert_eq!(calls[1].state, ToolState::Failed);
             })
             .unwrap();

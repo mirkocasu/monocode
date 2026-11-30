@@ -40,7 +40,7 @@ use gpui::{
     ListState, Pixels, Role, SharedString, StyleRefinement, Window, canvas, div, list, prelude::*,
     px, rgb, size,
 };
-use monocode_core::tool::{ToolCall, ToolState, tasks::Panel};
+use monocode_core::tool::{ToolAction, ToolCall, ToolState, tasks::PanelKind};
 use monocode_core::transcript::Row;
 use monocode_core::user_links::{UserMessageLink, parse_user_message_link};
 use std::{
@@ -572,8 +572,8 @@ fn tool_status(tool: &ToolCall) -> String {
         return format!("{} {}…", shown.action, shown.target);
     }
     let (action, _) = tool.summary();
-    match action.as_str() {
-        "Run" => {
+    match action {
+        ToolAction::Run => {
             // The model's own one-line description of the command, when given.
             if let Some(description) = shown
                 .description
@@ -585,11 +585,11 @@ fn tool_status(tool: &ToolCall) -> String {
             }
             command_status(shown.command.as_deref().unwrap_or("")).into()
         }
-        "Edit" | "Write" => "Editing file…".into(),
-        "Read" => "Reading file…".into(),
-        "Search" => "Searching the web…".into(),
-        "Find" | "List" | "Glob" | "Grep" => "Exploring project…".into(),
-        "Agent" | "Task" => "Running agent…".into(),
+        ToolAction::Edit | ToolAction::Write => "Editing file…".into(),
+        ToolAction::Read => "Reading file…".into(),
+        ToolAction::Search => "Searching the web…".into(),
+        ToolAction::Find | ToolAction::List => "Exploring project…".into(),
+        ToolAction::Agent => "Running agent…".into(),
         _ => mcp_status(&tool.name).unwrap_or_else(|| "Using tool…".into()),
     }
 }
@@ -947,7 +947,7 @@ impl TranscriptView {
             })
             .map(|tool| {
                 let shown = tool.presentation_in(Some(cwd));
-                [shown.action, shown.target]
+                [shown.action.to_string(), shown.target]
                     .into_iter()
                     .filter(|part| !part.is_empty())
                     .collect::<Vec<_>>()
@@ -3170,14 +3170,14 @@ impl TranscriptView {
                 row.role == "tool"
                     && row.first
                     && serde_json::from_str::<ToolCall>(&row.text)
-                        .is_ok_and(|call| matches!(call.panel(), Some(Panel::Agent(_))))
+                        .is_ok_and(|call| call.panel_kind() == Some(PanelKind::Agent))
             }) || self.rows.iter().any(|row| {
                 self.messages
                     .get(row.message)
                     .is_some_and(|message| message.turn == current_turn)
                     && matches!(
                         &row.body,
-                        Body::Tool { call, .. } if matches!(call.panel(), Some(Panel::Agent(_)))
+                        Body::Tool { call, .. } if call.panel_kind() == Some(PanelKind::Agent)
                     )
             }))
         {
@@ -5095,7 +5095,7 @@ impl TranscriptView {
                 // a second step joins it. It keeps spinning after it settles,
                 // until whatever comes next arrives, so the hand-off to the
                 // group header never drops the loader.
-                let tiled = group.is_none() && !call.is_milestone() && call.panel().is_none();
+                let tiled = group.is_none() && !call.is_milestone() && call.panel_kind().is_none();
                 let loading =
                     tiled && (call.state == ToolState::Running || live) && !cx.reduce_motion();
                 div()
@@ -6752,7 +6752,8 @@ mod scroll_tests {
                                 name: "Read".into(),
                                 input: format!(r#"{{"file_path":"file-{ix}.rs"}}"#),
                                 output: "A tool result that can wrap at a narrower width. "
-                                    .repeat(3),
+                                    .repeat(3)
+                                    .into(),
                                 state: ToolState::Completed,
                                 panel: None,
                                 display: None,
@@ -6883,7 +6884,7 @@ mod scroll_tests {
                             id: id.into(),
                             name: "Read".into(),
                             input: format!(r#"{{"file_path":"{id}.rs"}}"#),
-                            output: String::new(),
+                            output: Default::default(),
                             state: ToolState::Completed,
                             panel: None,
                             display: None,

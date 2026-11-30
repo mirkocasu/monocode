@@ -94,10 +94,7 @@ pub fn edited_files(rows: &[Row]) -> Vec<String> {
     for row in rows.iter().filter(|r| r.role == "tool") {
         if let Ok(tool) = serde_json::from_str::<ToolCall>(&row.text) {
             let (action, path) = tool.summary();
-            if matches!(action.as_str(), "Edit" | "Write")
-                && !path.is_empty()
-                && !files.contains(&path)
-            {
+            if action.is_edit() && !path.is_empty() && !files.contains(&path) {
                 files.push(path);
             }
         }

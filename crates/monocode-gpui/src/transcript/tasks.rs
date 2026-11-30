@@ -13,8 +13,8 @@ use gpui::{
     px, rgb,
 };
 use monocode_core::tool::{
-    ToolCall, ToolState,
-    tasks::{AgentRun, AgentStep, Panel, TaskList, TaskStatus},
+    ToolAction, ToolCall, ToolState,
+    tasks::{AgentRun, AgentStep, Panel, PanelKind, TaskList, TaskStatus},
 };
 use std::{
     cell::RefCell,
@@ -577,11 +577,11 @@ fn step_kind(run: &AgentRun, step: &AgentStep) -> usize {
     if settled && let Some(kind) = SETTLED.with_borrow(|cache| cache.get(&key).copied()) {
         return kind;
     }
-    let kind = match step.to_tool_call().summary().0.as_str() {
-        "Edit" | "Write" => 0,
-        "Run" => 1,
-        "Agent" => 2,
-        "Read" | "List" | "Search" | "Find" => 3,
+    let kind = match step.to_tool_call().summary().0 {
+        action if action.is_edit() => 0,
+        ToolAction::Run => 1,
+        ToolAction::Agent => 2,
+        action if action.is_research() => 3,
         _ => 4,
     };
     if settled {
@@ -688,7 +688,7 @@ fn agent_trail(
             .iter()
             .filter(|call| {
                 matches!(call.state, ToolState::Failed | ToolState::Cancelled)
-                    && matches!(call.panel(), Some(Panel::Agent(_)))
+                    && call.panel_kind() == Some(PanelKind::Agent)
             })
             .count();
         let title = if failed_agents > 0 {

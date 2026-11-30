@@ -37,11 +37,15 @@ fn runs(rows: &[Row]) -> Vec<(String, String, bool)> {
         .filter_map(|row| serde_json::from_str::<ToolCall>(&row.text).ok())
         .filter_map(|tool| {
             let shown = tool.presentation();
-            if shown.action != "Run" && shown.command.is_none() {
+            if shown.action != ToolAction::Run && shown.command.is_none() {
                 return None;
             }
             let command = shown.command.unwrap_or(shown.target);
-            Some((command, tool.output, tool.state == ToolState::Completed))
+            Some((
+                command,
+                tool.output.into_string(),
+                tool.state == ToolState::Completed,
+            ))
         })
         .collect()
 }

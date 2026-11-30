@@ -12,8 +12,8 @@ use crate::transcript::{self as desk, attachments, dates, phases};
 use monocode_core::{
     agent::TurnInfo,
     tool::{
-        ToolCall, ToolState,
-        tasks::{Panel, TaskStatus},
+        ToolAction, ToolCall, ToolState,
+        tasks::{Panel, PanelKind, TaskStatus},
     },
     transcript::{Interjection, Row, attachments::ROLE as ATTACHMENTS},
 };
@@ -377,7 +377,7 @@ fn visual_tree(source: &str) -> Option<Value> {
 
 fn tool_label(call: &ToolCall, cwd: &str) -> String {
     let shown = call.presentation_in(Some(cwd));
-    let label = [shown.action, shown.target]
+    let label = [shown.action.to_string(), shown.target]
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
@@ -391,11 +391,11 @@ fn tool_label(call: &ToolCall, cwd: &str) -> String {
 
 /// toolCategory, by the action `activity::summary` sorts calls by.
 fn work_kind(call: &ToolCall) -> &'static str {
-    match call.summary().0.as_str() {
-        "Read" | "List" | "Search" | "Find" => "research",
-        "Edit" | "Write" => "edit",
-        "Run" => "run",
-        "Agent" => "agent",
+    match call.summary().0 {
+        action if action.is_research() => "research",
+        action if action.is_edit() => "edit",
+        ToolAction::Run => "run",
+        ToolAction::Agent => "agent",
         _ => "other",
     }
 }
@@ -600,7 +600,7 @@ fn agent_turn(source: &Source, turn: &Turn, live: bool) -> Value {
             if let Some(list) = task_list(at, &call) {
                 close(&mut work, &mut items);
                 items.push(list);
-            } else if !matches!(call.panel(), Some(Panel::Tasks(_))) {
+            } else if call.panel_kind() != Some(PanelKind::Tasks) {
                 let (_, phases, _, _) =
                     work.get_or_insert_with(|| (at, Vec::new(), false, MAX_STEPS));
                 phases.push(lone_phase(source, at, &call));

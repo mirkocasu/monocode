@@ -578,9 +578,8 @@ impl Protocol {
                     }]["content"],
                 );
                 if !output.is_empty() {
-                    tool.output = output;
+                    tool.output = output.into();
                 }
-                tool.bound_output();
                 if kind == "tool_execution_end" {
                     tool.state = if v["isCancelled"] == true || v["isCanceled"] == true {
                         ToolState::Cancelled

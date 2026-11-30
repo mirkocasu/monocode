@@ -1,6 +1,9 @@
 //! Reasoning and calls share a phase until assistant prose starts the next one.
 use monocode_core::{
-    tool::{ToolCall, ToolState, tasks::Panel},
+    tool::{
+        ToolCall, ToolState,
+        tasks::{Panel, PanelKind},
+    },
     transcript::Row,
 };
 use std::collections::{HashMap, HashSet};
@@ -69,15 +72,15 @@ pub(crate) fn collect(rows: &[Row], from: usize, streaming: bool) -> Phases {
         } else if role == "tool"
             && let Ok(mut call) = serde_json::from_str::<ToolCall>(&rows[at].text)
         {
-            let standalone = match call.panel() {
-                Some(Panel::Agent(_))
+            let standalone = match call.panel_kind() {
+                Some(PanelKind::Agent)
                     if live_turn.is_some_and(|turn| at >= turn)
                         || matches!(call.state, ToolState::Failed | ToolState::Cancelled) =>
                 {
                     result.pinned.insert(at);
                     true
                 }
-                Some(Panel::Tasks(_)) => true,
+                Some(PanelKind::Tasks) => true,
                 _ => false,
             };
             if standalone {
@@ -94,7 +97,7 @@ pub(crate) fn collect(rows: &[Row], from: usize, streaming: bool) -> Phases {
             }
             members.push(at);
             // Summaries never need command output; do not retain another copy.
-            call.output = String::new();
+            call.output.clear();
             if let Some(Panel::Agent(run)) = &mut call.panel {
                 run.steps.clear();
             }

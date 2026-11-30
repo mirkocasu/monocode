@@ -900,8 +900,8 @@ impl Protocol {
                                                 .filter_map(|b| b["text"].as_str())
                                                 .collect::<Vec<_>>()
                                                 .join("\n")
-                                        });
-                                    tool.bound_output();
+                                        })
+                                        .into();
                                     tool.state = if block["is_error"] == true {
                                         ToolState::Failed
                                     } else {
@@ -1259,27 +1259,24 @@ impl Protocol {
                     )
                 })
                 .collect::<Vec<_>>()
-                .join("\n");
+                .join("\n")
+                .into();
         }
         if let Some(output) = item["aggregatedOutput"]
             .as_str()
             .or_else(|| item["output"].as_str())
         {
-            tool.output = output.to_owned();
+            tool.output = output.into();
         } else if let Some(result) = item.get("result") {
-            tool.output = serde_json::to_string_pretty(result).unwrap_or_default();
+            tool.output = serde_json::to_string_pretty(result)
+                .unwrap_or_default()
+                .into();
         }
-        tool.bound_output();
-        tool.state = match item["status"].as_str().unwrap_or(if completed {
-            "completed"
-        } else {
-            "inProgress"
-        }) {
-            "completed" => ToolState::Completed,
-            "failed" | "declined" => ToolState::Failed,
-            "cancelled" | "canceled" | "interrupted" | "aborted" => ToolState::Cancelled,
-            _ => ToolState::Running,
-        };
+        let status =
+            item["status"]
+                .as_str()
+                .unwrap_or(if completed { "completed" } else { "inProgress" });
+        tool.state = ToolState::from_status(status).unwrap_or(ToolState::Running);
         if item["exitCode"].as_i64().is_some_and(|code| code != 0) {
             tool.state = ToolState::Failed;
         }
@@ -2153,7 +2150,7 @@ mod tests {
         let mut out = Vec::new();
         let started = p.frame(json!({"method":"item/started","params":{"item":{"id":"cmd-1","type":"commandExecution","command":"cargo check","status":"inProgress"}}}), &mut out).unwrap();
         assert!(
-            matches!(&started[0], Event::Tool(t) if t.state == ToolState::Running && t.summary() == ("Run".into(), "cargo check".into()))
+            matches!(&started[0], Event::Tool(t) if t.state == ToolState::Running && t.summary() == (crate::tool::ToolAction::Run, "cargo check".into()))
         );
         p.frame(json!({"method":"item/commandExecution/outputDelta","params":{"itemId":"cmd-1","delta":"Checking 🙂"}}), &mut out).unwrap();
         let completed = p.frame(json!({"method":"item/completed","params":{"item":{"id":"cmd-1","type":"commandExecution","command":"cargo check","status":"completed","aggregatedOutput":"Checking 🙂\nFinished"}}}), &mut out).unwrap();
@@ -2171,7 +2168,10 @@ mod tests {
         let Event::Tool(call) = &events[0] else {
             panic!()
         };
-        assert_eq!(call.summary(), ("Read".into(), "src/my file.rs".into()));
+        assert_eq!(
+            call.summary(),
+            (crate::tool::ToolAction::Read, "src/my file.rs".into())
+        );
         assert_eq!(
             call.presentation().command.as_deref(),
             Some("sed -n '8,20p' 'src/my file.rs'")
@@ -2184,7 +2184,7 @@ mod tests {
         let Event::Tool(call) = &events[0] else {
             panic!()
         };
-        assert_eq!(call.summary().0, "Read");
+        assert_eq!(call.summary().0, crate::tool::ToolAction::Read);
         assert_eq!(call.output, "permission denied");
         assert_eq!(call.state, ToolState::Failed);
         assert_eq!(
@@ -2199,7 +2199,7 @@ mod tests {
         p.frame(json!({"type":"stream_event","event":{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"read-1","name":"Read"}}}), &mut out).unwrap();
         p.frame(json!({"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":\"src/main.rs\"}"}}}), &mut out).unwrap();
         let input = p.tools["read-1"].summary();
-        assert_eq!(input, ("Read".into(), "src/main.rs".into()));
+        assert_eq!(input, (crate::tool::ToolAction::Read, "src/main.rs".into()));
         p.frame(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"read-1","name":"Read","input":{"file_path":"src/main.rs"}}]}}), &mut out).unwrap();
         let events = p.frame(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"read-1","is_error":true,"content":[{"type":"text","text":"File missing"}]}]}}), &mut out).unwrap();
         assert!(
@@ -2381,7 +2381,7 @@ for line in sys.stdin:
                     Event::Tool(tool)
                         if tool.id == "large-tool" && tool.state == ToolState::Completed =>
                     {
-                        output = tool.output;
+                        output = tool.output.into_string();
                     }
                     Event::Done => done = true,
                     _ => {}
