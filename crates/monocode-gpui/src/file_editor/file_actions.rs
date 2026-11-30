@@ -1,12 +1,13 @@
-//! What the editor offers for a file it cannot show: opening it in another
-//! app, revealing it and copying its path. Only a local file can be opened
-//! or revealed.
+//! Opening a file in another app, revealing it and copying its path, as the
+//! editor offers them for a file it cannot show. Only a local file can be
+//! opened or revealed.
 use super::*;
 use gpui::{ClipboardItem, Div, Stateful};
 
 pub(super) fn button(id: &'static str, label: &'static str) -> Stateful<Div> {
     div()
         .id(id)
+        .debug_selector(|| id.into())
         .role(Role::Button)
         .aria_label(label)
         .px_3()

@@ -657,24 +657,20 @@ impl MediaPreview {
     }
     pub(super) fn pdf_controls(&self, footer: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
         footer
-            .child(
-                icon_action(
-                    "pdf-open-externally",
-                    "Open in the default PDF app",
-                    "external-link",
-                    true,
+            .when(file_actions::is_local(&self.path), |d| {
+                d.child(
+                    icon_action(
+                        "pdf-open-externally",
+                        "Open in the default PDF app",
+                        "external-link",
+                        true,
+                    )
+                    .debug_selector(|| "pdf-open-externally".into())
+                    .on_click(
+                        cx.listener(|this, _, _, cx| file_actions::open_externally(&this.path, cx)),
+                    ),
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    cx.open_url(&format!(
-                        "file://{}",
-                        this.path
-                            .replace('%', "%25")
-                            .replace(' ', "%20")
-                            .replace('#', "%23")
-                            .replace('?', "%3F")
-                    ))
-                })),
-            )
+            })
             .child(
                 icon_action("pdf-zoom-out", "Zoom out", "minus", true).on_click(cx.listener(
                     |this, _, _, cx| this.pdf_zoom_at(Some(this.pdf_scale() / ZOOM_STEP), None, cx),
@@ -887,6 +883,38 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(state(cx), (true, 1, rebuilt));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn the_default_pdf_app_gets_an_encoded_file_url(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("monocode-pdf-naïve [{}]", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("draft #1.pdf");
+        std::fs::write(&path, pdf::tests::sample(100, 0)).unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    MediaPreview::pdf(path.to_string_lossy().into_owned(), size, None, None, cx)
+                })
+            })
+            .unwrap()
+        });
+        let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let button = cx.debug_bounds("pdf-open-externally").unwrap();
+        cx.simulate_click(button.center(), Default::default());
+        let url = cx.opened_url().unwrap();
+        assert!(url.starts_with("file:///"), "{url}");
+        assert!(
+            url.ends_with(&format!(
+                "/monocode-pdf-na%C3%AFve%20%5B{}%5D/draft%20%231.pdf",
+                std::process::id()
+            )),
+            "{url}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

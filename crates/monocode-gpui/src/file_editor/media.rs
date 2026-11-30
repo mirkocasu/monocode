@@ -92,7 +92,8 @@ fn native_tiff(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
 /// quad per square.
 const CHECKER: f32 = 256.;
 const CHECKER_SQUARE: f32 = 8.;
-/// Alternate squares of #808080 at 10% opacity, premultiplied BGRA.
+/// Alternate squares of #808080 at 10% opacity. GPUI blends image pixels as
+/// straight-alpha BGRA, so they are not premultiplied.
 fn checkerboard(device_scale: f32) -> Arc<RenderImage> {
     let side = (CHECKER * device_scale).round().max(1.) as u32;
     let square = CHECKER_SQUARE * device_scale;
@@ -100,7 +101,7 @@ fn checkerboard(device_scale: f32) -> Arc<RenderImage> {
     for (at, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let (x, y) = (at as u32 % side, at as u32 / side);
         if ((x as f32 / square) as u32 + (y as f32 / square) as u32).is_multiple_of(2) {
-            *pixel = [0x0d, 0x0d, 0x0d, 0x1a];
+            *pixel = [0x80, 0x80, 0x80, 0x1a];
         }
     }
     let frame = ::image::RgbaImage::from_raw(side, side, pixels).expect("a square of pixels");
@@ -823,10 +824,15 @@ mod tests {
         let sprite = checkerboard(2.);
         let frame = sprite.as_bytes(0).unwrap();
         let pixel = |x: usize, y: usize| &frame[(y * 512 + x) * 4..][..4];
-        assert_eq!(pixel(0, 0), [0x0d, 0x0d, 0x0d, 0x1a]);
+        // The squares keep the ink of the quads they replace, which GPUI
+        // blends the same way as image pixels.
+        let ink = gpui::rgba(0x8080801a);
+        let byte = |channel: f32| (channel * 255.).round() as u8;
+        let square = [byte(ink.b), byte(ink.g), byte(ink.r), byte(ink.a)];
+        assert_eq!(pixel(0, 0), square);
         assert_eq!(pixel(16, 0), [0, 0, 0, 0]);
-        assert_eq!(pixel(16, 16), [0x0d, 0x0d, 0x0d, 0x1a]);
-        assert_eq!(pixel(511, 511), [0x0d, 0x0d, 0x0d, 0x1a]);
+        assert_eq!(pixel(16, 16), square);
+        assert_eq!(pixel(511, 511), square);
     }
     #[cfg(target_os = "macos")]
     #[test]
