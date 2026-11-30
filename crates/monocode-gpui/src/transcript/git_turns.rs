@@ -660,7 +660,10 @@ impl TranscriptView {
             monocode_core::git::commit_files(std::path::Path::new(&cwd), &work_hash)
         });
         cx.spawn(async move |this, cx| {
-            let files = work.await.unwrap_or_default();
+            let files = work.await.unwrap_or_else(|error| {
+                eprintln!("monocode: commit files unreadable: {error}");
+                Vec::new()
+            });
             let _ = this.update(cx, |this, cx| {
                 this.commit_files.insert(hash, Some(Arc::new(files)));
                 this.rebuild(message_start, cx);

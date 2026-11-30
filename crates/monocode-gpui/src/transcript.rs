@@ -668,7 +668,7 @@ pub(crate) struct TranscriptView {
     /// Visual ids the answers place in their prose.
     placed: HashSet<String>,
     /// Placed visuals by id: their message's start and document.
-    published: HashMap<String, (usize, Arc<monocode_core::visual::VisualDocument>)>,
+    published: visuals::Published,
     history_position: Option<history::HistoryPosition>,
     history_start: usize,
     history_loading: bool,
@@ -2467,7 +2467,7 @@ impl TranscriptView {
             attachment_images: HashMap::new(),
             visuals: HashMap::new(),
             placed: HashSet::new(),
-            published: HashMap::new(),
+            published: Default::default(),
             history_position: None,
             history_start: 0,
             history_loading: false,
@@ -2899,6 +2899,7 @@ impl TranscriptView {
             "transcript patches must be contiguous"
         );
         let known = self.source.len();
+        let patches_visual = rows.iter().any(|row| row.role == "visual");
         for (ix, row) in rows.into_iter().enumerate() {
             let ix = start + ix;
             let bytes = row.text.capacity().saturating_add(row.role.capacity());
@@ -2921,7 +2922,7 @@ impl TranscriptView {
         if start == 0 {
             self.placed.clear();
         }
-        self.published.retain(|_, (at, _)| *at < start);
+        self.published.patched(start, patches_visual);
         let placed = self.placed.len();
         for row in &self.source[start..] {
             if row.role == "assistant" {

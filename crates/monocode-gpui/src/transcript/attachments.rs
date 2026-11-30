@@ -46,6 +46,18 @@ impl Attachment {
         }
     }
 
+    /// Stands for a message's files when their saved list cannot be read, so
+    /// they do not vanish without a trace.
+    fn unreadable() -> Self {
+        Self {
+            name: "Unreadable attachments".into(),
+            path: None,
+            mime: "".into(),
+            image: false,
+            data: None,
+        }
+    }
+
     /// Everything a chip's size depends on. Embedded image data is skipped:
     /// it can be large, and chips have a fixed size.
     pub(super) fn hash_layout(&self, state: &mut impl std::hash::Hasher) {
@@ -70,12 +82,14 @@ pub(crate) fn message(rows: &[Row], end: usize, text: &str) -> (Option<String>, 
         .get(end)
         .filter(|row| row.role == monocode_core::transcript::attachments::ROLE)
     {
-        let files: Vec<serde_json::Value> =
-            serde_json::from_str(&manifest.text).unwrap_or_default();
-        return (
-            None,
-            files.into_iter().map(Attachment::from_value).collect(),
-        );
+        let files = match serde_json::from_str::<Vec<serde_json::Value>>(&manifest.text) {
+            Ok(files) => files.into_iter().map(Attachment::from_value).collect(),
+            Err(error) => {
+                eprintln!("monocode: unreadable attachment list: {error}");
+                Arc::from([Attachment::unreadable()])
+            }
+        };
+        return (None, files);
     }
     let (body, paths) = monocode_core::transcript::attachments::legacy_tail(text);
     (
@@ -101,10 +115,9 @@ impl Origin {
 
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Embedded(a), Self::Embedded(b)) => {
-                Arc::ptr_eq(a, b)
-                    || (monocode_core::remote::attachments::is_attachment_source(b) && a == b)
-            }
+            // Every rebuild parses the saved list into new strings, so the
+            // same picture arrives under another pointer.
+            (Self::Embedded(a), Self::Embedded(b)) => Arc::ptr_eq(a, b) || a == b,
             (Self::Path(a), Self::Path(b)) => a == b,
             _ => false,
         }
@@ -137,18 +150,18 @@ pub(crate) struct Photo {
     whole: bool,
     /// The decoded sprite's pixel size, which gives a whole photo its shape.
     shape: Option<(u32, u32)>,
+    /// The file could not be read: the chip says so instead of waiting.
+    failed: bool,
 }
 
 impl Photo {
-    pub(crate) fn new(origin: Origin, mime: SharedString, cx: &mut Context<Self>) -> Self {
-        Self::build(origin, mime, false, cx)
-    }
-
-    pub(crate) fn whole(origin: Origin, mime: SharedString, cx: &mut Context<Self>) -> Self {
-        Self::build(origin, mime, true, cx)
-    }
-
-    fn build(origin: Origin, mime: SharedString, whole: bool, cx: &mut Context<Self>) -> Self {
+    /// `whole` shows the picture at its own shape instead of a square chip.
+    pub(crate) fn new(
+        origin: Origin,
+        mime: SharedString,
+        whole: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let format = match mime.as_ref() {
             "image/jpeg" | "image/jpg" => gpui::ImageFormat::Jpeg,
             "image/gif" => gpui::ImageFormat::Gif,
@@ -179,9 +192,13 @@ impl Photo {
             let (shape, source) = match work.await {
                 Ok(Ok((shape, sprite))) => (Some(shape), Some(ImageSource::Render(sprite))),
                 Ok(Err(encoded)) => (None, Some(ImageSource::from(encoded))),
-                Err(_) => (None, None),
+                Err(error) => {
+                    eprintln!("monocode: attachment image unreadable: {error}");
+                    (None, None)
+                }
             };
             let _ = this.update(cx, |this, cx| {
+                this.failed = source.is_none();
                 this.shape = shape;
                 this.source = source;
                 cx.notify();
@@ -207,11 +224,18 @@ impl Photo {
             source: None,
             whole,
             shape: None,
+            failed: false,
         }
     }
 
-    pub(crate) fn matches(&self, origin: &Origin, mime: &SharedString) -> bool {
-        self.origin.same(origin) && &self.mime == mime
+    /// Whether this photo shows `origin`. It then holds that copy of the
+    /// data, so the next check is a pointer compare and the older copy can go.
+    pub(crate) fn adopt(&mut self, origin: &Origin, mime: &SharedString) -> bool {
+        let same = self.origin.same(origin) && &self.mime == mime;
+        if same {
+            self.origin = origin.clone();
+        }
+        same
     }
 }
 
@@ -247,6 +271,13 @@ impl Render for Photo {
                             .object_fit(gpui::ObjectFit::Cover),
                     )
                     .into_any_element(),
+                None if self.failed => frame
+                    .bg(content(0.06))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon("circle-alert", 16.).text_color(content(0.45)))
+                    .into_any_element(),
                 // Until it decodes, a quiet square holds the photo's place.
                 None => frame.bg(content(0.06)).into_any_element(),
             };
@@ -262,7 +293,7 @@ impl Render for Photo {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon("file", 14.))
+                .child(icon(if self.failed { "circle-alert" } else { "file" }, 14.))
                 .into_any_element()
         }
     }
@@ -347,17 +378,11 @@ impl TranscriptView {
             let cached = self
                 .attachment_images
                 .get(&key)
-                .filter(|photo| photo.read(cx).matches(&origin, &file.mime))
+                .filter(|photo| photo.update(cx, |photo, _| photo.adopt(&origin, &file.mime)))
                 .cloned();
             let photo = cached.unwrap_or_else(|| {
                 let mime = file.mime.clone();
-                let photo = cx.new(|cx| {
-                    if whole {
-                        Photo::whole(origin, mime, cx)
-                    } else {
-                        Photo::new(origin, mime, cx)
-                    }
-                });
+                let photo = cx.new(|cx| Photo::new(origin, mime, whole, cx));
                 self.attachment_images.insert(key.clone(), photo.clone());
                 // Bound decoded image ownership while scrolling long histories.
                 while self.attachment_images.len() > 32
@@ -453,7 +478,7 @@ mod tests {
     }
 
     use gpui::{
-        Context, ImageSource, ImgResourceLoader, IntoElement, Render, Resource, Styled,
+        AppContext, Context, ImageSource, ImgResourceLoader, IntoElement, Render, Resource, Styled,
         TestAppContext, Window, img, px,
     };
 
@@ -487,5 +512,72 @@ mod tests {
         assert!(!cx.update(|window, _| window.has_image_atlas_entry(&image)));
         assert!(!cx.update(|_, cx| source.is_asset_cached(cx)));
         let _ = std::fs::remove_file(path);
+    }
+
+    fn manifest_row(text: String) -> monocode_core::transcript::Row {
+        monocode_core::transcript::Row {
+            role: monocode_core::transcript::attachments::ROLE.into(),
+            text,
+            first: true,
+            sent_at: None,
+        }
+    }
+
+    #[gpui::test]
+    fn a_rebuild_keeps_the_decoded_photo_of_an_embedded_image(cx: &mut TestAppContext) {
+        use base64::Engine;
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(png);
+        let manifest = serde_json::json!([
+            {"kind": "image", "name": "shot.png", "mimeType": "image/png", "data": data}
+        ])
+        .to_string();
+        let (view, cx) = cx.add_window_view(|_, _| crate::transcript::TranscriptView::new());
+        view.update(cx, |view, cx| {
+            let prompt = monocode_core::transcript::Row {
+                role: "user".into(),
+                text: "Look at this".into(),
+                first: true,
+                sent_at: None,
+            };
+            view.patch(0, vec![prompt, manifest_row(manifest)], cx);
+        });
+        cx.run_until_parked();
+        let photos = |view: &crate::transcript::TranscriptView| {
+            view.attachment_images
+                .values()
+                .map(|photo| photo.entity_id())
+                .collect::<Vec<_>>()
+        };
+        let before = view.update(cx, |view, _| photos(view));
+        assert_eq!(before.len(), 1);
+        // Saving a draft, a fold toggle and a commit-files load all rebuild.
+        view.update(cx, |view, cx| view.rebuild(0, cx));
+        cx.run_until_parked();
+        assert_eq!(view.update(cx, |view, _| photos(view)), before);
+    }
+
+    #[test]
+    fn an_unreadable_attachment_list_leaves_a_chip() {
+        let rows = [manifest_row("{not json".into())];
+        let (_, files) = super::message(&rows, 0, "");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name.as_ref(), "Unreadable attachments");
+        assert!(!files[0].image);
+    }
+
+    #[gpui::test]
+    fn a_photo_whose_file_cannot_be_read_says_so(cx: &mut TestAppContext) {
+        let missing =
+            std::env::temp_dir().join(format!("photo-missing-{}.png", std::process::id()));
+        let photo = cx.new(|cx| {
+            super::Photo::new(super::Origin::Path(missing), "image/png".into(), false, cx)
+        });
+        assert!(!photo.read_with(cx, |photo, _| photo.failed));
+        cx.run_until_parked();
+        assert!(photo.read_with(cx, |photo, _| photo.failed));
     }
 }
