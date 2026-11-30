@@ -1,4 +1,5 @@
 use super::*;
+use crate::transcript::Role;
 use habits::{Habit, Schedule};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -143,7 +144,7 @@ fn delivery_receipt_is_saved_with_the_user_message() {
     let mut db = Store::open(&path).unwrap();
     let session = db.create("codex", "/project").unwrap();
     let row = Row {
-        role: "user".into(),
+        role: Role::User,
         text: "hello".into(),
         first: true,
         sent_at: None,

@@ -1,11 +1,12 @@
 //! Local reference layout for the chat presentation.
+use monocode_core::transcript::Role as RowRole;
 use monocode_core::{
     tool::{ToolCall, ToolState},
     transcript::Transcript,
 };
 pub(crate) fn chat() -> Transcript {
     let mut t = Transcript::default();
-    t.begin("assistant");
+    t.begin(RowRole::Assistant);
     t.append("The new regression tests pass. They cover Markdown across storage chunks, repeated tool snapshots, and expanding reasoning while output changes. I also fixed a scroll issue where opening a disclosure could jump to the tail, and limited syntax highlighting to one background job at a time.");
     for (id, name, input, output, state) in [
         (
@@ -51,7 +52,7 @@ pub(crate) fn chat() -> Transcript {
             ToolState::Running,
         ),
     ] {
-        t.begin("tool");
+        t.begin(RowRole::Tool);
         t.rows.last_mut().unwrap().text = serde_json::to_string(&ToolCall {
             id: id.into(),
             name: name.into(),
@@ -69,7 +70,7 @@ pub(crate) fn chat() -> Transcript {
 /// Normal-session examples; no provider credentials or live turn are needed.
 pub(crate) fn visuals() -> Transcript {
     let mut transcript = Transcript::default();
-    transcript.begin("user");
+    transcript.begin(RowRole::User);
     transcript
         .append("Show interactive examples for exploring data and three-dimensional geometry.");
     for (id, title, source) in [
@@ -89,10 +90,10 @@ pub(crate) fn visuals() -> Transcript {
             title: title.into(),
             source: source.into(),
         };
-        transcript.begin("visual");
+        transcript.begin(RowRole::Visual);
         transcript.append(&serde_json::to_string(&document).unwrap());
     }
-    transcript.begin("assistant");
+    transcript.begin(RowRole::Assistant);
     transcript.append("The examples use a sample dataset. Their controls update locally, so you can explore them without starting an agent turn.");
     transcript
 }
@@ -101,9 +102,9 @@ pub(crate) fn visuals() -> Transcript {
 /// writes one after publishing each visual with visual_show.
 pub(crate) fn visual_story() -> Transcript {
     let mut transcript = Transcript::default();
-    transcript.begin("user");
+    transcript.begin(RowRole::User);
     transcript.append("How did deploys go this quarter? Anything I should worry about?");
-    transcript.begin("assistant");
+    transcript.begin(RowRole::Assistant);
     transcript.append("I'll pull the deploy history and chart what changed.");
     let tool = |id: &str, name: &str, input: String| {
         let mut call = ToolCall::new(id, name);
@@ -111,13 +112,13 @@ pub(crate) fn visual_story() -> Transcript {
         call.state = ToolState::Completed;
         serde_json::to_string(&call).unwrap()
     };
-    transcript.begin("tool");
+    transcript.begin(RowRole::Tool);
     transcript.append(&tool(
         "read-deploys",
         "Read",
         r#"{"file_path":"ops/deploys.json"}"#.into(),
     ));
-    transcript.begin("tool");
+    transcript.begin(RowRole::Tool);
     transcript.append(&tool(
         "count-deploys",
         "Bash",
@@ -155,22 +156,22 @@ pub(crate) fn visual_story() -> Transcript {
             source: source.into(),
         };
         let input = serde_json::json!({"title": title, "source": source}).to_string();
-        transcript.begin("tool");
+        transcript.begin(RowRole::Tool);
         transcript.append(&tool(
             &format!("check-{id}"),
             "monocode_visual:visual_check",
             input.clone(),
         ));
-        transcript.begin("tool");
+        transcript.begin(RowRole::Tool);
         transcript.append(&tool(
             &format!("show-{id}"),
             "monocode_visual:visual_show",
             input,
         ));
-        transcript.begin("visual");
+        transcript.begin(RowRole::Visual);
         transcript.append(&serde_json::to_string(&document).unwrap());
     }
-    transcript.begin("assistant");
+    transcript.begin(RowRole::Assistant);
     transcript.append(
         "Deploys had a strong quarter: volume climbed steadily and finished at a record 74 in the last week.
 
@@ -193,6 +194,7 @@ Nearly half come from flaky end-to-end tests rather than real regressions. Quara
 
 #[cfg(test)]
 mod tests {
+    use super::RowRole;
     #[test]
     fn native_visual_examples_pass_the_real_runtime_and_persist_as_messages() {
         let rows = super::visuals().rows;
@@ -202,7 +204,7 @@ mod tests {
             let end = (index + 1..rows.len())
                 .find(|&next| rows[next].first)
                 .unwrap_or(rows.len());
-            if rows[index].role == "visual" {
+            if rows[index].role == RowRole::Visual {
                 let source = rows[index..end]
                     .iter()
                     .map(|row| row.text.as_str())
@@ -223,7 +225,7 @@ mod tests {
         let rows = super::visual_story().rows;
         let answer: String = rows
             .iter()
-            .skip_while(|row| row.role != "assistant")
+            .skip_while(|row| row.role != RowRole::Assistant)
             .map(|row| row.text.as_str())
             .collect();
         let mut placed = std::collections::HashSet::new();
@@ -235,7 +237,7 @@ mod tests {
             let end = (index + 1..rows.len())
                 .find(|&next| rows[next].first)
                 .unwrap_or(rows.len());
-            if rows[index].role == "visual" {
+            if rows[index].role == RowRole::Visual {
                 let source: String = rows[index..end].iter().map(|r| r.text.as_str()).collect();
                 let document: monocode_core::visual::VisualDocument =
                     serde_json::from_str(&source).unwrap();

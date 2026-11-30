@@ -1,7 +1,11 @@
 //! SearchView.tsx/appSearch.ts: fuzzy titles and paths, literal message/content
 //! matches, stable identities, and the same per-scope ordering and limits.
 pub mod project;
-use crate::{files::ProjectFile, store::Session, transcript::Row};
+use crate::{
+    files::ProjectFile,
+    store::Session,
+    transcript::{message_end, message_text, Role, Row},
+};
 use std::{
     collections::HashMap,
     ops::Range,
@@ -277,20 +281,16 @@ pub fn snippet(text: &str, query: &str) -> String {
 pub fn message_hit(
     session: &Session,
     row: usize,
-    role: &str,
+    role: &Role,
     text: &str,
     query: &str,
     live: bool,
 ) -> Option<Hit> {
-    if !matches!(
-        role,
-        "user" | "assistant" | "tool" | "tasks" | "plan" | "image"
-    ) {
+    if !matches!(role, Role::User | Role::Assistant | Role::Tool) {
         return None;
     }
-    let text = if role == "tool" {
-        serde_json::from_str::<crate::tool::ToolCall>(text)
-            .ok()
+    let text = if *role == Role::Tool {
+        crate::transcript::decode_tool(text)
             .map(|t| {
                 let (a, b) = t.summary();
                 format!("{a}\n{b}\n{}\n{}", t.input, t.output)
@@ -321,18 +321,11 @@ pub fn messages(session: &Session, rows: &[Row], query: &str, cancel: &AtomicBoo
     let mut hits = vec![];
     let mut start = 0;
     while start < rows.len() && !cancel.load(Ordering::Acquire) {
-        let mut end = start + 1;
-        while end < rows.len() && !rows[end].first {
-            end += 1;
-        }
-        let text = rows[start..end]
-            .iter()
-            .map(|r| r.text.as_str())
-            .collect::<String>();
+        let text = message_text(rows, start);
         if let Some(hit) = message_hit(session, start, &rows[start].role, &text, query, true) {
             hits.push(hit);
         }
-        start = end;
+        start = message_end(rows, start);
     }
     hits
 }

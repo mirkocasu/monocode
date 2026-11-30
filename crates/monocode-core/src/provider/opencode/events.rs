@@ -598,23 +598,18 @@ impl State {
                     if !state["input"].is_null() {
                         call.input = state["input"].to_string();
                     }
-                    call.state = match state["status"].as_str() {
-                        Some("completed") => ToolState::Completed,
-                        Some("error" | "failed") => ToolState::Failed,
-                        Some("cancelled" | "canceled" | "aborted") => ToolState::Cancelled,
-                        _ => ToolState::Running,
-                    };
-                    call.output =
-                        state["output"]
-                            .as_str()
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| {
-                                if call.state == ToolState::Failed {
-                                    error_message(&state["error"])
-                                } else {
-                                    String::new()
-                                }
-                            });
+                    call.state = tool_state(state);
+                    call.output = state["output"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            if call.state == ToolState::Failed {
+                                error_message(&state["error"])
+                            } else {
+                                String::new()
+                            }
+                        })
+                        .into();
                     if matches!(call.name.as_str(), "task" | "agent" | "subagent") {
                         call.panel = Some(Panel::Agent(AgentRun::from_input(&state["input"])));
                     }
@@ -672,12 +667,7 @@ impl State {
             if !state["input"].is_null() {
                 tool.input = state["input"].to_string();
             }
-            tool.state = match state["status"].as_str() {
-                Some("completed") => ToolState::Completed,
-                Some("error") => ToolState::Failed,
-                Some("cancelled" | "canceled" | "aborted") => ToolState::Cancelled,
-                _ => ToolState::Running,
-            };
+            tool.state = tool_state(state);
             tool.output = state["output"]
                 .as_str()
                 .map(str::to_owned)
@@ -687,8 +677,8 @@ impl State {
                     } else {
                         String::new()
                     }
-                });
-            tool.bound_output();
+                })
+                .into();
             let mut bound_child = None;
             if matches!(tool.name.as_str(), "task" | "agent" | "subagent") {
                 let child = [&state["metadata"], state, &state["input"]]
@@ -909,6 +899,13 @@ fn content_text(value: &Value) -> String {
             })
             .collect()
     })
+}
+/// A tool part's state, read the same way for child and top-level parts.
+fn tool_state(state: &Value) -> ToolState {
+    state["status"]
+        .as_str()
+        .and_then(ToolState::from_status)
+        .unwrap_or(ToolState::Running)
 }
 pub(super) fn error_message(value: &Value) -> String {
     value

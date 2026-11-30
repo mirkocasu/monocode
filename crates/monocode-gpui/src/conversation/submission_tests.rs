@@ -1,5 +1,6 @@
 use super::*;
 use gpui::{TestAppContext, WindowHandle};
+use monocode_core::transcript::Role as RowRole;
 use monocode_core::{store::Store, transcript::attachments};
 use std::sync::Mutex;
 
@@ -122,10 +123,10 @@ fn send_paints_before_storage_and_keeps_one_message_after_startup_failure(cx: &m
                         .collect::<String>(),
                     text
                 );
-                assert_eq!(rows.last().unwrap().role, "assistant");
+                assert_eq!(rows.last().unwrap().role, RowRole::Assistant);
                 let manifest = rows
                     .iter()
-                    .find(|row| row.role == attachments::ROLE)
+                    .find(|row| row.role == monocode_core::transcript::Role::Attachments)
                     .unwrap();
                 assert_eq!(
                     attachments::paths(manifest).unwrap(),
@@ -158,7 +159,7 @@ fn send_paints_before_storage_and_keeps_one_message_after_startup_failure(cx: &m
                     rows[0].sent_at, sent_at,
                     "acceptance keeps the original send time"
                 );
-                assert_eq!(rows.last().unwrap().role, "error");
+                assert_eq!(rows.last().unwrap().role, RowRole::Error);
                 assert_eq!(
                     rows,
                     locked(&view.store)
@@ -244,7 +245,7 @@ fn worktree_setup_shows_the_prompt_immediately_and_preserves_it_on_failure(
             assert_eq!(view.follow_ups.state.messages[0].text, "Follow up");
             let rows = view.transcript.read(cx).source_rows();
             assert_eq!(rows[0].text, "Start in a worktree");
-            assert_eq!(rows.last().unwrap().role, "error");
+            assert_eq!(rows.last().unwrap().role, RowRole::Error);
             assert_eq!(
                 rows,
                 locked(&view.store)

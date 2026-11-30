@@ -1,5 +1,6 @@
 //! Retain unchanged text-row heights and share probes within each frame.
 use super::*;
+use monocode_core::transcript::Role as RowRole;
 
 #[derive(PartialEq)]
 struct LayoutStyle {
@@ -115,7 +116,7 @@ impl TranscriptView {
     pub(super) fn split_prompt_width(&mut self, ix: usize, window: &Window) -> Option<Pixels> {
         let row = &self.rows[ix];
         let message = &self.messages[row.message];
-        if !self.chat_layout || message.role != "user" || (row.first && row.last) {
+        if !self.chat_layout || message.role != RowRole::User || (row.first && row.last) {
             return None;
         }
         let fingerprint = message.prompt_fingerprint;
@@ -661,16 +662,16 @@ mod tests {
         probe(window, cx, |view, window, cx| {
             view.visible = false;
             let mut transcript = monocode_core::transcript::Transcript::default();
-            transcript.begin("user");
+            transcript.begin(RowRole::User);
             transcript.append(&"An earlier prompt\n".repeat(13));
-            transcript.begin("assistant");
+            transcript.begin(RowRole::Assistant);
             transcript.append("An earlier answer");
-            let prompt = transcript.begin("user");
+            let prompt = transcript.begin(RowRole::User);
             transcript.append(&format!(
                 "A wide prompt line for measurement\n{}",
                 "x\n".repeat(512)
             ));
-            let assistant = transcript.begin("assistant");
+            let assistant = transcript.begin(RowRole::Assistant);
             transcript.append("Answer");
             view.expanded_prompts.insert(0);
             view.expanded_prompts.insert(prompt);
@@ -737,12 +738,12 @@ mod tests {
             assert!(view.mono && view.chat_layout);
             view.visible = false;
             let mut transcript = monocode_core::transcript::Transcript::default();
-            let prompt = transcript.begin("user");
+            let prompt = transcript.begin(RowRole::User);
             transcript.append(&format!(
                 "A wide prompt line for measurement\n{}",
                 "x\n".repeat(64)
             ));
-            let assistant = transcript.begin("assistant");
+            let assistant = transcript.begin(RowRole::Assistant);
             transcript.append("Answer");
             view.expanded_prompts.insert(prompt);
             view.patch(0, transcript.rows, cx);
@@ -770,7 +771,7 @@ mod tests {
             }
             // The manifest after a prompt changes its attachments, not its text.
             let manifest = Row {
-                role: monocode_core::transcript::attachments::ROLE.into(),
+                role: RowRole::Attachments,
                 text: monocode_core::transcript::attachments::from_paths(&[
                     std::path::PathBuf::from("/tmp/notes.txt"),
                 ])
@@ -798,9 +799,9 @@ mod tests {
         let window = chat(cx);
         let (prompt, width, viewport, fresh) = probe(window, cx, |view, window, cx| {
             let mut transcript = monocode_core::transcript::Transcript::default();
-            let prompt = transcript.begin("user");
+            let prompt = transcript.begin(RowRole::User);
             transcript.append(&format!("A wide prompt line\n{}", "x\n".repeat(24)));
-            transcript.begin("assistant");
+            transcript.begin(RowRole::Assistant);
             transcript.append("Answer");
             view.expanded_prompts.insert(prompt);
             view.patch(0, transcript.rows, cx);

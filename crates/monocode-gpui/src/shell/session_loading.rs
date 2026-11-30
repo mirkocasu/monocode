@@ -185,6 +185,7 @@ impl NewSessionDefaults {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+    use monocode_core::transcript::Role as RowRole;
     use monocode_core::{agent::Settings, store::Store};
 
     #[gpui::test]
@@ -385,7 +386,7 @@ mod tests {
                                 summary.id,
                                 0,
                                 &[monocode_core::transcript::Row {
-                                    role: "assistant".into(),
+                                    role: RowRole::Assistant,
                                     text: format!("Saved answer {i}"),
                                     first: true,
                                     sent_at: None,

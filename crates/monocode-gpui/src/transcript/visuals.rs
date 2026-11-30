@@ -1,6 +1,7 @@
 //! Visuals are persistent transcript messages with lazily created native views.
 use super::*;
 use crate::visuals::{VisualChanged, VisualView};
+use monocode_core::transcript::Role as RowRole;
 use monocode_core::visual::VisualDocument;
 
 // Each view owns a bounded script interpreter. Long conversations must not
@@ -97,7 +98,7 @@ impl TranscriptView {
         let mut at = self.source.len();
         while at > 0 {
             at -= 1;
-            if self.source[at].role != "visual" || !self.source[at].first {
+            if self.source[at].role != RowRole::Visual || !self.source[at].first {
                 continue;
             }
             let end = (at + 1..self.source.len())
@@ -199,7 +200,7 @@ mod tests {
         let tool = ToolCall::new("read", "Read");
         rows.push(row("tool", serde_json::to_string(&tool).unwrap()));
         let mut visual = monocode_core::transcript::Transcript::default();
-        visual.begin("visual");
+        visual.begin(RowRole::Visual);
         visual.append(&serde_json::to_string(&doc).unwrap());
         rows.extend(visual.rows);
         rows.push(row("assistant", "The results are ready.".into()));
@@ -228,7 +229,7 @@ mod tests {
         let view = cx.new(|_| TranscriptView::new());
         let doc = document("plot-1");
         let mut visual = monocode_core::transcript::Transcript::default();
-        visual.begin("visual");
+        visual.begin(RowRole::Visual);
         visual.append(&serde_json::to_string(&doc).unwrap());
         let mut rows = vec![row("user", "Compare the runs".into())];
         rows.extend(visual.rows);

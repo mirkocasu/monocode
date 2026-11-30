@@ -2,6 +2,7 @@
 //! Like a messaging app, a badge marks each new day; times stay on messages.
 use super::*;
 use chrono::{DateTime, Datelike, Local, NaiveDate};
+use monocode_core::transcript::Role as RowRole;
 
 pub(super) fn full_stamp(at: u64) -> String {
     i64::try_from(at)
@@ -85,7 +86,7 @@ pub(super) fn opens_later_day(source: &[Row], start: usize) -> bool {
     let Some(day) = row.sent_at.and_then(local_day) else {
         return false;
     };
-    row.role == "assistant"
+    row.role == RowRole::Assistant
         && row.first
         && source[..start]
             .iter()
@@ -116,7 +117,7 @@ impl TranscriptView {
             return None;
         }
         let row = self.source.get(start)?;
-        let stamp = if row.role == "user" {
+        let stamp = if row.role == RowRole::User {
             start
         } else if row.is_prompt() {
             return None;
@@ -131,7 +132,10 @@ impl TranscriptView {
                     .flatten();
             }
             let prompt = self.prompt_start(turn);
-            if self.source[prompt..turn].iter().any(|r| r.role == "user") {
+            if self.source[prompt..turn]
+                .iter()
+                .any(|r| r.role == RowRole::User)
+            {
                 return None;
             }
             prompt
@@ -352,25 +356,25 @@ mod tests {
                             0,
                             vec![
                                 Row {
-                                    role: "user".into(),
+                                    role: RowRole::User,
                                     text: "Yesterday's message".into(),
                                     first: true,
                                     sent_at: Some(now - 86_400_000),
                                 },
                                 Row {
-                                    role: "assistant".into(),
+                                    role: RowRole::Assistant,
                                     text: "First reply".into(),
                                     first: true,
                                     sent_at: None,
                                 },
                                 Row {
-                                    role: "user".into(),
+                                    role: RowRole::User,
                                     text: "Today's message".into(),
                                     first: true,
                                     sent_at: Some(now),
                                 },
                                 Row {
-                                    role: "assistant".into(),
+                                    role: RowRole::Assistant,
                                     text: "Second reply".into(),
                                     first: true,
                                     sent_at: None,

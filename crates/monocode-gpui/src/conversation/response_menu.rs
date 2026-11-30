@@ -368,6 +368,7 @@ mod tests {
     use super::*;
     use gpui::{TestAppContext, WindowHandle};
     use monocode_core::store::Store;
+    use monocode_core::transcript::Role as RowRole;
     use std::sync::Mutex;
 
     #[test]
@@ -406,13 +407,13 @@ mod tests {
                         0,
                         vec![
                             monocode_core::transcript::Row {
-                                role: "user".into(),
+                                role: RowRole::User,
                                 text: "Review the footer".into(),
                                 first: true,
                                 sent_at: None,
                             },
                             monocode_core::transcript::Row {
-                                role: "assistant".into(),
+                                role: RowRole::Assistant,
                                 text: "The footer is ready.".into(),
                                 first: true,
                                 sent_at: None,

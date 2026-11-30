@@ -705,6 +705,7 @@ fn skeleton() -> AnyElement {
 mod tests {
     use super::*;
     use gpui::{Bounds, TestAppContext, WindowBounds, WindowOptions, point, size};
+    use monocode_core::transcript::Role as RowRole;
 
     #[gpui::test]
     fn a_prompt_with_a_plain_link_wraps_inside_its_bubble(cx: &mut TestAppContext) {
@@ -724,7 +725,7 @@ mod tests {
         window
             .update(cx, |view, _, cx| {
                 let mut source = monocode_core::transcript::Transcript::default();
-                source.begin("user");
+                source.begin(RowRole::User);
                 source.append(&format!(
                     "{}see https://github.com/spacedriveapp/spacedrive for ideas",
                     "a long sentence that needs several lines ".repeat(8)
@@ -790,7 +791,7 @@ mod tests {
         window
             .update(cx, |view, _, cx| {
                 let mut source = monocode_core::transcript::Transcript::default();
-                source.begin("user");
+                source.begin(RowRole::User);
                 source.append(&format!(
                     "hey lets review this pr\n\nhttps://github.com/acme/chip-test/pull/1142 its for the native one\n{tail}"
                 ));

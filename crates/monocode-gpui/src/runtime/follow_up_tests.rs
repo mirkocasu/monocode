@@ -1,4 +1,5 @@
 use super::*;
+use monocode_core::transcript::Role as RowRole;
 use monocode_core::{agent::Decision, follow_up::Message};
 use std::{os::unix::fs::PermissionsExt, path::PathBuf};
 
@@ -111,7 +112,7 @@ for line in sys.stdin:
         if !update.finished && update.follow_up_delivered.contains(&message.id) {
             let prompt = update.rows.iter().position(Row::is_prompt).unwrap();
             let response = update.rows.last().unwrap();
-            assert_eq!(response.role, "assistant");
+            assert_eq!(response.role, RowRole::Assistant);
             assert!(response.first && response.text.is_empty());
             assert!(prompt < update.rows.len() - 1);
             assert_eq!(update.rows[prompt].sent_at, message.sent_at);
@@ -141,6 +142,6 @@ for line in sys.stdin:
     assert!(receipt_seen);
     let saved = locked(&store).unwrap().load(session).unwrap();
     let after = saved.rows.iter().find(|row| row.text == "After").unwrap();
-    assert_eq!(after.role, "assistant");
+    assert_eq!(after.role, RowRole::Assistant);
     assert_eq!(saved.rows.last(), Some(after));
 }

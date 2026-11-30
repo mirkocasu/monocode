@@ -2,7 +2,10 @@
 //! useful follow-ups and propose them. The app gathers short headlines of what
 //! changed; the Mono opens details itself only when something looks worth it.
 use super::files;
-use crate::{store::Session, transcript::Row};
+use crate::{
+    store::Session,
+    transcript::{Role, Row},
+};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -127,13 +130,13 @@ pub fn model(
 pub fn brief(rows: &[Row]) -> String {
     let mut exchanges: Vec<(String, String)> = Vec::new();
     for row in rows {
-        if row.role == "user" {
+        if row.role == Role::User {
             if row.first || exchanges.is_empty() {
                 exchanges.push((row.text.clone(), String::new()));
             } else if let Some(last) = exchanges.last_mut() {
                 last.0.push_str(&row.text);
             }
-        } else if row.role == "assistant" {
+        } else if row.role == Role::Assistant {
             if let Some(last) = exchanges.last_mut() {
                 if row.first {
                     last.1 = row.text.clone();
@@ -247,23 +250,23 @@ pub fn idle_sessions<'a>(
 /// The final user message and the end of the agent's reply: enough to notice
 /// an unanswered plan or question without loading the conversation.
 pub fn last_exchange(rows: &[Row]) -> (String, String) {
-    let Some(prompt) = rows.iter().rposition(|r| r.role == "user" && r.first) else {
+    let Some(prompt) = rows.iter().rposition(|r| r.role == Role::User && r.first) else {
         return (String::new(), String::new());
     };
     let user = rows[prompt..]
         .iter()
-        .take_while(|r| r.role == "user")
+        .take_while(|r| r.role == Role::User)
         .map(|r| r.text.as_str())
         .collect::<String>();
     let reply_start = rows[prompt..]
         .iter()
-        .rposition(|r| r.role == "assistant" && r.first)
+        .rposition(|r| r.role == Role::Assistant && r.first)
         .map(|i| prompt + i);
     let agent = reply_start
         .map(|at| {
             rows[at..]
                 .iter()
-                .take_while(|r| r.role == "assistant")
+                .take_while(|r| r.role == Role::Assistant)
                 .map(|r| r.text.as_str())
                 .collect::<String>()
         })

@@ -3,8 +3,8 @@ use super::Store;
 use crate::{
     agent::Settings,
     provider::Kind,
-    tool::{ToolCall, ToolState},
-    transcript::Transcript,
+    tool::ToolState,
+    transcript::{set_tool_call, tool_call, Transcript},
 };
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Value};
@@ -200,7 +200,7 @@ fn import_sessions(
                 insert.execute(params![
                     id,
                     ix as i64,
-                    row.role,
+                    row.role.as_str(),
                     row.text,
                     row.first,
                     row.sent_at.map(|at| at.min(i64::MAX as u64) as i64)
@@ -257,78 +257,17 @@ pub fn native_model(model: &str, provider: &str) -> Option<String> {
 
 fn transcript(blocks: &[Value]) -> rusqlite::Result<Transcript> {
     let mut transcript = Transcript::default();
-    for block in blocks {
-        if block["draft"] == true || block["internal"] == true {
-            continue;
-        }
-        let role = block["role"].as_str().unwrap_or("system");
-        let text = block["text"].as_str().unwrap_or("");
-        if block["interjection"].is_object() {
-            let note = crate::transcript::Interjection {
-                text: text.into(),
-                custom_type: block["interjection"]["customType"]
-                    .as_str()
-                    .unwrap_or("custom")
-                    .into(),
-                severity: block["interjection"]["severity"]
-                    .as_str()
-                    .map(str::to_owned),
-            };
-            transcript.begin("interjection");
-            transcript.append(&serde_json::to_string(&note).map_err(invalid)?);
-        } else if role == "tool" {
-            let tool = &block["tool"];
-            let preview = &tool["preview"];
-            let name = match tool["kind"].as_str().unwrap_or("") {
-                "read" => "Read",
-                "write" => "Write",
-                "edit" => "Edit",
-                "search" => "Grep",
-                "execute" => "Bash",
-                _ => tool["title"].as_str().unwrap_or(text),
-            };
-            let mut call = ToolCall {
-                id: tool["callId"].as_str().or(block["id"].as_str()).unwrap_or("imported-tool").into(),
-                name: name.into(),
-                input: json!({"command":preview["title"].as_str().or(tool["title"].as_str()).unwrap_or(text),
-                    "path":preview["path"],"query":preview["query"]}).to_string(),
-                output: tool["detail"].as_str().filter(|s| !s.is_empty()).or(preview["output"].as_str()).unwrap_or("").into(),
-                panel: crate::tool::tasks::from_desktop(block),
-                display: None,
-                // Imported activity is historical, never an active native job.
-                state: match tool["status"].as_str() {
-                    Some("failed" | "error") => ToolState::Failed,
-                    Some("cancelled" | "canceled" | "aborted") => ToolState::Cancelled,
-                    _ => ToolState::Completed,
-                },
-            };
-            call.bound_output();
-            transcript.begin("tool");
-            transcript.rows.last_mut().unwrap().text =
-                serde_json::to_string(&call).map_err(invalid)?;
-        } else if role == "tasks" && crate::tool::tasks::from_desktop(block).is_some() {
-            let mut call = ToolCall::new(block["id"].as_str().unwrap_or(""), "update_plan");
-            call.input = block["taskList"].to_string();
-            call.panel = crate::tool::tasks::from_desktop(block);
-            call.state = ToolState::Completed;
-            transcript.begin("tool");
-            transcript.rows.last_mut().unwrap().text =
-                serde_json::to_string(&call).map_err(invalid)?;
-        } else {
-            if text.is_empty() {
-                continue;
+    for block in blocks.iter().filter(|block| block["internal"] != true) {
+        let mut rows =
+            super::shared::blocks::project(std::slice::from_ref(block)).map_err(invalid)?;
+        // Imported activity is historical, never an active native job.
+        for at in 0..rows.len() {
+            if let Some(mut call) = tool_call(&rows, at).filter(|c| c.state == ToolState::Running) {
+                call.state = ToolState::Completed;
+                set_tool_call(&mut rows, at, &call);
             }
-            transcript.begin(match role {
-                "user" | "assistant" | "reasoning" => role,
-                "plan" | "tasks" => "assistant",
-                _ => "system",
-            });
-            transcript.append(text);
         }
-        // Imported history must not acquire today's send time.
-        if let Some(row) = transcript.rows.iter_mut().rev().find(|r| r.first) {
-            row.sent_at = block["sentAt"].as_u64().or(block["startedAt"].as_u64());
-        }
+        transcript.rows.extend(rows);
     }
     Ok(transcript)
 }
@@ -336,6 +275,7 @@ fn transcript(blocks: &[Value]) -> rusqlite::Result<Transcript> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{tool::ToolCall, transcript::Role};
 
     fn source(path: &Path) -> Connection {
         let source = Connection::open(path).unwrap();
@@ -378,6 +318,8 @@ mod tests {
                 {"role":"reasoning","text":"Visible summary"},
                 {"role":"tool","id":"tool-1","text":"Run tests","tool":{
                     "kind":"execute","title":"cargo test","status":"error","detail":"🙂".repeat(20000)}},
+                {"role":"tool","id":"tool-2","text":"src/lib.rs","tool":{
+                    "kind":"read","nativeName":"Read","nativeInput":"{\"file_path\":\"src/lib.rs\"}"}},
                 {"role":"assistant","text":text},
                 {"role":"user","text":"Unsent draft","draft":true},
                 {"role":"user","text":"Internal prompt","internal":true}
@@ -427,10 +369,12 @@ mod tests {
         let tool: ToolCall = serde_json::from_str(&history.rows[2].text).unwrap();
         assert_eq!(tool.state, ToolState::Failed);
         assert!(tool.output.starts_with("… earlier output omitted …\n"));
+        let read: ToolCall = serde_json::from_str(&history.rows[3].text).unwrap();
+        assert_eq!(read.input, r#"{"file_path":"src/lib.rs"}"#);
         let answer: Vec<_> = history
             .rows
             .iter()
-            .filter(|r| r.role == "assistant")
+            .filter(|r| r.role == Role::Assistant)
             .collect();
         assert_eq!(
             answer.iter().map(|r| r.text.as_str()).collect::<String>(),

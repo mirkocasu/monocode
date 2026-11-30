@@ -16,7 +16,7 @@ mod tests;
 use crate::{
     project_appearance::{Background, COLORS, MASCOTS},
     store::Store,
-    transcript::Row,
+    transcript::{Role, Row},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -446,7 +446,7 @@ pub fn rotation_brief(rows: &[Row]) -> String {
             } else if let Some(last) = exchanges.last_mut() {
                 last.0.push_str(&row.text);
             }
-        } else if row.role == "assistant" {
+        } else if row.role == Role::Assistant {
             if let Some(last) = exchanges.last_mut() {
                 if row.first {
                     last.1 = row.text.clone();

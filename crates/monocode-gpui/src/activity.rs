@@ -3,7 +3,7 @@ use gpui::{
     AnyElement, App, Bounds, ContentMask, Element, ElementId, GlobalElementId, InspectorElementId,
     LayoutId, Pixels, StyledText, Window, point, prelude::*,
 };
-use monocode_core::tool::{ToolCall, ToolState};
+use monocode_core::tool::{ToolAction, ToolCall, ToolState};
 use std::collections::HashSet;
 
 /// Shade a fixed glyph layout. Animated StyledText highlights change font-run
@@ -143,12 +143,12 @@ pub(crate) fn summary(tools: &[ToolCall], live: bool) -> (String, &'static str) 
     for tool in tools {
         let (action, target) = tool.summary();
         let visual = tool.visual_step();
-        let kind = match action.as_str() {
+        let kind = match action {
             _ if visual.is_some() => "visual",
-            "Read" | "List" | "Search" | "Find" => "research",
-            "Edit" | "Write" => "edit",
-            "Run" => "run",
-            "Agent" => "agent",
+            _ if action.is_research() => "research",
+            _ if action.is_edit() => "edit",
+            ToolAction::Run => "run",
+            ToolAction::Agent => "agent",
             _ => "other",
         };
         if !order.contains(&kind) {
@@ -164,18 +164,18 @@ pub(crate) fn summary(tools: &[ToolCall], live: bool) -> (String, &'static str) 
             }
             continue;
         }
-        match action.as_str() {
-            "Read" => {
+        match action {
+            ToolAction::Read => {
                 read_calls += 1;
                 reads.insert(target);
             }
-            "Edit" | "Write" => {
+            ToolAction::Edit | ToolAction::Write => {
                 edit_calls += 1;
                 edits.insert(target);
             }
-            "Search" | "Find" | "List" => searches += 1,
-            "Run" => commands += 1,
-            "Agent" => {
+            ToolAction::Search | ToolAction::Find | ToolAction::List => searches += 1,
+            ToolAction::Run => commands += 1,
+            ToolAction::Agent => {
                 agents += 1;
                 if matches!(tool.state, ToolState::Failed | ToolState::Cancelled) {
                     failed_agents += 1;

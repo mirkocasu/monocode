@@ -1,7 +1,10 @@
 //! Reasoning and calls share a phase until assistant prose starts the next one.
 use monocode_core::{
-    tool::{ToolCall, ToolState, tasks::Panel},
-    transcript::Row,
+    tool::{
+        ToolCall, ToolState,
+        tasks::{Panel, PanelKind},
+    },
+    transcript::{Role as RowRole, Row, decode_tool, message_end, message_text},
 };
 use std::collections::{HashMap, HashSet};
 
@@ -36,9 +39,9 @@ pub(crate) fn collect(rows: &[Row], from: usize, streaming: bool) -> Phases {
         .iter()
         .rposition(Row::is_prompt)
         .map_or(0, |i| i + 1);
-    let mut leading = !rows[turn..from]
-        .iter()
-        .any(|r| r.role == "tool" || (r.role == "assistant" && !r.text.trim().is_empty()));
+    let mut leading = !rows[turn..from].iter().any(|r| {
+        r.role == RowRole::Tool || (r.role == RowRole::Assistant && !r.text.trim().is_empty())
+    });
     let flush = |end, members: &mut Vec<usize>, calls: &mut Vec<ToolCall>, result: &mut Phases| {
         if let (Some(&start), Some(&last)) = (members.first(), members.last()) {
             for &at in members.iter() {
@@ -57,27 +60,25 @@ pub(crate) fn collect(rows: &[Row], from: usize, streaming: bool) -> Phases {
     // Only rebuild the changed suffix; older tool payloads stay virtualized.
     let mut at = from;
     while at < rows.len() {
-        let end = (at + 1..rows.len())
-            .find(|&i| rows[i].first)
-            .unwrap_or(rows.len());
-        let role = rows[at].role.as_str();
+        let end = message_end(rows, at);
+        let role = &rows[at].role;
         let readable = rows[at..end].iter().any(|r| !r.text.trim().is_empty());
-        if matches!(role, "reasoning" | "assistant") && !readable {
+        if matches!(role, RowRole::Reasoning | RowRole::Assistant) && !readable {
             result.hidden.insert(at);
-        } else if role == "reasoning" {
+        } else if *role == RowRole::Reasoning {
             members.push(at);
-        } else if role == "tool"
-            && let Ok(mut call) = serde_json::from_str::<ToolCall>(&rows[at].text)
+        } else if *role == RowRole::Tool
+            && let Some(mut call) = decode_tool(&message_text(rows, at))
         {
-            let standalone = match call.panel() {
-                Some(Panel::Agent(_))
+            let standalone = match call.panel_kind() {
+                Some(PanelKind::Agent)
                     if live_turn.is_some_and(|turn| at >= turn)
                         || matches!(call.state, ToolState::Failed | ToolState::Cancelled) =>
                 {
                     result.pinned.insert(at);
                     true
                 }
-                Some(Panel::Tasks(_)) => true,
+                Some(PanelKind::Tasks) => true,
                 _ => false,
             };
             if standalone {
@@ -94,7 +95,7 @@ pub(crate) fn collect(rows: &[Row], from: usize, streaming: bool) -> Phases {
             }
             members.push(at);
             // Summaries never need command output; do not retain another copy.
-            call.output = String::new();
+            call.output.clear();
             if let Some(Panel::Agent(run)) = &mut call.panel {
                 run.steps.clear();
             }
@@ -103,18 +104,18 @@ pub(crate) fn collect(rows: &[Row], from: usize, streaming: bool) -> Phases {
             if compaction {
                 flush(end, &mut members, &mut calls, &mut result);
             }
-        } else if role == "visual" {
+        } else if *role == RowRole::Visual {
             // A visual published mid-work belongs to that work; it must not
             // split the group around the call that published it.
         } else {
             // React's first assistant message replaces the initial private think.
-            if role == "assistant" && leading && calls.is_empty() {
+            if *role == RowRole::Assistant && leading && calls.is_empty() {
                 result.hidden.extend(members.drain(..));
             }
             flush(at, &mut members, &mut calls, &mut result);
             if rows[at].is_prompt() {
                 leading = true;
-            } else if role != "system" {
+            } else if *role != RowRole::System {
                 leading = false;
             }
         }

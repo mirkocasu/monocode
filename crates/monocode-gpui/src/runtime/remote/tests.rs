@@ -1,5 +1,6 @@
 use super::*;
 use monocode_core::remote::{Connections, Machine};
+use monocode_core::transcript::Role as RowRole;
 use std::{
     io::{BufRead, BufReader, Write},
     net::TcpListener,
@@ -651,7 +652,8 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     let rows = run_action(settings, "Hello fixture");
     assert!(
         rows.iter()
-            .any(|row| row.role == "assistant" && row.text.contains("Native fixture completed"))
+            .any(|row| row.role == RowRole::Assistant
+                && row.text.contains("Native fixture completed"))
     );
     let binding = locked(&store)
         .unwrap()

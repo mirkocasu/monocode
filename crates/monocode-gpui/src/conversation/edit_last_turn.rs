@@ -1,5 +1,6 @@
 //! Last-turn editing recalls first, and rewinds only when the user resubmits.
 use super::*;
+use monocode_core::transcript::Role as RowRole;
 use monocode_core::{provider, store::EditSnapshot, transcript::Row};
 use std::path::PathBuf;
 
@@ -18,7 +19,8 @@ impl State {
 }
 
 fn latest_user(rows: &[Row]) -> Option<usize> {
-    rows.iter().rposition(|row| row.first && row.role == "user")
+    rows.iter()
+        .rposition(|row| row.first && row.role == RowRole::User)
 }
 impl Conversation {
     pub(super) fn cancel_edit_last_turn(&mut self, cx: &mut Context<Self>) -> bool {
@@ -359,9 +361,9 @@ mod tests {
         store.provider_id(session.id, "thread").unwrap();
         session.provider_id = Some("thread".into());
         let mut transcript = Transcript::default();
-        transcript.begin("user");
+        transcript.begin(RowRole::User);
         transcript.append("Original");
-        transcript.begin("assistant");
+        transcript.begin(RowRole::Assistant);
         transcript.append("Answer");
         store.write_rows(session.id, 0, &transcript.rows).unwrap();
         let edit = store
@@ -420,9 +422,9 @@ mod tests {
         store.provider_id(session.id, "thread").unwrap();
         session.provider_id = Some("thread".into());
         let mut transcript = Transcript::default();
-        transcript.begin("user");
+        transcript.begin(RowRole::User);
         transcript.append("Original");
-        transcript.begin("assistant");
+        transcript.begin(RowRole::Assistant);
         transcript.append("Answer");
         store.write_rows(session.id, 0, &transcript.rows).unwrap();
         let edit = store
@@ -461,7 +463,7 @@ mod tests {
         store.provider_id(session.id, "original").unwrap();
         session.provider_id = Some("original".into());
         let mut transcript = Transcript::default();
-        transcript.begin("user");
+        transcript.begin(RowRole::User);
         transcript.append("Original");
         store.write_rows(session.id, 0, &transcript.rows).unwrap();
         let edit = store

@@ -1,6 +1,7 @@
 //! AgentTranscript's HandoffDivider: a rule with the new provider's mark above
 //! the first prompt another provider answers.
 use super::*;
+use monocode_core::transcript::Role as RowRole;
 
 impl TranscriptView {
     /// The provider that answered, or is answering, the prompt at `start`.
@@ -19,12 +20,12 @@ impl TranscriptView {
     }
 
     pub(super) fn provider_separator(&self, start: usize) -> Option<gpui::AnyElement> {
-        if self.mono || self.document || self.source.get(start)?.role != "user" {
+        if self.mono || self.document || self.source.get(start)?.role != RowRole::User {
             return None;
         }
         let previous = self.source[..start]
             .iter()
-            .rposition(|row| row.first && row.role == "user")?;
+            .rposition(|row| row.first && row.role == RowRole::User)?;
         let provider = self.prompt_provider(start)?;
         if self.prompt_provider(previous)? == provider {
             return None;

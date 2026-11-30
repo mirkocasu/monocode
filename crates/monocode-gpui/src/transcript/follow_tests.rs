@@ -1,5 +1,6 @@
 use super::*;
 use gpui::{TestAppContext, WindowBounds, WindowOptions, point};
+use monocode_core::transcript::Role as RowRole;
 
 fn row(role: &str, text: &str) -> Row {
     Row {
@@ -941,9 +942,9 @@ fn multiline_sends_keep_sliding_when_the_composer_shrinks_and_delivery_is_immedi
                     }
                     view.streaming(true, cx);
                     let mut delivered = monocode_core::transcript::Transcript::default();
-                    delivered.begin("user");
+                    delivered.begin(RowRole::User);
                     delivered.append(&sent);
-                    delivered.begin("assistant");
+                    delivered.begin(RowRole::Assistant);
                     for row in &mut delivered.rows {row.sent_at=None;}
                     view.patch(2, delivered.rows, cx);
                     view.set_pending(Vec::new(), cx);
@@ -1045,7 +1046,7 @@ fn delivery_does_not_restart_settled_bubbles_or_override_reduced_motion(cx: &mut
                 }
                 view.streaming(true, cx);
                 let mut delivered = monocode_core::transcript::Transcript::default();
-                delivered.begin("user");
+                delivered.begin(RowRole::User);
                 delivered.append(&text);
                 assert!(delivered.rows.len() > 1);
                 view.patch(0, delivered.rows, cx);
@@ -1222,7 +1223,7 @@ fn mono_badge_ticker_tracks_work_at_the_top_of_the_turn(cx: &mut TestAppContext)
                     id: "work".into(),
                     name: name.into(),
                     input: input.into(),
-                    output: String::new(),
+                    output: Default::default(),
                     state: ToolState::Running,
                     panel: None,
                     display: None,
@@ -1580,8 +1581,9 @@ fn a_notification_continuing_a_turn_does_not_move_the_chat(cx: &mut TestAppConte
     tool.input = serde_json::json!({
         "cmd": "'/Applications/Monocode Native.app/Contents/MacOS/monocode-gpui' app sessions.start --json '{}'"
     }).to_string();
-    tool.output =
-        serde_json::json!({"ok": true, "result": {"sessionId": 776, "accepted": true}}).to_string();
+    tool.output = serde_json::json!({"ok": true, "result": {"sessionId": 776, "accepted": true}})
+        .to_string()
+        .into();
     tool.state = ToolState::Completed;
     window
         .update(cx, |view, _, cx| {
@@ -2080,9 +2082,9 @@ fn tool(ix: usize, done: bool) -> Row {
             name: "Bash".into(),
             input: format!(r#"{{"command":"rg pattern-{ix} src"}}"#),
             output: if done {
-                "match\n".repeat(6)
+                "match\n".repeat(6).into()
             } else {
-                String::new()
+                Default::default()
             },
             state: if done {
                 ToolState::Completed
@@ -2388,7 +2390,7 @@ fn long_user_messages_clamp_to_four_lines_until_shown_in_full(cx: &mut TestAppCo
                 ("user", lines(30)),
                 ("assistant", "Ok.".to_owned()),
             ] {
-                source.begin(role);
+                source.begin(role.into());
                 source.append(&text);
             }
             view.patch(0, source.rows, cx);

@@ -1166,6 +1166,7 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
     use monocode_core::store::Store;
+    use monocode_core::transcript::Role as RowRole;
     use std::sync::Mutex;
 
     struct TempDir(std::path::PathBuf);
@@ -1208,7 +1209,7 @@ mod tests {
                 session.id,
                 0,
                 &[Row {
-                    role: "user".into(),
+                    role: RowRole::User,
                     text: "saved needle message".into(),
                     first: true,
                     sent_at: None,

@@ -9285,6 +9285,7 @@ mod tests {
     use super::*;
     use gpui::{EntityInputHandler, TestAppContext, WindowHandle};
     use monocode_core::store::Store;
+    use monocode_core::transcript::Role as RowRole;
     #[gpui::test]
     fn window_state_is_saved_on_resize_and_restored_with_the_workspace(cx: &mut TestAppContext) {
         let (window, _, _) = window(cx);
@@ -11888,7 +11889,7 @@ mod tests {
                 id,
                 0,
                 &[monocode_core::transcript::Row {
-                    role: "user".into(),
+                    role: RowRole::User,
                     text: "Existing desktop history".into(),
                     first: true,
                     sent_at: Some(123),
@@ -12048,7 +12049,7 @@ mod tests {
                 a.id,
                 0,
                 &[monocode_core::transcript::Row {
-                    role: "assistant".into(),
+                    role: RowRole::Assistant,
                     text: "History loaded when the adjacent tab becomes active".into(),
                     first: true,
                     sent_at: None,
@@ -12288,7 +12289,7 @@ mod tests {
                 session.summary.has_messages = true;
                 let mut history = monocode_core::transcript::Transcript::default();
                 for _ in 0..10_000 {
-                    history.begin("assistant");
+                    history.begin(RowRole::Assistant);
                     history.append("A conversation with enough text to wrap while its pane changes width.\nA second line of native text.");
                 }
                 session.transcript.update(cx, |view, cx| view.patch(0, history.rows, cx));
@@ -12516,7 +12517,7 @@ mod tests {
                     transcript.patch(
                         0,
                         vec![monocode_core::transcript::Row {
-                            role: "tool".into(),
+                            role: RowRole::Tool,
                             text: serde_json::to_string(&tool).unwrap(),
                             first: true,
                             sent_at: None,
@@ -13442,7 +13443,7 @@ mod tests {
                         t.patch(
                             0,
                             vec![monocode_core::transcript::Row {
-                                role: "assistant".into(),
+                                role: RowRole::Assistant,
                                 text: "Streaming output".into(),
                                 first: true,
                                 sent_at: None,

@@ -40,9 +40,11 @@ use gpui::{
     ListState, Pixels, Role, SharedString, StyleRefinement, Window, canvas, div, list, prelude::*,
     px, rgb, size,
 };
-use monocode_core::tool::{ToolCall, ToolState, tasks::Panel};
-use monocode_core::transcript::Row;
-use monocode_core::user_links::{UserMessageLink, parse_user_message_link};
+use monocode_core::tool::{ToolAction, ToolCall, ToolState, tasks::PanelKind};
+use monocode_core::transcript::{
+    Role as RowRole, Row, decode_tool, message_end, message_text, set_tool_call, tool_call,
+};
+use monocode_core::user_links::{UserMessageLink, link_in_chunks};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
@@ -122,7 +124,7 @@ fn work_title(model: Option<&str>, elapsed_ms: Option<u64>, live: bool) -> Strin
 struct Message {
     start: usize,
     display_start: usize,
-    role: String,
+    role: RowRole,
     parser: MarkdownParser,
     markdown_blocks: Vec<RenderedBlock>,
     under_line: bool,
@@ -371,53 +373,50 @@ pub(crate) fn run_launches(
     let mut at = turn;
     while at < end {
         let next = (at + 1..end).find(|&i| source[i].first).unwrap_or(end);
-        if source[at].role == "mono-launch" {
+        if source[at].role == RowRole::MonoLaunch {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(&source[at].text)
                 && let Some(id) = value["sessionId"].as_i64()
                 && !found.contains(&id)
             {
                 found.push(id);
             }
-        } else if source[at].role == "tool" {
-            let text: String = source[at..next].iter().map(|r| r.text.as_str()).collect();
-            if let Ok(tool) = serde_json::from_str::<ToolCall>(&text)
-                && tool.state == ToolState::Completed
-                && let Ok(input) = serde_json::from_str::<serde_json::Value>(&tool.input)
-                && let Some(action) = input["command"]
-                    .as_str()
-                    .or_else(|| input["cmd"].as_str())
-                    .and_then(monocode_core::mono::work::command_action)
-                && matches!(action.as_str(), "sessions.start" | "sessions.send")
-            {
-                let receipts = serde_json::from_str::<serde_json::Value>(&tool.output)
-                    .map(|v| vec![v])
-                    .unwrap_or_else(|_| {
-                        tool.output
-                            .lines()
-                            .filter_map(|line| serde_json::from_str(line.trim()).ok())
-                            .collect()
-                    });
-                for value in receipts {
-                    if value["ok"] == true
-                        && let Some(id) = value["result"]["sessionId"]
-                            .as_i64()
-                            .or_else(|| {
-                                monocode_core::mono::work::session_handle(&value["result"]["id"])
-                            })
-                            .or_else(|| {
-                                (value["result"]["submitted"] == true)
-                                    .then(|| {
-                                        monocode_core::mono::work::session_handle(
-                                            &value["result"]["sessionId"],
-                                        )
-                                    })
-                                    .flatten()
-                            })
-                        && (action == "sessions.start" || known(id))
-                        && !found.contains(&id)
-                    {
-                        found.push(id);
-                    }
+        } else if let Some(tool) = tool_call(source, at)
+            && tool.state == ToolState::Completed
+            && let Ok(input) = serde_json::from_str::<serde_json::Value>(&tool.input)
+            && let Some(action) = input["command"]
+                .as_str()
+                .or_else(|| input["cmd"].as_str())
+                .and_then(monocode_core::mono::work::command_action)
+            && matches!(action.as_str(), "sessions.start" | "sessions.send")
+        {
+            let receipts = serde_json::from_str::<serde_json::Value>(&tool.output)
+                .map(|v| vec![v])
+                .unwrap_or_else(|_| {
+                    tool.output
+                        .lines()
+                        .filter_map(|line| serde_json::from_str(line.trim()).ok())
+                        .collect()
+                });
+            for value in receipts {
+                if value["ok"] == true
+                    && let Some(id) = value["result"]["sessionId"]
+                        .as_i64()
+                        .or_else(|| {
+                            monocode_core::mono::work::session_handle(&value["result"]["id"])
+                        })
+                        .or_else(|| {
+                            (value["result"]["submitted"] == true)
+                                .then(|| {
+                                    monocode_core::mono::work::session_handle(
+                                        &value["result"]["sessionId"],
+                                    )
+                                })
+                                .flatten()
+                        })
+                    && (action == "sessions.start" || known(id))
+                    && !found.contains(&id)
+                {
+                    found.push(id);
                 }
             }
         }
@@ -434,8 +433,8 @@ pub(crate) fn mono_spoke(source: &[Row], from: usize, to: usize) -> bool {
     for (at, row) in source[from.min(to)..to].iter().enumerate() {
         if row.is_prompt() {
             working = false;
-        } else if row.first && row.role != "reasoning" {
-            if !working && row.role == "assistant" {
+        } else if row.first && row.role != RowRole::Reasoning {
+            if !working && row.role == RowRole::Assistant {
                 // One message spans its first row and the continuations after it.
                 let at = from.min(to) + at;
                 let text: String = std::iter::once(row)
@@ -468,7 +467,9 @@ pub(crate) fn mono_continues(source: &[Row], turn: usize) -> Option<usize> {
     }
     let prompt = prompt_start(source, turn);
     if prompt == 0
-        || source[prompt..turn].iter().any(|r| r.role != "mono-system")
+        || source[prompt..turn]
+            .iter()
+            .any(|r| r.role != RowRole::MonoSystem)
         || source[prompt - 1].is_prompt()
         || dates::mono_opens_stretch(source, prompt)
     {
@@ -503,36 +504,29 @@ pub(crate) fn mono_work_label(source: &[Row], group: usize) -> String {
         if !row.first {
             continue;
         }
-        match row.role.as_str() {
-            "assistant" => {
+        match row.role {
+            RowRole::Assistant => {
                 thought += 1;
                 latest = None;
                 reasoning = None;
             }
-            "reasoning" => {
+            RowRole::Reasoning => {
                 thought += 1;
                 latest = None;
                 reasoning = Some(turn + ix);
             }
-            "tool" => {
+            RowRole::Tool => {
                 latest = Some(turn + ix);
                 reasoning = None;
             }
             _ => {}
         }
     }
-    let message = |at: usize| -> String {
-        let end = (at + 1..source.len())
-            .find(|&i| source[i].first)
-            .unwrap_or(source.len());
-        source[at..end].iter().map(|r| r.text.as_str()).collect()
-    };
     // A reasoning summary's own heading says what it is working on.
-    if let Some(heading) = reasoning.and_then(|at| reasoning_heading(&message(at))) {
+    if let Some(heading) = reasoning.and_then(|at| reasoning_heading(&message_text(source, at))) {
         return format!("{heading}…");
     }
-    let Some(tool) = latest.and_then(|at| serde_json::from_str::<ToolCall>(&message(at)).ok())
-    else {
+    let Some(tool) = latest.and_then(|at| tool_call(source, at)) else {
         return THINKING[thought.saturating_sub(1) % THINKING.len()].into();
     };
     if tool.is_milestone() {
@@ -572,8 +566,8 @@ fn tool_status(tool: &ToolCall) -> String {
         return format!("{} {}…", shown.action, shown.target);
     }
     let (action, _) = tool.summary();
-    match action.as_str() {
-        "Run" => {
+    match action {
+        ToolAction::Run => {
             // The model's own one-line description of the command, when given.
             if let Some(description) = shown
                 .description
@@ -585,11 +579,11 @@ fn tool_status(tool: &ToolCall) -> String {
             }
             command_status(shown.command.as_deref().unwrap_or("")).into()
         }
-        "Edit" | "Write" => "Editing file…".into(),
-        "Read" => "Reading file…".into(),
-        "Search" => "Searching the web…".into(),
-        "Find" | "List" | "Glob" | "Grep" => "Exploring project…".into(),
-        "Agent" | "Task" => "Running agent…".into(),
+        ToolAction::Edit | ToolAction::Write => "Editing file…".into(),
+        ToolAction::Read => "Reading file…".into(),
+        ToolAction::Search => "Searching the web…".into(),
+        ToolAction::Find | ToolAction::List => "Exploring project…".into(),
+        ToolAction::Agent => "Running agent…".into(),
         _ => mcp_status(&tool.name).unwrap_or_else(|| "Using tool…".into()),
     }
 }
@@ -910,7 +904,7 @@ impl TranscriptView {
         view.patch(
             0,
             vec![Row {
-                role: "assistant".into(),
+                role: RowRole::Assistant,
                 text,
                 first: true,
                 sent_at: None,
@@ -934,20 +928,11 @@ impl TranscriptView {
             .unwrap_or(self.source.len());
         let tool = (turn..self.source.len())
             .rev()
-            .find(|&at| self.source[at].first && self.source[at].role == "tool")
-            .and_then(|at| {
-                let end = (at + 1..self.source.len())
-                    .find(|&i| self.source[i].first)
-                    .unwrap_or(self.source.len());
-                let text: String = self.source[at..end]
-                    .iter()
-                    .map(|r| r.text.as_str())
-                    .collect();
-                serde_json::from_str::<ToolCall>(&text).ok()
-            })
+            .find(|&at| self.source[at].first && self.source[at].role == RowRole::Tool)
+            .and_then(|at| tool_call(&self.source, at))
             .map(|tool| {
                 let shown = tool.presentation_in(Some(cwd));
-                [shown.action, shown.target]
+                [shown.action.to_string(), shown.target]
                     .into_iter()
                     .filter(|part| !part.is_empty())
                     .collect::<Vec<_>>()
@@ -1203,7 +1188,7 @@ impl TranscriptView {
             .rev()
             .find(|&at| self.source[at].first)
             .is_some_and(|message| {
-                self.source[message].role == "assistant"
+                self.source[message].role == RowRole::Assistant
                     && self.source[message..]
                         .iter()
                         .any(|row| !row.text.trim().is_empty())
@@ -1382,7 +1367,7 @@ impl TranscriptView {
                     && self
                         .source
                         .iter()
-                        .rposition(|row| row.first && row.role == "user")
+                        .rposition(|row| row.first && row.role == RowRole::User)
                         == Some(start),
                 |d| {
                     d.child(
@@ -1833,7 +1818,7 @@ impl TranscriptView {
             .iter()
             .rposition(Row::is_prompt)
             .map_or(0, |prompt| prompt + 1);
-        let internal = turn > 0 && self.source[turn - 1].role == "mono-system";
+        let internal = turn > 0 && self.source[turn - 1].role == RowRole::MonoSystem;
         // A direct reply keeps its opening sentence for the conversation.
         // Notification runs keep all commentary in activity and show only
         // their final message. Every Mono message appears whole.
@@ -1846,19 +1831,22 @@ impl TranscriptView {
         if !internal
             && self.source[turn..start]
                 .iter()
-                .all(|r| !r.first || r.role == "reasoning")
+                .all(|r| !r.first || r.role == RowRole::Reasoning)
         {
             return !complete;
         }
         // Starting a request precedes delivery of its prompt. History remains
         // settled during that gap, even though it is still the source's tail.
         (self.streaming && at >= self.live_start && end == self.source.len())
-            || (self.source.get(end).is_some_and(|row| row.role == "user")
+            || (self
+                .source
+                .get(end)
+                .is_some_and(|row| row.role == RowRole::User)
                 && self.mono_next_run_continues(turn, end))
             || self.source[at + 1..end].iter().any(|r| {
                 r.first
-                    && (matches!(r.role.as_str(), "tool" | "reasoning")
-                        || (internal && r.role == "assistant"))
+                    && (matches!(r.role, RowRole::Tool | RowRole::Reasoning)
+                        || (internal && r.role == RowRole::Assistant))
             })
     }
     /// monoSpawnedSessions: sessions a run's `sessions.start` calls accepted.
@@ -2097,7 +2085,7 @@ impl TranscriptView {
         }
         if let Some(next) =
             (at..self.source.len()).find(|&i| self.source[i].first && self.source[i].is_prompt())
-            && self.source[next].role == "user"
+            && self.source[next].role == RowRole::User
             && self.mono_next_run_continues(at, next)
         {
             return !self.mono_opens_stretch(next);
@@ -2127,7 +2115,7 @@ impl TranscriptView {
                 .iter()
                 .map(|r| r.text.as_str())
                 .collect();
-            if !(row.role == "assistant" && text.trim().starts_with("<reaction>")) {
+            if !(row.role == RowRole::Assistant && text.trim().starts_with("<reaction>")) {
                 return false;
             }
             at = end;
@@ -2618,25 +2606,22 @@ impl TranscriptView {
             .iter()
             .rposition(Row::is_prompt)
             .map_or(0, |at| at + 1);
-        for row in self
-            .source
-            .iter_mut()
-            .skip(start)
-            .filter(|row| row.role == "tool")
-        {
-            if let Ok(mut tool) = serde_json::from_str::<ToolCall>(&row.text)
+        for at in start..self.source.len() {
+            if let Some(mut tool) = tool_call(&self.source, at)
                 && tool.state == ToolState::Running
             {
                 tool.state = ToolState::Cancelled;
                 if tool.output.is_empty() {
                     tool.output = "Cancelled".into();
                 }
-                let previous_bytes = row.text.len();
-                row.text = serde_json::to_string(&tool).unwrap_or_else(|_| row.text.clone());
+                let message = at..message_end(&self.source, at);
+                let bytes = |rows: &[Row]| rows.iter().map(|row| row.text.len()).sum::<usize>();
+                let previous_bytes = bytes(&self.source[message.clone()]);
+                set_tool_call(&mut self.source, at, &tool);
                 self.source_bytes = self
                     .source_bytes
                     .saturating_sub(previous_bytes)
-                    .saturating_add(row.text.len());
+                    .saturating_add(bytes(&self.source[message]));
             }
         }
         let now = Instant::now();
@@ -2730,7 +2715,7 @@ impl TranscriptView {
             for at in run..self.source.len() {
                 let row = &self.source[at];
                 if row.first
-                    && row.role == "assistant"
+                    && row.role == RowRole::Assistant
                     && !shown.contains(&at)
                     && !row.text.trim_start().starts_with("<reaction>")
                 {
@@ -2819,12 +2804,15 @@ impl TranscriptView {
         let Some(end) = self
             .source
             .iter()
-            .rposition(|row| row.role == "assistant" && !row.text.trim().is_empty())
+            .rposition(|row| row.role == RowRole::Assistant && !row.text.trim().is_empty())
         else {
             return String::new();
         };
         let mut start = end;
-        while start > 0 && !self.source[start].first && self.source[start - 1].role == "assistant" {
+        while start > 0
+            && !self.source[start].first
+            && self.source[start - 1].role == RowRole::Assistant
+        {
             start -= 1;
         }
         let mut text = String::new();
@@ -2851,9 +2839,9 @@ impl TranscriptView {
     ) {
         let mut submitted = monocode_core::transcript::Transcript::default();
         submitted.begin(if settings.internal_message {
-            "mono-system"
+            RowRole::MonoSystem
         } else {
-            "user"
+            RowRole::User
         });
         submitted.rows[0].sent_at = settings
             .mono_sent_at
@@ -2867,14 +2855,14 @@ impl TranscriptView {
         submitted.append(prompt);
         if !settings.attachments.is_empty() {
             submitted.rows.push(Row {
-                role: monocode_core::transcript::attachments::ROLE.into(),
+                role: RowRole::Attachments,
                 text: monocode_core::transcript::attachments::from_paths(&settings.attachments)
                     .to_string(),
                 first: true,
                 sent_at: None,
             });
         }
-        submitted.begin("assistant");
+        submitted.begin(RowRole::Assistant);
         if !settings.internal_message && !self.mono && self.visible && !cx.reduce_motion() {
             self.burst = burst::Kind::from_prompt(prompt, settings)
                 .map(|kind| burst::Burst::new(self.source.len(), kind));
@@ -2900,12 +2888,10 @@ impl TranscriptView {
         let known = self.source.len();
         for (ix, row) in rows.into_iter().enumerate() {
             let ix = start + ix;
-            let bytes = row.text.capacity().saturating_add(row.role.capacity());
+            let bytes = row.text.capacity();
             if ix < self.source.len() {
                 let old = &self.source[ix];
-                self.source_bytes = self
-                    .source_bytes
-                    .saturating_sub(old.text.capacity().saturating_add(old.role.capacity()));
+                self.source_bytes = self.source_bytes.saturating_sub(old.text.capacity());
                 self.source[ix] = row;
             } else {
                 self.source.push(row);
@@ -2915,7 +2901,7 @@ impl TranscriptView {
         self.visuals.retain(|&start, _| {
             self.source
                 .get(start)
-                .is_some_and(|row| row.role == "visual")
+                .is_some_and(|row| row.role == RowRole::Visual)
         });
         if start == 0 {
             self.placed.clear();
@@ -2923,7 +2909,7 @@ impl TranscriptView {
         self.published.retain(|_, (at, _)| *at < start);
         let placed = self.placed.len();
         for row in &self.source[start..] {
-            if row.role == "assistant" {
+            if row.role == RowRole::Assistant {
                 visuals::placements(&row.text, &mut self.placed);
             }
         }
@@ -2970,7 +2956,7 @@ impl TranscriptView {
                     let provider_turn_id = self.active_provider_turn_id.clone();
                     let joined_turn = self
                         .active_turn()
-                        .filter(|&root| root < turn && self.source[prompt].role == "user");
+                        .filter(|&root| root < turn && self.source[prompt].role == RowRole::User);
                     self.turns
                         .entry(turn)
                         .or_insert_with(|| monocode_core::agent::TurnInfo {
@@ -3016,10 +3002,10 @@ impl TranscriptView {
             let now = Instant::now();
             for ix in start.max(known)..self.source.len() {
                 let row = &self.source[ix];
-                if !row.first || !matches!(row.role.as_str(), "user" | "assistant") {
+                if !row.first || !matches!(row.role, RowRole::User | RowRole::Assistant) {
                     continue;
                 }
-                let queued = if row.role == "user" {
+                let queued = if row.role == RowRole::User {
                     // A long prompt spans storage rows. Match its full text so
                     // wrapping and newline chunking don't create another entrance.
                     let end = (ix + 1..self.source.len())
@@ -3103,7 +3089,7 @@ impl TranscriptView {
         if !self.mono
             && let Some(at) = (current_turn..current_end)
                 .rev()
-                .find(|&i| self.source[i].role == "assistant" && self.source[i].first)
+                .find(|&i| self.source[i].role == RowRole::Assistant && self.source[i].first)
         {
             let end = (at + 1..current_end)
                 .find(|&i| self.source[i].first)
@@ -3115,21 +3101,23 @@ impl TranscriptView {
             self.prepare_reveal(at, end, &text, true, now, cx.reduce_motion());
         }
         let candidate = (current_turn..current_end).rev().find(|&i| {
-            self.source[i].role == "assistant" && self.source[i].first && self.answer_visible(i)
+            self.source[i].role == RowRole::Assistant
+                && self.source[i].first
+                && self.answer_visible(i)
         });
         let target = candidate.filter(|&answer| {
             self.source[current_turn..answer]
                 .iter()
-                .any(|r| r.role == "tool")
+                .any(|r| r.role == RowRole::Tool)
         });
         let layout_changed = self.fold_targets.get(&current_turn).copied().flatten() != target;
         let known_message = self.messages.iter().any(|m| {
             m.start <= start
-                && m.role == "assistant"
+                && m.role == RowRole::Assistant
                 && self
                     .source
                     .get(start)
-                    .is_some_and(|r| r.role == "assistant")
+                    .is_some_and(|r| r.role == RowRole::Assistant)
         });
         let mut message_ix = self
             .messages
@@ -3137,47 +3125,48 @@ impl TranscriptView {
             .saturating_sub(1);
         while message_ix > 0
             && matches!(
-                self.messages[message_ix].role.as_str(),
-                "tool" | "reasoning"
+                self.messages[message_ix].role,
+                RowRole::Tool | RowRole::Reasoning
             )
             && matches!(
-                self.messages[message_ix - 1].role.as_str(),
-                "tool" | "reasoning"
+                self.messages[message_ix - 1].role,
+                RowRole::Tool | RowRole::Reasoning
             )
         {
             message_ix -= 1;
         }
         if (layout_changed
             || !known_message
-            || self.source.get(start).is_none_or(|r| r.role != "assistant"))
+            || self
+                .source
+                .get(start)
+                .is_none_or(|r| r.role != RowRole::Assistant))
             && self.source[..start.min(self.source.len())]
                 .iter()
                 .rev()
                 .take_while(|r| !r.is_prompt())
-                .any(|r| r.role == "tool")
+                .any(|r| r.role == RowRole::Tool)
         {
             while message_ix > 0
                 && !matches!(
-                    self.messages[message_ix - 1].role.as_str(),
-                    "user" | "mono-system"
+                    self.messages[message_ix - 1].role,
+                    RowRole::User | RowRole::MonoSystem
                 )
             {
                 message_ix -= 1;
             }
         }
         if !self.mono
-            && (self.source[current_turn..current_end].iter().any(|row| {
-                row.role == "tool"
-                    && row.first
-                    && serde_json::from_str::<ToolCall>(&row.text)
-                        .is_ok_and(|call| matches!(call.panel(), Some(Panel::Agent(_))))
+            && ((current_turn..current_end).any(|at| {
+                tool_call(&self.source[..current_end], at)
+                    .is_some_and(|call| call.panel_kind() == Some(PanelKind::Agent))
             }) || self.rows.iter().any(|row| {
                 self.messages
                     .get(row.message)
                     .is_some_and(|message| message.turn == current_turn)
                     && matches!(
                         &row.body,
-                        Body::Tool { call, .. } if matches!(call.panel(), Some(Panel::Agent(_)))
+                        Body::Tool { call, .. } if call.panel_kind() == Some(PanelKind::Agent)
                     )
             }))
         {
@@ -3266,8 +3255,8 @@ impl TranscriptView {
                 .map(|r| r.text.as_str())
                 .collect();
             // Older native versions saved user cancellation as an error row.
-            let stopped_notice = role == "error" && text.trim() == "Stopped";
-            let (display_text, attachments) = if role == "user" {
+            let stopped_notice = role == RowRole::Error && text.trim() == "Stopped";
+            let (display_text, attachments) = if role == RowRole::User {
                 attachments::message(&self.source, end, &text)
             } else {
                 (None, Arc::default())
@@ -3300,17 +3289,19 @@ impl TranscriptView {
                     .unwrap_or(self.source.len());
                 awaiting_answer = (turn..turn_end)
                     .rev()
-                    .find(|&i| self.source[i].role == "assistant" && self.source[i].first)
+                    .find(|&i| self.source[i].role == RowRole::Assistant && self.source[i].first)
                     .filter(|&i| !self.answer_visible(i));
                 final_answer = (turn..turn_end).rev().find(|&i| {
-                    self.source[i].role == "assistant"
+                    self.source[i].role == RowRole::Assistant
                         && self.source[i].first
                         && self.answer_visible(i)
                 });
                 // A Mono's work stays in its activity panel, never folded inline.
                 has_work = !self.mono
                     && final_answer.is_some_and(|answer| {
-                        self.source[turn..answer].iter().any(|r| r.role == "tool")
+                        self.source[turn..answer]
+                            .iter()
+                            .any(|r| r.role == RowRole::Tool)
                     });
                 ready = final_answer.is_some_and(|answer| self.answer_visible(answer));
                 self.fold_targets
@@ -3333,21 +3324,21 @@ impl TranscriptView {
                 && !is_prompt
                 && !stopped_notice
                 && !matches!(
-                    role.as_str(),
-                    "mono-card"
-                        | "remote-plan"
-                        | "visual"
-                        | "mono-document"
-                        | "mono-note"
-                        | "mono-launch"
-                        | monocode_core::transcript::attachments::ROLE
+                    role,
+                    RowRole::MonoCard
+                        | RowRole::RemotePlan
+                        | RowRole::Visual
+                        | RowRole::MonoDocument
+                        | RowRole::MonoNote
+                        | RowRole::MonoLaunch
+                        | RowRole::Attachments
                 )
                 && !(self.mono && text.trim().starts_with("<reaction>"))
                 && (at == 0
                     || self.source[..at]
                         .iter()
                         .rev()
-                        .find(|row| row.role != monocode_core::transcript::attachments::ROLE)
+                        .find(|row| row.role != RowRole::Attachments)
                         .is_some_and(Row::is_prompt)
                     // A run on a later day, such as a habit report, signs
                     // again under its own day.
@@ -3395,7 +3386,10 @@ impl TranscriptView {
             let git_stand_in = git_card.clone().filter(|card| {
                 !is_prompt
                     && if card.live() {
-                        matches!(role.as_str(), "tool" | "reasoning" | "assistant")
+                        matches!(
+                            role,
+                            RowRole::Tool | RowRole::Reasoning | RowRole::Assistant
+                        )
                     } else {
                         card.answer == Some(at)
                     }
@@ -3445,12 +3439,12 @@ impl TranscriptView {
                 });
             }
             let reaction =
-                self.mono && role == "assistant" && text.trim().starts_with("<reaction>");
+                self.mono && role == RowRole::Assistant && text.trim().starts_with("<reaction>");
             if git_hidden {
-                if role == "tool" {
+                if role == RowRole::Tool {
                     self.seen_steps.insert(at);
                 }
-            } else if role == "interjection" {
+            } else if role == RowRole::Interjection {
                 if let Ok(note) = serde_json::from_str(&text) {
                     self.rows.push(UiRow {
                         key: (0, 0),
@@ -3463,7 +3457,7 @@ impl TranscriptView {
                         thought_phase: None,
                     });
                 }
-            } else if role == "remote-plan" {
+            } else if role == RowRole::RemotePlan {
                 if let Ok(plan) = serde_json::from_str(&text) {
                     self.rows.push(UiRow {
                         key: (0, 0),
@@ -3476,7 +3470,7 @@ impl TranscriptView {
                         thought_phase: None,
                     });
                 }
-            } else if role == "visual" {
+            } else if role == RowRole::Visual {
                 let document = serde_json::from_str::<monocode_core::visual::VisualDocument>(&text)
                     .ok()
                     .filter(|document| document.validate().is_ok());
@@ -3502,7 +3496,7 @@ impl TranscriptView {
                         thought_phase: None,
                     });
                 }
-            } else if matches!(role.as_str(), "mono-card" | "mono-note") {
+            } else if matches!(role, RowRole::MonoCard | RowRole::MonoNote) {
                 if let Ok(value) = serde_json::from_str(&text) {
                     self.rows.push(UiRow {
                         key: (0, 0),
@@ -3517,8 +3511,8 @@ impl TranscriptView {
                 }
             } else if stopped_notice
                 || matches!(
-                    role.as_str(),
-                    "mono-document" | "mono-launch" | monocode_core::transcript::attachments::ROLE
+                    role,
+                    RowRole::MonoDocument | RowRole::MonoLaunch | RowRole::Attachments
                 )
             {
                 // Saved work references are rendered once under the settled reply.
@@ -3545,21 +3539,21 @@ impl TranscriptView {
                     }
                 }
             } else if self.mono
-                && (matches!(role.as_str(), "tool" | "reasoning")
-                    || (role == "assistant" && self.mono_prose_hidden(at)))
+                && (matches!(role, RowRole::Tool | RowRole::Reasoning)
+                    || (role == RowRole::Assistant && self.mono_prose_hidden(at)))
             {
                 // groupMonoTurnItems: the header carries the process, and the
                 // prose said while working stays in the activity trail.
-                if role == "tool" {
+                if role == RowRole::Tool {
                     self.seen_steps.insert(at);
                 }
             } else if folded || activity.hidden.contains(&at) || !phase_open {
-                if role == "tool" {
+                if role == RowRole::Tool {
                     self.seen_steps.insert(at);
                 }
                 // WorkFoldLine puts earlier commentary and work behind its receipt.
-            } else if role == "tool"
-                && let Ok(tool) = serde_json::from_str::<ToolCall>(&text)
+            } else if role == RowRole::Tool
+                && let Some(tool) = decode_tool(&text)
             {
                 self.rows.push(UiRow {
                     key: (0, 0),
@@ -3576,8 +3570,8 @@ impl TranscriptView {
                     work_tail: false,
                     thought_phase: None,
                 });
-            } else if matches!(role.as_str(), "assistant" | "reasoning") {
-                if role == "reasoning" {
+            } else if matches!(role, RowRole::Assistant | RowRole::Reasoning) {
+                if role == RowRole::Reasoning {
                     self.rows.push(UiRow {
                         key: (0, 0),
                         body: Body::Reasoning,
@@ -3589,7 +3583,14 @@ impl TranscriptView {
                         thought_phase: None,
                     });
                 }
-                self.prepare_reveal(at, end, &text, role == "assistant", now, cx.reduce_motion());
+                self.prepare_reveal(
+                    at,
+                    end,
+                    &text,
+                    role == RowRole::Assistant,
+                    now,
+                    cx.reduce_motion(),
+                );
                 parser.set_text(self.reveals.get(&at).map_or(text.as_str(), PacedText::text));
                 let tree = if self.reveals.get(&at).is_some_and(PacedText::behind)
                     || (self.streaming && end == self.source.len())
@@ -3604,7 +3605,7 @@ impl TranscriptView {
                 for (block_ix, block) in tree
                     .blocks
                     .iter()
-                    .filter(|_| role != "reasoning" || self.expanded.contains(&at))
+                    .filter(|_| role != RowRole::Reasoning || self.expanded.contains(&at))
                     .enumerate()
                 {
                     let (rows, words) = if let Some(old) = markdown_blocks
@@ -3652,9 +3653,9 @@ impl TranscriptView {
                     paced.words(word_cursor, now);
                 }
             } else {
-                let text_rows = if let Some(text) = display_text {
+                let mut text_rows = if let Some(text) = display_text {
                     let mut transcript = monocode_core::transcript::Transcript::default();
-                    transcript.begin("user");
+                    transcript.begin(RowRole::User);
                     transcript.append(&text);
                     transcript
                         .rows
@@ -3664,18 +3665,17 @@ impl TranscriptView {
                 } else {
                     self.source[at..end]
                         .iter()
-                        .filter(|r| r.role != "mono-system")
+                        .filter(|r| r.role != RowRole::MonoSystem)
                         .map(|row| row.text.clone())
                         .collect()
                 };
-                if role == "user" {
-                    user_link = text_rows.iter().enumerate().find_map(|(chunk, text)| {
-                        parse_user_message_link(text).map(|link| (chunk, Arc::new(link)))
-                    });
+                if role == RowRole::User {
+                    user_link =
+                        link_in_chunks(&mut text_rows).map(|(chunk, link)| (chunk, Arc::new(link)));
                 }
                 // `line-clamp-4`: a collapsed message shows its first lines only.
                 // A message with a link preview is never clamped, as in React.
-                let clamped = role == "user"
+                let clamped = role == RowRole::User
                     && user_link.is_none()
                     && !self.expanded_prompts.contains(&at)
                     && text_rows.len() > 1;
@@ -3700,7 +3700,9 @@ impl TranscriptView {
             }
             let mut prose_ordinal = 16;
             for row in &mut self.rows[first..] {
-                if role == "reasoning" && matches!(row.body, Body::Reasoning | Body::Markdown(_)) {
+                if role == RowRole::Reasoning
+                    && matches!(row.body, Body::Reasoning | Body::Markdown(_))
+                {
                     row.thought_phase = phase
                         .filter(|_| grouped)
                         .map(|group| (group.start, group.last == at));
@@ -3722,7 +3724,7 @@ impl TranscriptView {
                 row.work = self.fold_work
                     && has_work
                     && ready
-                    && role != "visual"
+                    && role != RowRole::Visual
                     && !activity.pinned.contains(&at)
                     && final_answer.is_some_and(|answer| at < answer)
                     && !matches!(row.body, Body::WorkLine { .. });
@@ -3733,7 +3735,7 @@ impl TranscriptView {
             if self.rows.len() > first {
                 self.rows.last_mut().unwrap().last = true;
             }
-            let prompt_fingerprint = if role == "user" {
+            let prompt_fingerprint = if role == RowRole::User {
                 measurements::prompt_fingerprint(&self.rows[first..], &attachments)
             } else {
                 0
@@ -3779,7 +3781,7 @@ impl TranscriptView {
                 if settled {
                     let mut documents = Vec::new();
                     for row in &self.source[self.prompt_start(turn)..turn_end] {
-                        if row.role == "mono-document"
+                        if row.role == RowRole::MonoDocument
                             && let Ok(value) = serde_json::from_str::<serde_json::Value>(&row.text)
                         {
                             if let Some(old) =
@@ -3821,8 +3823,8 @@ impl TranscriptView {
             }
             if !self.document
                 && !is_prompt
-                && self.source[at].role != "mono-card"
-                && self.source[at].role != monocode_core::transcript::attachments::ROLE
+                && self.source[at].role != RowRole::MonoCard
+                && self.source[at].role != RowRole::Attachments
                 && !reaction
                 && end == turn_end
                 && !(self.mono && self.mono_next_run_continues(turn, turn_end))
@@ -3873,7 +3875,7 @@ impl TranscriptView {
                     .unwrap_or(tail);
                 (
                     group,
-                    !(pending || message.is_some_and(|m| m.role == "user")),
+                    !(pending || message.is_some_and(|m| m.role == RowRole::User)),
                     row.key,
                 )
             });
@@ -4161,7 +4163,9 @@ impl TranscriptView {
             // "Show less" hides the rest of a message at once, as in React.
             if matches!(row.body, Body::Plain(_))
                 && wanted.contains(&(row.key.0, 16))
-                && source.get(row.key.0).is_some_and(|r| r.role == "user")
+                && source
+                    .get(row.key.0)
+                    .is_some_and(|r| r.role == RowRole::User)
             {
                 return false;
             }
@@ -4606,7 +4610,7 @@ impl TranscriptView {
                         self.text_selection(
                             self.rows[ix].key,
                             self.messages[self.rows[ix].message].start,
-                            self.messages[self.rows[ix].message].role == "assistant",
+                            self.messages[self.rows[ix].message].role == RowRole::Assistant,
                             cx,
                         ),
                     )),
@@ -4739,7 +4743,7 @@ impl TranscriptView {
         self.messages
             .get(message + 1..)?
             .iter()
-            .find(|m| m.role == "user")
+            .find(|m| m.role == RowRole::User)
             .and_then(|m| self.source.get(m.start))
             .map(|row| row.text.clone())
             .or_else(|| self.pending.first().map(|p| p.text.to_string()))
@@ -4754,11 +4758,11 @@ impl TranscriptView {
         let row = self.rows[ix].clone();
         let prompt_width = self.split_prompt_width(ix, window);
         let message = &self.messages[row.message];
-        let user = message.role == "user";
+        let user = message.role == RowRole::User;
         let stacked = user && self.mono && self.stacks_on_next(message.start);
         let message_turn = message.turn;
-        let error = message.role == "error";
-        let reasoning = message.role == "reasoning";
+        let error = message.role == RowRole::Error;
+        let reasoning = message.role == RowRole::Reasoning;
         let message_start = message.start;
         let first = row.first;
         let last = row.last;
@@ -4880,11 +4884,11 @@ impl TranscriptView {
                 let before_user = self.mono
                     && ix > 0
                     && matches!(self.rows[ix - 1].body, Body::Markdown(_))
-                    && self.messages[self.rows[ix - 1].message].role == "assistant"
+                    && self.messages[self.rows[ix - 1].message].role == RowRole::Assistant
                     && self.rows.get(ix + 1).is_some_and(|next| {
                         matches!(next.body, Body::Pending(_))
                             || (matches!(next.body, Body::Plain(_))
-                                && self.messages[next.message].role == "user")
+                                && self.messages[next.message].role == RowRole::User)
                     });
                 self.response_actions(turn, complete, before_user, cx)
             }
@@ -5095,7 +5099,7 @@ impl TranscriptView {
                 // a second step joins it. It keeps spinning after it settles,
                 // until whatever comes next arrives, so the hand-off to the
                 // group header never drops the loader.
-                let tiled = group.is_none() && !call.is_milestone() && call.panel().is_none();
+                let tiled = group.is_none() && !call.is_milestone() && call.panel_kind().is_none();
                 let loading =
                     tiled && (call.state == ToolState::Running || live) && !cx.reduce_motion();
                 div()
@@ -6338,7 +6342,7 @@ mod scroll_tests {
         ] {
             cx.simulate_window_resize(window.into(), size(px(width), px(1000.)));
             let mut transcript = monocode_core::transcript::Transcript::default();
-            transcript.begin("user");
+            transcript.begin(RowRole::User);
             transcript.append(&format!(
                 "{}\n{wide}\n{}",
                 "x\n".repeat(12),
@@ -6752,7 +6756,8 @@ mod scroll_tests {
                                 name: "Read".into(),
                                 input: format!(r#"{{"file_path":"file-{ix}.rs"}}"#),
                                 output: "A tool result that can wrap at a narrower width. "
-                                    .repeat(3),
+                                    .repeat(3)
+                                    .into(),
                                 state: ToolState::Completed,
                                 panel: None,
                                 display: None,
@@ -6883,7 +6888,7 @@ mod scroll_tests {
                             id: id.into(),
                             name: "Read".into(),
                             input: format!(r#"{{"file_path":"{id}.rs"}}"#),
-                            output: String::new(),
+                            output: Default::default(),
                             state: ToolState::Completed,
                             panel: None,
                             display: None,

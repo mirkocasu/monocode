@@ -12,10 +12,10 @@ use crate::transcript::{self as desk, attachments, dates, phases};
 use monocode_core::{
     agent::TurnInfo,
     tool::{
-        ToolCall, ToolState,
-        tasks::{Panel, TaskStatus},
+        ToolAction, ToolCall, ToolState,
+        tasks::{Panel, PanelKind, TaskStatus},
     },
-    transcript::{Interjection, Row, attachments::ROLE as ATTACHMENTS},
+    transcript::{Interjection, Role as RowRole, Row, decode_tool, message_end},
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -74,11 +74,6 @@ impl Turn {
     }
 }
 
-fn message_end(rows: &[Row], at: usize) -> usize {
-    (at + 1..rows.len())
-        .find(|&i| rows[i].first)
-        .unwrap_or(rows.len())
-}
 fn joined(rows: &[Row]) -> String {
     rows.iter().map(|r| r.text.as_str()).collect()
 }
@@ -194,7 +189,7 @@ pub(crate) fn build(source: &Source, range: std::ops::Range<usize>) -> Vec<Value
 /// mobileMessages: the last 200 user and assistant messages.
 pub(crate) fn messages(rows: &[Row]) -> Vec<Value> {
     let mut out: Vec<Value> = messages_in(rows, 0, rows.len())
-        .filter(|&(at, _)| matches!(rows[at].role.as_str(), "user" | "assistant"))
+        .filter(|&(at, _)| matches!(rows[at].role, RowRole::User | RowRole::Assistant))
         .map(|(at, end)| json!({"id": format!("r{at}"), "role": rows[at].role, "text": joined(&rows[at..end])}))
         .collect();
     out.drain(..out.len().saturating_sub(MAX_MESSAGES));
@@ -216,7 +211,7 @@ fn put(map: &mut Map<String, Value>, key: &str, value: Option<impl Into<Value>>)
 /// The user bubbles of a prompt block; `mono-system` prompts are the app's.
 fn user_items(rows: &[Row], run: Run, out: &mut Vec<Value>, by_row: &mut HashMap<usize, usize>) {
     for (at, end) in messages_in(rows, run.prompt, run.key) {
-        if rows[at].role != "user" {
+        if rows[at].role != RowRole::User {
             continue;
         }
         let raw = joined(&rows[at..end]);
@@ -265,7 +260,7 @@ fn mono_card(rows: &[Row], at: usize, end: usize) -> Option<Value> {
                 object(json!({"type": "choices", "id": format!("r{at}"), "options": options}));
             // The reply sent after it answers it, as on the desktop.
             let reply = messages_in(rows, end, rows.len())
-                .find(|&(at, _)| rows[at].role == "user")
+                .find(|&(at, _)| rows[at].role == RowRole::User)
                 .map(|(at, end)| joined(&rows[at..end]));
             put(&mut item, "chosen", reply);
             Some(Value::Object(item))
@@ -289,7 +284,7 @@ fn document_item(value: &Value, id: &str) -> Option<Value> {
 fn run_documents(rows: &[Row], run: Run) -> Vec<Value> {
     let mut documents: Vec<Value> = Vec::new();
     for row in &rows[run.prompt..run.end] {
-        if row.role == "mono-document"
+        if row.role == RowRole::MonoDocument
             && let Ok(value) = serde_json::from_str::<Value>(&row.text)
         {
             match documents
@@ -313,17 +308,17 @@ fn run_documents(rows: &[Row], run: Run) -> Vec<Value> {
 fn notice(rows: &[Row], at: usize, end: usize) -> Option<Value> {
     let text = joined(&rows[at..end]);
     let id = format!("r{at}");
-    match rows[at].role.as_str() {
+    match rows[at].role {
         // Older native versions saved a user's stop as an error; the desktop hides it.
-        "error" if text.trim() == "Stopped" => None,
-        "error" if !text.trim().is_empty() => {
+        RowRole::Error if text.trim() == "Stopped" => None,
+        RowRole::Error if !text.trim().is_empty() => {
             Some(json!({"type": "notice", "id": id, "text": text, "error": true}))
         }
-        "interjection" => serde_json::from_str::<Interjection>(&text)
+        RowRole::Interjection => serde_json::from_str::<Interjection>(&text)
             .ok()
             .filter(|note| !note.text.trim().is_empty())
             .map(|note| json!({"type": "notice", "id": id, "text": note.text})),
-        "visual" => {
+        RowRole::Visual => {
             let document = serde_json::from_str::<monocode_core::visual::VisualDocument>(&text)
                 .ok()
                 .filter(|document| document.validate().is_ok());
@@ -343,7 +338,7 @@ fn notice(rows: &[Row], at: usize, end: usize) -> Option<Value> {
                 json!({"type": "notice", "id": id, "text": format!("{title} · Open on desktop to interact")}),
             )
         }
-        "system" if !text.trim().is_empty() => {
+        RowRole::System if !text.trim().is_empty() => {
             Some(json!({"type": "notice", "id": id, "text": text}))
         }
         _ => None,
@@ -377,7 +372,7 @@ fn visual_tree(source: &str) -> Option<Value> {
 
 fn tool_label(call: &ToolCall, cwd: &str) -> String {
     let shown = call.presentation_in(Some(cwd));
-    let label = [shown.action, shown.target]
+    let label = [shown.action.to_string(), shown.target]
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
@@ -391,11 +386,11 @@ fn tool_label(call: &ToolCall, cwd: &str) -> String {
 
 /// toolCategory, by the action `activity::summary` sorts calls by.
 fn work_kind(call: &ToolCall) -> &'static str {
-    match call.summary().0.as_str() {
-        "Read" | "List" | "Search" | "Find" => "research",
-        "Edit" | "Write" => "edit",
-        "Run" => "run",
-        "Agent" => "agent",
+    match call.summary().0 {
+        action if action.is_research() => "research",
+        action if action.is_edit() => "edit",
+        ToolAction::Run => "run",
+        ToolAction::Agent => "agent",
         _ => "other",
     }
 }
@@ -428,8 +423,8 @@ fn phase(
             continue;
         }
         let text = joined(&rows[at..end]);
-        let step = if rows[at].role == "tool" {
-            let Ok(call) = serde_json::from_str::<ToolCall>(&text) else {
+        let step = if rows[at].role == RowRole::Tool {
+            let Some(call) = decode_tool(&text) else {
                 continue;
             };
             let mut step =
@@ -534,11 +529,15 @@ fn agent_turn(source: &Source, turn: &Turn, live: bool) -> Value {
     let activity = phases::collect(&rows[..run.end], run.key, live && tail);
     let answer = (run.key..run.end)
         .rev()
-        .find(|&i| rows[i].role == "assistant" && rows[i].first);
+        .find(|&i| rows[i].role == RowRole::Assistant && rows[i].first);
     let ready =
         answer.is_some_and(|answer| !live || readable(&rows[answer..message_end(rows, answer)]));
-    let fold =
-        answer.filter(|&answer| ready && rows[run.key..answer].iter().any(|r| r.role == "tool"));
+    let fold = answer.filter(|&answer| {
+        ready
+            && rows[run.key..answer]
+                .iter()
+                .any(|r| r.role == RowRole::Tool)
+    });
     let active = |group: &phases::Group| {
         live && (group.end == rows.len() || (answer == Some(group.end) && !ready))
     };
@@ -555,17 +554,20 @@ fn agent_turn(source: &Source, turn: &Turn, live: bool) -> Value {
         }
     };
     for (at, end) in messages_in(rows, run.key, run.end) {
-        let role = rows[at].role.as_str();
+        let role = &rows[at].role;
         if matches!(
             role,
-            "mono-card" | "mono-document" | "mono-note" | "mono-launch"
-        ) || role == ATTACHMENTS
-            || activity.hidden.contains(&at)
+            RowRole::MonoCard
+                | RowRole::MonoDocument
+                | RowRole::MonoNote
+                | RowRole::MonoLaunch
+                | RowRole::Attachments
+        ) || activity.hidden.contains(&at)
         {
             continue;
         }
         responded = true;
-        if role == "visual" {
+        if *role == RowRole::Visual {
             close(&mut work, &mut items);
             if let Some(notice) = notice(rows, at, end) {
                 items.push(notice);
@@ -578,7 +580,7 @@ fn agent_turn(source: &Source, turn: &Turn, live: bool) -> Value {
                 let mut entry = object(phase(source, &activity, group, false, &mut fold_budget));
                 entry.insert("type".into(), "phase".into());
                 entries.push(Value::Object(entry));
-            } else if role == "assistant" && readable(&rows[at..end]) {
+            } else if *role == RowRole::Assistant && readable(&rows[at..end]) {
                 entries.push(json!({"type": "prose", "id": format!("r{at}"), "text": joined(&rows[at..end])}));
             }
             continue;
@@ -593,14 +595,14 @@ fn agent_turn(source: &Source, turn: &Turn, live: bool) -> Value {
             }
             continue;
         }
-        if role == "tool" {
-            let Ok(call) = serde_json::from_str::<ToolCall>(&joined(&rows[at..end])) else {
+        if *role == RowRole::Tool {
+            let Some(call) = decode_tool(&joined(&rows[at..end])) else {
                 continue;
             };
             if let Some(list) = task_list(at, &call) {
                 close(&mut work, &mut items);
                 items.push(list);
-            } else if !matches!(call.panel(), Some(Panel::Tasks(_))) {
+            } else if call.panel_kind() != Some(PanelKind::Tasks) {
                 let (_, phases, _, _) =
                     work.get_or_insert_with(|| (at, Vec::new(), false, MAX_STEPS));
                 phases.push(lone_phase(source, at, &call));
@@ -608,7 +610,7 @@ fn agent_turn(source: &Source, turn: &Turn, live: bool) -> Value {
             continue;
         }
         close(&mut work, &mut items);
-        if role == "assistant" {
+        if *role == RowRole::Assistant {
             if readable(&rows[at..end]) {
                 let mut item = object(
                     json!({"type": "text", "id": format!("r{at}"), "text": joined(&rows[at..end])}),
@@ -699,11 +701,11 @@ fn mono_turn(source: &Source, turn: &Turn, live: bool, name: &str) -> Value {
         user_items(rows, run, &mut items, &mut by_row);
         standalone &= items.len() == before;
         let run_live = live && run.end == rows.len();
-        let internal = run.key > run.prompt && rows[run.key - 1].role == "mono-system";
+        let internal = run.key > run.prompt && rows[run.key - 1].role == RowRole::MonoSystem;
         for (at, end) in messages_in(rows, run.key, run.end) {
-            let role = rows[at].role.as_str();
+            let role = &rows[at].role;
             let text = joined(&rows[at..end]);
-            if role == "assistant" {
+            if *role == RowRole::Assistant {
                 if let Some(emoji) = reaction(&text) {
                     // MonoReactionBadge: the emoji sits on the message it answers.
                     let prompt = rows[..at]
@@ -726,15 +728,15 @@ fn mono_turn(source: &Source, turn: &Turn, live: bool, name: &str) -> Value {
                 let opening = !internal
                     && rows[run.key..at]
                         .iter()
-                        .all(|r| !r.first || r.role == "reasoning");
+                        .all(|r| !r.first || r.role == RowRole::Reasoning);
                 let hidden = if opening {
                     run_live && end == rows.len()
                 } else {
                     run_live
                         || rows[at + 1..run.end].iter().any(|r| {
                             r.first
-                                && (matches!(r.role.as_str(), "tool" | "reasoning")
-                                    || (internal && r.role == "assistant"))
+                                && (matches!(r.role, RowRole::Tool | RowRole::Reasoning)
+                                    || (internal && r.role == RowRole::Assistant))
                         })
                 };
                 if hidden {
@@ -747,7 +749,7 @@ fn mono_turn(source: &Source, turn: &Turn, live: bool, name: &str) -> Value {
                 }
                 copy.push(text.replace("\r\n", "\n").trim().to_owned());
                 items.push(Value::Object(item));
-            } else if matches!(role, "mono-card" | "mono-note") {
+            } else if matches!(role, RowRole::MonoCard | RowRole::MonoNote) {
                 items.extend(mono_card(rows, at, end));
             } else if let Some(notice) = notice(rows, at, end) {
                 items.push(notice);
@@ -776,7 +778,7 @@ fn mono_turn(source: &Source, turn: &Turn, live: bool, name: &str) -> Value {
     }
     let has_prose = turn.runs.iter().any(|run| {
         messages_in(rows, run.key, run.end).any(|(at, end)| {
-            rows[at].role == "assistant"
+            rows[at].role == RowRole::Assistant
                 && readable(&rows[at..end])
                 && reaction(&joined(&rows[at..end])).is_none()
         })
@@ -827,7 +829,7 @@ fn mono_turn(source: &Source, turn: &Turn, live: bool, name: &str) -> Value {
     // A user opens its stretch above its bubble; a run without one, above the
     // Mono's header.
     let stamp = (first.prompt..first.key)
-        .find(|&i| rows[i].first && rows[i].role == "user")
+        .find(|&i| rows[i].first && rows[i].role == RowRole::User)
         .unwrap_or(first.prompt);
     let stamp_at = rows
         .get(stamp)
@@ -1171,7 +1173,7 @@ mod tests {
         let rows = [
             row("user", "First"),
             row("user", "👍"),
-            row(ATTACHMENTS, &files.to_string()),
+            row(RowRole::Attachments.as_str(), &files.to_string()),
             row("assistant", "Ok"),
         ];
         let infos = HashMap::new();

@@ -1004,17 +1004,13 @@ impl Protocol {
                 if kind == "tool_call_content_chunk" {
                     call.append_output(&output);
                 } else if !output.is_empty() {
-                    call.output = output;
+                    call.output = output.into();
                 }
                 if let Some(raw) = tool.get("rawOutput").filter(|_| call.output.is_empty()) {
-                    call.output = content_text(raw);
+                    call.output = content_text(raw).into();
                 }
-                call.bound_output();
-                match tool["status"].as_str() {
-                    Some("completed") => call.state = ToolState::Completed,
-                    Some("failed") => call.state = ToolState::Failed,
-                    Some("cancelled" | "canceled" | "aborted") => call.state = ToolState::Cancelled,
-                    _ => {}
+                if let Some(state) = tool["status"].as_str().and_then(ToolState::from_status) {
+                    call.state = state;
                 }
                 if self
                     .acp
@@ -1568,14 +1564,17 @@ mod tests {
         let raw = json!({"command":"/bin/zsh -lc 'cat src/main.rs'","future":true});
         protocol.acp_update(&json!({"sessionUpdate":"tool_call","toolCallId":"shell","kind":"execute","title":"Inspect project","rawInput":raw}), &mut Vec::new());
         let call = &protocol.tools["shell"];
-        assert_eq!(call.summary(), ("Read".into(), "src/main.rs".into()));
+        assert_eq!(
+            call.summary(),
+            (crate::tool::ToolAction::Read, "src/main.rs".into())
+        );
         assert_eq!(
             serde_json::from_str::<Value>(&call.input_detail()).unwrap(),
             raw
         );
         protocol.acp_update(&json!({"sessionUpdate":"tool_call_update","toolCallId":"shell","status":"completed","content":{"text":"contents"}}), &mut Vec::new());
         let call = &protocol.tools["shell"];
-        assert_eq!(call.summary().0, "Read");
+        assert_eq!(call.summary().0, crate::tool::ToolAction::Read);
         assert_eq!(call.output, "contents");
         assert_eq!(
             serde_json::from_str::<Value>(&call.input_detail()).unwrap(),
@@ -1584,7 +1583,7 @@ mod tests {
         protocol.acp_update(&json!({"sessionUpdate":"tool_call","toolCallId":"file","kind":"read","title":"Inspect file","locations":[{"path":"src/lib.rs","line":18}]}), &mut Vec::new());
         let shown = protocol.tools["file"].presentation();
         assert_eq!(
-            (shown.action.as_str(), shown.target.as_str()),
+            (shown.action.label(), shown.target.as_str()),
             ("Read", "src/lib.rs")
         );
         assert_eq!(shown.start_line, Some(18));

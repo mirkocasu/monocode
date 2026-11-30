@@ -501,7 +501,7 @@ mod tests {
         ] {
             let mut tool = ToolCall::new("commit-1", "exec_command");
             tool.input = input.to_string();
-            tool.output = output.clone();
+            tool.output = output.clone().into();
             tool.state = ToolState::Completed;
             let commits = found(&tool);
             assert_eq!(commits.len(), 1, "{input}");

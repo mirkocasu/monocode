@@ -1,5 +1,6 @@
 use super::*;
 use gpui::{Div, ElementId, Stateful};
+use monocode_core::transcript::Role as RowRole;
 use serde_json::{Value, json};
 pub(crate) struct CardAction(pub Value);
 impl EventEmitter<CardAction> for crate::transcript::TranscriptView {}
@@ -449,7 +450,7 @@ impl Monos {
             .mono_rows(cx)
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.role == "mono-card")
+            .filter(|(_, r)| r.role == RowRole::MonoCard)
             .map(|(index, row)| (index, row.text.clone()))
             .collect::<Vec<_>>();
         for (index, text) in cards {

@@ -9,6 +9,7 @@ use monocode_core::git::{
     CommitFile,
     report::{self, Report, Run, Step},
 };
+use monocode_core::transcript::{Role as RowRole, tool_calls};
 
 /// The card shows this many files before a "more" line.
 const FILES: usize = 4;
@@ -32,16 +33,18 @@ pub(super) type CommitFiles = HashMap<String, Option<Arc<Vec<CommitFile>>>>;
 
 /// The shell commands of `rows`' tool calls, with output and success.
 fn runs(rows: &[Row]) -> Vec<(String, String, bool)> {
-    rows.iter()
-        .filter(|row| row.role == "tool")
-        .filter_map(|row| serde_json::from_str::<ToolCall>(&row.text).ok())
-        .filter_map(|tool| {
+    tool_calls(rows)
+        .filter_map(|(_, tool)| {
             let shown = tool.presentation();
-            if shown.action != "Run" && shown.command.is_none() {
+            if shown.action != ToolAction::Run && shown.command.is_none() {
                 return None;
             }
             let command = shown.command.unwrap_or(shown.target);
-            Some((command, tool.output, tool.state == ToolState::Completed))
+            Some((
+                command,
+                tool.output.into_string(),
+                tool.state == ToolState::Completed,
+            ))
         })
         .collect()
 }
@@ -62,7 +65,7 @@ fn report_of(runs: &[(String, String, bool)]) -> Report {
 pub(crate) fn latest_commit(rows: &[Row]) -> Option<String> {
     rows.iter()
         .rev()
-        .filter(|row| row.role == "tool" && row.text.contains("commit"))
+        .filter(|row| row.role == RowRole::Tool && row.text.contains("commit"))
         .find_map(|row| {
             report_of(&runs(std::slice::from_ref(row)))
                 .commits
@@ -129,7 +132,7 @@ impl TranscriptView {
         }
         let prompt: String = self.source[prompt_start(&self.source, turn)..turn]
             .iter()
-            .filter(|row| row.role == "user")
+            .filter(|row| row.role == RowRole::User)
             .map(|row| row.text.as_str())
             .collect();
         let action = GitAction::from_message(&prompt)?;

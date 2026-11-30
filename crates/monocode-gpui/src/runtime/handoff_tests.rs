@@ -1,5 +1,6 @@
 use super::*;
 use monocode_core::tool::{ToolCall, ToolState};
+use monocode_core::transcript::Role as RowRole;
 use std::{os::unix::fs::PermissionsExt, path::PathBuf};
 
 struct Fixture(PathBuf);
@@ -11,7 +12,7 @@ impl Drop for Fixture {
 
 fn transfer(rows: &[Row]) -> Option<ToolCall> {
     rows.iter()
-        .filter(|row| row.role == "tool")
+        .filter(|row| row.role == RowRole::Tool)
         .filter_map(|row| serde_json::from_str::<ToolCall>(&row.text).ok())
         .find(ToolCall::is_handoff)
 }
@@ -88,7 +89,7 @@ for line in sys.stdin:
         if let Some(tool) = transfer(&update.rows)
             && tool.state == ToolState::Running
         {
-            assert_eq!(tool.summary().0, "Transferring from Opus 5.5");
+            assert_eq!(tool.summary().0.label(), "Transferring from Opus 5.5");
             assert!(
                 update.rows.iter().all(|row| row.text != "Answer"),
                 "the transfer shows before the new provider answers"
@@ -105,6 +106,6 @@ for line in sys.stdin:
     let saved = locked(&store).unwrap().load(session).unwrap();
     let settled = transfer(&saved.rows).unwrap();
     assert_eq!(settled.state, ToolState::Completed);
-    assert_eq!(settled.summary().0, "Transferred from Opus 5.5");
+    assert_eq!(settled.summary().0.label(), "Transferred from Opus 5.5");
     assert!(saved.rows.iter().any(|row| row.text == "Answer"));
 }

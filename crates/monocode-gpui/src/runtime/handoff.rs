@@ -1,6 +1,7 @@
 //! App.tsx / handoffTurn.ts's bounded recap from the outgoing bound provider.
 use super::*;
 use monocode_core::agent::{AccessMode, Decision, Handoff, ProviderSwitch};
+use monocode_core::transcript::tool_calls;
 use std::{path::Path, sync::mpsc, time::Instant};
 
 pub(super) fn prepare(
@@ -20,16 +21,7 @@ pub(super) fn prepare(
     };
     let mut brief = String::new();
     let mut binding = source.provider_id.clone();
-    let has_edits = rows.iter().filter(|row| row.role == "tool").any(|row| {
-        serde_json::from_str::<monocode_core::tool::ToolCall>(&row.text)
-            .ok()
-            .is_some_and(|tool| {
-                matches!(
-                    tool.summary().0.as_str(),
-                    "Edit" | "Write" | "MultiEdit" | "NotebookEdit"
-                )
-            })
-    });
+    let has_edits = tool_calls(rows).any(|(_, tool)| tool.summary().0.is_edit());
     if !source.skip_outgoing_recap
         && source.provider_id.is_some()
         && has_edits

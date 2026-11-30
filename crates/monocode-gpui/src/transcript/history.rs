@@ -1,5 +1,6 @@
 //! Compact interaction state survives an inactive transcript cache eviction.
 use super::*;
+use monocode_core::transcript::Role as RowRole;
 
 use monocode_core::store::{HistoryPage, PAGE_TURNS};
 
@@ -43,7 +44,7 @@ fn prepare_parsers(rows: &[Row], offset: usize, mono: bool) -> HashMap<usize, Ma
         let end = (at + 1..rows.len())
             .find(|&ix| rows[ix].first)
             .unwrap_or(rows.len());
-        if rows[at].role == "assistant" || (!mono && rows[at].role == "reasoning") {
+        if rows[at].role == RowRole::Assistant || (!mono && rows[at].role == RowRole::Reasoning) {
             let text: String = rows[at..end].iter().map(|row| row.text.as_str()).collect();
             let mut parser = MarkdownParser::new();
             parser.set_text(&text);
@@ -220,7 +221,7 @@ impl TranscriptView {
         }
         self.base += k;
         self.source_bytes = page.rows.iter().fold(self.source_bytes, |bytes, row| {
-            bytes.saturating_add(row.text.capacity().saturating_add(row.role.capacity()))
+            bytes.saturating_add(row.text.capacity())
         });
         let mut source = page.rows;
         source.append(&mut self.source);
@@ -497,8 +498,8 @@ mod tests {
 
     fn long_mono(turns: usize) -> Vec<Row> {
         (0..turns).flat_map(|turn| [
-            Row { role: "user".into(), text: format!("Question {turn}"), first: true, sent_at: Some(turn as u64) },
-            Row { role: "assistant".into(), text: format!("Answer **{turn}**.\n\nA second paragraph with [a link](https://example.com)."), first: true, sent_at: None },
+            Row { role: RowRole::User, text: format!("Question {turn}"), first: true, sent_at: Some(turn as u64) },
+            Row { role: RowRole::Assistant, text: format!("Answer **{turn}**.\n\nA second paragraph with [a link](https://example.com)."), first: true, sent_at: None },
         ]).collect()
     }
 
@@ -730,13 +731,13 @@ mod tests {
     fn rows() -> Vec<Row> {
         vec![
             Row {
-                role: "user".into(),
+                role: RowRole::User,
                 text: "Find the needle".into(),
                 first: true,
                 sent_at: Some(7),
             },
             Row {
-                role: "assistant".into(),
+                role: RowRole::Assistant,
                 text: "needle answer\n\nsecond paragraph".into(),
                 first: true,
                 sent_at: Some(8),

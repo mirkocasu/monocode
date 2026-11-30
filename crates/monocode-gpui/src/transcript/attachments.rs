@@ -1,5 +1,6 @@
 use super::*;
 use gpui::{AnyElement, ImageSource};
+use monocode_core::transcript::Role as RowRole;
 use std::path::PathBuf;
 
 #[derive(Clone)]
@@ -66,10 +67,7 @@ impl Attachment {
 }
 
 pub(crate) fn message(rows: &[Row], end: usize, text: &str) -> (Option<String>, Arc<[Attachment]>) {
-    if let Some(manifest) = rows
-        .get(end)
-        .filter(|row| row.role == monocode_core::transcript::attachments::ROLE)
-    {
+    if let Some(manifest) = rows.get(end).filter(|row| row.role == RowRole::Attachments) {
         let files: Vec<serde_json::Value> =
             serde_json::from_str(&manifest.text).unwrap_or_default();
         return (

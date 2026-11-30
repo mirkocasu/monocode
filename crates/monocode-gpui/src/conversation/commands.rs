@@ -2,6 +2,7 @@
 use super::*;
 use monocode_core::provider::{self, Event, Request};
 use monocode_core::tool::{ToolCall, ToolState};
+use monocode_core::transcript::Role as RowRole;
 use monocode_core::transcript::Row;
 
 impl Conversation {
@@ -146,7 +147,7 @@ impl Conversation {
             "contextCompaction",
         );
         let mut compact_row = Row {
-            role: "tool".into(),
+            role: RowRole::Tool,
             text: serde_json::to_string(&compact_tool).unwrap(),
             first: true,
             sent_at: Some(monocode_core::time::now_ms()),
@@ -209,7 +210,7 @@ impl Conversation {
             } else {
                 ToolState::Failed
             };
-            compact_tool.output = result.as_ref().err().cloned().unwrap_or_default();
+            compact_tool.output = result.as_ref().err().map_or("", String::as_str).into();
             compact_row.text = serde_json::to_string(&compact_tool).unwrap();
             let saved = locked(&store).and_then(|mut store| {
                 store.write_rows(session, compact_start, &[compact_row.clone()])

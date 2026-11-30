@@ -1,6 +1,7 @@
 //! Text replies in a combined Mono turn get a small, angular halftone break.
 use super::*;
 use crate::visuals::dither::{CELL, Grid, inked};
+use monocode_core::transcript::Role as RowRole;
 
 pub(super) fn insert(rows: &mut Vec<UiRow>, messages: &[Message], from: usize) {
     let tail = rows.split_off(from);
@@ -12,8 +13,8 @@ pub(super) fn insert(rows: &mut Vec<UiRow>, messages: &[Message], from: usize) {
             && previous.message != row.message
             && let (Some(before), Some(after)) =
                 (messages.get(previous.message), messages.get(row.message))
-            && before.role == "assistant"
-            && after.role == "assistant"
+            && before.role == RowRole::Assistant
+            && after.role == RowRole::Assistant
             && before.turn == after.turn
         {
             rows.push(UiRow {

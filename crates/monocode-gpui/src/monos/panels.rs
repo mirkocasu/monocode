@@ -7,6 +7,7 @@ use crate::{
 use gpui::{AnyView, Div, FontWeight, Stateful};
 use monocode_core::mono::heartbeat;
 use monocode_core::project_appearance::{MASCOTS, ProjectAppearance};
+use monocode_core::transcript::Role as RowRole;
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum OverviewTab {
     Overview,
@@ -1537,7 +1538,7 @@ impl Monos {
             .unwrap_or(source.len());
         let rows = source[start..end]
             .iter()
-            .filter(|r| matches!(r.role.as_str(), "tool" | "reasoning"))
+            .filter(|r| matches!(r.role, RowRole::Tool | RowRole::Reasoning))
             .cloned()
             .collect::<Vec<_>>();
         if rows.is_empty() {

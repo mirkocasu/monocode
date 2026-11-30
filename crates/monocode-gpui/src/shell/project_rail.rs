@@ -1791,6 +1791,7 @@ impl Shell {
 mod tests {
     use super::*;
     use gpui::{EntityInputHandler, TestAppContext, VisualTestContext, size};
+    use monocode_core::transcript::Role as RowRole;
 
     #[gpui::test]
     fn original_layout_keeps_project_icons_when_sessions_are_hidden(cx: &mut TestAppContext) {
@@ -2089,7 +2090,7 @@ mod tests {
                             t.patch(
                                 0,
                                 vec![monocode_core::transcript::Row {
-                                    role: "assistant".into(),
+                                    role: RowRole::Assistant,
                                     text: "Streaming output".into(),
                                     first: true,
                                     sent_at: None,
