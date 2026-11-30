@@ -1322,7 +1322,7 @@ mod tests {
                                 cx,
                             );
                             view.discovery_task = None;
-                            view.discovery_loading = false;
+                            view.discovering = None;
                             view.mobile.poll = None;
                             view
                         });

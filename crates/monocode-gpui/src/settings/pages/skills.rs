@@ -259,7 +259,7 @@ impl SettingsView {
                                     .text_size(px(12.))
                                     .text_color(content(0.4))
                                     .flex_shrink_0()
-                                    .child(if self.discovery_loading {
+                                    .child(if self.discovery_loading() {
                                         "…".into()
                                     } else {
                                         format!(
@@ -295,11 +295,11 @@ impl SettingsView {
                                     24.,
                                     14.,
                                     0.45,
-                                    self.discovery_loading,
+                                    self.discovery_loading(),
                                 )
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
-                                        if !this.discovery_loading {
+                                        if !this.discovery_loading() {
                                             this.refresh(cx);
                                         }
                                     },
@@ -344,7 +344,7 @@ impl SettingsView {
                     .child(self.skill_create_form(cx)),
             );
         }
-        if self.discovery_loading {
+        if self.discovery_loading() {
             list = list.child(
                 div()
                     .text_size(px(12.))

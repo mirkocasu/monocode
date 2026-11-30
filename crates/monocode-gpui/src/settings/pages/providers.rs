@@ -270,7 +270,7 @@ impl SettingsView {
                 .unwrap_or_else(|| kind.unavailable_hint());
             clis.push(self.row(None, index == 0, label, Some(description.into()), controls));
         }
-        if self.discovery_loading {
+        if self.discovery_loading() {
             clis.insert(0, note("Checking installed CLIs…"));
         }
         // Any installed harness that can write one-off text, with the models

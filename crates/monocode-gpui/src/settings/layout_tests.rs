@@ -23,7 +23,7 @@ fn window(section: Section, cx: &mut TestAppContext) -> WindowHandle<SettingsVie
                         cx,
                     );
                     view.discovery_task = None;
-                    view.discovery_loading = false;
+                    view.discovering = None;
                     view
                 })
             },
@@ -250,7 +250,7 @@ fn search_lands_only_on_rows_the_pages_draw(cx: &mut TestAppContext) {
                 // Nothing here asks the installed CLIs or reads their folders.
                 view.mcp_health = None;
                 view.discovery_task = None;
-                view.discovery_loading = false;
+                view.discovering = None;
             })
             .unwrap();
         visual.run_until_parked();
@@ -409,7 +409,6 @@ fn pages_find_what_they_list_once(cx: &mut TestAppContext) {
             // Finish it by hand, so nothing reads the real skill folders.
             view.discovery_task = None;
             view.discovering = None;
-            view.discovery_loading = false;
             view.discovered.insert(data::Part::Skills);
             view.select_section(Section::General, cx);
             view.select_section(Section::Skills, cx);
@@ -423,6 +422,34 @@ fn pages_find_what_they_list_once(cx: &mut TestAppContext) {
             view.discovery_task = None;
         })
         .unwrap();
+}
+
+#[gpui::test]
+fn a_found_page_does_not_wait_on_another_pages_discovery(cx: &mut TestAppContext) {
+    let window = window(Section::Skills, cx);
+    let visual = &mut VisualTestContext::from_window(window.into(), cx);
+    window
+        .update(visual, |view, _, cx| {
+            view.discovery.store(data::Found::Skills(vec![data::Skill {
+                name: "review".into(),
+                description: String::new(),
+                path: "/project/.agents/skills/review/SKILL.md".into(),
+                scope: "project".into(),
+                provider: "agents".into(),
+            }]));
+            view.discovered.insert(data::Part::Skills);
+            view.select_section(Section::Providers, cx);
+            assert_eq!(view.discovering, Some(data::Part::Binaries));
+            // Leave the CLIs unresolved, as a slow lookup would.
+            view.discovery_task = None;
+            view.select_section(Section::Skills, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("skill-preview-action").is_some(),
+        "the skills found stay listed while Providers looks for its CLIs"
+    );
 }
 
 #[gpui::test]

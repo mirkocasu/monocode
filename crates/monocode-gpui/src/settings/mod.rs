@@ -186,9 +186,9 @@ pub(crate) struct SettingsView {
     discovery: data::Discovery,
     /// The parts found for the selected project since the last refresh.
     discovered: std::collections::HashSet<data::Part>,
-    /// The part being found, which `discovery_loading` shows.
+    /// The part being found. It runs on after its page is left, so only
+    /// that page shows it loading.
     discovering: Option<data::Part>,
-    discovery_loading: bool,
     discovery_task: Option<Task<()>>,
     selected_project: String,
     provider_scope: String,
@@ -356,7 +356,6 @@ impl SettingsView {
             discovery: data::Discovery::default(),
             discovered: Default::default(),
             discovering: None,
-            discovery_loading: false,
             discovery_task: None,
             selected_project,
             provider_scope: "global".into(),
@@ -394,7 +393,6 @@ impl SettingsView {
         self.discovered.clear();
         self.discovering = None;
         self.discovery_task = None;
-        self.discovery_loading = false;
         self.mcp_health = None;
         self.mcp_health_cache = None;
         self.chat_background_file.take();
@@ -412,6 +410,10 @@ impl SettingsView {
             });
         }
     }
+    /// Whether the page on show waits for what it lists.
+    pub(super) fn discovery_loading(&self) -> bool {
+        self.discovering.is_some() && self.discovering == data::Part::of(self.section)
+    }
     /// Find what the page on show lists, unless it has been found already.
     pub(super) fn discover_page(&mut self, cx: &mut Context<Self>) {
         let Some(part) = data::Part::of(self.section) else {
@@ -422,7 +424,6 @@ impl SettingsView {
         }
         let cwd = self.selected_project.clone();
         self.discovering = Some(part);
-        self.discovery_loading = true;
         let work = cx
             .background_executor()
             .spawn(async move { data::discover(&cwd, part) });
@@ -432,7 +433,6 @@ impl SettingsView {
                 this.discovery.store(found);
                 this.discovered.insert(part);
                 this.discovering = None;
-                this.discovery_loading = false;
                 match part {
                     data::Part::Skills => this.skill_documents.clear(),
                     data::Part::Mcp => this.mcp_health(cx),

@@ -877,10 +877,10 @@ impl SettingsView {
         label: &'static str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        secondary_button(id, label, false, self.discovery_loading)
+        secondary_button(id, label, false, self.discovery_loading())
             .child(icon("refresh-cw", 14.))
             .child(label)
-            .when(!self.discovery_loading, |d| {
+            .when(!self.discovery_loading(), |d| {
                 d.on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))
             })
             .into_any_element()

@@ -150,7 +150,7 @@ impl SettingsView {
                     .into_any_element(),
             );
         }
-        if self.discovery_loading {
+        if self.discovery_loading() {
             page.push(note("Checking servers…"));
             return page;
         }
