@@ -193,6 +193,8 @@ pub(crate) struct MarkdownRow {
     pub marker: Option<String>,
     pub gap: f32,
     pub word_start: usize,
+    /// The paragraph goes on from the row before: storage split it, not the text.
+    pub continued: bool,
 }
 
 pub(crate) fn rows(block: &Block) -> Vec<MarkdownRow> {
@@ -208,7 +210,7 @@ fn flatten(
     out: &mut Vec<MarkdownRow>,
 ) {
     let first = out.len();
-    let mut add = |part, gap| {
+    let mut add = |part, gap, continued| {
         out.push(MarkdownRow {
             part,
             indent,
@@ -216,6 +218,7 @@ fn flatten(
             marker: None,
             gap,
             word_start: 0,
+            continued,
         })
     };
     match block {
@@ -232,13 +235,14 @@ fn flatten(
                     } else {
                         0.
                     },
+                    ix > 0,
                 );
             }
         }
         Block::CodeBlock { language, code } => {
             let fence = Arc::new(Fence::new(language.as_deref().unwrap_or(""), code));
             if fence.language.eq_ignore_ascii_case("mermaid") {
-                add(Part::Mermaid { fence }, 16.);
+                add(Part::Mermaid { fence }, 16., false);
             } else {
                 for at in (0..fence.lines.len()).step_by(PART_LINES) {
                     add(
@@ -247,6 +251,7 @@ fn flatten(
                             lines: at..(at + PART_LINES).min(fence.lines.len()),
                         },
                         if at == 0 { 16. } else { 0. },
+                        false,
                     );
                 }
             }
@@ -293,17 +298,19 @@ fn flatten(
                         chunk: ix,
                     },
                     if ix == 0 { 16. } else { 0. },
+                    false,
                 );
             }
         }
-        Block::Rule => add(Part::Rule, 24.),
-        Block::Math { tex } => add(Part::Math(tex.clone()), 16.),
+        Block::Rule => add(Part::Rule, 24., false),
+        Block::Math { tex } => add(Part::Math(tex.clone()), 16., false),
         Block::Visual { id, caption } => add(
             Part::Visual {
                 id: id.clone(),
                 caption: caption.clone(),
             },
             16.,
+            false,
         ),
     }
     if let Some(row) = out.get_mut(first)
@@ -333,8 +340,10 @@ fn table_column_widths(rows: &[Vec<Vec<InlineRun>>]) -> Arc<[f32]> {
 }
 
 /// Split text while keeping every byte and its inline style; storage boundaries
-/// never become paragraph, list, or code-fence boundaries.
+/// never become paragraph, list, or code-fence boundaries. Parts end after
+/// whitespace, so a split never cuts a word or a code span that fits.
 fn split_runs(runs: &[InlineRun]) -> Vec<Vec<InlineRun>> {
+    const PART_BREAKS: usize = 12;
     let mut parts = Vec::new();
     let mut part = Vec::new();
     let mut bytes = 0;
@@ -342,23 +351,37 @@ fn split_runs(runs: &[InlineRun]) -> Vec<Vec<InlineRun>> {
     for run in runs {
         let mut text = run.text.as_str();
         while !text.is_empty() {
-            if bytes >= PART_BYTES || lines >= 12 {
+            if bytes >= PART_BYTES || lines >= PART_BREAKS {
                 parts.push(std::mem::take(&mut part));
                 bytes = 0;
                 lines = 0;
             }
-            let mut end = text.len().min(PART_BYTES - bytes);
-            while end > 0 && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            if end == 0 {
-                parts.push(std::mem::take(&mut part));
-                bytes = 0;
-                lines = 0;
-                continue;
-            }
-            if let Some((at, _)) = text[..end].match_indices('\n').nth(11 - lines) {
+            let mut end = text.len();
+            if let Some((at, _)) = text.match_indices('\n').nth(PART_BREAKS - 1 - lines) {
                 end = at + 1;
+            }
+            let room = PART_BYTES - bytes;
+            if end > room {
+                let mut limit = room;
+                while !text.is_char_boundary(limit) {
+                    limit -= 1;
+                }
+                let space = text[..limit]
+                    .char_indices()
+                    .rev()
+                    .find(|(_, c)| c.is_whitespace())
+                    .map(|(at, c)| at + c.len_utf8());
+                end = match space {
+                    Some(at) => at,
+                    None if !part.is_empty() => {
+                        parts.push(std::mem::take(&mut part));
+                        bytes = 0;
+                        lines = 0;
+                        continue;
+                    }
+                    // One word longer than a part.
+                    None => limit.max(text.chars().next().map_or(0, char::len_utf8)),
+                };
             }
             let slice = &text[..end];
             part.push(InlineRun {
@@ -1312,5 +1335,32 @@ mod inline_tests {
         assert_eq!(count(), before, "rendering reuses the prepared cells");
         let _ = body(&row, "t".into(), Tone::Normal, None, None, None);
         assert_eq!(count(), before + 4, "an uncached table prepares each cell");
+    }
+
+    #[test]
+    fn long_paragraphs_split_between_words_and_continue_their_row() {
+        // The code span straddles the first part's byte limit.
+        let text = format!(
+            "{}`src/main.rs` and {}",
+            "word ".repeat(409),
+            "more ".repeat(400)
+        );
+        let rows: Vec<_> = parse_full(&text)
+            .blocks
+            .iter()
+            .flat_map(|block| rows(&block.block))
+            .collect();
+        assert!(rows.len() > 1);
+        assert!(!rows[0].continued && rows[1..].iter().all(|row| row.continued));
+        let texts: Vec<_> = rows.iter().map(selection_text).collect();
+        for text in &texts[..texts.len() - 1] {
+            assert!(text.ends_with(' '), "{text:?}");
+        }
+        assert!(texts.concat() == text.replace('`', "").trim_end());
+        assert!(
+            rows.iter()
+                .any(|row| matches!(&row.part, Part::Text { runs, .. }
+            if runs.iter().any(|run| run.style.code && run.text == "src/main.rs")))
+        );
     }
 }

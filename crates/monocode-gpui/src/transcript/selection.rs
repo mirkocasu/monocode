@@ -498,7 +498,7 @@ impl TranscriptView {
             return None;
         }
         let (a, b) = if a < b { (a, b) } else { (b, a) };
-        let mut parts = Vec::new();
+        let mut parts = String::new();
         for row in self.rows.iter().filter(|row| {
             row.key >= a.row
                 && row.key <= b.row
@@ -521,10 +521,13 @@ impl TranscriptView {
                 text.len()
             };
             if start <= end {
-                parts.push(text[start..end].to_owned())
+                if !parts.is_empty() && !matches!(&row.body, Body::Markdown(md) if md.continued) {
+                    parts.push('\n');
+                }
+                parts.push_str(&text[start..end]);
             }
         }
-        let text = parts.join("\n").trim().to_owned();
+        let text = parts.trim().to_owned();
         (!text.is_empty()).then_some(text)
     }
     pub(super) fn copy_selection(
@@ -700,5 +703,42 @@ mod tests {
         assert_eq!(snap("e\u{301}🙂", 2), 0);
         assert_eq!(snap("e\u{301}🙂", 4), 3);
         assert_eq!(word("hello café", 7), 6..11);
+    }
+    #[gpui::test]
+    fn a_paragraph_split_for_storage_copies_as_one_paragraph(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        let paragraph = "word ".repeat(1000).trim_end().to_owned();
+        view.update(cx, |view, cx| {
+            view.patch(
+                0,
+                vec![Row {
+                    role: "assistant".into(),
+                    text: paragraph.clone(),
+                    first: true,
+                    sent_at: None,
+                }],
+                cx,
+            );
+            let parts: Vec<_> = view
+                .rows
+                .iter()
+                .filter(|row| matches!(row.body, Body::Markdown(_)))
+                .map(|row| row.key)
+                .collect();
+            assert!(parts.len() > 1);
+            {
+                let mut selection = view.selection.0.borrow_mut();
+                selection.response = 0;
+                selection.anchor = Some(Position {
+                    row: parts[0],
+                    byte: 0,
+                });
+                selection.head = Some(Position {
+                    row: *parts.last().unwrap(),
+                    byte: usize::MAX,
+                });
+            }
+            assert_eq!(view.selected_text(), Some(paragraph));
+        });
     }
 }
