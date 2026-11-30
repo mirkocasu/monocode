@@ -1242,7 +1242,7 @@ impl Shell {
                                 Target::Mono(mono) => this
                                     .monos
                                     .clone()
-                                    .and_then(|m| m.update(cx, |m, cx| m.mobile_chat(&mono, cx))),
+                                    .and_then(|m| m.update(cx, |m, cx| m.pane_chat(&mono, cx))),
                             };
                             if let Some(view) = view {
                                 view.update(cx, |v, cx| v.load(cx));
@@ -1355,7 +1355,7 @@ impl Shell {
                     Target::Mono(mono) => self
                         .monos
                         .clone()
-                        .and_then(|m| m.update(cx, |m, cx| m.mobile_chat(mono, cx))),
+                        .and_then(|m| m.update(cx, |m, cx| m.pane_chat(mono, cx))),
                 }
                 .ok_or("This conversation is still opening on desktop; try again")?;
                 view.update(cx, |v, cx| {
@@ -1369,7 +1369,7 @@ impl Shell {
                     Target::Mono(mono) => self
                         .monos
                         .clone()
-                        .and_then(|m| m.update(cx, |m, cx| m.mobile_chat(mono, cx))),
+                        .and_then(|m| m.update(cx, |m, cx| m.pane_chat(mono, cx))),
                 }
                 .ok_or("This conversation is still opening on desktop; try again")?;
                 let model = match (

@@ -9,6 +9,13 @@ pub(super) struct Cache {
     pub(super) documents: HashMap<String, mono::Document>,
     pub(super) loading_documents: HashSet<String>,
 }
+impl Cache {
+    pub(super) fn forget(&mut self, mono: &str) {
+        self.revisions.remove(mono);
+        self.pending.remove(mono);
+        self.checked.remove(mono);
+    }
+}
 impl Monos {
     pub(super) fn open_document(&mut self, id: &str, cx: &mut Context<Self>) {
         // Visual documents carry their whole body from the chat projection.

@@ -41,7 +41,54 @@ impl Route {
         }
     }
 }
+/// What a text field on the Mono pages edits.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Field {
+    Name,
+    SessionSearch,
+    DocumentSearch,
+    HabitSearch,
+    Habit(HabitField),
+    /// A Mono's Markdown file, keyed `{mono}:{path}` as its saved version is.
+    File(String),
+    NewMemory,
+    /// A memory line being edited: its Mono and the line's hash.
+    MemoryEdit(String, String),
+}
+impl Field {
+    /// Whether the page reads the text as it changes. The editors that only
+    /// show their own text redraw themselves.
+    fn read_by_page(&self) -> bool {
+        !matches!(self, Self::File(_) | Self::NewMemory | Self::MemoryEdit(..))
+    }
+    fn memory(&self) -> bool {
+        matches!(self, Self::NewMemory | Self::MemoryEdit(..))
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum HabitField {
+    Name,
+    Instructions,
+    Kind,
+    Time,
+    Minute,
+    Weekday,
+}
+impl HabitField {
+    pub(super) fn id(self) -> &'static str {
+        match self {
+            Self::Name => "habit-name",
+            Self::Instructions => "habit-instructions",
+            Self::Kind => "habit-kind",
+            Self::Time => "habit-time",
+            Self::Minute => "habit-minute",
+            Self::Weekday => "habit-weekday",
+        }
+    }
+}
 pub(super) struct OpenPicker {
+    /// The habit schedule control it drops down from, if any.
+    pub(super) schedule: Option<HabitField>,
     pub(super) menu: Entity<Menu>,
     pub(super) anchor: Anchor,
     pub(super) width: f32,
@@ -341,6 +388,10 @@ pub(super) fn search_bar(field: Entity<Input>) -> Div {
         .child(div().flex_1().min_w_0().child(field))
 }
 /// Whether `haystack` contains `query`, ignoring case and surrounding spaces.
+/// How many older rows a transcript holds above its newest loaded page.
+pub(super) fn history_base(transcript: &crate::transcript::TranscriptView) -> usize {
+    transcript.history_rows().len() - transcript.source_rows().len()
+}
 pub(super) fn matches_query(query: &str, haystack: &str) -> bool {
     haystack
         .to_lowercase()
@@ -850,6 +901,7 @@ impl Monos {
         });
         let anchor = Anchor::Slot(self.settings_anchor.clone());
         self.picker = Some(OpenPicker {
+            schedule: None,
             menu,
             anchor,
             width: 272.,
@@ -860,53 +912,74 @@ impl Monos {
     }
     pub(super) fn field(
         &mut self,
-        key: &str,
+        key: Field,
         label: &str,
         text: String,
-        multi: bool,
         cx: &mut Context<Self>,
     ) -> Entity<Input> {
-        if let Some(field) = self.fields.get(key) {
+        if let Some(field) = self.fields.get(&key) {
             return field.clone();
         }
         let label = label.to_string();
         let field = cx.new(|cx| {
-            let mut f = if multi {
+            if key == Field::Habit(HabitField::Instructions) {
+                return Input::habit_instructions(cx);
+            }
+            let mut f = if let Field::File(_) = key {
                 Input::markdown_editor(&label, cx)
-            } else if key == "memory-fact" || key.starts_with("memory-edit:") {
+            } else if key.memory() {
                 Input::memory_fact(&label, cx)
             } else {
                 Input::field(label.clone(), label.clone(), content(0.35), cx)
             };
-            f.set_font_size(if key == "memory-fact" || key.starts_with("memory-edit:") {
-                12.
-            } else {
-                13.
-            });
+            f.set_font_size(if key.memory() { 12. } else { 13. });
             f.set_placeholder(label, cx);
             f.set_text(text, cx);
             f
         });
-        let key_owned = key.to_string();
-        self.observations.push(
-            cx.subscribe(&field, move |this, input, _: &input::Changed, cx| {
-                if key_owned == "mono-name" {
+        if key == Field::Name {
+            self.observations
+                .push(cx.subscribe(&field, |this, input, _: &input::Changed, cx| {
                     let name = input.read(cx).content.trim().chars().take(40).collect();
-                    if let Some(id) = this.active.clone() {
-                        if let Some(mono) = this.roster.get_mut(&id) {
-                            mono.name = name;
-                        }
-                        this.configure_chat(&id, cx);
-                        this.save(cx);
-                    }
-                }
-                cx.notify();
-            }),
-        );
-        self.fields.insert(key.into(), field.clone());
+                    this.rename(name, cx);
+                }));
+        } else if key.read_by_page() {
+            self.observations
+                .push(cx.subscribe(&field, |_, _, _: &input::Changed, cx| cx.notify()));
+        }
+        self.fields.insert(key, field.clone());
         field
     }
-    pub(super) fn value(&self, key: &str, cx: &App) -> String {
+    /// The rail and titles follow the name as it is typed; the chat and the
+    /// roster file catch up once typing pauses.
+    fn rename(&mut self, name: String, cx: &mut Context<Self>) {
+        let Some(id) = self.active.clone() else {
+            return;
+        };
+        if let Some(mono) = self.roster.get_mut(&id) {
+            mono.name = name;
+        }
+        self.changed(cx);
+        self.renaming = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.renaming = None;
+                this.configure_chat(&id, cx);
+                this.save(cx);
+            });
+        }));
+    }
+    /// Whether a dialog, menu or picker is drawn over the pages. Native web
+    /// views sit above everything GPUI draws, so they must hide meanwhile.
+    fn covered(&self) -> bool {
+        self.settings.is_some()
+            || self.menu.is_some()
+            || self.picker.is_some()
+            || self.background.is_some()
+    }
+    pub(super) fn value(&self, key: &Field, cx: &App) -> String {
         self.fields
             .get(key)
             .map(|f| f.read(cx).content.to_string())
@@ -1142,10 +1215,9 @@ impl Monos {
     }
     fn session_list(&mut self, mono: &Mono, cx: &mut Context<Self>) -> AnyElement {
         let filter = self.field(
-            "mono-session-search",
+            Field::SessionSearch,
             "Search sub-agents…",
             String::new(),
-            false,
             cx,
         );
         let query = filter.read(cx).content.to_string();
@@ -1228,10 +1300,9 @@ impl Monos {
     }
     fn document_list(&mut self, mono: &Mono, cx: &mut Context<Self>) -> AnyElement {
         let filter = self.field(
-            "mono-document-search",
+            Field::DocumentSearch,
             "Search documents…",
             String::new(),
-            false,
             cx,
         );
         let query = filter.read(cx).content.to_string();
@@ -1436,12 +1507,7 @@ impl Monos {
                         "Document unavailable"
                     });
                 };
-                let view: AnyElement = if document.kind == "html"
-                    && (self.settings.is_some()
-                        || self.menu.is_some()
-                        || self.picker.is_some()
-                        || self.background.is_some())
-                {
+                let view: AnyElement = if document.kind == "html" && self.covered() {
                     div().into_any_element()
                 } else if document.kind == "html" {
                     let html = self
@@ -1513,13 +1579,19 @@ impl Monos {
             Route::NewHabit => self.habit_page(mono, None, window, cx),
         }
     }
+    /// Where the Activity tab's turn starts among the chat's loaded rows.
+    pub(super) fn activity_start(&self, cx: &App) -> Option<usize> {
+        let transcript = self.chat()?.read(cx).transcript.read(cx);
+        let start = self.activity_turn? + history_base(transcript) as isize;
+        usize::try_from(start)
+            .ok()
+            .filter(|i| *i < transcript.history_rows().len())
+    }
     fn activity_view(&mut self, mono: &Mono, cx: &mut Context<Self>) -> AnyElement {
         let Some(chat) = self.chat() else {
             return empty("Loading…");
         };
-        // Response actions number turns across every loaded page.
-        let source = chat.read(cx).transcript.read(cx).history_rows();
-        let Some(start) = self.activity_turn.filter(|i| *i < source.len()) else {
+        let Some(start) = self.activity_start(cx) else {
             return empty_state(
                 "list-bullet",
                 &format!(
@@ -1528,6 +1600,8 @@ impl Monos {
                 ),
             );
         };
+        // Response actions number turns across every loaded page.
+        let source = chat.read(cx).transcript.read(cx).history_rows();
         let end = source
             .iter()
             .enumerate()
@@ -1535,16 +1609,24 @@ impl Monos {
             .find(|(_, r)| r.is_prompt() && r.first)
             .map(|(i, _)| i)
             .unwrap_or(source.len());
-        let rows = source[start..end]
-            .iter()
-            .filter(|r| matches!(r.role.as_str(), "tool" | "reasoning"))
-            .cloned()
-            .collect::<Vec<_>>();
-        if rows.is_empty() {
+        let steps = || {
+            source[start..end]
+                .iter()
+                .filter(|r| matches!(r.role.as_str(), "tool" | "reasoning"))
+        };
+        if steps().next().is_none() {
             return empty_state("list-bullet", "No activity in this turn yet.");
         }
-        let key = monocode_core::util::ids::content_hash(&format!("{rows:?}"));
-        if self.activity.as_ref().is_none_or(|(old, _)| old != &key) {
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::hash::DefaultHasher::new();
+            for row in steps() {
+                (&row.role, &row.text, row.first, row.sent_at).hash(&mut hasher);
+            }
+            hasher.finish()
+        };
+        if self.activity.as_ref().is_none_or(|(old, _)| *old != key) {
+            let rows = steps().cloned().collect::<Vec<_>>();
             self.activity = Some((
                 key,
                 cx.new(|cx| crate::transcript::TranscriptView::activity(rows, cx)),
@@ -1567,7 +1649,7 @@ impl Monos {
         let height = 680f32.min(size.height.as_f32() - 32.);
         let body = match section {
             SettingsSection::General => self.general_settings(mono, window, cx),
-            SettingsSection::Soul => self.soul_page(mono, cx),
+            SettingsSection::Soul => self.soul_page(cx),
             SettingsSection::Memory => self.memory_page(mono, window, cx),
         };
         self.bind_settings_blurs(window, cx);
@@ -1770,7 +1852,7 @@ impl Monos {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let name = self.field("mono-name", "Name", mono.name.clone(), false, cx);
+        let name = self.field(Field::Name, "Name", mono.name.clone(), cx);
         name.update(cx, |f, cx| {
             f.set_font_size(15.);
             f.set_line_height(20.);
@@ -1894,9 +1976,9 @@ impl Monos {
             .child(heading("Sessions it starts",None))
             .child(card()
                 .child(switch_setting("Show sessions in sidebar","Sessions it starts appear in your project sidebar. Hidden ones stay saved and open from its overview.",false,
-                    self.switch("mono-show-started",mono.show_started_sessions_in_sidebar,false,|m,on|m.show_started_sessions_in_sidebar=on,cx)))
+                    self.switch("mono-show-started","Show sessions in sidebar",mono.show_started_sessions_in_sidebar,false,|m,on|m.show_started_sessions_in_sidebar=on,cx)))
                 .child(switch_setting("Group in a folder",&format!("Sessions it starts go in a “{}” folder in your project sidebar.",mono.label()),!mono.show_started_sessions_in_sidebar,
-                    self.switch("mono-group-started",mono.show_started_sessions_in_sidebar&&mono.use_sidebar_folders,!mono.show_started_sessions_in_sidebar,|m,on|m.use_sidebar_folders=on,cx))
+                    self.switch("mono-group-started","Group in a folder",mono.show_started_sessions_in_sidebar&&mono.use_sidebar_folders,!mono.show_started_sessions_in_sidebar,|m,on|m.use_sidebar_folders=on,cx))
                     .border_t_1().border_color(content(0.04)))
                 .child(setting("Model",Some("For sessions it starts without naming one."),
                     div().id("mono-subsession-model").role(Role::Button).aria_label(format!("Model for sessions it starts, {}",sub.model_label))
@@ -1913,7 +1995,7 @@ impl Monos {
             .child(heading("Heartbeat",Some("When it has been quiet for a while, it looks over its recent work, sessions you left, your notes and inbox, and suggests what to do next. It never acts without asking.")))
             .child(card()
                 .child(switch_setting("Check in on its own","Quiet check-ins leave nothing behind; you only hear from it when it has an idea.",false,
-                    self.switch("mono-heartbeat",mono.heartbeat_minutes>0,false,|m,on|m.heartbeat_minutes=if on {heartbeat::DEFAULT_MINUTES} else {0},cx)))
+                    self.switch("mono-heartbeat","Check in on its own",mono.heartbeat_minutes>0,false,|m,on|m.heartbeat_minutes=if on {heartbeat::DEFAULT_MINUTES} else {0},cx)))
                 .child(setting("After it has been quiet for",None,self.heartbeat_intervals(mono,cx))
                     .when(mono.heartbeat_minutes==0,|d|d.opacity(0.4)).border_t_1().border_color(content(0.04))))
             .child(heading("Conversation",None))
@@ -1965,6 +2047,7 @@ impl Monos {
     fn switch(
         &self,
         id: &'static str,
+        label: &'static str,
         on: bool,
         disabled: bool,
         change: fn(&mut Mono, bool),
@@ -1973,8 +2056,12 @@ impl Monos {
         div()
             .id(id)
             .role(Role::Switch)
-            .aria_label(id)
-            .aria_selected(on)
+            .aria_label(label)
+            .aria_toggled(if on {
+                gpui::Toggled::True
+            } else {
+                gpui::Toggled::False
+            })
             .w(px(36.))
             .h(px(20.))
             .flex_shrink_0()
@@ -2129,6 +2216,7 @@ impl Monos {
             cx.notify();
         });
         self.picker = Some(OpenPicker {
+            schedule: None,
             menu,
             anchor: Anchor::Slot(self.model_anchor.clone()),
             width: 400.,
@@ -2274,6 +2362,7 @@ impl Monos {
             cx.notify();
         });
         self.picker = Some(OpenPicker {
+            schedule: None,
             menu,
             anchor: Anchor::Slot(self.subsession_model_anchor.clone()),
             width: 400.,
@@ -2319,6 +2408,7 @@ impl Monos {
             cx.notify();
         });
         self.picker = Some(OpenPicker {
+            schedule: None,
             menu,
             anchor: Anchor::Slot(self.subsession_effort_anchor.clone()),
             width: 228.,
@@ -2354,6 +2444,7 @@ impl Monos {
             this.changed(cx);
         });
         self.picker = Some(OpenPicker {
+            schedule: None,
             menu,
             anchor: Anchor::Slot(anchor),
             width: 228.,
@@ -2387,6 +2478,7 @@ impl Monos {
             cx.notify();
         });
         self.picker = Some(OpenPicker {
+            schedule: None,
             menu,
             anchor: Anchor::Slot(self.access_anchor.clone()),
             width: 288.,
@@ -2427,6 +2519,7 @@ impl Monos {
             cx.notify();
         });
         self.picker = Some(OpenPicker {
+            schedule: None,
             menu,
             anchor: Anchor::Slot(self.projects_anchor.clone()),
             width: 300.,

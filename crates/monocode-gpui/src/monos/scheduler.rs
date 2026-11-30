@@ -194,7 +194,6 @@ pub(super) struct HabitUi {
     saving: bool,
     revision: u64,
     error: Option<String>,
-    picker_field: Option<&'static str>,
     expanded: HashSet<(String, u64)>,
 }
 
@@ -389,13 +388,7 @@ impl Monos {
             || habit.enabled && habit.next_run_at <= now_ms()
     }
     pub(super) fn habits_list(&mut self, mono: &Mono, cx: &mut Context<Self>) -> AnyElement {
-        let filter = self.field(
-            "mono-habit-search",
-            "Search habits…",
-            String::new(),
-            false,
-            cx,
-        );
+        let filter = self.field(Field::HabitSearch, "Search habits…", String::new(), cx);
         let query = filter.read(cx).content.to_string();
         let groups =
             grouped_habits(&self.habits, now_ms(), |h| self.habit_running_since(h)).map(|items| {
@@ -591,7 +584,7 @@ impl Monos {
             )
     }
     pub(super) fn clear_habit_fields(&mut self) {
-        self.fields.retain(|key, _| !key.starts_with("habit-"));
+        self.fields.retain(|key, _| !matches!(key, Field::Habit(_)));
         self.habit_ui.error = None;
         self.habit_ui.revision = self.habit_ui.revision.wrapping_add(1);
     }
@@ -888,18 +881,14 @@ impl Monos {
         card.into_any_element()
     }
     fn new_habit_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let fresh = !self.fields.contains_key("habit-name");
-        let name = self.field("habit-name", "Name", String::new(), false, cx);
-        let instructions = if let Some(field) = self.fields.get("habit-instructions") {
-            field.clone()
-        } else {
-            let field = cx.new(Input::habit_instructions);
-            self.observations
-                .push(cx.subscribe(&field, |_, _, _: &input::Changed, cx| cx.notify()));
-            self.fields
-                .insert("habit-instructions".into(), field.clone());
-            field
-        };
+        let fresh = !self.fields.contains_key(&Field::Habit(HabitField::Name));
+        let name = self.field(Field::Habit(HabitField::Name), "Name", String::new(), cx);
+        let instructions = self.field(
+            Field::Habit(HabitField::Instructions),
+            "",
+            String::new(),
+            cx,
+        );
         if fresh {
             // Views are rendered lazily during prepaint. The chat composer may
             // already have claimed this frame's accessibility focus, so moving
@@ -914,7 +903,7 @@ impl Monos {
                         && this.habit_ui.revision == revision
                         && this
                             .fields
-                            .get("habit-name")
+                            .get(&Field::Habit(HabitField::Name))
                             .is_some_and(|field| field.entity_id() == field_id)
                     {
                         window.focus(&focus, cx);
@@ -935,17 +924,20 @@ impl Monos {
             }
         }
         for (key, text) in [
-            ("habit-kind", "daily"),
-            ("habit-time", "09:00"),
-            ("habit-minute", "0"),
-            ("habit-weekday", "1"),
+            (HabitField::Kind, "daily"),
+            (HabitField::Time, "09:00"),
+            (HabitField::Minute, "0"),
+            (HabitField::Weekday, "1"),
         ] {
-            self.field(key, key, text.into(), false, cx);
+            self.field(Field::Habit(key), key.id(), text.into(), cx);
         }
-        self.fields["habit-time"].update(cx, |f, _| f.set_max_chars(5));
+        self.fields[&Field::Habit(HabitField::Time)].update(cx, |f, _| f.set_max_chars(5));
         let ready = !self.habit_ui.saving
-            && !self.value("habit-name", cx).trim().is_empty()
-            && !self.value("habit-instructions", cx).trim().is_empty();
+            && !self.habit_value(HabitField::Name, cx).trim().is_empty()
+            && !self
+                .habit_value(HabitField::Instructions, cx)
+                .trim()
+                .is_empty();
         let next = self
             .habit_schedule(cx)
             .next(now_ms())
@@ -1049,15 +1041,24 @@ impl Monos {
     }
     fn habit_schedule(&self, cx: &App) -> Schedule {
         Schedule {
-            schedule_kind: self.value("habit-kind", cx),
-            time: self.value("habit-time", cx).trim().into(),
-            minute: self.value("habit-minute", cx).parse().unwrap_or(60),
-            day_of_week: self.value("habit-weekday", cx).parse().unwrap_or(7),
+            schedule_kind: self.habit_value(HabitField::Kind, cx),
+            time: self.habit_value(HabitField::Time, cx).trim().into(),
+            minute: self
+                .habit_value(HabitField::Minute, cx)
+                .parse()
+                .unwrap_or(60),
+            day_of_week: self
+                .habit_value(HabitField::Weekday, cx)
+                .parse()
+                .unwrap_or(7),
         }
+    }
+    fn habit_value(&self, field: HabitField, cx: &App) -> String {
+        self.value(&Field::Habit(field), cx)
     }
     fn schedule_picker(
         &self,
-        field: &'static str,
+        field: HabitField,
         label: &'static str,
         current: String,
         choices: Vec<(String, String)>,
@@ -1069,13 +1070,16 @@ impl Monos {
             .map(|(_, label)| label.clone())
             .unwrap_or_else(|| current.clone());
         let anchor = AnchorSlot::default();
-        let focus = self.fields[field].focus_handle(cx);
+        let focus = self.fields[&Field::Habit(field)].focus_handle(cx);
         let keyboard_choices = choices.clone();
         let keyboard_anchor = anchor.clone();
-        let expanded = self.picker.is_some() && self.habit_ui.picker_field == Some(field);
+        let expanded = self
+            .picker
+            .as_ref()
+            .is_some_and(|p| p.schedule == Some(field));
         div()
-            .id(field)
-            .debug_selector(move || format!("mono-{field}-picker"))
+            .id(field.id())
+            .debug_selector(move || format!("mono-{}-picker", field.id()))
             .role(Role::ComboBox)
             .aria_label(format!("{label}: {selected}"))
             .aria_expanded(expanded)
@@ -1117,7 +1121,7 @@ impl Monos {
                 }),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
-                window.focus(&this.fields[field].focus_handle(cx), cx);
+                window.focus(&this.fields[&Field::Habit(field)].focus_handle(cx), cx);
                 this.open_schedule_picker(
                     field,
                     label,
@@ -1131,14 +1135,14 @@ impl Monos {
     }
     fn open_schedule_picker(
         &mut self,
-        field: &'static str,
+        field: HabitField,
         label: &'static str,
         choices: Vec<(String, String)>,
         anchor: AnchorSlot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let current = self.value(field, cx);
+        let current = self.habit_value(field, cx);
         let items = choices
             .into_iter()
             .map(|(value, label)| {
@@ -1154,16 +1158,15 @@ impl Monos {
         });
         let picked = cx.subscribe(&menu, move |this, _, event: &MenuEvent, cx| {
             if let MenuEvent::Picked(value, _) = event
-                && let Some(input) = this.fields.get(field)
+                && let Some(input) = this.fields.get(&Field::Habit(field))
             {
                 input.update(cx, |input, cx| input.set_text(value.to_string(), cx));
             }
             this.picker = None;
-            this.habit_ui.picker_field = None;
             cx.notify();
         });
-        self.habit_ui.picker_field = Some(field);
         self.picker = Some(OpenPicker {
+            schedule: Some(field),
             menu,
             anchor: Anchor::Slot(anchor),
             width: 240.,
@@ -1173,7 +1176,7 @@ impl Monos {
         cx.notify();
     }
     fn schedule_controls(&self, cx: &mut Context<Self>) -> AnyElement {
-        let kind = self.value("habit-kind", cx);
+        let kind = self.habit_value(HabitField::Kind, cx);
         let choices = |items: &[(&str, &str)]| {
             items
                 .iter()
@@ -1201,7 +1204,7 @@ impl Monos {
             .gap_1p5()
             .py_0p5()
             .child(self.schedule_picker(
-                "habit-kind",
+                HabitField::Kind,
                 "Repeats",
                 kind.clone(),
                 choices(&[
@@ -1215,9 +1218,9 @@ impl Monos {
             .when(kind == "weekly", |d| {
                 d.child(div().text_color(content(0.45)).child("on")).child(
                     self.schedule_picker(
-                        "habit-weekday",
+                        HabitField::Weekday,
                         "Day",
-                        self.value("habit-weekday", cx),
+                        self.habit_value(HabitField::Weekday, cx),
                         days.into_iter()
                             .enumerate()
                             .map(|(ix, label)| (ix.to_string(), label.into()))
@@ -1230,9 +1233,9 @@ impl Monos {
             .when(kind == "hourly", |d| {
                 d.child(
                     self.schedule_picker(
-                        "habit-minute",
+                        HabitField::Minute,
                         "Minute",
-                        self.value("habit-minute", cx),
+                        self.habit_value(HabitField::Minute, cx),
                         [0, 15, 30, 45]
                             .into_iter()
                             .map(|minute| (minute.to_string(), format!(":{minute:02}")))
@@ -1243,7 +1246,7 @@ impl Monos {
             })
             .when(kind != "hourly", |d| {
                 d.child(
-                    habit_field(self.fields["habit-time"].clone())
+                    habit_field(self.fields[&Field::Habit(HabitField::Time)].clone())
                         .w(px(84.))
                         .h(px(28.))
                         .bg(content(0.1)),
@@ -1259,13 +1262,13 @@ impl Monos {
             return;
         };
         let name = self
-            .value("habit-name", cx)
+            .habit_value(HabitField::Name, cx)
             .trim()
             .chars()
             .take(80)
             .collect();
         let instructions = self
-            .value("habit-instructions", cx)
+            .habit_value(HabitField::Instructions, cx)
             .trim()
             .chars()
             .take(4000)

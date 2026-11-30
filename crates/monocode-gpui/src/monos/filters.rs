@@ -129,6 +129,7 @@ impl Monos {
             cx.notify();
         });
         self.picker = Some(OpenPicker {
+            schedule: None,
             menu,
             anchor: Anchor::Slot(self.session_filter_anchor.clone()),
             width: 228.,

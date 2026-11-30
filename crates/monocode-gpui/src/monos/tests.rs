@@ -599,6 +599,228 @@ fn an_unchanged_changes_summary_announces_nothing(cx: &mut TestAppContext) {
     assert_eq!(*events.lock().unwrap(), 0);
 }
 
+fn notifications(s: &Setup, cx: &mut TestAppContext) -> (Arc<Mutex<usize>>, gpui::Subscription) {
+    let count = Arc::new(Mutex::new(0));
+    let counter = count.clone();
+    let subscription =
+        cx.update(|cx| cx.observe(&s.manager, move |_, _| *counter.lock().unwrap() += 1));
+    (count, subscription)
+}
+
+#[gpui::test]
+fn typing_in_an_editor_redraws_only_pages_that_read_it(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.run_until_parked();
+    let soul = Field::File(format!("{}:SOUL.md", s.id));
+    let (editor, search) = s.manager.update(cx, |m, cx| {
+        (
+            m.field(soul, "Markdown", String::new(), cx),
+            m.field(Field::SessionSearch, "Search", String::new(), cx),
+        )
+    });
+    let (count, _observe) = notifications(&s, cx);
+    editor.update(cx, |f, cx| f.set_text("Kind and brief".into(), cx));
+    cx.run_until_parked();
+    assert_eq!(*count.lock().unwrap(), 0);
+    search.update(cx, |f, cx| f.set_text("fix".into(), cx));
+    cx.run_until_parked();
+    assert!(*count.lock().unwrap() > 0);
+}
+
+#[gpui::test]
+fn a_typed_name_is_saved_once_typing_pauses(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.run_until_parked();
+    let name = s
+        .manager
+        .update(cx, |m, cx| m.field(Field::Name, "Name", String::new(), cx));
+    for text in ["A", "Ad", "Ada"] {
+        name.update(cx, |f, cx| f.set_text(text.into(), cx));
+    }
+    let saved = |s: &Setup| {
+        Roster::load(&s.store.lock().unwrap())
+            .unwrap()
+            .get(&s.id)
+            .unwrap()
+            .name
+            .clone()
+    };
+    cx.run_until_parked();
+    s.manager.read_with(cx, |m, _| {
+        assert_eq!(m.roster.get(&s.id).unwrap().name, "Ada")
+    });
+    assert_ne!(saved(&s), "Ada", "typing alone writes nothing");
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    assert_eq!(saved(&s), "Ada");
+}
+
+#[gpui::test]
+fn session_search_ignores_surrounding_spaces(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let (session, _) = summary_only_session(&s, cx);
+    s.manager.update(cx, |m, cx| {
+        m.roster
+            .get_mut(&s.id)
+            .unwrap()
+            .launches
+            .push(mono::Launch {
+                session_id: session,
+                cwd: s.project.clone(),
+                title: "Fix the parser".into(),
+                harness: "codex".into(),
+                model: None,
+                origin_turn: 0,
+                notify_on_complete: false,
+                completed: false,
+                dismissed: false,
+            });
+        m.overview_tab = OverviewTab::Sessions;
+        m.route = None;
+        cx.notify();
+    });
+    let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
+    visual.run_until_parked();
+    s.manager.update(visual, |m, cx| {
+        // The harness ends the text a session is searched by.
+        m.fields[&Field::SessionSearch].update(cx, |f, cx| f.set_text("codex ".into(), cx));
+    });
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    assert!(
+        visual
+            .debug_bounds(format!("mono-launch-{session}").leak())
+            .is_some()
+    );
+}
+
+#[gpui::test]
+fn the_activity_tab_keeps_its_turn_when_older_turns_load(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.run_until_parked();
+    let row = |role: &str, text: &str| monocode_core::transcript::Row {
+        role: role.into(),
+        text: text.into(),
+        first: true,
+        sent_at: None,
+    };
+    let transcript = s
+        .manager
+        .read_with(cx, |m, cx| m.chats[&s.id].read(cx).transcript.clone());
+    transcript.update(cx, |t, cx| {
+        t.replace_history(
+            vec![
+                row("user", "Newest question"),
+                row("tool", "Read the file"),
+                row("assistant", "Done"),
+            ],
+            cx,
+        );
+        let older = vec![
+            row("user", "Older question"),
+            row("assistant", "Older answer"),
+        ];
+        t.set_history_pager(
+            Some(1),
+            Some(Arc::new(move |_, _| {
+                Ok(monocode_core::store::HistoryPage {
+                    rows: older.clone(),
+                    turns: Default::default(),
+                    before: None,
+                })
+            })),
+        );
+        cx.emit(crate::transcript::MonoResponseAction::Activity(0));
+    });
+    cx.run_until_parked();
+    transcript.update(cx, |t, cx| t.reveal_saved_search(0, "", cx));
+    cx.run_until_parked();
+    s.manager.read_with(cx, |m, cx| {
+        let rows = transcript.read(cx).history_rows();
+        assert_eq!(rows.len(), 5, "the older page loaded");
+        let start = m.activity_start(cx).unwrap();
+        assert_eq!(rows[start].text, "Newest question");
+    });
+}
+
+#[gpui::test]
+fn saving_again_after_a_conflict_keeps_the_editors_text(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.run_until_parked();
+    let soul = Field::File(format!("{}:SOUL.md", s.id));
+    s.manager.update(cx, |m, cx| {
+        m.settings = Some(SettingsSection::Soul);
+        let _ = m.soul_page(cx);
+    });
+    let path = PathBuf::from(mono::files::load(&s.root, &s.id, None).unwrap().dir).join("SOUL.md");
+    std::fs::write(&path, "# Soul\nWritten by the agent.\n").unwrap();
+    let edit = |text: &str, cx: &mut TestAppContext| {
+        s.manager.update(cx, |m, cx| {
+            m.fields[&soul].update(cx, |f, cx| f.set_text(text.into(), cx));
+            m.save_open_file(cx);
+        });
+        cx.run_until_parked();
+    };
+    edit("# Soul\nMine.\n", cx);
+    assert!(s.manager.read_with(cx, |m, _| m.error.is_some()));
+    s.manager.update(cx, |m, _| m.error = None);
+    edit("# Soul\nMine, again.\n", cx);
+    s.manager.read_with(cx, |m, _| assert_eq!(m.error, None));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "# Soul\nMine, again.\n"
+    );
+}
+
+#[gpui::test]
+fn clearing_a_conversation_while_it_loads_keeps_it_cleared(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.run_until_parked();
+    s.manager.update(cx, |m, cx| {
+        m.chats.remove(&s.id);
+        m.ensure_chat(&s.id, cx);
+        m.clear_conversation(&s.id, cx);
+    });
+    cx.run_until_parked();
+    s.manager.read_with(cx, |m, cx| {
+        let session = m.roster.get(&s.id).unwrap().session_id.unwrap();
+        assert_ne!(session, s.session);
+        assert_eq!(m.chats[&s.id].read(cx).summary.id, session);
+    });
+}
+
+#[gpui::test]
+fn removing_a_mono_closes_its_floating_panel_and_forgets_it(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.run_until_parked();
+    s.manager
+        .update(cx, |m, cx| m.open_floating(s.id.clone(), cx));
+    cx.run_until_parked();
+    s.manager.update(cx, |m, cx| {
+        assert!(m.floating_shows(&s.id, cx));
+        m.inflight.insert(
+            s.id.clone(),
+            Message {
+                id: "queued".into(),
+                text: "Hello".into(),
+                sent_at: None,
+                internal: false,
+                error: None,
+                attachments: Vec::new(),
+            },
+        );
+        m.remove_mono(&s.id, cx);
+    });
+    cx.run_until_parked();
+    s.manager.read_with(cx, |m, cx| {
+        assert!(!m.floating_shows(&s.id, cx));
+        assert!(m.inflight.is_empty());
+        assert!(!m.backgrounds.contains_key(&s.id));
+        assert!(!m.file_versions.keys().any(|k| k.starts_with(&s.id)));
+        assert!(!m.fields.keys().any(|k| matches!(k, Field::File(_))));
+    });
+}
+
 fn habits_file(s: &Setup) -> PathBuf {
     let dir = mono::files::load(&s.root, &s.id, None).unwrap().dir;
     PathBuf::from(dir).join("habits.json")
@@ -803,7 +1025,7 @@ fn memory_editor_saves_with_enter_and_stays_open_for_the_next_fact(cx: &mut Test
     visual.run_until_parked();
     s.window
         .update(visual, |_, w, cx| {
-            let field = s.manager.read(cx).fields["memory-fact"].clone();
+            let field = s.manager.read(cx).fields[&Field::NewMemory].clone();
             w.focus(&field.focus_handle(cx), cx);
         })
         .unwrap();
@@ -820,7 +1042,7 @@ fn memory_editor_saves_with_enter_and_stays_open_for_the_next_fact(cx: &mut Test
     visual.update(|_, cx| {
         let m = s.manager.read(cx);
         assert!(m.memory_adding);
-        assert!(m.fields["memory-fact"].read(cx).content.is_empty());
+        assert!(m.fields[&Field::NewMemory].read(cx).content.is_empty());
     });
 }
 
@@ -939,9 +1161,8 @@ fn identity_and_context_editors_survive_switches_and_save_to_their_own_files(
     cx.update(|cx| {
         s.manager.update(cx, |m, cx| {
             m.settings = Some(SettingsSection::Soul);
-            let mono = m.current().unwrap().clone();
-            let _ = m.soul_page(&mono, cx);
-            let key = format!("file:{}:SOUL.md", s.id);
+            let _ = m.soul_page(cx);
+            let key = Field::File(format!("{}:SOUL.md", s.id));
             m.fields[&key].update(cx, |f, cx| {
                 f.set_text("# Soul\nKeep replies concise.\n".into(), cx)
             });
@@ -974,8 +1195,8 @@ fn identity_and_context_editors_survive_switches_and_save_to_their_own_files(
             assert_ne!(mono.id, s.id);
             assert_ne!(mono.mascot, m.roster.get(&s.id).unwrap().mascot);
             m.settings = Some(SettingsSection::Soul);
-            let _ = m.soul_page(&mono, cx);
-            let key = format!("file:{}:SOUL.md", mono.id);
+            let _ = m.soul_page(cx);
+            let key = Field::File(format!("{}:SOUL.md", mono.id));
             assert!(
                 !m.fields[&key]
                     .read(cx)
@@ -1710,19 +1931,20 @@ fn long_habit_draft_keeps_fields_and_schedule_inside_the_scrolling_page(cx: &mut
     let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
     visual.run_until_parked();
     s.manager.update(visual, |m, cx| {
-        m.fields["habit-name"].update(cx, |f, cx| {
+        m.fields[&Field::Habit(HabitField::Name)].update(cx, |f, cx| {
             f.set_text(
                 "A long but valid habit name that fills the narrow panel".into(),
                 cx,
             )
         });
-        m.fields["habit-instructions"].update(cx, |f, cx| {
+        m.fields[&Field::Habit(HabitField::Instructions)].update(cx, |f, cx| {
             f.set_text(
                 "Report useful updates on the current project.\n".repeat(65),
                 cx,
             )
         });
-        m.fields["habit-kind"].update(cx, |f, cx| f.set_text("weekly".into(), cx));
+        m.fields[&Field::Habit(HabitField::Kind)]
+            .update(cx, |f, cx| f.set_text("weekly".into(), cx));
         cx.notify();
     });
     visual.run_until_parked();
@@ -1757,8 +1979,8 @@ fn long_habit_draft_keeps_fields_and_schedule_inside_the_scrolling_page(cx: &mut
     visual.simulate_keystrokes("enter");
     visual.run_until_parked();
     assert_eq!(
-        s.manager
-            .read_with(visual, |m, cx| m.value("habit-weekday", cx)),
+        s.manager.read_with(visual, |m, cx| m
+            .value(&Field::Habit(HabitField::Weekday), cx)),
         "1"
     );
     assert!(s.manager.read_with(visual, |m, _| m.picker.is_none()));
@@ -1768,13 +1990,14 @@ fn long_habit_draft_keeps_fields_and_schedule_inside_the_scrolling_page(cx: &mut
     visual.simulate_click(saturday.center(), Default::default());
     visual.run_until_parked();
     assert_eq!(
-        s.manager
-            .read_with(visual, |m, cx| m.value("habit-weekday", cx)),
+        s.manager.read_with(visual, |m, cx| m
+            .value(&Field::Habit(HabitField::Weekday), cx)),
         "6"
     );
     // Invalid schedules keep the full draft in place instead of navigating away.
     s.manager.update(visual, |m, cx| {
-        m.fields["habit-time"].update(cx, |f, cx| f.set_text("25:00".into(), cx));
+        m.fields[&Field::Habit(HabitField::Time)]
+            .update(cx, |f, cx| f.set_text("25:00".into(), cx));
     });
     visual.run_until_parked();
     visual.simulate_click(create.center(), Default::default());
@@ -1784,11 +2007,16 @@ fn long_habit_draft_keeps_fields_and_schedule_inside_the_scrolling_page(cx: &mut
             .read_with(visual, |m, _| m.route == Some(Route::NewHabit))
     );
     assert!(s.manager.read_with(visual, |m, cx| {
-        m.fields["habit-instructions"].read(cx).content.len() > 2000
+        m.fields[&Field::Habit(HabitField::Instructions)]
+            .read(cx)
+            .content
+            .len()
+            > 2000
     }));
     assert!(habits::load(&s.root, &s.id).unwrap().is_empty());
     s.manager.update(visual, |m, cx| {
-        m.fields["habit-time"].update(cx, |f, cx| f.set_text("09:00".into(), cx));
+        m.fields[&Field::Habit(HabitField::Time)]
+            .update(cx, |f, cx| f.set_text("09:00".into(), cx));
     });
     visual.run_until_parked();
     visual.simulate_click(create.center(), Default::default());
@@ -1841,10 +2069,9 @@ fn habit_detail_preserves_long_content_history_and_actions_without_edit_fields(
         .unwrap();
     let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
     visual.run_until_parked();
-    assert!(
-        s.manager
-            .read_with(visual, |m, _| !m.fields.contains_key("habit-name"))
-    );
+    assert!(s.manager.read_with(visual, |m, _| {
+        !m.fields.contains_key(&Field::Habit(HabitField::Name))
+    }));
     let body = visual.debug_bounds("mono-habit-editor").unwrap();
     let description = visual.debug_bounds("mono-habit-instructions").unwrap();
     let row_id = format!("mono-habit-history-{}-{}", h.id, h.runs[0].at);
@@ -1937,7 +2164,11 @@ fn new_habit_click_transfers_composer_focus_after_the_animated_page_mounts(
         .update(visual, |_, window, cx| {
             s.manager.read_with(cx, |m, cx| {
                 assert_eq!(m.route, Some(Route::NewHabit));
-                assert!(m.fields["habit-name"].focus_handle(cx).is_focused(window));
+                assert!(
+                    m.fields[&Field::Habit(HabitField::Name)]
+                        .focus_handle(cx)
+                        .is_focused(window)
+                );
                 assert!(
                     !m.chat()
                         .unwrap()
@@ -1972,7 +2203,11 @@ fn new_habit_click_transfers_composer_focus_after_the_animated_page_mounts(
             s.window
                 .update(visual, |_, window, cx| {
                     s.manager.read_with(cx, |m, cx| {
-                        assert!(m.fields["habit-name"].focus_handle(cx).is_focused(window))
+                        assert!(
+                            m.fields[&Field::Habit(HabitField::Name)]
+                                .focus_handle(cx)
+                                .is_focused(window)
+                        )
                     });
                 })
                 .unwrap();
@@ -2211,14 +2446,14 @@ fn habits_and_documents_search_like_sessions(cx: &mut TestAppContext) {
         .unwrap();
     let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
     visual.run_until_parked();
-    let search = |visual: &mut gpui::VisualTestContext, key: &str, text: &str| {
+    let search = |visual: &mut gpui::VisualTestContext, key: Field, text: &str| {
         s.manager.update(visual, |m, cx| {
-            m.fields[key].update(cx, |f, cx| f.set_text(text.into(), cx));
+            m.fields[&key].update(cx, |f, cx| f.set_text(text.into(), cx));
         });
         visual.run_until_parked();
     };
     assert!(visual.debug_bounds("mono-habit-report").is_some());
-    search(visual, "mono-habit-search", "DIGEST");
+    search(visual, Field::HabitSearch, "DIGEST");
     assert!(visual.debug_bounds("mono-habit-digest").is_some());
     assert!(visual.debug_bounds("mono-habit-report").is_none());
 
@@ -2227,7 +2462,7 @@ fn habits_and_documents_search_like_sessions(cx: &mut TestAppContext) {
     });
     visual.run_until_parked();
     assert!(visual.debug_bounds("mono-document-plan").is_some());
-    search(visual, "mono-document-search", "release");
+    search(visual, Field::DocumentSearch, "release");
     assert!(visual.debug_bounds("mono-document-plan").is_none());
     assert!(visual.debug_bounds("mono-document-summary").is_some());
 }

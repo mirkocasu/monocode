@@ -28,7 +28,7 @@ impl Monos {
                 let mono = this.roster.get_mut(&id).ok_or("Mono no longer exists")?;
                 mono.name.clear();
                 let key = format!("{id}:SOUL.md");
-                this.fields.remove(&format!("file:{key}"));
+                this.fields.remove(&Field::File(key.clone()));
                 this.file_versions.remove(&key);
                 if this.active.as_deref() == Some(&id) {
                     this.files = Some(files);
@@ -48,7 +48,7 @@ impl Monos {
         cx: &mut Context<Self>,
     ) -> Entity<Input> {
         let key = format!("{}:{path}", self.active.as_deref().unwrap_or_default());
-        let field_key = format!("file:{key}");
+        let field_key = Field::File(key.clone());
         if let Some((old, old_hash)) = self.file_versions.get(&key)
             && old_hash != &hash
             && !self.saving_files.contains(&key)
@@ -64,9 +64,9 @@ impl Monos {
         self.file_versions
             .entry(key)
             .or_insert((text.clone(), hash));
-        self.field(&field_key, "Markdown", text, true, cx)
+        self.field(field_key, "Markdown", text, cx)
     }
-    pub(super) fn soul_page(&mut self, mono: &Mono, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn soul_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let body = if let Some(files) = self.files.clone() {
             let editor = self.file_editor(
                 "SOUL.md",
@@ -103,7 +103,6 @@ impl Monos {
                 .child("Loading…")
                 .into_any_element()
         };
-        let _ = mono;
         div()
             .id("mono-soul-page")
             .debug_selector(|| "mono-soul-page".into())
@@ -134,7 +133,7 @@ impl Monos {
         let fields = self
             .fields
             .iter()
-            .filter(|(key, _)| key.starts_with("file:"))
+            .filter(|(key, _)| matches!(key, Field::File(_)))
             .map(|(_, field)| field.clone())
             .collect::<Vec<_>>();
         for field in fields {
@@ -156,7 +155,7 @@ impl Monos {
             let Some(path) = key.strip_prefix(&prefix).map(str::to_owned) else {
                 continue;
             };
-            let Some(field) = self.fields.get(&format!("file:{key}")) else {
+            let Some(field) = self.fields.get(&Field::File(key.clone())) else {
                 continue;
             };
             let text = field.read(cx).content.to_string();
@@ -168,7 +167,15 @@ impl Monos {
             let target = id.clone();
             let content = text.clone();
             let work = cx.background_executor().spawn(async move {
-                files::save(&root, &target, None, &path, &content, Some(&hash))
+                files::save(&root, &target, None, &path, &content, Some(&hash)).map_err(|e| {
+                    // What is on disk now becomes the version the next save
+                    // goes over, so saving again keeps the editor's text.
+                    let current = (e == files::CONFLICT)
+                        .then(|| files::read(&root, &target, None, &path).ok())
+                        .flatten()
+                        .map(|file| (file.text.unwrap_or_default(), file.hash));
+                    (e, current)
+                })
             });
             cx.spawn(async move |this, cx| {
                 let result = work.await;
@@ -179,7 +186,10 @@ impl Monos {
                             this.file_versions.insert(key, (text, hash));
                             this.reload_files(&id, cx);
                         }
-                        Err(e) => {
+                        Err((e, current)) => {
+                            if let Some(current) = current {
+                                this.file_versions.insert(key, current);
+                            }
                             this.error = Some(format!(
                                 "Could not save: {e}. Your edits are still in the editor."
                             ))
@@ -240,6 +250,8 @@ impl Monos {
         if let Some(view) = self.chats.remove(id) {
             view.update(cx, |v, cx| v.mono_stop(cx));
         }
+        // A load still on its way would bring the old conversation back.
+        self.forget_chat_load(id);
         if let Some(mono) = self.roster.get_mut(id) {
             mono.session_id = None;
             mono.unavailable_session = None;
@@ -274,6 +286,29 @@ impl Monos {
         for run in self.running.values().filter(|r| r.mono == id) {
             run.view.update(cx, |v, cx| v.mono_stop(cx));
         }
+        self.hide_floating(id, cx);
+        self.forget_chat_load(id);
+        let documents = self
+            .roster
+            .get(id)
+            .map(|m| m.documents.iter().map(|d| d.id.clone()).collect::<Vec<_>>());
+        for document in documents.into_iter().flatten() {
+            self.forget_document(&document);
+        }
+        self.backgrounds.remove(id);
+        self.contributions.remove(id);
+        self.contributions_loading.remove(id);
+        self.inflight.remove(id);
+        self.rail_bounds.remove(id);
+        self.project_changes.forget(id);
+        self.work.forget(id);
+        let files = format!("{id}:");
+        self.file_versions.retain(|key, _| !key.starts_with(&files));
+        self.fields.retain(|key, _| match key {
+            Field::File(key) => !key.starts_with(&files),
+            Field::MemoryEdit(mono, _) => mono != id,
+            _ => true,
+        });
         self.roster.monos.retain(|m| m.id != id);
         if self.active.as_deref() == Some(id) {
             self.active = None;

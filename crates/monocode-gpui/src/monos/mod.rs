@@ -45,7 +45,7 @@ use monocode_core::{
     provider::Kind,
     store::Session,
 };
-use panels::{OpenPicker, OverviewTab, Route, SettingsSection};
+use panels::{Field, HabitField, OpenPicker, OverviewTab, Route, SettingsSection};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -111,6 +111,8 @@ pub(crate) struct Monos {
     _clock: Option<gpui::Task<()>>,
     writes: Writes,
     loading_chats: HashSet<String>,
+    /// Bumped when a Mono's chat is replaced, so a load begun before is dropped.
+    chat_loads: HashMap<String, u64>,
     work: work::Cache,
     pub(crate) error: Option<String>,
     notice_region: AnchorSlot,
@@ -127,10 +129,12 @@ pub(crate) struct Monos {
     route: Option<Route>,
     settings: Option<SettingsSection>,
     settings_focus: gpui::FocusHandle,
-    fields: HashMap<String, Entity<Input>>,
+    fields: HashMap<panels::Field, Entity<Input>>,
+    /// Saves a name once typing pauses.
+    renaming: Option<gpui::Task<()>>,
     memory_edit: Option<String>,
     memory_adding: bool,
-    memory_pending: HashSet<String>,
+    memory_pending: HashSet<panels::Field>,
     field_blurs: HashSet<gpui::EntityId>,
     file_versions: HashMap<String, (String, String)>,
     saving_files: HashSet<String>,
@@ -153,8 +157,10 @@ pub(crate) struct Monos {
     visual_documents: HashMap<String, Entity<crate::visuals::VisualView>>,
     project_changes: changes::ProjectChanges,
     review: Option<Entity<crate::review::ReviewPane>>,
-    activity: Option<(String, Entity<crate::transcript::TranscriptView>)>,
-    activity_turn: Option<usize>,
+    activity: Option<(u64, Entity<crate::transcript::TranscriptView>)>,
+    /// The turn the Activity tab shows, counted from the newest loaded page:
+    /// older pages loading above it don't move it.
+    activity_turn: Option<isize>,
     rail_ids: Vec<String>,
     running: HashMap<i64, RunningHabit>,
     active_run: Option<i64>,
@@ -352,6 +358,7 @@ impl Monos {
             _clock: None,
             writes: Writes::default(),
             loading_chats: HashSet::new(),
+            chat_loads: HashMap::new(),
             work: work::Cache::default(),
             error: roster_error,
             notice_region,
@@ -367,6 +374,7 @@ impl Monos {
             settings: None,
             settings_focus: cx.focus_handle(),
             fields: HashMap::new(),
+            renaming: None,
             memory_edit: None,
             memory_adding: false,
             memory_pending: HashSet::new(),
@@ -588,16 +596,8 @@ impl Monos {
     pub(crate) fn open_chat(&self, id: &str) -> Option<Entity<Conversation>> {
         self.chats.get(id).cloned()
     }
-    /// A Mono's chat for a paired phone, opening it in the background when
-    /// it is not open yet.
-    pub(crate) fn mobile_chat(
-        &mut self,
-        id: &str,
-        cx: &mut Context<Self>,
-    ) -> Option<Entity<Conversation>> {
-        self.pane_chat(id, cx)
-    }
-    /// A Mono's chat for a split pane, loading it when it is not open yet.
+    /// A Mono's chat for a split pane or a paired phone, loading it in the
+    /// background when it is not open yet.
     pub(crate) fn pane_chat(
         &mut self,
         id: &str,
@@ -700,6 +700,7 @@ impl Monos {
         let Some(mono) = self.roster.get(id).cloned() else {
             return;
         };
+        let load = self.chat_loads.get(id).copied().unwrap_or_default();
         let store = self.store.clone();
         let prefs = self.prefs.clone();
         let id = id.to_string();
@@ -749,6 +750,9 @@ impl Monos {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
+                if this.chat_loads.get(&id).copied().unwrap_or_default() != load {
+                    return;
+                }
                 this.loading_chats.remove(&id);
                 let (summary, settings, delivered) = match result {
                     Ok(value) => value,
@@ -853,27 +857,30 @@ impl Monos {
                 let source = id.clone();
                 this.observations.push(cx.subscribe(
                     &transcript,
-                    move |this, _, event: &crate::transcript::MonoResponseAction, cx| match event {
-                        crate::transcript::MonoResponseAction::Queue { id, remove } => {
-                            this.queue_changed(&source, id, *remove, cx)
-                        }
-                        crate::transcript::MonoResponseAction::Activity(turn) => {
-                            this.activity_turn = Some(*turn);
-                            this.show_overview(cx);
-                            this.route = None;
-                            this.overview_tab = OverviewTab::Activity;
-                            cx.notify();
-                        }
-                        crate::transcript::MonoResponseAction::Quote { text, window } => {
-                            let target = target.clone();
-                            let text = text.clone();
-                            let handle = *window;
-                            let app: &mut App = cx;
-                            app.defer(move |cx| {
-                                let _ = handle.update(cx, |_, window, cx| {
-                                    target.update(cx, |v, cx| v.mono_quote(&text, window, cx))
+                    move |this, transcript, event: &crate::transcript::MonoResponseAction, cx| {
+                        match event {
+                            crate::transcript::MonoResponseAction::Queue { id, remove } => {
+                                this.queue_changed(&source, id, *remove, cx)
+                            }
+                            crate::transcript::MonoResponseAction::Activity(turn) => {
+                                let base = panels::history_base(transcript.read(cx));
+                                this.activity_turn = Some(*turn as isize - base as isize);
+                                this.show_overview(cx);
+                                this.route = None;
+                                this.overview_tab = OverviewTab::Activity;
+                                cx.notify();
+                            }
+                            crate::transcript::MonoResponseAction::Quote { text, window } => {
+                                let target = target.clone();
+                                let text = text.clone();
+                                let handle = *window;
+                                let app: &mut App = cx;
+                                app.defer(move |cx| {
+                                    let _ = handle.update(cx, |_, window, cx| {
+                                        target.update(cx, |v, cx| v.mono_quote(&text, window, cx))
+                                    });
                                 });
-                            });
+                            }
                         }
                     },
                 ));
@@ -905,6 +912,11 @@ impl Monos {
             });
         })
         .detach();
+    }
+    fn forget_chat_load(&mut self, id: &str) {
+        if self.loading_chats.remove(id) {
+            *self.chat_loads.entry(id.to_string()).or_default() += 1;
+        }
     }
     /// Retry clears a queued message's error; discard drops it.
     fn queue_changed(&mut self, source: &str, id: &str, remove: bool, cx: &mut Context<Self>) {
@@ -1107,7 +1119,7 @@ impl Monos {
             self.pause_changes(cx);
             self.route = None;
             self.details.update(cx, |details, cx| details.reset(cx));
-            self.fields.retain(|k, _| k.starts_with("file:"));
+            self.fields.retain(|k, _| matches!(k, Field::File(_)));
             self.files = None;
             self.activity_turn = None;
             self.memory_adding = false;

@@ -50,6 +50,12 @@ pub(super) struct ProjectChanges {
     surfaces: HashMap<(String, String), Surface>,
 }
 impl ProjectChanges {
+    pub(super) fn forget(&mut self, mono: &str) {
+        self.summaries.remove(mono);
+        self.selected.remove(mono);
+        self.last_roots.retain(|(m, _), _| m != mono);
+        self.surfaces.retain(|(m, _), _| m != mono);
+    }
     #[cfg(test)]
     pub(super) fn watching(&self) -> bool {
         self.surfaces.values().any(|s| s.enabled)
@@ -556,6 +562,7 @@ impl Monos {
             cx.notify();
         });
         self.picker = Some(panels::OpenPicker {
+            schedule: None,
             menu,
             anchor: Anchor::Slot(anchor),
             width: 280.,
