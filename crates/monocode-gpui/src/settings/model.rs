@@ -47,20 +47,12 @@ pub(crate) const GROUPS: [(&str, &[Section]); 3] = [
 ];
 
 impl Section {
-    pub(crate) const ALL: [Section; 12] = [
-        Section::General,
-        Section::Connections,
-        Section::Appearance,
-        Section::Keybindings,
-        Section::Chat,
-        Section::Providers,
-        Section::Mcp,
-        Section::Skills,
-        Section::Monos,
-        Section::Inbox,
-        Section::Archive,
-        Section::Worktrees,
-    ];
+    /// Every page, in rail order.
+    pub(crate) fn all() -> impl Iterator<Item = Section> {
+        GROUPS
+            .iter()
+            .flat_map(|(_, sections)| sections.iter().copied())
+    }
     pub(crate) fn id(self) -> &'static str {
         match self {
             Section::General => "general",
@@ -168,8 +160,11 @@ impl Section {
     }
 }
 
-/// SETTINGS_INDEX: (id, section, label, keywords).
-pub(crate) const INDEX: &[(&str, Section, &str, &str)] = &[
+/// A search target: (id, section, label, keywords).
+type IndexEntry = (&'static str, Section, &'static str, &'static str);
+
+/// SETTINGS_INDEX.
+pub(crate) const INDEX: &[IndexEntry] = &[
     (
         "remote-machines",
         Section::Connections,
@@ -289,12 +284,6 @@ pub(crate) const INDEX: &[(&str, Section, &str, &str)] = &[
         Section::Appearance,
         "Theme",
         "dark light system appearance mode",
-    ),
-    (
-        "wayland-window-decorations",
-        Section::Appearance,
-        "Wayland window decorations",
-        "wayland linux compositor title bar titlebar border decorations minimize maximize close",
     ),
     (
         "workspace-theme",
@@ -540,13 +529,66 @@ pub(crate) struct SearchResult {
     pub label: &'static str,
 }
 
-fn score(needle: &str, label: &str, keywords: &str) -> Option<f32> {
-    let lower = label.to_lowercase();
-    if lower.starts_with(needle) {
+/// Rows only one compositor shows: (compositor, entry as in `INDEX`).
+pub(super) const COMPOSITOR_INDEX: &[(&str, IndexEntry)] = &[(
+    "Wayland",
+    (
+        "wayland-window-decorations",
+        Section::Appearance,
+        "Wayland window decorations",
+        "wayland linux compositor title bar titlebar border decorations minimize maximize close",
+    ),
+)];
+
+/// A search target, its text lower-cased once.
+struct Entry {
+    result: SearchResult,
+    label: String,
+    keywords: String,
+    /// Ranks pages after rows that match as well.
+    offset: f32,
+    compositor: Option<&'static str>,
+}
+
+fn entries() -> &'static [Entry] {
+    static ENTRIES: std::sync::LazyLock<Vec<Entry>> = std::sync::LazyLock::new(|| {
+        let rows = INDEX
+            .iter()
+            .map(|entry| (None, entry))
+            .chain(COMPOSITOR_INDEX.iter().map(|(c, entry)| (Some(*c), entry)))
+            .map(|(compositor, &(id, section, label, keywords))| Entry {
+                result: SearchResult {
+                    section,
+                    setting: Some(id),
+                    label,
+                },
+                label: label.to_lowercase(),
+                keywords: keywords.to_lowercase(),
+                offset: 0.,
+                compositor,
+            });
+        let pages = Section::all().map(|section| Entry {
+            result: SearchResult {
+                section,
+                setting: None,
+                label: section.label(),
+            },
+            label: section.label().to_lowercase(),
+            keywords: format!("{} {}", section.description(), section.keywords()).to_lowercase(),
+            offset: 0.5,
+            compositor: None,
+        });
+        rows.chain(pages).collect()
+    });
+    &ENTRIES
+}
+
+fn score(needle: &str, entry: &Entry) -> Option<f32> {
+    if entry.label.starts_with(needle) {
         Some(0.)
-    } else if lower.contains(needle) {
+    } else if entry.label.contains(needle) {
         Some(1.)
-    } else if keywords.to_lowercase().contains(needle) {
+    } else if entry.keywords.contains(needle) {
         Some(2.)
     } else {
         None
@@ -559,40 +601,17 @@ pub(crate) fn search(query: &str, compositor: &str) -> Vec<SearchResult> {
     if needle.is_empty() {
         return Vec::new();
     }
-    let mut scored: Vec<(f32, SearchResult)> = Vec::new();
-    for &(id, section, label, keywords) in INDEX {
-        if id == "wayland-window-decorations" && compositor != "Wayland" {
-            continue;
-        }
-        if let Some(s) = score(&needle, label, keywords) {
-            scored.push((
-                s,
-                SearchResult {
-                    section,
-                    setting: Some(id),
-                    label,
-                },
-            ));
-        }
-    }
-    for section in Section::ALL {
-        let keywords = format!("{} {}", section.description(), section.keywords());
-        if let Some(s) = score(&needle, section.label(), &keywords) {
-            scored.push((
-                s + 0.5,
-                SearchResult {
-                    section,
-                    setting: None,
-                    label: section.label(),
-                },
-            ));
-        }
-    }
-    scored.sort_by(|a, b| {
-        a.0.total_cmp(&b.0)
-            .then_with(|| a.1.label.to_lowercase().cmp(&b.1.label.to_lowercase()))
-    });
-    scored.into_iter().take(8).map(|(_, r)| r).collect()
+    let mut scored: Vec<(f32, &Entry)> = entries()
+        .iter()
+        .filter(|entry| entry.compositor.is_none_or(|c| c == compositor))
+        .filter_map(|entry| Some((score(&needle, entry)? + entry.offset, entry)))
+        .collect();
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.label.cmp(&b.1.label)));
+    scored
+        .into_iter()
+        .take(8)
+        .map(|(_, entry)| entry.result.clone())
+        .collect()
 }
 
 #[cfg(test)]

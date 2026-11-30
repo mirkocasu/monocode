@@ -23,7 +23,7 @@ fn window(section: Section, cx: &mut TestAppContext) -> WindowHandle<SettingsVie
                         cx,
                     );
                     view.discovery_task = None;
-                    view.discovery_loading = false;
+                    view.discovering = None;
                     view
                 })
             },
@@ -74,13 +74,13 @@ fn skills_document_has_its_own_full_height_pane_and_compact_actions(cx: &mut Tes
     window
         .update(cx, |view, _, cx| {
             let path = std::path::PathBuf::from("/project/.agents/skills/review/SKILL.md");
-            view.discovery.skills = vec![data::Skill {
+            view.discovery.store(data::Found::Skills(vec![data::Skill {
                 name: "review".into(),
                 description: "Review changes".into(),
                 path: path.clone(),
                 scope: "project".into(),
                 provider: "agents".into(),
-            }];
+            }]));
             view.skill_preview = Some(path);
             view.skill_preview_text = Some(Ok(skill_document::DocumentData::new(format!(
                 "---\nname: review\n---\n# Review\n\n{}",
@@ -193,4 +193,447 @@ fn mono_mascot_is_beside_name_and_sidebar_switch_stays_visible(cx: &mut TestAppC
         .unwrap();
     assert_eq!(switch.size, size(px(36.), px(20.)));
     assert!(switch.right() <= px(700.));
+}
+
+#[gpui::test]
+fn a_slider_drag_previews_each_step_and_keeps_the_value_once(cx: &mut TestAppContext) {
+    let window = window(Section::Appearance, cx);
+    let view = window.root(cx).unwrap();
+    let events = std::rc::Rc::new(RefCell::new(Vec::new()));
+    let seen = events.clone();
+    cx.update(|cx| {
+        cx.subscribe(&view, move |_, event: &SettingsEvent, _| match event {
+            SettingsEvent::Changed(p) => seen.borrow_mut().push(("changed", p.theme_hue)),
+            SettingsEvent::Preview(p) => seen.borrow_mut().push(("preview", p.theme_hue)),
+            _ => {}
+        })
+        .detach()
+    });
+    let visual = &mut VisualTestContext::from_window(window.into(), cx);
+    let track = visual.debug_bounds("settings-slider-hue").unwrap();
+    let y = track.center().y;
+    let mods = gpui::Modifiers::none();
+    visual.simulate_mouse_down(point(track.left(), y), MouseButton::Left, mods);
+    for step in 1..=4 {
+        let x = track.left() + px(6. + 30. * step as f32);
+        visual.simulate_mouse_move(point(x, y), MouseButton::Left, mods);
+    }
+    let away = point(track.right() + px(200.), y - px(200.));
+    visual.simulate_mouse_move(away, MouseButton::Left, mods);
+    visual.simulate_mouse_up(away, MouseButton::Left, mods);
+    visual.run_until_parked();
+    let events = events.borrow();
+    let previews = events.iter().filter(|(kind, _)| *kind == "preview").count();
+    let changes: Vec<_> = events
+        .iter()
+        .filter(|(kind, _)| *kind == "changed")
+        .collect();
+    assert!(previews >= 5, "{events:?}");
+    assert_eq!(changes, [&("changed", 360)], "{events:?}");
+    window
+        .update(visual, |view, _, _| {
+            assert_eq!(view.prefs.theme_hue, 360);
+            assert!(view.slider_drag.is_none());
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn search_lands_only_on_rows_the_pages_draw(cx: &mut TestAppContext) {
+    let window = window(Section::General, cx);
+    let visual = &mut VisualTestContext::from_window(window.into(), cx);
+    for section in Section::all() {
+        window
+            .update(visual, |view, _, cx| {
+                view.ctx.mobile = Some(Default::default());
+                view.select_section(section, cx);
+                // Nothing here asks the installed CLIs or reads their folders.
+                view.mcp_health = None;
+                view.discovery_task = None;
+                view.discovering = None;
+            })
+            .unwrap();
+        visual.run_until_parked();
+    }
+    window
+        .update(visual, |view, _, cx| {
+            let compositor = cx.compositor_name();
+            let drawn: std::collections::BTreeSet<&str> =
+                view.targets.borrow().keys().copied().collect();
+            let indexed: std::collections::BTreeSet<&str> = model::INDEX
+                .iter()
+                .map(|entry| entry.0)
+                .chain(
+                    model::COMPOSITOR_INDEX
+                        .iter()
+                        .filter(|(only, _)| *only == compositor)
+                        .map(|(_, entry)| entry.0),
+                )
+                .collect();
+            // No page draws the collapsed rail setting any more (B7).
+            let undrawn = ["collapsed-project-rail"];
+            // Rows search does not offer yet.
+            let unindexed = ["mono-menu-bar-icon", "new-layout-style", "search-panel"];
+            let missing: Vec<_> = indexed
+                .difference(&drawn)
+                .filter(|id| !undrawn.contains(id))
+                .collect();
+            let hidden: Vec<_> = drawn
+                .difference(&indexed)
+                .filter(|id| !unindexed.contains(id))
+                .collect();
+            assert!(missing.is_empty(), "indexed but never drawn: {missing:?}");
+            assert!(hidden.is_empty(), "drawn but not indexed: {hidden:?}");
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_switch_stays_beside_its_label_on_a_narrow_page(cx: &mut TestAppContext) {
+    let window = window(Section::General, cx);
+    let visual = &mut VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(size(px(520.), px(800.)));
+    visual.run_until_parked();
+    // Deliver the frame that applies the measured width.
+    visual.update(|window, cx| window.simulate_next_frame(cx));
+    visual.run_until_parked();
+    let mut offset = |row: &'static str, control: &'static str| {
+        let row = visual.debug_bounds(row).unwrap();
+        visual.debug_bounds(control).unwrap().top() - row.top()
+    };
+    let tabs = offset("settings-row-file-tabs", "settings-file-tabs-pane");
+    assert!(
+        tabs > px(30.),
+        "wide controls move below the label: {tabs:?}"
+    );
+    for (row, switch) in [
+        (
+            "settings-row-file-word-wrap",
+            "settings-toggle-file-word-wrap",
+        ),
+        ("settings-row-search-panel", "settings-toggle-search-panel"),
+        ("settings-row-sounds", "settings-toggle-sounds"),
+        (
+            "settings-row-notifications",
+            "settings-toggle-notifications",
+        ),
+    ] {
+        let top = offset(row, switch);
+        assert!(top < px(16.), "{row}: {top:?}");
+    }
+}
+
+#[gpui::test]
+fn search_results_are_found_once_per_query(cx: &mut TestAppContext) {
+    let window = window(Section::General, cx);
+    window
+        .update(cx, |view, _, cx| {
+            let compositor = cx.compositor_name();
+            view.search_query = "theme".into();
+            let found = view.search_results(compositor);
+            assert!(found.len() > 1);
+            // Frames list what the cache holds rather than searching again.
+            view.search_results.borrow_mut().1.truncate(1);
+            assert_eq!(view.search_results(compositor), found[..1]);
+            view.search_query = "hue".into();
+            assert!(
+                view.search_results(compositor)
+                    .iter()
+                    .any(|result| result.setting == Some("hue"))
+            );
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_management_job_finishes_after_a_page_switch(cx: &mut TestAppContext) {
+    let window = window(Section::Monos, cx);
+    let visual = &mut VisualTestContext::from_window(window.into(), cx);
+    let mono = MonoSetting {
+        id: "switch-mono".into(),
+        name: "Big Boss".into(),
+        mascot: "ghost".into(),
+        color: 0xee99bb,
+        projects: Vec::new(),
+        show: true,
+        folders: false,
+    };
+    window
+        .update(visual, |view, window, cx| {
+            view.ctx.monos = vec![mono.clone()];
+            view.open_management(management::Target::ResetMono(mono), window, cx);
+            view.submit_management(cx);
+            assert!(view.management.as_ref().unwrap().busy);
+            view.select_section(Section::General, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("settings-management-dialog").is_none(),
+        "the form stays with its page"
+    );
+    window
+        .update(visual, |view, _, cx| {
+            view.management_finished(Err("The mono is busy.".into()), cx);
+            view.select_section(Section::Monos, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("settings-management-dialog").is_some());
+    window
+        .update(visual, |view, _, cx| {
+            let editor = view.management.as_ref().unwrap();
+            assert_eq!(editor.error.as_deref(), Some("The mono is busy."));
+            assert!(!editor.busy);
+            view.select_section(Section::General, cx);
+            assert!(
+                view.management.is_none(),
+                "an idle form closes with its page"
+            );
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn pages_find_what_they_list_once(cx: &mut TestAppContext) {
+    let window = window(Section::General, cx);
+    window
+        .update(cx, |view, _, cx| {
+            view.refresh(cx);
+            assert!(
+                view.discovery_task.is_none(),
+                "General lists nothing found on disk"
+            );
+            view.select_section(Section::Skills, cx);
+            assert_eq!(view.discovering, Some(data::Part::Skills));
+            // Finish it by hand, so nothing reads the real skill folders.
+            view.discovery_task = None;
+            view.discovering = None;
+            view.discovered.insert(data::Part::Skills);
+            view.select_section(Section::General, cx);
+            view.select_section(Section::Skills, cx);
+            assert!(view.discovery_task.is_none(), "found once, shown again");
+            view.refresh(cx);
+            assert_eq!(
+                view.discovering,
+                Some(data::Part::Skills),
+                "a refresh finds it again"
+            );
+            view.discovery_task = None;
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_found_page_does_not_wait_on_another_pages_discovery(cx: &mut TestAppContext) {
+    let window = window(Section::Skills, cx);
+    let visual = &mut VisualTestContext::from_window(window.into(), cx);
+    window
+        .update(visual, |view, _, cx| {
+            view.discovery.store(data::Found::Skills(vec![data::Skill {
+                name: "review".into(),
+                description: String::new(),
+                path: "/project/.agents/skills/review/SKILL.md".into(),
+                scope: "project".into(),
+                provider: "agents".into(),
+            }]));
+            view.discovered.insert(data::Part::Skills);
+            view.select_section(Section::Providers, cx);
+            assert_eq!(view.discovering, Some(data::Part::Binaries));
+            // Leave the CLIs unresolved, as a slow lookup would.
+            view.discovery_task = None;
+            view.select_section(Section::Skills, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("skill-preview-action").is_some(),
+        "the skills found stay listed while Providers looks for its CLIs"
+    );
+}
+
+#[gpui::test]
+fn claude_is_asked_about_mcp_health_once_until_the_answer_is_stale(cx: &mut TestAppContext) {
+    let window = window(Section::General, cx);
+    window
+        .update(cx, |view, _, cx| {
+            view.mcp_health_cache = Some(pages::McpHealth {
+                cwd: view.selected_project.clone(),
+                at: std::time::Instant::now(),
+                result: Ok(vec![monocode_core::mcp::ServerHealth {
+                    name: "docs".into(),
+                    status: "Connected",
+                    http: false,
+                }]),
+            });
+            view.select_section(Section::Mcp, cx);
+            // Nothing here reads the real MCP configs or runs the CLI.
+            view.discovery_task = None;
+            assert!(view.mcp_health.is_none(), "a fresh answer is reused");
+            assert!(
+                view.discovery
+                    .mcp
+                    .iter()
+                    .any(|server| server.name == "docs" && server.status == "Connected")
+            );
+            view.select_section(Section::General, cx);
+            let cache = view.mcp_health_cache.as_mut().unwrap();
+            cache.at = cache.at.checked_sub(pages::HEALTH_TTL).unwrap();
+            view.select_section(Section::Mcp, cx);
+            view.discovery_task = None;
+            assert!(view.mcp_health.is_some(), "a stale answer is asked again");
+            view.mcp_health = None;
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn the_selected_option_keeps_its_icon_in_the_open_list(cx: &mut TestAppContext) {
+    let window = window(Section::Appearance, cx);
+    let visual = &mut VisualTestContext::from_window(window.into(), cx);
+    let trigger = visual
+        .debug_bounds("settings-select-workspace-theme")
+        .unwrap();
+    visual.simulate_click(trigger.center(), Default::default());
+    visual.run_until_parked();
+    window
+        .update(visual, |view, _, _| {
+            assert_eq!(view.prefs.workspace_theme, PALETTES[0].0)
+        })
+        .unwrap();
+    for option in [
+        "settings-option-icon-workspace-theme-0",
+        "settings-option-icon-workspace-theme-1",
+    ] {
+        assert!(visual.debug_bounds(option).is_some(), "{option}");
+    }
+}
+
+#[gpui::test]
+fn the_mute_menu_follows_its_trigger(cx: &mut TestAppContext) {
+    let window = window(Section::Inbox, cx);
+    window
+        .update(cx, |view, _, cx| {
+            view.ctx.cwd = "/work/monocode".into();
+            view.prefs.notification_projects = serde_json::json!([{
+                "id": "local:/work/monocode",
+                "name": "monocode",
+                "detail": "/work/monocode",
+                "kind": "local",
+                "paths": ["/work/monocode"],
+            }]);
+            cx.notify();
+        })
+        .unwrap();
+    let visual = &mut VisualTestContext::from_window(window.into(), cx);
+    visual.run_until_parked();
+    let trigger = visual.debug_bounds("settings-mute-project-0").unwrap();
+    visual.simulate_click(trigger.center(), Default::default());
+    visual.run_until_parked();
+    visual.simulate_resize(size(px(700.), px(800.)));
+    visual.run_until_parked();
+    let moved = visual.debug_bounds("settings-mute-project-0").unwrap();
+    assert_ne!(moved, trigger);
+    window
+        .update(visual, |view, _, _| {
+            let anchor = view.mute_menu_anchor().unwrap();
+            assert_eq!(anchor.center(), moved.center());
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_missing_worktree_cannot_be_revealed(cx: &mut TestAppContext) {
+    let window = window(Section::Worktrees, cx);
+    window
+        .update(cx, |view, _, cx| {
+            view.selected_project = "/work/monocode".into();
+            view.discovery.worktrees = data::ResultTrees {
+                main: "/work/monocode".into(),
+                trees: vec![data::Tree {
+                    tree: monocode_core::git::Worktree {
+                        path: "/work/gone".into(),
+                        branch: Some("gone".into()),
+                        head: "abc".into(),
+                        main: false,
+                        missing: true,
+                    },
+                    locked: false,
+                    dirty: None,
+                    unpushed: 0,
+                }],
+                ..Default::default()
+            };
+            cx.notify();
+        })
+        .unwrap();
+    let visual = &mut VisualTestContext::from_window(window.into(), cx);
+    visual.run_until_parked();
+    let reveal = visual.debug_bounds("settings-reveal-tree-0").unwrap();
+    // The test platform cannot reveal a path, so a click that tried would
+    // fail here.
+    visual.simulate_click(reveal.center(), Default::default());
+    visual.run_until_parked();
+}
+
+#[gpui::test]
+fn the_skills_filter_runs_once_per_query_and_list(cx: &mut TestAppContext) {
+    let window = window(Section::General, cx);
+    let skill = |name: &str| data::Skill {
+        name: name.into(),
+        description: String::new(),
+        path: format!("/project/.agents/skills/{name}/SKILL.md").into(),
+        scope: "project".into(),
+        provider: "agents".into(),
+    };
+    window
+        .update(cx, |view, _, _| {
+            view.discovery
+                .store(data::Found::Skills(vec![skill("review"), skill("deploy")]));
+            view.skill_query = "Review".into();
+            assert_eq!(view.skill_matches(), [0]);
+            // Frames reuse what the cache holds rather than filtering again.
+            view.skill_matches.borrow_mut().as_mut().unwrap().2 = vec![1];
+            assert_eq!(view.skill_matches(), [1]);
+            view.skill_query = "deploy".into();
+            assert_eq!(view.skill_matches(), [1]);
+            view.discovery
+                .store(data::Found::Skills(vec![skill("deploy"), skill("review")]));
+            assert_eq!(view.skill_matches(), [0]);
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn the_chat_background_is_looked_up_once_per_path(cx: &mut TestAppContext) {
+    let window = window(Section::General, cx);
+    let dir = std::env::temp_dir().join(format!(
+        "monocode-settings-background-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let image = dir.join("background.png");
+    std::fs::write(&image, b"").unwrap();
+    let image = image.display().to_string();
+    let gone = dir.join("gone.png").display().to_string();
+    window
+        .update(cx, |view, _, cx| {
+            view.prefs.chat_background = Some(image.clone());
+            assert_eq!(view.chat_background_image(), Some(image.clone()));
+            std::fs::remove_file(&image).unwrap();
+            assert_eq!(
+                view.chat_background_image(),
+                Some(image.clone()),
+                "frames reuse the first look"
+            );
+            view.select_section(Section::Appearance, cx);
+            assert_eq!(view.chat_background_image(), None, "the page looks again");
+            view.prefs.chat_background = Some(gone.clone());
+            *view.chat_background_file.borrow_mut() = Some((gone.clone(), true));
+            assert_eq!(view.chat_background_image(), Some(gone.clone()));
+            view.refresh(cx);
+            assert_eq!(view.chat_background_image(), None, "Refresh looks again");
+        })
+        .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -211,3 +211,13 @@ pub(crate) fn palette(id: &str, light: bool) -> Palette {
     let row = PALETTES.iter().find(|r| r.0 == id).unwrap_or(&PALETTES[0]);
     if light { row.3 } else { row.2 }
 }
+/// The hue, saturation and dark-mode lightness picking preset `id` sets:
+/// its dark surface's, so the window tint follows the preset.
+pub(crate) fn preset_tint(id: &str) -> (u32, u32, u32) {
+    let surface: gpui::Hsla = gpui::rgb(palette(id, false).surface).into();
+    (
+        (surface.h * 360.).round() as u32,
+        (surface.s * 100.).round() as u32,
+        super::SliderKind::DarkLightness.clamp((surface.l * 100.).round() as u32),
+    )
+}

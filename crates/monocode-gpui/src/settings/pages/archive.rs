@@ -13,14 +13,14 @@ impl SettingsView {
             true,
             "Show archived in the sidebar",
             Some("Keep archived conversations listed alongside the active ones.".into()),
-            vec![self.toggle(
+            self.toggle(
                 "show-archived",
                 "Show archived in the sidebar",
                 self.prefs.show_archived,
                 false,
                 cx,
                 |this, on, cx| this.update(cx, |p| p.show_archived = on),
-            )],
+            ),
         )];
         if self.ctx.cwd.is_empty() {
             rows.push(note("Open a project to see its archived conversations."));

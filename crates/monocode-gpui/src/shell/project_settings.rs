@@ -3,6 +3,7 @@ use crate::{
     project_background::ProjectBackground,
     project_settings::{AppearanceControls, BackgroundDialog, Event, project_icon},
     project_theme::ThemeDialog,
+    settings::SliderKind,
 };
 use monocode_core::project_appearance::ProjectAppearance;
 
@@ -125,16 +126,9 @@ impl Shell {
         }
         self.close_menu(cx);
         self.close_preview(cx);
-        let prefs = &self.workspace.preferences;
-        let light = prefs.theme == "light"
-            || (prefs.theme == "system"
-                && matches!(
-                    window.appearance(),
-                    gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight
-                ));
-        let app = prefs.project_theme();
+        let app = self.workspace.preferences.project_theme();
         let appearance = self.appearance(&path);
-        let view = cx.new(|cx| ThemeDialog::new(path.clone(), appearance, app, light, cx));
+        let view = cx.new(|cx| ThemeDialog::new(path.clone(), appearance, app, cx));
         let events = self.project_dialog_events(&view, path, window, cx);
         window.focus(&view.focus_handle(cx), cx);
         self.background_dialog = Some(OpenBackground {
@@ -263,8 +257,11 @@ impl Shell {
                 } else {
                     Scope::All
                 },
-                empty_opacity: p.chat_background_empty.clamp(5, 65) as f32 / 100.,
-                session_opacity: p.chat_background_session.clamp(5, 65) as f32 / 100.,
+                empty_opacity: SliderKind::BackgroundEmpty.clamp(p.chat_background_empty) as f32
+                    / 100.,
+                session_opacity: SliderKind::BackgroundSession.clamp(p.chat_background_session)
+                    as f32
+                    / 100.,
             });
         }
         let classic = self.workspace.boxy_layout();

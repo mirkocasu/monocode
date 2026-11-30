@@ -9,18 +9,16 @@ use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
 
 impl SettingsView {
     pub(super) fn general_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let p = self.prefs.clone();
+        let p = &self.prefs;
         let alerts = vec![
             self.row(
                 Some("sounds"),
                 true,
                 "Sounds",
                 Some("Play sounds for activity, completed turns, and updates.".into()),
-                vec![
-                    self.toggle("sounds", "Sounds", p.sounds, false, cx, |this, on, cx| {
-                        this.update(cx, |p| p.sounds = on)
-                    }),
-                ],
+                self.toggle("sounds", "Sounds", p.sounds, false, cx, |this, on, cx| {
+                    this.update(cx, |p| p.sounds = on)
+                }),
             ),
             self.row(
                 Some("notifications"),
@@ -28,8 +26,8 @@ impl SettingsView {
                 "Notifications",
                 Some("Alert when reminders are due or agents finish or need input.".into()),
                 {
-                    let mut controls = self.notification_permission_controls(cx);
-                    controls.push(self.toggle(
+                    let permission = self.notification_permission_controls(cx);
+                    self.toggle(
                         "notifications",
                         "Notifications",
                         p.notifications,
@@ -41,8 +39,8 @@ impl SettingsView {
                                 this.probe_notification_permission(true, cx);
                             }
                         },
-                    ));
-                    controls
+                    )
+                    .after(permission)
                 },
             ),
         ];
@@ -66,39 +64,37 @@ impl SettingsView {
                 false,
                 "Word wrap",
                 Some("Wrap long lines to fit the editor.".into()),
-                vec![self.toggle(
+                self.toggle(
                     "file-word-wrap",
                     "Word wrap",
                     p.file_word_wrap,
                     false,
                     cx,
                     |this, on, cx| this.update(cx, |p| p.file_word_wrap = on),
-                )],
+                ),
             ),
             self.row(
                 Some("tab-animations"),
                 false,
                 "Tab animations",
                 Some("Animate tabs as they open and close.".into()),
-                vec![self.toggle(
+                self.toggle(
                     "tab-animations",
                     "Tab animations",
                     p.tab_animations,
                     false,
                     cx,
                     |this, on, cx| this.update(cx, |p| p.tab_animations = on),
-                )],
+                ),
             ),
             self.row(
                 Some("notes"),
                 false,
                 "Notes",
                 Some("Show Notes in project navigation. Mention saved notes with @note.".into()),
-                vec![
-                    self.toggle("notes", "Notes", p.notes, false, cx, |this, on, cx| {
-                        this.update(cx, |p| p.notes = on)
-                    }),
-                ],
+                self.toggle("notes", "Notes", p.notes, false, cx, |this, on, cx| {
+                    this.update(cx, |p| p.notes = on)
+                }),
             ),
         ];
         if cfg!(target_os = "macos") {
@@ -108,16 +104,23 @@ impl SettingsView {
                 "Quick composer",
                 Some(format!(
                     "Press {} from any app. Return starts a session in the background; ⌘Return opens it. Change the shortcut in Keybindings.",
-                    super::keybindings::quick_composer_label(&p)
+                    super::keybindings::quick_composer_label(p)
                 ).into()),
-                {let mut controls=Vec::new();if let Some(error)=&self.ctx.quick_error{controls.push(super::super::widgets::note(error.clone()));}controls.push(self.toggle(
+                self.toggle(
                     "quick-composer",
                     "Quick composer",
                     p.quick_composer,
                     false,
                     cx,
                     |this, on, cx| this.update(cx, |p| p.quick_composer = on),
-                ));controls},
+                )
+                .after(
+                    self.ctx
+                        .quick_error
+                        .iter()
+                        .map(|error| super::super::widgets::note(error.clone()))
+                        .collect(),
+                ),
             ));
         }
         workspace.push(self.row(
@@ -128,28 +131,28 @@ impl SettingsView {
                 "Open search as a floating panel over your work instead of a page with its own tab."
                     .into(),
             ),
-            vec![self.toggle(
+            self.toggle(
                 "search-panel",
                 "Search as command panel",
                 p.search_panel,
                 false,
                 cx,
                 |this, on, cx| this.update(cx, |p| p.search_panel = on),
-            )],
+            ),
         ));
         workspace.push(self.row(
             Some("working-agents"),
             false,
             "Working agents",
             Some("Show active chats across projects. Finished chats stay until opened.".into()),
-            vec![self.toggle(
+            self.toggle(
                 "working-agents",
                 "Working agents",
                 p.working_agents,
                 false,
                 cx,
                 |this, on, cx| this.update(cx, |p| p.working_agents = on),
-            )],
+            ),
         ));
         workspace.push(self.row(
             Some("action-opens-terminal"),
@@ -158,14 +161,14 @@ impl SettingsView {
             Some(
                 "Open the terminal when an action runs. Off, actions run in the background.".into(),
             ),
-            vec![self.toggle(
+            self.toggle(
                 "action-opens-terminal",
                 "Show terminal for actions",
                 p.action_opens_terminal,
                 false,
                 cx,
                 |this, on, cx| this.update(cx, |p| p.action_opens_terminal = on),
-            )],
+            ),
         ));
         workspace.push(self.row(
             Some("terminal-placement"),
@@ -187,14 +190,14 @@ impl SettingsView {
                 false,
                 "Close to tray",
                 Some("Closing a window hides it to the system tray instead of quitting, so running agents keep going. Reopen from the tray icon, and quit for real from its menu. Turn this off to have close end the window.".into()),
-                vec![self.toggle(
+                self.toggle(
                     "close-to-tray",
                     "Close to tray",
                     p.close_to_tray,
                     false,
                     cx,
                     |this, on, cx| this.update(cx, |p| p.close_to_tray = on),
-                )],
+                ),
             ));
         }
         let version = crate::notifications::updater::version();

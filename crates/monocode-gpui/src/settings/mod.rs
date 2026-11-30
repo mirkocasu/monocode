@@ -12,7 +12,9 @@ mod pages;
 mod palettes;
 mod preferences;
 mod skill_document;
-pub(crate) use palettes::{PALETTES, palette};
+pub(crate) mod slider;
+pub(crate) use palettes::{PALETTES, palette, preset_tint};
+pub(crate) use slider::SliderKind;
 pub(crate) mod widgets;
 
 pub(crate) use keymap::apply as apply_keybindings;
@@ -26,9 +28,8 @@ use crate::{
     theme::*,
 };
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, MouseButton,
-    MouseMoveEvent, Role, ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*,
-    px,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, MouseButton, Role,
+    ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use std::{cell::RefCell, collections::HashMap, time::Duration};
 
@@ -106,6 +107,9 @@ pub(crate) enum SettingsEvent {
     CheckHarnessUpdates,
     ManageInboxProvider(String),
     Changed(Box<Preferences>),
+    /// A slider on the move: show these preferences, but keep them only
+    /// once `Changed` follows on release.
+    Preview(Box<Preferences>),
     /// The Appearance page's Layout picker: true for Focused, false for Classic.
     NewLayout(bool),
     NewLayoutBoxy(bool),
@@ -136,67 +140,6 @@ pub(crate) enum SettingsEvent {
     MobileRevoke(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum SliderKind {
-    Hue,
-    Saturation,
-    DarkLightness,
-    SidebarOpacity,
-    BackgroundEmpty,
-    BackgroundSession,
-}
-impl SliderKind {
-    fn id(self) -> &'static str {
-        match self {
-            SliderKind::Hue => "hue",
-            SliderKind::Saturation => "saturation",
-            SliderKind::DarkLightness => "dark-lightness",
-            SliderKind::SidebarOpacity => "sidebar-opacity",
-            SliderKind::BackgroundEmpty => "background-empty",
-            SliderKind::BackgroundSession => "background-session",
-        }
-    }
-    fn label(self) -> &'static str {
-        match self {
-            SliderKind::Hue => "Hue",
-            SliderKind::Saturation => "Saturation",
-            SliderKind::DarkLightness => "Dark-mode lightness",
-            SliderKind::SidebarOpacity => "Sidebar opacity",
-            SliderKind::BackgroundEmpty => "Empty chat background visibility",
-            SliderKind::BackgroundSession => "Session background visibility",
-        }
-    }
-    fn range(self) -> (u32, u32) {
-        match self {
-            SliderKind::Hue => (0, 360),
-            SliderKind::Saturation => (0, 100),
-            SliderKind::DarkLightness => (0, 30),
-            SliderKind::SidebarOpacity => (15, 100),
-            SliderKind::BackgroundEmpty | SliderKind::BackgroundSession => (5, 65),
-        }
-    }
-    fn get(self, p: &Preferences) -> u32 {
-        match self {
-            SliderKind::Hue => p.theme_hue,
-            SliderKind::Saturation => p.theme_saturation,
-            SliderKind::DarkLightness => p.theme_dark_lightness,
-            SliderKind::SidebarOpacity => p.sidebar_opacity,
-            SliderKind::BackgroundEmpty => p.chat_background_empty,
-            SliderKind::BackgroundSession => p.chat_background_session,
-        }
-    }
-    fn set(self, p: &mut Preferences, value: u32) {
-        match self {
-            SliderKind::Hue => p.theme_hue = value,
-            SliderKind::Saturation => p.theme_saturation = value,
-            SliderKind::DarkLightness => p.theme_dark_lightness = value,
-            SliderKind::SidebarOpacity => p.sidebar_opacity = value,
-            SliderKind::BackgroundEmpty => p.chat_background_empty = value,
-            SliderKind::BackgroundSession => p.chat_background_session = value,
-        }
-    }
-}
-
 pub(crate) struct SettingsView {
     pub(crate) section: Section,
     prefs: Preferences,
@@ -204,13 +147,11 @@ pub(crate) struct SettingsView {
     ctx: SettingsContext,
     focus: FocusHandle,
     scroll: ScrollHandle,
-    /// The row or group search just landed on, flashing for 1.8s.
-    revealed: Option<String>,
-    pending_scroll: bool,
-    _reveal: Option<Task<()>>,
+    reveal: Option<Reveal>,
     targets: RefCell<HashMap<&'static str, AnchorSlot>>,
     slider_tracks: RefCell<HashMap<SliderKind, AnchorSlot>>,
-    slider_drag: Option<SliderKind>,
+    /// The held slider and its value when the drag began.
+    slider_drag: Option<(SliderKind, u32)>,
     select_open: Option<&'static str>,
     select_active: usize,
     select_focus: FocusHandle,
@@ -221,6 +162,8 @@ pub(crate) struct SettingsView {
     select_anchors: RefCell<HashMap<&'static str, AnchorSlot>>,
     search: Entity<Input>,
     search_query: String,
+    /// The query last searched and what it found, reused until it changes.
+    search_results: RefCell<(String, Vec<model::SearchResult>)>,
     search_active: usize,
     search_anchor: AnchorSlot,
     /// Where the search last drew, so its text follows the nav rows' size.
@@ -239,8 +182,13 @@ pub(crate) struct SettingsView {
     mcp_remove_scopes: HashMap<String, String>,
     mcp_busy: bool,
     mcp_health: Option<Task<()>>,
+    mcp_health_cache: Option<pages::McpHealth>,
     discovery: data::Discovery,
-    discovery_loading: bool,
+    /// The parts found for the selected project since the last refresh.
+    discovered: std::collections::HashSet<data::Part>,
+    /// The part being found. It runs on after its page is left, so only
+    /// that page shows it loading.
+    discovering: Option<data::Part>,
     discovery_task: Option<Task<()>>,
     selected_project: String,
     provider_scope: String,
@@ -255,13 +203,28 @@ pub(crate) struct SettingsView {
     skill_surface: AnchorSlot,
     skill_filter: Entity<Input>,
     skill_query: String,
+    /// The query, the `skills_found` count and the matches last filtered.
+    skill_matches: RefCell<Option<(String, u64, Vec<usize>)>>,
     accent_custom: Entity<Input>,
     accent_custom_open: bool,
     accent_anchor: AnchorSlot,
+    /// The chat background last checked and whether its file was there.
+    chat_background_file: RefCell<Option<(String, bool)>>,
     mobile: pages::MobileState,
     _subscriptions: Vec<Subscription>,
 }
 impl EventEmitter<SettingsEvent> for SettingsView {}
+
+/// How long the row or group search lands on stays highlighted.
+const REVEAL_FLASH: Duration = Duration::from_millis(1800);
+
+/// The row or group search just landed on.
+struct Reveal {
+    setting: &'static str,
+    /// Still to be scrolled into view, once it has been laid out.
+    scroll: bool,
+    _clear: Task<()>,
+}
 impl Focusable for SettingsView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -320,7 +283,7 @@ impl SettingsView {
                 cx.notify();
             }),
             cx.subscribe(&search, |this, _, _: &input::Submitted, cx| {
-                let results = model::search(&this.search_query, cx.compositor_name());
+                let results = this.search_results(cx.compositor_name());
                 if let Some(result) = results.get(this.search_active).cloned() {
                     this.go(result, cx);
                 }
@@ -339,6 +302,7 @@ impl SettingsView {
         if let Some(center) = crate::accounts::get(cx) {
             subscriptions.push(cx.observe(&center, |_, _, cx| cx.notify()));
         }
+        subscriptions.push(cx.on_release(|this, cx| this.connections.cancel_job(cx)));
         let recorder = cx.weak_entity();
         subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
             let _ = recorder.update(cx, |this, cx| {
@@ -358,9 +322,7 @@ impl SettingsView {
             ctx,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
-            revealed: None,
-            pending_scroll: false,
-            _reveal: None,
+            reveal: None,
             targets: Default::default(),
             slider_tracks: Default::default(),
             slider_drag: None,
@@ -373,6 +335,7 @@ impl SettingsView {
             select_anchors: Default::default(),
             search,
             search_query: String::new(),
+            search_results: Default::default(),
             search_active: 0,
             search_anchor: AnchorSlot::default(),
             search_in_nav: None,
@@ -389,8 +352,10 @@ impl SettingsView {
             mcp_remove_scopes: HashMap::new(),
             mcp_busy: false,
             mcp_health: None,
+            mcp_health_cache: None,
             discovery: data::Discovery::default(),
-            discovery_loading: false,
+            discovered: Default::default(),
+            discovering: None,
             discovery_task: None,
             selected_project,
             provider_scope: "global".into(),
@@ -405,22 +370,36 @@ impl SettingsView {
             skill_surface: AnchorSlot::default(),
             skill_filter,
             skill_query: String::new(),
+            skill_matches: RefCell::default(),
             accent_custom,
             accent_custom_open: false,
             accent_anchor: AnchorSlot::default(),
+            chat_background_file: RefCell::default(),
             mobile: pages::MobileState::default(),
             _subscriptions: subscriptions,
         };
-        this.watch_mobile(cx);
-        this.watch_connections(cx);
+        this.load_providers(cx);
+        this.enter_page(cx);
         if this.prefs.notifications {
             this.probe_notification_permission(false, cx);
         }
         this.notification_deadline(cx);
-        this.refresh(cx);
         this
     }
+    /// Find everything again: after a project change, an edit, or a click
+    /// on Refresh. Pages not on show find theirs when they next show.
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.load_providers(cx);
+        self.discovered.clear();
+        self.discovering = None;
+        self.discovery_task = None;
+        self.mcp_health = None;
+        self.mcp_health_cache = None;
+        self.chat_background_file.take();
+        self.discover_page(cx);
+        cx.notify();
+    }
+    fn load_providers(&mut self, cx: &mut Context<Self>) {
         if self.section == Section::Providers
             && let Some(center) = crate::accounts::get(cx)
         {
@@ -430,24 +409,38 @@ impl SettingsView {
                 }
             });
         }
+    }
+    /// Whether the page on show waits for what it lists.
+    pub(super) fn discovery_loading(&self) -> bool {
+        self.discovering.is_some() && self.discovering == data::Part::of(self.section)
+    }
+    /// Find what the page on show lists, unless it has been found already.
+    pub(super) fn discover_page(&mut self, cx: &mut Context<Self>) {
+        let Some(part) = data::Part::of(self.section) else {
+            return;
+        };
+        if self.discovered.contains(&part) || self.discovering == Some(part) {
+            return;
+        }
         let cwd = self.selected_project.clone();
-        self.discovery_loading = true;
+        self.discovering = Some(part);
         let work = cx
             .background_executor()
-            .spawn(async move { data::discover(&cwd) });
+            .spawn(async move { data::discover(&cwd, part) });
         self.discovery_task = Some(cx.spawn(async move |this, cx| {
-            let data = work.await;
+            let found = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.skill_documents.clear();
-                this.discovery = data;
-                this.discovery_loading = false;
-                if this.section == Section::Mcp {
-                    this.refresh_mcp_health(cx);
+                this.discovery.store(found);
+                this.discovered.insert(part);
+                this.discovering = None;
+                match part {
+                    data::Part::Skills => this.skill_documents.clear(),
+                    data::Part::Mcp => this.mcp_health(cx),
+                    _ => {}
                 }
                 cx.notify();
             });
         }));
-        cx.notify();
     }
     pub(crate) fn set_context(&mut self, ctx: SettingsContext, cx: &mut Context<Self>) {
         if self.ctx != ctx {
@@ -459,7 +452,7 @@ impl SettingsView {
             self.ctx = ctx;
             self.mobile_context_changed(cx);
             if remote_changed {
-                self.leave_connections(cx);
+                self.reset_connections(cx);
                 self.watch_connections(cx);
             }
             cx.notify();
@@ -477,16 +470,19 @@ impl SettingsView {
             if let Some(center) = crate::accounts::get(cx) {
                 center.update(cx, |center, _| center.hide_emails());
             }
-            self.management = None;
-            self.management_generation += 1;
-            self.leave_mobile(cx);
-            self.leave_connections(cx);
-            self.section = section;
-            self.watch_mobile(cx);
-            self.watch_connections(cx);
-            if section == Section::Mcp {
-                self.refresh_mcp_health(cx);
+            // A form waiting on its job stays, hidden, until the job ends;
+            // one left on another page waits there to show its error.
+            if self
+                .management
+                .as_ref()
+                .is_some_and(|e| e.section == self.section && !e.busy)
+            {
+                self.management = None;
+                self.management_generation += 1;
             }
+            self.leave_page(cx);
+            self.section = section;
+            self.enter_page(cx);
             self.select_open = None;
             self.recording = None;
             self.scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -527,7 +523,11 @@ impl SettingsView {
             cx.notify();
             return true;
         }
-        if self.management.is_some() {
+        if self
+            .management
+            .as_ref()
+            .is_some_and(|e| e.section == self.section)
+        {
             self.close_management(window, cx);
             return true;
         }
@@ -557,32 +557,34 @@ impl SettingsView {
             self.select_section(result.section, cx);
             cx.emit(SettingsEvent::Section(result.section));
         }
-        self.revealed = result.setting.map(str::to_owned);
-        self.pending_scroll = self.revealed.is_some();
+        self.reveal = result.setting.map(|setting| Reveal {
+            setting,
+            scroll: true,
+            _clear: cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(REVEAL_FLASH).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.reveal = None;
+                    cx.notify();
+                });
+            }),
+        });
         self.search_query.clear();
         self.search
             .update(cx, |input, cx| input.set_text(String::new(), cx));
-        self._reveal = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(1800))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.revealed = None;
-                this.pending_scroll = false;
-                cx.notify();
-            });
-        }));
         cx.notify();
     }
     /// Centre the revealed row in the page once it has been laid out.
     fn scroll_to_revealed(&mut self) {
-        let Some(id) = self.revealed.clone() else {
-            self.pending_scroll = false;
+        let Some(reveal) = self.reveal.as_mut().filter(|reveal| reveal.scroll) else {
             return;
         };
-        let target = self.targets.borrow().get(id.as_str()).and_then(|s| s.get());
+        reveal.scroll = false;
+        let target = self
+            .targets
+            .borrow()
+            .get(reveal.setting)
+            .and_then(|s| s.get());
         let viewport = self.scroll.bounds();
-        self.pending_scroll = false;
         let Some(target) = target else {
             return;
         };
@@ -685,11 +687,22 @@ impl SettingsView {
         if self.search_query.trim().is_empty() {
             return false;
         }
-        let count = model::search(&self.search_query, cx.compositor_name()).len();
+        let count = self.search_results(cx.compositor_name()).len();
         let last = count.saturating_sub(1);
         self.search_active = self.search_active.saturating_add_signed(delta).min(last);
         cx.notify();
         true
+    }
+
+    fn search_results(&self, compositor: &str) -> Vec<model::SearchResult> {
+        let mut cache = self.search_results.borrow_mut();
+        if cache.0 != self.search_query {
+            *cache = (
+                self.search_query.clone(),
+                model::search(&self.search_query, compositor),
+            );
+        }
+        cache.1.clone()
     }
 
     /// What the search field shows, so a cached rail can tell it changed.
@@ -700,7 +713,7 @@ impl SettingsView {
     /// The settings search: atop the settings nav, or in the header while
     /// the nav is collapsed.
     pub(crate) fn search_field(&mut self, in_nav: bool, cx: &mut Context<Self>) -> AnyElement {
-        let results = model::search(&self.search_query, cx.compositor_name());
+        let results = self.search_results(cx.compositor_name());
         let open = !self.search_query.trim().is_empty();
         let weak = cx.weak_entity();
         if self.search_in_nav != Some(in_nav) {
@@ -782,22 +795,13 @@ impl SettingsView {
                 if this.search_query.trim().is_empty() {
                     return;
                 }
-                match event.keystroke.key.as_str() {
-                    "down" => {
-                        this.step_search(1, cx);
-                    }
-                    "up" => {
-                        this.step_search(-1, cx);
-                    }
-                    "escape" => {
-                        this.search_query.clear();
-                        this.search
-                            .update(cx, |i, cx| i.set_text(String::new(), cx));
-                    }
-                    _ => return,
+                if event.keystroke.key == "escape" {
+                    this.search_query.clear();
+                    this.search
+                        .update(cx, |i, cx| i.set_text(String::new(), cx));
+                    cx.stop_propagation();
+                    cx.notify();
                 }
-                cx.stop_propagation();
-                cx.notify();
             }))
             .when(open, |d| {
                 let active = self.search_active;
@@ -1058,7 +1062,7 @@ pub(crate) fn nav(
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.pending_scroll {
+        if self.reveal.as_ref().is_some_and(|reveal| reveal.scroll) {
             let weak = cx.weak_entity();
             window.on_next_frame(move |_, cx| {
                 let _ = weak.update(cx, |this, cx| {
@@ -1070,13 +1074,8 @@ impl Render for SettingsView {
         self.notification_window_state(window, cx);
         self.connections_window_state(window, cx);
         let page = self.page(window, cx);
-        let narrow = self
-            .scroll
-            .bounds()
-            .size
-            .width
-            .as_f32()
-            .finite_and(|w| w > 0. && w < 560.);
+        let width = self.scroll.bounds().size.width.as_f32();
+        let narrow = width.is_finite() && width > 0. && width < 560.;
         div()
             .id("settings-view")
             .debug_selector(|| "settings-view".into())
@@ -1094,19 +1093,7 @@ impl Render for SettingsView {
             .flex()
             .flex_col()
             .text_color(content(1.))
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                if let Some(kind) = this.slider_drag {
-                    if event.pressed_button == Some(MouseButton::Left) {
-                        this.slide(kind, event.position.x, cx);
-                    } else {
-                        this.slider_drag = None;
-                    }
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.slider_drag = None),
-            )
+            .child(slider::drag_watch(cx.weak_entity(), Self::drag_slider))
             .children(if self.section == Section::Skills {
                 page
             } else {
@@ -1140,14 +1127,5 @@ impl Render for SettingsView {
             })
             .children(self.management_overlay(window, cx))
             .children(self.notification_overlay(cx))
-    }
-}
-
-trait FiniteAnd {
-    fn finite_and(self, f: impl FnOnce(f32) -> bool) -> bool;
-}
-impl FiniteAnd for f32 {
-    fn finite_and(self, f: impl FnOnce(f32) -> bool) -> bool {
-        self.is_finite() && f(self)
     }
 }

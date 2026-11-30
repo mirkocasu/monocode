@@ -842,18 +842,87 @@ pub fn remove(cwd: &str, name: &str, scope: &str) -> Result<(), String> {
     )
     .map(|_| ())
 }
-pub fn claude_health(cwd: &str) -> Result<String, String> {
+/// One server's line in `claude mcp list`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerHealth {
+    pub name: String,
+    /// "Connected", "Needs authentication", "Failed", "Disabled" or "Configured".
+    pub status: &'static str,
+    pub http: bool,
+}
+
+/// Claude Code's own check of each server it knows for `cwd`.
+pub fn claude_health(cwd: &str) -> Result<Vec<ServerHealth>, String> {
     mcp_command(
         resolve_mcp_binary("claude", None)?,
         vec!["mcp".into(), "list".into()],
         cwd.into(),
         Duration::from_secs(30),
     )
+    .map(|output| parse_health(&output))
+}
+
+fn parse_health(output: &str) -> Vec<ServerHealth> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let (name, detail) = line.split_once(": ")?;
+            let name = name.trim();
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return None;
+            }
+            let lower = detail.to_lowercase();
+            let status = if lower.contains("connected") {
+                "Connected"
+            } else if lower.contains("authentication") || lower.contains("needs auth") {
+                "Needs authentication"
+            } else if lower.contains("failed") {
+                "Failed"
+            } else if lower.contains("disabled") {
+                "Disabled"
+            } else {
+                "Configured"
+            };
+            Some(ServerHealth {
+                name: name.into(),
+                status,
+                http: lower.contains("http"),
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn health_lines_become_statuses() {
+        let output = "Checking MCP server health...\n\n\
+            docs: npx docs-server - ✓ Connected\n\
+            linear: https://mcp.linear.app/sse (HTTP) - ⚠ Needs authentication\n\
+            broken: node broken.js - ✗ Failed to connect\n\
+            My Server: npx other - ✓ Connected\n\
+            quiet: npx quiet\n";
+        let health = |name: &str, status, http| ServerHealth {
+            name: name.into(),
+            status,
+            http,
+        };
+        assert_eq!(
+            parse_health(output),
+            [
+                health("docs", "Connected", false),
+                health("linear", "Needs authentication", true),
+                health("broken", "Failed", false),
+                health("quiet", "Configured", false),
+            ]
+        );
+    }
 
     #[test]
     fn parses_single_server_from_standard_json() {

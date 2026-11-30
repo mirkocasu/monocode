@@ -177,13 +177,24 @@ impl SettingsView {
         }));
         cx.notify();
     }
-    pub(super) fn skills_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// Where the skills the filter matches are in the list found, kept
+    /// until the query changes or the skills are found again.
+    pub(in crate::settings) fn skill_matches(&self) -> Vec<usize> {
         let query = self.skill_query.trim().to_lowercase();
-        let skills = self
+        let found = self.discovery.skills_found;
+        let mut cached = self.skill_matches.borrow_mut();
+        if let Some((q, f, matches)) = &*cached
+            && *q == query
+            && *f == found
+        {
+            return matches.clone();
+        }
+        let matches: Vec<usize> = self
             .discovery
             .skills
             .iter()
-            .filter(|s| {
+            .enumerate()
+            .filter(|(_, s)| {
                 format!(
                     "{} {} {} {}",
                     s.name,
@@ -194,7 +205,16 @@ impl SettingsView {
                 .to_lowercase()
                 .contains(&query)
             })
-            .cloned()
+            .map(|(ix, _)| ix)
+            .collect();
+        *cached = Some((query, found, matches.clone()));
+        matches
+    }
+    pub(super) fn skills_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let skills = self
+            .skill_matches()
+            .into_iter()
+            .map(|ix| self.discovery.skills[ix].clone())
             .collect::<Vec<_>>();
         let adding = self
             .management
@@ -239,7 +259,7 @@ impl SettingsView {
                                     .text_size(px(12.))
                                     .text_color(content(0.4))
                                     .flex_shrink_0()
-                                    .child(if self.discovery_loading {
+                                    .child(if self.discovery_loading() {
                                         "…".into()
                                     } else {
                                         format!(
@@ -275,11 +295,11 @@ impl SettingsView {
                                     24.,
                                     14.,
                                     0.45,
-                                    self.discovery_loading,
+                                    self.discovery_loading(),
                                 )
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
-                                        if !this.discovery_loading {
+                                        if !this.discovery_loading() {
                                             this.refresh(cx);
                                         }
                                     },
@@ -324,7 +344,7 @@ impl SettingsView {
                     .child(self.skill_create_form(cx)),
             );
         }
-        if self.discovery_loading {
+        if self.discovery_loading() {
             list = list.child(
                 div()
                     .text_size(px(12.))
@@ -471,6 +491,7 @@ impl SettingsView {
                                         false,
                                     )
                                     .debug_selector(|| "skill-preview-action".into())
+                                    .rounded(px(4.))
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
                                             this.preview_skill(path.clone(), cx);
@@ -489,6 +510,7 @@ impl SettingsView {
                                         false,
                                     )
                                     .debug_selector(|| "skill-copy-action".into())
+                                    .rounded(px(4.))
                                     .on_click(
                                         move |_, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
@@ -508,6 +530,7 @@ impl SettingsView {
                                         false,
                                     )
                                     .debug_selector(|| "skill-reveal-action".into())
+                                    .rounded(px(4.))
                                     .on_click(move |_, _, cx| cx.reveal_path(&reveal)),
                                 ),
                         )

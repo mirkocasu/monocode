@@ -10,13 +10,13 @@ use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};
 impl SettingsView {
     pub(super) fn worktrees_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let project = self.project_picker(cx);
-        let ready = !self.discovery_loading
+        let ready = !self.discovery_loading()
             && self.discovery.worktrees.error.is_none()
             && !self.discovery.worktrees.main.is_empty();
         let mut page=vec![div().relative().child(self.reveal_probe("project-worktrees")).flex().items_center().gap_1().child(project).child(secondary_button("create-settings-worktree","Create worktree",false,!ready).child(icon("plus",12.)).child("Create worktree").on_click(cx.listener(move|this,_,window,cx|{if ready{this.open_management(Target::Worktree,window,cx);}}))).into_any_element(),div().mt_4().flex().items_center().justify_between().gap_3().child(div().min_w_0().flex_1().text_size(px(12.)).line_height(px(18.)).text_color(content(0.5)).child("Sessions can share a worktree. Deleting one keeps its sessions by default and discards uncommitted changes. Its branch and commits are kept.")).child(self.refresh_button("refresh-settings-worktrees","Refresh",cx)).into_any_element()];
         if self.selected_project.is_empty() {
             page.push(note("Add a project to manage its worktrees."));
-        } else if self.discovery_loading {
+        } else if self.discovery_loading() {
             page.push(note("Loading worktrees…"));
         } else if let Some(error) = &self.discovery.worktrees.error {
             page.push(
@@ -167,8 +167,11 @@ impl SettingsView {
                                     false,
                                     t.missing,
                                 )
+                                .debug_selector(move || format!("settings-reveal-tree-{ix}"))
                                 .child(icon("folder-open", 16.))
-                                .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                                .when(!t.missing, |d| {
+                                    d.on_click(move |_, _, cx| cx.reveal_path(&path))
+                                }),
                             )
                             .child(
                                 secondary_button(

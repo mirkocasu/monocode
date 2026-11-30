@@ -1,6 +1,6 @@
 //! SettingsView.tsx's building blocks: PageHeader, Group, Row, Toggle,
 //! Segmented, Slider, Select and SecondaryButton, at their Tailwind metrics.
-use super::{SettingsView, SliderKind};
+use super::{SettingsEvent, SettingsView, SliderKind, slider};
 use crate::{
     popover::{Align, Anchor, AnchorSlot, Side, popover},
     theme::*,
@@ -107,7 +107,8 @@ fn button_base(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stat
         .whitespace_nowrap()
 }
 
-/// Borderless, square icon actions used by SkillsPage and MonoRow.
+/// Borderless, square icon actions used by SkillsPage and MonoRow, with 6px
+/// corners a caller can round differently.
 pub(super) fn icon_action(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -127,7 +128,7 @@ pub(super) fn icon_action(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(if side == 20. { 4. } else { 6. }))
+        .rounded(px(6.))
         .text_color(content(alpha))
         .when(disabled, |d| d.opacity(0.4))
         .when(!disabled, |d| {
@@ -165,9 +166,42 @@ pub(crate) fn primary_button(
         })
 }
 
+/// A row's controls. A switch keeps its place beside the label at any
+/// width; anything wider moves below the label on a narrow page.
+pub(super) enum Controls {
+    Switch(Vec<AnyElement>),
+    Wide(Vec<AnyElement>),
+}
+impl From<Vec<AnyElement>> for Controls {
+    fn from(controls: Vec<AnyElement>) -> Self {
+        Controls::Wide(controls)
+    }
+}
+impl From<Switch> for Controls {
+    fn from(switch: Switch) -> Self {
+        Controls::Switch(vec![switch.0])
+    }
+}
+
+/// What [`SettingsView::toggle`] draws.
+pub(super) struct Switch(AnyElement);
+impl Switch {
+    /// The switch with a hint or permission prompt before it.
+    pub(super) fn after(self, mut lead: Vec<AnyElement>) -> Controls {
+        lead.push(self.0);
+        Controls::Switch(lead)
+    }
+}
+impl IntoElement for Switch {
+    type Element = AnyElement;
+    fn into_element(self) -> AnyElement {
+        self.0
+    }
+}
+
 impl SettingsView {
     pub(super) fn flashing(&self, id: Option<&str>) -> bool {
-        id.is_some() && self.revealed.as_deref() == id
+        id.is_some() && self.reveal.as_ref().map(|reveal| reveal.setting) == id
     }
 
     /// Group: a titled card. `first` drops the `pt-8` the CSS `first:` does.
@@ -241,43 +275,16 @@ impl SettingsView {
         first: bool,
         label: impl IntoElement,
         description: Option<SharedString>,
-        controls: Vec<AnyElement>,
+        controls: impl Into<Controls>,
     ) -> AnyElement {
         let flash = self.flashing(id);
         let narrow =
             self.scroll.bounds().size.width > px(0.) && self.scroll.bounds().size.width < px(560.);
-        let toggle_only = id.is_some_and(|id| {
-            matches!(
-                id,
-                "sounds"
-                    | "notifications"
-                    | "tab-animations"
-                    | "notes"
-                    | "quick-composer"
-                    | "working-agents"
-                    | "action-opens-terminal"
-                    | "close-to-tray"
-                    | "main-pane-glass"
-                    | "show-excluded-files"
-                    | "anchor-prompts"
-                    | "paced-reveal"
-                    | "collapse-tool-groups"
-                    | "fold-finished-work"
-                    | "composer-autocorrect"
-                    | "format-on-save"
-                    | "composer-mascot"
-                    | "empty-session-games"
-                    | "show-remaining-usage"
-                    | "mask-emails"
-                    | "claude-hooks"
-                    | "claude-entrypoint"
-                    | "monos-enabled"
-                    | "rail-monos-pinned"
-                    | "mono-menu-bar-icon"
-                    | "show-archived"
-            )
-        });
-        let stacked = narrow && !toggle_only;
+        let (stacks, controls) = match controls.into() {
+            Controls::Switch(controls) => (false, controls),
+            Controls::Wide(controls) => (true, controls),
+        };
+        let stacked = narrow && stacks;
         div()
             .debug_selector(|| format!("settings-row-{}", id.unwrap_or("anonymous")))
             .relative()
@@ -366,38 +373,40 @@ impl SettingsView {
         disabled: bool,
         cx: &mut Context<Self>,
         change: impl Fn(&mut Self, bool, &mut Context<Self>) + 'static,
-    ) -> AnyElement {
-        div()
-            .id(SharedString::from(format!("toggle-{id}")))
-            .debug_selector(move || format!("settings-toggle-{id}"))
-            .role(Role::Switch)
-            .aria_label(label.into())
-            .aria_toggled(if on {
-                gpui::Toggled::True
-            } else {
-                gpui::Toggled::False
-            })
-            .relative()
-            .h(px(20.))
-            .w(px(36.))
-            .flex_shrink_0()
-            .rounded_full()
-            .bg(if on { accent_color() } else { content(0.2) })
-            .when(disabled, |d| d.opacity(0.4))
-            .child(
-                div()
-                    .absolute()
-                    .top(px(2.))
-                    .left(px(if on { 18. } else { 2. }))
-                    .size(px(16.))
-                    .rounded_full()
-                    .bg(rgb(0xffffff)),
-            )
-            .when(!disabled, |d| {
-                d.cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| change(this, !on, cx)))
-            })
-            .into_any_element()
+    ) -> Switch {
+        Switch(
+            div()
+                .id(SharedString::from(format!("toggle-{id}")))
+                .debug_selector(move || format!("settings-toggle-{id}"))
+                .role(Role::Switch)
+                .aria_label(label.into())
+                .aria_toggled(if on {
+                    gpui::Toggled::True
+                } else {
+                    gpui::Toggled::False
+                })
+                .relative()
+                .h(px(20.))
+                .w(px(36.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(if on { accent_color() } else { content(0.2) })
+                .when(disabled, |d| d.opacity(0.4))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(2.))
+                        .left(px(if on { 18. } else { 2. }))
+                        .size(px(16.))
+                        .rounded_full()
+                        .bg(rgb(0xffffff)),
+                )
+                .when(!disabled, |d| {
+                    d.cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| change(this, !on, cx)))
+                })
+                .into_any_element(),
+        )
     }
 
     /// Segmented: equal-width options in a hairline frame.
@@ -463,13 +472,6 @@ impl SettingsView {
         disabled: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (min, max) = kind.range();
-        let value = kind.get(&self.prefs);
-        let fraction = if max > min {
-            (value.saturating_sub(min)) as f32 / (max - min) as f32
-        } else {
-            0.
-        };
         let slot = self
             .slider_tracks
             .borrow_mut()
@@ -484,34 +486,18 @@ impl SettingsView {
             .gap_3()
             .when(disabled, |d| d.opacity(0.4))
             .child(
-                div()
+                slider::track(&slot, kind.fraction(kind.get(&self.prefs)))
                     .id(SharedString::from(format!("slider-{}", kind.id())))
                     .debug_selector(move || format!("settings-slider-{}", kind.id()))
                     .role(Role::Slider)
                     .aria_label(kind.label())
                     .min_w_0()
                     .flex_1()
-                    .h(px(12.))
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .child(slot.layout_probe())
-                    .child(div().w_full().h(px(4.)).rounded_full().bg(content(0.15)))
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left(relative(fraction))
-                            .ml(px(-6. + 12. * (0.5 - fraction)))
-                            .size(px(12.))
-                            .rounded_full()
-                            .bg(content(1.)),
-                    )
                     .when(!disabled, |d| {
                         d.cursor_pointer().on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                this.slider_drag = Some(kind);
+                                this.slider_drag = Some((kind, kind.get(&this.prefs)));
                                 this.slide(kind, event.position.x, cx);
                                 cx.stop_propagation();
                             }),
@@ -530,17 +516,30 @@ impl SettingsView {
             )
             .into_any_element()
     }
-    pub(super) fn slide(&mut self, kind: SliderKind, x: gpui::Pixels, cx: &mut Context<Self>) {
+    /// Shows the value under the pointer; the shell keeps it on release.
+    fn slide(&mut self, kind: SliderKind, x: gpui::Pixels, cx: &mut Context<Self>) {
         let Some(bounds) = self.slider_tracks.borrow().get(&kind).and_then(|s| s.get()) else {
             return;
         };
-        let (min, max) = kind.range();
-        // A range input's thumb travels the track less its own width.
-        let travel = (bounds.size.width.as_f32() - 12.).max(1.);
-        let fraction = ((x - bounds.left()).as_f32() - 6.).clamp(0., travel) / travel;
-        let value = min + ((max - min) as f32 * fraction).round() as u32;
+        let value = kind.value_at(bounds, x);
         if kind.get(&self.prefs) != value {
-            self.update(cx, |p| kind.set(p, value));
+            kind.set(&mut self.prefs, value);
+            cx.emit(SettingsEvent::Preview(Box::new(self.prefs.clone())));
+            cx.notify();
+        }
+    }
+    pub(super) fn drag_slider(&mut self, x: Option<gpui::Pixels>, cx: &mut Context<Self>) {
+        let Some((kind, start)) = self.slider_drag else {
+            return;
+        };
+        match x {
+            Some(x) => self.slide(kind, x, cx),
+            None => {
+                self.slider_drag = None;
+                if kind.get(&self.prefs) != start {
+                    self.update(cx, |_| {});
+                }
+            }
         }
     }
 
@@ -551,7 +550,7 @@ impl SettingsView {
         id: &'static str,
         label: &'static str,
         value: &str,
-        options: Vec<(String, SharedString, Option<AnyElement>)>,
+        options: Vec<(String, SharedString, Option<OptionIcon>)>,
         width: Option<f32>,
         cx: &mut Context<Self>,
         change: impl Fn(&mut Self, String, &mut Context<Self>) + Clone + 'static,
@@ -567,8 +566,8 @@ impl SettingsView {
         let mut options = options;
         let (trigger_label, trigger_icon) = match selected {
             Some(ix) => {
-                let (_, text, icon) = &mut options[ix];
-                (text.clone(), icon.take())
+                let (_, text, icon) = &options[ix];
+                (text.clone(), icon.as_ref().map(|icon| icon()))
             }
             None => (SharedString::from(value.to_owned()), None),
         };
@@ -703,12 +702,15 @@ impl SettingsView {
                             .when_some(icon_el, |d, icon_el| {
                                 d.child(
                                     div()
+                                        .debug_selector(move || {
+                                            format!("settings-option-icon-{id}-{ix}")
+                                        })
                                         .size_4()
                                         .flex_shrink_0()
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .child(icon_el),
+                                        .child(icon_el()),
                                 )
                             })
                             .child(div().min_w_0().flex_1().truncate().child(text))
@@ -834,6 +836,10 @@ impl SettingsView {
     }
 }
 
+/// Draws a select option's icon: in the list, and again in the trigger
+/// while the option is the selected one.
+pub(super) type OptionIcon = Box<dyn Fn() -> AnyElement>;
+
 /// Selects with more options than this get a filter field.
 const SEARCHABLE_SELECT: usize = 8;
 
@@ -847,7 +853,7 @@ impl SettingsView {
                 (
                     path.clone(),
                     SharedString::from(label.clone()),
-                    Some(icon("folder", 14.).into_any_element()),
+                    Some(Box::new(|| icon("folder", 14.).into_any_element()) as OptionIcon),
                 )
             })
             .collect();
@@ -871,10 +877,10 @@ impl SettingsView {
         label: &'static str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        secondary_button(id, label, false, self.discovery_loading)
+        secondary_button(id, label, false, self.discovery_loading())
             .child(icon("refresh-cw", 14.))
             .child(label)
-            .when(!self.discovery_loading, |d| {
+            .when(!self.discovery_loading(), |d| {
                 d.on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))
             })
             .into_any_element()

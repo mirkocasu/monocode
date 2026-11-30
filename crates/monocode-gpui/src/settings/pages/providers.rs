@@ -1,7 +1,7 @@
 use crate::{
     settings::{
         ModelChoice, SettingsView,
-        widgets::{note, secondary_button},
+        widgets::{OptionIcon, note, secondary_button},
     },
     theme::*,
 };
@@ -9,7 +9,7 @@ use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};
 use monocode_core::provider::Kind;
 impl SettingsView {
     pub(super) fn providers_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let p = self.prefs.clone();
+        let p = &self.prefs;
         let accounts = if let Some(center) = crate::accounts::get(cx) {
             center.update(cx, |center, cx| {
                 center.mask_emails = p.mask_emails;
@@ -28,40 +28,40 @@ impl SettingsView {
                 true,
                 "Show remaining usage",
                 Some("Show remaining capacity in usage meters.".into()),
-                vec![self.toggle(
+                self.toggle(
                     "show-remaining-usage",
                     "Show remaining usage",
                     p.show_remaining_usage,
                     false,
                     cx,
                     |this, on, cx| this.update(cx, |p| p.show_remaining_usage = on),
-                )],
+                ),
             ),
             self.row(
                 Some("mask-emails"),
                 false,
                 "Mask account emails",
                 Some("Hide email addresses until clicked.".into()),
-                vec![self.toggle(
+                self.toggle(
                     "mask-emails",
                     "Mask account emails",
                     p.mask_emails,
                     false,
                     cx,
                     |this, on, cx| this.update(cx, |p| p.mask_emails = on),
-                )],
+                ),
             ),
         ];
         let mut options = vec![(
             "global".into(),
             SharedString::from("Global"),
-            Some(icon("globe", 14.).into_any_element()),
+            Some(Box::new(|| icon("globe", 14.).into_any_element()) as OptionIcon),
         )];
         options.extend(self.ctx.projects.iter().map(|(path, label)| {
             (
                 path.clone(),
                 SharedString::from(label.clone()),
-                Some(icon("folder", 14.).into_any_element()),
+                Some(Box::new(|| icon("folder", 14.).into_any_element()) as OptionIcon),
             )
         }));
         let scope = self.provider_scope.clone();
@@ -270,7 +270,7 @@ impl SettingsView {
                 .unwrap_or_else(|| kind.unavailable_hint());
             clis.push(self.row(None, index == 0, label, Some(description.into()), controls));
         }
-        if self.discovery_loading {
+        if self.discovery_loading() {
             clis.insert(0, note("Checking installed CLIs…"));
         }
         // Any installed harness that can write one-off text, with the models
@@ -278,7 +278,7 @@ impl SettingsView {
         let mut background = vec![(
             "auto".to_owned(),
             SharedString::from("Automatic"),
-            None::<AnyElement>,
+            None::<OptionIcon>,
         )];
         for kind in Kind::ALL {
             let installed = binaries.iter().any(|(k, p)| *k == kind && p.is_some());
@@ -290,13 +290,13 @@ impl SettingsView {
                     (
                         format!("{}:{id}", kind.id()),
                         SharedString::from(format!("{} · {name}", kind.label())),
-                        Some(provider_icon(kind.id(), 14.).into_any_element()),
+                        Some(provider_option_icon(kind.id().into())),
                     )
                 })),
                 None => background.push((
                     format!("{}:", kind.id()),
                     SharedString::from(format!("{} · Default model", kind.label())),
-                    Some(provider_icon(kind.id(), 14.).into_any_element()),
+                    Some(provider_option_icon(kind.id().into())),
                 )),
             }
         }
@@ -318,7 +318,7 @@ impl SettingsView {
                     Kind::from_id(&choice.provider).label(),
                     choice.model.as_deref().unwrap_or("Default model")
                 )),
-                Some(provider_icon(&choice.provider, 14.).into_any_element()),
+                Some(provider_option_icon(choice.provider.clone().into())),
             ));
         }
         let background = vec![self.row(
@@ -347,8 +347,8 @@ impl SettingsView {
         )];
         let advanced=vec![
             self.row(Some("idle-agents"),true,"Keep idle agents ready",Some("Keep up to this many idle agents running for faster follow-ups. Uses additional memory.".into()),vec![self.segmented("idle-agents","Keep idle agents ready",&p.idle_agents.to_string(),&[("0","None"),("1","1"),("2","2"),("3","3"),("5","5")],cx,|this,value,cx|if let Ok(value)=value.parse(){this.update(cx,|p|p.idle_agents=value)})]),
-            self.row(Some("claude-hooks"),false,"Claude Code hooks",Some("Run your configured Claude Code hooks. Changes apply on the next turn.".into()),vec![self.toggle("claude-hooks","Claude Code hooks",p.claude_hooks,false,cx,|this,on,cx|this.update(cx,|p|p.claude_hooks=on))]),
-            self.row(Some("claude-entrypoint"),false,"Identify as Monocode to Claude (experimental)",Some("Report Monocode as the client instead of the default sdk-cli, which community tests show uses the 5-hour limit up to ~2x faster. Anthropic hasn't confirmed this or whether relabeling is allowed. Applies to new sessions.".into()),vec![self.toggle("claude-entrypoint","Identify as Monocode to Claude",p.claude_entrypoint,false,cx,|this,on,cx|this.update(cx,|p|p.claude_entrypoint=on))])];
+            self.row(Some("claude-hooks"),false,"Claude Code hooks",Some("Run your configured Claude Code hooks. Changes apply on the next turn.".into()),self.toggle("claude-hooks","Claude Code hooks",p.claude_hooks,false,cx,|this,on,cx|this.update(cx,|p|p.claude_hooks=on))),
+            self.row(Some("claude-entrypoint"),false,"Identify as Monocode to Claude (experimental)",Some("Report Monocode as the client instead of the default sdk-cli, which community tests show uses the 5-hour limit up to ~2x faster. Anthropic hasn't confirmed this or whether relabeling is allowed. Applies to new sessions.".into()),self.toggle("claude-entrypoint","Identify as Monocode to Claude",p.claude_entrypoint,false,cx,|this,on,cx|this.update(cx,|p|p.claude_entrypoint=on)))];
         vec![
             self.group(
                 Some("provider-accounts"),
@@ -378,4 +378,8 @@ impl SettingsView {
             self.group(None, false, "Advanced", None, None, advanced),
         ]
     }
+}
+
+fn provider_option_icon(provider: SharedString) -> OptionIcon {
+    Box::new(move || provider_icon(&provider, 14.).into_any_element())
 }

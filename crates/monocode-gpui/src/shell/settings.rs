@@ -181,6 +181,11 @@ impl Shell {
                     this.invalidate_chrome(cx);
                     cx.notify();
                 }
+                SettingsEvent::Preview(prefs) => {
+                    this.workspace.preferences = *prefs.clone();
+                    this.invalidate_chrome(cx);
+                    cx.notify();
+                }
                 SettingsEvent::NewLayout(on) => {
                     if this.workspace.classic_layout == *on {
                         this.toggle_layout(cx);
@@ -715,7 +720,7 @@ mod tests {
         );
         assert!(visual.debug_bounds("settings-toggle-sounds").is_some());
         assert!(visual.debug_bounds("sidebar-content").is_none());
-        for (section, selector) in Section::ALL.into_iter().zip([
+        for (section, selector) in Section::all().zip([
             "settings-nav-general",
             "settings-nav-connections",
             "settings-nav-appearance",

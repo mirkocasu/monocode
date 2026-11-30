@@ -14,6 +14,8 @@ pub(super) enum Target {
 }
 pub(super) struct Editor {
     pub target: Target,
+    /// The page the form belongs to and shows on.
+    pub section: Section,
     pub name: Entity<Input>,
     pub body: Entity<Input>,
     pub provider: String,
@@ -106,6 +108,7 @@ impl SettingsView {
         .into();
         self.management = Some(Editor {
             target: target.clone(),
+            section: self.section,
             name,
             body,
             provider,
@@ -341,7 +344,7 @@ impl SettingsView {
                         .into_any_element(),
                 );
                 if editing {
-                    rows.push(form_field("CLI path", name, 32.));
+                    rows.push(form_field("CLI path", name, 32., false));
                     rows.push(note("Enter the absolute path to the CLI executable. Changes apply after restarting MonoCode."));
                 } else {
                     rows.push(
@@ -458,12 +461,17 @@ impl SettingsView {
                         ))
                         .into_any_element(),
                 );
-                rows.push(form_field("Name (optional with mcpServers)", name, 32.));
-                rows.push(form_field("JSON configuration", body, 140.));
+                rows.push(form_field(
+                    "Name (optional with mcpServers)",
+                    name,
+                    32.,
+                    false,
+                ));
+                rows.push(form_field("JSON configuration", body, 140., true));
                 rows.push(note("Paste one entry from an mcpServers block, or a single server object with a name above."));
             }
             Target::Skill => {
-                rows.push(form_field("Skill name", name, 32.));
+                rows.push(form_field("Skill name", name, 32., false));
                 rows.push(self.segmented(
                     "skill-scope",
                     "Skill scope",
@@ -530,7 +538,7 @@ impl SettingsView {
                         ),
                     );
                 } else {
-                    rows.push(form_field("New branch name", name, 36.));
+                    rows.push(form_field("New branch name", name, 36., false));
                     let mut options = vec![("HEAD".into(), "Current commit".into(), None)];
                     options.extend(self.discovery.worktrees.branches.iter().map(|b| {
                         let label = b
@@ -776,7 +784,12 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let target = self.management.as_ref()?.target.clone();
+        let target = self
+            .management
+            .as_ref()
+            .filter(|e| e.section == self.section)?
+            .target
+            .clone();
         if matches!(target, Target::Skill) {
             return None;
         }
@@ -878,7 +891,8 @@ fn scopes(provider: &str) -> &'static [&'static str] {
         _ => &["project", "user"],
     }
 }
-fn form_field(label: &str, input: Entity<Input>, height: f32) -> AnyElement {
+/// A labelled input; `code` sets it in the monospace font.
+fn form_field(label: &str, input: Entity<Input>, height: f32, code: bool) -> AnyElement {
     div()
         .flex()
         .flex_col()
@@ -895,9 +909,7 @@ fn form_field(label: &str, input: Entity<Input>, height: f32) -> AnyElement {
                 .border_1()
                 .border_color(content(0.1))
                 .bg(content(0.04))
-                .when(label == "JSON configuration", |d| {
-                    d.font_family(crate::fonts::mono())
-                })
+                .when(code, |d| d.font_family(crate::fonts::mono()))
                 .child(input),
         )
         .into_any_element()

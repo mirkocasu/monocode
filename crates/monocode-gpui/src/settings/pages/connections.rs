@@ -9,7 +9,7 @@ use crate::{
     theme::*,
 };
 use gpui::{
-    AnyElement, Context, Div, Focusable, FontWeight, Role, SharedString, Task, Window, div,
+    AnyElement, App, Context, Div, Focusable, FontWeight, Role, SharedString, Task, Window, div,
     prelude::*, px, rgb,
 };
 use monocode_core::remote::{Connections, JobView, Machine};
@@ -54,18 +54,26 @@ pub(in crate::settings) struct ConnectionsState {
     reveal_prompt: bool,
 }
 
-/// Dropping Settings while an SSH job is waiting must terminate its askpass wait.
+/// The SSH job this page started and has not seen finish.
 struct JobLease {
     remote: Arc<Connections>,
-    id: Option<String>,
+    id: String,
 }
-impl Drop for JobLease {
-    fn drop(&mut self) {
-        if let Some(id) = self.id.take() {
-            let remote = self.remote.clone();
-            std::thread::spawn(move || {
-                let _ = remote.ssh_cancel(&id);
-            });
+impl JobLease {
+    /// Ends the job, and with it any askpass wait it is in.
+    fn cancel(self, cx: &App) {
+        cx.background_executor()
+            .spawn(async move {
+                let _ = self.remote.ssh_cancel(&self.id);
+            })
+            .detach();
+    }
+}
+impl ConnectionsState {
+    /// Settings is closing: a job still waiting on an answer cannot get one.
+    pub(in crate::settings) fn cancel_job(&mut self, cx: &App) {
+        if let Some(lease) = self.lease.take() {
+            lease.cancel(cx);
         }
     }
 }
@@ -238,19 +246,26 @@ impl SettingsView {
         }));
     }
 
-    pub(in crate::settings) fn leave_connections(&mut self, cx: &mut Context<Self>) {
-        self.connections.generation += 1;
-        self.connections.poll = None;
+    /// Another page takes over: stop checking the machines, but let a
+    /// connection in progress run on, so its progress is there on return.
+    pub(in crate::settings) fn pause_connections(&mut self, cx: &mut Context<Self>) {
         self.connections.timer = None;
         self.connections.refresh = None;
-        self.connections.lease = None;
+        self.connections.removing = None;
+        self.clear_connection_field(ANSWER, cx);
+        self.clear_connection_field(TOKEN, cx);
+    }
+
+    /// The remote service changed: nothing in flight belongs to it any more.
+    pub(in crate::settings) fn reset_connections(&mut self, cx: &mut Context<Self>) {
+        self.pause_connections(cx);
+        self.connections.generation += 1;
+        self.connections.poll = None;
+        self.connections.cancel_job(cx);
         self.connections.job = None;
         self.connections.busy = false;
         self.connections.revoking = false;
         self.connections.answering = false;
-        self.connections.removing = None;
-        self.clear_connection_field(ANSWER, cx);
-        self.clear_connection_field(TOKEN, cx);
     }
 
     pub(in crate::settings) fn dismiss_connections(&mut self, cx: &mut Context<Self>) -> bool {
@@ -431,7 +446,7 @@ impl SettingsView {
                         Ok(id) => {
                             this.connections.lease = Some(JobLease {
                                 remote: remote.clone(),
-                                id: Some(id.clone()),
+                                id: id.clone(),
                             });
                             this.connections.reveal_prompt = true;
                             this.poll_connection(id, generation, cx);
@@ -479,7 +494,6 @@ impl SettingsView {
                             }
                             let done = job.done;
                             if done {
-                                if let Some(lease) = this.connections.lease.as_mut() { lease.id = None; }
                                 this.connections.lease = None;
                                 this.connections.busy = false;
                                 this.clear_connection_field(ANSWER, cx);
@@ -503,7 +517,7 @@ impl SettingsView {
                         Err(error) => {
                             this.connections.error = error;
                             this.connections.busy = false;
-                            this.connections.lease = None;
+                            this.connections.cancel_job(cx);
                             cx.notify();
                             false
                         }
@@ -523,7 +537,7 @@ impl SettingsView {
             .connections
             .lease
             .as_ref()
-            .and_then(|lease| lease.id.clone())
+            .map(|lease| lease.id.clone())
         else {
             return;
         };
@@ -575,9 +589,7 @@ impl SettingsView {
         let Some(lease) = self.connections.lease.as_ref() else {
             return;
         };
-        let Some(id) = lease.id.clone() else {
-            return;
-        };
+        let id = lease.id.clone();
         let remote = lease.remote.clone();
         let generation = self.connections.generation;
         let work = cx
@@ -1044,6 +1056,46 @@ mod tests {
         assert_eq!(describe_health("host", &json!({"environmentId": "host", "providers": [], "capabilities": ["workspace.run", "git.worktreeCreate"]})).unwrap(), Health {
             label: "Connected · install a supported provider on the host".into(), needs_update: false
         });
+    }
+
+    #[gpui::test]
+    fn a_connection_in_progress_survives_a_page_switch(cx: &mut gpui::TestAppContext) {
+        let directory = std::env::temp_dir().join(format!(
+            "monocode-lease-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let remote = Arc::new(Connections::new(&directory));
+        let context = crate::settings::SettingsContext {
+            remote: Some(remote.clone()),
+            ..Default::default()
+        };
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            SettingsView::new(Section::Connections, Default::default(), context, cx)
+        });
+        view.update(cx, |view, cx| {
+            view.connections.lease = Some(JobLease {
+                remote: remote.clone(),
+                id: "job".into(),
+            });
+            view.connections.busy = true;
+            view.select_section(Section::General, cx);
+            view.select_section(Section::Connections, cx);
+            assert!(view.connections.busy);
+            assert_eq!(
+                view.connections
+                    .lease
+                    .as_ref()
+                    .map(|lease| lease.id.as_str()),
+                Some("job")
+            );
+            view.reset_connections(cx);
+            assert!(view.connections.lease.is_none() && !view.connections.busy);
+        });
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]
