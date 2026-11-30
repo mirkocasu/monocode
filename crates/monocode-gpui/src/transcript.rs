@@ -767,6 +767,9 @@ pub(crate) struct TranscriptView {
     response_prose: HashMap<usize, (usize, SharedString)>,
     #[cfg(test)]
     prose_passes: usize,
+    /// Full passes over the rows made by animation frames.
+    #[cfg(test)]
+    row_scans: usize,
     copied_response: Option<(usize, Instant)>,
     note_pending: HashSet<usize>,
     note_feedback: HashMap<usize, Result<(), String>>,
@@ -2553,6 +2556,8 @@ impl TranscriptView {
             response_prose: HashMap::new(),
             #[cfg(test)]
             prose_passes: 0,
+            #[cfg(test)]
+            row_scans: 0,
             copied_response: None,
             note_pending: HashSet::new(),
             note_feedback: HashMap::new(),
@@ -4025,34 +4030,35 @@ impl TranscriptView {
         };
         self.phase_toggle = None;
         self.rows.extend(merged);
-        self.windowed_phases = self
-            .rows
-            .iter()
-            .filter_map(|row| match row.body {
-                Body::Phase { group, active, .. }
-                    if active
-                        || (self.phase_scrolls.contains_key(&group)
-                            && !self
-                                .phases
-                                .get(&group)
-                                .copied()
-                                .unwrap_or(self.phase_opens(active))) =>
-                {
-                    Some(group)
+        let mut live_phases = HashSet::new();
+        self.windowed_phases.clear();
+        for row in &self.rows {
+            if let Body::Phase { group, active, .. } = row.body {
+                if active {
+                    live_phases.insert(group);
                 }
-                _ => None,
-            })
-            .collect();
+                if active
+                    || (self.phase_scrolls.contains_key(&group)
+                        && !self
+                            .phases
+                            .get(&group)
+                            .copied()
+                            .unwrap_or(self.phase_opens(active)))
+                {
+                    self.windowed_phases.insert(group);
+                }
+            }
+        }
         // A closing live phase keeps its bounded window for the exit. Once
         // settled, an explicitly opened group returns to virtualized rows.
         let opens_running = self.phase_opens(true);
         for (&group, scroll) in &mut self.phase_scrolls {
-            let enabled = self.visible && self.rows.iter().any(|row| {
-                matches!(row.body, Body::Phase { group: id, active: true, .. } if id == group)
-            }) && self.phases.get(&group).copied().unwrap_or(opens_running);
+            let enabled = self.visible
+                && live_phases.contains(&group)
+                && self.phases.get(&group).copied().unwrap_or(opens_running);
             scroll.enable(enabled);
         }
-        self.index_messages();
+        self.index_messages_from(message_ix, display_start);
         // Preserve surviving indices and scroll offsets while the tail reflows.
         let common = old_count.min(self.rows.len());
         self.measurements.rows_changed();
@@ -4168,14 +4174,26 @@ impl TranscriptView {
             .is_none_or(|r| !r.text().trim().is_empty())
     }
     fn index_messages(&mut self) {
+        self.index_messages_from(0, 0);
+    }
+    /// Point each message at its first row, or at the next message's when it
+    /// shows none, after the rows from `rows_from` on were replaced by those
+    /// of the messages from `messages_from` on. Messages whose rows all come
+    /// before `rows_from` keep their place and are not visited.
+    fn index_messages_from(&mut self, messages_from: usize, rows_from: usize) {
         let mut first = HashMap::new();
-        for (ix, row) in self.rows.iter().enumerate() {
+        let mut lowest = messages_from;
+        for (ix, row) in self.rows.iter().enumerate().skip(rows_from) {
             first.entry(row.message).or_insert(ix);
+            // A reordered run can sit below rows of a later message.
+            lowest = lowest.min(row.message);
         }
         let mut next = self.rows.len();
         for (ix, message) in self.messages.iter_mut().enumerate().rev() {
             if let Some(at) = first.get(&ix) {
                 next = *at;
+            } else if ix < lowest && message.display_start < rows_from {
+                break;
             }
             message.display_start = next;
         }
@@ -4378,18 +4396,10 @@ impl TranscriptView {
         if !self.visible {
             return;
         }
-        let mut changed_phases = HashSet::new();
         // Revealing words keeps every size but the revealed rows', which
         // measure again by their content; anything else here resizes rows.
         let mut resized = self.agent_panels.animating() || !self.motions.is_empty();
-        for start in self.agent_panels.animate() {
-            for (ix, row) in self.rows.iter().enumerate() {
-                if row.key.0 == start {
-                    self.list.remeasure_items(ix..ix + 1);
-                    changed_phases.extend(row.phase_group());
-                }
-            }
-        }
+        let panels: HashSet<usize> = self.agent_panels.animate().into_iter().collect();
         let now = Instant::now();
         let mut changed = None;
         for (&at, reveal) in &mut self.reveals {
@@ -4400,39 +4410,10 @@ impl TranscriptView {
         if let Some(start) = changed {
             self.rebuild_rows(start, cx);
         }
-        let mut removed = Vec::new();
-        let offset = self.list.logical_scroll_top();
-        let anchor = (!self.list.is_following_tail())
-            .then(|| self.rows.get(offset.item_ix).map(|r| r.key))
-            .flatten();
-        for (ix, row) in self.rows.iter().enumerate() {
-            if let Some(motion) = self.motions.get(&row.key) {
-                changed_phases.extend(row.phase_group());
-                if motion.finished(now) && !motion.opening {
-                    removed.push(ix);
-                } else {
-                    self.list.remeasure_items(ix..ix + 1);
-                }
-            }
-        }
-        for (ix, row) in self.rows.iter().enumerate() {
-            if matches!(row.body, Body::Phase { group, .. } if changed_phases.contains(&group) && self.windowed_phase(group))
-            {
-                self.list.remeasure_items(ix..ix + 1);
-            }
-        }
-        for ix in removed.into_iter().rev() {
-            self.rows.remove(ix);
-            self.list.splice(ix..ix + 1, 0);
-        }
-        if let Some(key) = anchor
-            && let Some(item_ix) = self.rows.iter().position(|r| r.key == key)
-            && item_ix != offset.item_ix
-        {
-            self.list.scroll_to(ListOffset {
-                item_ix,
-                offset_in_item: offset.offset_in_item,
-            });
+        // Only rows that move, and the panels and phase windows that hold
+        // them, measure again; a frame that animates none reads no rows.
+        if !panels.is_empty() || !self.motions.is_empty() {
+            self.remeasure_moving_rows(&panels, now);
         }
         self.motions.retain(|_, motion| !motion.finished(now));
         self.burst = self.burst.filter(|burst| burst.active(now));
@@ -4448,13 +4429,71 @@ impl TranscriptView {
         }
         self.list
             .remeasure_items(self.footer_ix()..self.footer_ix() + 1);
-        self.index_messages();
         resized |= self.agent_panels.animating() || !self.motions.is_empty();
         if resized {
             cx.notify();
         } else {
             cx.notify_paint();
         }
+    }
+    /// Measure again the rows of the agent `panels` that stepped and every
+    /// row in motion, and drop the rows whose exit has finished.
+    fn remeasure_moving_rows(&mut self, panels: &HashSet<usize>, now: Instant) {
+        #[cfg(test)]
+        {
+            self.row_scans += 1;
+        }
+        let mut changed_phases = HashSet::new();
+        let mut removed = Vec::new();
+        for (ix, row) in self.rows.iter().enumerate() {
+            let mut remeasure = panels.contains(&row.key.0);
+            if let Some(motion) = self.motions.get(&row.key) {
+                if motion.finished(now) && !motion.opening {
+                    removed.push(ix);
+                } else {
+                    remeasure = true;
+                }
+            } else if !remeasure {
+                continue;
+            }
+            changed_phases.extend(row.phase_group());
+            if remeasure {
+                self.list.remeasure_items(ix..ix + 1);
+            }
+        }
+        if changed_phases
+            .iter()
+            .any(|&group| self.windowed_phase(group))
+        {
+            #[cfg(test)]
+            {
+                self.row_scans += 1;
+            }
+            for (ix, row) in self.rows.iter().enumerate() {
+                if matches!(row.body, Body::Phase { group, .. } if changed_phases.contains(&group) && self.windowed_phase(group))
+                {
+                    self.list.remeasure_items(ix..ix + 1);
+                }
+            }
+        }
+        if removed.is_empty() {
+            return;
+        }
+        let offset = self.list.logical_scroll_top();
+        let anchored = !self.list.is_following_tail() && offset.item_ix < self.rows.len();
+        for &ix in removed.iter().rev() {
+            self.rows.remove(ix);
+            self.list.splice(ix..ix + 1, 0);
+        }
+        // The row being read keeps its place as rows above it leave.
+        let above = removed.partition_point(|&ix| ix < offset.item_ix);
+        if anchored && above > 0 && removed.get(above) != Some(&offset.item_ix) {
+            self.list.scroll_to(ListOffset {
+                item_ix: offset.item_ix - above,
+                offset_in_item: offset.offset_in_item,
+            });
+        }
+        self.index_messages();
     }
     fn highlight(&mut self, fence: &Arc<Fence>, cx: &mut Context<Self>) {
         if self.highlights.contains_key(&fence.key) || self.highlighting.contains(&fence.key) {

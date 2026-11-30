@@ -349,6 +349,7 @@ impl TranscriptView {
         self.tool_details.retain_sources(len);
         self.work_item_cards.retain_sources(len);
         self.phase_layouts.clear();
+        self.phase_scrolls.clear();
         self.attachment_images.clear();
         self.visuals.clear();
         self.reveals.clear();
@@ -433,6 +434,7 @@ impl TranscriptView {
         self.markdown_cache = Default::default();
         self.measurements = Default::default();
         self.phase_layouts = HashMap::new();
+        self.phase_scrolls = HashMap::new();
         self.motions = HashMap::new();
         self.entrances = HashMap::new();
         self.taken = Vec::new();

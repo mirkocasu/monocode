@@ -3064,3 +3064,171 @@ fn resizing_the_pane_keeps_the_selected_text(cx: &mut TestAppContext) {
         })
         .unwrap();
 }
+
+fn message_starts(view: &TranscriptView) -> Vec<usize> {
+    view.messages.iter().map(|m| m.display_start).collect()
+}
+
+#[gpui::test]
+fn animation_frames_read_the_rows_only_while_some_move(cx: &mut TestAppContext) {
+    let window = chat_mode(cx, false);
+    window
+        .update(cx, |view, _, cx| {
+            view.smooth_reveal = false;
+            view.visible = false;
+            view.patch(
+                0,
+                vec![
+                    row("user", "Search"),
+                    tool(0, true),
+                    tool(1, true),
+                    tool(2, true),
+                    row("assistant", &"A paragraph of the answer.\n\n".repeat(40)),
+                    row("user", "Next"),
+                    row("assistant", &"Another paragraph.\n\n".repeat(40)),
+                ],
+                cx,
+            );
+            view.work_folds.insert(1, true);
+            view.rebuild(0, cx);
+            view.visible = true;
+        })
+        .unwrap();
+    render(window, cx);
+    window
+        .update(cx, |view, _, cx| {
+            assert!(view.motions.is_empty());
+            for _ in 0..5 {
+                view.animate_frame(cx);
+            }
+            assert_eq!(view.row_scans, 0, "nothing moves, so no row is read");
+
+            view.toggle_phase(1, true, cx);
+            assert!(!view.motions.is_empty());
+            let before = view.row_scans;
+            view.animate_frame(cx);
+            assert!(
+                (1..=2).contains(&(view.row_scans - before)),
+                "one pass finds the moving rows, whatever their number"
+            );
+
+            // Read the next prompt while the opened steps close above it.
+            for motion in view.motions.values_mut() {
+                motion.start -= std::time::Duration::from_secs(10);
+            }
+            view.animate_frame(cx);
+            assert!(view.motions.is_empty());
+            let next = view
+                .rows
+                .iter()
+                .position(|row| row.key.0 == 5)
+                .expect("the next prompt");
+            view.list.pause_following_tail();
+            view.list.scroll_to(ListOffset {
+                item_ix: next,
+                offset_in_item: px(3.),
+            });
+            let steps = view
+                .rows
+                .iter()
+                .filter(|row| matches!(row.body, Body::Tool { .. }))
+                .count();
+            assert_eq!(steps, 3);
+            view.toggle_phase(1, false, cx);
+            for motion in view.motions.values_mut() {
+                motion.start -= std::time::Duration::from_secs(10);
+            }
+            view.animate_frame(cx);
+            assert!(
+                !view
+                    .rows
+                    .iter()
+                    .any(|row| matches!(row.body, Body::Tool { .. })),
+                "the closed steps left"
+            );
+            let top = view.list.logical_scroll_top();
+            assert_eq!(top.item_ix, next - steps);
+            assert_eq!(view.rows[top.item_ix].key.0, 5);
+            assert_eq!(top.offset_in_item, px(3.));
+            let indexed = message_starts(view);
+            view.index_messages();
+            assert_eq!(indexed, message_starts(view));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_changed_tail_reindexes_messages_as_a_full_pass_would(cx: &mut TestAppContext) {
+    let view = cx.new(|_| TranscriptView::new());
+    view.update(cx, |view, cx| {
+        let check = |view: &mut TranscriptView| {
+            let indexed = message_starts(view);
+            view.index_messages();
+            assert_eq!(indexed, message_starts(view));
+        };
+        view.smooth_reveal = false;
+        view.patch(
+            0,
+            vec![
+                row("user", "Earlier"),
+                row("reasoning", ""),
+                row("assistant", "Earlier answer."),
+                row("user", "Delegate, then search"),
+            ],
+            cx,
+        );
+        check(view);
+        view.streaming(true, cx);
+        // A failed run is lifted below the turn's other work.
+        view.patch(
+            4,
+            vec![agent_run(ToolState::Failed), row("reasoning", "")],
+            cx,
+        );
+        check(view);
+        view.patch(6, vec![tool(0, false)], cx);
+        check(view);
+        view.patch(6, vec![tool(0, true), row("assistant", "Found")], cx);
+        check(view);
+        view.patch(7, vec![row("assistant", "Found it.\n\nDone.")], cx);
+        check(view);
+        view.streaming(false, cx);
+        check(view);
+        view.set_saved_draft(
+            Some(monocode_core::follow_up::Message {
+                id: "draft".into(),
+                text: "Later".into(),
+                at: 8,
+                ..Default::default()
+            }),
+            cx,
+        );
+        check(view);
+    });
+}
+
+#[gpui::test]
+fn a_released_history_keeps_no_live_phase_windows(cx: &mut TestAppContext) {
+    let window = chat_mode(cx, false);
+    window
+        .update(cx, |view, _, cx| {
+            view.streaming(true, cx);
+            view.patch(
+                0,
+                vec![row("user", "Search"), tool(0, true), tool(1, false)],
+                cx,
+            );
+        })
+        .unwrap();
+    render(window, cx);
+    window
+        .update(cx, |view, _, cx| {
+            assert_eq!(view.phase_scrolls.len(), 1, "the live phase has a window");
+            view.patch(2, vec![tool(1, true), row("assistant", "Done.")], cx);
+            view.streaming(false, cx);
+            view.visible(false, cx);
+            assert!(view.suspend_history(cx));
+            assert!(view.phase_scrolls.is_empty());
+        })
+        .unwrap();
+}
