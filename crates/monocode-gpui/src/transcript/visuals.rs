@@ -206,7 +206,7 @@ mod tests {
         view.update(cx, |view, cx| {
             view.patch(0, rows.clone(), cx);
             for reveal in view.reveals.values_mut() {
-                reveal.settle(Instant::now());
+                reveal.settle();
             }
             view.rebuild(0, cx);
             assert!(view.rows.iter().any(|row| {

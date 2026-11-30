@@ -2605,7 +2605,7 @@ impl TranscriptView {
         }
         if !self.smooth_reveal {
             for reveal in self.reveals.values_mut() {
-                reveal.settle(Instant::now());
+                reveal.settle();
             }
         }
         self.rebuild(0, cx);
@@ -2639,9 +2639,8 @@ impl TranscriptView {
                     .saturating_add(row.text.len());
             }
         }
-        let now = Instant::now();
         for reveal in self.reveals.values_mut() {
-            reveal.settle(now);
+            reveal.settle();
         }
         self.streaming(false, cx);
         self.rebuild(start, cx);
@@ -2756,7 +2755,6 @@ impl TranscriptView {
             return;
         }
         self.selection.clear();
-        let now = Instant::now();
         // Settled tabs retain their parsed rows, measured heights and scroll
         // anchor. Only undisplayed text or outgoing animation rows need a
         // source rebuild when visibility changes.
@@ -2787,7 +2785,7 @@ impl TranscriptView {
         self.entrances.clear();
         self.follow = Follow::default();
         for reveal in self.reveals.values_mut() {
-            reveal.settle(now);
+            reveal.settle();
         }
         self.visible = false;
         for scroll in self.phase_scrolls.values_mut() {
@@ -4082,7 +4080,7 @@ impl TranscriptView {
         });
         paced.update(text, now);
         if !self.visible || !self.smooth_reveal || reduced {
-            paced.settle(now);
+            paced.settle();
         }
         paced.step(now, self.streaming && end == self.source.len());
     }
@@ -6178,7 +6176,7 @@ mod scroll_tests {
     }
     fn settle(view: &mut TranscriptView, cx: &mut Context<TranscriptView>) {
         for reveal in view.reveals.values_mut() {
-            reveal.settle(Instant::now());
+            reveal.settle();
         }
         view.prompt_rise = None;
         view.motions.clear();
