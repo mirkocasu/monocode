@@ -125,14 +125,15 @@ pub(super) fn save_turn_receipt(
 mod tests {
     use super::*;
     use monocode_core::follow_up::{Message, State};
+    use monocode_core::transcript::Role as RowRole;
 
     fn conversation() -> (Database, i64, Transcript) {
         let mut store = Store::open_monocode(std::path::Path::new(":memory:")).unwrap();
         let session = store.create("codex", "/project").unwrap();
         let mut transcript = Transcript::default();
-        transcript.begin("user");
+        transcript.begin(RowRole::User);
         transcript.append("Prompt");
-        transcript.begin("assistant");
+        transcript.begin(RowRole::Assistant);
         store.write_rows(session.id, 0, &transcript.rows).unwrap();
         (Arc::new(Mutex::new(store)), session.id, transcript)
     }
@@ -154,7 +155,7 @@ mod tests {
                 .text
                 .is_empty()
         );
-        let stopped = transcript.begin("error");
+        let stopped = transcript.begin(RowRole::Error);
         transcript.append("Stopped");
         pending.changed(stopped);
         pending
@@ -188,7 +189,7 @@ mod tests {
         let now = Instant::now();
         let mut pending = PendingSave::new(true, now);
         pending.changed(transcript.append("Still streaming"));
-        let from = transcript.begin("user");
+        let from = transcript.begin(RowRole::User);
         transcript.append("Next");
         pending
             .accept(&store, id, from, &transcript, "queued", now)
@@ -277,7 +278,7 @@ mod tests {
         assert_eq!(result.start, history.rows.len());
         assert_eq!(result.rows.len(), 2);
         assert_eq!(result.rows[0].text, "Accepted before stopping");
-        assert_eq!(result.rows[1].role, "assistant");
+        assert_eq!(result.rows[1].role, RowRole::Assistant);
         let mut visible = history.rows;
         visible.extend(result.rows);
         assert_eq!(visible, locked(&store).unwrap().load(id).unwrap().rows);

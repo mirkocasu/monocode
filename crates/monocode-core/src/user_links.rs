@@ -39,6 +39,38 @@ pub fn parse_user_message_link(text: &str) -> Option<UserMessageLink> {
     })
 }
 
+/// The first link of a message stored as `chunks`, and the chunk that holds
+/// it. A link that crosses a chunk boundary moves to the start of its own
+/// chunk, so it is found whole; the chunks still join to the same text.
+pub fn link_in_chunks(chunks: &mut Vec<String>) -> Option<(usize, UserMessageLink)> {
+    let mut found = parse_user_message_link(&chunks.concat())?;
+    let (mut chunk, mut start) = (0, 0);
+    while start + chunks[chunk].len() <= found.range.start {
+        start += chunks[chunk].len();
+        chunk += 1;
+    }
+    let mut covered = start + chunks[chunk].len();
+    if found.range.end > covered {
+        let offset = found.range.start - start;
+        let mut link = chunks[chunk].split_off(offset);
+        let mut next = chunk + 1;
+        while covered < found.range.end {
+            covered += chunks[next].len();
+            link.push_str(&chunks[next]);
+            next += 1;
+        }
+        chunks.splice(chunk + 1..next, [link]);
+        if chunks[chunk].is_empty() {
+            chunks.remove(chunk);
+        } else {
+            chunk += 1;
+        }
+        start = found.range.start;
+    }
+    found.range = found.range.start - start..found.range.end - start;
+    Some((chunk, found))
+}
+
 fn parse_http_url(value: &str) -> Option<UserLink> {
     let parsed = url::Url::parse(value).ok()?;
     if !matches!(parsed.scheme(), "https" | "http")
@@ -156,6 +188,53 @@ pub fn plain_text_summary(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn chunks(text: &str) -> Vec<String> {
+        let mut transcript = crate::transcript::Transcript::default();
+        transcript.begin(crate::transcript::Role::User);
+        transcript.append(text);
+        transcript.rows.into_iter().map(|row| row.text).collect()
+    }
+
+    #[test]
+    fn a_link_across_a_chunk_boundary_is_found_whole() {
+        let url = "https://github.com/acme/app/pull/1142";
+        for cut in [
+            "https://github.com/acme/app/pull/11",
+            "https://github.com/acme/app/pull/",
+        ] {
+            let text = format!(
+                "{}{url} please review\nthe rest",
+                "x".repeat(crate::transcript::ROW_BYTES - cut.len())
+            );
+            let mut stored = chunks(&text);
+            assert!(stored[0].ends_with(cut), "the fixture splits the link");
+            assert_ne!(
+                parse_user_message_link(&stored[0]).and_then(|f| f.link.github_work_item),
+                Some(GithubWorkItemLink {
+                    kind: "pr",
+                    repo: "acme/app".into(),
+                    number: 1142
+                })
+            );
+            let (chunk, found) = link_in_chunks(&mut stored).unwrap();
+            assert_eq!(stored.concat(), text);
+            assert_eq!(&stored[chunk][found.range.clone()], url);
+            assert_eq!(found.link.github_work_item.unwrap().number, 1142);
+            assert!(stored.iter().all(|chunk| chunk.matches('\n').count() <= 12));
+        }
+    }
+
+    #[test]
+    fn a_link_inside_one_chunk_keeps_the_chunks() {
+        let text = format!("{}\nsee https://example.com/a.", "line\n".repeat(30));
+        let mut stored = chunks(&text);
+        let before = stored.clone();
+        let (chunk, found) = link_in_chunks(&mut stored).unwrap();
+        assert_eq!(stored, before);
+        assert_eq!(&stored[chunk][found.range], "https://example.com/a");
+        assert_eq!(link_in_chunks(&mut vec!["no links".into()]), None);
+    }
 
     #[test]
     fn the_first_link_keeps_the_text_around_it() {

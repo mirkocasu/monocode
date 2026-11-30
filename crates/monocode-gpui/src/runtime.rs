@@ -1,4 +1,5 @@
 use monocode_core::agent::{Approval, Control, Settings};
+use monocode_core::transcript::{Role as RowRole, set_tool_call, tool_call, tool_calls};
 use monocode_core::{
     provider::{self, Event, Kind, Request},
     store::{Session, Store},
@@ -177,9 +178,9 @@ fn run_turn_using(
         persisted.operator = false;
         persisted.orchestrator = false;
         let start = transcript.begin(if settings.internal_message {
-            "mono-system"
+            RowRole::MonoSystem
         } else {
-            "user"
+            RowRole::User
         });
         if let Some(at) = settings
             .turn_model
@@ -197,7 +198,7 @@ fn run_turn_using(
         transcript.append(&prompt);
         transcript.attach_files(&settings.attachments);
         // Show the working receipt while connecting, before the first token.
-        transcript.begin("assistant");
+        transcript.begin(RowRole::Assistant);
         // Keep the already painted prompt in the failure replay even if saving
         // the turn's configuration fails before its first transcript write.
         locked(&store)?.configure_agent(summary.id, &summary.provider, &persisted)?;
@@ -326,9 +327,7 @@ fn run_turn_using(
                 source.model_label.as_str()
             };
             transfer.input = serde_json::json!({ "from": from }).to_string();
-            let transfer_row = transcript.begin("tool");
-            transcript.rows[transfer_row].text =
-                serde_json::to_string(&transfer).map_err(|e| e.to_string())?;
+            let transfer_row = transcript.begin_tool(&transfer);
             pending.changed(transfer_row);
             publish(
                 &tx,
@@ -497,7 +496,7 @@ fn run_turn_using(
             for row in transcript.rows[..turn_start]
                 .iter()
                 .rev()
-                .filter(|r| matches!(r.role.as_str(), "user" | "assistant"))
+                .filter(|r| matches!(r.role, RowRole::User | RowRole::Assistant))
             {
                 if history.len() + row.text.len() > 32_000 {
                     break;
@@ -657,7 +656,7 @@ fn run_turn_using(
                             }
                         }
                         Event::FollowUp(message) => {
-                            let at = transcript.begin("user");
+                            let at = transcript.begin(RowRole::User);
                             transcript.rows[at].sent_at =
                                 message.sent_at.or(transcript.rows[at].sent_at);
                             start = start.min(at);
@@ -665,7 +664,7 @@ fn run_turn_using(
                             transcript.attach_files(&message.attachments);
                             // Paint the working receipt with the accepted steer,
                             // even when the provider has no new output yet.
-                            transcript.begin("assistant");
+                            transcript.begin(RowRole::Assistant);
                             let turn = transcript
                                 .rows
                                 .iter()
@@ -700,16 +699,20 @@ fn run_turn_using(
                             if transcript
                                 .rows
                                 .last()
-                                .is_none_or(|r| r.role != "assistant" || !r.text.is_empty())
+                                .is_none_or(|r| r.role != RowRole::Assistant || !r.text.is_empty())
                             {
-                                let at = transcript.begin("assistant");
+                                let at = transcript.begin(RowRole::Assistant);
                                 start = start.min(at);
                                 pending.changed(at);
                             }
                         }
                         Event::Text(text) => {
-                            if transcript.rows.last().is_none_or(|r| r.role != "assistant") {
-                                start = start.min(transcript.begin("assistant"));
+                            if transcript
+                                .rows
+                                .last()
+                                .is_none_or(|r| r.role != RowRole::Assistant)
+                            {
+                                start = start.min(transcript.begin(RowRole::Assistant));
                             }
                             let at = transcript.append(&text);
                             start = start.min(at);
@@ -719,8 +722,12 @@ fn run_turn_using(
                             if text.is_empty() {
                                 continue;
                             }
-                            if transcript.rows.last().is_none_or(|r| r.role != "reasoning") {
-                                start = start.min(transcript.begin("reasoning"));
+                            if transcript
+                                .rows
+                                .last()
+                                .is_none_or(|r| r.role != RowRole::Reasoning)
+                            {
+                                start = start.min(transcript.begin(RowRole::Reasoning));
                             }
                             let at = transcript.append(&text);
                             start = start.min(at);
@@ -737,9 +744,8 @@ fn run_turn_using(
                             }
                             let ix = *tool_rows
                                 .entry(tool.id.clone())
-                                .or_insert_with(|| transcript.begin("tool"));
-                            transcript.rows[ix].text =
-                                serde_json::to_string(&tool).map_err(|e| e.to_string())?;
+                                .or_insert_with(|| transcript.begin(RowRole::Tool));
+                            set_tool_call(&mut transcript.rows, ix, &tool);
                             start = start.min(ix);
                             pending.changed(ix);
                             contributions::record(&store, summary.id, &summary.cwd, &tool);
@@ -812,7 +818,7 @@ fn run_turn_using(
                                 custom_type,
                                 severity,
                             };
-                            let at = transcript.begin("interjection");
+                            let at = transcript.begin(RowRole::Interjection);
                             transcript
                                 .append(&serde_json::to_string(&note).map_err(|e| e.to_string())?);
                             start = start.min(at);
@@ -860,7 +866,7 @@ fn run_turn_using(
                 for publication in &publications {
                     let document =
                         serde_json::to_string(&publication.document).map_err(|e| e.to_string())?;
-                    let at = transcript.begin("visual");
+                    let at = transcript.begin(RowRole::Visual);
                     transcript.append(&document);
                     start = start.min(at);
                     pending.changed(at);
@@ -966,11 +972,8 @@ fn run_turn_using(
     } else {
         transcript.rows.len()
     };
-    for (ix, row) in transcript.rows.iter_mut().enumerate().skip(turn_start) {
-        if row.role != "tool" {
-            continue;
-        }
-        if let Ok(mut tool) = serde_json::from_str::<monocode_core::tool::ToolCall>(&row.text)
+    for ix in turn_start..transcript.rows.len() {
+        if let Some(mut tool) = tool_call(&transcript.rows, ix)
             && tool.state == monocode_core::tool::ToolState::Running
         {
             tool.state = if cancelled {
@@ -992,7 +995,7 @@ fn run_turn_using(
                         .into()
                 };
             }
-            row.text = serde_json::to_string(&tool).unwrap();
+            set_tool_call(&mut transcript.rows, ix, &tool);
             final_start = final_start.min(ix);
         }
     }
@@ -1023,7 +1026,7 @@ fn run_turn_using(
     } else if let Err(error) = result
         && !cancelled
     {
-        let start = final_start.min(transcript.begin("error"));
+        let start = final_start.min(transcript.begin(RowRole::Error));
         transcript.append(&error);
         pending.changed(start);
         let error = match pending.flush(
@@ -1103,10 +1106,7 @@ fn run_turn_using(
 /// checkpointEdits.ts's sessionEditPaths: files named by successful edit tools.
 pub(crate) fn edited_paths(rows: &[Row]) -> Vec<String> {
     let mut paths = Vec::new();
-    for row in rows.iter().filter(|r| r.role == "tool") {
-        let Ok(tool) = serde_json::from_str::<monocode_core::tool::ToolCall>(&row.text) else {
-            continue;
-        };
+    for (_, tool) in tool_calls(rows) {
         if tool.state != monocode_core::tool::ToolState::Completed {
             continue;
         }
@@ -1163,7 +1163,7 @@ mod edited_paths_tests {
             tool.state = state;
             tool.input = input.to_string();
             Row {
-                role: "tool".into(),
+                role: RowRole::Tool,
                 text: serde_json::to_string(&tool).unwrap(),
                 first: true,
                 sent_at: None,
@@ -1191,7 +1191,7 @@ mod edited_paths_tests {
                 json!({"file_path":"/repo/running.rs"}),
             ),
             Row {
-                role: "user".into(),
+                role: RowRole::User,
                 text: "A plain question".into(),
                 first: true,
                 sent_at: None,
@@ -1212,7 +1212,7 @@ mod edited_paths_tests {
         tool.input =
             json!({"notebook_path":"/repo/analysis.ipynb", "new_source":"x = 1"}).to_string();
         let rows = [Row {
-            role: "tool".into(),
+            role: RowRole::Tool,
             text: serde_json::to_string(&tool).unwrap(),
             first: true,
             sent_at: None,

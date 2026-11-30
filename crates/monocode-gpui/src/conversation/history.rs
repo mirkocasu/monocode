@@ -170,6 +170,7 @@ impl Conversation {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+    use monocode_core::transcript::Role as RowRole;
     use monocode_core::{store::Store, transcript::Row};
     use std::sync::Mutex;
 
@@ -190,7 +191,7 @@ mod tests {
                 view.patch(
                     0,
                     vec![Row {
-                        role: "assistant".into(),
+                        role: RowRole::Assistant,
                         text: "Saved answer".into(),
                         first: true,
                         sent_at: None,
@@ -288,7 +289,7 @@ mod tests {
             chat.transcript.update(cx, |view, cx| {
                 view.restore_history(
                     vec![Row {
-                        role: "user".into(),
+                        role: RowRole::User,
                         text: "Restored history".into(),
                         first: true,
                         sent_at: None,

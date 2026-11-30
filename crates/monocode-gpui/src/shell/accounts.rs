@@ -162,6 +162,7 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use monocode_core::transcript::Role as RowRole;
 
     fn account_switch(cx: &mut gpui::TestAppContext, carry: bool, cold: bool, limited: bool) {
         use monocode_core::{accounts::Profile, transcript::Row};
@@ -191,13 +192,13 @@ mod tests {
                 }
                 let mut rows = vec![
                     Row {
-                        role: "user".into(),
+                        role: RowRole::User,
                         text: "Finish the integration".into(),
                         first: true,
                         sent_at: None,
                     },
                     Row {
-                        role: "assistant".into(),
+                        role: RowRole::Assistant,
                         text: "The integration is partly implemented".into(),
                         first: true,
                         sent_at: None,
@@ -207,7 +208,7 @@ mod tests {
                     // Older native saves persisted this as a system notice and
                     // have no structured usage_limit setting.
                     rows.push(Row {
-                        role: "system".into(),
+                        role: RowRole::System,
                         text: "rate_limit".into(),
                         first: true,
                         sent_at: None,

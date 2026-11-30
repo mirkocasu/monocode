@@ -3,8 +3,8 @@ use super::Store;
 use crate::{
     agent::Settings,
     provider::Kind,
-    tool::{ToolCall, ToolState},
-    transcript::Transcript,
+    tool::ToolState,
+    transcript::{set_tool_call, tool_call, Transcript},
 };
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Value};
@@ -200,7 +200,7 @@ fn import_sessions(
                 insert.execute(params![
                     id,
                     ix as i64,
-                    row.role,
+                    row.role.as_str(),
                     row.text,
                     row.first,
                     row.sent_at.map(|at| at.min(i64::MAX as u64) as i64)
@@ -261,12 +261,10 @@ fn transcript(blocks: &[Value]) -> rusqlite::Result<Transcript> {
         let mut rows =
             super::shared::blocks::project(std::slice::from_ref(block)).map_err(invalid)?;
         // Imported activity is historical, never an active native job.
-        for row in rows.iter_mut().filter(|row| row.role == "tool") {
-            if let Ok(mut call) = serde_json::from_str::<ToolCall>(&row.text) {
-                if call.state == ToolState::Running {
-                    call.state = ToolState::Completed;
-                    row.text = serde_json::to_string(&call).map_err(invalid)?;
-                }
+        for at in 0..rows.len() {
+            if let Some(mut call) = tool_call(&rows, at).filter(|c| c.state == ToolState::Running) {
+                call.state = ToolState::Completed;
+                set_tool_call(&mut rows, at, &call);
             }
         }
         transcript.rows.extend(rows);
@@ -277,6 +275,7 @@ fn transcript(blocks: &[Value]) -> rusqlite::Result<Transcript> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{tool::ToolCall, transcript::Role};
 
     fn source(path: &Path) -> Connection {
         let source = Connection::open(path).unwrap();
@@ -375,7 +374,7 @@ mod tests {
         let answer: Vec<_> = history
             .rows
             .iter()
-            .filter(|r| r.role == "assistant")
+            .filter(|r| r.role == Role::Assistant)
             .collect();
         assert_eq!(
             answer.iter().map(|r| r.text.as_str()).collect::<String>(),

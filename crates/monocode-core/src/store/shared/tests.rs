@@ -1,4 +1,5 @@
 use super::*;
+use crate::transcript::Role;
 
 #[test]
 fn desktop_operator_access_restores_only_from_submitted_user_messages() {
@@ -91,7 +92,7 @@ fn streamed_indexed_mono_load_preserves_projection_and_revision_guards() {
             store.shared.as_ref().unwrap().snapshots.borrow()[&id],
             HistoryRevision::of(&blocks)
         );
-        let from = loaded.begin("user");
+        let from = loaded.begin(Role::User);
         loaded.append("Continue the same conversation");
         store.write_rows(id, from, &loaded.rows[from..]).unwrap();
         assert_eq!(&store.shared_blocks(id).unwrap()[..blocks.len()], &blocks);
@@ -185,7 +186,7 @@ fn a_long_indexed_mono_opens_on_its_newest_turns_and_pages_older_ones() {
     let mut grown = Transcript {
         rows: window.rows.clone(),
     };
-    let from = grown.begin("user");
+    let from = grown.begin(Role::User);
     grown.append("Continue");
     store.write_rows(id, from, &grown.rows[from..]).unwrap();
     assert_eq!(store.load(id).unwrap().rows, grown.rows);
@@ -442,7 +443,7 @@ fn indexed_mono_history_stays_in_its_desktop_tables_with_block_ids_intact() {
     state.revision += 1;
     store.save_follow_ups(id, &state).unwrap();
     let mut t = store.load(id).unwrap();
-    let from = t.begin("user");
+    let from = t.begin(Role::User);
     t.append("Continue");
     let mut store = store;
     store.write_rows(id, from, &t.rows[from..]).unwrap();
@@ -559,9 +560,9 @@ fn writes_are_visible_in_desktop_tables_and_preserve_rich_history() {
     let (id, source) = saved(&store, original.clone());
     let mut t = store.load(id).unwrap();
     let from = t.rows.len();
-    t.begin("user");
+    t.begin(Role::User);
     t.append("New turn");
-    t.begin("assistant");
+    t.begin(Role::Assistant);
     t.append("New reply");
     store.write_rows(id, from, &t.rows[from..]).unwrap();
     let raw: String = store
@@ -610,7 +611,7 @@ fn writes_are_visible_in_desktop_tables_and_preserve_rich_history() {
             .unwrap()
             .rows
             .iter()
-            .filter(|r| r.first && r.role == "user")
+            .filter(|r| r.first && r.role == Role::User)
             .count(),
         2
     );
@@ -737,7 +738,7 @@ fn drafts_queues_and_receipts_keep_desktop_metadata_and_do_not_replay() {
     assert_eq!(queue[0]["futureQueue"], true);
     assert_eq!(queue[0]["attachments"], queued[0]["attachments"]);
     assert_eq!(store.shared_blocks(id).unwrap()[1]["futureDraft"], "keep");
-    let from = t.begin("user");
+    let from = t.begin(Role::User);
     t.append("Edited queued text");
     store
         .write_rows_with_message(id, from, &t.rows[from..], Some("queued"))
@@ -990,13 +991,13 @@ fn desktop_turn_receipts_restore_exact_model_timing_metrics_and_projected_offset
     let first = history
         .rows
         .iter()
-        .rposition(|row| row.role == "user" && row.text == "Saved prompt")
+        .rposition(|row| row.role == Role::User && row.text == "Saved prompt")
         .unwrap()
         + 1;
     let second = history
         .rows
         .iter()
-        .position(|row| row.role == "mono-system")
+        .position(|row| row.role == Role::MonoSystem)
         .unwrap()
         + 1;
     assert!(
@@ -1051,10 +1052,10 @@ fn fresh_native_turn_receipts_persist_source_fields_without_changing_saved_prove
     let mut store = Store::open_monocode(Path::new(":memory:")).unwrap();
     let session = store.create("codex", "/project").unwrap();
     let mut transcript = Transcript::default();
-    let prompt = transcript.begin("user");
+    let prompt = transcript.begin(Role::User);
     transcript.rows[prompt].sent_at = Some(100);
     transcript.append("New request");
-    let turn = transcript.begin("assistant");
+    let turn = transcript.begin(Role::Assistant);
     transcript.append("Answer");
     store.write_rows(session.id, 0, &transcript.rows).unwrap();
     let mut settings = store.agent_settings(session.id).unwrap().unwrap();
@@ -1144,10 +1145,10 @@ fn indexed_mono_turn_receipts_restore_and_save_in_the_original_block_table() {
         store.agent_settings(id).unwrap().unwrap().turns[&1].model,
         "Saved Model"
     );
-    let start = transcript.begin("mono-system");
+    let start = transcript.begin(Role::MonoSystem);
     transcript.rows[start].sent_at = Some(9000);
     transcript.append("Follow up");
-    let turn = transcript.begin("assistant");
+    let turn = transcript.begin(Role::Assistant);
     transcript.append("New report");
     store
         .write_rows(id, start, &transcript.rows[start..])
@@ -1198,9 +1199,9 @@ fn fresh_receipt_preserves_the_matching_desktop_model_id_spelling() {
         )
         .unwrap();
     let mut transcript = Transcript::default();
-    transcript.begin("user");
+    transcript.begin(Role::User);
     transcript.append("New request");
-    let turn = transcript.begin("assistant");
+    let turn = transcript.begin(Role::Assistant);
     store.write_rows(id, 0, &transcript.rows).unwrap();
     let mut settings = store.agent_settings(id).unwrap().unwrap();
     settings.turns.insert(

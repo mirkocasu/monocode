@@ -568,6 +568,7 @@ mod tests {
     use super::*;
     use crate::transcript::Body;
     use gpui::{TestAppContext, point};
+    use monocode_core::transcript::Role as RowRole;
     use monocode_core::transcript::Row;
 
     #[gpui::test]
@@ -584,8 +585,8 @@ mod tests {
             call.input = r#"{"command":"rg -n 'model_settings_menu|render_model_settings|self.models|models.clone' src"}"#.into();
             call.state = ToolState::Completed;
             view.patch(0, vec![
-                Row { role: "user".into(), text: "Find model settings".into(), first: true, sent_at: None },
-                Row { role: "tool".into(), text: serde_json::to_string(&call).unwrap(), first: true, sent_at: None },
+                Row { role: RowRole::User, text: "Find model settings".into(), first: true, sent_at: None },
+                Row { role: RowRole::Tool, text: serde_json::to_string(&call).unwrap(), first: true, sent_at: None },
             ], cx);
             view.work_folds.insert(1, true);
             view.phases.insert(1, true);
@@ -639,8 +640,8 @@ mod tests {
             .to_string();
             call.state = ToolState::Completed;
             view.patch(0, vec![
-                Row { role: "user".into(), text: "Check the build".into(), first: true, sent_at: None },
-                Row { role: "tool".into(), text: serde_json::to_string(&call).unwrap(), first: true, sent_at: None },
+                Row { role: RowRole::User, text: "Check the build".into(), first: true, sent_at: None },
+                Row { role: RowRole::Tool, text: serde_json::to_string(&call).unwrap(), first: true, sent_at: None },
             ], cx);
             view.work_folds.insert(1, true);
             view.phases.insert(1, true);

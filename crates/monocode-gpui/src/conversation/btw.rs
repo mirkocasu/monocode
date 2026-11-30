@@ -5,6 +5,7 @@ use crate::transcript::burst::{self as fx, Bubble, Halo};
 use gpui::{
     AnyElement, App, Bounds, Corners, Hsla, Pixels, Point, Render, Window, point, rgb, size,
 };
+use monocode_core::transcript::Role as RowRole;
 use monocode_core::{
     provider::{self, Event, Request},
     transcript::{Row, Transcript},
@@ -40,10 +41,7 @@ fn snapshot(rows: &[Row]) -> String {
     while end > 0 && remaining > 0 {
         let start = rows[..end].iter().rposition(|row| row.first).unwrap_or(0);
         let role = &rows[start].role;
-        if matches!(
-            role.as_str(),
-            "user" | "assistant" | "tool" | "tasks" | "plan" | "image"
-        ) {
+        if matches!(role, RowRole::User | RowRole::Assistant | RowRole::Tool) {
             let prefix = format!("{role}: ");
             let limit = BLOCK_CHARS.min(remaining);
             let text: String = prefix
@@ -626,7 +624,7 @@ impl Btw {
         let messages = thread
             .rows
             .iter()
-            .filter(|row| matches!(row.role.as_str(), "user" | "assistant"))
+            .filter(|row| matches!(row.role, RowRole::User | RowRole::Assistant))
             .map(|row| format!("{}: {}", row.role, row.text))
             .collect::<Vec<_>>()
             .join("\n\n");
@@ -662,7 +660,7 @@ impl Btw {
         let mut transcript = Transcript {
             rows: std::mem::take(&mut thread.rows),
         };
-        transcript.begin("user");
+        transcript.begin(RowRole::User);
         transcript.append(&text);
         thread.rows = transcript.rows;
         thread.draft.clear();
@@ -696,7 +694,7 @@ impl Btw {
         let mut transcript = Transcript {
             rows: std::mem::take(&mut thread.rows),
         };
-        transcript.begin("assistant");
+        transcript.begin(RowRole::Assistant);
         thread.rows = transcript.rows;
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel.insert(id.clone(), cancel.clone());
@@ -799,11 +797,11 @@ impl Btw {
             && let Some(last_question) = thread
                 .rows
                 .iter()
-                .rposition(|row| row.first && row.role == "user")
+                .rposition(|row| row.first && row.role == RowRole::User)
         {
             let end = thread.rows[last_question + 1..]
                 .iter()
-                .position(|row| row.first && row.role != "user")
+                .position(|row| row.first && row.role != RowRole::User)
                 .map_or(thread.rows.len(), |relative| last_question + 1 + relative);
             thread.rows.truncate(end);
         }
@@ -1161,7 +1159,7 @@ impl Btw {
                 let question = thread
                     .rows
                     .iter()
-                    .find(|row| row.role == "user")
+                    .find(|row| row.role == RowRole::User)
                     .map(|row| row.text.as_str());
                 let label = compact_question(question);
                 let persisted = !thread.rows.is_empty();
@@ -1818,10 +1816,10 @@ impl Conversation {
             .max_by_key(|(turn, _)| **turn)?;
         let user = rows[..(*turn).min(rows.len())]
             .iter()
-            .rposition(|row| row.first && row.role == "user")?;
+            .rposition(|row| row.first && row.role == RowRole::User)?;
         let end = rows[user + 1..]
             .iter()
-            .position(|row| row.first && row.role == "user")
+            .position(|row| row.first && row.role == RowRole::User)
             .map_or(rows.len(), |offset| user + 1 + offset);
         let provider =
             Kind::parse(&info.provider).unwrap_or_else(|| Kind::from_id(&self.summary.provider));

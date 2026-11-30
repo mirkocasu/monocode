@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     store::Store,
-    transcript::{Row, Transcript},
+    transcript::{Role, Row, Transcript},
 };
 use std::sync::Arc;
 
@@ -27,7 +27,7 @@ fn desktop_title_prefixes_are_hidden_before_search_highlighting() {
         .iter()
         .all(|range| hits[0].title.get(range.clone()).is_some()));
     assert_eq!(hits[0].highlights[0].start, 0);
-    let hit = message_hit(&session, 0, "user", "needle", "needle", false).unwrap();
+    let hit = message_hit(&session, 0, &Role::User, "needle", "needle", false).unwrap();
     assert_eq!(hit.meta, "Café repair");
     assert_eq!(session.title, "codex · Café repair");
 }
@@ -107,14 +107,14 @@ fn live_search_finds_split_phrases_tools_and_skips_reasoning() {
     let store = Store::open(std::path::Path::new(":memory:")).unwrap();
     let s = store.create("codex", "/a").unwrap();
     let mut transcript = Transcript::default();
-    transcript.begin("assistant");
+    transcript.begin(Role::Assistant);
     transcript.append(&format!(
         "{}café needle",
         "a".repeat(crate::transcript::ROW_BYTES - 3)
     ));
-    transcript.begin("reasoning");
+    transcript.begin(Role::Reasoning);
     transcript.append("café needle hidden");
-    transcript.begin("tool");
+    transcript.begin(Role::Tool);
     transcript.append(
         &serde_json::to_string(&crate::tool::ToolCall {
             id: "x".into(),
@@ -140,8 +140,8 @@ fn grouping_matches_react_limits_order_and_live_deduplication() {
     s.title = "Search parity".into();
     let mut hits = titles(&[s.clone()], "search");
     for i in 0..30 {
-        hits.push(message_hit(&s, i, "assistant", "search here", "search", false).unwrap());
-        hits.push(message_hit(&s, i, "assistant", "search live", "search", true).unwrap());
+        hits.push(message_hit(&s, i, &Role::Assistant, "search here", "search", false).unwrap());
+        hits.push(message_hit(&s, i, &Role::Assistant, "search live", "search", true).unwrap());
     }
     let all = grouped(hits.clone(), Scope::All);
     assert_eq!(all.len(), 9);

@@ -376,7 +376,11 @@ fn main() {
         let mut t = Transcript::default();
         let started = Instant::now();
         for i in 0..10_000 {
-            t.begin(if i % 2 == 0 { "user" } else { "assistant" });
+            t.begin(if i % 2 == 0 {
+                monocode_core::transcript::Role::User
+            } else {
+                monocode_core::transcript::Role::Assistant
+            });
             t.append(&format!("Message {i:05} · Native transcript stress fixture.\nUnicode stays intact: 🙂 漢字 café. Scroll up while another session streams.\nThis message is local fixture data; sending resumes a new real provider conversation."));
         }
         db.write_rows(s.id, 0, &t.rows).unwrap();
@@ -548,6 +552,7 @@ mod native_tests {
     use crate::{input, transcript::TranscriptView};
     use gpui::{Bounds, Context, Entity, Render, StyleRefinement, Window, WindowBounds, div};
     use gpui::{EntityInputHandler, ListOffset, TestAppContext, point};
+    use monocode_core::transcript::Role as RowRole;
     use monocode_core::transcript::Row;
     struct Surface {
         transcript: Entity<TranscriptView>,
@@ -599,7 +604,7 @@ mod native_tests {
                         let transcript = cx.new(|_| TranscriptView::new());
                         let mut history = Transcript::default();
                         for _ in 0..10_000 {
-                            history.begin("assistant");
+                            history.begin(RowRole::Assistant);
                             history.append("A bounded block of text.\nA second line.");
                         }
                         transcript.update(cx, |v, cx| v.patch(0, history.rows, cx));
@@ -646,7 +651,7 @@ mod native_tests {
                     t.patch(
                         9999,
                         vec![Row {
-                            role: "assistant".into(),
+                            role: RowRole::Assistant,
                             text: "Changed streaming tail".into(),
                             first: true,
                             sent_at: None,

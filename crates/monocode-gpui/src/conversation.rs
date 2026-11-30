@@ -4042,6 +4042,7 @@ mod menu_tests {
     use super::*;
     use gpui::{TestAppContext, WindowHandle, point};
     use monocode_core::store::Store;
+    use monocode_core::transcript::Role as RowRole;
     use std::sync::Mutex;
     #[gpui::test]
     fn combined_picker_paints_effort_and_beside_mode_moves_it_to_its_own_control(
@@ -4183,13 +4184,13 @@ mod menu_tests {
                         0,
                         vec![
                             monocode_core::transcript::Row {
-                                role: "user".into(),
+                                role: RowRole::User,
                                 text: "Review the footer".into(),
                                 first: true,
                                 sent_at: None,
                             },
                             monocode_core::transcript::Row {
-                                role: "assistant".into(),
+                                role: RowRole::Assistant,
                                 text: "The footer is ready.".into(),
                                 first: true,
                                 sent_at: None,

@@ -1,5 +1,6 @@
 use super::*;
 use monocode_core::tool::{ToolCall, ToolState};
+use monocode_core::transcript::Role as RowRole;
 use std::{os::unix::fs::PermissionsExt, path::PathBuf};
 
 struct Fixture(PathBuf);
@@ -11,7 +12,7 @@ impl Drop for Fixture {
 
 fn transfer(rows: &[Row]) -> Option<ToolCall> {
     rows.iter()
-        .filter(|row| row.role == "tool")
+        .filter(|row| row.role == RowRole::Tool)
         .filter_map(|row| serde_json::from_str::<ToolCall>(&row.text).ok())
         .find(ToolCall::is_handoff)
 }

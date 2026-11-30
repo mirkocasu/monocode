@@ -149,6 +149,7 @@ fn download(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcript::Role;
     #[test]
     fn projection_never_treats_host_paths_as_local_desktop_images() {
         let mut snapshot = json!({"session":{"blocks":[{"role":"user","text":"image","attachments":[
@@ -173,7 +174,7 @@ mod tests {
         qualify_snapshot(&mut snapshot, "host", "session");
         let (history, _) = crate::store::Store::project_remote_history(&snapshot).unwrap();
         assert_eq!(history.rows.len(), 2);
-        assert_eq!(history.rows[1].role, crate::transcript::attachments::ROLE);
+        assert_eq!(history.rows[1].role, Role::Attachments);
         assert_eq!(history.rows[1].text, "[]");
     }
 
@@ -188,12 +189,12 @@ mod tests {
         let before = snapshot.clone();
         let (history, _) = crate::store::Store::project_remote_history(&snapshot).unwrap();
         assert_eq!(snapshot, before);
-        assert_eq!(history.rows[2].role, "remote-plan");
+        assert_eq!(history.rows[2].role, Role::RemotePlan);
         let plan: Value = serde_json::from_str(&history.rows[2].text).unwrap();
         assert_eq!(plan["id"], "approved");
         assert_eq!(plan["text"], "# Exact plan\n\n- Step");
         assert_eq!(plan["status"], "ready");
-        assert_eq!(history.rows[3].role, "assistant");
+        assert_eq!(history.rows[3].role, Role::Assistant);
     }
     #[test]
     fn bounded_chunked_downloads_reject_changed_sizes_and_nonprogressing_offsets() {

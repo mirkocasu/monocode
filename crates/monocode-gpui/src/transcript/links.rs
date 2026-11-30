@@ -22,13 +22,13 @@ pub(crate) fn path_hints(rows: &[Row]) -> Vec<PathBuf> {
         let message = &rows[at..end];
         end = at;
         let text: String = message.iter().map(|row| row.text.as_str()).collect();
-        let text = match rows[at].role.as_str() {
+        let text = match rows[at].role {
             // The arguments, not the output: a listing names many unrelated folders.
-            "tool" => match serde_json::from_str::<ToolCall>(&text) {
-                Ok(tool) => tool.input,
-                Err(_) => continue,
+            RowRole::Tool => match decode_tool(&text) {
+                Some(tool) => tool.input,
+                None => continue,
             },
-            "assistant" | "user" => text,
+            RowRole::Assistant | RowRole::User => text,
             _ => continue,
         };
         hints.extend(files::mentioned_paths(&text).into_iter().rev());

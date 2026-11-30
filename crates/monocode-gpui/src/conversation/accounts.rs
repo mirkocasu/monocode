@@ -1,5 +1,6 @@
 use super::*;
 use gpui::App;
+use monocode_core::transcript::Role as RowRole;
 use monocode_core::{
     accounts::Profile,
     usage::{self, Limit},
@@ -138,7 +139,7 @@ impl Conversation {
             .or_else(|| {
                 let rows = self.transcript.read(cx).source_rows();
                 let last = rows.last()?;
-                if !matches!(last.role.as_str(), "error" | "system") {
+                if !matches!(last.role, RowRole::Error | RowRole::System) {
                     return None;
                 }
                 let start = rows.iter().rposition(|row| row.first).unwrap_or(0);

@@ -260,6 +260,7 @@ fn draft_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::D
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+    use monocode_core::transcript::Role as RowRole;
 
     #[gpui::test]
     fn new_drafts_anchor_like_sent_prompts_and_keep_the_anchor_through_updates_and_resize(
@@ -281,9 +282,9 @@ mod tests {
                             if history {
                                 let mut transcript =
                                     monocode_core::transcript::Transcript::default();
-                                transcript.begin("user");
+                                transcript.begin(RowRole::User);
                                 transcript.append("An earlier question");
-                                transcript.begin("assistant");
+                                transcript.begin(RowRole::Assistant);
                                 transcript.append("An earlier answer");
                                 view.patch(0, transcript.rows, cx);
                             }

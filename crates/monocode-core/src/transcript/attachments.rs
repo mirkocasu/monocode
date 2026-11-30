@@ -1,9 +1,7 @@
 //! Attachment manifests travel beside prompt text. The desktop representation
 //! stays on the original user message and needs no database schema change.
-use super::{Row, Transcript};
+use super::{Role, Row, Transcript};
 use std::path::{Path, PathBuf};
-
-pub const ROLE: &str = "user-attachments";
 
 pub fn from_paths(paths: &[PathBuf]) -> serde_json::Value {
     serde_json::Value::Array(
@@ -23,7 +21,7 @@ pub fn from_paths(paths: &[PathBuf]) -> serde_json::Value {
 }
 
 pub fn paths(row: &Row) -> Result<Vec<PathBuf>, String> {
-    if row.role != ROLE {
+    if row.role != Role::Attachments {
         return Ok(Vec::new());
     }
     let files: Vec<serde_json::Value> =
@@ -75,7 +73,7 @@ impl Transcript {
                 }
             }
             self.rows.push(Row {
-                role: ROLE.into(),
+                role: Role::Attachments,
                 text: files.to_string(),
                 first: true,
                 sent_at: None,

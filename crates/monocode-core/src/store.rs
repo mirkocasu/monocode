@@ -17,7 +17,7 @@ mod edit;
 mod shared;
 mod side_threads;
 mod thread_files;
-use crate::transcript::{Row, Transcript};
+use crate::transcript::{Role, Row, Transcript};
 pub use edit::EditSnapshot;
 pub use monocode_import::native_model;
 pub use monocode_import::{monocode_database, ImportReport};
@@ -631,7 +631,7 @@ impl Store {
                 {
                     continue;
                 }
-                let flush = |current: Option<(usize, String, String)>,
+                let flush = |current: Option<(usize, Role, String)>,
                              hits: &mut Vec<crate::search::Hit>| {
                     if let Some((row, role, text)) = current {
                         if let Some(hit) =
@@ -641,14 +641,14 @@ impl Store {
                         }
                     }
                 };
-                let mut current: Option<(usize, String, String)> = None;
+                let mut current: Option<(usize, Role, String)> = None;
                 let mut rows = statement.query([summary.id]).map_err(|e| e.to_string())?;
                 while let Some(row) = rows.next().map_err(|e| e.to_string())? {
                     if cancel.load(Ordering::Acquire) {
                         return Ok((vec![], false));
                     }
                     let ix = row.get::<_, i64>(0).map_err(|e| e.to_string())?.max(0) as usize;
-                    let role: String = row.get(1).map_err(|e| e.to_string())?;
+                    let role: Role = row.get::<_, String>(1).map_err(|e| e.to_string())?.into();
                     let body: String = row.get(2).map_err(|e| e.to_string())?;
                     let first: bool = row.get(3).map_err(|e| e.to_string())?;
                     if first || current.is_none() {
@@ -733,7 +733,7 @@ impl Store {
         let rows = stmt
             .query_map([session], |r| {
                 Ok(Row {
-                    role: r.get(0)?,
+                    role: r.get::<_, String>(0)?.into(),
                     text: r.get(1)?,
                     first: r.get(2)?,
                     sent_at: r
@@ -796,7 +796,7 @@ impl Store {
                 stmt.execute(params![
                     session,
                     (start + offset) as i64,
-                    row.role,
+                    row.role.as_str(),
                     row.text,
                     row.first,
                     row.sent_at.and_then(|at| i64::try_from(at).ok())
@@ -1190,7 +1190,7 @@ mod tests {
                 session.id,
                 0,
                 &[crate::transcript::Row {
-                    role: "user".into(),
+                    role: Role::User,
                     text: "Keep my conversation".into(),
                     first: true,
                     sent_at: None,
@@ -1258,7 +1258,7 @@ mod tests {
             )
             .unwrap();
         let rows = vec![Row {
-            role: "user".into(),
+            role: Role::User,
             text: "Keep this conversation".into(),
             first: true,
             sent_at: None,
@@ -1397,12 +1397,12 @@ mod tests {
         let session = store.create("codex", "/project").unwrap();
         let sent_at = Some(1_700_000_000_000);
         let mut transcript = Transcript::default();
-        transcript.begin("user");
+        transcript.begin(Role::User);
         transcript.rows[0].sent_at = sent_at;
         transcript.append(&"A long queued prompt. ".repeat(300));
         assert!(transcript.rows.len() > 1);
         assert!(transcript.rows[1..].iter().all(|r| r.sent_at.is_none()));
-        let answer = transcript.begin("assistant");
+        let answer = transcript.begin(Role::Assistant);
         transcript.append("Starting");
         store.write_rows(session.id, 0, &transcript.rows).unwrap();
         let answer_time = transcript.rows[answer].sent_at;
@@ -1474,9 +1474,9 @@ mod tests {
         assert!(!s.has_messages);
         assert!(!store.sessions().unwrap()[0].has_messages);
         let mut t = Transcript::default();
-        t.begin("user");
+        t.begin(Role::User);
         t.append("hello");
-        t.begin("assistant");
+        t.begin(Role::Assistant);
         t.append("partial 🙂");
         store.write_rows(s.id, 0, &t.rows).unwrap();
         store.provider_id(s.id, "thread-1").unwrap();

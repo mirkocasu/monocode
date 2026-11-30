@@ -1,4 +1,5 @@
 use super::*;
+use monocode_core::transcript::Role as RowRole;
 use std::path::PathBuf;
 pub(crate) struct StartOrchestration(pub monocode_core::orchestration::Plan);
 pub(crate) struct StopOrchestration;
@@ -426,10 +427,13 @@ impl Conversation {
         }
         self.planning_orchestration = false;
         let rows = self.transcript.read(cx).source_rows();
-        let start = rows.iter().rposition(|row| row.role == "user").unwrap_or(0);
+        let start = rows
+            .iter()
+            .rposition(|row| row.role == RowRole::User)
+            .unwrap_or(0);
         let text: String = rows[start..]
             .iter()
-            .filter(|row| row.role == "assistant")
+            .filter(|row| row.role == RowRole::Assistant)
             .map(|row| row.text.as_str())
             .collect();
         match monocode_core::orchestration::parse(&text) {
@@ -450,7 +454,10 @@ impl Conversation {
     }
     pub(crate) fn external_outcome(&self, cx: &gpui::App) -> (bool, String) {
         let rows = self.transcript.read(cx).source_rows();
-        let start = rows.iter().rposition(|row| row.role == "user").unwrap_or(0);
+        let start = rows
+            .iter()
+            .rposition(|row| row.role == RowRole::User)
+            .unwrap_or(0);
         let text = monocode_core::response::prose(&rows[start..]);
         (
             self.status == "Ready",

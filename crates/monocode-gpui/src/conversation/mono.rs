@@ -1,6 +1,7 @@
 use super::*;
 use gpui::{App, EntityInputHandler};
 use monocode_core::mono::{Message, Mono};
+use monocode_core::transcript::Role as RowRole;
 use std::path::PathBuf;
 #[derive(Default)]
 pub(super) struct ChatState {
@@ -251,13 +252,13 @@ impl Conversation {
             .read(cx)
             .source_rows()
             .get(index)
-            .filter(|r| r.role == "mono-card")
+            .filter(|r| r.role == RowRole::MonoCard)
             .and_then(|r| serde_json::from_str::<serde_json::Value>(&r.text).ok());
         if current.as_ref().and_then(|v| v["id"].as_str()) != Some(id) {
             return Ok(());
         }
         let row = monocode_core::transcript::Row {
-            role: "mono-card".into(),
+            role: RowRole::MonoCard,
             text: value.to_string(),
             first: true,
             sent_at: self.transcript.read(cx).source_rows()[index].sent_at,
@@ -302,15 +303,17 @@ impl Conversation {
         if self.busy || self.stopping {
             return Err("Wait for the current turn before posting a report".into());
         }
+        let role = RowRole::from(role);
         let mut posted = monocode_core::transcript::Transcript::default();
-        if role == "assistant" {
+        if role == RowRole::Assistant {
             // A posted report is its own completed run. Its boundary keeps a
             // later report from hiding the previous notification's final reply.
-            posted.begin("mono-system");
+            posted.begin(RowRole::MonoSystem);
             posted.append("[Scheduled Mono report]");
         }
+        let card = role == RowRole::MonoCard;
         posted.begin(role);
-        if role == "mono-card" {
+        if card {
             // Card JSON is one metadata row, including large summaries.
             posted.rows[0].text = text;
         } else {
@@ -1294,9 +1297,9 @@ mod tests {
             let mut store = Store::open_monocode(Path::new(":memory:")).unwrap();
             let session = store.create("codex", "/project").unwrap();
             let mut history = Transcript::default();
-            history.begin("user");
+            history.begin(RowRole::User);
             history.append("Earlier question");
-            history.begin("assistant");
+            history.begin(RowRole::Assistant);
             history.append("Earlier reply");
             store.write_rows(session.id, 0, &history.rows).unwrap();
             let chat = cx.new(|cx| Conversation::new(session, Arc::new(Mutex::new(store)), cx));
@@ -1319,24 +1322,29 @@ mod tests {
 
                 let rows = chat.mono_rows(cx);
                 assert_eq!(&rows[..history.rows.len()], history.rows);
-                assert_eq!(rows[history.rows.len()].role, "mono-system");
+                assert_eq!(rows[history.rows.len()].role, RowRole::MonoSystem);
                 assert_eq!(
                     rows[history.rows.len()..card_index]
                         .iter()
-                        .filter(|row| row.role == "assistant")
+                        .filter(|row| row.role == RowRole::Assistant)
                         .map(|row| row.text.as_str())
                         .collect::<String>(),
                     report,
                 );
                 assert!(
                     rows.iter()
-                        .filter(|row| row.role == "assistant")
+                        .filter(|row| row.role == RowRole::Assistant)
                         .all(|row| {
                             row.text.len() <= monocode_core::transcript::ROW_BYTES
                                 && row.text.matches('\n').count() <= 12
                         })
                 );
-                assert_eq!(rows.iter().filter(|row| row.role == "mono-card").count(), 1);
+                assert_eq!(
+                    rows.iter()
+                        .filter(|row| row.role == RowRole::MonoCard)
+                        .count(),
+                    1
+                );
                 assert_eq!(
                     serde_json::from_str::<serde_json::Value>(&rows[card_index].text).unwrap(),
                     card,

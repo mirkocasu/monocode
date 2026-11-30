@@ -5,7 +5,7 @@ use crate::{
         tasks::{self, AgentRun, AgentStep, Panel, PanelKind, TaskList},
         ToolCall, ToolOutput, ToolState,
     },
-    transcript::{Row, Transcript},
+    transcript::{Role, Row, Transcript},
     util::json::as_text,
 };
 use serde_json::{json, Value};
@@ -239,7 +239,7 @@ fn project_content(block: &Value) -> Result<Vec<Row>, String> {
     }
     if block["nativeRemotePlan"] == true && block["role"] == "plan" {
         return Ok(vec![metadata_row(
-            "remote-plan",
+            Role::RemotePlan,
             &json!({
                 "id":block["id"],"text":block["text"],"streaming":block["streaming"].as_bool().unwrap_or(false),
                 "status":block["plan"]["status"].as_str().unwrap_or("ready")
@@ -260,7 +260,7 @@ fn project_content(block: &Value) -> Result<Vec<Row>, String> {
                 .as_str()
                 .map(str::to_owned),
         };
-        t.begin("interjection");
+        t.begin(Role::Interjection);
         t.append(&super::encode(&note)?);
     } else if role == "tool" || (role == "tasks" && panel(block).is_some()) {
         let mut call = tool(block);
@@ -268,8 +268,7 @@ fn project_content(block: &Value) -> Result<Vec<Row>, String> {
             call.name = "update_plan".into();
             call.input = block["taskList"].to_string();
         }
-        t.begin("tool");
-        t.rows[0].text = super::encode(&call)?;
+        t.begin_tool(&call);
     } else {
         if text.is_empty()
             && (!matches!(role, "user" | "assistant" | "reasoning")
@@ -278,11 +277,11 @@ fn project_content(block: &Value) -> Result<Vec<Row>, String> {
             return Ok(Vec::new());
         }
         t.begin(match role {
-            "user" if block["internal"] == true => "mono-system",
-            "user" | "assistant" | "reasoning" | "error" | "mono-card" | "visual" => role,
-            "system" if block["notice"] == "error" => "error",
-            "plan" | "tasks" => "assistant",
-            _ => "system",
+            "user" if block["internal"] == true => Role::MonoSystem,
+            "user" | "assistant" | "reasoning" | "error" | "mono-card" | "visual" => role.into(),
+            "system" if block["notice"] == "error" => Role::Error,
+            "plan" | "tasks" => Role::Assistant,
+            _ => Role::System,
         });
         t.append(text);
     }
@@ -293,9 +292,9 @@ fn project_content(block: &Value) -> Result<Vec<Row>, String> {
         .or(block["monoHabit"]["at"].as_u64());
     Ok(t.rows)
 }
-fn metadata_row(role: &str, value: &Value) -> Row {
+fn metadata_row(role: Role, value: &Value) -> Row {
     Row {
-        role: role.into(),
+        role,
         text: value.to_string(),
         first: true,
         sent_at: None,
@@ -312,16 +311,13 @@ fn project_block(block: &Value) -> Result<Vec<Row>, String> {
                 .as_array()
                 .is_some_and(|files| !files.is_empty()))
     {
-        rows.push(metadata_row(
-            crate::transcript::attachments::ROLE,
-            &block["attachments"],
-        ));
+        rows.push(metadata_row(Role::Attachments, &block["attachments"]));
     }
     for card in crate::mono::work::document_cards(block) {
-        rows.push(metadata_row("mono-document", &card));
+        rows.push(metadata_row(Role::MonoDocument, &card));
     }
     if let Some(id) = block["noteCard"]["id"].as_str() {
-        rows.push(metadata_row("mono-note", &json!({"id":format!("note:{id}"),"type":"document","documentId":id,"title":block["noteCard"]["title"],"kind":"document","note":true})));
+        rows.push(metadata_row(Role::MonoNote, &json!({"id":format!("note:{id}"),"type":"document","documentId":id,"title":block["noteCard"]["title"],"kind":"document","note":true})));
     }
     for launch in crate::mono::work::block_launches(std::slice::from_ref(block))
         .into_iter()
@@ -329,7 +325,7 @@ fn project_block(block: &Value) -> Result<Vec<Row>, String> {
     {
         let mut launch = launch;
         launch["sessionId"] = json!(crate::mono::work::session_handle(&launch["sessionId"]));
-        rows.push(metadata_row("mono-launch", &launch));
+        rows.push(metadata_row(Role::MonoLaunch, &launch));
     }
     if block["monoCard"].is_object() {
         let mut card = block["monoCard"].clone();
@@ -337,7 +333,7 @@ fn project_block(block: &Value) -> Result<Vec<Row>, String> {
         if card["type"] == "session" {
             card["sessionId"] = json!(crate::mono::work::session_handle(&card["sessionId"]));
         }
-        let mut row = metadata_row("mono-card", &card);
+        let mut row = metadata_row(Role::MonoCard, &card);
         row.sent_at = block["sentAt"].as_u64().or(block["startedAt"].as_u64());
         rows.push(row);
     }
@@ -354,7 +350,7 @@ fn update(old: Option<&Value>, rows: &[Row]) -> Result<Value, String> {
     let mut block = old
         .cloned()
         .unwrap_or_else(|| json!({"id":format!("gpui-{}",crate::util::ids::new_id())}));
-    let role = rows[0].role.as_str();
+    let role = &rows[0].role;
     let text = rows.iter().map(|r| r.text.as_str()).collect::<String>();
     // Reuse the complete original object for unchanged display rows. In
     // particular, bounded tool previews must not truncate the stored output.
@@ -363,7 +359,7 @@ fn update(old: Option<&Value>, rows: &[Row]) -> Result<Value, String> {
             return Ok(old.clone());
         }
     }
-    if role == "interjection" {
+    if *role == Role::Interjection {
         let note: crate::transcript::Interjection = super::parse(&text)?;
         block["role"] = json!("system");
         block["text"] = json!(note.text);
@@ -374,7 +370,7 @@ fn update(old: Option<&Value>, rows: &[Row]) -> Result<Value, String> {
         if old.is_none() {
             block["sentAt"] = json!(rows[0].sent_at);
         }
-    } else if role == "mono-card" {
+    } else if *role == Role::MonoCard {
         let mut card: Value = super::parse(&text)?;
         if old.is_none() && card["id"].is_string() {
             block["id"] = card["id"].clone();
@@ -389,7 +385,7 @@ fn update(old: Option<&Value>, rows: &[Row]) -> Result<Value, String> {
         block["role"] = json!("assistant");
         block["text"] = json!("");
         block["monoCard"] = card;
-    } else if role == "tool" {
+    } else if *role == Role::Tool {
         let call: ToolCall = super::parse(&text)?;
         let previous = old.map(tool);
         if let Some(Panel::Tasks(list)) = call.panel() {
@@ -527,14 +523,14 @@ fn update(old: Option<&Value>, rows: &[Row]) -> Result<Value, String> {
         // Plans and task lists keep their desktop role and associated metadata.
         if old.is_none() {
             block["role"] = json!(match role {
-                "mono-system" => "user",
-                "error" => "system",
-                _ => role,
+                Role::MonoSystem => "user",
+                Role::Error => "system",
+                _ => role.as_str(),
             });
-            if role == "error" {
+            if *role == Role::Error {
                 block["notice"] = json!("error");
             }
-            if role == "mono-system" {
+            if *role == Role::MonoSystem {
                 block["internal"] = json!(true);
             }
         }
@@ -591,7 +587,7 @@ pub(super) fn merge(blocks: &[Value], start: usize, delta: &[Row]) -> Result<Vec
             )?;
             let original = &displayed[local..end];
             if group != original {
-                if group[0].role == "mono-card" && value["monoCard"].is_object() {
+                if group[0].role == Role::MonoCard && value["monoCard"].is_object() {
                     let card: Value =
                         super::parse(&group.iter().map(|r| r.text.as_str()).collect::<String>())?;
                     let external = value["monoCard"]["sessionId"].clone();
@@ -603,11 +599,8 @@ pub(super) fn merge(blocks: &[Value], start: usize, delta: &[Row]) -> Result<Vec
                         object.remove("id");
                     }
                 } else if !matches!(
-                    group[0].role.as_str(),
-                    "mono-document"
-                        | "mono-note"
-                        | "mono-launch"
-                        | crate::transcript::attachments::ROLE
+                    group[0].role,
+                    Role::MonoDocument | Role::MonoNote | Role::MonoLaunch | Role::Attachments
                 ) {
                     value = update(Some(&value), group)?;
                 } else {
@@ -625,7 +618,7 @@ pub(super) fn merge(blocks: &[Value], start: usize, delta: &[Row]) -> Result<Vec
         if offset < original_len {
             return Err("Invalid transcript update".into());
         }
-        if rows[0].role == crate::transcript::attachments::ROLE {
+        if rows[0].role == Role::Attachments {
             let prompt = result
                 .last_mut()
                 .filter(|block| block["role"] == "user")
@@ -651,7 +644,7 @@ mod notice_tests {
     fn errors_use_desktop_notices_and_retain_their_identity_after_reload() {
         let source = json!({"id":"failure","role":"system","notice":"error","text":"Stopped","sentAt":123,"future":{"keep":true}});
         let mut rows = project(std::slice::from_ref(&source)).unwrap();
-        assert_eq!(rows[0].role, "error");
+        assert_eq!(rows[0].role, Role::Error);
         assert_eq!(
             merge(std::slice::from_ref(&source), 0, &rows).unwrap(),
             [source]
@@ -664,7 +657,7 @@ mod notice_tests {
         assert_eq!(project(&fresh).unwrap(), rows);
 
         let legacy = json!({"id":"legacy","role":"error","text":"Stopped"});
-        assert_eq!(project(&[legacy]).unwrap()[0].role, "error");
+        assert_eq!(project(&[legacy]).unwrap()[0].role, Role::Error);
     }
 }
 
@@ -682,7 +675,7 @@ mod panel_tests {
             ),
         };
         let mut transcript = Transcript::default();
-        transcript.begin("visual");
+        transcript.begin(Role::Visual);
         transcript.append(&serde_json::to_string(&document).unwrap());
         assert!(transcript.rows.len() > 1);
         let saved = merge(&[], 0, &transcript.rows).unwrap();
@@ -696,14 +689,14 @@ mod panel_tests {
         assert_eq!(loaded.source, document.source);
         assert_eq!(loaded.title, document.title);
         let start = transcript.rows.len();
-        transcript.begin("assistant");
+        transcript.begin(Role::Assistant);
         transcript.append("The interactive results are ready.");
         let saved = merge(&saved, start, &transcript.rows[start..]).unwrap();
         assert_eq!(project(&saved).unwrap(), transcript.rows);
     }
     fn row(call: &ToolCall) -> Row {
         Row {
-            role: "tool".into(),
+            role: Role::Tool,
             text: serde_json::to_string(call).unwrap(),
             first: true,
             sent_at: Some(123),
@@ -830,7 +823,7 @@ mod agent_tests {
             ..AgentStep::default()
         });
         let row = Row {
-            role: "tool".into(),
+            role: Role::Tool,
             text: serde_json::to_string(&call).unwrap(),
             first: true,
             sent_at: None,
@@ -889,7 +882,7 @@ mod card_tests {
         let source = json!({"id":"completion","role":"user","internal":true,"text":"Monitor finished","sentAt":123,"future":true});
         let rows = project(std::slice::from_ref(&source)).unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].role, "mono-system");
+        assert_eq!(rows[0].role, Role::MonoSystem);
         assert_eq!(rows[0].sent_at, Some(123));
         assert_eq!(
             merge(std::slice::from_ref(&source), 0, &rows).unwrap(),
@@ -903,7 +896,7 @@ mod card_tests {
     #[test]
     fn new_native_cards_keep_their_identity_and_reload_as_cards() {
         let mut row = metadata_row(
-            "mono-card",
+            Role::MonoCard,
             &json!({"id":"card-identity","type":"choices","options":["Yes","No"]}),
         );
         row.sent_at = Some(123);
@@ -988,7 +981,7 @@ mod tool_presentation_tests {
         );
         call.state = ToolState::Completed;
         let row = Row {
-            role: "tool".into(),
+            role: Role::Tool,
             text: serde_json::to_string(&call).unwrap(),
             first: true,
             sent_at: None,

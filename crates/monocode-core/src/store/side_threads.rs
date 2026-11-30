@@ -252,7 +252,7 @@ impl Store {
                         }
                     }
                     let mut text = Transcript::default();
-                    text.begin(role);
+                    text.begin(role.into());
                     text.append(message["text"].as_str().unwrap_or(""));
                     text.rows[0].sent_at = message["createdAt"].as_u64();
                     rows.extend(text.rows);

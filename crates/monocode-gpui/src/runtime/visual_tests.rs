@@ -1,4 +1,5 @@
 use super::*;
+use monocode_core::transcript::Role as RowRole;
 use std::{os::unix::fs::PermissionsExt, path::PathBuf};
 
 struct Fixture(PathBuf);
@@ -114,12 +115,12 @@ for line in sys.stdin:
         let update = receive
             .recv_blocking()
             .expect("Runtime closed before its final update");
-        if !update.finished && update.rows.iter().any(|row| row.role == "visual") {
+        if !update.finished && update.rows.iter().any(|row| row.role == RowRole::Visual) {
             let saved = locked(&store).unwrap().load(session).unwrap();
             let visual_rows = saved
                 .rows
                 .iter()
-                .filter(|row| row.role == "visual")
+                .filter(|row| row.role == RowRole::Visual)
                 .collect::<Vec<_>>();
             assert!(
                 visual_rows.len() >= 2,
@@ -169,7 +170,7 @@ for line in sys.stdin:
     let visual = saved
         .rows
         .iter()
-        .position(|row| row.role == "visual")
+        .position(|row| row.role == RowRole::Visual)
         .unwrap();
     let after = saved
         .rows

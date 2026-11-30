@@ -11,6 +11,7 @@ use chrono::{DateTime, Datelike, Duration as Days, Local, NaiveDate};
 use gpui::{Bounds, Div, FontWeight, Hsla, canvas, point, size};
 use monocode_core::contributions::{self, Contribution, Kind};
 use monocode_core::time::{now_ms, relative};
+use monocode_core::transcript::{Role as RowRole, message_text, tool_call};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
@@ -138,11 +139,10 @@ fn scan(store: &Database, session: i64) {
         (rows, summary.cwd, summary.updated_at)
     };
     // Git runs without the store lock.
-    let resolved: Vec<_> = rows
-        .iter()
-        .filter(|row| row.role == "tool")
-        .filter(|row| MENTIONS.iter().any(|w| row.text.contains(w)))
-        .filter_map(|row| serde_json::from_str::<monocode_core::tool::ToolCall>(&row.text).ok())
+    let resolved: Vec<_> = (0..rows.len())
+        .filter(|&at| rows[at].role == RowRole::Tool && rows[at].first)
+        .filter(|&at| MENTIONS.iter().any(|w| message_text(&rows, at).contains(w)))
+        .filter_map(|at| tool_call(&rows, at))
         .flat_map(|tool| contributions::found(&tool))
         .map(|found| {
             let item = contributions::resolve(&found, session, std::path::Path::new(&cwd), at);

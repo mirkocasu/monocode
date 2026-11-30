@@ -1768,6 +1768,7 @@ impl Monos {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+    use monocode_core::transcript::Role as RowRole;
 
     #[test]
     fn heartbeat_seeds_waits_for_quiet_then_raises_a_left_session_once() {
@@ -1787,9 +1788,9 @@ mod tests {
             let left = db.create("codex", &project).unwrap();
             db.title(left.id, "Hermes effort").unwrap();
             let mut t = monocode_core::transcript::Transcript::default();
-            t.begin("user");
+            t.begin(RowRole::User);
             t.append("lets do option B");
-            t.begin("assistant");
+            t.begin(RowRole::Assistant);
             t.append("Plan ready. Want me to start?");
             db.write_rows(left.id, 0, &t.rows).unwrap();
             (chat.id, left.id)

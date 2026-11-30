@@ -1,6 +1,6 @@
 //! Response actions use the same prose and recap rules as transcriptActivity.ts,
 //! secondOpinion.ts and handoff.ts. Tool chrome and private reasoning aren't copied.
-use crate::{tool::ToolCall, transcript::Row};
+use crate::transcript::{tool_calls, Role, Row};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,7 +56,7 @@ pub fn prose(rows: &[Row]) -> String {
     let mut messages: Vec<String> = Vec::new();
     let mut previous = false;
     for row in rows {
-        if row.role == "assistant" {
+        if row.role == Role::Assistant {
             if !previous || row.first {
                 messages.push(String::new());
             }
@@ -77,13 +77,13 @@ pub fn prose(rows: &[Row]) -> String {
 pub fn final_prose(rows: &[Row]) -> String {
     let start = rows
         .iter()
-        .rposition(|row| row.first && row.role == "assistant")
+        .rposition(|row| row.first && row.role == Role::Assistant)
         .unwrap_or(rows.len());
     prose(&rows[start..])
 }
 pub fn request(rows: &[Row]) -> String {
     rows.iter()
-        .take_while(|r| r.role == "user")
+        .take_while(|r| r.role == Role::User)
         .map(|r| r.text.as_str())
         .collect::<String>()
         .trim()
@@ -91,12 +91,10 @@ pub fn request(rows: &[Row]) -> String {
 }
 pub fn edited_files(rows: &[Row]) -> Vec<String> {
     let mut files = Vec::new();
-    for row in rows.iter().filter(|r| r.role == "tool") {
-        if let Ok(tool) = serde_json::from_str::<ToolCall>(&row.text) {
-            let (action, path) = tool.summary();
-            if action.is_edit() && !path.is_empty() && !files.contains(&path) {
-                files.push(path);
-            }
+    for (_, tool) in tool_calls(rows) {
+        let (action, path) = tool.summary();
+        if action.is_edit() && !path.is_empty() && !files.contains(&path) {
+            files.push(path);
         }
     }
     files.truncate(40);
@@ -120,7 +118,7 @@ pub fn handoff(rows: &[Row]) -> String {
     let mut users = Vec::new();
     let mut user = String::new();
     for row in rows {
-        if row.role == "user" {
+        if row.role == Role::User {
             if row.first && !user.is_empty() {
                 users.push(std::mem::take(&mut user));
             }
@@ -132,7 +130,7 @@ pub fn handoff(rows: &[Row]) -> String {
     }
     let last = rows
         .iter()
-        .rposition(|r| r.role == "assistant" && r.first)
+        .rposition(|r| r.role == Role::Assistant && r.first)
         .unwrap_or(rows.len());
     let report = prose(&rows[last..]);
     let files = edited_files(rows);
@@ -242,68 +240,84 @@ mod tests {
     #[test]
     fn final_prose_keeps_the_whole_last_message_without_opening_commentary() {
         let mut transcript = crate::transcript::Transcript::default();
-        transcript.begin("mono-system");
+        transcript.begin(Role::MonoSystem);
         transcript.append("Run the scheduled check");
         assert_eq!(final_prose(&transcript.rows), "");
-        transcript.begin("assistant");
+        transcript.begin(Role::Assistant);
         transcript.append("I'll check for updates.");
-        transcript.begin("tool");
+        transcript.begin(Role::Tool);
         transcript.append("{}");
         let report = format!("**Results**\r\n\r\n{}", "A useful finding.\n".repeat(200));
-        transcript.begin("assistant");
+        transcript.begin(Role::Assistant);
         transcript.append(&report);
-        transcript.begin("mono-document");
+        transcript.begin(Role::MonoDocument);
         transcript.append("{}");
         assert_eq!(
             final_prose(&transcript.rows),
             report.replace("\r\n", "\n").trim()
         );
 
-        transcript.begin("assistant");
+        transcript.begin(Role::Assistant);
         transcript.append("`NOTHING_TO_REPORT`");
         assert!(
             crate::mono::habits::report(&final_prose(&transcript.rows)).is_none(),
             "a quiet final message must not post the opening commentary"
         );
-        transcript.begin("assistant");
+        transcript.begin(Role::Assistant);
         assert_eq!(final_prose(&transcript.rows), "");
+    }
+
+    #[test]
+    fn edits_saved_across_rows_are_listed() {
+        let mut edit = crate::tool::ToolCall::new("edit", "Edit");
+        edit.input = serde_json::json!({
+            "file_path": "/repo/src/lib.rs",
+            "old_string": "a\n".repeat(2000),
+            "new_string": "b",
+        })
+        .to_string();
+        let mut transcript = crate::transcript::Transcript::default();
+        transcript.begin(Role::Tool);
+        transcript.append(&serde_json::to_string(&edit).unwrap());
+        assert!(transcript.rows.len() > 1);
+        assert_eq!(edited_files(&transcript.rows), ["/repo/src/lib.rs"]);
     }
 
     #[test]
     fn copied_prose_and_transfer_recaps_keep_message_boundaries() {
         let rows = vec![
             Row {
-                role: "user".into(),
+                role: Role::User,
                 text: "Check the footer".into(),
                 first: true,
                 sent_at: None,
             },
             Row {
-                role: "assistant".into(),
+                role: Role::Assistant,
                 text: "I’ll inspect ".into(),
                 first: true,
                 sent_at: None,
             },
             Row {
-                role: "assistant".into(),
+                role: Role::Assistant,
                 text: "the footer.".into(),
                 first: false,
                 sent_at: None,
             },
             Row {
-                role: "reasoning".into(),
+                role: Role::Reasoning,
                 text: "Private reasoning".into(),
                 first: true,
                 sent_at: None,
             },
             Row {
-                role: "tool".into(),
+                role: Role::Tool,
                 text: "Tool output".into(),
                 first: true,
                 sent_at: None,
             },
             Row {
-                role: "assistant".into(),
+                role: Role::Assistant,
                 text: "**The footer is ready.**\n\n```rust\nlet ready = true;\n```".into(),
                 first: true,
                 sent_at: None,

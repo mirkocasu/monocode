@@ -167,6 +167,7 @@ impl crate::store::Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcript::Role;
     use crate::{store::Store, transcript::Transcript};
     #[test]
     fn prepared_context_is_durable_without_changing_the_visible_message() {
@@ -229,7 +230,7 @@ mod tests {
         store.save_follow_ups(session.id, &state).unwrap();
         assert_eq!(store.follow_ups(session.id).unwrap().messages.len(), 1);
         let mut transcript = Transcript::default();
-        transcript.begin("user");
+        transcript.begin(Role::User);
         transcript.append("delivered");
         store
             .write_rows_with_message(session.id, 0, &transcript.rows, Some("first"))

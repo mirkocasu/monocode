@@ -2,6 +2,7 @@
 use super::*;
 use monocode_core::provider::{self, Event, Request};
 use monocode_core::tool::{ToolCall, ToolState};
+use monocode_core::transcript::Role as RowRole;
 use monocode_core::transcript::Row;
 
 impl Conversation {
@@ -146,7 +147,7 @@ impl Conversation {
             "contextCompaction",
         );
         let mut compact_row = Row {
-            role: "tool".into(),
+            role: RowRole::Tool,
             text: serde_json::to_string(&compact_tool).unwrap(),
             first: true,
             sent_at: Some(monocode_core::time::now_ms()),

@@ -177,6 +177,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcript::Role;
 
     fn item(session: i64, kind: Kind, reference: &str, at: u64) -> Contribution {
         Contribution {
@@ -205,13 +206,13 @@ mod tests {
                     0,
                     &[
                         crate::transcript::Row {
-                            role: "user".into(),
+                            role: Role::User,
                             text: "Commit it".into(),
                             first: true,
                             sent_at: None,
                         },
                         crate::transcript::Row {
-                            role: "tool".into(),
+                            role: Role::Tool,
                             text: serde_json::to_string(&tool).unwrap(),
                             first: true,
                             sent_at: None,

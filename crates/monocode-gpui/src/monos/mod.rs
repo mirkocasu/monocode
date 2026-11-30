@@ -35,6 +35,7 @@ use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, Focusable, MouseButton, Role, SharedString,
     Subscription, WeakEntity, Window, div, prelude::*, px, rgb,
 };
+use monocode_core::transcript::Role as RowRole;
 use monocode_core::{
     agent::{AccessMode, Settings},
     mono::{
@@ -1305,7 +1306,7 @@ impl Monos {
                             .iter()
                             .skip(mono.seen_rows)
                             .filter(|r| {
-                                r.role == "assistant" && r.first && !r.text.trim().is_empty()
+                                r.role == RowRole::Assistant && r.first && !r.text.trim().is_empty()
                             })
                             .count()
                     })

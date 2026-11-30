@@ -4,6 +4,7 @@ use super::TranscriptView;
 use crate::popover::{Align, Anchor, AnchorSlot, Side, popover};
 use crate::theme::*;
 use gpui::{Context, ListOffset, Role, Task, Window, div, prelude::*, px};
+use monocode_core::transcript::Role as RowRole;
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
@@ -68,7 +69,7 @@ impl Outline {
         self.prompts.retain(|&ix| ix < start);
         let from = self.prompts.last().map_or(0, |&ix| ix + 1).max(start);
         self.prompts.extend(
-            (from..source.len()).filter(|&ix| source[ix].first && source[ix].role == "user"),
+            (from..source.len()).filter(|&ix| source[ix].first && source[ix].role == RowRole::User),
         );
     }
 }
@@ -354,10 +355,10 @@ impl TranscriptView {
             if !row.first {
                 continue;
             }
-            if row.role == "user" {
+            if row.role == RowRole::User {
                 break;
             }
-            if row.role != "assistant" {
+            if row.role != RowRole::Assistant {
                 continue;
             }
             reply = preview_lines(&self.message_text(ix), 2);

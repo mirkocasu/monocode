@@ -1,6 +1,7 @@
 //! Two-phase edit: capture a revision, then trim only after provider confirmation.
 use super::*;
 use crate::provider::Kind;
+use crate::transcript::Role;
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -42,7 +43,7 @@ pub(super) fn codex_turn_start(
         .enumerate()
         .take(response)
         .rev()
-        .find(|(_, row)| row.role == "user" && row.first)
+        .find(|(_, row)| row.role == Role::User && row.first)
         .map(|(row, _)| row)
 }
 
@@ -108,7 +109,7 @@ impl Store {
         self.edit_queue_empty(id)?;
         let latest = rows
             .iter()
-            .rposition(|r| r.role == "user" && r.first)
+            .rposition(|r| r.role == Role::User && r.first)
             .ok_or("No user message to edit")?;
         let end = (latest + 1..rows.len())
             .find(|&i| rows[i].first)
@@ -125,7 +126,7 @@ impl Store {
                 .or_else(|| {
                     (rows
                         .iter()
-                        .filter(|row| row.role == "user" && row.first)
+                        .filter(|row| row.role == Role::User && row.first)
                         .count()
                         == 1)
                         .then_some(latest)
@@ -260,7 +261,7 @@ mod tests {
             ("user", "Edit me"),
             ("assistant", "Replaced"),
         ] {
-            transcript.begin(role);
+            transcript.begin(role.into());
             transcript.append(text);
         }
         store.write_rows(session.id, 0, &transcript.rows).unwrap();
@@ -318,9 +319,9 @@ mod tests {
     fn codex_steered_messages_recall_only_latest_prompt_but_replace_the_complete_provider_turn() {
         let (mut store, id, mut rows) = fixture();
         let mut transcript = Transcript { rows };
-        transcript.begin("user");
+        transcript.begin(Role::User);
         transcript.append("Latest steer");
-        transcript.begin("assistant");
+        transcript.begin(Role::Assistant);
         transcript.append("After steer");
         rows = transcript.rows;
         store.write_rows(id, 4, &rows[4..]).unwrap();
@@ -375,7 +376,7 @@ mod tests {
         let session = store.create("pi", "/project").unwrap();
         store.provider_id(session.id, "session").unwrap();
         let mut transcript = Transcript::default();
-        transcript.begin("user");
+        transcript.begin(Role::User);
         transcript.append("Prompt");
         store.write_rows(session.id, 0, &transcript.rows).unwrap();
         let edit = store
