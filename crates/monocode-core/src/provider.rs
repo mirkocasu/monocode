@@ -98,6 +98,9 @@ pub enum Event {
     BeginAssistant,
     Text(String),
     Reasoning(String),
+    /// A call's whole current state. A later snapshot with the same id
+    /// supersedes earlier ones, so consumers keep the latest per id and a
+    /// batch carries only the latest.
     Tool(ToolCall),
     Status(String),
     /// What the turn still waits on after the provider yielded; empty clears it.
@@ -125,6 +128,23 @@ pub struct BackgroundTask {
     pub command: Option<String>,
     /// Unix milliseconds.
     pub started_at: u64,
+}
+
+/// Add `event` to the batch. A tool snapshot replaces a queued snapshot of the
+/// same call where that one stands, so the call keeps its place in the batch.
+fn queue(pending: &mut Vec<Event>, event: Event) {
+    let Event::Tool(tool) = event else {
+        pending.push(event);
+        return;
+    };
+    let queued = pending.iter_mut().rev().find_map(|queued| match queued {
+        Event::Tool(old) if old.id == tool.id => Some(old),
+        _ => None,
+    });
+    match queued {
+        Some(old) => *old = tool,
+        None => pending.push(Event::Tool(tool)),
+    }
 }
 
 fn codex_error(error: &Value, fallback: &str) -> String {
@@ -1790,7 +1810,7 @@ fn run_operation(
                         if let Event::SessionId(id) = &event {
                             protocol.request.provider_id = Some(id.clone());
                         }
-                        pending.push(event);
+                        queue(&mut pending, event);
                     }
                 }
                 Ok(Err(error)) => return Err(error),
@@ -2143,6 +2163,46 @@ mod tests {
         assert_eq!(row["params"]["effort"], "high");
         assert_eq!(row["params"]["sandboxPolicy"]["type"], "workspaceWrite");
         assert_eq!(row["params"]["approvalsReviewer"], "user");
+    }
+    #[test]
+    fn a_batch_carries_only_the_latest_snapshot_of_each_call() {
+        let mut p = protocol(Kind::Codex);
+        let mut out = Vec::new();
+        let item = |id: &str, status: &str| json!({"id":id,"type":"commandExecution","command":format!("run {id}"),"status":status});
+        let lines: String = (0..200).map(|i| format!("line {i}\n")).collect();
+        let mut frames =
+            vec![json!({"method":"item/started","params":{"item":item("cmd-1", "inProgress")}})];
+        frames.extend((0..200).map(|i| {
+            json!({"method":"item/commandExecution/outputDelta","params":{"itemId":"cmd-1","delta":format!("line {i}\n")}})
+        }));
+        frames.push(json!({"method":"item/started","params":{"item":item("cmd-2", "inProgress")}}));
+        let mut done = item("cmd-1", "completed");
+        done["aggregatedOutput"] = json!(lines);
+        frames.push(json!({"method":"item/completed","params":{"item":done}}));
+
+        let mut pending = vec![Event::BeginAssistant];
+        let mut snapshots = 0;
+        for frame in frames {
+            for event in p.frame(frame, &mut out).unwrap() {
+                snapshots += usize::from(matches!(event, Event::Tool(_)));
+                queue(&mut pending, event);
+            }
+        }
+        assert!(snapshots > 200, "{snapshots}");
+        assert_eq!(pending.len(), 3);
+        assert_eq!(pending[0], Event::BeginAssistant);
+        let (Event::Tool(first), Event::Tool(second)) = (&pending[1], &pending[2]) else {
+            panic!("{pending:?}")
+        };
+        assert_eq!(
+            (first.id.as_str(), &first.state),
+            ("cmd-1", &ToolState::Completed)
+        );
+        assert_eq!(first.output, lines.as_str());
+        assert_eq!(
+            (second.id.as_str(), &second.state),
+            ("cmd-2", &ToolState::Running)
+        );
     }
     #[test]
     fn codex_tool_deltas_settle_to_one_completed_snapshot() {
