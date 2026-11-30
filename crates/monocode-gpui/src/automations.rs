@@ -331,7 +331,7 @@ impl Automations {
             .and_then(|p| p.project_providers.get(&self.cwd))
             .and_then(|p| p.provider.as_deref())
             .or_else(|| preferences.and_then(|p| p.default_provider.as_deref()))
-            .map(Kind::from_id)
+            .and_then(Kind::parse)
             .unwrap_or(Kind::Codex);
         let model = preferences
             .and_then(|p| p.project_providers.get(&self.cwd))

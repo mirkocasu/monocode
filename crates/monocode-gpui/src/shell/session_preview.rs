@@ -12,10 +12,8 @@ pub(super) fn render(
     data: Option<&SessionPreviewData>,
     done: bool,
 ) -> AnyElement {
-    let model = data
-        .and_then(|data| data.model.as_deref())
-        .and_then(|model| monocode_core::store::native_model(model, &summary.provider));
-    let name = cached_model_name(Kind::from_id(&summary.provider), model.as_deref());
+    let model = data.and_then(|data| data.model.as_deref());
+    let name = cached_model_name(Kind::from_id(&summary.provider), model);
     let worktree = data.and_then(|data| data.worktree_cwd.as_deref());
     let cwd = worktree.unwrap_or(&summary.cwd);
     let directory = std::env::var_os("HOME")

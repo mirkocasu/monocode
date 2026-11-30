@@ -30,13 +30,12 @@ fn index(kind: Kind) -> usize {
     match kind {
         Kind::Codex => 0,
         Kind::Claude => 1,
-        _ => {
-            2 + Kind::ALL
-                .iter()
-                .filter(|k| !matches!(k, Kind::Codex | Kind::Claude))
-                .position(|k| *k == kind)
-                .unwrap()
-        }
+        // A provider this build does not know takes the slot after the known ones.
+        _ => Kind::ALL
+            .iter()
+            .filter(|k| !matches!(k, Kind::Codex | Kind::Claude))
+            .position(|k| *k == kind)
+            .map_or(Kind::ALL.len(), |at| 2 + at),
     }
 }
 
@@ -50,7 +49,7 @@ pub(crate) struct UsageFooter {
     confirm_reset: Option<String>,
     _accounts_observation: Option<gpui::Subscription>,
     _account_events: Option<gpui::Subscription>,
-    cache: [CachedUsage; Kind::ALL.len()],
+    cache: [CachedUsage; Kind::ALL.len() + 1],
     anchor: AnchorSlot,
     trigger: FocusHandle,
     refresh_focus: FocusHandle,
@@ -973,6 +972,16 @@ impl Render for UsageFooter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_provider_and_an_unknown_one_has_its_own_usage_slot() {
+        let slots: std::collections::HashSet<_> = Kind::ALL
+            .into_iter()
+            .chain([Kind::Unknown])
+            .map(index)
+            .collect();
+        assert_eq!(slots.len(), Kind::ALL.len() + 1);
+        assert!(slots.iter().all(|slot| *slot <= Kind::ALL.len()));
+    }
     #[gpui::test]
     fn details_open_with_keyboard_escape_restores_focus_and_provider_caches_stay_separate(
         cx: &mut gpui::TestAppContext,

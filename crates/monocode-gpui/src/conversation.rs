@@ -2124,15 +2124,9 @@ impl Conversation {
             .effort
             .as_deref()
             .or_else(|| {
-                [
-                    "effort",
-                    "reasoning",
-                    "reasoningEffort",
-                    "reasoning_effort",
-                    "variant",
-                ]
-                .into_iter()
-                .find_map(|key| self.settings.model_settings.get(key).map(String::as_str))
+                monocode_core::agent::control::EFFORT_KEYS
+                    .into_iter()
+                    .find_map(|key| self.settings.model_settings.get(key).map(String::as_str))
             })
             .or_else(|| self.model_info().and_then(|m| m.default_effort.as_deref()))
             .or_else(|| {

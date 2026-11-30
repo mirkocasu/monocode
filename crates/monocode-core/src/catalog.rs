@@ -1,11 +1,14 @@
 //! The same live model catalogs the React model picker queries. No inference.
 mod claude;
 pub(crate) mod devin;
+mod model_id;
 use crate::{
+    agent::control,
     process,
-    provider::{self, Kind},
+    provider::{self, Kind, Wire},
     util::run::{Failure, Keep, Run},
 };
+pub use model_id::{desktop_model, native_model};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -138,20 +141,22 @@ fn remote_catalog_response(value: &Value, providers: Vec<Kind>) -> Result<Remote
                             .collect();
                         let current = setting["value"].as_str().unwrap_or("");
                         match id {
-                            "effort" | "reasoningEffort" => {
+                            id if control::is_host_effort(id) => {
                                 model.efforts =
                                     choices.iter().map(|(value, _)| value.clone()).collect();
                                 model.default_effort =
                                     (!current.is_empty()).then(|| current.into());
                             }
-                            "serviceTier" => {
+                            control::SERVICE_TIER => {
                                 model.tiers = choices
                                     .into_iter()
-                                    .filter(|(value, _)| value != "default")
+                                    .filter(|(value, _)| value != control::DEFAULT_TIER)
                                     .collect()
                             }
-                            "fast" => model.fast = true,
-                            "thinking" if setting["kind"] == "toggle" => model.thinking = true,
+                            control::FAST => model.fast = true,
+                            control::THINKING if setting["kind"] == "toggle" => {
+                                model.thinking = true
+                            }
                             _ if !choices.is_empty() => model.controls.push(ModelControl {
                                 id: id.into(),
                                 name: setting["label"].as_str().unwrap_or(id).into(),
@@ -248,6 +253,43 @@ pub fn cached_name(kind: Kind, id: &str) -> Option<String> {
         .filter(|(k, ..)| *k == kind)
         .find_map(|(_, _, rows, _)| rows.iter().find(|m| m.id == id).map(|m| m.name.clone()))
 }
+/// A model's name for display, without querying: a cached catalog's name,
+/// then the desktop's built-in label, then the id itself.
+pub fn display_name(kind: Kind, id: &str) -> String {
+    cached_name(kind, id)
+        .or_else(|| desktop_model_name(id).map(str::to_owned))
+        .unwrap_or_else(|| id.into())
+}
+/// The React model picker's built-in labels, for ids no cached catalog lists.
+fn desktop_model_name(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "claude:sonnet-5" | "claude-sonnet-5" => "Claude Sonnet 5",
+        "claude:opus-5" | "claude-opus-5" => "Claude Opus 5",
+        "claude:opus-5-5" | "claude-opus-5-5" => "Claude Opus 5.5",
+        "claude:fable-5" | "claude-fable-5" => "Claude Fable 5",
+        "claude:opus-4.6" | "claude-opus-4-6" => "Opus 4.6",
+        "claude:sonnet-4.6" | "cursor:claude-sonnet-4-6" | "claude-sonnet-4-6" => "Sonnet 4.6",
+        "claude:haiku-4.5" | "claude-haiku-4-5" => "Haiku 4.5",
+        "claude:opus-4.5" | "claude-opus-4-5" => "Opus 4.5",
+        "cursor:composer-2.5" | "composer-2.5" => "Composer 2.5",
+        "cursor:gpt-5.4" | "opencode:gpt-5.4" | "gpt-5.4" => "GPT-5.4",
+        "cursor:grok-4.6" => "Cursor Grok 4.6",
+        "grok:grok-4.6" | "grok-4.6" => "Grok 4.6",
+        "grok:grok-4.5" | "opencode:grok-4.5" | "grok-4.5" => "Grok 4.5",
+        "opencode:glm-5" => "GLM 5",
+        "opencode:minimax-m2.5" => "MiniMax M2.5",
+        "opencode:kimi-k2.5" => "Kimi K2.5",
+        "opencode:deepseek-v4-flash" => "DeepSeek V4 Flash",
+        "opencode:qwen-3.5" => "Qwen 3.5",
+        "opencode:claude-sonnet-4.6" => "Claude Sonnet 4.6",
+        "pi:default" | "omp:default" => "Default",
+        "fx:zai/glm-5.2-fast" | "zai/glm-5.2-fast" => "GLM 5.2 Fast",
+        "hermes:default" => "Configured model",
+        "antigravity:gemini-3.8-flash-high" | "gemini-3.8-flash-high" => "Gemini 3.8 Flash (High)",
+        "devin:adaptive" | "adaptive" => "Adaptive",
+        _ => return None,
+    })
+}
 /// Account-scoped catalog for immediate display while a refresh runs.
 pub fn cached_models_for(kind: Kind, account: &crate::accounts::Profile) -> Option<Vec<Model>> {
     cache()
@@ -278,12 +320,13 @@ pub fn models_for_blocking(
         .copied()
         .unwrap_or(0);
     drop(guard);
-    let value = if kind == Kind::Fx {
-        cli_json(kind, &["models", "--json"])?
-    } else if kind.is_acp() || kind.is_pi() {
-        provider::catalog_for(kind, account.clone())?
-    } else {
-        query_provider(kind, "model/list", json!({"limit":100}), account)?
+    let value = match kind.wire() {
+        Wire::None => return Err(kind.unavailable_hint()),
+        _ if kind == Kind::Fx => cli_json(kind, &["models", "--json"])?,
+        Wire::Acp | Wire::OpenCode | Wire::Pi => provider::catalog_for(kind, account.clone())?,
+        Wire::Codex | Wire::Claude => {
+            query_provider(kind, "model/list", json!({"limit":100}), account)?
+        }
     };
     let rows = if kind == Kind::Codex {
         &value["result"]["data"]
@@ -294,7 +337,7 @@ pub fn models_for_blocking(
         fx_models(&value)
     } else if kind == Kind::Devin {
         devin::catalog_models(&value)
-    } else if kind.is_acp() {
+    } else if matches!(kind.wire(), Wire::Acp | Wire::OpenCode) {
         acp_models(&value)
     } else if kind.is_pi() {
         pi_models(kind, &value)
@@ -420,6 +463,15 @@ fn leaves<'a>(values: &'a Value, out: &mut Vec<&'a Value>) {
         }
     }
 }
+/// Whether an ACP session config option selects the effort. Agents name it
+/// differently, and some only mark it by category; the on/off `thinking`
+/// switch shares that category without being an effort.
+pub(crate) fn acp_effort_option(id: &str, option: &Value) -> bool {
+    matches!(
+        id,
+        "effort" | "reasoning" | "reasoning_effort" | "thought_level" | "thinking_level"
+    ) || (option["category"] == "thought_level" && id != "thinking")
+}
 fn acp_models(value: &Value) -> Vec<Model> {
     let configs: Vec<_> = value["configOptions"]
         .as_array()
@@ -444,21 +496,10 @@ fn acp_models(value: &Value) -> Vec<Model> {
     if rows.is_empty() {
         leaves(&value["availableModels"], &mut rows);
     }
-    let effort = configs.iter().find(|o| {
-        o["id"] != "thinking"
-            && o["type"] != "boolean"
-            && (o["category"] == "thought_level"
-                || matches!(
-                    o["id"].as_str(),
-                    Some(
-                        "thought_level"
-                            | "effort"
-                            | "reasoning"
-                            | "reasoning_effort"
-                            | "thinking_level"
-                    )
-                ))
-    });
+    let is_effort = |o: &&&Value| {
+        o["type"] != "boolean" && acp_effort_option(o["id"].as_str().unwrap_or(""), o)
+    };
+    let effort = configs.iter().find(is_effort);
     let mut choices = Vec::new();
     if let Some(effort) = effort {
         leaves(&effort["options"], &mut choices);
@@ -494,15 +535,7 @@ fn acp_models(value: &Value) -> Vec<Model> {
                 .into_iter()
                 .flatten()
                 .collect();
-            let row_effort = row_config.iter().find(|o| {
-                o["id"] != "thinking"
-                    && o["type"] != "boolean"
-                    && (o["category"] == "thought_level"
-                        || matches!(
-                            o["id"].as_str(),
-                            Some("reasoning" | "effort" | "reasoning_effort")
-                        ))
-            });
+            let row_effort = row_config.iter().find(is_effort);
             let mut row_choices = Vec::new();
             if let Some(option) = row_effort {
                 leaves(&option["options"], &mut row_choices);
@@ -536,19 +569,9 @@ fn acp_models(value: &Value) -> Vec<Model> {
                 .iter()
                 .filter_map(|option| {
                     let id = option["id"].as_str()?;
-                    if matches!(
-                        id,
-                        "model"
-                            | "provider"
-                            | "mode"
-                            | "fast"
-                            | "effort"
-                            | "reasoning"
-                            | "reasoning_effort"
-                            | "thought_level"
-                            | "thinking_level"
-                    ) || matches!(option["category"].as_str(), Some("model" | "mode"))
-                        || (option["category"] == "thought_level" && id != "thinking")
+                    if matches!(id, "model" | "provider" | "mode" | "fast")
+                        || matches!(option["category"].as_str(), Some("model" | "mode"))
+                        || acp_effort_option(id, option)
                     {
                         return None;
                     }
@@ -927,6 +950,32 @@ mod tests {
         );
         assert_eq!(rows.len(), 1);
         assert!(rows[0].default);
+    }
+    #[test]
+    fn acp_row_effort_options_are_found_under_every_effort_id() {
+        for id in [
+            "effort",
+            "reasoning",
+            "reasoning_effort",
+            "thought_level",
+            "thinking_level",
+        ] {
+            let rows = acp_models(&json!({"models":[{"value":"m","name":"M","configOptions":[
+                {"id":id,"currentValue":"high","options":[{"value":"low"},{"value":"high"}]},
+                {"id":"context","currentValue":"1m","options":[{"value":"1m"}]}
+            ]}]}));
+            assert_eq!(rows[0].efforts, ["low", "high"], "{id}");
+            assert_eq!(rows[0].default_effort.as_deref(), Some("high"), "{id}");
+            assert_eq!(rows[0].controls.len(), 1, "{id} must not also be a control");
+            assert_eq!(rows[0].controls[0].id, "context");
+        }
+    }
+    #[test]
+    fn an_unknown_provider_has_no_catalog_and_names_models_by_id() {
+        let error = models_blocking(Kind::Unknown).unwrap_err();
+        assert!(error.contains("does not know"), "{error}");
+        assert_eq!(display_name(Kind::Unknown, "some-model"), "some-model");
+        assert_eq!(display_name(Kind::Claude, "claude:opus-4.6"), "Opus 4.6");
     }
     #[test]
     fn pi_catalog_keeps_the_upstream_provider_in_model_ids() {

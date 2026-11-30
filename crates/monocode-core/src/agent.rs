@@ -1,6 +1,5 @@
 //! Composer settings and approval decisions shared by the native view and transports.
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -13,6 +12,13 @@ pub enum AccessMode {
     FullAccess,
 }
 impl AccessMode {
+    pub const ALL: [Self; 5] = [
+        Self::ReadOnly,
+        Self::Supervised,
+        Self::AutoAcceptEdits,
+        Self::Auto,
+        Self::FullAccess,
+    ];
     pub fn id(self) -> &'static str {
         match self {
             Self::ReadOnly => "read-only",
@@ -31,58 +37,107 @@ impl AccessMode {
             Self::FullAccess => "Full access",
         }
     }
+    /// What `models.list` tells an agent about the mode.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "Inspect without changing files",
+            Self::Supervised => "Ask before changes requiring approval",
+            Self::AutoAcceptEdits => "Allow file edits with approval for other actions",
+            Self::Auto => "Review approvals automatically",
+            Self::FullAccess => "Allow actions with full access",
+        }
+    }
+    pub fn parse(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.id() == id)
+    }
+    /// Stored modes this build does not know fall back to asking first.
     pub fn from_id(id: &str) -> Self {
-        match id {
-            "read-only" => Self::ReadOnly,
-            "auto-accept-edits" => Self::AutoAcceptEdits,
-            "auto" => Self::Auto,
-            "full-access" => Self::FullAccess,
-            _ => Self::Supervised,
+        Self::parse(id).unwrap_or_default()
+    }
+}
+
+/// The effort ladder most providers share, weakest first. Providers may
+/// advertise other values, so a session's effort stays the provider's own string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Effort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+impl Effort {
+    pub const ALL: [Self; 7] = [
+        Self::None,
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::XHigh,
+        Self::Max,
+    ];
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
         }
     }
-    /// codexProtocol.ts::runtimeModeToCodexConfig.
-    pub fn codex(self) -> (Value, &'static str, Value, &'static str) {
-        match self {
-            Self::ReadOnly => (
-                json!("never"),
-                "read-only",
-                json!({"type":"readOnly"}),
-                "user",
-            ),
-            Self::Supervised => (
-                json!("untrusted"),
-                "read-only",
-                json!({"type":"readOnly"}),
-                "user",
-            ),
-            Self::AutoAcceptEdits => (
-                json!("on-request"),
-                "workspace-write",
-                json!({"type":"workspaceWrite"}),
-                "user",
-            ),
-            Self::Auto => (
-                json!("on-request"),
-                "workspace-write",
-                json!({"type":"workspaceWrite"}),
-                "auto_review",
-            ),
-            Self::FullAccess => (
-                json!("on-request"),
-                "danger-full-access",
-                json!({"type":"dangerFullAccess"}),
-                "user",
-            ),
-        }
+    pub fn parse(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|effort| effort.id() == id)
     }
-    pub fn claude(self) -> &'static str {
-        match self {
-            Self::ReadOnly => "plan",
-            Self::Supervised => "default",
-            Self::AutoAcceptEdits => "acceptEdits",
-            Self::Auto => "auto",
-            Self::FullAccess => "bypassPermissions",
-        }
+    /// The offered level closest to `wanted`, the weaker one on a tie.
+    pub fn nearest(wanted: &str, offered: &[String]) -> Option<Self> {
+        let wanted = Self::parse(wanted)? as usize;
+        Self::ALL
+            .into_iter()
+            .filter(|effort| offered.iter().any(|choice| choice == effort.id()))
+            .min_by_key(|effort| (*effort as usize).abs_diff(wanted))
+    }
+}
+
+/// The controls every provider shares, as they are keyed in a session's
+/// stored `model_settings`.
+pub mod control {
+    use crate::provider::Kind;
+    use std::collections::HashMap;
+
+    pub const FAST: &str = "fast";
+    pub const SERVICE_TIER: &str = "serviceTier";
+    pub const THINKING: &str = "thinking";
+    /// The service tier value that selects no tier.
+    pub const DEFAULT_TIER: &str = "default";
+    /// Every key a provider is known to keep its effort under.
+    pub const EFFORT_KEYS: [&str; 5] = [
+        "effort",
+        "reasoning",
+        "reasoningEffort",
+        "reasoning_effort",
+        "variant",
+    ];
+    pub fn is_effort(key: &str) -> bool {
+        EFFORT_KEYS.contains(&key)
+    }
+    /// Whether `key` is the effort control of some provider's host adapter.
+    pub fn is_host_effort(key: &str) -> bool {
+        Kind::ALL
+            .into_iter()
+            .any(|kind| kind.facts().effort_key == key)
+    }
+    /// The key holding this session's effort: the provider's own when it is
+    /// stored, then any other known one, so a value is read where it was written.
+    pub fn effort_key(kind: Kind, controls: &HashMap<String, String>) -> &'static str {
+        let own = kind.facts().effort_key;
+        std::iter::once(own)
+            .chain(EFFORT_KEYS)
+            .find(|key| controls.contains_key(*key))
+            .unwrap_or(own)
     }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -138,6 +193,22 @@ pub struct Settings {
     pub handoff: Option<Handoff>,
     pub pending_provider_switch: Option<ProviderSwitch>,
     pub turns: std::collections::HashMap<usize, TurnInfo>,
+}
+impl Settings {
+    /// Adopt stored controls, filling the common switches from their keys.
+    pub fn set_controls(
+        &mut self,
+        kind: crate::provider::Kind,
+        controls: std::collections::HashMap<String, String>,
+    ) {
+        self.effort = controls.get(control::effort_key(kind, &controls)).cloned();
+        self.fast = controls.get(control::FAST).is_some_and(|v| v == "true");
+        self.service_tier = controls.get(control::SERVICE_TIER).cloned();
+        self.thinking = controls
+            .get(control::THINKING)
+            .and_then(|value| value.parse().ok());
+        self.model_settings = controls;
+    }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -252,4 +323,85 @@ pub struct Question {
 pub struct Control {
     pub id: String,
     pub decision: Decision,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::Kind;
+    use std::collections::HashMap;
+
+    #[test]
+    fn access_modes_parse_their_own_ids_and_nothing_else() {
+        for mode in AccessMode::ALL {
+            assert_eq!(AccessMode::parse(mode.id()), Some(mode));
+            assert_eq!(serde_json::to_value(mode).unwrap(), mode.id());
+            assert!(!mode.label().is_empty() && !mode.description().is_empty());
+        }
+        assert_eq!(AccessMode::parse("Supervised"), None);
+        assert_eq!(AccessMode::from_id("newer-mode"), AccessMode::Supervised);
+    }
+
+    #[test]
+    fn nearest_effort_picks_an_offered_level_and_the_weaker_on_a_tie() {
+        let offered = |levels: &[&str]| levels.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            Effort::nearest("xhigh", &offered(&["low", "high", "max"])),
+            Some(Effort::High)
+        );
+        assert_eq!(
+            Effort::nearest("none", &offered(&["medium", "high"])),
+            Some(Effort::Medium)
+        );
+        assert_eq!(Effort::nearest("ultrathink", &offered(&["low"])), None);
+        assert_eq!(Effort::nearest("low", &offered(&["turbo"])), None);
+    }
+
+    #[test]
+    fn effort_round_trips_through_stored_controls_for_every_provider() {
+        for kind in Kind::ALL.into_iter().chain([Kind::Unknown]) {
+            let key = control::effort_key(kind, &HashMap::new());
+            assert_eq!(key, kind.facts().effort_key);
+            assert!(control::is_effort(key), "{key} is not a known effort key");
+            let mut settings = Settings::default();
+            settings.set_controls(kind, [(key.to_owned(), "high".to_owned())].into());
+            assert_eq!(settings.effort.as_deref(), Some("high"), "{}", kind.id());
+        }
+    }
+
+    #[test]
+    fn stored_controls_fill_the_common_switches() {
+        let mut settings = Settings::default();
+        settings.set_controls(
+            Kind::Cursor,
+            [
+                ("reasoning", "low"),
+                ("fast", "true"),
+                ("serviceTier", "priority"),
+                ("thinking", "false"),
+                ("context", "1m"),
+            ]
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .into(),
+        );
+        assert_eq!(settings.effort.as_deref(), Some("low"));
+        assert!(settings.fast);
+        assert_eq!(settings.service_tier.as_deref(), Some("priority"));
+        assert_eq!(settings.thinking, Some(false));
+        assert_eq!(settings.model_settings["context"], "1m");
+    }
+
+    #[test]
+    fn a_provider_reads_its_own_effort_key_before_a_stale_generic_one() {
+        let controls: HashMap<String, String> = [("effort", "low"), ("reasoningEffort", "xhigh")]
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .into();
+        assert_eq!(
+            control::effort_key(Kind::Codex, &controls),
+            "reasoningEffort"
+        );
+        assert_eq!(control::effort_key(Kind::Claude, &controls), "effort");
+        let variant: HashMap<String, String> = [("variant".to_owned(), "max".to_owned())].into();
+        assert_eq!(control::effort_key(Kind::OpenCode, &variant), "variant");
+    }
 }

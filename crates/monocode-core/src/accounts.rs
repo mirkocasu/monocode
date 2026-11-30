@@ -32,7 +32,10 @@ pub fn set_claude_entrypoint(on: bool) {
 pub fn claude_entrypoint() -> bool {
     CLAUDE_ENTRYPOINT.load(std::sync::atomic::Ordering::Relaxed)
 }
-pub const PROVIDERS: [Kind; 3] = [Kind::Claude, Kind::Codex, Kind::Devin];
+/// The providers whose accounts are managed, in display order.
+pub fn providers() -> impl Iterator<Item = Kind> {
+    Kind::ALL.into_iter().filter(|kind| kind.facts().accounts)
+}
 fn default_id() -> String {
     DEFAULT.into()
 }
@@ -159,10 +162,10 @@ impl Profile {
 }
 
 pub fn supports_profiles(kind: Kind) -> bool {
-    matches!(kind, Kind::Codex | Kind::Claude)
+    kind.facts().profiles
 }
 pub fn supports_accounts(kind: Kind) -> bool {
-    PROVIDERS.contains(&kind)
+    kind.facts().accounts
 }
 pub fn validate_id(id: &str) -> Result<(), String> {
     if id.is_empty()

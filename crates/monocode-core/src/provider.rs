@@ -1,6 +1,6 @@
 //! Native provider transports, ported from Monocode's TS adapters.
 //! Blocking work belongs to a worker; never call `run` from a render/input handler.
-use crate::agent::{AccessMode, Approval, Control, Decision, Settings, TurnMetrics};
+use crate::agent::{AccessMode, Approval, Control, Decision, Effort, Settings, TurnMetrics};
 use crate::tool::{ToolCall, ToolState};
 use crate::{process, transcript::snapshot_remainder};
 use serde_json::{json, Value};
@@ -15,6 +15,7 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod access;
 mod acp;
 mod commands;
 pub use commands::{
@@ -55,7 +56,7 @@ mod tasks;
 pub use rewind::{rewind_last_turn, supports_rewind, RewindError};
 #[cfg(all(test, unix))]
 mod text_tests;
-pub use kind::Kind;
+pub use kind::{Facts, Kind, Wire};
 
 const BATCH_BYTES: usize = 64 * 1024;
 const TICK: Duration = Duration::from_millis(16);
@@ -160,12 +161,18 @@ fn codex_error(error: &Value, fallback: &str) -> String {
 /// system install locations as harness.rs, plus Claude's versioned native install.
 /// An explicit override wins and errors at launch rather than silently falling back.
 pub fn resolve(kind: Kind) -> Option<PathBuf> {
+    if kind == Kind::Unknown {
+        return None;
+    }
     if let Some(path) = crate::cli::configured(kind) {
         return Some(path);
     }
     resolve_auto(kind)
 }
 pub fn resolve_auto(kind: Kind) -> Option<PathBuf> {
+    if kind == Kind::Unknown {
+        return None;
+    }
     let key = format!("MONOCODE_{}_BINARY", kind.id().to_uppercase());
     if let Some(path) = std::env::var_os(key).filter(|s| !s.is_empty()) {
         return Some(path.into());
@@ -1404,8 +1411,10 @@ fn run_operation(
     if cancel.load(Ordering::Relaxed) {
         return Err("Stopped".into());
     }
-    if request.kind == Kind::OpenCode {
-        return opencode::run(request, cancel, controls, probe, compact, emit);
+    match request.kind.wire() {
+        Wire::None => return Err(request.kind.unavailable_hint()),
+        Wire::OpenCode => return opencode::run(request, cancel, controls, probe, compact, emit),
+        Wire::Codex | Wire::Claude | Wire::Acp | Wire::Pi => {}
     }
     let claude_new_session = (request.kind == Kind::Claude
         && request.provider_id.is_none()
@@ -1462,7 +1471,7 @@ fn run_operation(
             let mode = if settings.plan {
                 "plan"
             } else {
-                settings.access.claude()
+                access::claude(settings.access)
             };
             command.args(["--permission-mode", mode]);
             if settings.text_only {

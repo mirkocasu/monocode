@@ -371,13 +371,6 @@ impl Protocol {
                     "code"
                 }
             }
-            Kind::OpenCode => {
-                if planning {
-                    "plan"
-                } else {
-                    "build"
-                }
-            }
             // Cursor's Tauri adapter enforces planning in request_permission;
             // it does not require or change the server's session mode.
             Kind::Cursor => "",
@@ -517,7 +510,8 @@ impl Protocol {
                 config_choices(&option["options"], &mut choices);
                 if !choices.is_empty() && !choices.contains(&value) {
                     let Some(nearest) = (if matches!(id.as_str(), "effort" | "reasoning") {
-                        nearest_effort(&value, &choices)
+                        crate::agent::Effort::nearest(&value, &choices)
+                            .map(|effort| effort.id().to_owned())
                     } else {
                         None
                     }) else {
@@ -1150,16 +1144,7 @@ fn setting_option<'a>(options: &'a [Value], setting: &str) -> Option<&'a Value> 
             options.iter().find(|option| {
                 let id = config_id(option);
                 match setting.as_str() {
-                    "effort" | "reasoning" => {
-                        matches!(
-                            id,
-                            "effort"
-                                | "reasoning"
-                                | "reasoning_effort"
-                                | "thought_level"
-                                | "thinking_level"
-                        ) || (option["category"] == "thought_level" && id != "thinking")
-                    }
+                    "effort" | "reasoning" => crate::catalog::acp_effort_option(id, option),
                     "fast" | "fastmode" => id.to_lowercase().contains("fast"),
                     "context" | "contextwindow" => matches!(id, "context" | "context_size"),
                     _ => false,
@@ -1177,17 +1162,6 @@ fn config_choices(options: &Value, choices: &mut Vec<String>) {
         }
     }
 }
-fn nearest_effort(value: &str, choices: &[String]) -> Option<String> {
-    let order = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-    let requested = order.iter().position(|effort| *effort == value)?;
-    order
-        .iter()
-        .enumerate()
-        .filter(|(_, effort)| choices.iter().any(|choice| choice == **effort))
-        .min_by_key(|(index, _)| index.abs_diff(requested))
-        .map(|(_, effort)| (*effort).into())
-}
-
 fn background_dispatch(update: &Value) -> Option<BackgroundDispatch> {
     let tool = update
         .get("toolCall")

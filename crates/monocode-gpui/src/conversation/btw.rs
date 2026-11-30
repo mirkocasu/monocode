@@ -185,15 +185,9 @@ impl Btw {
                         id: accounts.selected(kind, &thread.cwd),
                         root: root.clone(),
                     };
-                    let effort = [
-                        "effort",
-                        "reasoning",
-                        "reasoningEffort",
-                        "reasoning_effort",
-                        "variant",
-                    ]
-                    .into_iter()
-                    .find_map(|key| thread.model_settings.get(key).cloned());
+                    let effort = monocode_core::agent::control::EFFORT_KEYS
+                        .into_iter()
+                        .find_map(|key| thread.model_settings.get(key).cloned());
                     Thread {
                         id: thread.id,
                         source_turn: thread.source_turn,

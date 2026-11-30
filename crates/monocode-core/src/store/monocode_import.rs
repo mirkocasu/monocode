@@ -2,6 +2,7 @@
 use super::Store;
 use crate::{
     agent::Settings,
+    catalog::native_model,
     provider::Kind,
     tool::ToolState,
     transcript::{set_tool_call, tool_call, Transcript},
@@ -162,18 +163,12 @@ fn import_sessions(
             serde_json::from_str(&model_settings).map_err(invalid)?;
         let mut settings = Settings {
             model: native_model(&session.get::<_, String>(3)?, &provider),
-            effort: ["effort", "reasoningEffort", "reasoning_effort", "variant"]
-                .into_iter()
-                .find_map(|key| model_settings.get(key).cloned()),
             access: crate::agent::AccessMode::from_id(&session.get::<_, String>(5)?),
-            fast: model_settings.get("fast").is_some_and(|v| v == "true"),
-            service_tier: model_settings.get("serviceTier").cloned(),
-            thinking: model_settings.get("thinking").and_then(|v| v.parse().ok()),
-            model_settings,
             worktree_cwd: session.get(12)?,
             worktree_removed: session.get::<_, Option<bool>>(13)?.unwrap_or(false),
             ..Settings::default()
         };
+        settings.set_controls(Kind::from_id(&provider), model_settings);
         let transcript = transcript(&blocks)?;
         let mut offset = 0;
         for block in &blocks {
@@ -235,24 +230,6 @@ fn import_sessions(
     }
     tx.commit()?;
     Ok(report)
-}
-
-pub fn native_model(model: &str, provider: &str) -> Option<String> {
-    let model = model.trim();
-    let model = model.strip_prefix(&format!("{provider}:")).unwrap_or(model);
-    let model = model.split('[').next().unwrap_or(model);
-    if model.is_empty() || model == "default" {
-        return None;
-    }
-    let model = if provider == "claude"
-        && !model.starts_with("claude-")
-        && model.chars().any(|c| c.is_ascii_digit())
-    {
-        format!("claude-{}", model.replace('.', "-"))
-    } else {
-        model.into()
-    };
-    Some(model)
 }
 
 fn transcript(blocks: &[Value]) -> rusqlite::Result<Transcript> {
@@ -519,26 +496,5 @@ mod tests {
             .import_monocode(&dir.path().join("native.sqlite3"))
             .unwrap_err();
         assert!(error.contains("Not a Monocode session database"));
-    }
-
-    #[test]
-    fn model_picker_keys_are_translated_to_provider_model_ids() {
-        assert_eq!(
-            native_model("codex:gpt-6.1-sol", "codex").as_deref(),
-            Some("gpt-6.1-sol")
-        );
-        assert_eq!(
-            native_model("claude:opus-4.8[effort=high]", "claude").as_deref(),
-            Some("claude-opus-4-8")
-        );
-        assert_eq!(
-            native_model("claude:sonnet", "claude").as_deref(),
-            Some("sonnet")
-        );
-        assert_eq!(
-            native_model("opencode:provider/model", "opencode").as_deref(),
-            Some("provider/model")
-        );
-        assert_eq!(native_model("codex:default", "codex"), None);
     }
 }

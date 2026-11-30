@@ -282,10 +282,9 @@ fn validate_upsert(input: &AutomationUpsert, now: i64) -> Result<(), String> {
     if input.session_folder_id.len() > 80 {
         return Err("Invalid automation session folder.".into());
     }
-    if !matches!(
-        input.runtime_mode.as_str(),
-        "supervised" | "auto-accept-edits" | "auto" | "full-access"
-    ) {
+    if !crate::agent::AccessMode::parse(&input.runtime_mode)
+        .is_some_and(|mode| mode != crate::agent::AccessMode::ReadOnly)
+    {
         return Err("Invalid automation run mode.".into());
     }
     if !matches!(

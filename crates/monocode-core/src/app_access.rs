@@ -1,7 +1,7 @@
 //! Shared project actions for ordinary Operator threads and resident Monos.
 //! Visibility and Mono-only capabilities belong to the caller, not launch JSON.
 use crate::{
-    agent::{AccessMode, Settings},
+    agent::{control, AccessMode, Settings},
     catalog::{Model, ModelControl},
     provider::Kind,
     store::Store,
@@ -72,14 +72,9 @@ pub fn receipt_key(caller: i64, request: &str) -> String {
 /// Advertise precisely the IDs and values accepted by launch_settings.
 pub fn model_controls(kind: Kind, model: &Model) -> Vec<ModelControl> {
     let mut controls = model.controls.clone();
-    if !model.efforts.is_empty() && !controls.iter().any(|c| is_effort(&c.id)) {
+    if !model.efforts.is_empty() && !controls.iter().any(|c| control::is_effort(&c.id)) {
         controls.push(ModelControl {
-            id: if kind == Kind::Codex {
-                "reasoningEffort"
-            } else {
-                "effort"
-            }
-            .into(),
+            id: kind.facts().effort_key.into(),
             name: "Effort".into(),
             current: model.default_effort.clone().unwrap_or_default(),
             choices: model
@@ -90,8 +85,8 @@ pub fn model_controls(kind: Kind, model: &Model) -> Vec<ModelControl> {
         });
     }
     for (enabled, id, name) in [
-        (model.fast, "fast", "Fast mode"),
-        (model.thinking, "thinking", "Thinking"),
+        (model.fast, control::FAST, "Fast mode"),
+        (model.thinking, control::THINKING, "Thinking"),
     ] {
         if enabled && !controls.iter().any(|c| c.id == id) {
             controls.push(ModelControl {
@@ -102,12 +97,12 @@ pub fn model_controls(kind: Kind, model: &Model) -> Vec<ModelControl> {
             });
         }
     }
-    if !model.tiers.is_empty() && !controls.iter().any(|c| c.id == "serviceTier") {
+    if !model.tiers.is_empty() && !controls.iter().any(|c| c.id == control::SERVICE_TIER) {
         controls.push(ModelControl {
-            id: "serviceTier".into(),
+            id: control::SERVICE_TIER.into(),
             name: "Service tier".into(),
-            current: "default".into(),
-            choices: std::iter::once(("default".into(), "Default".into()))
+            current: control::DEFAULT_TIER.into(),
+            choices: std::iter::once((control::DEFAULT_TIER.into(), "Default".into()))
                 .chain(model.tiers.clone())
                 .collect(),
         });
@@ -118,15 +113,9 @@ pub fn model_controls(kind: Kind, model: &Model) -> Vec<ModelControl> {
 pub fn effort_choices(kind: Kind, model: &Model) -> Vec<(String, String)> {
     model_controls(kind, model)
         .into_iter()
-        .find(|c| is_effort(&c.id))
+        .find(|c| control::is_effort(&c.id))
         .map(|c| c.choices)
         .unwrap_or_default()
-}
-fn is_effort(key: &str) -> bool {
-    matches!(
-        key,
-        "effort" | "reasoning" | "reasoningEffort" | "reasoning_effort" | "variant"
-    )
 }
 pub fn model_description(kind: Kind, model: &Model) -> Value {
     json!({"id":model.id,"name":model.name,"settings":model_controls(kind,model).iter().map(|c| json!({"id":c.id,"label":c.name,"defaultValue":c.current,"options":c.choices.iter().map(|(value,label)|json!({"value":value,"label":label})).collect::<Vec<_>>()})).collect::<Vec<_>>()})
@@ -144,13 +133,11 @@ pub fn models_catalog(profiles: Vec<(Kind, crate::accounts::Profile)>) -> Result
         .into_iter()
         .map(|j| j.join().map_err(|_| "Model discovery failed".to_owned()))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(json!({"harnesses":harnesses,"runtimeModes":[
-        {"id":"read-only","label":"Read-only","description":"Inspect without changing files"},
-        {"id":"supervised","label":"Supervised","description":"Ask before changes requiring approval"},
-        {"id":"auto-accept-edits","label":"Auto-accept edits","description":"Allow file edits with approval for other actions"},
-        {"id":"auto","label":"Auto","description":"Review approvals automatically"},
-        {"id":"full-access","label":"Full access","description":"Allow actions with full access"}
-    ]}))
+    let modes: Vec<_> = AccessMode::ALL
+        .into_iter()
+        .map(|mode| json!({"id":mode.id(),"label":mode.label(),"description":mode.description()}))
+        .collect();
+    Ok(json!({"harnesses":harnesses,"runtimeModes":modes}))
 }
 
 /// Account choice is supplied by the caller; transports and credentials are never
@@ -205,7 +192,7 @@ pub fn launch_settings(
         let model = selected.ok_or("No model settings available; run models.list first")?;
         let control = model_controls(kind, model)
             .into_iter()
-            .find(|c| is_effort(&c.id))
+            .find(|c| control::is_effort(&c.id))
             .ok_or("This model does not expose an effort setting")?;
         values.insert(control.id, effort);
     }
@@ -223,14 +210,14 @@ pub fn launch_settings(
                     "Invalid model setting {key}; run models.list for allowed values"
                 ));
             }
-            if is_effort(key) {
+            if control::is_effort(key) {
                 settings.effort = Some(value.clone());
             }
             match key.as_str() {
-                "fast" | "fastMode" => settings.fast = value == "true",
-                "thinking" => settings.thinking = Some(value == "true"),
-                "serviceTier" => {
-                    settings.service_tier = (value != "default").then(|| value.clone())
+                control::FAST | "fastMode" => settings.fast = value == "true",
+                control::THINKING => settings.thinking = Some(value == "true"),
+                control::SERVICE_TIER => {
+                    settings.service_tier = (value != control::DEFAULT_TIER).then(|| value.clone())
                 }
                 _ => (),
             }

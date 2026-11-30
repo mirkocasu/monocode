@@ -3,9 +3,7 @@
 use serde_json::Value;
 
 use super::{Model, ModelControl};
-
-pub(crate) const EFFORT_ORDER: [&str; 7] =
-    ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+use crate::agent::Effort;
 
 #[derive(Clone)]
 pub(crate) struct Fusion {
@@ -76,7 +74,7 @@ fn family_key(name: &str) -> String {
 fn id_effort(id: &str) -> Option<String> {
     id.rsplit_once('-')
         .map(|(_, effort)| effort.to_lowercase())
-        .filter(|effort| EFFORT_ORDER.contains(&effort.as_str()))
+        .filter(|effort| Effort::parse(effort).is_some())
 }
 fn fusion(value: &str, name: &str) -> Option<Fusion> {
     let (lead, sidekick) = value.strip_prefix("fusion-")?.split_once("-sidekick-")?;
@@ -434,8 +432,9 @@ pub(crate) fn catalog_models(raw: &Value) -> Vec<Model> {
                     choices: leads,
                 });
                 if per_lead.values().any(|efforts| efforts.len() > 1) {
-                    model.efforts = EFFORT_ORDER
+                    model.efforts = Effort::ALL
                         .into_iter()
+                        .map(Effort::id)
                         .filter(|effort| {
                             family.variants.iter().any(|variant| {
                                 variant
@@ -478,8 +477,9 @@ pub(crate) fn catalog_models(raw: &Value) -> Vec<Model> {
                         fallback.name.clone()
                     };
                 } else {
-                    let efforts: Vec<_> = EFFORT_ORDER
+                    let efforts: Vec<_> = Effort::ALL
                         .into_iter()
+                        .map(Effort::id)
                         .filter(|effort| {
                             family
                                 .variants

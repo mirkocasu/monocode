@@ -1,24 +1,13 @@
 //! MonoCode Host v1 session sync. Values retain provider-specific block fields.
 use super::Connections;
+use crate::{agent::control, provider::Kind};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
 pub const HOST_PROTOCOL_VERSION: u64 = 1;
 
-pub fn supported_providers() -> &'static [&'static str] {
-    &[
-        "codex",
-        "claude",
-        "cursor",
-        "grok",
-        "opencode",
-        "pi",
-        "omp",
-        "fx",
-        "hermes",
-        "antigravity",
-        "devin",
-    ]
+pub fn supported_providers() -> Vec<&'static str> {
+    Kind::ALL.into_iter().map(|kind| kind.id()).collect()
 }
 
 /// The native common controls use the same provider-specific keys as the
@@ -30,28 +19,32 @@ pub fn wire_model_settings(
     let mut values = settings.model_settings.clone();
     if let Some(effort) = &settings.effort {
         values.insert(
-            if provider == "codex" {
-                "reasoningEffort"
-            } else {
-                "effort"
-            }
-            .into(),
+            Kind::from_id(provider).facts().effort_key.into(),
             effort.clone(),
         );
     }
     if provider == "codex" {
         if let Some(tier) = &settings.service_tier {
-            values.insert("serviceTier".into(), tier.clone());
+            values.insert(control::SERVICE_TIER.into(), tier.clone());
         } else if settings.fast {
-            values.insert("serviceTier".into(), "fast".into());
+            values.insert(control::SERVICE_TIER.into(), "fast".into());
         }
     } else {
-        values.insert("fast".into(), settings.fast.to_string());
+        values.insert(control::FAST.into(), settings.fast.to_string());
     }
     if let Some(thinking) = settings.thinking {
-        values.insert("thinking".into(), thinking.to_string());
+        values.insert(control::THINKING.into(), thinking.to_string());
     }
     values
+}
+
+/// The effort a host reports, read from the keys `wire_model_settings` writes.
+/// Provider-specific controls such as OpenCode's variant are not the common effort.
+pub fn wire_effort(kind: Kind, values: &HashMap<String, String>) -> Option<String> {
+    std::iter::once(kind)
+        .chain(Kind::ALL)
+        .find_map(|kind| values.get(kind.facts().effort_key))
+        .cloned()
 }
 
 /// Canonical configuration used to distinguish a local unsent choice from a
@@ -230,6 +223,23 @@ mod tests {
                 { "id": "reply", "role": "assistant", "text": "Work", "streaming": true }
             ] }
         })
+    }
+
+    #[test]
+    fn every_provider_is_offered_and_its_effort_survives_the_wire() {
+        assert_eq!(supported_providers().len(), Kind::ALL.len());
+        for kind in Kind::ALL {
+            assert!(supported_providers().contains(&kind.id()));
+            let settings = crate::agent::Settings {
+                effort: Some("high".into()),
+                ..Default::default()
+            };
+            let wire = wire_model_settings(kind.id(), &settings);
+            assert_eq!(wire[kind.facts().effort_key], "high");
+            assert_eq!(wire_effort(kind, &wire).as_deref(), Some("high"));
+        }
+        let variant = [("variant".to_owned(), "max".to_owned())].into();
+        assert_eq!(wire_effort(Kind::OpenCode, &variant), None);
     }
 
     #[test]

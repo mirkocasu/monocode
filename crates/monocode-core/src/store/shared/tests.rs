@@ -542,6 +542,51 @@ fn desktop_model_and_effort_decode_and_round_trip_without_rewriting_the_title() 
 }
 
 #[test]
+fn effort_is_stored_under_the_key_the_desktop_reads_for_the_provider() {
+    let store = Store::open_monocode(Path::new(":memory:")).unwrap();
+    let (id, source) = saved(&store, json!([]));
+    let controls = |store: &Store| -> Value {
+        let raw: String = store
+            .conn
+            .query_row(
+                "SELECT model_settings FROM sessions WHERE id=?1",
+                [&source],
+                |row| row.get(0),
+            )
+            .unwrap();
+        parse(&raw).unwrap()
+    };
+    store
+        .conn
+        .execute(
+            "UPDATE sessions SET model_settings='{}' WHERE id=?1",
+            [&source],
+        )
+        .unwrap();
+    let mut settings = store.agent_settings(id).unwrap().unwrap();
+    assert_eq!(settings.effort, None);
+    settings.effort = Some("low".into());
+    settings.model_settings.clear();
+    store.save_agent_settings(id, &settings).unwrap();
+    assert_eq!(controls(&store)["reasoningEffort"], "low");
+    assert!(controls(&store).get("effort").is_none());
+
+    // A generic key left by an older build must not hide the desktop's value.
+    store
+        .conn
+        .execute(
+            r#"UPDATE sessions SET model_settings='{"effort":"low","reasoningEffort":"xhigh"}' WHERE id=?1"#,
+            [&source],
+        )
+        .unwrap();
+    let mut settings = store.agent_settings(id).unwrap().unwrap();
+    assert_eq!(settings.effort.as_deref(), Some("xhigh"));
+    settings.effort = None;
+    store.save_agent_settings(id, &settings).unwrap();
+    assert!(controls(&store).get("reasoningEffort").is_none());
+}
+
+#[test]
 fn writes_are_visible_in_desktop_tables_and_preserve_rich_history() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("monocode.db");

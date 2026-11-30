@@ -4,6 +4,7 @@
 use super::{shared, Session, Store};
 use crate::{
     agent::{Settings, TurnInfo},
+    provider::Kind,
     remote::{Connections, Machine},
     transcript::Transcript,
 };
@@ -66,29 +67,22 @@ impl RemoteSession {
     }
 }
 fn host_settings(project: &RemoteProject, host: &Value) -> Settings {
-    let mut settings = Settings::default();
-    settings.model = host["model"].as_str().map(str::to_owned);
-    settings.access =
-        crate::agent::AccessMode::from_id(host["runtimeMode"].as_str().unwrap_or("supervised"));
-    settings.model_settings = host
-        .get("modelSettings")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
-    settings.effort = settings
-        .model_settings
-        .get("reasoningEffort")
-        .or_else(|| settings.model_settings.get("effort"))
-        .cloned();
-    settings.fast = settings
-        .model_settings
-        .get("fast")
-        .is_some_and(|value| value == "true");
-    settings.service_tier = settings.model_settings.get("serviceTier").cloned();
-    settings.thinking = settings
-        .model_settings
-        .get("thinking")
-        .and_then(|value| value.parse::<bool>().ok());
+    let mut settings = Settings {
+        model: host["model"].as_str().map(str::to_owned),
+        access: crate::agent::AccessMode::from_id(
+            host["runtimeMode"].as_str().unwrap_or("supervised"),
+        ),
+        ..Default::default()
+    };
+    let kind = Kind::from_id(host["harness"].as_str().unwrap_or_default());
+    settings.set_controls(
+        kind,
+        host.get("modelSettings")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default(),
+    );
+    settings.effort = crate::remote::protocol::wire_effort(kind, &settings.model_settings);
     if let Some(cwd) = host["cwd"].as_str().filter(|cwd| *cwd != project.cwd) {
         settings.worktree_cwd = Some(crate::util::paths::remote_path(
             &project.environment_id,

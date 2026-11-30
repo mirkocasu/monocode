@@ -246,12 +246,7 @@ impl Protocol {
             .model_settings
             .get("thinking")
             .or(self.request.settings.effort.as_ref())
-            .filter(|level| {
-                matches!(
-                    level.as_str(),
-                    "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-                )
-            })
+            .filter(|level| is_thinking_level(level))
         {
             self.pi_send(
                 "native-thinking",
@@ -704,12 +699,10 @@ impl Protocol {
                 }
                 self.pi.window = v["model"]["contextWindow"].as_u64().or(self.pi.window);
                 let mut model_settings = HashMap::new();
-                if let Some(thinking) = v["thinkingLevel"].as_str().filter(|level| {
-                    matches!(
-                        *level,
-                        "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-                    )
-                }) {
+                if let Some(thinking) = v["thinkingLevel"]
+                    .as_str()
+                    .filter(|level| is_thinking_level(level))
+                {
                     model_settings.insert("thinking".into(), thinking.into());
                 }
                 if let Some(fast) = v["fastModeEnabled"].as_bool() {
@@ -742,6 +735,10 @@ impl Protocol {
     }
 }
 
+/// Pi's thinking levels are the common ladder with `off` in place of `none`.
+fn is_thinking_level(level: &str) -> bool {
+    level == "off" || Effort::parse(level).is_some_and(|effort| effort != Effort::None)
+}
 fn custom_message_text(content: &Value) -> String {
     if let Some(text) = content.as_str() {
         return text.into();
