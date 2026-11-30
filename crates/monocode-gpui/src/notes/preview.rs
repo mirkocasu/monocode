@@ -7,7 +7,7 @@ use crate::{
 };
 use gpui::{AnyElement, Context, ImageSource, Render, Role, Window, div, prelude::*, px};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-use std::{path::Path, time::Instant};
+use std::path::Path;
 
 enum Row {
     Markdown(MarkdownRow),
@@ -127,9 +127,9 @@ impl Render for Preview {
                                 .border_color(content(0.1))
                                 .bg(content(0.03))
                                 .py_2()
-                                .child(markdown::code_lines(fence, lines.clone(), None, "", false))
+                                .child(markdown::code_lines(fence, lines.clone(), None, None, None))
                                 .into_any_element(),
-                            _ => markdown::body(row, id, Tone::Normal, None, Instant::now()),
+                            _ => markdown::body(row, id, Tone::Normal, None, None, None),
                         };
                         div()
                             .pt(px(row.gap))

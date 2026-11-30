@@ -470,6 +470,10 @@ impl Inbox {
                     .sort_by_key(|item| std::cmp::Reverse(item.updated_ms()));
                 this.state.seen.seed(&snapshot.items);
                 this.snapshot = snapshot;
+                // After a GitHub outage the list repeats its last items.
+                if !this.snapshot.errors.contains_key("github") {
+                    crate::transcript::WorkItems::refresh_from_inbox(&this.snapshot.items, cx);
+                }
                 this.sessions = sessions;
                 if this.active
                     && let Some(item) = this.item()

@@ -1107,8 +1107,9 @@ impl QuickComposer {
                 && !self.photos.contains_key(path)
             {
                 let origin = crate::transcript::attachments::Origin::Path(path.clone());
-                let photo = cx
-                    .new(|cx| crate::transcript::attachments::Photo::new(origin, mime.into(), cx));
+                let photo = cx.new(|cx| {
+                    crate::transcript::attachments::Photo::new(origin, mime.into(), false, cx)
+                });
                 self.photos.insert(path.clone(), photo);
             }
         }

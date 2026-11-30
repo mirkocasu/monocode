@@ -17,7 +17,6 @@ use monocode_core::tool::{
     tasks::{AgentRun, AgentStep, Panel, PanelKind, TaskList, TaskStatus},
 };
 use std::{
-    cell::RefCell,
     collections::{HashMap, HashSet},
     hash::{Hash, Hasher},
     time::{Duration, Instant},
@@ -171,14 +170,20 @@ fn task_list(list: &TaskList, start: usize) -> AnyElement {
 #[derive(Default)]
 pub(super) struct AgentPanels {
     parts: HashMap<String, PanelPart>,
-    scrolls: HashMap<String, LiveScroll>,
+    scrolls: HashMap<String, (usize, LiveScroll)>,
     groups: HashMap<String, StepGroup>,
     arrivals: HashMap<String, StepArrival>,
     returned_at: Option<Instant>,
+    /// Settled tool steps' phase kinds, by step: classifying one runs its
+    /// presentation, and agent rows group their steps on every frame.
+    kinds: HashMap<u64, (usize, usize)>,
+    /// Prose steps' one-line summaries, by step key and text.
+    summaries: HashMap<String, (usize, u64, String)>,
 }
 struct StepGroup {
     seen: HashSet<String>,
     next: Instant,
+    source: usize,
 }
 struct StepArrival {
     motion: Motion,
@@ -213,13 +218,39 @@ impl AgentPanels {
         changed.dedup();
         changed
     }
+    /// Forgets the state of rows from source row `len` on, which a new
+    /// history no longer has.
+    pub(super) fn retain_sources(&mut self, len: usize) {
+        self.parts.retain(|_, part| part.source < len);
+        self.scrolls.retain(|_, (source, _)| *source < len);
+        self.groups.retain(|_, group| group.source < len);
+        self.arrivals.retain(|_, arrival| arrival.source < len);
+        self.kinds.retain(|_, (source, _)| *source < len);
+        self.summaries.retain(|_, (source, _, _)| *source < len);
+    }
+    fn summary(&mut self, key: &str, source: usize, text: &str) -> String {
+        let hash = {
+            let mut hasher = std::hash::DefaultHasher::new();
+            text.hash(&mut hasher);
+            hasher.finish()
+        };
+        if let Some((_, known, summary)) = self.summaries.get(key)
+            && *known == hash
+        {
+            return summary.clone();
+        }
+        let summary = prose_summary(text);
+        self.summaries
+            .insert(key.to_owned(), (source, hash, summary.clone()));
+        summary
+    }
     pub(super) fn settle(&mut self) {
         self.arrivals.clear();
         for part in self.parts.values_mut() {
             part.motion = None;
         }
         self.returned_at = Some(Instant::now());
-        for scroll in self.scrolls.values_mut() {
+        for (_, scroll) in self.scrolls.values_mut() {
             scroll.enable(false);
         }
     }
@@ -235,6 +266,7 @@ impl AgentPanels {
             .or_insert_with(|| StepGroup {
                 seen: HashSet::new(),
                 next: now,
+                source,
             });
         for step in steps {
             if !group.seen.insert(step.id.clone()) {
@@ -259,9 +291,6 @@ impl AgentPanels {
             .get(key)
             .and_then(|part| part.open)
             .unwrap_or(default)
-    }
-    fn open(&self, key: &str, default: bool) -> bool {
-        self.part_open(key, default)
     }
     fn override_open(&self, key: &str) -> bool {
         self.parts.get(key).and_then(|part| part.open) == Some(true)
@@ -304,6 +333,11 @@ impl TranscriptView {
         } else {
             part.motion = None;
         }
+        self.resize_source_rows(start, cx);
+    }
+    /// The rows of source row `start`, and the windowed phase holding them,
+    /// change height: measure them again, without following the tail.
+    pub(super) fn resize_source_rows(&mut self, start: usize, cx: &mut Context<Self>) {
         self.list.pause_following_tail();
         let phase = self
             .rows
@@ -321,13 +355,16 @@ impl TranscriptView {
     }
 }
 
+/// The width the transcript gives a tool row's panel: work rows and phase
+/// steps each sit one tile rail further in.
 fn panel_width(view: &TranscriptView, start: usize) -> Pixels {
+    let rail = crate::activity::TILE_RAIL_INDENT;
     let inset = view
         .rows
         .iter()
         .find(|row| row.key == (start, 2))
         .map_or(0., |row| {
-            (if row.work { 20. } else { 0. }) + if row.in_phase() { 20. } else { 0. }
+            (if row.work { rail } else { 0. }) + if row.in_phase() { rail } else { 0. }
         });
     px(
         (f32::from(view.viewport.size.width).min(COLUMN) - 2. * crate::theme::COLUMN_PAD - inset)
@@ -379,10 +416,10 @@ fn agent(
         .is_some_and(|meta| meta["detailOmitted"] == true);
     let has_detail = !run.steps.is_empty() || report.is_some() || omitted;
     let key = format!("agent:{start}:{}", call.id);
-    let open = view.agent_panels.open(&key, failed);
+    let open = view.agent_panels.part_open(&key, failed);
     if !open {
         // Work arriving behind the row is history when it opens again.
-        for phase in agent_phases(run) {
+        for phase in agent_phases(run, &mut view.agent_panels.kinds, start) {
             let phase_key = format!("agent-phase:{start}:{}:{}", call.id, phase.id);
             view.agent_panels
                 .observe_steps(&phase_key, &phase.steps, start, false);
@@ -558,13 +595,14 @@ struct AgentPhase<'a> {
     counts: [usize; 5],
 }
 /// The phase kind a tool step counts toward, as an index into the kinds
-/// `agent_phases` names. Classifying builds the step's full tool call and runs
-/// its presentation, and agent rows group their steps on every frame, so a
-/// finished step, which no longer changes, keeps its answer.
-fn step_kind(run: &AgentRun, step: &AgentStep) -> usize {
-    thread_local! {
-        static SETTLED: RefCell<HashMap<u64, usize>> = RefCell::default();
-    }
+/// `agent_phases` names. A finished step, which no longer changes, keeps its
+/// answer in `kinds`, under the source row `source` of its agent row.
+fn step_kind(
+    kinds: &mut HashMap<u64, (usize, usize)>,
+    source: usize,
+    run: &AgentRun,
+    step: &AgentStep,
+) -> usize {
     let settled = matches!(
         step.state,
         Some(ToolState::Completed | ToolState::Failed | ToolState::Cancelled)
@@ -574,8 +612,8 @@ fn step_kind(run: &AgentRun, step: &AgentStep) -> usize {
         (&run.ids, &step.id, &step.text).hash(&mut hasher);
         hasher.finish()
     };
-    if settled && let Some(kind) = SETTLED.with_borrow(|cache| cache.get(&key).copied()) {
-        return kind;
+    if settled && let Some((_, kind)) = kinds.get(&key) {
+        return *kind;
     }
     let kind = match step.to_tool_call().summary().0 {
         action if action.is_edit() => 0,
@@ -585,16 +623,15 @@ fn step_kind(run: &AgentRun, step: &AgentStep) -> usize {
         _ => 4,
     };
     if settled {
-        SETTLED.with_borrow_mut(|cache| {
-            if cache.len() >= 4096 {
-                cache.clear();
-            }
-            cache.insert(key, kind);
-        });
+        kinds.insert(key, (source, kind));
     }
     kind
 }
-fn agent_phases(run: &AgentRun) -> Vec<AgentPhase<'_>> {
+fn agent_phases<'a>(
+    run: &'a AgentRun,
+    kinds: &mut HashMap<u64, (usize, usize)>,
+    source: usize,
+) -> Vec<AgentPhase<'a>> {
     let mut phases: Vec<AgentPhase<'_>> = Vec::new();
     for step in &run.steps {
         if step.kind != "tool" && step.text.trim().is_empty() {
@@ -621,7 +658,7 @@ fn agent_phases(run: &AgentRun) -> Vec<AgentPhase<'_>> {
         }
         current.steps.push(step);
         if step.kind == "tool" {
-            current.counts[step_kind(run, step)] += 1;
+            current.counts[step_kind(kinds, source, run, step)] += 1;
             let dominant = (0..5)
                 .max_by_key(|&kind| (current.counts[kind], 5 - kind))
                 .unwrap();
@@ -641,16 +678,7 @@ fn phase_icon(kind: &str) -> &'static str {
     }
 }
 pub(crate) fn prose_summary(text: &str) -> String {
-    markdown_model::parse_full(text)
-        .blocks
-        .iter()
-        .flat_map(|block| markdown::rows(&block.block))
-        .map(|row| markdown::row_text(&row))
-        .find(|text| !text.trim().is_empty())
-        .unwrap_or_default()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    markdown::summary(&markdown_model::parse_full(text))
 }
 
 fn agent_trail(
@@ -662,14 +690,14 @@ fn agent_trail(
     width: Pixels,
     cx: &mut Context<TranscriptView>,
 ) -> AnyElement {
-    let phases = agent_phases(run);
+    let phases = agent_phases(run, &mut view.agent_panels.kinds, start);
     let count = phases.len();
     let mut trail = div().w_full().min_w_0().flex().flex_col().gap_1();
     for (index, phase) in phases.into_iter().enumerate() {
         let live = active && index + 1 == count;
         let key = format!("agent-phase:{start}:{}:{}", parent.id, phase.id);
-        let open = view.agent_panels.open(&key, live);
-        if let Some(scroll) = view.agent_panels.scrolls.get_mut(&key) {
+        let open = view.agent_panels.part_open(&key, live);
+        if let Some((_, scroll)) = view.agent_panels.scrolls.get_mut(&key) {
             scroll.enable(live && open && view.visible);
         }
         view.agent_panels.observe_steps(
@@ -700,7 +728,7 @@ fn agent_trail(
         } else {
             phase
                 .headline
-                .map(|step| prose_summary(&step.text))
+                .map(|step| view.agent_panels.summary(&key, start, &step.text))
                 .filter(|text| !text.is_empty())
                 .unwrap_or_else(|| {
                     if calls.is_empty() {
@@ -868,13 +896,18 @@ fn agent_trail(
             let body = if live || !open {
                 live_phase(
                     steps.into_any_element(),
-                    view.agent_panels.scrolls.entry(key.clone()).or_default(),
+                    &mut view
+                        .agent_panels
+                        .scrolls
+                        .entry(key.clone())
+                        .or_insert_with(|| (start, LiveScroll::default()))
+                        .1,
                     view.phase_max_height,
                     live && open && view.visible,
                     cx,
                 )
             } else {
-                if let Some(scroll) = view.agent_panels.scrolls.get_mut(&key) {
+                if let Some((_, scroll)) = view.agent_panels.scrolls.get_mut(&key) {
                     scroll.enable(false);
                 }
                 steps.into_any_element()
@@ -899,13 +932,13 @@ fn agent_step(
     if step.kind == "tool" {
         let mut call = step.to_tool_call();
         call.id = identity.clone();
-        return view.tool_in(call, start, Some(&identity), Some(width), cx);
+        return view.tool(call, start, Some(&identity), Some(width), false, cx);
     }
     let reasoning = step.kind == "reasoning";
     let key = format!("agent-note:{start}:{identity}");
-    let open = view.agent_panels.open(&key, false);
+    let open = view.agent_panels.part_open(&key, false);
     let toggle_key = key.clone();
-    let summary = prose_summary(&step.text);
+    let summary = view.agent_panels.summary(&key, start, &step.text);
     let mut row = div()
         .id(SharedString::from(key))
         .w_full()
@@ -984,14 +1017,15 @@ fn markdown_text(
             markdown::resolve_file_links(&mut row, base);
         }
         let rendered = if let markdown::Part::Code { fence, lines } = &row.part {
-            view.code(fence.clone(), lines.clone(), fence.key as usize, cx)
+            view.code(fence.clone(), lines.clone(), fence.key as usize, None, cx)
         } else {
             markdown::body(
                 &row,
                 format!("agent-md:{identity}:{index}").into(),
                 tone,
                 None,
-                Instant::now(),
+                None,
+                None,
             )
         };
         body = body.child(
@@ -1034,5 +1068,99 @@ impl gpui::Render for AgentBrief {
             .line_height(px(18.))
             .text_color(content(0.85))
             .child(self.0.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use monocode_core::transcript::Row;
+
+    fn agent_view(cx: &mut TestAppContext) -> gpui::WindowHandle<TranscriptView> {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| TranscriptView::new())
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |view, _, cx| {
+                let row = |role: &str, text: String| Row {
+                    role: role.into(),
+                    text,
+                    first: true,
+                    sent_at: None,
+                };
+                let step = |id: &str, kind: &str, text: &str| AgentStep {
+                    id: id.into(),
+                    kind: kind.into(),
+                    text: text.into(),
+                    state: (kind == "tool").then_some(ToolState::Completed),
+                    ..AgentStep::default()
+                };
+                let mut call = ToolCall::new("agent", "Agent");
+                call.state = ToolState::Completed;
+                call.panel = Some(Panel::Agent(AgentRun {
+                    name: Some("Scout".into()),
+                    steps: vec![
+                        step("note", "text", "Looking at the **build** scripts"),
+                        step("read", "tool", "Read src/main.rs"),
+                    ],
+                    ..AgentRun::default()
+                }));
+                view.patch(
+                    0,
+                    vec![
+                        row("user", "Inspect".into()),
+                        row("tool", serde_json::to_string(&call).unwrap()),
+                        row("assistant", "Done".into()),
+                    ],
+                    cx,
+                );
+                view.work_folds.insert(1, true);
+                view.phases.insert(1, true);
+                view.rebuild(0, cx);
+                view.toggle_agent_part("agent:1:agent".into(), true, 1, cx);
+            })
+            .unwrap();
+        window
+    }
+
+    #[gpui::test]
+    fn an_agent_panel_is_measured_at_the_width_its_row_gives_it(cx: &mut TestAppContext) {
+        let window = agent_view(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(700.), px(600.)));
+        visual.run_until_parked();
+        let panel = visual
+            .debug_bounds("subagent-1")
+            .expect("agent row")
+            .size
+            .width;
+        let measured = window
+            .update(visual, |view, _, _| panel_width(view, 1))
+            .unwrap();
+        assert_eq!(measured, panel);
+    }
+
+    #[gpui::test]
+    fn agent_step_caches_live_in_the_view_and_go_with_their_rows(cx: &mut TestAppContext) {
+        let window = agent_view(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, cx| {
+                assert_eq!(view.agent_panels.kinds.len(), 1);
+                assert!(!view.agent_panels.summaries.is_empty());
+                assert!(!view.agent_panels.parts.is_empty());
+                view.replace_history(Vec::new(), cx);
+                assert!(view.agent_panels.kinds.is_empty());
+                assert!(view.agent_panels.summaries.is_empty());
+                assert!(view.agent_panels.parts.is_empty());
+                assert!(view.agent_panels.groups.is_empty());
+            })
+            .unwrap();
     }
 }

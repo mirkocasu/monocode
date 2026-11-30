@@ -459,10 +459,12 @@ impl TranscriptView {
             let path = base.as_deref().map_or_else(
                 || file.path.clone(),
                 |base| {
-                    std::path::Path::new(base)
-                        .join(&file.path)
-                        .to_string_lossy()
-                        .into_owned()
+                    monocode_core::files::document::resolve_path(
+                        std::path::Path::new(&file.path),
+                        std::path::Path::new(base),
+                    )
+                    .to_string_lossy()
+                    .into_owned()
                 },
             );
             div()
@@ -661,7 +663,10 @@ impl TranscriptView {
             monocode_core::git::commit_files(std::path::Path::new(&cwd), &work_hash)
         });
         cx.spawn(async move |this, cx| {
-            let files = work.await.unwrap_or_default();
+            let files = work.await.unwrap_or_else(|error| {
+                eprintln!("monocode: commit files unreadable: {error}");
+                Vec::new()
+            });
             let _ = this.update(cx, |this, cx| {
                 this.commit_files.insert(hash, Some(Arc::new(files)));
                 this.rebuild(message_start, cx);

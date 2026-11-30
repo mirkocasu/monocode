@@ -153,6 +153,7 @@ impl Conversation {
             sent_at: Some(monocode_core::time::now_ms()),
         };
         self.transcript.update(cx, |view, cx| {
+            view.run_tool_outside_turn(&compact_tool.id);
             view.patch(compact_start, vec![compact_row.clone()], cx);
         });
         let compact_draft = self.input.read(cx).content.clone();

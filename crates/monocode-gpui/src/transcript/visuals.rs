@@ -15,6 +15,30 @@ pub(super) struct CachedVisual {
     _changes: gpui::Subscription,
 }
 
+/// The published visuals placed ids were looked up for, by id, with their
+/// message's start. An id nothing published is remembered too: finding that
+/// out walks the whole source, and a placed row asks on every render.
+#[derive(Default)]
+pub(super) struct Published {
+    found: HashMap<String, (usize, Arc<VisualDocument>)>,
+    missing: HashSet<String>,
+}
+impl Published {
+    /// Source rows from `start` on changed; `visual` when one of them is a
+    /// visual's, which can publish an id that was missing.
+    pub(super) fn patched(&mut self, start: usize, visual: bool) {
+        self.found.retain(|_, (at, _)| *at < start);
+        if visual {
+            self.missing.clear();
+        }
+    }
+    /// The source was replaced or shifted.
+    pub(super) fn clear(&mut self) {
+        self.found.clear();
+        self.missing.clear();
+    }
+}
+
 /// Collects the visual ids an answer places with `![caption](visual:id)`.
 pub(crate) fn placements(text: &str, out: &mut HashSet<String>) {
     for (at, _) in text.match_indices("](visual:") {
@@ -92,8 +116,11 @@ impl TranscriptView {
     /// The published visual `id`, by its message's start, from the source:
     /// placed visuals have no row of their own.
     fn published(&mut self, id: &str) -> Option<(usize, Arc<VisualDocument>)> {
-        if let Some(found) = self.published.get(id) {
+        if let Some(found) = self.published.found.get(id) {
             return Some(found.clone());
+        }
+        if self.published.missing.contains(id) {
+            return None;
         }
         let mut at = self.source.len();
         while at > 0 {
@@ -118,9 +145,10 @@ impl TranscriptView {
                 continue;
             };
             let found = (at, Arc::new(document));
-            self.published.insert(id.to_owned(), found.clone());
+            self.published.found.insert(id.to_owned(), found.clone());
             return Some(found);
         }
+        self.published.missing.insert(id.to_owned());
         None
     }
 
@@ -207,7 +235,7 @@ mod tests {
         view.update(cx, |view, cx| {
             view.patch(0, rows.clone(), cx);
             for reveal in view.reveals.values_mut() {
-                reveal.settle(Instant::now());
+                reveal.settle();
             }
             view.rebuild(0, cx);
             assert!(view.rows.iter().any(|row| {
@@ -299,6 +327,33 @@ mod tests {
             );
             view.replace_history(Vec::new(), cx);
             assert!(view.visuals.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn an_unpublished_visual_is_looked_up_once_until_a_visual_arrives(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |view, cx| {
+            view.patch(
+                0,
+                vec![
+                    row("user", "Plot it".into()),
+                    row("assistant", "![Plot](visual:plot-9)".into()),
+                ],
+                cx,
+            );
+            assert!(view.published("plot-9").is_none());
+            assert!(view.published.missing.contains("plot-9"));
+            // More prose does not send the placed row back to the source.
+            view.patch(2, vec![row("assistant", "More".into())], cx);
+            assert!(view.published.missing.contains("plot-9"));
+
+            let mut visual = monocode_core::transcript::Transcript::default();
+            visual.begin(RowRole::Visual);
+            visual.append(&serde_json::to_string(&document("plot-9")).unwrap());
+            view.patch(3, visual.rows, cx);
+            assert!(view.published.missing.is_empty());
+            assert_eq!(view.published("plot-9").map(|(at, _)| at), Some(3));
         });
     }
 }

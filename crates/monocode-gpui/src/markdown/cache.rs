@@ -2,7 +2,13 @@
 //! working set. Font metrics and colors remain owned by GPUI/the current theme.
 use super::*;
 use crate::markdown_model::InlineStyle;
-use std::collections::HashMap;
+use gpui::ScrollHandle;
+use std::{collections::HashMap, rc::Rc};
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 pub(super) struct PreparedRun {
     pub range: Range<usize>,
@@ -20,6 +26,8 @@ pub(super) struct PreparedInline {
 }
 impl PreparedInline {
     pub fn new(runs: &[InlineRun], heading: bool) -> Self {
+        #[cfg(test)]
+        PREPARED.with(|count| count.set(count.get() + 1));
         let mut text = String::new();
         let mut prepared = Vec::new();
         let mut fonts = Vec::new();
@@ -74,14 +82,53 @@ impl PreparedInline {
     }
 }
 
+pub(super) struct PreparedCell {
+    /// Where the cell starts in its table part's selection text.
+    pub offset: usize,
+    pub inline: Option<PreparedInline>,
+}
+pub(super) fn table_cells(cells: &[Vec<Vec<InlineRun>>]) -> Vec<Vec<PreparedCell>> {
+    let mut offset = 0;
+    cells
+        .iter()
+        .map(|row| {
+            let prepared = row
+                .iter()
+                .map(|cell| {
+                    let prepared = PreparedCell {
+                        offset,
+                        inline: (!cell.iter().any(|run| run.style.code))
+                            .then(|| PreparedInline::new(cell, false)),
+                    };
+                    offset += runs_text(cell).len() + 1;
+                    prepared
+                })
+                .collect();
+            if row.is_empty() {
+                offset += 1;
+            }
+            prepared
+        })
+        .collect()
+}
+
 pub(crate) struct PreparedRow {
     pub row: Arc<MarkdownRow>,
     pub selection: SharedString,
     pub(super) inline: Option<PreparedInline>,
+    pub(super) cells: Vec<Vec<PreparedCell>>,
+    /// Shared by every part of one code fence or table, so they scroll
+    /// sideways together.
+    pub scroll: Option<ScrollHandle>,
+}
+struct Search {
+    at: usize,
+    query: String,
+    matcher: LiteralMatcher,
 }
 struct Entry {
     source: Arc<MarkdownRow>,
-    prepared: Arc<PreparedRow>,
+    prepared: Rc<PreparedRow>,
     frame: u64,
     bytes: usize,
 }
@@ -90,7 +137,8 @@ pub(crate) struct RenderCache {
     entries: HashMap<(usize, usize), Entry>,
     frame: u64,
     base: Option<String>,
-    search: Option<(usize, String)>,
+    search: Option<Search>,
+    scrolls: HashMap<(usize, usize), (ScrollHandle, u64)>,
 }
 const CACHE_ROWS: usize = 128;
 const CACHE_BYTES: usize = 2 * 1024 * 1024;
@@ -118,26 +166,83 @@ fn row_bytes(row: &MarkdownRow) -> usize {
             _ => 0,
         }
 }
+fn inline_bytes(inline: &PreparedInline) -> usize {
+    inline.text.len()
+        + inline.runs.capacity() * std::mem::size_of::<PreparedRun>()
+        + inline
+            .runs
+            .iter()
+            .map(|run| {
+                run.pieces.capacity() * std::mem::size_of::<(Range<usize>, Option<usize>)>()
+                    + run.style.link.as_ref().map_or(0, String::capacity)
+            })
+            .sum::<usize>()
+        + inline.urls.iter().map(String::capacity).sum::<usize>()
+        + inline.fonts.capacity() * std::mem::size_of::<(Range<usize>, SharedString)>()
+        + inline.links.capacity() * std::mem::size_of::<Range<usize>>()
+}
 impl RenderCache {
     pub fn retained_bytes(&self) -> usize {
         self.entries.values().map(|entry| entry.bytes).sum()
     }
     pub fn begin_frame(&mut self, base: &Option<String>, search: &Option<(usize, String)>) {
-        if &self.base != base || &self.search != search {
+        let same_search = match (&self.search, search) {
+            (Some(old), Some((at, query))) => old.at == *at && old.query == *query,
+            (None, None) => true,
+            _ => false,
+        };
+        if &self.base != base || !same_search {
             self.entries.clear();
             self.base.clone_from(base);
-            self.search.clone_from(search);
+        }
+        if !same_search {
+            self.search = search.as_ref().map(|(at, query)| Search {
+                at: *at,
+                query: query.clone(),
+                matcher: LiteralMatcher::new(query),
+            });
         }
         let previous = self.frame;
         self.entries.retain(|_, entry| entry.frame == previous);
+        self.scrolls.retain(|_, (_, frame)| *frame == previous);
         self.frame = self.frame.wrapping_add(1);
     }
-    pub fn get(&mut self, key: (usize, usize), source: &Arc<MarkdownRow>) -> Arc<PreparedRow> {
+    /// The search query, and whether the message starting at `message`
+    /// holds its current match.
+    pub fn search_for(&self, message: usize) -> Option<(&LiteralMatcher, bool)> {
+        self.search
+            .as_ref()
+            .map(|search| (&search.matcher, search.at == message))
+    }
+    /// The parts of one block are consecutive rows, so the block is named by
+    /// its message and its first part's ordinal.
+    fn scroll(
+        &mut self,
+        key: (usize, usize),
+        part: &Part,
+        held: Option<&ScrollHandle>,
+    ) -> Option<ScrollHandle> {
+        let chunk = match part {
+            Part::Code { lines, .. } => lines.start / PART_LINES,
+            Part::Table { chunk, .. } => *chunk,
+            _ => return None,
+        };
+        let frame = self.frame;
+        let (handle, touched) = self
+            .scrolls
+            .entry((key.0, key.1.saturating_sub(chunk)))
+            .or_insert_with(|| (held.cloned().unwrap_or_default(), frame));
+        *touched = frame;
+        Some(handle.clone())
+    }
+    pub fn get(&mut self, key: (usize, usize), source: &Arc<MarkdownRow>) -> Rc<PreparedRow> {
         if let Some(entry) = self.entries.get_mut(&key)
             && (Arc::ptr_eq(&entry.source, source) || entry.source == *source)
         {
             entry.frame = self.frame;
-            return entry.prepared.clone();
+            let prepared = entry.prepared.clone();
+            self.scroll(key, &prepared.row.part, prepared.scroll.as_ref());
+            return prepared;
         }
         if self.entries.len() >= CACHE_ROWS {
             // A large layout probe must not retain the whole transcript.
@@ -151,8 +256,8 @@ impl RenderCache {
             if let Some(base) = &self.base {
                 resolve_file_links(&mut row, base);
             }
-            if let Some((at, query)) = &self.search {
-                mark_row(&mut row, query, *at == key.0);
+            if let Some((matcher, current)) = self.search_for(key.0) {
+                mark_row(&mut row, matcher, current);
             }
             Arc::new(row)
         } else {
@@ -164,37 +269,29 @@ impl RenderCache {
             }
             _ => None,
         };
-        let prepared = Arc::new(PreparedRow {
-            selection: if matches!(row.part, Part::Code { .. }) {
-                SharedString::default()
-            } else {
-                selection_text(&row).into()
-            },
+        let cells = match &row.part {
+            Part::Table { cells, .. } => table_cells(cells),
+            _ => Vec::new(),
+        };
+        let prepared = Rc::new(PreparedRow {
+            selection: selection_text(&row).into(),
+            scroll: self.scroll(key, &row.part, None),
             row,
             inline,
+            cells,
         });
         let bytes = std::mem::size_of::<Entry>()
             + prepared.selection.len()
-            + prepared.inline.as_ref().map_or(0, |inline| {
-                inline.text.len()
-                    + inline.runs.capacity() * std::mem::size_of::<PreparedRun>()
-                    + inline
-                        .runs
-                        .iter()
-                        .map(|run| {
-                            run.pieces.capacity()
-                                * std::mem::size_of::<(Range<usize>, Option<usize>)>()
-                        })
-                        .sum::<usize>()
-                    + inline.urls.iter().map(String::capacity).sum::<usize>()
-                    + inline
-                        .runs
-                        .iter()
-                        .map(|run| run.style.link.as_ref().map_or(0, String::capacity))
-                        .sum::<usize>()
-                    + inline.fonts.capacity() * std::mem::size_of::<(Range<usize>, SharedString)>()
-                    + inline.links.capacity() * std::mem::size_of::<Range<usize>>()
-            })
+            + prepared.inline.as_ref().map_or(0, inline_bytes)
+            + prepared
+                .cells
+                .iter()
+                .flatten()
+                .map(|cell| {
+                    std::mem::size_of::<PreparedCell>()
+                        + cell.inline.as_ref().map_or(0, inline_bytes)
+                })
+                .sum::<usize>()
             + if Arc::ptr_eq(source, &prepared.row) {
                 0
             } else {
@@ -243,9 +340,9 @@ mod tests {
         let first = cache.get((1, 16), &source);
         assert_eq!(&*first.inline.as_ref().unwrap().text, "already here café");
         cache.begin_frame(&None, &None);
-        assert!(Arc::ptr_eq(&first, &cache.get((1, 16), &source)));
+        assert!(Rc::ptr_eq(&first, &cache.get((1, 16), &source)));
         let changed = cache.get((1, 16), &row("new text"));
-        assert!(!Arc::ptr_eq(&first, &changed));
+        assert!(!Rc::ptr_eq(&first, &changed));
         cache.begin_frame(&None, &None);
         cache.begin_frame(&None, &None);
         assert!(cache.entries.is_empty());
@@ -271,5 +368,54 @@ mod tests {
                 .iter()
                 .any(|run| run.style.search == Some(true))
         );
+    }
+
+    #[test]
+    fn the_search_query_is_compiled_once_and_again_only_when_it_changes() {
+        let mut cache = RenderCache::default();
+        let search = Some((3, "needle".to_owned()));
+        cache.begin_frame(&None, &search);
+        let first: *const LiteralMatcher = cache.search_for(3).unwrap().0;
+        assert!(cache.search_for(3).unwrap().1);
+        assert!(!cache.search_for(4).unwrap().1);
+        cache.begin_frame(&None, &search);
+        assert!(std::ptr::eq(first, cache.search_for(3).unwrap().0));
+        cache.begin_frame(&None, &Some((3, "other".into())));
+        assert_eq!(
+            cache.search_for(3).unwrap().0.ranges("an other one"),
+            vec![3..8]
+        );
+        cache.begin_frame(&None, &None);
+        assert!(cache.search_for(3).is_none());
+    }
+
+    #[test]
+    fn the_parts_of_one_block_share_a_sideways_scroll() {
+        let code = "let wide = 1;\n".repeat(PART_LINES * 2);
+        let parts: Vec<_> = rows(&Block::CodeBlock {
+            language: Some("rust".into()),
+            code: code.clone(),
+        })
+        .into_iter()
+        .map(Arc::new)
+        .collect();
+        assert_eq!(parts.len(), 2);
+        let mut cache = RenderCache::default();
+        cache.begin_frame(&None, &None);
+        let first = cache.get((1, 16), &parts[0]).scroll.clone().unwrap();
+        let second = cache.get((1, 17), &parts[1]).scroll.clone().unwrap();
+        first.set_offset(gpui::point(gpui::px(-40.), gpui::px(0.)));
+        assert_eq!(second.offset().x, gpui::px(-40.));
+        // Another block has its own, and the shared one outlives a rebuild of
+        // the streaming fence.
+        let other = cache.get((9, 16), &parts[0]).scroll.clone().unwrap();
+        assert_eq!(other.offset().x, gpui::px(0.));
+        cache.begin_frame(&None, &None);
+        let rebuilt = rows(&Block::CodeBlock {
+            language: Some("rust".into()),
+            code: code + "more\n",
+        });
+        let again = cache.get((1, 16), &Arc::new(rebuilt[0].clone()));
+        assert_eq!(again.scroll.as_ref().unwrap().offset().x, gpui::px(-40.));
     }
 }

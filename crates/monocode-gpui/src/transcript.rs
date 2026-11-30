@@ -22,6 +22,7 @@ pub(crate) mod selection;
 pub(crate) mod tasks;
 mod tools;
 mod user_links;
+pub(crate) use user_links::WorkItems;
 mod visuals;
 #[cfg(test)]
 pub(crate) use visuals::placements;
@@ -661,7 +662,7 @@ pub(crate) struct TranscriptView {
     /// Visual ids the answers place in their prose.
     placed: HashSet<String>,
     /// Placed visuals by id: their message's start and document.
-    published: HashMap<String, (usize, Arc<monocode_core::visual::VisualDocument>)>,
+    published: visuals::Published,
     history_position: Option<history::HistoryPosition>,
     history_start: usize,
     history_loading: bool,
@@ -750,6 +751,9 @@ pub(crate) struct TranscriptView {
     pub(crate) file_link_base: Option<String>,
     expanded: HashSet<usize>,
     agent_panels: tasks::AgentPanels,
+    tool_details: tools::ToolDetails,
+    /// The id of a tool the chat runs outside a turn (a manual compaction).
+    tool_outside_turn: Option<String>,
     /// User messages opened past their four-line clamp, by start.
     expanded_prompts: HashSet<usize>,
     /// Collapsed user messages whose later chunks are hidden, by start.
@@ -2453,7 +2457,7 @@ impl TranscriptView {
             attachment_images: HashMap::new(),
             visuals: HashMap::new(),
             placed: HashSet::new(),
-            published: HashMap::new(),
+            published: Default::default(),
             history_position: None,
             history_start: 0,
             history_loading: false,
@@ -2516,6 +2520,8 @@ impl TranscriptView {
             file_link_base: None,
             expanded: HashSet::new(),
             agent_panels: Default::default(),
+            tool_details: Default::default(),
+            tool_outside_turn: None,
             expanded_prompts: HashSet::new(),
             clamped_prompts: HashSet::new(),
             phases: HashMap::new(),
@@ -2593,7 +2599,7 @@ impl TranscriptView {
         }
         if !self.smooth_reveal {
             for reveal in self.reveals.values_mut() {
-                reveal.settle(Instant::now());
+                reveal.settle();
             }
         }
         self.rebuild(0, cx);
@@ -2624,9 +2630,8 @@ impl TranscriptView {
                     .saturating_add(bytes(&self.source[message]));
             }
         }
-        let now = Instant::now();
         for reveal in self.reveals.values_mut() {
-            reveal.settle(now);
+            reveal.settle();
         }
         self.streaming(false, cx);
         self.rebuild(start, cx);
@@ -2741,7 +2746,6 @@ impl TranscriptView {
             return;
         }
         self.selection.clear();
-        let now = Instant::now();
         // Settled tabs retain their parsed rows, measured heights and scroll
         // anchor. Only undisplayed text or outgoing animation rows need a
         // source rebuild when visibility changes.
@@ -2772,7 +2776,7 @@ impl TranscriptView {
         self.entrances.clear();
         self.follow = Follow::default();
         for reveal in self.reveals.values_mut() {
-            reveal.settle(now);
+            reveal.settle();
         }
         self.visible = false;
         for scroll in self.phase_scrolls.values_mut() {
@@ -2886,6 +2890,7 @@ impl TranscriptView {
             "transcript patches must be contiguous"
         );
         let known = self.source.len();
+        let patches_visual = rows.iter().any(|row| row.role == RowRole::Visual);
         for (ix, row) in rows.into_iter().enumerate() {
             let ix = start + ix;
             let bytes = row.text.capacity();
@@ -2906,7 +2911,7 @@ impl TranscriptView {
         if start == 0 {
             self.placed.clear();
         }
-        self.published.retain(|_, (at, _)| *at < start);
+        self.published.patched(start, patches_visual);
         let placed = self.placed.len();
         for row in &self.source[start..] {
             if row.role == RowRole::Assistant {
@@ -4084,7 +4089,7 @@ impl TranscriptView {
         });
         paced.update(text, now);
         if !self.visible || !self.smooth_reveal || reduced {
-            paced.settle(now);
+            paced.settle();
         }
         paced.step(now, self.streaming && end == self.source.len());
     }
@@ -4462,6 +4467,7 @@ impl TranscriptView {
         fence: Arc<Fence>,
         lines: std::ops::Range<usize>,
         ix: usize,
+        prepared: Option<&markdown::PreparedRow>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         self.highlight(&fence, cx);
@@ -4471,13 +4477,23 @@ impl TranscriptView {
         let code = fence.code.clone();
         let copied = self.copied == Some(key);
         let file_link = fence.path.as_ref().map(|raw| {
-            let (path, location) = crate::file_editor::file_location(
+            markdown::file_target(
                 raw,
                 self.file_link_base.as_deref().unwrap_or(""),
-            );
-            let (line, column) = location.unwrap_or((fence.start_line, 1));
-            format!("{path}:{line}:{column}")
+                Some(fence.start_line),
+            )
         });
+        let row_key = self.rows[ix].key;
+        let message = &self.messages[self.rows[ix].message];
+        let (message_start, assistant) = (message.start, message.role == RowRole::Assistant);
+        let selection = self
+            .text_selection(row_key, message_start, assistant, cx)
+            .map(|selection| {
+                selection.with_text(prepared.map_or_else(
+                    || markdown::code_text(&fence, lines.clone()).into(),
+                    |prepared| prepared.selection.clone(),
+                ))
+            });
         div()
             .relative()
             .w_full()
@@ -4593,26 +4609,21 @@ impl TranscriptView {
                 div()
                     .id(("code-scroll", ix))
                     .overflow_x_scroll()
+                    .when_some(prepared.and_then(|p| p.scroll.as_ref()), |d, scroll| {
+                        d.track_scroll(scroll)
+                    })
                     .w_full()
                     .py(px(10.))
                     .pr_2()
                     .when(first && !fence.label.is_empty(), |d| {
                         d.border_t_1().border_color(content(0.1))
                     })
-                    .child(markdown::code_lines_selected(
+                    .child(markdown::code_lines(
                         &fence,
                         lines,
                         self.highlights.get(&key).and_then(|v| v.as_deref()),
-                        self.search_match.as_ref().map_or("", |(_, q)| q.as_str()),
-                        self.search_match
-                            .as_ref()
-                            .is_some_and(|(start, _)| *start == self.rows[ix].key.0),
-                        self.text_selection(
-                            self.rows[ix].key,
-                            self.messages[self.rows[ix].message].start,
-                            self.messages[self.rows[ix].message].role == RowRole::Assistant,
-                            cx,
-                        ),
+                        self.markdown_cache.search_for(row_key.0),
+                        selection,
                     )),
             )
             .into_any_element()
@@ -5100,8 +5111,9 @@ impl TranscriptView {
                 // until whatever comes next arrives, so the hand-off to the
                 // group header never drops the loader.
                 let tiled = group.is_none() && !call.is_milestone() && call.panel_kind().is_none();
-                let loading =
-                    tiled && (call.state == ToolState::Running || live) && !cx.reduce_motion();
+                let loading = tiled
+                    && (self.running_live(call.as_ref(), message_start) || live)
+                    && !cx.reduce_motion();
                 div()
                     .relative()
                     .w_full()
@@ -5142,23 +5154,15 @@ impl TranscriptView {
                         div()
                             .when(tiled, |d| d.min_w_0().flex_1())
                             .opacity(step_opacity)
-                            .child(self.tool(*call, message_start, tiled, cx)),
+                            .child(self.tool(*call, message_start, None, None, tiled, cx)),
                     )
                     .into_any_element()
             }
             Body::Reasoning => {
-                let summary = self.messages[row.message]
-                    .parser
-                    .tree()
-                    .blocks
-                    .iter()
-                    .flat_map(|block| markdown::rows(&block.block))
-                    .map(|row| markdown::row_text(&row))
-                    .find(|text| !text.trim().is_empty())
-                    .unwrap_or_else(|| "Thinking…".into())
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let summary = match self.messages[row.message].parser.summary(markdown::summary) {
+                    "" => "Thinking…".to_owned(),
+                    summary => summary.to_owned(),
+                };
                 let open = self.expanded.contains(&message_start);
                 div()
                     .id(("thinking", message_start))
@@ -5190,11 +5194,11 @@ impl TranscriptView {
                 let prepared = self.markdown_cache.get(row.key, md);
                 let md = &prepared.row;
                 let body = if let Part::Code { fence, lines } = &md.part {
-                    self.code(fence.clone(), lines.clone(), ix, cx)
+                    self.code(fence.clone(), lines.clone(), ix, Some(&prepared), cx)
                 } else if let Part::Visual { id, caption } = &md.part {
                     self.placed_visual(id, caption, cx)
                 } else {
-                    markdown::body_selected(
+                    markdown::body(
                         md,
                         format!("md-{ix}").into(),
                         if reasoning {
@@ -5205,7 +5209,6 @@ impl TranscriptView {
                             markdown::Tone::Normal
                         },
                         self.reveals.get(&message_start).map(|r| &r.fades),
-                        self.frame_now,
                         if reasoning {
                             None
                         } else {
@@ -5367,12 +5370,7 @@ impl TranscriptView {
                                             .with_highlights(markdown::mark_styles(
                                                 &text,
                                                 vec![],
-                                                self.search_match
-                                                    .as_ref()
-                                                    .map_or("", |(_, q)| q.as_str()),
-                                                self.search_match.as_ref().is_some_and(
-                                                    |(start, _)| *start == message_start,
-                                                ),
+                                                self.markdown_cache.search_for(message_start),
                                             ));
                                         let layout = styled.layout().clone();
                                         let child = styled.into_any_element();
@@ -6190,7 +6188,7 @@ mod scroll_tests {
     }
     fn settle(view: &mut TranscriptView, cx: &mut Context<TranscriptView>) {
         for reveal in view.reveals.values_mut() {
-            reveal.settle(Instant::now());
+            reveal.settle();
         }
         view.prompt_rise = None;
         view.motions.clear();
@@ -7720,5 +7718,52 @@ mod scroll_tests {
                 assert!(!view.show_jump && view.list.is_following_tail());
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_parts_of_one_code_fence_scroll_sideways_together(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(800.), px(1400.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| TranscriptView::new()),
+            )
+            .unwrap()
+        });
+        let line = format!("let wide = \"{}\";\n", "w".repeat(300));
+        let answer = format!("```rust\n{}```", line.repeat(30));
+        window
+            .update(cx, |view, _, cx| {
+                view.patch(0, vec![row("user", "Show"), row("assistant", &answer)], cx);
+                settle(view, cx);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        display_frames(visual);
+        let x = |visual: &mut gpui::VisualTestContext, line: &'static str| {
+            visual.debug_bounds(line).unwrap().origin.x
+        };
+        let (first, second) = (x(visual, "code-line-0"), x(visual, "code-line-24"));
+        let target = visual.debug_bounds("code-line-0").unwrap().origin + point(px(100.), px(10.));
+        visual.simulate_event(gpui::ScrollWheelEvent {
+            position: target,
+            delta: gpui::ScrollDelta::Pixels(point(px(-120.), px(0.))),
+            ..Default::default()
+        });
+        display_frames(visual);
+        assert!(
+            x(visual, "code-line-0") < first,
+            "the wheel scrolls the first part"
+        );
+        assert_eq!(
+            x(visual, "code-line-24") - second,
+            x(visual, "code-line-0") - first
+        );
     }
 }

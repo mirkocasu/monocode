@@ -8,7 +8,7 @@ use gpui::{
     AnyElement, Context, ListAlignment, ListState, Render, Role, SharedString, Window, div, list,
     prelude::*, px,
 };
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 
 pub(super) struct DocumentData {
     metadata: Option<String>,
@@ -160,9 +160,9 @@ impl SkillDocument {
                 .border_color(content(0.1))
                 .bg(content(0.03))
                 .py_2()
-                .child(markdown::code_lines(fence, lines.clone(), None, "", false))
+                .child(markdown::code_lines(fence, lines.clone(), None, None, None))
                 .into_any_element(),
-            _ => markdown::body(row, id, Tone::Normal, None, Instant::now()),
+            _ => markdown::body(row, id, Tone::Normal, None, None, None),
         };
         frame
             .pt(px(if at == 0 { 16. } else { row.gap }))

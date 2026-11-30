@@ -181,10 +181,20 @@ impl PacedText {
             return;
         }
         if !text.starts_with(&self.target) {
-            self.shown = 0;
-            self.position = 0.;
-            self.fades = WordFades::default();
-            self.target.clear();
+            // A rewrite keeps showing what it shares with the shown text, and
+            // paces in only the rest.
+            let mut common = self
+                .target
+                .bytes()
+                .zip(text.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            while !text.is_char_boundary(common) {
+                common -= 1;
+            }
+            self.shown = self.shown.min(common);
+            self.position = self.position.min(self.shown as f64);
+            self.target.truncate(common);
         } else {
             self.gap_ms = self.gap_ms * 0.7
                 + (now.duration_since(self.burst).as_secs_f64() * 1000.).min(1000.) * 0.3;
@@ -248,7 +258,7 @@ impl PacedText {
     pub fn active(&self, now: Instant) -> bool {
         self.behind() || self.fades.active(now)
     }
-    pub fn settle(&mut self, _now: Instant) {
+    pub fn settle(&mut self) {
         self.shown = self.target.len();
         self.position = self.shown as f64;
         self.fades.groups = VecDeque::new();
@@ -413,11 +423,24 @@ mod tests {
     }
 
     #[test]
+    fn a_rewrite_keeps_showing_the_text_it_shares() {
+        let now = Instant::now();
+        let mut text = PacedText::new("", true, now);
+        text.update("Hello brave new world", now);
+        text.settle();
+        text.update("Hello brave née", now + Duration::from_millis(40));
+        assert_eq!(text.text(), "Hello brave n");
+        assert!(text.behind());
+        text.update("Hi", now + Duration::from_millis(80));
+        assert_eq!(text.text(), "H");
+    }
+
+    #[test]
     fn settling_never_replays_old_words_and_cadence_is_bounded() {
         let now = Instant::now();
         let mut text = PacedText::new("one two", true, now);
         text.words(2, now);
-        text.settle(now);
+        text.settle();
         text.words(2, now);
         assert!(text.fades.groups.is_empty());
         text.update("one two three", now + Duration::from_millis(20));

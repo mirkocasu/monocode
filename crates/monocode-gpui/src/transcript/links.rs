@@ -44,12 +44,15 @@ pub(crate) fn path_hints(rows: &[Row]) -> Vec<PathBuf> {
 /// agents cite files relative to the folder they `cd`'d into, or by name.
 /// Blocking; call it off the UI thread.
 pub(crate) fn existing_or_located(path: &str, bases: &[PathBuf], rows: &[Row]) -> String {
-    let written = Path::new(path);
-    if files::remote::is_remote(written) || written.exists() {
+    if !needs_locating(path) {
         return path.into();
     }
-    files::locate_link(written, bases, &path_hints(rows))
+    files::locate_link(Path::new(path), bases, &path_hints(rows))
         .map_or_else(|| path.into(), |found| found.to_string_lossy().into_owned())
+}
+fn needs_locating(path: &str) -> bool {
+    let written = Path::new(path);
+    !files::remote::is_remote(written) && !written.exists()
 }
 
 #[derive(Default)]
@@ -72,18 +75,10 @@ enum Target {
 }
 impl Target {
     fn resolve(url: &str, base: Option<&str>) -> Option<Self> {
-        let lower = url.to_ascii_lowercase();
-        if lower.starts_with("https://")
-            || lower.starts_with("http://")
-            || lower.starts_with("mailto:")
-        {
-            return Some(Self::Web(url.into()));
-        }
-        if url.is_empty()
-            || url.starts_with(['#', '?'])
-            || (url.contains("://") && !url.starts_with("file://"))
-        {
-            return None;
+        match markdown::link_kind(url) {
+            markdown::LinkKind::Web => return Some(Self::Web(url.into())),
+            markdown::LinkKind::Inert => return None,
+            markdown::LinkKind::File => {}
         }
         let (path, location) = crate::file_editor::file_location(url, base.unwrap_or(""));
         if !Path::new(&path).is_absolute() {
@@ -128,6 +123,14 @@ impl TranscriptView {
     /// The rows `existing_or_located` reads, copied for a background lookup.
     pub(crate) fn link_hint_rows(&self) -> Vec<Row> {
         self.source[self.source.len().saturating_sub(HINT_ROWS)..].to_vec()
+    }
+    /// `link_hint_rows`, when `path` has to be looked up at all.
+    fn hint_rows_for(&self, path: &str) -> Vec<Row> {
+        if needs_locating(path) {
+            self.link_hint_rows()
+        } else {
+            Vec::new()
+        }
     }
     pub(super) fn open_link_menu(
         &mut self,
@@ -184,10 +187,7 @@ impl TranscriptView {
                 cx.write_to_clipboard(ClipboardItem::new_string(url.clone()))
             }
             ("open-monocode", Target::File { path, location, .. }) => {
-                let target = location.map_or_else(
-                    || path.clone(),
-                    |(line, column)| format!("{path}:{line}:{column}"),
-                );
+                let target = markdown::location_target(path, *location);
                 window.dispatch_action(Box::new(crate::file_editor::OpenPath(target)), cx);
             }
             ("copy-path", Target::File { path, .. }) => {
@@ -199,7 +199,7 @@ impl TranscriptView {
             ("open-default" | "reveal", Target::File { path, base, .. }) => {
                 let path = path.clone();
                 let bases: Vec<PathBuf> = base.iter().map(PathBuf::from).collect();
-                let rows = self.link_hint_rows();
+                let rows = self.hint_rows_for(&path);
                 let external = action == "open-default";
                 let work = cx.background_executor().spawn(async move {
                     let path = existing_or_located(&path, &bases, &rows);
@@ -274,5 +274,50 @@ impl TranscriptView {
                 )
             })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn hint_rows_are_copied_only_for_a_file_that_has_to_be_found(cx: &mut TestAppContext) {
+        let folder =
+            std::env::temp_dir().join(format!("monocode-link-hints-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let existing = folder.join("present.rs");
+        std::fs::write(&existing, "fn main() {}").unwrap();
+        let missing = folder.join("absent.rs");
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |view, cx| {
+            let row = |role: &str, text: &str| Row {
+                role: role.into(),
+                text: text.into(),
+                first: true,
+                sent_at: None,
+            };
+            view.patch(0, vec![row("user", "Look"), row("assistant", "Done")], cx);
+            assert!(view.hint_rows_for(&existing.to_string_lossy()).is_empty());
+            assert_eq!(view.hint_rows_for(&missing.to_string_lossy()).len(), 2);
+        });
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn the_link_menu_and_a_click_agree_on_which_links_open() {
+        assert!(matches!(
+            Target::resolve("HTTPS://example.com", None),
+            Some(Target::Web(_))
+        ));
+        assert!(Target::resolve("?page=2", Some("/p")).is_none());
+        assert!(matches!(
+            Target::resolve("src/a.rs:4", Some("/p")),
+            Some(Target::File {
+                location: Some((4, 1)),
+                ..
+            })
+        ));
     }
 }

@@ -7,7 +7,6 @@ use crate::{
 };
 use gpui::{Context, EventEmitter, FontWeight, Render, Role, Window, div, img, prelude::*, px};
 use monocode_core::store::Store;
-use std::time::Instant;
 const MARKER: &str = "monocode.installedUpdate";
 
 /// Show the marker once, after the expected version is actually running. The
@@ -278,7 +277,8 @@ impl Render for WhatsNew {
                     format!("whats-new-row-{ix}").into(),
                     Tone::Normal,
                     None,
-                    Instant::now(),
+                    None,
+                    None,
                 ),
             ));
         }

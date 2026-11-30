@@ -46,7 +46,7 @@ fn prepare_parsers(rows: &[Row], offset: usize, mono: bool) -> HashMap<usize, Ma
             .unwrap_or(rows.len());
         if rows[at].role == RowRole::Assistant || (!mono && rows[at].role == RowRole::Reasoning) {
             let text: String = rows[at..end].iter().map(|row| row.text.as_str()).collect();
-            let mut parser = MarkdownParser::new();
+            let mut parser = MarkdownParser::default();
             parser.set_text(&text);
             parsers.insert(offset + at, parser);
         }
@@ -226,6 +226,7 @@ impl TranscriptView {
         let mut source = page.rows;
         source.append(&mut self.source);
         self.source = source;
+        self.published.clear();
         for (turn, info) in page.turns {
             self.turns.entry(turn).or_insert(info);
         }
@@ -344,6 +345,9 @@ impl TranscriptView {
         self.elapsed.retain(|&start, _| start < len);
         self.expanded.retain(|&start| start < len);
         self.phases.retain(|&start, _| start < len);
+        self.agent_panels.retain_sources(len);
+        self.tool_details.retain_sources(len);
+        self.work_item_cards.retain_sources(len);
         self.phase_layouts.clear();
         self.attachment_images.clear();
         self.visuals.clear();
@@ -411,6 +415,7 @@ impl TranscriptView {
             following: self.list.is_following_tail(),
         });
         self.source = Vec::new();
+        self.published.clear();
         self.source_bytes = 0;
         self.history_start = 0;
         self.history_loading = false;
@@ -462,6 +467,7 @@ impl TranscriptView {
         self.drop_older_history();
         // Reopening also handles a source that became empty in another window.
         self.source = Vec::new();
+        self.published.clear();
         self.source_bytes = 0;
         self.messages = Vec::new();
         self.rows = Vec::new();

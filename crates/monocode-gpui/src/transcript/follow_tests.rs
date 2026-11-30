@@ -2696,7 +2696,7 @@ fn empty_and_unrevealed_replacements_do_not_reopen_previous_work(cx: &mut TestAp
                 Some(4),
                 "paced text must be visible before it replaces the current block"
             );
-            view.reveals.get_mut(&5).unwrap().settle(Instant::now());
+            view.reveals.get_mut(&5).unwrap().settle();
             view.rebuild(5, cx);
             assert_eq!(view.fold_targets[&1], Some(5));
             assert!(
