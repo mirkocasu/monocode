@@ -234,6 +234,9 @@ impl UiRow {
         self.phase_group().is_some()
     }
 }
+/// Older turns are shown once the reader is this many rows from the first
+/// one shown, so scrolling up does not stop at the edge of a page.
+const HISTORY_LEAD_ROWS: usize = 16;
 const TOP_INSET: f32 = 20.;
 // Saved drafts are presentation rows, outside the provider transcript.
 const SAVED_DRAFT_START: usize = usize::MAX - 1;
@@ -715,6 +718,8 @@ pub(crate) struct TranscriptView {
     /// The last page read failed; only a scroll retries it.
     history_failed: bool,
     history_search: Option<(usize, String)>,
+    /// The outline prompt to scroll to once the turns down to it are shown.
+    history_jump: Option<usize>,
     prepared_parsers: HashMap<usize, MarkdownParser>,
     mono: bool,
     mono_groups: std::cell::RefCell<HashMap<usize, usize>>,
@@ -2521,6 +2526,7 @@ impl TranscriptView {
             history_pager: None,
             history_failed: false,
             history_search: None,
+            history_jump: None,
             prepared_parsers: HashMap::new(),
             mono: false,
             mono_groups: Default::default(),
@@ -5868,7 +5874,7 @@ impl Render for TranscriptView {
             && self.list.bounds_for_item(0).is_some();
         if (std::mem::take(&mut self.history_requested)
             && !self.list.is_following_tail()
-            && top.item_ix <= 2)
+            && top.item_ix <= HISTORY_LEAD_ROWS)
             || short
         {
             self.load_older_history(cx);
