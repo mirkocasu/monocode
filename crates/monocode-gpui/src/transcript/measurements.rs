@@ -31,8 +31,13 @@ pub(super) struct Measurements {
 }
 struct RetainedHeight {
     height: Pixels,
-    row: UiRow,
+    /// The measured row's content.
+    stamp: u64,
     after_receipt: bool,
+    /// The rows around it, for a row whose spacing depends on them.
+    neighbors: Option<(u64, u64)>,
+    /// A Mermaid diagram, which is drawn again when diagrams finish rendering.
+    diagram: bool,
     frame: u64,
     /// The layout epoch it was measured in, for rows whose height also
     /// depends on transcript state; text rows depend on their content alone.
@@ -158,12 +163,9 @@ impl TranscriptView {
         let generation = markdown::mermaid::generation(cx);
         if self.measurements.diagram_generation != generation {
             self.measurements.diagram_generation = generation;
-            self.measurements.retained.retain(|_, entry| {
-                !matches!(&entry.row.body, Body::Markdown(md) if matches!(md.part, markdown::Part::Mermaid { .. }))
-            });
+            self.measurements.retained.retain(|_, entry| !entry.diagram);
             for (ix, row) in self.rows.iter().enumerate() {
-                if matches!(&row.body, Body::Markdown(md) if matches!(md.part, markdown::Part::Mermaid { .. }))
-                {
+                if is_diagram(row) {
                     self.list.remeasure_items(ix..ix + 1);
                 }
             }
@@ -215,6 +217,7 @@ impl TranscriptView {
             return *height;
         }
         let key = self.rows[ix].key;
+        let stamp = self.rows[ix].stamp;
         let retention = retention(
             &self.rows[ix],
             &self.messages,
@@ -224,10 +227,18 @@ impl TranscriptView {
         let stable = retention.is_some();
         let epoch = self.measurements.layout_epoch;
         let after_receipt = after_receipt(&self.rows, &self.messages, ix);
+        let neighbors = (retention == Some(Retention::Neighbors)).then(|| {
+            let stamp = |ix: Option<usize>| {
+                ix.and_then(|ix| self.rows.get(ix))
+                    .map_or(0, |row| row.stamp)
+            };
+            (stamp(ix.checked_sub(1)), stamp(Some(ix + 1)))
+        });
         if stable
             && let Some(retained) = self.measurements.retained.get_mut(&key)
-            && same_row(&retained.row, &self.rows[ix])
+            && retained.stamp == stamp
             && retained.after_receipt == after_receipt
+            && retained.neighbors == neighbors
             && retained.epoch.is_none_or(|at| at == epoch)
         {
             retained.frame = self.measurements.frame;
@@ -278,10 +289,12 @@ impl TranscriptView {
                 key,
                 RetainedHeight {
                     height,
-                    row: self.rows[ix].clone(),
+                    stamp,
                     after_receipt,
+                    neighbors,
+                    diagram: is_diagram(&self.rows[ix]),
                     frame: self.measurements.frame,
-                    epoch: (retention == Some(Retention::Epoch)).then_some(epoch),
+                    epoch: (retention != Some(Retention::Content)).then_some(epoch),
                 },
             );
         }
@@ -296,6 +309,13 @@ enum Retention {
     Content,
     /// While its content is unchanged, within one layout epoch.
     Epoch,
+    /// Within one layout epoch, while its content and the rows next to it,
+    /// which set its spacing, are unchanged.
+    Neighbors,
+}
+
+fn is_diagram(row: &UiRow) -> bool {
+    matches!(&row.body, Body::Markdown(md) if matches!(md.part, markdown::Part::Mermaid { .. }))
 }
 
 /// How a row's measured height can be reused, if at all.
@@ -327,12 +347,18 @@ fn retention(
         // patch, and every such change notifies the transcript.
         Body::Markdown(_) | Body::Tool { .. } | Body::Reasoning => Some(Retention::Epoch),
         Body::Phase { group, .. } if !windowed.contains(group) => Some(Retention::Epoch),
+        // A bubble, a work line and an action strip change height only with
+        // their text or state, and every such change notifies the transcript;
+        // entrances and hover fades move and dim them without resizing.
+        Body::Plain(_) | Body::WorkLine { .. } | Body::Actions { .. } => Some(Retention::Neighbors),
         _ => None,
     }
 }
 
-/// `same_layout`, extended to the rows `retention` keeps within an epoch.
-fn same_row(a: &UiRow, b: &UiRow) -> bool {
+/// Whether a rebuilt row would lay out as the row it replaces, as far as the
+/// row itself says: `same_layout`, extended to the other rows `retention`
+/// keeps and the rows that stand next to them.
+pub(super) fn same_content(a: &UiRow, b: &UiRow) -> bool {
     if same_layout(a, b) {
         return true;
     }
@@ -362,7 +388,9 @@ fn same_row(a: &UiRow, b: &UiRow) -> bool {
                     && tail == other_tail
                     && live == other_live
             }
-            (Body::Reasoning, Body::Reasoning) => true,
+            (Body::Reasoning, Body::Reasoning)
+            | (Body::MonoDivider, Body::MonoDivider)
+            | (Body::SavedDraft, Body::SavedDraft) => true,
             (
                 Body::Phase {
                     title,
@@ -382,6 +410,23 @@ fn same_row(a: &UiRow, b: &UiRow) -> bool {
                     && icon == other_icon
                     && active == other_active
             }
+            (Body::Plain(text), Body::Plain(other)) => text == other,
+            (
+                Body::WorkLine { turn, expandable },
+                Body::WorkLine {
+                    turn: other_turn,
+                    expandable: other_expandable,
+                },
+            ) => turn == other_turn && expandable == other_expandable,
+            (
+                Body::Actions { turn, complete },
+                Body::Actions {
+                    turn: other_turn,
+                    complete: other_complete,
+                },
+            ) => turn == other_turn && complete == other_complete,
+            (Body::Pending(ix), Body::Pending(other)) => ix == other,
+            (Body::Launch(id), Body::Launch(other)) => id == other,
             _ => false,
         }
 }
@@ -445,6 +490,7 @@ pub(super) fn same_layout(a: &UiRow, b: &UiRow) -> bool {
 mod tests {
     use super::*;
     use gpui::{Entity, Render, TestAppContext, WindowBounds, WindowOptions, point};
+    use monocode_core::tool::{ToolCall, ToolState};
     use std::{cell::RefCell, rc::Rc, time::Duration};
 
     type Probe = Box<dyn FnOnce(&mut TranscriptView, &mut Window, &mut Context<TranscriptView>)>;
@@ -997,6 +1043,146 @@ mod tests {
                 view.reveals.is_empty(),
                 "unanimated history must not retain reveal text or word timings"
             );
+        });
+    }
+    fn tool(id: &str, output: &str) -> Row {
+        let mut call = ToolCall::new(id, "Bash");
+        call.input = format!(r#"{{"command":"rg {id} src"}}"#);
+        call.output = output.into();
+        call.state = ToolState::Completed;
+        row("tool", &serde_json::to_string(&call).unwrap())
+    }
+
+    fn settled_turn(window: gpui::WindowHandle<Fixture>, cx: &mut TestAppContext) {
+        window
+            .update(cx, |fixture, _, cx| {
+                fixture.transcript.update(cx, |view, cx| {
+                    view.patch(
+                        1,
+                        vec![
+                            tool("first", "one"),
+                            tool("second", "two"),
+                            row("assistant", "The answer after the work."),
+                        ],
+                        cx,
+                    );
+                    view.streaming(false, cx);
+                    view.motions.clear();
+                })
+            })
+            .unwrap();
+        render(window, cx);
+        render(window, cx);
+    }
+
+    #[gpui::test]
+    fn paint_only_frames_measure_no_settled_row_again(cx: &mut TestAppContext) {
+        let window = chat(cx);
+        settled_turn(window, cx);
+        let transcript = window
+            .update(cx, |fixture, _, _| fixture.transcript.clone())
+            .unwrap();
+        let (passes, fresh) = transcript.update(cx, |view, _| {
+            assert!(view.list.is_following_tail());
+            for kind in ["prompt", "work line", "actions"] {
+                assert!(
+                    view.rows.iter().any(|row| match (&row.body, kind) {
+                        (Body::Plain(_), "prompt") => true,
+                        (Body::WorkLine { .. }, "work line") => true,
+                        (Body::Actions { complete, .. }, "actions") => *complete,
+                        _ => false,
+                    }),
+                    "the followed tail holds a {kind} row"
+                );
+            }
+            (view.render_passes, view.measurements.fresh)
+        });
+        // The shimmer, the working clock and word fades repaint without
+        // notifying; following measures the tail on each of those frames.
+        for _ in 0..3 {
+            window
+                .update(cx, |fixture, _, cx| {
+                    fixture.transcript.update(cx, |_, cx| cx.notify_paint())
+                })
+                .unwrap();
+            cx.run_until_parked();
+        }
+        transcript.update(cx, |view, _| {
+            assert_eq!(view.render_passes, passes + 3, "each repaint drew a frame");
+            assert_eq!(
+                view.measurements.fresh, fresh,
+                "no row of the settled tail was rendered to be measured"
+            );
+        });
+        // A state change may resize rows, so its frame measures them again.
+        window
+            .update(cx, |fixture, _, cx| {
+                fixture.transcript.update(cx, |_, cx| cx.notify())
+            })
+            .unwrap();
+        cx.run_until_parked();
+        transcript.update(cx, |view, _| assert!(view.measurements.fresh > fresh));
+    }
+
+    #[gpui::test]
+    fn a_row_spaced_by_its_neighbors_is_measured_again_when_one_changes(cx: &mut TestAppContext) {
+        let window = chat(cx);
+        settled_turn(window, cx);
+        probe(window, cx, |view, window, cx| {
+            let actions = view
+                .rows
+                .iter()
+                .position(|row| matches!(row.body, Body::Actions { .. }))
+                .unwrap();
+            let height = view.measure_row_height(actions, window, cx);
+            let before = view.measurements.fresh;
+            view.measurements.rows_changed();
+            assert_eq!(view.measure_row_height(actions, window, cx), height);
+            assert_eq!(view.measurements.fresh, before);
+
+            view.row_stamp += 1;
+            view.rows[actions - 1].stamp = view.row_stamp;
+            view.measurements.rows_changed();
+            view.measure_row_height(actions, window, cx);
+            assert_eq!(view.measurements.fresh, before + 1);
+        });
+    }
+
+    #[gpui::test]
+    fn an_unchanged_tool_row_keeps_its_stamp_and_height_through_a_rebuild(cx: &mut TestAppContext) {
+        let window = chat(cx);
+        settled_turn(window, cx);
+        probe(window, cx, |view, window, cx| {
+            view.phases.insert(1, true);
+            view.work_folds.insert(1, true);
+            view.rebuild_rows(0, cx);
+            view.motions.clear();
+            let tools = |view: &TranscriptView| -> Vec<(usize, u64)> {
+                view.rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| matches!(row.body, Body::Tool { .. }))
+                    .map(|(ix, row)| (ix, row.stamp))
+                    .collect()
+            };
+            let shown = tools(view);
+            assert_eq!(shown.len(), 2);
+            for &(ix, _) in &shown {
+                view.measure_row_height(ix, window, cx);
+            }
+            let before = view.measurements.fresh;
+
+            // The second tool's output grows; the first is decoded again
+            // from the same source and is the same row.
+            view.patch(2, vec![tool("second", "two\nthree\nfour")], cx);
+            view.motions.clear();
+            let rebuilt = tools(view);
+            assert_eq!(rebuilt[0].1, shown[0].1);
+            assert_ne!(rebuilt[1].1, shown[1].1);
+            view.measure_row_height(rebuilt[0].0, window, cx);
+            assert_eq!(view.measurements.fresh, before);
+            view.measure_row_height(rebuilt[1].0, window, cx);
+            assert_eq!(view.measurements.fresh, before + 1);
         });
     }
 }

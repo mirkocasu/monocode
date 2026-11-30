@@ -932,7 +932,7 @@ fn agent_step(
     if step.kind == "tool" {
         let mut call = step.to_tool_call();
         call.id = identity.clone();
-        return view.tool(call, start, Some(&identity), Some(width), false, cx);
+        return view.tool(&call, start, Some(&identity), Some(width), false, cx);
     }
     let reasoning = step.kind == "reasoning";
     let key = format!("agent-note:{start}:{identity}");

@@ -154,15 +154,15 @@ enum Copied {
 }
 #[derive(Clone)]
 enum Body {
-    RemotePlan(crate::conversation::remote_plans::Plan),
+    RemotePlan(Arc<crate::conversation::remote_plans::Plan>),
     SavedDraft,
     Markdown(Arc<MarkdownRow>),
     /// A dithered break between text replies in one Mono turn.
     MonoDivider,
     Visual(Arc<monocode_core::visual::VisualDocument>),
     Plain(SharedString),
-    Interjection(monocode_core::transcript::Interjection),
-    MonoCard(serde_json::Value),
+    Interjection(Arc<monocode_core::transcript::Interjection>),
+    MonoCard(Arc<serde_json::Value>),
     /// A queued message's bubble, by its index in `pending`.
     Pending(usize),
     /// LaunchedSessionCard for a session the run started.
@@ -170,7 +170,7 @@ enum Body {
     /// A commit pill turn's status line, then its card.
     GitAction(Arc<git_turns::GitCard>),
     Tool {
-        call: Box<ToolCall>,
+        call: Arc<ToolCall>,
         group: Option<usize>,
         tail: bool,
         /// Its phase is still the live end of the turn.
@@ -203,8 +203,25 @@ struct UiRow {
     work_tail: bool,
     /// Reasoning headers and their expanded Markdown share the tool phase.
     thought_phase: Option<(usize, bool)>,
+    /// Its content's generation: a rebuilt row keeps the stamp of the row it
+    /// replaces while it would lay out the same, so a measured height can be
+    /// checked against one number.
+    stamp: u64,
 }
 impl UiRow {
+    fn new(key: (usize, usize), body: Body, message: usize) -> Self {
+        Self {
+            key,
+            body,
+            message,
+            first: false,
+            last: false,
+            work: false,
+            work_tail: false,
+            thought_phase: None,
+            stamp: 0,
+        }
+    }
     fn phase_group(&self) -> Option<usize> {
         self.thought_phase
             .map(|(group, _)| group)
@@ -735,6 +752,8 @@ pub(crate) struct TranscriptView {
     /// short of a fast disclosure, so an anchored prompt bounces.
     frame_now: Instant,
     measurements: measurements::Measurements,
+    /// The last content stamp given to a row.
+    row_stamp: u64,
     markdown_cache: markdown::RenderCache,
     messages: Vec<Message>,
     rows: Vec<UiRow>,
@@ -1788,16 +1807,8 @@ impl TranscriptView {
             if Some(&self.pending[i].id) == self.submitted_mono_message.as_ref() {
                 continue;
             }
-            self.rows.push(UiRow {
-                key: (at, 100_000 + i),
-                body: Body::Pending(i),
-                message: usize::MAX,
-                first: false,
-                last: false,
-                work: false,
-                work_tail: false,
-                thought_phase: None,
-            });
+            self.rows
+                .push(UiRow::new((at, 100_000 + i), Body::Pending(i), usize::MAX));
         }
     }
     /// Starting the provider precedes its new prompt. Until that prompt
@@ -2622,6 +2633,7 @@ impl TranscriptView {
             render_passes: 0,
             #[cfg(test)]
             rebuild_passes: 0,
+            row_stamp: 0,
         }
     }
     pub(crate) fn apply_preferences(
@@ -3418,20 +3430,15 @@ impl TranscriptView {
                     && self.mono_group_start(turn) != turn
                     && !(self.history_start > 0 && self.prompt_start(turn) == self.history_start))
             {
-                self.rows.push(UiRow {
-                    key: (0, 0),
-                    body: Body::WorkLine {
+                self.rows.push(UiRow::new(
+                    (0, 0),
+                    Body::WorkLine {
                         turn,
                         // Unfolded work is always shown; the header only labels it.
                         expandable: has_work && ready && self.fold_work,
                     },
                     message,
-                    first: false,
-                    last: false,
-                    work: false,
-                    work_tail: false,
-                    thought_phase: None,
-                });
+                ));
             }
             let phase = activity.at(at);
             // A lone tool call gets the same header as a run of them ("Ran a
@@ -3469,16 +3476,8 @@ impl TranscriptView {
                 && !(card.live() && git_live_shown)
             {
                 git_live_shown = true;
-                self.rows.push(UiRow {
-                    key: (0, 0),
-                    body: Body::GitAction(card.clone()),
-                    message,
-                    first: false,
-                    last: false,
-                    work: false,
-                    work_tail: false,
-                    thought_phase: None,
-                });
+                self.rows
+                    .push(UiRow::new((0, 0), Body::GitAction(card.clone()), message));
             }
             let git_hidden = git_stand_in.as_ref().is_some_and(|card| card.live());
             if !self.mono
@@ -3493,21 +3492,16 @@ impl TranscriptView {
                 } else {
                     crate::activity::summary(&group.calls, active)
                 };
-                self.rows.push(UiRow {
-                    key: (0, 0),
-                    body: Body::Phase {
+                self.rows.push(UiRow::new(
+                    (0, 0),
+                    Body::Phase {
                         title,
                         group: group.start,
                         icon,
                         active,
                     },
                     message,
-                    first: false,
-                    last: false,
-                    work: false,
-                    work_tail: false,
-                    thought_phase: None,
-                });
+                ));
             }
             let reaction =
                 self.mono && role == RowRole::Assistant && text.trim().starts_with("<reaction>");
@@ -3517,29 +3511,19 @@ impl TranscriptView {
                 }
             } else if role == RowRole::Interjection {
                 if let Ok(note) = serde_json::from_str(&text) {
-                    self.rows.push(UiRow {
-                        key: (0, 0),
-                        body: Body::Interjection(note),
+                    self.rows.push(UiRow::new(
+                        (0, 0),
+                        Body::Interjection(Arc::new(note)),
                         message,
-                        first: false,
-                        last: false,
-                        work: false,
-                        work_tail: false,
-                        thought_phase: None,
-                    });
+                    ));
                 }
             } else if role == RowRole::RemotePlan {
                 if let Ok(plan) = serde_json::from_str(&text) {
-                    self.rows.push(UiRow {
-                        key: (0, 0),
-                        body: Body::RemotePlan(plan),
+                    self.rows.push(UiRow::new(
+                        (0, 0),
+                        Body::RemotePlan(Arc::new(plan)),
                         message,
-                        first: false,
-                        last: false,
-                        work: false,
-                        work_tail: false,
-                        thought_phase: None,
-                    });
+                    ));
                 }
             } else if role == RowRole::Visual {
                 let document = serde_json::from_str::<monocode_core::visual::VisualDocument>(&text)
@@ -3556,29 +3540,12 @@ impl TranscriptView {
                         Some(document) => Body::Visual(Arc::new(document)),
                         None => Body::Plain("This visual could not be loaded.".into()),
                     };
-                    self.rows.push(UiRow {
-                        key: (0, 0),
-                        body,
-                        message,
-                        first: false,
-                        last: false,
-                        work: false,
-                        work_tail: false,
-                        thought_phase: None,
-                    });
+                    self.rows.push(UiRow::new((0, 0), body, message));
                 }
             } else if matches!(role, RowRole::MonoCard | RowRole::MonoNote) {
                 if let Ok(value) = serde_json::from_str(&text) {
-                    self.rows.push(UiRow {
-                        key: (0, 0),
-                        body: Body::MonoCard(value),
-                        message,
-                        first: false,
-                        last: false,
-                        work: false,
-                        work_tail: false,
-                        thought_phase: None,
-                    });
+                    self.rows
+                        .push(UiRow::new((0, 0), Body::MonoCard(Arc::new(value)), message));
                 }
             } else if stopped_notice
                 || matches!(
@@ -3626,33 +3593,19 @@ impl TranscriptView {
             } else if role == RowRole::Tool
                 && let Some(tool) = decode_tool(&text)
             {
-                self.rows.push(UiRow {
-                    key: (0, 0),
-                    body: Body::Tool {
-                        call: Box::new(tool),
+                self.rows.push(UiRow::new(
+                    (0, 0),
+                    Body::Tool {
+                        call: Arc::new(tool),
                         group: phase.filter(|_| grouped).map(|group| group.start),
                         tail: phase.is_none_or(|group| group.last == at),
                         live: active,
                     },
                     message,
-                    first: false,
-                    last: false,
-                    work: false,
-                    work_tail: false,
-                    thought_phase: None,
-                });
+                ));
             } else if matches!(role, RowRole::Assistant | RowRole::Reasoning) {
                 if role == RowRole::Reasoning {
-                    self.rows.push(UiRow {
-                        key: (0, 0),
-                        body: Body::Reasoning,
-                        message,
-                        first: false,
-                        last: false,
-                        work: false,
-                        work_tail: false,
-                        thought_phase: None,
-                    });
+                    self.rows.push(UiRow::new((0, 0), Body::Reasoning, message));
                 }
                 self.prepare_reveal(
                     at,
@@ -3701,16 +3654,8 @@ impl TranscriptView {
                         (rows, base - word_cursor)
                     };
                     for row in &rows {
-                        self.rows.push(UiRow {
-                            key: (0, 0),
-                            body: Body::Markdown(row.clone()),
-                            message,
-                            first: false,
-                            last: false,
-                            work: false,
-                            work_tail: false,
-                            thought_phase: None,
-                        });
+                        self.rows
+                            .push(UiRow::new((0, 0), Body::Markdown(row.clone()), message));
                     }
                     word_cursor += words;
                     cached.push(RenderedBlock {
@@ -3757,16 +3702,8 @@ impl TranscriptView {
                 }
                 let shown = if clamped { 1 } else { text_rows.len() };
                 for text in text_rows.into_iter().take(shown) {
-                    self.rows.push(UiRow {
-                        key: (0, 0),
-                        body: Body::Plain(text.into()),
-                        message,
-                        first: false,
-                        last: false,
-                        work: false,
-                        work_tail: false,
-                        thought_phase: None,
-                    });
+                    self.rows
+                        .push(UiRow::new((0, 0), Body::Plain(text.into()), message));
                 }
             }
             let mut prose_ordinal = 16;
@@ -3867,28 +3804,18 @@ impl TranscriptView {
                         }
                     }
                     for (k, value) in documents.into_iter().enumerate() {
-                        self.rows.push(UiRow {
-                            key: (at, usize::MAX - 128 + k.min(60)),
-                            body: Body::MonoCard(value),
+                        self.rows.push(UiRow::new(
+                            (at, usize::MAX - 128 + k.min(60)),
+                            Body::MonoCard(Arc::new(value)),
                             message,
-                            first: false,
-                            last: false,
-                            work: false,
-                            work_tail: false,
-                            thought_phase: None,
-                        });
+                        ));
                     }
                     for (k, id) in self.run_launches(turn, turn_end).into_iter().enumerate() {
-                        self.rows.push(UiRow {
-                            key: (at, usize::MAX - 64 + k.min(60)),
-                            body: Body::Launch(id),
+                        self.rows.push(UiRow::new(
+                            (at, usize::MAX - 64 + k.min(60)),
+                            Body::Launch(id),
                             message,
-                            first: false,
-                            last: false,
-                            work: false,
-                            work_tail: false,
-                            thought_phase: None,
-                        });
+                        ));
                     }
                 }
             }
@@ -3900,9 +3827,9 @@ impl TranscriptView {
                 && end == turn_end
                 && !(self.mono && self.mono_next_run_continues(turn, turn_end))
             {
-                self.rows.push(UiRow {
-                    key: (at, usize::MAX - 1),
-                    body: Body::Actions {
+                self.rows.push(UiRow::new(
+                    (at, usize::MAX - 1),
+                    Body::Actions {
                         turn: if self.mono {
                             self.mono_group_start(turn)
                         } else {
@@ -3911,12 +3838,7 @@ impl TranscriptView {
                         complete: !self.streaming || end < self.source.len(),
                     },
                     message,
-                    first: false,
-                    last: false,
-                    work: false,
-                    work_tail: false,
-                    thought_phase: None,
-                });
+                ));
             }
             at = end;
         }
@@ -4030,6 +3952,17 @@ impl TranscriptView {
         };
         self.phase_toggle = None;
         self.rows.extend(merged);
+        let replaced: HashMap<_, _> = old_layouts.iter().map(|(row, _)| (row.key, row)).collect();
+        for row in &mut self.rows[display_start..] {
+            row.stamp = match replaced.get(&row.key) {
+                Some(old) if measurements::same_content(old, row) => old.stamp,
+                _ => {
+                    self.row_stamp += 1;
+                    self.row_stamp
+                }
+            };
+        }
+        drop(replaced);
         let mut live_phases = HashSet::new();
         self.windowed_phases.clear();
         for row in &self.rows {
@@ -5256,7 +5189,7 @@ impl TranscriptView {
                         div()
                             .when(tiled, |d| d.min_w_0().flex_1())
                             .opacity(step_opacity)
-                            .child(self.tool(*call, message_start, None, None, tiled, cx)),
+                            .child(self.tool(&call, message_start, None, None, tiled, cx)),
                     )
                     .into_any_element()
             }
