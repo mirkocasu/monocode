@@ -74,7 +74,7 @@ fn host_settings(project: &RemoteProject, host: &Value) -> Settings {
         ),
         ..Default::default()
     };
-    let kind = Kind::from_id(host["harness"].as_str().unwrap_or_default());
+    let kind = Kind::from_id(host["harness"].as_str().unwrap_or("codex"));
     settings.set_controls(
         kind,
         host.get("modelSettings")
@@ -515,6 +515,17 @@ mod tests {
             "session":{"id":id,"harness":"codex","title":"Host conversation","model":"codex:live-model",
                 "runtimeMode":"auto","modelSettings":{"reasoningEffort":"high"},"cwd":"/host/repo/worktree",
                 "blocks":[{"id":"prompt","role":"user","text":"hello"}]}})
+    }
+
+    #[test]
+    fn a_host_session_without_a_harness_reads_its_effort_as_codex() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = project(&store, "env");
+        let both = json!({"effort":"low","reasoningEffort":"xhigh"});
+        let unnamed = host_settings(&project, &json!({"modelSettings":both}));
+        assert_eq!(unnamed.effort.as_deref(), Some("xhigh"));
+        let claude = host_settings(&project, &json!({"harness":"claude","modelSettings":both}));
+        assert_eq!(claude.effort.as_deref(), Some("low"));
     }
 
     #[test]
