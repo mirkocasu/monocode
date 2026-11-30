@@ -8,8 +8,12 @@ pub(super) fn placeholder(kind: Kind) -> String {
 }
 
 impl Conversation {
+    /// Every form `display_title` shows as "New session": older stores named
+    /// a new session after its provider alone.
     pub(super) fn untitled(&self) -> bool {
-        self.summary.title == placeholder(Kind::from_id(&self.summary.provider))
+        let kind = Kind::from_id(&self.summary.provider);
+        let title = &self.summary.title;
+        *title == self.summary.provider || title == kind.label() || *title == placeholder(kind)
     }
     /// The background model picked in Settings, else this session's harness.
     /// Only the session's own provider reuses the session's account.

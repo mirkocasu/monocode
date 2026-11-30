@@ -250,8 +250,6 @@ pub(crate) struct Conversation {
     response_request: Option<(usize, monocode_core::response::TransferKind, Instant)>,
     /// The armed handoff's brief, while it is still being read.
     handoff_brief: Option<HandoffBrief>,
-    /// The action this conversation's commit pill last ran.
-    last_git_action: Option<git_actions::GitAction>,
 }
 const WAITING_FOR_APPROVAL: &str = "Waiting for approval";
 const WAITING_FOR_ANSWER: &str = "Waiting for your answer";
@@ -800,7 +798,6 @@ impl Conversation {
             response_menu: None,
             response_request: None,
             handoff_brief: None,
-            last_git_action: None,
             summary,
             remote_state: remote::State::default(),
             remote_plans: remote_plans::State::default(),
@@ -2666,7 +2663,7 @@ impl Conversation {
             }
             ComposerMenu::GitActions => (
                 "Git actions",
-                self.git_action_menu_items(),
+                self.git_action_menu_items(cx),
                 250.,
                 MenuStyle::Composer,
             ),

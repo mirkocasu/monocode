@@ -32,6 +32,11 @@ pub(crate) enum GitAction {
     Push,
 }
 
+/// The action the pill offers: the last one picked, across sessions.
+#[derive(Clone, Copy)]
+struct LastGitAction(GitAction);
+impl gpui::Global for LastGitAction {}
+
 impl GitAction {
     pub(crate) const ALL: [Self; 3] = [Self::Stage, Self::Commit, Self::CommitPush];
     const EVERY: [Self; 4] = [Self::Stage, Self::Commit, Self::CommitPush, Self::Push];
@@ -205,7 +210,7 @@ impl Conversation {
     /// The next steps for the session's work, the pill's default first:
     /// unstaged work offers every action, staged work skips Stage, and a
     /// committed but unpushed session offers only Push.
-    fn git_offers(&self) -> Vec<GitAction> {
+    fn git_offers(&self, cx: &gpui::App) -> Vec<GitAction> {
         let mut offers = if self.session_git.unstaged {
             GitAction::ALL.to_vec()
         } else if self.session_git.staged {
@@ -215,7 +220,9 @@ impl Conversation {
         } else {
             return Vec::new();
         };
-        let last = self.last_git_action.unwrap_or(GitAction::Commit);
+        let last = cx
+            .try_global::<LastGitAction>()
+            .map_or(GitAction::Commit, |last| last.0);
         let current = if offers.contains(&last) {
             last
         } else {
@@ -248,8 +255,8 @@ impl Conversation {
             cx,
         )
     }
-    pub(super) fn git_action_menu_items(&self) -> Vec<MenuItem> {
-        let offers = self.git_offers();
+    pub(super) fn git_action_menu_items(&self, cx: &gpui::App) -> Vec<MenuItem> {
+        let offers = self.git_offers(cx);
         let current = offers.first().copied();
         offers
             .into_iter()
@@ -270,7 +277,7 @@ impl Conversation {
         let Some(action) = id.strip_prefix("git-action:").and_then(GitAction::from_id) else {
             return false;
         };
-        if !self.git_offers().contains(&action) {
+        if !self.git_offers(cx).contains(&action) {
             return true;
         }
         self.run_git_action(action, cx);
@@ -324,7 +331,7 @@ impl Conversation {
     fn start_git_action(&mut self, action: GitAction, cx: &mut Context<Self>) {
         // Push is only ever the follow-up, never the pill's habit.
         if action != GitAction::Push {
-            self.last_git_action = Some(action);
+            cx.set_global(LastGitAction(action));
         }
         let mut message = self.message(action.message().to_owned(), Vec::new(), None, cx);
         message.prepared_prompt = Some(action.prompt());
@@ -337,7 +344,7 @@ impl Conversation {
         if !self.git_actions_shown(cx) {
             return None;
         }
-        let offers = self.git_offers();
+        let offers = self.git_offers(cx);
         let current = *offers.first()?;
         let has_menu = offers.len() > 1;
         let menu_open = self.menu_is(ComposerMenu::GitActions);
@@ -797,17 +804,17 @@ mod tests {
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         window
             .update(visual, |view, _, cx| {
-                view.last_git_action = Some(GitAction::Stage);
+                cx.set_global(LastGitAction(GitAction::Stage));
                 view.session_git = monocode_core::git::SessionChanges {
                     staged: false,
                     unstaged: true,
                 };
-                assert_eq!(view.git_offers(), GitAction::ALL, "the habit leads");
+                assert_eq!(view.git_offers(cx), GitAction::ALL, "the habit leads");
 
                 view.session_git.staged = true;
                 view.session_git.unstaged = false;
                 assert_eq!(
-                    view.git_offers(),
+                    view.git_offers(cx),
                     [GitAction::Commit, GitAction::CommitPush],
                     "staged work skips Stage"
                 );
@@ -818,12 +825,12 @@ mod tests {
                 assert!(!view.git_actions_shown(cx));
                 view.session_unpushed = true;
                 assert!(view.git_actions_shown(cx));
-                assert_eq!(view.git_offers(), [GitAction::Push]);
+                assert_eq!(view.git_offers(cx), [GitAction::Push]);
                 view.run_git_action(GitAction::Push, cx);
                 assert!(view.busy);
                 assert_eq!(
-                    view.last_git_action,
-                    Some(GitAction::Stage),
+                    cx.global::<LastGitAction>().0,
+                    GitAction::Stage,
                     "Push never becomes the habit"
                 );
                 assert_eq!(
@@ -832,41 +839,6 @@ mod tests {
                 );
             })
             .unwrap();
-    }
-
-    #[gpui::test]
-    fn the_pills_habit_stays_with_its_conversation(cx: &mut TestAppContext) {
-        let store = Store::open(Path::new(":memory:")).unwrap();
-        let mut summaries = ["/missing/git-habit-a", "/missing/git-habit-b"].map(|cwd| {
-            let mut summary = store.create("codex", cwd).unwrap();
-            summary.provider = "fixture".into();
-            summary
-        });
-        let store = Arc::new(Mutex::new(store));
-        let [first, second] = summaries.each_mut().map(|summary| {
-            let (summary, store) = (summary.clone(), store.clone());
-            cx.new(|cx| {
-                let mut view = Conversation::new(summary, store, cx);
-                view.loaded = true;
-                view.summary.has_messages = true;
-                view.session_git.unstaged = true;
-                view
-            })
-        });
-        first.update(cx, |view, cx| {
-            assert!(view.git_action_choice("git-action:commit-push", cx));
-            assert!(view.busy);
-        });
-        first.read_with(cx, |view, _| {
-            assert_eq!(view.git_offers()[0], GitAction::CommitPush);
-        });
-        second.read_with(cx, |view, _| {
-            assert_eq!(
-                view.git_offers()[0],
-                GitAction::Commit,
-                "another conversation keeps its own default"
-            );
-        });
     }
 
     #[gpui::test]
@@ -913,7 +885,7 @@ mod tests {
                         .collect::<String>(),
                     "Commit your changes"
                 );
-                assert_eq!(view.last_git_action, Some(GitAction::Commit));
+                assert_eq!(cx.global::<LastGitAction>().0, GitAction::Commit);
             })
             .unwrap();
     }

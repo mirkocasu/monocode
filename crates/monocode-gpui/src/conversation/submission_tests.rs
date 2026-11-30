@@ -451,6 +451,22 @@ fn saving_a_draft_names_only_an_untitled_session(cx: &mut TestAppContext) {
         .update(cx, |view, _, cx| {
             view.summary.title = title::placeholder(Kind::from_id(&view.summary.provider));
             assert!(view.untitled());
+            // Whatever shows as "New session" is untitled, and nothing else.
+            view.summary.provider = "codex".into();
+            for (title, untitled) in [
+                ("codex", true),
+                ("Codex", true),
+                ("New Codex session", true),
+                ("New Claude session", false),
+                ("New session", false),
+            ] {
+                view.summary.title = title.into();
+                assert_eq!(view.untitled(), untitled, "{title}");
+                assert_eq!(
+                    view.display_title() == "New session",
+                    untitled || title == "New session"
+                );
+            }
             view.rename("New parser plan".into(), cx);
             assert!(!view.untitled());
             view.input.update(cx, |input, cx| {
