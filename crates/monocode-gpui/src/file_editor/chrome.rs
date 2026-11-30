@@ -5,6 +5,7 @@ use crate::{
     theme::*,
 };
 use gpui::{AnyElement, App, Context, Role, div, prelude::*, px};
+use monocode_core::files::document::LineEnding;
 use std::path::{Component, Path};
 
 const HEADER_HEIGHT: f32 = 30.;
@@ -171,10 +172,10 @@ impl FileEditor {
         let input = self.input.read(cx);
         let (line, column) = input.cursor_location();
         let lines = input.editor_line_count();
-        let document = self.document.as_ref();
-        let ending = match document {
-            Some(document) if document.crlf => "CRLF",
-            Some(document) if document.cr => "CR",
+        let document = self.document();
+        let ending = match document.map(|document| document.line_ending) {
+            Some(LineEnding::Crlf) => "CRLF",
+            Some(LineEnding::Cr) => "CR",
             _ => "LF",
         };
         let encoding = if document.is_some_and(|document| document.bom) {

@@ -4,6 +4,7 @@
 //! per-hunk staging, and line comments for the chat. Highlighting runs off
 //! the UI thread, one file at a time, only for files that are on screen.
 use crate::{
+    file_editor::limits::MAX_DIFF_HIGHLIGHT_CHARS,
     file_icons::file_type_icon,
     input::{self, Input},
     popover::{AnchorSlot, Side, popover},
@@ -30,9 +31,13 @@ pub(crate) const FILE_HEADER: f32 = 40.;
 const LINE: f32 = 20.;
 const HUNK: f32 = 28.;
 const NOTICE: f32 = 44.;
+/// How far past the viewport the list draws rows.
+const OVERDRAW: f32 = 600.;
+/// Drawn lines stay cached this many rows around the viewport, more than the
+/// list draws, so hovering never lays one out again.
+const KEEP_DRAWN_ROWS: usize = 2 * (OVERDRAW / LINE) as usize;
 /// `--code-font-size`.
 const CODE_SIZE: f32 = 12.5;
-const MAX_HIGHLIGHT_CHARS: usize = 250_000;
 
 actions!(diff_review, [PreviousHunk, NextHunk]);
 
@@ -51,7 +56,7 @@ pub(crate) struct DiffFile {
     pub label: String,
     pub binary: bool,
     pub too_large: bool,
-    pub empty_message: Option<String>,
+    pub empty_message: Option<DiffNotice>,
     pub additions: u32,
     pub deletions: u32,
     pub blocks: Arc<Vec<Block>>,
@@ -59,16 +64,32 @@ pub(crate) struct DiffFile {
     pub can_discard: bool,
     pub can_stage_hunk: bool,
 }
+/// What a file without hunks to show says instead.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DiffNotice {
+    Loading,
+    NoTextualDiff,
+    Message(String),
+}
+impl DiffNotice {
+    fn text(&self) -> String {
+        match self {
+            Self::Loading => "Loading…".into(),
+            Self::NoTextualDiff => "No textual diff".into(),
+            Self::Message(message) => message.clone(),
+        }
+    }
+}
 impl DiffFile {
     fn message(&self) -> Option<String> {
         if self.binary {
             Some("Binary file changed".into())
         } else if self.too_large {
             Some("Diff is too large to display".into())
-        } else if let Some(message) = &self.empty_message {
-            Some(message.clone())
+        } else if let Some(notice) = &self.empty_message {
+            Some(notice.text())
         } else if self.blocks.is_empty() {
-            Some("No textual diff".into())
+            Some(DiffNotice::NoTextualDiff.text())
         } else {
             None
         }
@@ -214,6 +235,10 @@ fn expand_tabs(text: &str) -> Cow<'_, str> {
 }
 
 type Tokens = Arc<Vec<Vec<Vec<HighlightSpan>>>>;
+type DrawnLine = (
+    SharedString,
+    Arc<[(std::ops::Range<usize>, HighlightStyle)]>,
+);
 
 /// highlightDiffFile: the old and new sides as two documents, mapped back
 /// to their lines. Indexed by block, then line.
@@ -235,7 +260,7 @@ fn highlight_file(path: &str, blocks: &[Block]) -> Option<Vec<Vec<Vec<HighlightS
                 new_chars += text.len() + 1;
                 new.push((b, i, text));
             }
-            if old_chars > MAX_HIGHLIGHT_CHARS || new_chars > MAX_HIGHLIGHT_CHARS {
+            if old_chars > MAX_DIFF_HIGHLIGHT_CHARS || new_chars > MAX_DIFF_HIGHLIGHT_CHARS {
                 return None;
             }
         }
@@ -310,6 +335,10 @@ pub(crate) struct DiffView {
     wheel_axis: Option<(bool, std::time::Instant)>,
     comment: Option<Comment>,
     action_slots: HashMap<usize, AnchorSlot>,
+    /// Each drawn line's tab-expanded text and colours, kept until the rows
+    /// or their highlights change or it scrolls far away: a hover re-renders
+    /// every visible row.
+    lines: HashMap<usize, DrawnLine>,
     focus: FocusHandle,
 }
 impl EventEmitter<DiffEvent> for DiffView {}
@@ -321,7 +350,7 @@ impl Focusable for DiffView {
 
 impl DiffView {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
-        let list = ListState::new(0, ListAlignment::Top, px(600.));
+        let list = ListState::new(0, ListAlignment::Top, px(OVERDRAW));
         let weak = cx.weak_entity();
         list.set_scroll_handler(move |_, _, cx| {
             let _ = weak.update(cx, |this, cx| {
@@ -362,6 +391,7 @@ impl DiffView {
             wheel_axis: None,
             comment: None,
             action_slots: HashMap::new(),
+            lines: HashMap::new(),
             focus: cx.focus_handle(),
         }
     }
@@ -483,6 +513,8 @@ impl DiffView {
         self.max_columns = columns;
         self.number_width = (digits as f32 * 8. + 12.).max(36.);
         self.hovered = None;
+        self.action_slots.clear();
+        self.lines.clear();
         self.list.reset(self.rows.len());
         if self.pending.is_some() {
             self.apply_pending(cx);
@@ -516,7 +548,7 @@ impl DiffView {
             item_ix: row,
             offset_in_item: px(0.),
         });
-        if self.files[file].empty_message.as_deref() != Some("Loading…") {
+        if self.files[file].empty_message != Some(DiffNotice::Loading) {
             self.pending = None;
         }
         cx.notify();
@@ -778,6 +810,7 @@ impl DiffView {
             let _ = this.update(cx, |this, cx| {
                 this.highlights.insert(id, (blocks, tokens));
                 this.highlighting = None;
+                this.lines.clear();
                 let keep: HashSet<_> = this.files.iter().map(|f| f.id.clone()).collect();
                 this.highlights.retain(|id, _| keep.contains(id));
                 cx.notify();
@@ -1121,22 +1154,29 @@ impl DiffView {
                 };
                 let hovered = self.hovered == Some(ix);
                 let busy = self.busy_id.as_ref() == Some(&file.id);
-                let text = expand_tabs(&l.text).into_owned();
-                let styles: Vec<_> = self
-                    .tokens(file, block, line)
-                    .unwrap_or(&[])
-                    .iter()
-                    .filter(|span| span.range.end <= text.len())
-                    .map(|span| {
-                        (
-                            span.range.clone(),
-                            HighlightStyle {
-                                color: Some(rgb(span.color).into()),
-                                ..Default::default()
-                            },
-                        )
-                    })
-                    .collect();
+                let (text, styles) = match self.lines.get(&ix) {
+                    Some(drawn) => drawn.clone(),
+                    None => {
+                        let text: SharedString = expand_tabs(&l.text).into_owned().into();
+                        let styles: Arc<[_]> = self
+                            .tokens(file, block, line)
+                            .unwrap_or(&[])
+                            .iter()
+                            .filter(|span| span.range.end <= text.len())
+                            .map(|span| {
+                                (
+                                    span.range.clone(),
+                                    HighlightStyle {
+                                        color: Some(rgb(span.color).into()),
+                                        ..Default::default()
+                                    },
+                                )
+                            })
+                            .collect();
+                        self.lines.insert(ix, (text.clone(), styles.clone()));
+                        (text, styles)
+                    }
+                };
                 let number = if removed { l.old_number } else { l.new_number };
                 let comment_line = l.clone();
                 let file_ix = row.file;
@@ -1285,7 +1325,10 @@ impl DiffView {
                                     .font_family(crate::fonts::mono())
                                     .text_size(px(CODE_SIZE))
                                     .text_color(content(0.92))
-                                    .child(StyledText::new(text).with_highlights(styles)),
+                                    .child(
+                                        StyledText::new(text)
+                                            .with_highlights(styles.iter().cloned()),
+                                    ),
                             ),
                     )
                     .into_any_element()
@@ -1476,6 +1519,8 @@ impl Render for DiffView {
         let end = self
             .offsets
             .partition_point(|o| *o <= self.offsets.get(top).copied().unwrap_or(0.) + height);
+        let near = top.saturating_sub(KEEP_DRAWN_ROWS)..end + KEEP_DRAWN_ROWS;
+        self.lines.retain(|ix, _| near.contains(ix));
         let mut visible: Vec<usize> = self.rows[top.min(self.rows.len())..end.min(self.rows.len())]
             .iter()
             .filter(|r| matches!(r.kind, RowKind::Line { .. }))
@@ -1869,6 +1914,88 @@ mod tests {
         assert!(narrow_thumb < wide_thumb);
     }
     #[gpui::test]
+    fn hovers_reuse_each_drawn_line_and_rebuilds_drop_them(cx: &mut gpui::TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| cx.new(DiffView::new))
+                .unwrap()
+        });
+        let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.set_files(vec![file("a.rs", "a\tb\nc\n", "a\tb\nd\n")], cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let drawn = window
+            .update(cx, |view, _, _| {
+                assert!(
+                    view.lines
+                        .values()
+                        .any(|(text, _)| text.as_ref() == "a   b")
+                );
+                view.lines
+                    .values()
+                    .map(|(_, styles)| styles.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        assert!(!drawn.is_empty());
+        window
+            .update(cx, |view, _, cx| {
+                view.hovered = Some(1);
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                for styles in &drawn {
+                    assert!(view.lines.values().any(|(_, s)| Arc::ptr_eq(s, styles)));
+                }
+            })
+            .unwrap();
+        window
+            .update(cx, |view, _, cx| {
+                view.set_files(vec![file("b.rs", "x\n", "y\n")], cx);
+                assert!(view.lines.is_empty() && view.action_slots.is_empty());
+            })
+            .unwrap();
+    }
+    #[gpui::test]
+    fn lines_scrolled_far_away_give_back_their_drawn_copies(cx: &mut gpui::TestAppContext) {
+        let original: String = (0..2000).map(|i| format!("a{i}\n")).collect();
+        let current: String = (0..2000).map(|i| format!("b{i}\n")).collect();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| cx.new(DiffView::new))
+                .unwrap()
+        });
+        let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.set_files(vec![file("a.rs", &original, &current)], cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.lines.keys().any(|&ix| ix < 100));
+                view.list.scroll_to(ListOffset {
+                    item_ix: 3000,
+                    offset_in_item: px(0.),
+                });
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(view.lines.contains_key(&3000));
+                assert!(!view.lines.keys().any(|&ix| ix < 100));
+                assert!(view.lines.len() < 4 * KEEP_DRAWN_ROWS);
+            })
+            .unwrap();
+    }
+    #[gpui::test]
     fn sideways_swipes_end_jumps_and_never_scroll_the_list(cx: &mut gpui::TestAppContext) {
         use gpui::{ScrollDelta, ScrollWheelEvent, TouchPhase, point};
         let wide: String = (0..80)
@@ -1883,7 +2010,7 @@ mod tests {
         window
             .update(cx, |view, _, cx| {
                 let mut loading = file("b.rs", "", "");
-                loading.empty_message = Some("Loading…".into());
+                loading.empty_message = Some(DiffNotice::Loading);
                 view.set_files(vec![file("a.rs", &wide, &edited), loading], cx);
                 view.focus_file(Some("b.rs".into()), cx);
                 assert!(view.pending.is_some());

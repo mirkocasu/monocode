@@ -1,13 +1,12 @@
 //! The Tauri editor's CodeMirror/Lezer analysis, without a web view. The bundled
-//! parsers and editorLint.ts run in a bounded interpreter on a background worker.
-//! Languages with a Tree-sitter grammar are analysed natively by editor_syntax.
+//! parsers and editorLint.ts run in a bounded interpreter, one per call, off
+//! the UI thread. Languages with a Tree-sitter grammar are analysed natively
+//! by `file_editor::syntax`.
+use super::limits;
 use gpui::SharedString;
 use rquickjs::{Context, Function, Promise, Runtime};
 use serde::Deserialize;
-use std::{
-    ops::Range,
-    time::{Duration, Instant},
-};
+use std::{ops::Range, time::Instant};
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(crate) struct Analysis {
@@ -86,9 +85,9 @@ fn utf16(source: &str, at: usize) -> usize {
 }
 fn runtime() -> Result<(Runtime, Context), String> {
     let runtime = Runtime::new().map_err(|e| e.to_string())?;
-    runtime.set_memory_limit(256 * 1024 * 1024);
+    runtime.set_memory_limit(limits::QUICKJS_MEMORY);
     runtime.set_max_stack_size(4 * 1024 * 1024);
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + limits::QUICKJS_TIME;
     runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() > deadline)));
     let context = Context::full(&runtime).map_err(|e| e.to_string())?;
     Ok((runtime, context))
@@ -102,7 +101,7 @@ pub(crate) fn complete(
     let (_runtime, context) = runtime()?;
     let json = context
         .with(|ctx| -> rquickjs::Result<String> {
-            ctx.eval::<(), _>(include_str!("../assets/native-editor.js"))?;
+            ctx.eval::<(), _>(include_str!("../../assets/native-editor.js"))?;
             let function: Function = ctx.globals().get("monocodeComplete")?;
             function
                 .call::<_, Promise>((path, source, utf16(source, at), explicit))?
@@ -128,7 +127,7 @@ pub(crate) fn search(
     let (_runtime, context) = runtime()?;
     let json = context
         .with(|ctx| -> rquickjs::Result<String> {
-            ctx.eval::<(), _>(include_str!("../assets/native-editor.js"))?;
+            ctx.eval::<(), _>(include_str!("../../assets/native-editor.js"))?;
             let function: Function = ctx.globals().get("monocodeSearch")?;
             function.call((source, query, replacement, case, word, regex))
         })
@@ -152,7 +151,7 @@ pub(crate) fn chunk_action(
     let (_runtime, context) = runtime()?;
     let json = context
         .with(|ctx| -> rquickjs::Result<String> {
-            ctx.eval::<(), _>(include_str!("../assets/native-editor.js"))?;
+            ctx.eval::<(), _>(include_str!("../../assets/native-editor.js"))?;
             let function: Function = ctx.globals().get("monocodeChunkAction")?;
             function.call((
                 original,
@@ -172,7 +171,7 @@ pub(crate) fn format(path: &str, source: &str, at: usize) -> Result<Option<Forma
         path,
         source,
         at,
-        include_str!("../assets/native-format.js"),
+        include_str!("../../assets/native-format.js"),
     )
 }
 pub(crate) fn emmet(path: &str, source: &str, at: usize) -> Result<Option<Formatted>, String> {
@@ -181,7 +180,7 @@ pub(crate) fn emmet(path: &str, source: &str, at: usize) -> Result<Option<Format
         path,
         source,
         at,
-        include_str!("../assets/native-editor.js"),
+        include_str!("../../assets/native-editor.js"),
     )
 }
 fn transform(
@@ -196,13 +195,9 @@ fn transform(
         .with(|ctx| -> rquickjs::Result<String> {
             ctx.eval::<(), _>(bundle)?;
             let function: Function = ctx.globals().get(name)?;
-            if name == "monocodeFormat" || name == "monocodeEmmet" {
-                function
-                    .call::<_, Promise>((path, source, utf16(source, at)))?
-                    .finish()
-            } else {
-                function.call((path, source, utf16(source, at)))
-            }
+            function
+                .call::<_, Promise>((path, source, utf16(source, at)))?
+                .finish()
         })
         .map_err(|e| e.to_string())?;
     let mut result: Option<Formatted> = serde_json::from_str(&json).map_err(|e| e.to_string())?;
@@ -357,24 +352,19 @@ pub(crate) fn analyze(
     original: Option<&str>,
 ) -> Result<Analysis, String> {
     let runtime = Runtime::new().map_err(|e| e.to_string())?;
-    runtime.set_memory_limit(64 * 1024 * 1024);
+    runtime.set_memory_limit(limits::ANALYSIS_MEMORY);
     runtime.set_max_stack_size(2 * 1024 * 1024);
-    // A headless worker must finish parsing the whole document. A fixed two
-    // seconds interrupts large TSX files (and their diff baseline) before the
-    // complete tree can be published. Keep small requests short and all work
-    // bounded, while allowing about one second per 64 KiB of actual input.
     let bytes = source.len().saturating_add(
         original
             .filter(|original| *original != source)
             .map_or(0, str::len),
     );
-    let budget = Duration::from_secs(bytes.div_ceil(64 * 1024).clamp(2, 30) as u64);
-    let deadline = Instant::now() + budget;
+    let deadline = Instant::now() + limits::analysis_time(bytes);
     runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() > deadline)));
     let context = Context::full(&runtime).map_err(|e| e.to_string())?;
     let json = context
         .with(|ctx| -> rquickjs::Result<String> {
-            ctx.eval::<(), _>(include_str!("../assets/native-editor.js"))?;
+            ctx.eval::<(), _>(include_str!("../../assets/native-editor.js"))?;
             let function: Function = ctx.globals().get("monocodeAnalyze")?;
             function
                 .call::<_, Promise>((path, source, original))?
@@ -538,11 +528,36 @@ mod parity_tests {
         );
         assert_eq!(analysis.folds.len(), 200);
     }
+    /// About half a megabyte of TSX: the size of the web app's shell, which a
+    /// fixed time budget used to cut short.
+    fn large_tsx() -> String {
+        (0..900)
+            .map(|i| {
+                format!(
+                    r#"import {{ helper{i} }} from "./helpers/{i}";
+export function Panel{i}({{ title, count }}: {{ title: string; count: number }}) {{
+  const [open, setOpen] = useState(false);
+  const label = `${{title}} #{i}`;
+  useEffect(() => {{
+    if (count > {i}) setOpen(true);
+  }}, [count]);
+  return (
+    <section className="panel-{i}" aria-label={{label}}>
+      <button onClick={{() => setOpen(!open)}}>{{open ? "Hide" : "Show"}}</button>
+      {{open && <p>{{helper{i}(count)}}</p>}}
+    </section>
+  );
+}}
+"#
+                )
+            })
+            .collect()
+    }
     #[test]
     fn large_tsx_analysis_highlights_the_end_of_the_current_and_original_file() {
-        let source = include_str!("../../../src/app/App.tsx");
+        let source = &large_tsx();
         let original = format!("{source}\nexport const previousHighlightTail = \"tail\";\n");
-        let analysis = analyze("App.tsx", source, Some(&original)).unwrap();
+        let analysis = analyze("panels.tsx", source, Some(&original)).unwrap();
         let last = analysis
             .tokens
             .iter()

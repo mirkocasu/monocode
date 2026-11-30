@@ -2,7 +2,7 @@
 //! errors and the git gutter, in the `Analysis` shape the editor renders. A
 //! session keeps its last tree, so an edit reparses and re-highlights only the
 //! lines it touched. Languages without a grammar here use the QuickJS path.
-use crate::editor_analysis::{Analysis, Change, Diagnostic, Edit, Fold, Token};
+use crate::file_editor::analysis::{Analysis, Change, Diagnostic, Edit, Fold, Token};
 use gpui::SharedString;
 use std::{
     collections::HashMap,
@@ -14,8 +14,6 @@ use streaming_iterator::StreamingIterator;
 use tree_sitter::{InputEdit, Language, Node, Parser, Point, Query, QueryCursor, Tree};
 use tree_sitter_language::LanguageFn;
 
-/// Mirrors editorLint.ts: past this a file is a viewer, not linted.
-const MAX_LINT_BYTES: usize = 512 * 1024;
 /// One bad character can strand the rest of the file behind follow-on errors.
 const MAX_DIAGNOSTICS: usize = 50;
 const MAX_TOKEN_CHARS: usize = 24;
@@ -74,11 +72,6 @@ fn language_for_path(path: &str) -> Option<Lang> {
             _ => return None,
         },
     })
-}
-
-/// Whether `path` is analysed natively; everything else uses QuickJS.
-pub(crate) fn supports(path: &str) -> bool {
-    language_for_path(path).is_some()
 }
 
 /// Same list as LINTABLE_EXTENSIONS in editorLint.ts.
@@ -543,7 +536,7 @@ fn folds(tree: &Tree, text: &str) -> Vec<Fold> {
 /// editorLint.ts words Lezer's.
 fn diagnostics(tree: &Tree, text: &str) -> Vec<Diagnostic> {
     let mut found = Vec::new();
-    if text.len() > MAX_LINT_BYTES || !tree.root_node().has_error() {
+    if text.len() > crate::file_editor::limits::MAX_LINT_BYTES || !tree.root_node().has_error() {
         return found;
     }
     walk(tree, |node| {
@@ -796,10 +789,6 @@ impl Session {
         })
     }
 
-    pub(crate) fn path(&self) -> &str {
-        &self.path
-    }
-
     fn full_tokens(&self, tree: &Tree, text: &str) -> Vec<Token> {
         let mut tokens = highlight(self.grammar, tree, text, 0..text.len());
         if self.lang == Lang::Html {
@@ -906,21 +895,19 @@ impl Session {
 }
 
 /// Analyses `text` in the session held for a file, starting one for `path`
-/// (or replacing a renamed file's) as needed.
+/// (or replacing a renamed file's) as needed. `None` when the file has no
+/// grammar, or its grammar did not compile: QuickJS analyses it instead.
 pub(crate) fn analyze(
     session: &Mutex<Option<Session>>,
     path: &str,
     text: &str,
     original: Option<&str>,
-) -> Result<Analysis, String> {
-    let mut session = session.lock().map_err(|e| e.to_string())?;
-    if session.as_ref().is_none_or(|s| s.path() != path) {
+) -> Option<Analysis> {
+    let mut session = session.lock().ok()?;
+    if session.as_ref().is_none_or(|s| s.path != path) {
         *session = Session::new(path);
     }
-    let session = session
-        .as_mut()
-        .ok_or_else(|| format!("no syntax grammar for {path}"))?;
-    Ok(session.analyze(text, original))
+    Some(session.as_mut()?.analyze(text, original))
 }
 
 #[cfg(test)]
@@ -987,12 +974,13 @@ export function Counter({ start }: { start: number }) {
             assert_eq!(language_for_path(path), Some(lang));
             assert!(grammar(lang).is_some(), "{lang:?} query must compile");
         }
+        let session = Mutex::new(None);
         assert!(
-            !supports("a.swift"),
+            analyze(&session, "a.swift", "let a = 1", None).is_none(),
             "other languages keep the QuickJS path"
         );
         // The Zig grammar rejects ZON roots such as `.{ .x = 1 }`.
-        assert!(!supports("build.zig.zon"));
+        assert!(analyze(&session, "build.zig.zon", ".{ .x = 1 }", None).is_none());
     }
 
     #[test]

@@ -117,7 +117,7 @@ impl FileEditor {
             return;
         }
         self.selection.pending = false;
-        if !self.visible || self.preview || self.document.is_none() {
+        if !self.visible || self.preview || self.document().is_none() {
             return;
         }
         let input = self.input.read(cx);
@@ -156,7 +156,7 @@ impl FileEditor {
             self.selection.dismiss();
         }
         self.selection.viewport = Some(viewport);
-        if !self.visible || self.preview || self.document.is_none() {
+        if !self.visible || self.preview || self.document().is_none() {
             return None;
         }
         if self.selection.pending

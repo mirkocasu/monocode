@@ -1,11 +1,12 @@
 //! BinaryFileView's image canvas, PDF reader and native video player. No file
 //! is executed as HTML; playback is paused when its tab leaves the visible
 //! workspace.
+use super::file_actions;
 use super::*;
 use crate::popover::{Anchor, AnchorSlot, Menu, MenuAction, MenuEvent, menu_popover};
 use gpui::{
     Bounds, ClipboardEntry, ClipboardItem, ExternalPaths, ImageSource, MouseButton, Point,
-    RenderImage, ScrollHandle, ScrollWheelEvent, canvas, fill, point, size,
+    RenderImage, ScrollHandle, ScrollWheelEvent, canvas, point, size,
 };
 
 #[path = "pdf.rs"]
@@ -16,65 +17,150 @@ mod pdf_view;
 #[path = "video.rs"]
 mod video;
 
-pub(super) fn prepare_document(doc: Document) -> Result<Document, String> {
-    #[cfg(target_os = "macos")]
-    if let Document::Image {
-        ref bytes,
-        format: "avif",
+/// A file read for the editor, with an image already encoded for GPUI.
+pub(super) enum Loaded {
+    Document(Document),
+    Image(ImageFile),
+}
+pub(super) struct ImageFile {
+    pub(super) image: Arc<Image>,
+    width: u32,
+    height: u32,
+    size: u64,
+    /// The file's own format: an AVIF is decoded from a TIFF but still
+    /// labelled AVIF.
+    format: &'static str,
+}
+
+/// Runs off the UI thread, since encoding an image hashes all its bytes.
+pub(super) fn prepare(document: Document) -> Result<Loaded, String> {
+    let Document::Image {
+        bytes,
+        format,
+        width,
+        height,
         original_size,
-        ..
-    } = doc
-    {
-        use objc2::AnyThread;
-        use objc2_app_kit::NSImage;
-        let data = objc2_foundation::NSData::with_bytes(bytes);
-        let image =
-            NSImage::initWithData(NSImage::alloc(), &data).ok_or("Couldn’t decode this image")?;
-        let dimensions = image.size();
-        let data = image
-            .TIFFRepresentation()
-            .ok_or("Couldn’t decode this image")?;
-        return Ok(Document::Image {
-            bytes: data.to_vec(),
-            format: "tiff",
-            original_size,
-            width: dimensions.width as u32,
-            height: dimensions.height as u32,
-        });
+    } = document
+    else {
+        return Ok(Loaded::Document(document));
+    };
+    let (decode, bytes, width, height) = match format {
+        #[cfg(target_os = "macos")]
+        "avif" => {
+            let (tiff, width, height) = native_tiff(&bytes)?;
+            (ImageFormat::Tiff, tiff, width, height)
+        }
+        "jpeg" => (ImageFormat::Jpeg, bytes, width, height),
+        "webp" => (ImageFormat::Webp, bytes, width, height),
+        "gif" => (ImageFormat::Gif, bytes, width, height),
+        "bmp" => (ImageFormat::Bmp, bytes, width, height),
+        "ico" => (ImageFormat::Ico, bytes, width, height),
+        _ => (ImageFormat::Png, bytes, width, height),
+    };
+    Ok(Loaded::Image(ImageFile {
+        image: Arc::new(Image::from_bytes(decode, bytes)),
+        width,
+        height,
+        size: original_size as u64,
+        format,
+    }))
+}
+
+/// GPUI cannot decode AVIF, so AppKit converts it. `NSImage.size` is in
+/// points, which differ from pixels when the file records a resolution, so
+/// the size comes from the TIFF that is decoded.
+#[cfg(target_os = "macos")]
+fn native_tiff(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+    use objc2::AnyThread;
+    use objc2_app_kit::NSImage;
+    let data = objc2_foundation::NSData::with_bytes(bytes);
+    let image =
+        NSImage::initWithData(NSImage::alloc(), &data).ok_or("Couldn’t decode this image")?;
+    let tiff = image
+        .TIFFRepresentation()
+        .ok_or("Couldn’t decode this image")?
+        .to_vec();
+    let (width, height) = ::image::ImageReader::new(std::io::Cursor::new(&tiff))
+        .with_guessed_format()
+        .ok()
+        .and_then(|reader| reader.into_dimensions().ok())
+        .ok_or("Couldn’t decode this image")?;
+    Ok((tiff, width, height))
+}
+
+/// The checkerboard behind images is this sprite repeated, rather than one
+/// quad per square.
+const CHECKER: f32 = 256.;
+const CHECKER_SQUARE: f32 = 8.;
+/// Alternate squares of #808080 at 10% opacity. GPUI blends image pixels as
+/// straight-alpha BGRA, so they are not premultiplied.
+fn checkerboard(device_scale: f32) -> Arc<RenderImage> {
+    let side = (CHECKER * device_scale).round().max(1.) as u32;
+    let square = CHECKER_SQUARE * device_scale;
+    let mut pixels = vec![0u8; (side * side * 4) as usize];
+    for (at, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (at as u32 % side, at as u32 / side);
+        if ((x as f32 / square) as u32 + (y as f32 / square) as u32).is_multiple_of(2) {
+            *pixel = [0x80, 0x80, 0x80, 0x1a];
+        }
     }
-    Ok(doc)
+    let frame = ::image::RgbaImage::from_raw(side, side, pixels).expect("a square of pixels");
+    Arc::new(RenderImage::new(vec![::image::Frame::new(frame)]))
+}
+fn checker_tiles(viewport: Bounds<gpui::Pixels>) -> impl Iterator<Item = Bounds<gpui::Pixels>> {
+    let rows = (viewport.size.height.as_f32() / CHECKER).ceil() as usize;
+    let columns = (viewport.size.width.as_f32() / CHECKER).ceil() as usize;
+    (0..rows * columns).map(move |at| {
+        let origin = point(
+            px((at % columns) as f32 * CHECKER),
+            px((at / columns) as f32 * CHECKER),
+        );
+        Bounds::new(viewport.origin + origin, size(px(CHECKER), px(CHECKER)))
+    })
 }
 
 pub(super) enum MediaEvent {
     Retry,
+    /// Revealing the file failed.
+    Failed(String),
 }
 pub(super) struct MediaPreview {
     path: String,
-    image: Option<Arc<Image>>,
-    /// Decoded here rather than by `img(Image)`: GPUI keeps those decodes and
-    /// sprites for the life of the app, and closing a tab must give them back.
-    decoded: Option<Arc<RenderImage>>,
+    kind: Kind,
     width: u32,
     height: u32,
     size: u64,
     format: String,
+    modified: Option<std::time::SystemTime>,
     zoom: Option<f32>,
     bounds: AnchorSlot,
     scroll: ScrollHandle,
     pointer: Option<Point<gpui::Pixels>>,
     visible: bool,
-    copied: bool,
-    modified: Option<std::time::SystemTime>,
-    duration: Option<f64>,
     failed: bool,
-    menu: Option<(Point<gpui::Pixels>, Entity<Menu>, Subscription)>,
-    #[cfg(target_os = "macos")]
-    video: Option<video::Video>,
-    pdf: Option<pdf_view::PdfState>,
-    /// Bumped per image so a slow decode cannot replace a newer one.
-    decode: u64,
     _poll: Option<Task<()>>,
     _source: Option<Arc<document::TemporaryMedia>>,
+}
+enum Kind {
+    Image {
+        image: Arc<Image>,
+        /// Decoded here rather than by `img(Image)`: GPUI keeps those decodes
+        /// and sprites for the life of the app, and closing a tab must give
+        /// them back.
+        decoded: Option<Arc<RenderImage>>,
+        /// Bumped per image so a slow decode cannot replace a newer one.
+        decode: u64,
+        copied: bool,
+        menu: Option<(Point<gpui::Pixels>, Entity<Menu>, Subscription)>,
+        /// The checkerboard behind the image, at the scale it was drawn for.
+        checker: Option<(f32, Arc<RenderImage>)>,
+    },
+    Video {
+        #[cfg(target_os = "macos")]
+        player: video::Video,
+        duration: Option<f64>,
+    },
+    Pdf(pdf_view::PdfState),
 }
 impl EventEmitter<MediaEvent> for MediaPreview {}
 fn file_size(bytes: u64) -> String {
@@ -95,94 +181,108 @@ fn file_size(bytes: u64) -> String {
     }
 }
 impl MediaPreview {
-    pub(super) fn image(
-        path: String,
-        image: Arc<Image>,
-        width: u32,
-        height: u32,
-        bytes: usize,
-        format: &str,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    fn new(path: String, kind: Kind, size: u64, format: String, cx: &mut Context<Self>) -> Self {
         cx.on_release(|this, cx| {
-            if let Some(decoded) = this.decoded.take() {
-                cx.drop_image(decoded, None);
+            if let Kind::Image {
+                decoded, checker, ..
+            } = &mut this.kind
+            {
+                let sprites = decoded.take().into_iter();
+                pdf_view::release(sprites.chain(checker.take().map(|c| c.1)).collect(), cx);
             }
+            this.pdf_release(cx);
         })
         .detach();
-        let mut this = Self {
+        Self {
             path,
-            image: Some(image),
-            decoded: None,
-            width,
-            height,
-            size: bytes as u64,
-            format: format.into(),
+            kind,
+            width: 0,
+            height: 0,
+            size,
+            format,
+            modified: None,
             zoom: None,
             bounds: Default::default(),
             scroll: Default::default(),
             pointer: None,
             visible: true,
-            copied: false,
-            modified: None,
-            duration: None,
             failed: false,
-            menu: None,
-            #[cfg(target_os = "macos")]
-            video: None,
-            pdf: None,
-            decode: 0,
             _poll: None,
             _source: None,
+        }
+    }
+    pub(super) fn image(path: String, file: ImageFile, cx: &mut Context<Self>) -> Self {
+        let kind = Kind::Image {
+            image: file.image.clone(),
+            decoded: None,
+            decode: 0,
+            copied: false,
+            menu: None,
+            checker: None,
         };
-        this.decode_image(cx);
+        let mut this = Self::new(path, kind, file.size, String::new(), cx);
+        this.replace_image(file, cx);
         this
     }
     /// Shows a rewritten image in place: the reader's zoom and position
     /// survive, and the previous pixels stay up until the new ones decode.
-    pub(super) fn replace_image(
-        &mut self,
-        image: Arc<Image>,
-        width: u32,
-        height: u32,
-        bytes: usize,
-        format: &str,
-        cx: &mut Context<Self>,
-    ) {
-        self.image = Some(image);
-        self.width = width;
-        self.height = height;
-        self.size = bytes as u64;
-        self.format = format.into();
-        self.decode_image(cx);
-        cx.notify();
-    }
-    pub(super) fn is_image(&self) -> bool {
-        self.image.is_some()
-    }
-    fn decode_image(&mut self, cx: &mut Context<Self>) {
-        let Some(encoded) = self.image.clone() else {
+    pub(super) fn replace_image(&mut self, file: ImageFile, cx: &mut Context<Self>) {
+        let Kind::Image { image, decode, .. } = &mut self.kind else {
             return;
         };
-        self.decode += 1;
-        let decode = self.decode;
+        *image = file.image.clone();
+        *decode += 1;
+        let decode = *decode;
+        self.width = file.width;
+        self.height = file.height;
+        self.size = file.size;
+        self.format = file.format.into();
         let renderer = cx.svg_renderer();
         let work = cx
             .background_executor()
-            .spawn(async move { encoded.to_image_data(renderer).ok() });
+            .spawn(async move { file.image.to_image_data(renderer).ok() });
         cx.spawn(async move |this, cx| {
-            let decoded = work.await;
+            let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                if this.decode != decode {
+                let Kind::Image {
+                    decoded,
+                    decode: current,
+                    ..
+                } = &mut this.kind
+                else {
+                    return;
+                };
+                if *current != decode {
                     return;
                 }
-                if let Some(old) = std::mem::replace(&mut this.decoded, decoded) {
+                if let Some(old) = std::mem::replace(decoded, result) {
                     cx.drop_image(old, None);
                 }
                 cx.notify();
             });
         })
         .detach();
+        cx.notify();
+    }
+    /// Whether `image` has the same bytes as the one on screen.
+    pub(super) fn shows_image(&self, image: &Image) -> bool {
+        matches!(&self.kind, Kind::Image { image: shown, .. } if shown.id() == image.id())
+    }
+    pub(super) fn is_image(&self) -> bool {
+        matches!(self.kind, Kind::Image { .. })
+    }
+    pub(super) fn is_pdf(&self) -> bool {
+        matches!(self.kind, Kind::Pdf(_))
+    }
+    fn pdf_state(&self) -> Option<&pdf_view::PdfState> {
+        match &self.kind {
+            Kind::Pdf(state) => Some(state),
+            _ => None,
+        }
+    }
+    /// The modification time of the video or PDF on screen.
+    pub(super) fn modified(&self) -> Option<std::time::SystemTime> {
+        self.modified
     }
     pub(super) fn video(
         path: String,
@@ -191,73 +291,66 @@ impl MediaPreview {
         source: Option<Arc<document::TemporaryMedia>>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut this = Self {
-            format: PathBuf::from(&path)
-                .extension()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-            path: path.clone(),
-            image: None,
-            decoded: None,
-            width: 0,
-            height: 0,
-            size: bytes,
-            zoom: None,
-            bounds: Default::default(),
-            scroll: Default::default(),
-            pointer: None,
-            visible: true,
-            copied: false,
-            modified,
-            duration: None,
-            failed: false,
-            menu: None,
+        let kind = Kind::Video {
             #[cfg(target_os = "macos")]
-            video: Some(video::Video::new(
+            player: video::Video::new(
                 source
                     .as_ref()
                     .map(|source| source.path().to_string_lossy().into_owned())
-                    .unwrap_or(path),
-            )),
-            pdf: None,
-            decode: 0,
-            _poll: None,
-            _source: source,
+                    .unwrap_or_else(|| path.clone()),
+            ),
+            duration: None,
         };
-        this._poll = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(250))
-                    .await;
-                if this
-                    .update(cx, |this, cx| {
-                        #[cfg(target_os = "macos")]
-                        if this.visible
-                            && let Some(video) = &this.video
-                            && let Some((width, height, duration, failed)) = video.metadata()
-                            && (this.width != width
-                                || this.height != height
-                                || this.duration != Some(duration)
-                                || this.failed != failed)
-                        {
-                            this.width = width;
-                            this.height = height;
-                            this.duration = Some(duration);
-                            this.failed = failed;
-                            cx.notify();
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
+        let format = PathBuf::from(&path)
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let mut this = Self::new(path, kind, bytes, format, cx);
+        this.modified = modified;
+        this._source = source;
+        #[cfg(target_os = "macos")]
+        {
+            this._poll = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    if this
+                        .update(cx, |this, cx| {
+                            if this.visible
+                                && let Kind::Video { player, duration } = &mut this.kind
+                                && let Some((width, height, length, failed)) = player.metadata()
+                                && (this.width != width
+                                    || this.height != height
+                                    || *duration != Some(length)
+                                    || this.failed != failed)
+                            {
+                                this.width = width;
+                                this.height = height;
+                                *duration = Some(length);
+                                this.failed = failed;
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
-            }
-        }));
+            }));
+        }
         this
     }
-    pub(super) fn same_video(&self, size: u64, modified: Option<std::time::SystemTime>) -> bool {
-        self.image.is_none() && self.pdf.is_none() && self.size == size && self.modified == modified
+    /// Whether `document` is the video or PDF on screen, by size and time.
+    pub(super) fn shows(&self, document: &Document) -> bool {
+        match (document, &self.kind) {
+            (Document::Video { size, modified, .. }, Kind::Video { .. })
+            | (Document::Pdf { size, modified, .. }, Kind::Pdf(_)) => {
+                self.size == *size && self.modified == *modified
+            }
+            _ => false,
+        }
     }
     pub(super) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.visible != visible {
@@ -265,13 +358,17 @@ impl MediaPreview {
             // only held for a visible reader.
             cx.notify();
         }
+        let changed = self.visible != visible;
         self.visible = visible;
         if !visible {
             self.pdf_release(cx);
         }
+        if changed {
+            self.pdf_shown(visible, cx);
+        }
         #[cfg(target_os = "macos")]
-        if !visible && let Some(video) = &self.video {
-            video.hide();
+        if !visible && let Kind::Video { player, .. } = &self.kind {
+            player.hide();
         }
     }
     fn scale(&self) -> f32 {
@@ -328,14 +425,18 @@ impl MediaPreview {
                 vec![PathBuf::from(&self.path)].into(),
             ))],
         });
-        self.menu = None;
-        self.copied = true;
+        if let Kind::Image { copied, menu, .. } = &mut self.kind {
+            *menu = None;
+            *copied = true;
+        }
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(1500))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.copied = false;
+                if let Kind::Image { copied, .. } = &mut this.kind {
+                    *copied = false;
+                }
                 cx.notify();
             });
         })
@@ -355,19 +456,21 @@ impl MediaPreview {
             if matches!(event, MenuEvent::Picked(..)) {
                 this.copy_original(cx);
             }
-            this.menu = None;
+            if let Kind::Image { menu, .. } = &mut this.kind {
+                *menu = None;
+            }
             cx.notify();
         });
-        self.menu = Some((at, menu, sub));
+        if let Kind::Image { menu: slot, .. } = &mut self.kind {
+            *slot = Some((at, menu, sub));
+        }
     }
     pub(super) fn zoom_key(&mut self, e: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
-        if self.pdf.is_some() {
+        if self.is_pdf() {
             self.pdf_key(e, cx);
             return;
         }
-        if self.image.is_none()
-            || (!e.keystroke.modifiers.platform && !e.keystroke.modifiers.control)
-        {
+        if !self.is_image() || (!e.keystroke.modifiers.platform && !e.keystroke.modifiers.control) {
             return;
         }
         match e.keystroke.key.as_str() {
@@ -381,7 +484,7 @@ impl MediaPreview {
     fn wheel(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
         if e.modifiers.control || e.modifiers.platform {
             let delta = e.delta.pixel_delta(px(16.)).y.as_f32();
-            if self.pdf.is_some() {
+            if self.is_pdf() {
                 self.pdf_zoom_at(
                     Some(self.pdf_scale() * (-delta * 0.01).exp()),
                     Some(e.position),
@@ -400,246 +503,215 @@ impl MediaPreview {
         }
     }
 }
+impl MediaPreview {
+    fn image_body(
+        &mut self,
+        decoded: Option<Arc<RenderImage>>,
+        device_scale: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let checker = match &mut self.kind {
+            Kind::Image {
+                checker: Some((scale, sprite)),
+                ..
+            } if *scale == device_scale => sprite.clone(),
+            Kind::Image { checker, .. } => {
+                let sprite = checkerboard(device_scale);
+                if let Some((_, old)) = checker.replace((device_scale, sprite.clone())) {
+                    pdf_view::release(vec![old], cx);
+                }
+                sprite
+            }
+            _ => return div().into_any_element(),
+        };
+        let source = match decoded {
+            Some(decoded) => ImageSource::Render(decoded),
+            None => ImageSource::Custom(Arc::new(|_, _| None)),
+        };
+        let bounds = self.bounds.clone();
+        let viewport_scroll = self.scroll.clone();
+        let entity = cx.entity().downgrade();
+        let scale = self.scale();
+        let view_size = self
+            .bounds
+            .get()
+            .map(|b| b.size)
+            .unwrap_or(size(px(400.), px(300.)));
+        div()
+            .id("media-image-viewport")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_scroll()
+            .track_scroll(&self.scroll)
+            .on_scroll_wheel(cx.listener(Self::wheel))
+            .on_pinch(cx.listener(|this, e: &gpui::PinchEvent, _, cx| {
+                this.zoom_at(Some(this.scale() * (1. + e.delta)), Some(e.position), cx);
+                cx.stop_propagation();
+            }))
+            .on_mouse_move(
+                cx.listener(|this, e: &gpui::MouseMoveEvent, _, _| this.pointer = Some(e.position)),
+            )
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, w, _| {
+                        let b = viewport_scroll.bounds();
+                        if bounds.get() != Some(b) {
+                            bounds.set(Some(b));
+                            crate::frame::after_paint(&entity, w, |_, cx| cx.notify());
+                        }
+                        for tile in checker_tiles(b) {
+                            let _ = w.paint_image(
+                                tile,
+                                tile,
+                                Default::default(),
+                                checker.clone(),
+                                0,
+                                false,
+                            );
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+            .child(
+                div()
+                    .p_4()
+                    .w(px(
+                        (self.width as f32 * scale + 32.).max(view_size.width.as_f32())
+                    ))
+                    .h(px(
+                        (self.height as f32 * scale + 32.).max(view_size.height.as_f32())
+                    ))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        img(source)
+                            .w(px(self.width.max(1) as f32 * scale))
+                            .h(px(self.height.max(1) as f32 * scale))
+                            .object_fit(ObjectFit::Contain)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
+                                    this.zoom_at(
+                                        if this.zoom.is_none() { Some(1.) } else { None },
+                                        Some(e.position),
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, e: &gpui::MouseDownEvent, w, cx| {
+                                    this.image_menu(e.position, w, cx)
+                                }),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+    fn failed_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .p_6()
+            .text_size(px(12.))
+            .text_color(content(0.5))
+            .child(if self.is_pdf() {
+                "Couldn’t open this PDF"
+            } else {
+                "Couldn’t play this video"
+            })
+            .child(if !self.is_pdf() {
+                "This video’s format or codec is unsupported, or the file is damaged."
+            } else if cfg!(target_os = "macos") {
+                "The file is damaged, password-protected, or isn’t a PDF."
+            } else {
+                "PDF previews are unavailable on this platform."
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        file_actions::button("retry-video", "Retry")
+                            .bg(content(0.1))
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(MediaEvent::Retry))),
+                    )
+                    .when(file_actions::is_local(&self.path), |d| {
+                        d.child(
+                            file_actions::button("open-video-externally", "Open externally")
+                                .bg(content(0.1))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    file_actions::open_externally(&this.path, cx)
+                                })),
+                        )
+                        .child(
+                            file_actions::button("reveal-video", "Reveal")
+                                .bg(content(0.1))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let reveal = file_actions::reveal(&this.path, cx);
+                                    cx.spawn(async move |this, cx| {
+                                        if let Err(error) = reveal.await {
+                                            let _ = this.update(cx, |_, cx| {
+                                                cx.emit(MediaEvent::Failed(error))
+                                            });
+                                        }
+                                    })
+                                    .detach();
+                                })),
+                        )
+                    })
+                    .child(file_actions::copy_path_button(
+                        "copy-video-path",
+                        self.path.clone(),
+                    )),
+            )
+            .into_any_element()
+    }
+}
 impl gpui::Render for MediaPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_image = self.image.is_some();
         #[cfg(target_os = "macos")]
-        if self.failed
-            && let Some(video) = &self.video
-        {
-            video.hide();
+        if let Kind::Video { player, .. } = &self.kind {
+            if self.failed {
+                player.hide();
+            }
+            if !window.is_window_active() {
+                player.pause();
+            }
         }
-        #[cfg(target_os = "macos")]
-        if !window.is_window_active()
-            && let Some(video) = &self.video
-        {
-            video.pause();
-        }
-        let body = if self.pdf.is_some() && !self.failed {
-            self.pdf_body(window, cx)
-        } else if self.image.is_some() {
-            let source = match &self.decoded {
-                Some(decoded) => ImageSource::Render(decoded.clone()),
-                None => ImageSource::Custom(Arc::new(|_, _| None)),
-            };
-            let bounds = self.bounds.clone();
-            let viewport_scroll = self.scroll.clone();
-            let entity = cx.entity().downgrade();
-            let scale = self.scale();
-            let view_size = self
-                .bounds
-                .get()
-                .map(|b| b.size)
-                .unwrap_or(size(px(400.), px(300.)));
-            div()
-                .id("media-image-viewport")
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .overflow_scroll()
-                .track_scroll(&self.scroll)
-                .on_scroll_wheel(cx.listener(Self::wheel))
-                .on_pinch(cx.listener(|this, e: &gpui::PinchEvent, _, cx| {
-                    this.zoom_at(Some(this.scale() * (1. + e.delta)), Some(e.position), cx);
-                    cx.stop_propagation();
-                }))
-                .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, _| {
-                    this.pointer = Some(e.position)
-                }))
-                .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| {
-                    if !e.keystroke.modifiers.platform && !e.keystroke.modifiers.control {
-                        return;
-                    }
-                    match e.keystroke.key.as_str() {
-                        "+" | "=" => this.zoom_at(Some(this.scale() * 1.5), this.pointer, cx),
-                        "-" => this.zoom_at(Some(this.scale() / 1.5), this.pointer, cx),
-                        "0" => this.zoom_at(None, None, cx),
-                        _ => return,
-                    }
-                    cx.stop_propagation();
-                }))
-                .child(
-                    canvas(
-                        |_, _, _| {},
-                        move |_, _, w, _| {
-                            let b = viewport_scroll.bounds();
-                            if bounds.get() != Some(b) {
-                                bounds.set(Some(b));
-                                crate::frame::after_paint(&entity, w, |_, cx| cx.notify());
-                            }
-                            let tile = 8.;
-                            for row in 0..(b.size.height.as_f32() / tile).ceil() as usize {
-                                for col in 0..(b.size.width.as_f32() / tile).ceil() as usize {
-                                    if (row + col) % 2 == 0 {
-                                        w.paint_quad(fill(
-                                            Bounds::new(
-                                                b.origin
-                                                    + point(
-                                                        px(col as f32 * tile),
-                                                        px(row as f32 * tile),
-                                                    ),
-                                                size(px(tile), px(tile)),
-                                            ),
-                                            gpui::rgba(0x8080801a),
-                                        ));
-                                    }
-                                }
-                            }
-                        },
-                    )
-                    .absolute()
-                    .size_full(),
-                )
-                .child(
-                    div()
-                        .p_4()
-                        .w(px(
-                            (self.width as f32 * scale + 32.).max(view_size.width.as_f32())
-                        ))
-                        .h(px(
-                            (self.height as f32 * scale + 32.).max(view_size.height.as_f32())
-                        ))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            img(source)
-                                .w(px(self.width.max(1) as f32 * scale))
-                                .h(px(self.height.max(1) as f32 * scale))
-                                .object_fit(ObjectFit::Contain)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
-                                        this.zoom_at(
-                                            if this.zoom.is_none() { Some(1.) } else { None },
-                                            Some(e.position),
-                                            cx,
-                                        );
-                                    }),
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Right,
-                                    cx.listener(|this, e: &gpui::MouseDownEvent, w, cx| {
-                                        this.image_menu(e.position, w, cx)
-                                    }),
-                                ),
-                        ),
-                )
-                .into_any_element()
-        } else if self.failed {
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .p_6()
-                .text_size(px(12.))
-                .text_color(content(0.5))
-                .child(if self.pdf.is_some() {
-                    "Couldn’t open this PDF"
-                } else {
-                    "Couldn’t play this video"
-                })
-                .child(if self.pdf.is_none() {
-                    "This video’s format or codec is unsupported, or the file is damaged."
-                } else if cfg!(target_os = "macos") {
-                    "The file is damaged, password-protected, or isn’t a PDF."
-                } else {
-                    "PDF previews are unavailable on this platform."
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id("retry-video")
-                                .role(Role::Button)
-                                .aria_label("Retry")
-                                .px_3()
-                                .py_1()
-                                .rounded_md()
-                                .bg(content(0.1))
-                                .child("Retry")
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(MediaEvent::Retry))),
-                        )
-                        .child(
-                            div()
-                                .id("open-video-externally")
-                                .role(Role::Button)
-                                .aria_label("Open externally")
-                                .px_3()
-                                .py_1()
-                                .rounded_md()
-                                .bg(content(0.1))
-                                .child("Open externally")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    cx.open_url(&format!(
-                                        "file://{}",
-                                        this.path
-                                            .replace('%', "%25")
-                                            .replace(' ', "%20")
-                                            .replace('#', "%23")
-                                            .replace('?', "%3F")
-                                    ))
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id("reveal-video")
-                                .role(Role::Button)
-                                .aria_label("Reveal")
-                                .px_3()
-                                .py_1()
-                                .rounded_md()
-                                .bg(content(0.1))
-                                .child("Reveal")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let path = PathBuf::from(&this.path);
-                                    cx.background_executor()
-                                        .spawn(async move {
-                                            let _ = monocode_core::files::reveal_path(&path);
-                                        })
-                                        .detach();
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id("copy-video-path")
-                                .role(Role::Button)
-                                .aria_label("Copy path")
-                                .px_3()
-                                .py_1()
-                                .rounded_md()
-                                .bg(content(0.1))
-                                .child("Copy path")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        this.path.clone(),
-                                    ))
-                                })),
-                        ),
-                )
-                .into_any_element()
-        } else {
+        let body = match &self.kind {
+            Kind::Image { decoded, .. } => {
+                let decoded = decoded.clone();
+                self.image_body(decoded, window.scale_factor(), cx)
+            }
+            _ if self.failed => self.failed_body(cx),
+            Kind::Pdf(_) => self.pdf_body(window, cx),
             #[cfg(target_os = "macos")]
-            {
-                self.video
-                    .as_ref()
-                    .map(|v| v.element())
-                    .unwrap_or_else(|| div().into_any_element())
-            }
+            Kind::Video { player, .. } => player.element(),
             #[cfg(not(target_os = "macos"))]
-            {
-                div()
-                    .flex_1()
-                    .child("Video playback is unavailable on this platform")
-                    .into_any_element()
-            }
+            Kind::Video { .. } => div()
+                .flex_1()
+                .child("Video playback is unavailable on this platform")
+                .into_any_element(),
+        };
+        let (is_image, copied, menu) = match &self.kind {
+            Kind::Image { copied, menu, .. } => (true, *copied, menu.as_ref()),
+            _ => (false, false, None),
+        };
+        let duration = match &self.kind {
+            Kind::Video { duration, .. } => *duration,
+            _ => None,
         };
         let footer = div()
             .h(px(32.))
@@ -660,7 +732,7 @@ impl gpui::Render for MediaPreview {
                 "—".into()
             })
             .when_some(
-                self.duration.filter(|d| d.is_finite() && *d >= 0.),
+                duration.filter(|d| d.is_finite() && *d >= 0.),
                 |d, duration| {
                     d.child(format!(
                         "{}:{:02}",
@@ -672,20 +744,18 @@ impl gpui::Render for MediaPreview {
             .child(file_size(self.size))
             .child(self.format.to_uppercase())
             .child(div().flex_1())
-            .when(self.pdf.is_some() && !self.failed, |d| {
-                self.pdf_controls(d, cx)
-            })
+            .when(self.is_pdf() && !self.failed, |d| self.pdf_controls(d, cx))
             .when(is_image, |d| {
                 d.when(cfg!(target_os = "macos"), |d| {
                     d.child(
                         icon_action(
                             "copy-original-image",
-                            if self.copied {
+                            if copied {
                                 "Copied"
                             } else {
                                 "Copy original file"
                             },
-                            if self.copied { "check" } else { "copy" },
+                            if copied { "check" } else { "copy" },
                             true,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.copy_original(cx))),
@@ -723,11 +793,7 @@ impl gpui::Render for MediaPreview {
             .flex_col()
             .child(body)
             .child(footer)
-            .children(
-                self.menu
-                    .as_ref()
-                    .map(|(at, menu, _)| menu_popover(menu, Anchor::Point(*at), cx).gap(0.)),
-            )
+            .children(menu.map(|(at, menu, _)| menu_popover(menu, Anchor::Point(*at), cx).gap(0.)))
     }
 }
 
@@ -735,6 +801,75 @@ impl gpui::Render for MediaPreview {
 mod tests {
     use super::*;
     use gpui::{TestAppContext, WindowBounds, WindowOptions};
+    fn png(bytes: &[u8], width: u32, height: u32, size: u64) -> ImageFile {
+        ImageFile {
+            image: Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec())),
+            width,
+            height,
+            size,
+            format: "png",
+        }
+    }
+    #[test]
+    fn the_checkerboard_is_a_few_sprites_of_alternating_squares() {
+        let viewport = Bounds::new(point(px(10.), px(20.)), size(px(1600.), px(1000.)));
+        let tiles: Vec<_> = checker_tiles(viewport).collect();
+        assert_eq!(
+            tiles.len(),
+            7 * 4,
+            "one sprite per 256 px instead of 12,500 quads"
+        );
+        assert_eq!(tiles[0].origin, viewport.origin);
+        assert_eq!(tiles[8].origin, point(px(10. + 256.), px(20. + 256.)));
+        let sprite = checkerboard(2.);
+        let frame = sprite.as_bytes(0).unwrap();
+        let pixel = |x: usize, y: usize| &frame[(y * 512 + x) * 4..][..4];
+        // The squares keep the ink of the quads they replace, which GPUI
+        // blends the same way as image pixels.
+        let ink = gpui::rgba(0x8080801a);
+        let byte = |channel: f32| (channel * 255.).round() as u8;
+        let square = [byte(ink.b), byte(ink.g), byte(ink.r), byte(ink.a)];
+        assert_eq!(pixel(0, 0), square);
+        assert_eq!(pixel(16, 0), [0, 0, 0, 0]);
+        assert_eq!(pixel(16, 16), square);
+        assert_eq!(pixel(511, 511), square);
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_converted_image_has_its_pixel_size_at_any_resolution() {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = !0u32;
+            for &byte in bytes {
+                crc ^= byte as u32;
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        let mut png = Vec::new();
+        ::image::RgbaImage::new(40, 20)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png),
+                ::image::ImageFormat::Png,
+            )
+            .unwrap();
+        // 144 dpi, as pixels per metre: AppKit sizes this at 20 × 10 points.
+        let mut chunk = b"pHYs".to_vec();
+        chunk.extend(5669u32.to_be_bytes());
+        chunk.extend(5669u32.to_be_bytes());
+        chunk.push(1);
+        let mut phys = 9u32.to_be_bytes().to_vec();
+        phys.extend(&chunk);
+        phys.extend(crc32(&chunk).to_be_bytes());
+        png.splice(33..33, phys);
+        let (_, width, height) = native_tiff(&png).unwrap();
+        assert_eq!((width, height), (40, 20));
+    }
     #[gpui::test]
     fn image_zoom_clamps_preserves_the_pointer_and_fits_after_panning(cx: &mut TestAppContext) {
         let window = cx.update(|cx| {
@@ -750,14 +885,7 @@ mod tests {
                     cx.new(|cx| {
                         MediaPreview::image(
                             "/tmp/image.png".into(),
-                            Arc::new(Image::from_bytes(
-                                ImageFormat::Png,
-                                include_bytes!("../../assets/monocode.png").to_vec(),
-                            )),
-                            800,
-                            400,
-                            1024,
-                            "png",
+                            png(include_bytes!("../../assets/monocode.png"), 800, 400, 1024),
                             cx,
                         )
                     })
@@ -790,8 +918,7 @@ mod tests {
     fn a_rewritten_image_keeps_the_readers_zoom_and_fits_without_another_frame(
         cx: &mut TestAppContext,
     ) {
-        let png = include_bytes!("../../assets/monocode.png").to_vec();
-        let image = || Arc::new(Image::from_bytes(ImageFormat::Png, png.clone()));
+        let bytes = include_bytes!("../../assets/monocode.png");
         let window = cx.update(|cx| {
             cx.open_window(
                 WindowOptions {
@@ -803,15 +930,7 @@ mod tests {
                 },
                 |_, cx| {
                     cx.new(|cx| {
-                        MediaPreview::image(
-                            "/tmp/image.png".into(),
-                            image(),
-                            800,
-                            400,
-                            1024,
-                            "png",
-                            cx,
-                        )
+                        MediaPreview::image("/tmp/image.png".into(), png(bytes, 800, 400, 1024), cx)
                     })
                 },
             )
@@ -823,7 +942,7 @@ mod tests {
         // Fitted: a larger rewrite is fitted again, not shown at full size.
         window
             .update(cx, |m, _, cx| {
-                m.replace_image(image(), 1600, 800, 2048, "png", cx);
+                m.replace_image(png(bytes, 1600, 800, 2048), cx);
                 assert_eq!(m.zoom, None);
                 assert!((m.scale() - fit / 2.).abs() < 0.001);
                 assert_eq!((m.width, m.size), (1600, 2048));
@@ -835,14 +954,22 @@ mod tests {
         window
             .update(cx, |m, _, cx| {
                 let offset = m.scroll.offset();
-                m.replace_image(image(), 1600, 800, 4096, "png", cx);
+                m.replace_image(png(bytes, 1600, 800, 4096), cx);
                 assert_eq!(m.zoom, Some(2.));
                 assert_eq!(m.scroll.offset(), offset);
             })
             .unwrap();
         cx.run_until_parked();
         window
-            .update(cx, |m, _, _| assert!(m.decoded.is_some()))
+            .update(cx, |m, _, _| {
+                assert!(matches!(
+                    m.kind,
+                    Kind::Image {
+                        decoded: Some(_),
+                        ..
+                    }
+                ))
+            })
             .unwrap();
     }
 }

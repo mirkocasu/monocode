@@ -1,9 +1,32 @@
 //! editorSearch.ts's two-row Find/Replace panel, using the same query engine.
 use super::*;
+use crate::file_editor::analysis::{SearchMatch, SearchResult};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Problem {
+    InvalidRegex,
+    /// The search ran out of time or memory.
+    Failed,
+}
+pub(super) fn outcome(result: Result<SearchResult, String>) -> (Vec<SearchMatch>, Option<Problem>) {
+    match result {
+        Ok(result) if result.invalid => (result.matches, Some(Problem::InvalidRegex)),
+        Ok(result) => (result.matches, None),
+        Err(_) => (Vec::new(), Some(Problem::Failed)),
+    }
+}
+impl Problem {
+    fn label(self) -> &'static str {
+        match self {
+            Self::InvalidRegex => "Invalid regex",
+            Self::Failed => "Search failed",
+        }
+    }
+}
 impl FileEditor {
     pub(super) fn search_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let count = if self.search_invalid {
-            "Invalid regex".into()
+        let count = if let Some(problem) = self.search_problem {
+            problem.label().into()
         } else if self.search.read(cx).content.is_empty() {
             String::new()
         } else if self.matches.is_empty() {
@@ -16,7 +39,7 @@ impl FileEditor {
                 if self.matches.len() > 999 { "+" } else { "" }
             )
         };
-        let bad = self.search_invalid
+        let bad = self.search_problem.is_some()
             || (!self.search.read(cx).content.is_empty() && self.matches.is_empty());
         let query = div()
             .h(px(26.))
@@ -219,5 +242,25 @@ impl FileEditor {
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_search_that_fails_is_not_called_an_invalid_regex() {
+        let (matches, problem) = outcome(Err("interrupted".into()));
+        assert!(matches.is_empty());
+        assert_eq!(problem.map(Problem::label), Some("Search failed"));
+        let invalid = SearchResult {
+            matches: Vec::new(),
+            invalid: true,
+        };
+        assert_eq!(
+            outcome(Ok(invalid)).1.map(Problem::label),
+            Some("Invalid regex")
+        );
     }
 }

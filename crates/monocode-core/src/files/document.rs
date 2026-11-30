@@ -8,11 +8,49 @@ pub const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_LINE_BYTES: usize = 16 * 1024;
 const MAX_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LineEnding {
+    #[default]
+    Lf,
+    Crlf,
+    Cr,
+}
+impl LineEnding {
+    /// The ending a file is written back with: CRLF if it has any, else CR
+    /// if it has any.
+    pub fn of(raw: &str) -> Self {
+        if raw.contains("\r\n") {
+            Self::Crlf
+        } else if raw.contains('\r') {
+            Self::Cr
+        } else {
+            Self::Lf
+        }
+    }
+    /// `raw` with every line ending as `\n`, and the ending to save it with.
+    pub fn split(raw: &str) -> (String, Self) {
+        (raw.replace("\r\n", "\n").replace('\r', "\n"), Self::of(raw))
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lf => "\n",
+            Self::Crlf => "\r\n",
+            Self::Cr => "\r",
+        }
+    }
+    /// `text`, whose lines end in `\n`, with this ending instead.
+    pub fn apply(self, text: &str) -> String {
+        match self {
+            Self::Lf => text.to_owned(),
+            ending => text.replace('\n', ending.as_str()),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TextDocument {
     pub text: String,
-    pub crlf: bool,
-    pub cr: bool,
+    pub line_ending: LineEnding,
     pub bom: bool,
     /// Original bytes are retained to detect an external edit before saving.
     pub disk: Vec<u8>,
@@ -98,65 +136,125 @@ pub fn resolve_path(path: &Path, cwd: &Path) -> PathBuf {
 
 pub fn read_document(path: &Path) -> Result<Document, String> {
     if super::remote::is_remote(path) {
-        let bytes = read_remote_bytes(path)?;
-        let pdf = is_pdf_path(path) || bytes.starts_with(PDF_MAGIC);
-        if is_video_path(path) || pdf {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct Modified {
-                mtime_ms: Option<u64>,
-            }
-            let stats: Vec<Modified> =
-                super::remote::command("stat_files", serde_json::json!({"paths":[path]}))?;
-            let modified = stats
-                .first()
-                .and_then(|info| info.mtime_ms)
-                .and_then(|millis| {
-                    UNIX_EPOCH.checked_add(std::time::Duration::from_millis(millis))
-                });
-            let stamp = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let extension = if pdf {
-                "pdf"
-            } else {
-                path.extension()
-                    .and_then(|value| value.to_str())
-                    .unwrap_or("video")
-            };
-            let temporary = std::env::temp_dir().join(format!(
-                "monocode-{}-{}-{stamp}.{extension}",
-                if pdf { "pdf" } else { "video" },
-                std::process::id()
-            ));
-            let mut options = std::fs::OpenOptions::new();
-            options.create_new(true).write(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options
-                .open(&temporary)
-                .map_err(|error| error.to_string())?;
-            let source = std::sync::Arc::new(TemporaryMedia { path: temporary });
-            file.write_all(&bytes).map_err(|error| error.to_string())?;
-            if pdf {
-                return Ok(Document::Pdf {
-                    size: bytes.len() as u64,
-                    modified,
-                    source: Some(source),
-                });
-            }
-            return Ok(Document::Video {
-                size: bytes.len() as u64,
-                modified,
-                source: Some(source),
-            });
-        }
-        return document_from_bytes(path, bytes, HOST_TEXT_FILE_BYTES);
+        return read_remote_document(path, None, &super::remote::run_remote_command)
+            .map(|document| document.expect("a document with nothing shown"));
     }
+    read_local_document(path)
+}
+
+/// Reads `path` again for a poll, given the modification time of the version
+/// on screen. A remote PDF or video the host still reports at that time is
+/// not downloaded again (`None`). Local media are only stat'ed anyway, and
+/// any other file has to be read to be compared.
+pub fn read_document_if_changed(
+    path: &Path,
+    shown: Option<SystemTime>,
+) -> Result<Option<Document>, String> {
+    if super::remote::is_remote(path) {
+        return read_remote_document(path, shown, &super::remote::run_remote_command);
+    }
+    read_local_document(path).map(Some)
+}
+
+type RemoteRunner<'a> = dyn Fn(&str, serde_json::Value) -> Result<serde_json::Value, String> + 'a;
+
+fn remote<T: serde::de::DeserializeOwned>(
+    run: &RemoteRunner<'_>,
+    command: &str,
+    args: serde_json::Value,
+) -> Result<T, String> {
+    serde_json::from_value(run(command, args)?)
+        .map_err(|error| format!("Invalid remote workspace response: {error}"))
+}
+
+fn read_remote_document(
+    path: &Path,
+    shown: Option<SystemTime>,
+    run: &RemoteRunner<'_>,
+) -> Result<Option<Document>, String> {
+    let media = is_video_path(path) || is_pdf_path(path);
+    let modified = if media {
+        let modified = remote_modified(path, run)?;
+        if shown.is_some() && modified == shown {
+            return Ok(None);
+        }
+        Some(modified)
+    } else {
+        None
+    };
+    let bytes = read_remote_bytes(path, run)?;
+    let pdf = is_pdf_path(path) || bytes.starts_with(PDF_MAGIC);
+    if !media && !pdf {
+        return document_from_bytes(path, bytes, HOST_TEXT_FILE_BYTES).map(Some);
+    }
+    let modified = match modified {
+        Some(modified) => modified,
+        None => remote_modified(path, run)?,
+    };
+    let source = std::sync::Arc::new(temporary_media(&bytes, pdf, path)?);
+    let size = bytes.len() as u64;
+    Ok(Some(if pdf {
+        Document::Pdf {
+            size,
+            modified,
+            source: Some(source),
+        }
+    } else {
+        Document::Video {
+            size,
+            modified,
+            source: Some(source),
+        }
+    }))
+}
+
+fn remote_modified(path: &Path, run: &RemoteRunner<'_>) -> Result<Option<SystemTime>, String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Modified {
+        mtime_ms: Option<u64>,
+    }
+    let stats: Vec<Modified> = remote(run, "stat_files", serde_json::json!({"paths":[path]}))?;
+    Ok(stats
+        .first()
+        .and_then(|info| info.mtime_ms)
+        .and_then(|millis| UNIX_EPOCH.checked_add(std::time::Duration::from_millis(millis))))
+}
+
+/// A private local copy of downloaded media, for the platform player.
+fn temporary_media(bytes: &[u8], pdf: bool, path: &Path) -> Result<TemporaryMedia, String> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let extension = if pdf {
+        "pdf"
+    } else {
+        path.extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("video")
+    };
+    let temporary = std::env::temp_dir().join(format!(
+        "monocode-{}-{}-{stamp}.{extension}",
+        if pdf { "pdf" } else { "video" },
+        std::process::id()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&temporary)
+        .map_err(|error| error.to_string())?;
+    let source = TemporaryMedia { path: temporary };
+    file.write_all(bytes).map_err(|error| error.to_string())?;
+    Ok(source)
+}
+
+fn read_local_document(path: &Path) -> Result<Document, String> {
     let path = expand_home(path);
     let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
@@ -201,10 +299,9 @@ pub fn read_document(path: &Path) -> Result<Document, String> {
     document_from_bytes(&path, bytes, MAX_TEXT_BYTES)
 }
 
-fn read_remote_bytes(path: &Path) -> Result<Vec<u8>, String> {
+fn read_remote_bytes(path: &Path, run: &RemoteRunner<'_>) -> Result<Vec<u8>, String> {
     use base64::Engine;
-    let encoded: String =
-        super::remote::command("read_binary_file", serde_json::json!({"path":path}))?;
+    let encoded: String = remote(run, "read_binary_file", serde_json::json!({"path":path}))?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .map_err(|error| format!("Invalid remote file content: {error}"))?;
@@ -285,17 +382,15 @@ fn document_from_bytes(
     let Ok(raw) = std::str::from_utf8(if bom { &bytes[3..] } else { &bytes }) else {
         return Ok(Document::Unsupported("This file is not UTF-8 text.".into()));
     };
-    let text = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let (text, line_ending) = LineEnding::split(raw);
     if text.lines().any(|line| line.len() > MAX_LINE_BYTES) {
         return Ok(Document::Unsupported(
             "This file contains lines too long to edit (maximum 16 KB per line).".into(),
         ));
     }
-    let crlf = raw.contains("\r\n");
     Ok(Document::Text(TextDocument {
         text,
-        crlf,
-        cr: !crlf && raw.contains('\r'),
+        line_ending,
         bom,
         disk: bytes,
     }))
@@ -337,13 +432,7 @@ impl TextDocument {
         } else {
             Vec::new()
         };
-        if self.crlf {
-            out.extend_from_slice(text.replace('\n', "\r\n").as_bytes());
-        } else if self.cr {
-            out.extend_from_slice(text.replace('\n', "\r").as_bytes());
-        } else {
-            out.extend_from_slice(text.as_bytes());
-        }
+        out.extend_from_slice(self.line_ending.apply(text).as_bytes());
         out
     }
 }
@@ -354,7 +443,7 @@ pub fn save_document(path: &Path, document: &TextDocument, text: &str) -> Result
         return Err("Text exceeds the editor size limit.".into());
     }
     if super::remote::is_remote(path) {
-        if read_remote_bytes(path)? != document.disk {
+        if read_remote_bytes(path, &super::remote::run_remote_command)? != document.disk {
             return Err("The file changed on disk. Reload it before saving your edits.".into());
         }
         let bytes = document.encode(text);
@@ -499,6 +588,64 @@ mod tests {
             Document::Pdf { .. }
         ));
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn a_remote_pdf_or_video_is_downloaded_again_only_when_the_host_reports_a_new_time() {
+        use base64::Engine;
+        use std::cell::{Cell, RefCell};
+        let mtime = Cell::new(1_000u64);
+        let commands = RefCell::new(Vec::new());
+        let run = |command: &str, args: serde_json::Value| {
+            commands.borrow_mut().push(command.to_owned());
+            let text = args["path"].as_str().is_some_and(|p| p.ends_with(".txt"));
+            let bytes: &[u8] = if text { b"notes\n" } else { b"%PDF-1.4\n" };
+            Ok(match command {
+                "stat_files" => serde_json::json!([{"path": "", "mtimeMs": mtime.get()}]),
+                "read_binary_file" => {
+                    serde_json::json!(base64::engine::general_purpose::STANDARD.encode(bytes))
+                }
+                _ => unreachable!("{command}"),
+            })
+        };
+        let path = Path::new("remote://linux/home/paper.pdf");
+        let Some(Document::Pdf {
+            modified, source, ..
+        }) = read_remote_document(path, None, &run).unwrap()
+        else {
+            panic!("expected a PDF")
+        };
+        let shown = modified.unwrap();
+        assert!(source.unwrap().path().exists());
+        assert_eq!(*commands.borrow(), ["stat_files", "read_binary_file"]);
+        commands.borrow_mut().clear();
+        assert!(read_remote_document(path, Some(shown), &run)
+            .unwrap()
+            .is_none());
+        assert_eq!(*commands.borrow(), ["stat_files"]);
+        commands.borrow_mut().clear();
+        mtime.set(2_000);
+        assert!(matches!(
+            read_remote_document(path, Some(shown), &run).unwrap(),
+            Some(Document::Pdf { .. })
+        ));
+        assert_eq!(*commands.borrow(), ["stat_files", "read_binary_file"]);
+        commands.borrow_mut().clear();
+        let text = Path::new("remote://linux/home/notes.txt");
+        assert!(matches!(
+            read_remote_document(text, Some(shown), &run).unwrap(),
+            Some(Document::Text(_))
+        ));
+        assert_eq!(*commands.borrow(), ["read_binary_file"]);
+    }
+    #[test]
+    fn one_line_ending_is_detected_and_written_back() {
+        assert_eq!(
+            LineEnding::split("a\r\nb\rc\n"),
+            ("a\nb\nc\n".to_owned(), LineEnding::Crlf)
+        );
+        assert_eq!(LineEnding::of("a\rb"), LineEnding::Cr);
+        assert_eq!(LineEnding::of("a\nb"), LineEnding::Lf);
+        assert_eq!(LineEnding::Cr.apply("a\nb\n"), "a\rb\r");
     }
     #[test]
     fn binary_invalid_utf8_and_long_lines_are_explicit() {

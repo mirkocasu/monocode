@@ -11,6 +11,7 @@ use gpui::{
 use std::{borrow::Cow, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
 
+#[path = "file_editor/code.rs"]
 mod code;
 mod command;
 mod context_menu;

@@ -34,7 +34,6 @@ struct Hosted {
     view: Retained<NSView>,
     player: Retained<AnyObject>,
 }
-#[derive(Clone)]
 pub(super) struct Video {
     path: String,
     host: Rc<RefCell<Option<Hosted>>>,
@@ -66,9 +65,7 @@ impl Video {
             let item: Option<Retained<AnyObject>> = msg_send![&host.player, currentItem];
             let item = item?;
             let status: isize = msg_send![&item, status];
-            if status == 0 {
-                return None;
-            }
+            let failed = item_failed(status)?;
             let size: NSSize = msg_send![&item, presentationSize];
             let time: MediaTime = msg_send![&item, duration];
             Some((
@@ -79,7 +76,7 @@ impl Video {
                 } else {
                     0.
                 },
-                status == -1,
+                failed,
             ))
         }
     }
@@ -133,6 +130,14 @@ impl Video {
         }).size_full().into_any_element()
     }
 }
+/// Whether an `AVPlayerItemStatus` is `.failed`; `None` while it is still
+/// `.unknown`.
+fn item_failed(status: isize) -> Option<bool> {
+    match status {
+        0 => None,
+        status => Some(status == 2),
+    }
+}
 impl Drop for Video {
     fn drop(&mut self) {
         if let Some(host) = self.host.borrow_mut().take() {
@@ -148,6 +153,12 @@ impl Drop for Video {
 mod tests {
     use super::*;
     use objc2::{Encode, sel};
+    #[test]
+    fn a_failed_player_item_is_reported_as_failed() {
+        assert_eq!(item_failed(0), None);
+        assert_eq!(item_failed(1), Some(false));
+        assert_eq!(item_failed(2), Some(true));
+    }
     #[test]
     fn native_player_metadata_encodings_match_avfoundation() {
         let item = class!(AVPlayerItem);

@@ -4,7 +4,7 @@
 //! build each diff there too; the view only lays out rows.
 use crate::{
     changes::{confirm, discard_question, fail},
-    diff_view::{DiffEvent, DiffFile, DiffView},
+    diff_view::{DiffEvent, DiffFile, DiffNotice, DiffView},
     file_editor::{FileEditor, FileEvent},
     git_status::{GitChanged, ProjectGit, checkout},
     pane_motion::PaneReveal,
@@ -466,7 +466,7 @@ impl ReviewPane {
         };
         let editor_events = editor.as_ref().map(|editor| {
             cx.subscribe(editor, |this, editor, event: &FileEvent, cx| {
-                if matches!(event, FileEvent::Dirty) {
+                if matches!(event, FileEvent::DirtyChanged) {
                     let editor = editor.read(cx);
                     if editor.dirty && this.preview_path.as_ref() == Some(&editor.path) {
                         this.preview_path = None;
@@ -1336,19 +1336,19 @@ impl ReviewPane {
                         binary: loaded.is_some_and(|l| l.diff.binary),
                         too_large: loaded.is_some_and(|l| l.diff.too_large),
                         empty_message: match loaded {
-                            None => Some("Loading…".into()),
-                            Some(l) if l.error.is_some() => Some(format!(
+                            None => Some(DiffNotice::Loading),
+                            Some(l) if l.error.is_some() => Some(DiffNotice::Message(format!(
                                 "Couldn’t load diff: {}",
                                 l.error.clone().unwrap_or_default()
-                            )),
-                            _ if unchanged => Some(
+                            ))),
+                            _ if unchanged => Some(DiffNotice::Message(
                                 if kind {
                                     "No staged changes"
                                 } else {
                                     "No unstaged changes"
                                 }
                                 .into(),
-                            ),
+                            )),
                             _ => None,
                         },
                         additions: loaded
@@ -1393,18 +1393,18 @@ impl ReviewPane {
                         binary: loaded.is_some_and(|l| l.diff.binary),
                         too_large: loaded.is_some_and(|l| l.diff.too_large),
                         empty_message: match loaded {
-                            None => Some("Loading…".into()),
-                            Some(l) if l.error.is_some() => Some(format!(
+                            None => Some(DiffNotice::Loading),
+                            Some(l) if l.error.is_some() => Some(DiffNotice::Message(format!(
                                 "Couldn’t load diff: {}",
                                 l.error.clone().unwrap_or_default()
-                            )),
+                            ))),
                             Some(l)
                                 if l.unified.is_some()
                                     && l.additions == 0
                                     && l.deletions == 0
                                     && !l.diff.binary =>
                             {
-                                Some("No textual diff".into())
+                                Some(DiffNotice::NoTextualDiff)
                             }
                             _ => None,
                         },
