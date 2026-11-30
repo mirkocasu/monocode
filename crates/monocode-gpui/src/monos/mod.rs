@@ -783,6 +783,14 @@ impl Monos {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 if this.chat_loads.get(&id).copied().unwrap_or_default() != load {
+                    // A chat this load created has no Mono to belong to.
+                    if let Ok((summary, Some(_), _)) = result {
+                        let store = this.store.clone();
+                        let work = cx
+                            .background_executor()
+                            .spawn(async move { locked(&store)?.delete(summary.id) });
+                        this.surface(work, cx);
+                    }
                     return;
                 }
                 this.loading_chats.remove(&id);

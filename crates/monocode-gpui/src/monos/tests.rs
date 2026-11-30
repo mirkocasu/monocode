@@ -574,6 +574,15 @@ fn details_panel_stops_watching_git(cx: &mut TestAppContext) {
         !s.manager
             .read_with(visual, |m, _| m.project_changes.watching())
     );
+    s.manager
+        .update(visual, |_, cx| cx.emit(ShowDetails(s.id.clone())));
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    assert!(
+        s.manager
+            .read_with(visual, |m, _| m.project_changes.watching()),
+        "opening it again watches again"
+    );
 }
 
 #[gpui::test]
@@ -787,6 +796,24 @@ fn clearing_a_conversation_while_it_loads_keeps_it_cleared(cx: &mut TestAppConte
         assert_ne!(session, s.session);
         assert_eq!(m.chats[&s.id].read(cx).summary.id, session);
     });
+}
+
+#[gpui::test]
+fn clearing_a_conversation_while_its_first_chat_is_made_leaves_no_stray_session(
+    cx: &mut TestAppContext,
+) {
+    let s = setup(cx);
+    cx.run_until_parked();
+    let sessions = |s: &Setup| s.store.lock().unwrap().sessions().unwrap().len();
+    let before = sessions(&s);
+    s.manager.update(cx, |m, cx| {
+        m.chats.remove(&s.id);
+        m.roster.get_mut(&s.id).unwrap().session_id = None;
+        m.ensure_chat(&s.id, cx);
+        m.clear_conversation(&s.id, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(sessions(&s), before + 1, "only the chat it kept");
 }
 
 #[gpui::test]

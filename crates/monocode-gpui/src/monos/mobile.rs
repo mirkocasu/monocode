@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 impl Monos {
     /// The Overview as data, read from what the desktop already holds: the
     /// contributions as last loaded (a first look starts them loading), the
-    /// Mono's sessions among `views`, and its habits, read from disk for a
+    /// Mono's sessions (`views`), and its habits, read from disk for a
     /// Mono that isn't the one open here.
     pub(crate) fn mobile_profile(
         &mut self,
