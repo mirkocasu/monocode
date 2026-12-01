@@ -23,7 +23,7 @@ enum Row {
         last: bool,
     },
     ClassicGroupMember {
-        entry: Entry,
+        kind: session_groups::GroupKind,
         id: i64,
         first: bool,
         last: bool,
@@ -321,7 +321,7 @@ impl Shell {
                 folders = true;
             }
             rows.push(Row::Group(entry.clone()));
-            if !collapsed || !self.query.is_empty() {
+            if !collapsed {
                 let members: Vec<_> = members
                     .iter()
                     .copied()
@@ -396,15 +396,15 @@ impl Shell {
                 ),
             };
             rows.push(Row::Group(entry.clone()));
-            let expanded = !collapsed || !self.query.is_empty();
+            let expanded = self.group_expanded(collapsed);
             if expanded {
-                let members: Vec<_> = members.to_vec();
+                let kind = session_groups::GroupKind::of(entry).expect("a group entry");
                 rows.extend(
                     members
                         .iter()
                         .enumerate()
                         .map(|(ix, id)| Row::ClassicGroupMember {
-                            entry: entry.clone(),
+                            kind: kind.clone(),
                             id: *id,
                             first: ix == 0,
                             last: ix + 1 == members.len(),
@@ -450,7 +450,6 @@ impl Shell {
             .flex_1()
             .min_h_0()
             .overflow_hidden()
-            .on_scroll_wheel(cx.listener(|this, _, _, cx| this.sidebar_scrolled(cx)))
             .child(sidebar_edge_mask(
                 self.sidebar_list.state.clone(),
                 !self.workspace.classic_layout,
@@ -519,14 +518,14 @@ impl Shell {
                     .into_any();
             }
             Row::ClassicGroupMember {
-                entry,
+                kind,
                 id,
                 first,
                 last,
             } => {
                 return div()
                     .px(px(6.))
-                    .child(self.classic_group_member(&entry, id, first, last, cx))
+                    .child(self.classic_group_member(&kind, id, first, last, cx))
                     .into_any();
             }
             Row::ClassicFolderNew(id) => {
@@ -554,6 +553,35 @@ impl Shell {
             .child(content)
             .into_any()
     }
+}
+
+/// A Search, Inbox, Notes or Automations row, shared by both layouts' sidebars.
+pub(super) fn navigation_row(
+    label: &'static str,
+    glyph: &'static str,
+    selected: bool,
+    unread: bool,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(label)
+        .debug_selector(move || format!("sidebar-navigation-{label}"))
+        .role(Role::Button)
+        .aria_label(if unread { "Inbox, new items" } else { label })
+        .aria_selected(selected)
+        .cursor_pointer()
+        .h(px(32.))
+        .px_2()
+        .rounded_md()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_size(px(14.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(content(if selected { 1. } else { 0.5 }))
+        .when(selected, |d| d.bg(content(0.1)))
+        .hover(|s| s.bg(content(0.1)).text_color(content(1.)))
+        .child(icon(glyph, 16.).text_color(content(if selected { 0.7 } else { 0.35 })))
+        .child(div().flex_1().child(label))
 }
 
 /// The navigation rows' trailing column: centred 7px in from the row's
@@ -620,95 +648,15 @@ impl Shell {
     }
 
     pub(super) fn sidebar_navigation(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        // The Focused layout shows Search as an icon beside Sidebar options.
-        let search_field = self.workspace.sidebar_search_visible && self.workspace.classic_layout;
-        let focused = !self.workspace.classic_layout;
-        let blank_session = focused && self.active_session_is_blank(cx);
+        let blank_session = self.active_session_is_blank(cx);
         div()
             .w_full()
             .px_2()
-            .pt(px(if self.workspace.classic_layout {
-                2.
-            } else {
-                4.
-            }))
-            .pb(px(if self.workspace.classic_layout {
-                8.
-            } else {
-                12.
-            }))
+            .pt(px(4.))
+            .pb(px(12.))
             .flex()
             .flex_col()
             .gap_px()
-            .when(search_field, |d| {
-                d.child(
-                    div()
-                        .id("rail-search")
-                        .debug_selector(|| "sidebar-search-field".into())
-                        .group("rail-search")
-                        .w_full()
-                        .h(px(32.))
-                        .mb(px(if self.workspace.classic_layout {
-                            2.
-                        } else {
-                            4.
-                        }))
-                        .px_1p5()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(content(0.08))
-                        // RailSearch's Tailwind shadow-sm, including
-                        // its tighter second layer below the border.
-                        // The vendored shader keeps it outside the
-                        // box, as CSS does.
-                        .shadow(vec![
-                            BoxShadow::new(px(0.), px(1.), rgba(0x0000001a).into())
-                                .blur_radius(px(3.)),
-                            BoxShadow::new(px(0.), px(1.), rgba(0x0000001a).into())
-                                .blur_radius(px(2.))
-                                .spread_radius(px(-1.)),
-                        ])
-                        .text_color(content(if self.sidebar_hover == Some("Search") {
-                            1.
-                        } else {
-                            0.5
-                        }))
-                        .font_weight(FontWeight::MEDIUM)
-                        .hover(|s| s.bg(content(0.1)).text_color(content(1.)))
-                        .on_hover(cx.listener(|this, hovered, _, cx| {
-                            this.sidebar_hover = if *hovered { Some("Search") } else { None };
-                            this.notify_navigation(cx);
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                this.focus_search(window, cx);
-                            }),
-                        )
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_size(px(14.))
-                        .child(
-                            icon("search", 16.)
-                                .text_color(content(0.35))
-                                .group_hover("rail-search", |s| s.text_color(content(0.7))),
-                        )
-                        .child(div().flex_1().min_w_0().h(px(20.)).child("Search"))
-                        .child(
-                            // The shortcut span sits outside the label's `font-medium`.
-                            div()
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::NORMAL)
-                                .text_color(content(0.4))
-                                .child(if cfg!(target_os = "macos") {
-                                    "⌘K"
-                                } else {
-                                    "Ctrl K"
-                                }),
-                        ),
-                )
-            })
             .children(
                 [
                     ("New", "square-plus"),
@@ -718,8 +666,6 @@ impl Shell {
                 ]
                 .into_iter()
                 .filter(|(label, _)| match *label {
-                    // Only the Focused layout lists New here.
-                    "New" => focused,
                     "Notes" => {
                         self.workspace.preferences.notes && self.workspace.sidebar_notes_visible
                     }
@@ -728,11 +674,6 @@ impl Shell {
                     _ => true,
                 })
                 .map(|(label, glyph)| {
-                    let glyph = if self.workspace.classic_layout && label == "Notes" {
-                        "file"
-                    } else {
-                        glyph
-                    };
                     let selected = if label == "New" {
                         blank_session
                     } else {
@@ -743,35 +684,7 @@ impl Shell {
                             .inbox
                             .as_ref()
                             .is_some_and(|inbox| inbox.read(cx).unread_count() > 0);
-                    div()
-                        .id(label)
-                        .debug_selector(move || format!("sidebar-navigation-{label}"))
-                        .role(Role::Button)
-                        .aria_label(if unread { "Inbox, new items" } else { label })
-                        .aria_selected(selected)
-                        .cursor_pointer()
-                        .group("rail-action")
-                        .h(px(32.))
-                        .px_2()
-                        .rounded_md()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(content(if selected || self.sidebar_hover == Some(label) {
-                            1.
-                        } else {
-                            0.5
-                        }))
-                        .when(selected, |d| d.bg(content(0.1)))
-                        .hover(|s| s.bg(content(0.1)).text_color(content(1.)))
-                        .child(icon(glyph, 16.).text_color(content(if selected {
-                            0.7
-                        } else {
-                            0.35
-                        })))
-                        .child(div().flex_1().child(label))
+                    navigation_row(label, glyph, selected, unread)
                         .when_some(
                             match label {
                                 "New" => Some(format!("{MOD}T").into_any_element()),
@@ -781,11 +694,7 @@ impl Shell {
                                 "Inbox" if unread => Some(
                                     div()
                                         .flex_shrink_0()
-                                        .size(px(if self.workspace.classic_layout {
-                                            8.
-                                        } else {
-                                            6.
-                                        }))
+                                        .size(px(6.))
                                         .rounded_full()
                                         .bg(accent_color())
                                         .into_any_element(),
@@ -818,14 +727,6 @@ impl Shell {
                             "Automations" => this.open_automations(window, cx),
                             _ => (),
                         }))
-                        .on_hover(cx.listener(move |this, hovered, _, cx| {
-                            if *hovered {
-                                this.sidebar_hover = Some(label);
-                            } else if this.sidebar_hover == Some(label) {
-                                this.sidebar_hover = None;
-                            }
-                            this.notify_navigation(cx);
-                        }))
                 }),
             )
             .into_any()
@@ -839,13 +740,6 @@ impl Shell {
                 self.session_summaries.contains_key(&id)
                     && !self.session_metadata(id, cx).summary.has_messages
             })
-    }
-    fn notify_navigation(&self, cx: &mut Context<Self>) {
-        if self.workspace.classic_layout {
-            self.projects_frame.update(cx, |_, cx| cx.notify());
-        } else {
-            self.sidebar_frame.update(cx, |_, cx| cx.notify());
-        }
     }
     pub(super) fn sidebar_filter_button(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self
@@ -907,6 +801,48 @@ mod tests {
     use super::age_label;
     use chrono::TimeZone;
     use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn classic_folder_members_carry_the_folder_id_only(cx: &mut TestAppContext) {
+        let (window, a, b) = super::super::tests::window(cx);
+        window
+            .update(cx, |shell, _, cx| {
+                for id in [a, b] {
+                    shell.sessions[&id].update(cx, |session, _| {
+                        session.summary.cwd = shell.workspace.project.clone();
+                        session.summary.has_messages = true;
+                    });
+                }
+                shell.workspace.classic_layout = true;
+                shell.groups.insert(
+                    shell.workspace.project.clone(),
+                    monocode_core::session_groups::Groups {
+                        folders: vec![monocode_core::session_groups::Folder {
+                            id: "work".into(),
+                            name: "Work".into(),
+                            session_ids: vec![a, b],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                );
+                shell.invalidate_chrome(cx);
+                shell.refresh_sidebar_structure(cx);
+                let members: Vec<_> = shell
+                    .sidebar_list
+                    .rows
+                    .iter()
+                    .filter_map(|row| match row {
+                        super::Row::ClassicGroupMember { kind, id, .. } => Some((kind, *id)),
+                        _ => None,
+                    })
+                    .collect();
+                let folder = session_groups::GroupKind::Folder("work".into());
+                assert_eq!(members.len(), 2);
+                assert!(members.iter().all(|(kind, _)| **kind == folder));
+            })
+            .unwrap();
+    }
 
     #[gpui::test]
     fn focused_navigation_trailing_items_share_the_filter_axis(cx: &mut TestAppContext) {

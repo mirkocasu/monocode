@@ -22,7 +22,7 @@ enum ProjectRailRow {
 pub(super) struct ProjectRailList {
     state: ListState,
     rows: Vec<ProjectRailRow>,
-    compact: bool,
+    monos: usize,
     bounds: HashMap<String, AnchorSlot>,
     group_bounds: HashMap<String, AnchorSlot>,
     shifts: HashMap<String, TabShift>,
@@ -49,7 +49,7 @@ impl ProjectRailList {
         Self {
             state,
             rows: Vec::new(),
-            compact: false,
+            monos: 0,
             bounds: HashMap::new(),
             group_bounds: HashMap::new(),
             shifts: HashMap::new(),
@@ -57,12 +57,24 @@ impl ProjectRailList {
             skip_click: false,
         }
     }
-    fn update(&mut self, rows: Vec<ProjectRailRow>, compact: bool) {
-        if compact != self.compact {
-            self.compact = compact;
-            self.rows = rows;
-            self.state.reset(self.rows.len());
-        } else if self.rows != rows {
+    /// Drops the slots of projects and groups that left the rail.
+    fn prune_bounds(&mut self) {
+        let mut projects = HashSet::new();
+        let mut groups = HashSet::new();
+        for row in &self.rows {
+            match row {
+                ProjectRailRow::Project { path, .. } => projects.insert(path.as_str()),
+                ProjectRailRow::Group(name) => groups.insert(name.as_str()),
+                _ => continue,
+            };
+        }
+        self.bounds
+            .retain(|path, _| projects.contains(path.as_str()));
+        self.group_bounds
+            .retain(|name, _| groups.contains(name.as_str()));
+    }
+    fn update(&mut self, rows: Vec<ProjectRailRow>, monos: usize) {
+        if self.rows != rows {
             let prefix = self
                 .rows
                 .iter()
@@ -80,10 +92,13 @@ impl ProjectRailList {
                 rows.len() - prefix - suffix,
             );
             self.rows = rows;
+            self.prune_bounds();
         }
         // The global Mono roster is one naturally sized item, not a project
         // card. Its row count can change without the project list changing.
-        if self.rows.first() == Some(&ProjectRailRow::Monos) {
+        if std::mem::replace(&mut self.monos, monos) != monos
+            && self.rows.first() == Some(&ProjectRailRow::Monos)
+        {
             self.state.remeasure_items(0..1);
         }
     }
@@ -298,11 +313,11 @@ impl Shell {
                 )
                 .into_any();
         }
-        self.prepare_project_rail(compact);
+        self.prepare_project_rail(cx);
         let owner = cx.weak_entity();
         let rows = list(self.project_rail_list.state.clone(), move |ix, _, cx| {
             owner
-                .update(cx, |this, cx| this.project_rail_list_row(ix, compact, cx))
+                .update(cx, |this, cx| this.project_rail_list_row(ix, cx))
                 .unwrap_or_else(|_| div().into_any())
         })
         .size_full();
@@ -316,7 +331,7 @@ impl Shell {
             .flex_col()
             .overflow_hidden()
             .when(!self.classic_titlebar_spans_window(cx), |d| d.child(header))
-            .when(!compact, |d| d.child(self.original_rail_navigation(cx)))
+            .child(self.original_rail_navigation(cx))
             .child(
                 div()
                     .id("project-rail-scroll")
@@ -327,10 +342,10 @@ impl Shell {
             )
             .children(self.live_agents_preview(cx))
             .child(self.app_update_footer(cx))
-            .child(self.project_rail_footer(compact, cx))
+            .child(self.project_rail_footer(cx))
             .into_any_element()
     }
-    fn prepare_project_rail(&mut self, compact: bool) {
+    fn prepare_project_rail(&mut self, cx: &App) {
         let mut rows = Vec::new();
         if self.workspace.preferences.monos {
             rows.push(ProjectRailRow::Monos);
@@ -342,9 +357,7 @@ impl Shell {
             .cloned()
             .collect();
         if !pinned.is_empty() {
-            if !compact {
-                rows.push(ProjectRailRow::Heading("Pinned"));
-            }
+            rows.push(ProjectRailRow::Heading("Pinned"));
             rows.extend(pinned.into_iter().map(|path| ProjectRailRow::Project {
                 path,
                 grouped: false,
@@ -352,9 +365,7 @@ impl Shell {
             rows.push(ProjectRailRow::Gap);
         }
         if !self.workspace.project_rail_groups.is_empty() {
-            if !compact {
-                rows.push(ProjectRailRow::Heading("Groups"));
-            }
+            rows.push(ProjectRailRow::Heading("Groups"));
             for group in &self.workspace.project_rail_groups {
                 let items: Vec<_> = projects
                     .iter()
@@ -364,13 +375,11 @@ impl Shell {
                     })
                     .cloned()
                     .collect();
-                if !compact {
-                    rows.push(ProjectRailRow::Group(group.id.clone()));
-                }
-                if compact || !group.collapsed {
+                rows.push(ProjectRailRow::Group(group.id.clone()));
+                if !group.collapsed {
                     rows.extend(items.into_iter().map(|path| ProjectRailRow::Project {
                         path,
-                        grouped: !compact,
+                        grouped: true,
                     }));
                 }
             }
@@ -401,14 +410,13 @@ impl Shell {
             rows.push(ProjectRailRow::Empty);
         }
         rows.push(ProjectRailRow::Gap);
-        self.project_rail_list.update(rows, compact);
+        let monos = self
+            .monos
+            .as_ref()
+            .map_or(0, |monos| monos.read(cx).roster.monos.len());
+        self.project_rail_list.update(rows, monos);
     }
-    fn project_rail_list_row(
-        &mut self,
-        ix: usize,
-        compact: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn project_rail_list_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.project_rail_list.rows.get(ix).cloned() else {
             return div().into_any();
         };
@@ -420,11 +428,11 @@ impl Shell {
             ProjectRailRow::Monos => self
                 .monos
                 .clone()
-                .map(|m| m.update(cx, |m, cx| m.project_navigation_rail(compact, cx)))
+                .map(|m| m.update(cx, |m, cx| m.project_navigation_rail(false, cx)))
                 .unwrap_or_else(|| div().into_any()),
-            ProjectRailRow::Heading(label) => self.project_rail_heading(label, compact, cx),
+            ProjectRailRow::Heading(label) => self.project_rail_heading(label, cx),
             ProjectRailRow::Project { path, grouped } => {
-                self.project_rail_row(ix, path, compact, grouped, row_gap, cx)
+                self.project_rail_row(ix, path, grouped, row_gap, cx)
             }
             ProjectRailRow::Group(id) => self.project_rail_group_header(id, cx),
             ProjectRailRow::Gap => div().h(px(8.)).into_any(),
@@ -434,16 +442,11 @@ impl Shell {
                 .text_size(px(11.))
                 .line_height(px(13.75))
                 .text_color(content(0.4))
-                .when(!compact, |d| d.child("No projects yet"))
+                .child("No projects yet")
                 .into_any(),
         }
     }
-    fn project_rail_heading(
-        &self,
-        label: &'static str,
-        compact: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn project_rail_heading(&self, label: &'static str, cx: &mut Context<Self>) -> AnyElement {
         div()
             .debug_selector(move || format!("rail-heading-{}", label.to_lowercase()))
             .w_full()
@@ -455,19 +458,16 @@ impl Shell {
             .flex()
             .items_center()
             .gap_1()
-            .when(compact, |d| d.px(px(14.)))
-            .when(!compact, |d| {
-                d.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .px_1()
-                        .text_size(px(12.))
-                        .line_height(px(20.))
-                        .text_color(content(0.5))
-                        .child(label),
-                )
-            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px_1()
+                    .text_size(px(12.))
+                    .line_height(px(20.))
+                    .text_color(content(0.5))
+                    .child(label),
+            )
             .when(label == "Groups", |d| {
                 d.child(
                     icon_button("rail-new-project-group", "New project group", "folder-tree")
@@ -510,18 +510,16 @@ impl Shell {
             })
             .into_any()
     }
-    fn project_rail_footer(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn project_rail_footer(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
             .py_2()
-            .pl(px(if compact { 8. } else { 6. }))
+            .pl(px(6.))
             .pr_2()
             .flex_shrink_0()
-            .when(!compact, |d| {
-                d.children(
-                    self.github_star_prompt(cx)
-                        .map(|prompt| div().mb_1().child(prompt)),
-                )
-            })
+            .children(
+                self.github_star_prompt(cx)
+                    .map(|prompt| div().mb_1().child(prompt)),
+            )
             .child(
                 div()
                     .id("rail-settings")
@@ -540,19 +538,18 @@ impl Shell {
                     .text_color(content(0.5))
                     .hover(|s| s.bg(content(0.1)).text_color(content(1.)))
                     .child(icon("settings", 16.).text_color(content(0.35)))
-                    .when(!compact, |d| {
-                        d.child(div().flex_1().child("Settings")).child(
-                            div()
-                                .font_weight(FontWeight::NORMAL)
-                                .text_size(px(11.))
-                                .text_color(content(0.4))
-                                .child(if cfg!(target_os = "macos") {
-                                    "⌘,"
-                                } else {
-                                    "Ctrl ,"
-                                }),
-                        )
-                    })
+                    .child(div().flex_1().child("Settings"))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::NORMAL)
+                            .text_size(px(11.))
+                            .text_color(content(0.4))
+                            .child(if cfg!(target_os = "macos") {
+                                "⌘,"
+                            } else {
+                                "Ctrl ,"
+                            }),
+                    )
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_settings(crate::settings::Section::General, window, cx)
                     })),
@@ -611,7 +608,7 @@ impl Shell {
                                     "Ctrl K"
                                 }),
                         )
-                        .on_click(cx.listener(|this, _, w, cx| this.focus_search(w, cx))),
+                        .on_click(cx.listener(|this, _, w, cx| this.open_app_search(w, cx))),
                 )
             })
             .children(
@@ -636,30 +633,7 @@ impl Shell {
                             .inbox
                             .as_ref()
                             .is_some_and(|inbox| inbox.read(cx).unread_count() > 0);
-                    div()
-                        .id(label)
-                        .debug_selector(move || format!("sidebar-navigation-{label}"))
-                        .role(Role::Button)
-                        .aria_label(if unread { "Inbox, new items" } else { label })
-                        .aria_selected(selected)
-                        .cursor_pointer()
-                        .h(px(32.))
-                        .px_2()
-                        .rounded_md()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(content(if selected { 1. } else { 0.5 }))
-                        .when(selected, |d| d.bg(content(0.1)))
-                        .hover(|s| s.bg(content(0.1)).text_color(content(1.)))
-                        .child(icon(glyph, 16.).text_color(content(if selected {
-                            0.7
-                        } else {
-                            0.35
-                        })))
-                        .child(div().flex_1().child(label))
+                    sidebar_list::navigation_row(label, glyph, selected, unread)
                         .when(unread, |d| {
                             d.child(div().size(px(8.)).rounded_full().bg(accent_color()))
                         })
@@ -680,19 +654,7 @@ impl Shell {
             .inbox
             .as_ref()
             .is_some_and(|v| v.read(cx).unread_count() > 0);
-        let mut tabs = Vec::new();
-        for id in self
-            .workspace
-            .classic_sidebar_tab_order
-            .iter()
-            .map(String::as_str)
-            .chain(["sessions", "files", "changes"])
-        {
-            let tab = ClassicSidebarTab::from_id(id);
-            if !tabs.contains(&tab) {
-                tabs.push(tab);
-            }
-        }
+        let tabs = ClassicSidebarTab::normalize(&self.workspace.classic_sidebar_tab_order);
         let mono_rail =
             if self.workspace.project_rail_monos_pinned && self.workspace.preferences.monos {
                 self.monos
@@ -769,10 +731,10 @@ impl Shell {
                     })),
             )
             .children(tabs.into_iter().map(|tab| {
-                let (label, glyph) = match tab {
-                    ClassicSidebarTab::Sessions => ("Sessions", "chatting"),
-                    ClassicSidebarTab::Files => ("Explorer", "file-script"),
-                    ClassicSidebarTab::Changes => ("Changes", "git-branch"),
+                let glyph = match tab {
+                    ClassicSidebarTab::Sessions => "chatting",
+                    ClassicSidebarTab::Files => "file-script",
+                    ClassicSidebarTab::Changes => "git-branch",
                 };
                 let selected = workspace_active
                     && self.workspace.sidebar_visible
@@ -789,7 +751,7 @@ impl Shell {
                         ClassicSidebarTab::Files => "rail-workspace-files",
                         ClassicSidebarTab::Changes => "rail-workspace-changes",
                     },
-                    label,
+                    tab.label(),
                     glyph,
                 )
                 .debug_selector(move || format!("rail-workspace-{}", tab.id()))
@@ -827,7 +789,7 @@ impl Shell {
                         if this.app_search.is_some() {
                             this.close_app_search(w, cx)
                         } else {
-                            this.focus_search(w, cx)
+                            this.open_app_search(w, cx)
                         }
                     })),
             )
@@ -1144,7 +1106,6 @@ impl Shell {
         &mut self,
         ix: usize,
         path: String,
-        compact: bool,
         grouped: bool,
         row_gap: bool,
         cx: &mut Context<Self>,
@@ -1173,9 +1134,7 @@ impl Shell {
             .entry(path.clone())
             .or_default()
             .clone();
-        if !compact {
-            self.queue_project_rail_stats(&path, cx);
-        }
+        self.queue_project_rail_stats(&path, cx);
         let stats = self
             .project_rail_stats
             .values
@@ -1228,56 +1187,50 @@ impl Shell {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .when(!compact && !reordering, |d| {
+                            .when(!reordering, |d| {
                                 d.group_hover("project-rail-row", |s| s.invisible())
                             })
                             .child(mark),
                     )
-                    .when(!compact, |d| {
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .when(!reordering, |d| {
+                                d.group_hover("project-rail-row", |s| s.pr(px(24.)))
+                            })
+                            .child(label),
+                    )
+                    .when_some(stats, |d, stats| {
                         d.child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
+                                .flex_shrink_0()
+                                .flex()
+                                .gap_1()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_features(tabular())
                                 .when(!reordering, |d| {
-                                    d.group_hover("project-rail-row", |s| s.pr(px(24.)))
+                                    d.group_hover("project-rail-row", |s| s.invisible())
                                 })
-                                .child(label),
+                                .when(stats.additions > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .text_color(rgb(DIFF_ADD))
+                                            .child(format!("+{}", format_integer(stats.additions))),
+                                    )
+                                })
+                                .when(stats.deletions > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .text_color(rgb(DIFF_DEL))
+                                            .child(format!("-{}", format_integer(stats.deletions))),
+                                    )
+                                }),
                         )
                     })
-                    .when(!compact, |d| {
-                        d.when_some(stats, |d, stats| {
-                            d.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .gap_1()
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .font_features(tabular())
-                                    .when(!reordering, |d| {
-                                        d.group_hover("project-rail-row", |s| s.invisible())
-                                    })
-                                    .when(stats.additions > 0, |d| {
-                                        d.child(
-                                            div().text_color(rgb(DIFF_ADD)).child(format!(
-                                                "+{}",
-                                                format_integer(stats.additions)
-                                            )),
-                                        )
-                                    })
-                                    .when(stats.deletions > 0, |d| {
-                                        d.child(
-                                            div().text_color(rgb(DIFF_DEL)).child(format!(
-                                                "-{}",
-                                                format_integer(stats.deletions)
-                                            )),
-                                        )
-                                    }),
-                            )
-                        })
-                    })
-                    .when(!compact && !reordering, |d| {
+                    .when(!reordering, |d| {
                         d.child(
                             div()
                                 .absolute()
@@ -1506,7 +1459,6 @@ impl Shell {
         // Tauri's row buttons take keyboard focus on press. Keep Escape on the
         // workspace while a native div row is being dragged as well.
         window.focus(&self.focus, cx);
-        let now = std::time::Instant::now();
         let items: Vec<(String, Bounds<Pixels>)> = if group {
             self.workspace
                 .project_rail_groups
@@ -1554,9 +1506,6 @@ impl Shell {
             return;
         };
         // A new press finishes any previous settling, as useAnimatedReorder does.
-        self.project_rail_list
-            .shifts
-            .retain(|_, shift| !shift.at(now).1);
         self.project_rail_list.shifts.clear();
         self.project_rail_list.settling = None;
         self.project_rail_list.skip_click = false;
@@ -1768,22 +1717,54 @@ impl Shell {
             let values = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.project_rail_stats.loading = false;
-                this.project_rail_stats.values.extend(values);
-                this.projects_frame.update(cx, |_, cx| cx.notify());
+                let mut changed = false;
+                for (path, stats) in values {
+                    let old = this.project_rail_stats.values.insert(path, stats.clone());
+                    changed |= old != Some(stats);
+                }
+                if changed {
+                    this.projects_frame.update(cx, |_, cx| cx.notify());
+                }
                 this.load_project_rail_stats(cx);
             });
         })
         .detach();
     }
     pub(super) fn sync_project_rail_git_stats(&mut self, cx: &mut Context<Self>) {
-        if let Some(stats) = self.git.read(cx).stats() {
-            self.project_rail_stats
-                .values
-                .insert(self.workspace.project.clone(), Some(stats));
+        let git = self.git.read(cx);
+        if let Some(stats) = git.stats() {
+            let followed = git.project().to_owned();
+            self.project_rail_stats.values.insert(followed, Some(stats));
             if self.workspace.classic_layout {
                 self.projects_frame.update(cx, |_, cx| cx.notify());
             }
         }
+    }
+
+    /// Only the checkout the git observer follows gets change events; the
+    /// other rows are reread from here, and rows of removed projects dropped.
+    pub(super) fn refresh_project_rail_stats(&mut self, cx: &mut Context<Self>) {
+        let projects = &self.workspace.projects;
+        self.project_rail_stats
+            .values
+            .retain(|path, _| projects.contains(path));
+        if !self.window_active
+            || !self.workspace.classic_layout
+            || !self.workspace.project_rail_open
+            || self.settings.is_some()
+        {
+            return;
+        }
+        let followed = self.git.read(cx).project();
+        let stale: Vec<_> = self
+            .project_rail_stats
+            .values
+            .keys()
+            .filter(|path| path.as_str() != followed)
+            .cloned()
+            .collect();
+        self.project_rail_stats.queued.extend(stale);
+        self.load_project_rail_stats(cx);
     }
 }
 
@@ -1792,6 +1773,111 @@ mod tests {
     use super::*;
     use gpui::{EntityInputHandler, TestAppContext, VisualTestContext, size};
     use monocode_core::transcript::Role as RowRole;
+
+    #[gpui::test]
+    fn rail_counts_of_other_projects_follow_their_changes(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("monocode-rail-stats-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert!(init.success());
+        let other = root.to_string_lossy().to_string();
+        let (window, _, _) = super::super::tests::window(cx);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.workspace.classic_layout = true;
+                shell.workspace.project_rail_open = true;
+                shell.workspace.add_project(&other);
+                shell.queue_project_rail_stats(&other, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let additions = |cx: &mut TestAppContext| {
+            window
+                .read_with(cx, |shell, _| {
+                    shell.project_rail_stats.values[&other]
+                        .as_ref()
+                        .map(|stats| stats.additions)
+                })
+                .unwrap()
+        };
+        assert_eq!(additions(cx), Some(0));
+        let frame = window
+            .read_with(cx, |shell, _| shell.projects_frame.clone())
+            .unwrap();
+        let notified = std::rc::Rc::new(std::cell::Cell::new(0));
+        let _watch = cx.update({
+            let notified = notified.clone();
+            |cx| cx.observe(&frame, move |_, _| notified.set(notified.get() + 1))
+        });
+        let refresh = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, cx| {
+                    assert!(!shell.project_rail_stats.loading);
+                    shell.refresh_project_rail_stats(cx);
+                    shell.project_rail_stats.loading
+                })
+                .unwrap()
+        };
+        std::fs::write(root.join("new.txt"), "one\ntwo\n").unwrap();
+        window
+            .update(cx, |shell, _, _| shell.window_active = false)
+            .unwrap();
+        assert!(!refresh(cx), "an inactive window reads no stats");
+        cx.run_until_parked();
+        assert_eq!(additions(cx), Some(0));
+        window
+            .update(cx, |shell, _, _| shell.window_active = true)
+            .unwrap();
+        assert!(refresh(cx));
+        cx.run_until_parked();
+        assert_eq!(additions(cx), Some(2));
+        let after_change = notified.get();
+        assert!(after_change > 0);
+        assert!(refresh(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            notified.get(),
+            after_change,
+            "unchanged counts leave the rail alone"
+        );
+        window
+            .update(cx, |shell, _, cx| {
+                shell.workspace.projects.retain(|path| path != &other);
+                shell.refresh_project_rail_stats(cx);
+                assert!(!shell.project_rail_stats.values.contains_key(&other));
+            })
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    fn rail_slots_of_removed_projects_are_dropped(cx: &mut TestAppContext) {
+        let (window, _, _) = super::super::tests::window(cx);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.workspace.classic_layout = true;
+                shell.prepare_project_rail(cx);
+                for path in ["/work/another-project", "/work/monocode"] {
+                    shell
+                        .project_rail_list
+                        .bounds
+                        .insert(path.into(), Default::default());
+                }
+                shell
+                    .workspace
+                    .projects
+                    .retain(|p| p != "/work/another-project");
+                shell.prepare_project_rail(cx);
+                let kept: Vec<_> = shell.project_rail_list.bounds.keys().collect();
+                assert_eq!(kept, ["/work/monocode"]);
+            })
+            .unwrap();
+    }
 
     #[gpui::test]
     fn original_layout_keeps_project_icons_when_sessions_are_hidden(cx: &mut TestAppContext) {

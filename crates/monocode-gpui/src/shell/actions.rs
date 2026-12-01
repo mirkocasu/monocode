@@ -62,7 +62,7 @@ impl Shell {
         let reveal = self.workspace.preferences.action_opens_terminal;
         // The right panel shows the terminal instead of the dock.
         let in_panel = self.terminal_in_panel(cx);
-        let viewport = self.viewport();
+        let viewport = (self.viewport_width, self.viewport_height);
         let dock = self.workspace.docks.entry(project.clone()).or_default();
         let was_open = dock.open && !dock.terminals.is_empty();
         let terminal = match reuse {

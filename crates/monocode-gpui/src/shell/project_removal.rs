@@ -126,18 +126,31 @@ impl Shell {
         }
         cx.notify();
     }
-    /// Asks before permanently deleting the conversation in a tab.
-    pub(super) fn confirm_delete_session(
+    /// Asks before permanently deleting conversations.
+    pub(super) fn confirm_delete_sessions(
         &mut self,
-        id: i64,
+        ids: Vec<i64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let title = self.session_metadata(id, cx).display_title();
+        let (message, detail) = match ids.as_slice() {
+            [] => return,
+            [id] => (
+                format!(
+                    "Delete “{}”?",
+                    self.session_metadata(*id, cx).display_title()
+                ),
+                "This conversation and its saved settings will be removed permanently.",
+            ),
+            many => (
+                format!("Delete {} conversations?", many.len()),
+                "These conversations and their saved settings will be removed permanently.",
+            ),
+        };
         let prompt = window.prompt(
             gpui::PromptLevel::Critical,
-            &format!("Delete “{title}”?"),
-            Some("This conversation and its saved settings will be removed permanently."),
+            &message,
+            Some(detail),
             &["Delete", "Cancel"],
             cx,
         );
@@ -145,7 +158,11 @@ impl Shell {
             if prompt.await != Ok(0) {
                 return;
             }
-            let _ = this.update_in(cx, |this, window, cx| this.delete_session(id, window, cx));
+            let _ = this.update_in(cx, |this, window, cx| {
+                for id in ids {
+                    this.delete_session(id, window, cx);
+                }
+            });
         })
         .detach();
     }

@@ -80,10 +80,32 @@ pub(super) fn reminder_caption(ms: u64) -> String {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum ListDrop {
     Folder(String),
     Session(i64),
+}
+/// Which kind of group a classic member row belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum GroupKind {
+    Reminders,
+    Folder(String),
+    Pinned,
+}
+impl GroupKind {
+    pub(super) fn of(entry: &Entry) -> Option<Self> {
+        match entry {
+            Entry::Reminders { .. } => Some(Self::Reminders),
+            Entry::Folder { id, .. } => Some(Self::Folder(id.clone())),
+            Entry::Pinned { .. } => Some(Self::Pinned),
+            Entry::Session(_) => None,
+        }
+    }
+}
+#[derive(Default)]
+pub(super) struct DropTargets {
+    folders: Vec<String>,
+    rows: Vec<(i64, Option<String>)>,
 }
 pub(super) struct FolderDrag {
     id: String,
@@ -173,49 +195,53 @@ impl Shell {
         }
     }
     pub(super) fn delete_sidebar_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ids: Vec<_> = self.selected_sessions.iter().copied().collect();
-        for id in ids {
-            self.delete_session(id, window, cx);
+        let mut ids: Vec<_> = self.selected_sessions.iter().copied().collect();
+        ids.sort_unstable();
+        self.confirm_delete_sessions(ids, window, cx);
+    }
+    /// What a session drag can land on: the folders and listed rows as they
+    /// are when the drag starts.
+    pub(super) fn sidebar_drop_targets(&self, source: i64, cx: &App) -> DropTargets {
+        if !self.workspace.sidebar_visible || self.reminders.iter().any(|r| r.session_id == source)
+        {
+            return DropTargets::default();
+        }
+        let groups = self.project_groups();
+        let rows = self
+            .sidebar_navigation_ids(cx)
+            .into_iter()
+            .filter(|id| *id != source && !self.reminders.iter().any(|r| r.session_id == *id))
+            .map(|id| (id, groups.folder_of(id).map(|folder| folder.id.clone())))
+            .collect();
+        DropTargets {
+            folders: groups.folders.iter().map(|f| f.id.clone()).collect(),
+            rows,
         }
     }
     pub(super) fn sidebar_drop_at(
         &self,
         position: Point<Pixels>,
-        source: i64,
-        cx: &App,
+        targets: &DropTargets,
     ) -> Option<ListDrop> {
-        if !self.workspace.sidebar_visible || self.reminders.iter().any(|r| r.session_id == source)
+        let over = |slot: Option<&AnchorSlot>| {
+            slot.and_then(AnchorSlot::get)
+                .is_some_and(|b| b.contains(&position))
+        };
+        if let Some(folder) = targets
+            .folders
+            .iter()
+            .find(|id| over(self.folder_bounds.get(*id)))
         {
-            return None;
+            return Some(ListDrop::Folder(folder.clone()));
         }
-        let groups = self.project_groups();
-        for folder in &groups.folders {
-            if self
-                .folder_bounds
-                .get(&folder.id)
-                .and_then(AnchorSlot::get)
-                .is_some_and(|b| b.contains(&position))
-            {
-                return Some(ListDrop::Folder(folder.id.clone()));
-            }
-        }
-        for id in self.sidebar_navigation_ids(cx) {
-            if id == source || self.reminders.iter().any(|r| r.session_id == id) {
-                continue;
-            }
-            if self
-                .session_row_bounds
-                .get(&id)
-                .and_then(AnchorSlot::get)
-                .is_some_and(|b| b.contains(&position))
-            {
-                return Some(match groups.folder_of(id) {
-                    Some(folder) => ListDrop::Folder(folder.id.clone()),
-                    None => ListDrop::Session(id),
-                });
-            }
-        }
-        None
+        targets
+            .rows
+            .iter()
+            .find(|(id, _)| over(self.session_row_bounds.get(id)))
+            .map(|(id, folder)| match folder {
+                Some(folder) => ListDrop::Folder(folder.clone()),
+                None => ListDrop::Session(*id),
+            })
     }
     pub(super) fn apply_sidebar_drop(
         &mut self,
@@ -281,11 +307,9 @@ impl Shell {
         }
         self.notify_sidebar(cx);
     }
-    pub(super) fn project_groups(&self) -> Groups {
-        self.groups
-            .get(&self.workspace.project)
-            .cloned()
-            .unwrap_or_default()
+    pub(super) fn project_groups(&self) -> &Groups {
+        static NONE: std::sync::LazyLock<Groups> = std::sync::LazyLock::new(Groups::default);
+        self.groups.get(&self.workspace.project).unwrap_or(&NONE)
     }
     pub(super) fn update_groups(
         &mut self,
@@ -293,14 +317,24 @@ impl Shell {
         change: impl FnOnce(&mut Groups),
     ) {
         let project = self.workspace.project.clone();
-        let groups = self.groups.entry(project.clone()).or_default();
+        self.update_project_groups(&project, cx, change);
+        self.invalidate_chrome(cx);
+        cx.notify();
+    }
+    /// Changes a project's groups and saves them.
+    pub(super) fn update_project_groups(
+        &mut self,
+        project: &str,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Groups),
+    ) {
+        let groups = self.groups.entry(project.to_owned()).or_default();
         change(groups);
         let groups = groups.clone();
+        let project = project.to_owned();
         self.store_write("save folders", cx, move |store| {
             store.save_groups(&project, &groups)
         });
-        self.invalidate_chrome(cx);
-        cx.notify();
     }
     pub(super) fn store_write(
         &mut self,
@@ -336,7 +370,7 @@ impl Shell {
         build_list(
             ids,
             |id| self.session_metadata(id, cx).summary.pinned,
-            &self.project_groups(),
+            self.project_groups(),
             &reminders,
         )
     }
@@ -577,11 +611,7 @@ impl Shell {
                     due_at,
                     fired_at: None,
                 }));
-                let project = self.workspace.project.clone();
-                if let Some(groups) = self.groups.get_mut(&project) {
-                    groups.reminders_collapsed = false;
-                }
-                self.update_groups(cx, |_| {});
+                self.update_groups(cx, |groups| groups.reminders_collapsed = false);
                 self.store_write("set the reminder", cx, move |s| {
                     s.set_reminders(&ids, due_at)
                 });
@@ -860,12 +890,7 @@ impl Shell {
             .map(|(p, _)| p.clone())
             .collect();
         for project in projects {
-            let groups = self.groups.get_mut(&project).unwrap();
-            groups.remove_sessions(&[id]);
-            let groups = groups.clone();
-            self.store_write("save folders", cx, move |s| {
-                s.save_groups(&project, &groups)
-            });
+            self.update_project_groups(&project, cx, |groups| groups.remove_sessions(&[id]));
         }
         self.persist(cx);
     }
@@ -996,10 +1021,7 @@ impl Shell {
                 row.px_2()
                     .py(px(6.))
                     .rounded_t_md()
-                    .bg(self.classic_group_fill(&Entry::Folder {
-                        id: folder.id.clone(),
-                        sessions: Vec::new(),
-                    }))
+                    .bg(self.classic_group_fill(&GroupKind::Folder(folder.id.clone())))
                     .child(
                         div()
                             .size(px(16.))
@@ -1141,9 +1163,12 @@ impl Shell {
         )
     }
 
+    /// A search opens every group, folded or not.
+    pub(super) fn group_expanded(&self, collapsed: bool) -> bool {
+        !collapsed || !self.query.is_empty()
+    }
     /// A virtualized group renders its header separately from its member cards.
     pub(super) fn sidebar_group_header(&self, entry: &Entry, cx: &mut Context<Self>) -> AnyElement {
-        let searching = !self.query.is_empty();
         let folders = self.project_groups();
         let (key, name, glyph, color, collapsed, sessions): (
             String,
@@ -1193,7 +1218,7 @@ impl Shell {
             ),
             Entry::Pinned { .. } | Entry::Session(_) => return div().into_any(),
         };
-        let expanded = searching || !collapsed;
+        let expanded = self.group_expanded(collapsed);
         let folder_id = key.strip_prefix("folder:").map(str::to_string);
         folder_id
             .as_ref()
@@ -1349,9 +1374,6 @@ impl Shell {
                     .strip_prefix("folder:")
                     .map(|id| RenameTarget::Folder(id.into()));
                 window.focus(&this.sidebar_focus, cx);
-                if !this.query.is_empty() {
-                    return;
-                }
                 let key = toggle_key.clone();
                 this.update_groups(cx, |groups| match key.as_str() {
                     "reminders" => groups.reminders_collapsed = !groups.reminders_collapsed,
@@ -1560,10 +1582,10 @@ impl Shell {
             .into_any_element()
     }
 
-    fn classic_group_fill(&self, entry: &Entry) -> gpui::Hsla {
-        let color = match entry {
-            Entry::Reminders { .. } => Some(rgb(REMINDERS_COLOR).into()),
-            Entry::Folder { id, .. } => self.project_groups().folder(id).and_then(|folder| {
+    fn classic_group_fill(&self, kind: &GroupKind) -> gpui::Hsla {
+        let color = match kind {
+            GroupKind::Reminders => Some(rgb(REMINDERS_COLOR).into()),
+            GroupKind::Folder(id) => self.project_groups().folder(id).and_then(|folder| {
                 folder
                     .custom_color
                     .as_deref()
@@ -1572,7 +1594,7 @@ impl Shell {
                     .map(|color| rgb(color).into())
                     .or_else(|| folder.color_index.and_then(folder_color))
             }),
-            _ => None,
+            GroupKind::Pinned => None,
         };
         color
             .map(|mut color| {
@@ -1584,15 +1606,15 @@ impl Shell {
 
     pub(super) fn classic_group_member(
         &self,
-        entry: &Entry,
+        kind: &GroupKind,
         id: i64,
         first: bool,
         last: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let folder = matches!(entry, Entry::Folder { .. });
+        let folder = matches!(kind, GroupKind::Folder(_));
         div()
-            .bg(self.classic_group_fill(entry))
+            .bg(self.classic_group_fill(kind))
             .px_1()
             .when(first, |d| d.pt_1())
             .when(last && !folder, |d| d.pb_1().rounded_b_md())
@@ -1606,13 +1628,9 @@ impl Shell {
         id: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let entry = Entry::Folder {
-            id: id.to_owned(),
-            sessions: Vec::new(),
-        };
         let folder = id.to_owned();
         div()
-            .bg(self.classic_group_fill(&entry))
+            .bg(self.classic_group_fill(&GroupKind::Folder(folder.clone())))
             .pt_1()
             .rounded_b_md()
             .child(
@@ -2022,18 +2040,6 @@ mod tests {
         assert!(row(visual, a).is_none());
         assert!(row(visual, b).is_none());
         assert!(row(visual, child).is_none());
-        window
-            .update(visual, |shell, _, cx| {
-                shell.query = "new".into();
-                shell.notify_sidebar(cx);
-            })
-            .unwrap();
-        visual.refresh().unwrap();
-        assert_eq!(
-            row(visual, a).unwrap().size.height,
-            px(28.),
-            "search opens a collapsed folder with the same compact layout"
-        );
     }
 
     #[gpui::test]
@@ -2427,6 +2433,59 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_session_drag_hit_tests_the_rows_it_started_with(cx: &mut TestAppContext) {
+        let (window, a, b) = setup(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        let row = |cx: &mut VisualTestContext, id| {
+            cx.debug_bounds(Box::leak(format!("sidebar-session-{id}").into_boxed_str()))
+                .unwrap()
+        };
+        let (a_row, b_row) = (row(visual, a), row(visual, b));
+        visual.simulate_mouse_down(a_row.center(), MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(b_row.center(), Some(MouseButton::Left), Default::default());
+        window
+            .update(visual, |shell, _, _| {
+                assert_eq!(shell.sidebar_drop, Some(ListDrop::Session(b)));
+                shell.drop_targets = Some(DropTargets::default());
+            })
+            .unwrap();
+        visual.simulate_mouse_move(
+            b_row.center() + gpui::point(px(1.), px(0.)),
+            Some(MouseButton::Left),
+            Default::default(),
+        );
+        window
+            .update(visual, |shell, _, _| {
+                assert_eq!(shell.sidebar_drop, None, "later moves reuse the snapshot");
+            })
+            .unwrap();
+        visual.simulate_mouse_up(b_row.center(), MouseButton::Left, Default::default());
+        window
+            .update(visual, |shell, _, _| {
+                assert!(shell.drop_targets.is_none());
+                assert!(shell.project_groups().folders.is_empty());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn project_groups_are_borrowed_not_copied(cx: &mut TestAppContext) {
+        let (window, a, _) = setup(cx);
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(shell.project_groups().folders.is_empty());
+                shell.update_groups(cx, |g| {
+                    g.create_folder(&[a], "folder".into());
+                });
+                assert!(std::ptr::eq(
+                    shell.project_groups(),
+                    &shell.groups[&shell.workspace.project]
+                ));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn delete_closes_the_session_and_cleans_up_folders_and_reminders(cx: &mut TestAppContext) {
         let (window, a, b) = setup(cx);
         window
@@ -2547,5 +2606,41 @@ mod tests {
         window.update(visual, |shell, _, _| {
             assert!(matches!(&shell.renaming.as_ref().unwrap().target, RenameTarget::Folder(id) if id == "work"));
         }).unwrap();
+    }
+
+    #[gpui::test]
+    fn keyboard_delete_asks_before_removing_the_selection(cx: &mut TestAppContext) {
+        let (window, a, b) = setup(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(visual, |shell, window, cx| {
+                shell.selected_sessions = HashSet::from([a, b]);
+                shell.delete_sidebar_selection(window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert!(visual.has_pending_prompt());
+        visual.simulate_prompt_answer("Cancel");
+        visual.run_until_parked();
+        window
+            .read_with(visual, |shell, _| {
+                assert!(shell.session_summaries.contains_key(&a));
+                assert!(shell.session_summaries.contains_key(&b));
+            })
+            .unwrap();
+        window
+            .update(visual, |shell, window, cx| {
+                shell.delete_sidebar_selection(window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.simulate_prompt_answer("Delete");
+        visual.run_until_parked();
+        window
+            .read_with(visual, |shell, _| {
+                assert!(!shell.session_summaries.contains_key(&a));
+                assert!(!shell.session_summaries.contains_key(&b));
+            })
+            .unwrap();
     }
 }

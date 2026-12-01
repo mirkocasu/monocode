@@ -230,8 +230,7 @@ impl Shell {
             window,
             move |this, _, target: &Target, window, cx| {
                 if !matches!(target, Target::Dismiss) && this.sessions.contains_key(&id) {
-                    let groups = this.groups.entry(project.clone()).or_default();
-                    match target {
+                    this.update_project_groups(&project, cx, |groups| match target {
                         Target::Existing(folder) => groups.add_to_folder(folder, id),
                         Target::New(name) => {
                             let folder = monocode_core::util::ids::new_id();
@@ -239,11 +238,6 @@ impl Shell {
                             groups.rename_folder(&folder, name);
                         }
                         Target::Dismiss => {}
-                    }
-                    let groups = groups.clone();
-                    let project = project.clone();
-                    this.store_write("save the session folder", cx, move |store| {
-                        store.save_groups(&project, &groups)
                     });
                     this.sessions[&id].update(cx, |session, cx| session.folder_chosen(cx));
                     this.invalidate_chrome(cx);
