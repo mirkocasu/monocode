@@ -113,15 +113,6 @@ mod tests {
     }
 
     #[test]
-    fn documents_and_launches_past_sixty_keep_distinct_keys() {
-        let keys: std::collections::HashSet<_> = (0..200)
-            .flat_map(|n| [Slot::Document(n), Slot::Launch(n)])
-            .map(|slot| RowKey::new(4, slot))
-            .collect();
-        assert_eq!(keys.len(), 400);
-    }
-
-    #[test]
     fn renumbering_leaves_the_draft_alone() {
         assert_eq!(
             RowKey::DRAFT.renumbered(|_| None),

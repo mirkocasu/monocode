@@ -1,6 +1,6 @@
-//! Everything the view keeps by source row index. Prepending older turns,
-//! dropping them, replacing the history and suspending the view each touch
-//! all of it, so each does so through one method here.
+//! The plain maps and sets the view keeps by source row index. Prepending
+//! older turns, dropping them, replacing the history and suspending the view
+//! each touch all of them, so each does so through one method here.
 use super::*;
 
 #[derive(Default)]

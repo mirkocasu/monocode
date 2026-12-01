@@ -261,6 +261,7 @@ impl TranscriptView {
         self.visuals.rekey(|&row| f(row));
         self.fence_highlights.shift(f);
         self.indexed.renumber(f);
+        self.tool_details.renumber(f);
         self.note_saved.rekey(|turn| f(*turn));
         indexed::map(&mut self.turns, f);
         self.action_anchors = std::mem::take(&mut self.action_anchors)
@@ -918,6 +919,19 @@ mod tests {
             view.shift_rows(&|row| row.checked_sub(1_000));
             assert!(!view.copied.is_shown(&Copied::Fence(RowKey::prose(44, 1))));
             assert!(!view.copied.is_shown(&Copied::Prompt(44)));
+        });
+    }
+
+    #[gpui::test]
+    fn a_tool_the_reader_opened_stays_open_when_rows_are_renumbered(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |view, _| {
+            view.tool_details.toggle(3, "call");
+            view.shift_rows(&|row| Some(row + 20));
+            assert!(view.tool_details.is_open(23, "call"));
+            assert!(!view.tool_details.is_open(3, "call"));
+            view.shift_rows(&|row| row.checked_sub(30));
+            assert!(!view.tool_details.is_open(23, "call"));
         });
     }
 

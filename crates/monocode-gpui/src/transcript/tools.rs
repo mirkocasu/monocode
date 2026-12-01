@@ -110,10 +110,10 @@ fn search_pill() -> Div {
 #[derive(Default)]
 pub(super) struct ToolDetails(std::collections::HashSet<(usize, String)>);
 impl ToolDetails {
-    fn is_open(&self, start: usize, id: &str) -> bool {
+    pub(super) fn is_open(&self, start: usize, id: &str) -> bool {
         self.0.contains(&(start, id.to_owned()))
     }
-    fn toggle(&mut self, start: usize, id: &str) {
+    pub(super) fn toggle(&mut self, start: usize, id: &str) {
         let key = (start, id.to_owned());
         if !self.0.remove(&key) {
             self.0.insert(key);
@@ -122,6 +122,13 @@ impl ToolDetails {
     /// Forgets rows from source row `len` on.
     pub(super) fn retain_sources(&mut self, len: usize) {
         self.0.retain(|(start, _)| *start < len);
+    }
+    /// Follows the rows to their new numbers; `None` forgets a row's tools.
+    pub(super) fn renumber(&mut self, f: &dyn Fn(usize) -> Option<usize>) {
+        self.0 = std::mem::take(&mut self.0)
+            .into_iter()
+            .filter_map(|(start, id)| Some((f(start)?, id)))
+            .collect();
     }
 }
 
