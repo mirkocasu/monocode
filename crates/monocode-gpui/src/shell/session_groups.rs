@@ -109,10 +109,10 @@ pub(super) struct DropTargets {
     rows: Vec<(i64, Option<String>)>,
 }
 pub(super) struct FolderDrag {
-    id: String,
-    start: Point<Pixels>,
-    active: bool,
-    over: Option<String>,
+    pub(super) id: String,
+    pub(super) start: Point<Pixels>,
+    pub(super) active: bool,
+    pub(super) over: Option<String>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -277,14 +277,18 @@ impl Shell {
         if !drag.active && delta.x.as_f32().hypot(delta.y.as_f32()) < 5. {
             return;
         }
-        drag.active = true;
-        self.skip_folder_click = true;
-        drag.over = self.folder_bounds.iter().find_map(|(id, slot)| {
+        let over = self.folder_bounds.iter().find_map(|(id, slot)| {
             slot.get()
                 .filter(|b| b.contains(&event.position))
                 .map(|_| id.clone())
         });
-        self.notify_sidebar(cx);
+        if drag.active && drag.over == over {
+            return;
+        }
+        drag.active = true;
+        drag.over = over;
+        self.skip_folder_click = true;
+        self.repaint_sidebar(cx);
     }
     pub(super) fn finish_folder_drag(&mut self, cx: &mut Context<Self>) {
         let Some(drag) = self.folder_drag.take() else {
@@ -306,7 +310,7 @@ impl Shell {
                 }
             });
         }
-        self.notify_sidebar(cx);
+        self.repaint_sidebar(cx);
     }
     pub(super) fn project_groups(&self) -> &Groups {
         static NONE: std::sync::LazyLock<Groups> = std::sync::LazyLock::new(Groups::default);

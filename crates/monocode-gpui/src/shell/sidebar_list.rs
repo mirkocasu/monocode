@@ -41,7 +41,9 @@ pub(super) struct SidebarList {
     structure_dirty: Cell<bool>,
     indexed_minute: u64,
     #[cfg(test)]
-    structural_rebuilds: usize,
+    pub(super) structural_rebuilds: usize,
+    #[cfg(test)]
+    listable_checks: Cell<usize>,
     /// Only anchors constructed for the last viewport, including nested rails.
     visible_anchors: RefCell<Vec<AnchorSlot>>,
     visible_rows: RefCell<Vec<usize>>,
@@ -69,6 +71,8 @@ impl SidebarList {
             indexed_minute: 0,
             #[cfg(test)]
             structural_rebuilds: 0,
+            #[cfg(test)]
+            listable_checks: Cell::new(0),
             visible_anchors: RefCell::new(Vec::new()),
             visible_rows: RefCell::new(Vec::new()),
         }
@@ -76,6 +80,11 @@ impl SidebarList {
 
     pub(super) fn invalidate_structure(&self) {
         self.structure_dirty.set(true);
+    }
+
+    #[cfg(test)]
+    pub(super) fn count_listable_check(&self) {
+        self.listable_checks.set(self.listable_checks.get() + 1);
     }
 
     pub(super) fn remeasure(&self) {
@@ -1219,6 +1228,145 @@ mod tests {
             .unwrap();
         visual.run_until_parked();
         assert!(visual.debug_bounds("sidebar-activity-card").is_none());
+    }
+
+    #[gpui::test]
+    fn clocks_menus_nudges_and_drags_redraw_the_sidebar_without_listing_it_again(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (window, _, _) = super::super::tests::window(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let sidebar = window
+            .read_with(visual, |shell, _| shell.sidebar_frame.clone())
+            .unwrap();
+        let counts = |visual: &mut gpui::VisualTestContext| {
+            let rebuilds = window
+                .read_with(visual, |shell, _| shell.sidebar_list.structural_rebuilds)
+                .unwrap();
+            (rebuilds, sidebar.read_with(visual, |view, _| view.renders))
+        };
+        let steps: [(
+            &str,
+            Box<dyn Fn(&mut Shell, &mut Window, &mut Context<Shell>)>,
+        ); 5] = [
+            (
+                "the session clock",
+                Box::new(|shell, _, cx| shell.session_tick(true, cx)),
+            ),
+            (
+                "opening a menu",
+                Box::new(|shell, window, cx| {
+                    let anchor = Anchor::Point(gpui::point(px(40.), px(40.)));
+                    shell.open_menu(MenuTarget::SidebarOptions, anchor, window, cx);
+                }),
+            ),
+            ("closing it", Box::new(|shell, _, cx| shell.close_menu(cx))),
+            (
+                "paging the spaces",
+                Box::new(|shell, _, cx| shell.nudge_spaces(1., cx)),
+            ),
+            (
+                "a folder drag over the same spot",
+                Box::new(|shell, _, cx| {
+                    shell.folder_drag = Some(session_groups::FolderDrag {
+                        id: "work".into(),
+                        start: gpui::point(px(0.), px(0.)),
+                        active: true,
+                        over: None,
+                    });
+                    let event = MouseMoveEvent {
+                        position: gpui::point(px(30.), px(30.)),
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Default::default(),
+                    };
+                    shell.move_folder_drag(&event, cx);
+                    shell.move_folder_drag(&event, cx);
+                    shell.folder_drag = None;
+                }),
+            ),
+        ];
+        visual.run_until_parked();
+        for (step, change) in steps {
+            let before = counts(visual);
+            window
+                .update(visual, |shell, window, cx| change(shell, window, cx))
+                .unwrap();
+            visual.run_until_parked();
+            let after = counts(visual);
+            assert_eq!(after.0, before.0, "{step} keeps the sidebar's rows");
+            if step != "a folder drag over the same spot" {
+                assert!(after.1 > before.1, "{step} draws the sidebar again");
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn the_live_agents_clock_redraws_the_sidebar_without_listing_it_again(cx: &mut TestAppContext) {
+        let (window, a, b) = super::super::tests::window(cx);
+        window
+            .update(cx, |shell, _, cx| {
+                for id in [a, b] {
+                    shell.sessions[&id].update(cx, |session, cx| {
+                        session.busy = true;
+                        session.transcript.update(cx, |transcript, cx| {
+                            transcript.patch(
+                                0,
+                                vec![monocode_core::transcript::Row {
+                                    role: monocode_core::transcript::Role::User,
+                                    text: "Keep going".into(),
+                                    first: true,
+                                    sent_at: Some(monocode_core::time::now_ms()),
+                                }],
+                                cx,
+                            )
+                        });
+                    });
+                }
+                shell.invalidate_chrome(cx);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.update(|window, _| window.activate_window());
+        visual.run_until_parked();
+        let (sidebar, rebuilds) = window
+            .read_with(visual, |shell, _| {
+                assert!(shell.live_tick.is_some(), "the card counts the seconds");
+                (
+                    shell.sidebar_frame.clone(),
+                    shell.sidebar_list.structural_rebuilds,
+                )
+            })
+            .unwrap();
+        let renders = sidebar.read_with(visual, |view, _| view.renders);
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(2_100));
+        visual.run_until_parked();
+        assert!(sidebar.read_with(visual, |view, _| view.renders) > renders);
+        window
+            .read_with(visual, |shell, _| {
+                assert_eq!(shell.sidebar_list.structural_rebuilds, rebuilds)
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn one_pass_over_the_history_lists_the_sidebar(cx: &mut TestAppContext) {
+        let (window, _, _) = super::super::tests::window(cx);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.refresh_sidebar_structure(cx);
+                shell.sidebar_list.listable_checks.set(0);
+                shell.sidebar_list.invalidate_structure();
+                shell.refresh_sidebar_structure(cx);
+                assert_eq!(
+                    shell.sidebar_list.listable_checks.get(),
+                    shell.order.len(),
+                    "each session of the history is checked once per rebuild"
+                );
+            })
+            .unwrap();
     }
 
     #[gpui::test]

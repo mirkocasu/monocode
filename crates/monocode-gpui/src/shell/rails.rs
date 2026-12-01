@@ -28,7 +28,6 @@ pub(crate) struct Rails {
     /// This frame's /operator groups, and the sessions they took from the list.
     pub(super) started: HashMap<i64, Vec<i64>>,
     pub(super) children: HashSet<i64>,
-    frames: Option<gpui::Task<()>>,
 }
 #[derive(Clone, Copy)]
 struct Motion {
@@ -160,7 +159,6 @@ impl Shell {
             self.started_groups(ids)
         };
         let now = crate::motion::now(cx);
-        let mut animating = false;
         let mut seen = HashSet::new();
         for &id in ids {
             let Some(rail) = self.rail(id, &started) else {
@@ -183,8 +181,6 @@ impl Shell {
                 }
                 _ => {}
             }
-            // A working agent's spinner keeps itself turning on the shared clock.
-            animating |= !self.rails.motions[&id].tween.done(now);
         }
         self.rails.motions.retain(|id, _| seen.contains(id));
         let summaries = &self.orchestration_summaries;
@@ -198,17 +194,14 @@ impl Shell {
         });
         self.rails.started = started;
         self.rails.children = children;
-        if animating && self.rails.frames.is_none() {
-            self.rails.frames = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(crate::motion::FRAME_60)
-                    .await;
-                let _ = this.update(cx, |this, cx| {
-                    this.rails.frames = None;
-                    this.notify_sidebar(cx);
-                });
-            }));
-        }
+    }
+    /// Whether a rail is still growing or folding: the sidebar draws its next
+    /// frame without listing its rows again.
+    pub(super) fn rails_moving(&self, now: std::time::Instant) -> bool {
+        self.rails
+            .motions
+            .values()
+            .any(|motion| !motion.tween.done(now))
     }
     /// A session row and, under it, whatever rail it has.
     pub(super) fn session_card(&self, id: i64, cx: &mut Context<Self>) -> AnyElement {
@@ -1132,6 +1125,82 @@ mod tests {
             bounds(cx, format!("sidebar-session-{child}")).is_none(),
             "the operator rail folds away once its thread leaves play"
         );
+    }
+
+    #[gpui::test]
+    fn a_rail_grows_on_frames_that_keep_the_sidebar_rows(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let (window, _, lead) = crate::shell::tests::window(cx);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let other = window
+            .update(cx, |shell, _, cx| {
+                let mut ids = Vec::new();
+                for _ in 0..2 {
+                    let summary = locked(&shell.store)
+                        .unwrap()
+                        .create("codex", &shell.workspace.project)
+                        .unwrap();
+                    ids.push(summary.id);
+                    shell.add(summary, cx);
+                }
+                let (other, worker) = (ids[0], ids[1]);
+                for id in [other, lead] {
+                    shell.sessions[&id].update(cx, |s, _| s.summary.has_messages = true);
+                }
+                shell.orchestration_summaries.insert(
+                    other,
+                    monocode_core::orchestration::Summary {
+                        live: false,
+                        tasks: vec![monocode_core::orchestration::SummaryTask {
+                            session: Some(worker),
+                            title: "Write the tests".into(),
+                            provider: "codex".into(),
+                            model: None,
+                            status: "completed".into(),
+                        }],
+                    },
+                );
+                shell.selected_sessions.clear();
+                shell.workspace.active = Some(lead);
+                shell.invalidate_chrome(cx);
+                other
+            })
+            .unwrap();
+        settle(window, cx);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.workspace.active = Some(other);
+                shell.invalidate_chrome(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let (sidebar, rebuilds) = window
+            .read_with(cx, |shell, cx| {
+                assert!(shell.rails_moving(crate::motion::now(cx)), "the rail grows");
+                (
+                    shell.sidebar_frame.clone(),
+                    shell.sidebar_list.structural_rebuilds,
+                )
+            })
+            .unwrap();
+        let renders = sidebar.read_with(cx, |view, _| view.renders);
+        for _ in 0..3 {
+            cx.executor().advance_clock(crate::motion::FRAME_60);
+            cx.update(|window, cx| {
+                assert!(
+                    window.simulate_next_frame(cx) > 0,
+                    "the rail asks for a frame"
+                );
+                window.draw(cx).clear(cx);
+            });
+            cx.run_until_parked();
+        }
+        assert!(sidebar.read_with(cx, |view, _| view.renders) >= renders + 3);
+        window
+            .read_with(cx, |shell, _| {
+                assert_eq!(shell.sidebar_list.structural_rebuilds, rebuilds)
+            })
+            .unwrap();
     }
 
     #[gpui::test]

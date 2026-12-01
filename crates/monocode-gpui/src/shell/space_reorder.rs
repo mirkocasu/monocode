@@ -146,7 +146,7 @@ impl Shell {
             })
             .detach();
         }
-        self.invalidate_chrome(cx);
+        self.repaint_sidebar(cx);
     }
 
     /// -1 or 1 while the pointer is held past the strip's start or end.
@@ -176,7 +176,7 @@ impl Shell {
         if next != self.spaces_start {
             self.spaces_start = next;
             self.retarget_space_drag();
-            self.invalidate_chrome(cx);
+            self.repaint_sidebar(cx);
         }
         true
     }
@@ -214,7 +214,7 @@ impl Shell {
         };
         if drag.active {
             self.space_reorder.skip_click = true;
-            self.invalidate_chrome(cx);
+            self.repaint_sidebar(cx);
         }
         true
     }

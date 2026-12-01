@@ -716,7 +716,7 @@ impl Shell {
             } else {
                 self.focus_workspace(window, cx);
             }
-            self.notify_sidebar(cx);
+            self.repaint_sidebar(cx);
             cx.notify();
         }
     }
@@ -801,7 +801,7 @@ impl Shell {
             restore,
             _events: events,
         });
-        self.notify_sidebar(cx);
+        self.repaint_sidebar(cx);
         cx.notify();
     }
 

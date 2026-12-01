@@ -153,6 +153,7 @@ impl Shell {
                 this.close_menu(cx);
                 if let MenuEvent::Picked(action, row) = event {
                     this.run_menu(target.clone(), action, *row, window, cx);
+                    this.invalidate_chrome(cx);
                 }
                 if this.background_dialog.is_none() {
                     this.focus_workspace(window, cx);

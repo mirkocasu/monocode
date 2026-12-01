@@ -176,8 +176,10 @@ impl Render for Chrome {
             .update(cx, |shell, cx| match kind {
                 ChromeKind::Sidebar => {
                     let sidebar = shell.sidebar(cx);
-                    if shell.spaces_nudging(crate::motion::now(cx))
-                        || shell.classic_tabs.animating(crate::motion::now(cx))
+                    let now = crate::motion::now(cx);
+                    if shell.spaces_nudging(now)
+                        || shell.classic_tabs.animating(now)
+                        || shell.rails_moving(now)
                     {
                         window.request_animation_frame();
                     }
@@ -1527,16 +1529,30 @@ impl Shell {
         }
         self.update_chat_visibility(cx);
         self.refresh_project_rail_stats(cx);
+        // Ages and the time filter list the rows again once a minute, see
+        // `refresh_sidebar_structure`.
         if self.workspace.sidebar_visible {
-            self.notify_sidebar(cx);
+            self.repaint_sidebar(cx);
         }
     }
+    /// The sidebar's sessions, folders, order or filters changed: list its
+    /// rows again before drawing it.
     fn notify_sidebar(&self, cx: &mut Context<Self>) {
         self.sidebar_list.invalidate_structure();
+        self.repaint_sidebar(cx);
+    }
+    /// Draws the sidebar again with the rows it lists, for what its cards
+    /// read as they draw: hover, menus, drags, clocks and motion.
+    fn repaint_sidebar(&self, cx: &mut Context<Self>) {
         self.sidebar_frame.update(cx, |_, cx| cx.notify());
     }
     fn invalidate_chrome(&self, cx: &mut Context<Self>) {
-        self.notify_sidebar(cx);
+        self.sidebar_list.invalidate_structure();
+        self.repaint_chrome(cx);
+    }
+    /// [`Self::repaint_sidebar`] for the sidebar, tab strip and project rail.
+    fn repaint_chrome(&self, cx: &mut Context<Self>) {
+        self.repaint_sidebar(cx);
         self.tabs_frame.update(cx, |_, cx| cx.notify());
         if self.workspace.classic_layout {
             self.projects_frame.update(cx, |_, cx| cx.notify());
@@ -3532,14 +3548,14 @@ impl Shell {
         };
         if self.sidebar_drop != drop {
             self.sidebar_drop = drop;
-            self.notify_sidebar(cx);
+            self.repaint_sidebar(cx);
         }
         cx.notify();
     }
     fn cancel_pane_drag(&mut self, cx: &mut Context<Self>) {
         self.drop_targets = None;
         if self.sidebar_drop.take().is_some() {
-            self.notify_sidebar(cx);
+            self.repaint_sidebar(cx);
         }
         if let Some(drag) = self.pane_drag.take() {
             if drag.insert.is_some() {
@@ -4971,7 +4987,7 @@ impl Shell {
     fn close_menu(&mut self, cx: &mut Context<Self>) {
         if self.menu.take().is_some() {
             self.clear_context_selection();
-            self.invalidate_chrome(cx);
+            self.repaint_chrome(cx);
             cx.notify();
         }
     }
@@ -5024,11 +5040,16 @@ impl Shell {
                     return;
                 };
                 let target = open.target.clone();
+                let picked = matches!(event, MenuEvent::Picked(..));
                 if let MenuEvent::Picked(id, row) = event {
                     this.run_menu(target, id, *row, window, cx);
                 }
                 this.clear_context_selection();
-                this.invalidate_chrome(cx);
+                if picked {
+                    this.invalidate_chrome(cx);
+                } else {
+                    this.repaint_chrome(cx);
+                }
                 cx.notify();
             }),
         );
@@ -5038,7 +5059,7 @@ impl Shell {
             menu,
             _events: events,
         });
-        self.invalidate_chrome(cx);
+        self.repaint_chrome(cx);
         cx.notify();
     }
     fn menu_items(
@@ -6254,52 +6275,58 @@ impl Shell {
             .session_filters
             .time
             .start(monocode_core::time::now_ms());
+        let monos = self.monos.as_ref().map(|m| m.read(cx));
+        let workers: HashSet<i64> = self
+            .orchestration_summaries
+            .values()
+            .flat_map(|summary| summary.tasks.iter().filter_map(|task| task.session))
+            .collect();
         // No selected worktree means the whole project, as in the desktop
         // sidebar. Tab restoration still uses the stricter execution scope.
-        let listable = |id: i64| {
-            let s = self.session_metadata(id, cx);
-            !self
-                .monos
-                .as_ref()
-                .is_some_and(|m| m.read(cx).hidden_session(id))
-                && s.summary.cwd == self.workspace.project
-                && s.summary.has_messages
-                && !self.orchestration_worker(id)
-                && self.in_sidebar_worktree_scope(id, cx)
-        };
-        let shown: HashSet<_> = self
+        // The project's own sessions are few next to the whole history, so
+        // they are found before anything that scans Monos.
+        let listed: Vec<(u64, i64)> = self
             .order
             .iter()
-            .copied()
-            .filter(|id| !self.sidebar_hidden_sessions.contains(id) && listable(*id))
+            .filter_map(|&id| {
+                #[cfg(test)]
+                self.sidebar_list.count_listable_check();
+                let summary = self.session_metadata(id, cx).summary;
+                (summary.cwd == self.workspace.project
+                    && summary.has_messages
+                    && !workers.contains(&id)
+                    && !monos.is_some_and(|m| m.hidden_session(id))
+                    && self.in_sidebar_worktree_scope(id, cx))
+                .then_some((summary.updated_at, id))
+            })
             .collect();
-        let mut ids: Vec<_> = self
-            .order
+        let shown: HashSet<_> = listed
             .iter()
-            .copied()
-            .filter(|id| {
-                let s = self.session_metadata(*id, cx);
-                listable(*id)
-                    && (!self.sidebar_hidden_sessions.contains(id)
-                        || self
-                            .started_by
-                            .get(id)
-                            .is_some_and(|caller| shown.contains(caller)))
-                    && self.filter_session(*id, start, cx)
+            .map(|&(_, id)| id)
+            .filter(|id| !self.sidebar_hidden_sessions.contains(id))
+            .collect();
+        let mut ids: Vec<_> = listed
+            .into_iter()
+            .filter(|&(_, id)| {
+                (shown.contains(&id)
+                    || self
+                        .started_by
+                        .get(&id)
+                        .is_some_and(|caller| shown.contains(caller)))
+                    && self.filter_session(id, start, cx)
                     && (self.query.is_empty()
                         || if self.workspace.classic_layout {
-                            self.classic_session_matches_query(*id, cx)
+                            self.classic_session_matches_query(id, cx)
                         } else {
-                            format!("{} {}", s.summary.title, s.summary.provider)
+                            let s = self.session_metadata(id, cx).summary;
+                            format!("{} {}", s.title, s.provider)
                                 .to_lowercase()
                                 .contains(&self.query)
                         })
             })
             .collect();
-        ids.sort_by_key(|id| {
-            std::cmp::Reverse((self.session_metadata(*id, cx).summary.updated_at, *id))
-        });
-        ids
+        ids.sort_by_key(|&(updated_at, id)| std::cmp::Reverse((updated_at, id)));
+        ids.into_iter().map(|(_, id)| id).collect()
     }
     /// `Session: Previous/Next` opens the sidebar's neighbour of the active
     /// session; `in_tab` swaps it into the current tab instead.
@@ -6741,7 +6768,7 @@ impl Shell {
                                     } else {
                                         return;
                                     }
-                                    this.invalidate_chrome(cx);
+                                    this.repaint_sidebar(cx);
                                 })
                             })
                             .on_mouse_down(MouseButton::Left, {
@@ -6803,7 +6830,7 @@ impl Shell {
                 ),
             ));
         }
-        self.invalidate_chrome(cx);
+        self.repaint_sidebar(cx);
     }
 
     /// App.tsx's toTitleTab with TitleBar's tabCopy: a split tab, or a chat

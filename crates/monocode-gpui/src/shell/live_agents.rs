@@ -122,7 +122,7 @@ impl Shell {
                     // The card only matters while someone is looking at the app.
                     let result = this.update(cx, |this, cx| {
                         if crate::pulse::app_active(cx) {
-                            this.notify_sidebar(cx);
+                            this.repaint_sidebar(cx);
                         }
                     });
                     if result.is_err() {
@@ -242,7 +242,7 @@ impl Shell {
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.live_agents_expanded = !this.live_agents_expanded;
-                                        this.notify_sidebar(cx);
+                                        this.repaint_sidebar(cx);
                                     })),
                             )
                         }),
