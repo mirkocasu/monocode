@@ -1,12 +1,13 @@
 //! Reasoning and calls share a phase until assistant prose starts the next one.
+use super::Presented;
 use monocode_core::{
-    tool::{
-        ToolCall, ToolState,
-        tasks::{Panel, PanelKind},
-    },
-    transcript::{Role as RowRole, Row, decode_tool, message_end, message_text},
+    tool::{ToolState, tasks::PanelKind},
+    transcript::{Role as RowRole, Row, message_end},
 };
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 #[derive(Default)]
 pub(crate) struct Phases {
@@ -22,7 +23,7 @@ pub(crate) struct Group {
     pub end: usize,
     pub last: usize,
     pub steps: usize,
-    pub calls: Vec<ToolCall>,
+    pub calls: Vec<Arc<Presented>>,
 }
 impl Phases {
     pub fn at(&self, message: usize) -> Option<&Group> {
@@ -30,7 +31,13 @@ impl Phases {
     }
 }
 
-pub(crate) fn collect(rows: &[Row], from: usize, streaming: bool) -> Phases {
+/// `tool` reads the tool message starting at a source row.
+pub(crate) fn collect(
+    rows: &[Row],
+    from: usize,
+    streaming: bool,
+    mut tool: impl FnMut(usize) -> Option<Arc<Presented>>,
+) -> Phases {
     let mut result = Phases::default();
     let mut members = Vec::new();
     let mut calls = Vec::new();
@@ -42,21 +49,22 @@ pub(crate) fn collect(rows: &[Row], from: usize, streaming: bool) -> Phases {
     let mut leading = !rows[turn..from].iter().any(|r| {
         r.role == RowRole::Tool || (r.role == RowRole::Assistant && !r.text.trim().is_empty())
     });
-    let flush = |end, members: &mut Vec<usize>, calls: &mut Vec<ToolCall>, result: &mut Phases| {
-        if let (Some(&start), Some(&last)) = (members.first(), members.last()) {
-            for &at in members.iter() {
-                result.messages.insert(at, result.groups.len());
+    let flush =
+        |end, members: &mut Vec<usize>, calls: &mut Vec<Arc<Presented>>, result: &mut Phases| {
+            if let (Some(&start), Some(&last)) = (members.first(), members.last()) {
+                for &at in members.iter() {
+                    result.messages.insert(at, result.groups.len());
+                }
+                result.groups.push(Group {
+                    start,
+                    end,
+                    last,
+                    steps: members.len(),
+                    calls: std::mem::take(calls),
+                });
+                members.clear();
             }
-            result.groups.push(Group {
-                start,
-                end,
-                last,
-                steps: members.len(),
-                calls: std::mem::take(calls),
-            });
-            members.clear();
-        }
-    };
+        };
     // Only rebuild the changed suffix; older tool payloads stay virtualized.
     let mut at = from;
     while at < rows.len() {
@@ -68,7 +76,7 @@ pub(crate) fn collect(rows: &[Row], from: usize, streaming: bool) -> Phases {
         } else if *role == RowRole::Reasoning {
             members.push(at);
         } else if *role == RowRole::Tool
-            && let Some(mut call) = decode_tool(&message_text(rows, at))
+            && let Some(call) = tool(at)
         {
             let standalone = match call.panel_kind() {
                 Some(PanelKind::Agent)
@@ -94,11 +102,6 @@ pub(crate) fn collect(rows: &[Row], from: usize, streaming: bool) -> Phases {
                 flush(at, &mut members, &mut calls, &mut result);
             }
             members.push(at);
-            // Summaries never need command output; do not retain another copy.
-            call.output.clear();
-            if let Some(Panel::Agent(run)) = &mut call.panel {
-                run.steps.clear();
-            }
             calls.push(call);
             leading = false;
             if compaction {
@@ -128,8 +131,9 @@ pub(crate) fn collect(rows: &[Row], from: usize, streaming: bool) -> Phases {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use monocode_core::tool::ToolCall;
     fn build(rows: &[Row]) -> Phases {
-        collect(rows, 0, false)
+        collect(rows, 0, false, |at| super::super::presented::read(rows, at))
     }
     fn row(role: &str, text: &str) -> Row {
         Row {
@@ -200,19 +204,21 @@ mod tests {
 
     #[test]
     fn incremental_groups_preserve_source_ids_and_ignore_older_payloads() {
-        let phases = collect(
-            &[
-                row("user", "Earlier"),
-                tool(),
-                row("assistant", "Done"),
-                row("user", "Current"),
-                row("assistant", "Checking"),
-                row("reasoning", "Compare paths"),
-                tool(),
-            ],
-            5,
-            false,
-        );
+        let rows = [
+            row("user", "Earlier"),
+            tool(),
+            row("assistant", "Done"),
+            row("user", "Current"),
+            row("assistant", "Checking"),
+            row("reasoning", "Compare paths"),
+            tool(),
+        ];
+        let mut read = Vec::new();
+        let phases = collect(&rows, 5, false, |at| {
+            read.push(at);
+            super::super::presented::read(&rows, at)
+        });
+        assert_eq!(read, [6]);
         assert!(phases.at(1).is_none());
         let group = phases.at(5).unwrap();
         assert_eq!((group.start, group.last, group.steps), (5, 6, 2));

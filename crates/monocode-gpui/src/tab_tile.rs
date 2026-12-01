@@ -538,7 +538,8 @@ pub(crate) const ACTIVITY_TILE: TileSize = TileSize {
 /// searching blue, sub-agents violet, the app's own visuals neutral.
 /// A work phase's tile face, its mark and the ink that suits other marks
 /// on it: white on a coloured tile, the theme's ink on a neutral one.
-pub(crate) fn activity_face(glyph: &'static str) -> (Face, AnyElement, Hsla) {
+pub(crate) fn activity_face(kind: crate::activity::Kind) -> (Face, AnyElement, Hsla) {
+    use crate::activity::Kind;
     let fill = |top: u32, bottom: u32| Face::Fill(gpui::rgb(top).into(), gpui::rgb(bottom).into());
     let white = |name: &'static str, side: f32| {
         gpui::svg()
@@ -548,14 +549,14 @@ pub(crate) fn activity_face(glyph: &'static str) -> (Face, AnyElement, Hsla) {
             .into_any_element()
     };
     let ink: Hsla = gpui::white();
-    match glyph {
-        "terminal" => (fill(NEUTRAL.0, NEUTRAL.1), white("prompt.svg", 12.), ink),
-        "pencil-line" => (fill(0xF6B44B, 0xE08A12), white("pencil-line", 12.), ink),
-        "search" => (fill(0x6AAEFF, 0x2F6FE4), white("search", 12.), ink),
-        "bot" => (fill(0xA98BF5, 0x7246E0), white("bot", 12.), ink),
-        other => (
+    match kind {
+        Kind::Run | Kind::Other => (fill(NEUTRAL.0, NEUTRAL.1), white("prompt.svg", 12.), ink),
+        Kind::Edit => (fill(0xF6B44B, 0xE08A12), white("pencil-line", 12.), ink),
+        Kind::Research => (fill(0x6AAEFF, 0x2F6FE4), white("search", 12.), ink),
+        Kind::Agent => (fill(0xA98BF5, 0x7246E0), white("bot", 12.), ink),
+        Kind::Visual | Kind::Think | Kind::Note => (
             Face::Neutral,
-            crate::ui::tool_glyph(other, 12., Some(tile_ink())).into_any_element(),
+            crate::ui::tool_glyph(kind.tile_glyph(), 12., Some(tile_ink())).into_any_element(),
             tile_ink(),
         ),
     }

@@ -1,5 +1,5 @@
 //! Compact semantic tool captions with clickable file targets.
-use super::{TranscriptView, tasks};
+use super::{Presented, TranscriptView, tasks};
 use crate::theme::*;
 use crate::ui::icon;
 use gpui::{AnyElement, Context, Div, Role, div, prelude::*, px, rgb};
@@ -98,7 +98,7 @@ impl TranscriptView {
     /// Monocode tool would otherwise carry.
     pub(super) fn tool(
         &mut self,
-        tool: &ToolCall,
+        tool: &Presented,
         start: usize,
         scope: Option<&str>,
         width: Option<gpui::Pixels>,
@@ -160,7 +160,7 @@ impl TranscriptView {
                 }))
                 .into_any_element();
         }
-        let shown = tool.presentation_in(self.file_link_base.as_deref());
+        let shown = &tool.presentation;
         let visual = tool.visual_step().is_some();
         let failed = matches!(tool.state, ToolState::Failed | ToolState::Cancelled);
         let is_search = matches!(shown.action, ToolAction::Find | ToolAction::Search)
@@ -251,7 +251,6 @@ impl TranscriptView {
         } else {
             Vec::new()
         };
-        let error_detail = tool.output.to_string();
         let summary = div()
             .id(gpui::SharedString::from(format!("tool:{identity}")))
             .debug_selector(move || format!("tool-{start}"))
@@ -348,7 +347,7 @@ impl TranscriptView {
                         })
                         .when_some(target_path, file_link)
                         .when(!is_search && !chain, |d| {
-                            d.child(div().min_w_0().truncate().child(shown.target))
+                            d.child(div().min_w_0().truncate().child(shown.target.clone()))
                         })
                         .when(chain, |d| {
                             let hidden = chips.len().saturating_sub(3);
@@ -533,7 +532,7 @@ impl TranscriptView {
                         .text_size(px(12.))
                         .line_height(px(20.))
                         .text_color(rgb(crate::ui::DANGER))
-                        .child(error_detail),
+                        .child(tool.output.to_string()),
                 )
             })
             .into_any_element()
@@ -1044,5 +1043,55 @@ mod tests {
             view.rebuild(1, cx);
             assert_eq!(header(view), None, "collapsed work hides the header too");
         });
+    }
+
+    #[gpui::test]
+    fn a_patch_reads_only_the_tool_rows_it_changed(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let view = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| TranscriptView::new())
+            })
+            .unwrap()
+        });
+        let row = |role: &str, text: String| Row {
+            role: role.into(),
+            text,
+            first: true,
+            sent_at: None,
+        };
+        let tool = |id: &str, output: &str| {
+            let mut call = ToolCall::new(id, "Bash");
+            call.input = r#"{"command":"ls"}"#.into();
+            call.output = output.into();
+            call.state = ToolState::Running;
+            serde_json::to_string(&call).unwrap()
+        };
+        view.update(cx, |view, _, cx| {
+            view.streaming(true, cx);
+            view.patch(
+                0,
+                vec![
+                    row("user", "List".into()),
+                    row("tool", tool("a", "")),
+                    row("tool", tool("b", "")),
+                    row("assistant", "Looking".into()),
+                ],
+                cx,
+            );
+            let read = view.tool_cache.decoded;
+            assert!(read >= 2, "both tools were read");
+
+            view.patch(3, vec![row("assistant", "Looking at it".into())], cx);
+            assert_eq!(view.tool_cache.decoded, read, "prose does not read a tool");
+
+            view.patch(2, vec![row("tool", tool("b", "Cargo.toml\n"))], cx);
+            assert_eq!(view.tool_cache.decoded, read + 1, "only the changed tool");
+            let source = view.source.clone();
+            let shown = view.tool_cache.get(&source, 2, None).unwrap();
+            assert_eq!(shown.output.as_str(), "Cargo.toml\n");
+            assert_eq!(view.tool_cache.decoded, read + 1);
+        })
+        .unwrap();
     }
 }

@@ -1,70 +1,138 @@
 //! Direct presentation port of AgentTranscript's ActivityPhaseGroup and PhaseStep.
+use crate::transcript::Presented;
 use gpui::{AnyElement, prelude::*};
-use monocode_core::tool::{ToolAction, ToolCall, ToolState};
-use std::collections::HashSet;
+use monocode_core::tool::{ToolAction, ToolState};
+use std::{collections::HashSet, sync::Arc};
 
 pub(crate) fn file_icon(path: &str, side: f32) -> AnyElement {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     crate::file_icons::file_type_icon(name, false, false, side)
 }
-pub(crate) fn summary(tools: &[ToolCall], live: bool) -> (String, &'static str) {
+/// The kind of work a call, a phase or a tile stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Kind {
+    Edit,
+    Run,
+    Agent,
+    Research,
+    Other,
+    /// One of the app's own chart tools.
+    Visual,
+    /// A phase of private reasoning only.
+    Think,
+    /// A phase that opens with the agent's prose.
+    Note,
+}
+impl Kind {
+    /// The kinds calls count toward, in the order a tie between counts
+    /// resolves: the kind that changed the most comes first.
+    const COUNTED: [Kind; 6] = [
+        Kind::Edit,
+        Kind::Run,
+        Kind::Agent,
+        Kind::Research,
+        Kind::Other,
+        Kind::Visual,
+    ];
+
+    pub(crate) fn of_action(action: &ToolAction) -> Self {
+        match action {
+            action if action.is_edit() => Self::Edit,
+            ToolAction::Run => Self::Run,
+            ToolAction::Agent => Self::Agent,
+            action if action.is_research() => Self::Research,
+            _ => Self::Other,
+        }
+    }
+    /// The kind with the most calls, if any call counts.
+    pub(crate) fn dominant(count: impl Fn(Kind) -> usize) -> Option<Self> {
+        let mut best = None;
+        let mut most = 0;
+        for kind in Self::COUNTED {
+            let count = count(kind);
+            if count > most {
+                most = count;
+                best = Some(kind);
+            }
+        }
+        best
+    }
+    /// The word the phone's transcript names this kind by.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Edit => "edit",
+            Self::Run => "run",
+            Self::Agent => "agent",
+            Self::Research => "research",
+            Self::Other => "other",
+            Self::Visual => "visual",
+            Self::Think => "think",
+            Self::Note => "note",
+        }
+    }
+    /// The mark on a work tile.
+    pub(crate) fn tile_glyph(self) -> &'static str {
+        match self {
+            Self::Edit => "pencil-line",
+            Self::Run | Self::Other => "terminal",
+            Self::Agent => "bot",
+            Self::Research => "search",
+            Self::Visual => "monocode",
+            Self::Think | Self::Note => "minus",
+        }
+    }
+    /// The mark beside a step in an agent's trail.
+    pub(crate) fn step_glyph(self) -> &'static str {
+        match self {
+            Self::Other => "wrench",
+            kind => kind.tile_glyph(),
+        }
+    }
+}
+
+pub(crate) fn summary(tools: &[Arc<Presented>], live: bool) -> (String, Kind) {
     let mut order = Vec::new();
     let mut reads = HashSet::new();
     let mut edits = HashSet::new();
     let mut searches = 0;
-    let mut read_calls = 0;
-    let mut edit_calls = 0;
-    let mut commands = 0;
-    let mut agents = 0;
+    let mut counts = [0usize; 6];
     let mut failed_agents = 0;
-    let mut others = 0;
     let mut charts = 0;
-    let mut chart_steps = 0;
-    let mut current = "think";
+    let mut current = Kind::Think;
     for tool in tools {
         let (action, target) = tool.summary();
-        let visual = tool.visual_step();
-        let kind = match action {
-            _ if visual.is_some() => "visual",
-            _ if action.is_research() => "research",
-            _ if action.is_edit() => "edit",
-            ToolAction::Run => "run",
-            ToolAction::Agent => "agent",
-            _ => "other",
-        };
+        let kind = tool.kind();
         if !order.contains(&kind) {
             order.push(kind);
         }
         if live {
             current = kind;
         }
-        if let Some(step) = visual {
-            chart_steps += 1;
-            if step == monocode_core::tool::VisualStep::Show {
-                charts += 1;
+        counts[kind as usize] += 1;
+        match kind {
+            Kind::Visual => {
+                if tool.visual_step() == Some(monocode_core::tool::VisualStep::Show) {
+                    charts += 1;
+                }
             }
-            continue;
-        }
-        match action {
-            ToolAction::Read => {
-                read_calls += 1;
-                reads.insert(target);
+            Kind::Research if *action == ToolAction::Read => {
+                reads.insert(target.clone());
             }
-            ToolAction::Edit | ToolAction::Write => {
-                edit_calls += 1;
-                edits.insert(target);
+            Kind::Research => searches += 1,
+            Kind::Edit => {
+                edits.insert(target.clone());
             }
-            ToolAction::Search | ToolAction::Find | ToolAction::List => searches += 1,
-            ToolAction::Run => commands += 1,
-            ToolAction::Agent => {
-                agents += 1;
+            Kind::Agent => {
                 if matches!(tool.state, ToolState::Failed | ToolState::Cancelled) {
                     failed_agents += 1;
                 }
             }
-            _ => others += 1,
+            _ => {}
         }
     }
+    let commands = counts[Kind::Run as usize];
+    let agents = counts[Kind::Agent as usize];
+    let others = counts[Kind::Other as usize];
     if failed_agents > 0 {
         return (
             if failed_agents == 1 {
@@ -72,7 +140,7 @@ pub(crate) fn summary(tools: &[ToolCall], live: bool) -> (String, &'static str) 
             } else {
                 format!("{failed_agents} subagents failed")
             },
-            "bot",
+            Kind::Agent,
         );
     }
     let file_label = |paths: &HashSet<String>| {
@@ -94,29 +162,29 @@ pub(crate) fn summary(tools: &[ToolCall], live: bool) -> (String, &'static str) 
         .map(|kind| {
             let live = *kind == current;
             match *kind {
-                "research" if searches > 0 && !reads.is_empty() => if live {
+                Kind::Research if searches > 0 && !reads.is_empty() => if live {
                     "Exploring the project"
                 } else {
                     "Explored the project"
                 }
                 .into(),
-                "research" if !reads.is_empty() => format!(
+                Kind::Research if !reads.is_empty() => format!(
                     "{} {}",
                     if live { "Reading" } else { "Read" },
                     file_label(&reads)
                 ),
-                "research" => if live {
+                Kind::Research => if live {
                     "Searching the project"
                 } else {
                     "Searched the project"
                 }
                 .into(),
-                "edit" => format!(
+                Kind::Edit => format!(
                     "{} {}",
                     if live { "Editing" } else { "Edited" },
                     file_label(&edits)
                 ),
-                "run" => format!(
+                Kind::Run => format!(
                     "{} {}",
                     if live { "Running" } else { "Ran" },
                     if commands == 1 {
@@ -125,13 +193,13 @@ pub(crate) fn summary(tools: &[ToolCall], live: bool) -> (String, &'static str) 
                         format!("{commands} commands")
                     }
                 ),
-                "visual" if charts == 0 => if live {
+                Kind::Visual if charts == 0 => if live {
                     "Planning a chart"
                 } else {
                     "Planned a chart"
                 }
                 .into(),
-                "visual" => format!(
+                Kind::Visual => format!(
                     "{} {}",
                     if live { "Drawing" } else { "Drew" },
                     if charts == 1 {
@@ -140,7 +208,7 @@ pub(crate) fn summary(tools: &[ToolCall], live: bool) -> (String, &'static str) 
                         format!("{charts} charts")
                     }
                 ),
-                "agent" => format!(
+                Kind::Agent => format!(
                     "{} {}",
                     if live { "Running" } else { "Ran" },
                     if agents == 1 {
@@ -163,22 +231,10 @@ pub(crate) fn summary(tools: &[ToolCall], live: bool) -> (String, &'static str) 
         .collect::<Vec<String>>()
         .join(" · ");
     // React breaks equal call counts towards edit, run, agent, then research.
-    let mut dominant = "terminal";
-    let mut most = 0;
-    for (count, icon) in [
-        (edit_calls, "pencil-line"),
-        (commands, "terminal"),
-        (agents, "bot"),
-        (read_calls + searches, "search"),
-        (others, "terminal"),
-        (chart_steps, "monocode"),
-    ] {
-        if count > most {
-            most = count;
-            dominant = icon;
-        }
-    }
-    (title, dominant)
+    (
+        title,
+        Kind::dominant(|kind| counts[kind as usize]).unwrap_or(Kind::Other),
+    )
 }
 /// CSS .zen-phase-step: left 6px spine, 8px quarter curve, 20px content inset.
 pub(crate) fn rail(last: bool) -> impl IntoElement {
@@ -235,4 +291,100 @@ fn rail_from(left: f32, last: bool, branch: bool, offset: f32) -> impl IntoEleme
                     .text_color(color),
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use monocode_core::tool::ToolCall;
+    use serde_json::json;
+
+    fn presented(name: &str, input: serde_json::Value) -> Arc<Presented> {
+        let mut call = ToolCall::new(name, name);
+        call.input = input.to_string();
+        call.state = ToolState::Completed;
+        Arc::new(Presented::new(call, None))
+    }
+
+    #[test]
+    fn every_action_counts_toward_one_kind() {
+        for (action, kind) in [
+            (ToolAction::Edit, Kind::Edit),
+            (ToolAction::Write, Kind::Edit),
+            (ToolAction::Run, Kind::Run),
+            (ToolAction::Agent, Kind::Agent),
+            (ToolAction::Read, Kind::Research),
+            (ToolAction::List, Kind::Research),
+            (ToolAction::Find, Kind::Research),
+            (ToolAction::Search, Kind::Research),
+            (ToolAction::Tasks, Kind::Other),
+            (ToolAction::Other("Chart".into()), Kind::Other),
+        ] {
+            assert_eq!(Kind::of_action(&action), kind, "{action}");
+        }
+    }
+
+    #[test]
+    fn equal_counts_go_to_the_kind_that_changed_the_most() {
+        let counts = |edit, run, agent, research, other| {
+            Kind::dominant(move |kind| match kind {
+                Kind::Edit => edit,
+                Kind::Run => run,
+                Kind::Agent => agent,
+                Kind::Research => research,
+                Kind::Other => other,
+                _ => 0,
+            })
+        };
+        assert_eq!(counts(0, 0, 0, 0, 0), None);
+        assert_eq!(counts(1, 1, 1, 1, 1), Some(Kind::Edit));
+        assert_eq!(counts(0, 2, 2, 2, 2), Some(Kind::Run));
+        assert_eq!(counts(0, 0, 1, 1, 1), Some(Kind::Agent));
+        assert_eq!(counts(0, 0, 0, 3, 3), Some(Kind::Research));
+        assert_eq!(counts(1, 0, 0, 0, 4), Some(Kind::Other));
+    }
+
+    #[test]
+    fn a_kind_keeps_its_mark_and_its_name_on_the_phone() {
+        let marks = [
+            (Kind::Edit, "edit", "pencil-line", "pencil-line"),
+            (Kind::Run, "run", "terminal", "terminal"),
+            (Kind::Agent, "agent", "bot", "bot"),
+            (Kind::Research, "research", "search", "search"),
+            (Kind::Other, "other", "terminal", "wrench"),
+            (Kind::Visual, "visual", "monocode", "monocode"),
+            (Kind::Think, "think", "minus", "minus"),
+            (Kind::Note, "note", "minus", "minus"),
+        ];
+        for (kind, name, tile, step) in marks {
+            assert_eq!(
+                (kind.name(), kind.tile_glyph(), kind.step_glyph()),
+                (name, tile, step)
+            );
+        }
+    }
+
+    #[test]
+    fn a_header_is_titled_by_every_kind_and_marked_by_the_dominant_one() {
+        let read = presented("Read", json!({"file_path": "/repo/src/a.rs"}));
+        let edit = presented("Edit", json!({"file_path": "/repo/src/b.rs"}));
+        let run = presented("Bash", json!({"command": "cargo test"}));
+        assert_eq!(
+            summary(&[read.clone(), run.clone()], false),
+            ("Read a.rs · Ran a command".into(), Kind::Run)
+        );
+        assert_eq!(
+            summary(&[read.clone(), edit.clone(), run.clone()], true),
+            (
+                "Read a.rs · Edited b.rs · Running a command".into(),
+                Kind::Edit
+            )
+        );
+        assert_eq!(
+            summary(&[read.clone(), read.clone(), run], false).1,
+            Kind::Research
+        );
+        assert_eq!(summary(&[edit], false).1, Kind::Edit);
+        assert_eq!(summary(&[], false).1, Kind::Other);
+    }
 }

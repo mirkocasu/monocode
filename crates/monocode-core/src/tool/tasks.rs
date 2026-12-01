@@ -22,7 +22,7 @@ impl Panel {
             Self::Agent(_) => PanelKind::Agent,
         }
     }
-    pub(super) fn summary(&self) -> (ToolAction, String) {
+    pub fn summary(&self) -> (ToolAction, String) {
         match self {
             Self::Tasks(list) => (ToolAction::Tasks, list.progress()),
             Self::Agent(run) => (ToolAction::Agent, run.title().into()),
