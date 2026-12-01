@@ -1608,6 +1608,52 @@ mod tests {
     }
 
     #[gpui::test]
+    fn staging_a_change_while_the_model_shows_another_checkout_rereads_the_baseline(
+        cx: &mut TestAppContext,
+    ) {
+        let root = temp_repo("monocode-editor-stage-elsewhere");
+        let project = cx.new(|cx| ProjectGit::new(root.to_string_lossy().into_owned(), cx));
+        cx.run_until_parked();
+        let window = cx.update(|cx| {
+            let project = project.clone();
+            let path = root.join("a.txt").to_string_lossy().into_owned();
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| FileEditor::new(path, project, cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |view, _, cx| view.set_visible(true, cx))
+            .unwrap();
+        let settle = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(200));
+            cx.run_until_parked();
+        };
+        settle(cx);
+        // The active session moved to a folder with no checkout.
+        project.update(cx, |project, cx| project.set_project("~".into(), cx));
+        settle(cx);
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.git_original.as_deref(), Some("one\n"));
+                assert!(!view.git_staged);
+                view.apply_change(true, cx);
+            })
+            .unwrap();
+        settle(cx);
+        window
+            .update(cx, |view, _, _| {
+                assert!(
+                    view.git_staged,
+                    "the baseline is reread although the model reads another checkout"
+                );
+            })
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
     fn baseline_reads_do_not_pile_up(cx: &mut TestAppContext) {
         let root = temp_repo("monocode-editor-pileup");
         let project = cx.new(|cx| ProjectGit::new(root.to_string_lossy().into_owned(), cx));

@@ -1560,6 +1560,7 @@ impl ReviewPane {
             v.busy_id = Some(id);
             cx.notify();
         });
+        let checkout = root.to_string_lossy().into_owned();
         let task = cx
             .background_executor()
             .spawn(async move { crate::git_status::mutate(&root, &work) });
@@ -1570,7 +1571,10 @@ impl ReviewPane {
                     v.busy_id = None;
                     cx.notify();
                 });
-                this.git.update(cx, |git, cx| {
+                let git = this
+                    .git_for(&checkout, cx)
+                    .unwrap_or_else(|| this.git.clone());
+                git.update(cx, |git, cx| {
                     git.changed(
                         crate::fs_watch::Touched {
                             index: true,
@@ -2372,6 +2376,30 @@ mod tests {
                 "an edit in the tab's own checkout reaches the tab"
             );
         });
+        let heard = std::rc::Rc::new(std::cell::Cell::new(false));
+        let _heard = cx.update({
+            let heard = heard.clone();
+            |cx| {
+                cx.subscribe(&foreign, move |_, changed: &GitChanged, _| {
+                    heard.set(heard.get() || changed.status)
+                })
+            }
+        });
+        let view = pane.read_with(cx, |pane, _| pane.sources[0].view.clone());
+        pane.update(cx, |pane, cx| {
+            pane.run_git(
+                view,
+                "unstaged:c.txt".into(),
+                other.0.clone(),
+                Box::new(|| Ok(())),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert!(
+            heard.get(),
+            "a write in the tab's checkout is reread by that checkout's model"
+        );
         pane.update(cx, |pane, cx| pane.set_visible(false, cx));
         pane.read_with(cx, |pane, _| assert!(pane.foreign.is_none()));
     }

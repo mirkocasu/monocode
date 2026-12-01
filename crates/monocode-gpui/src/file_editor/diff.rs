@@ -128,6 +128,7 @@ impl FileEditor {
             };
             if stage {
                 text = line_ending.apply(&text);
+                let root = cwd.clone();
                 let result = cx
                     .background_executor()
                     .spawn(async move {
@@ -139,7 +140,7 @@ impl FileEditor {
                 let _ = this.update(cx, |this, cx| {
                     if let Err(error) = result {
                         this.notice = Some(error);
-                    } else {
+                    } else if Path::new(this.git.read(cx).project()) == root {
                         // The model rereads and says so; the baseline follows.
                         this.git.update(cx, |git, cx| {
                             git.changed(
@@ -151,6 +152,8 @@ impl FileEditor {
                                 cx,
                             )
                         });
+                    } else {
+                        this.refresh_git(cx);
                     }
                     cx.notify();
                 });

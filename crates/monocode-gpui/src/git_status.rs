@@ -22,7 +22,7 @@ use std::{
 };
 
 pub(crate) use queue::mutate;
-pub(crate) use registry::{get, is_linked, load, remember, worktree_label};
+pub(crate) use registry::{get, invalidate, is_linked, load, remember, worktree_label};
 
 /// Without a file watcher, an active window's status polls on this interval.
 const POLL: Duration = Duration::from_secs(2);
@@ -214,12 +214,14 @@ impl ProjectGit {
     pub(crate) fn stats(&self) -> Option<DiffStats> {
         self.index.as_deref().map(stats_of)
     }
-    /// Tests change files under a model that would hear the real watcher
-    /// from another thread.
-    #[cfg(test)]
+    /// Nothing shows this checkout any more: unlike losing focus, this also
+    /// lets the watch go, so a hidden surface holds no watcher. Turning
+    /// polling on again watches anew and reads.
     pub(crate) fn stop_watching(&mut self) {
+        self.active = false;
         self.watcher = None;
         self.timer = None;
+        self.unwatched = false;
     }
     /// The diff inputs of every changed file, once a read has returned them.
     pub(crate) fn versions(&self) -> Option<&Arc<Versions>> {
@@ -246,6 +248,8 @@ impl ProjectGit {
         self.versions = None;
         self.error = None;
         self.touched = Touched::default();
+        // A read under way is of the previous checkout and will be dropped.
+        self.pending |= self.in_flight;
         cx.emit(GitChanged {
             project: true,
             ..Default::default()
@@ -287,8 +291,10 @@ impl ProjectGit {
             self.read_unless_reading(cx);
         }
     }
+    /// A read under way already covers everything but what the watcher saw
+    /// after it began.
     fn read_unless_reading(&mut self, cx: &mut Context<Self>) {
-        if !self.in_flight {
+        if !self.in_flight || self.touched.any() {
             self.reload(cx);
         }
     }
@@ -363,10 +369,11 @@ impl ProjectGit {
         self.touched.merge(touched);
         self.reload(cx);
     }
-    /// A checkout made no watch of its own can't report what a session's
-    /// turn did, so it is read when the turn ends.
+    /// A session's turn ended. A watch that is being read reports what the
+    /// turn did; otherwise (no watch, or a window out of focus that still
+    /// shows the status) the turn's end is the signal to read.
     pub(crate) fn nudge(&mut self, cx: &mut Context<Self>) {
-        if self.watcher.is_none() || self.unwatched {
+        if self.watcher.is_none() || self.unwatched || !self.active {
             self.reload(cx);
         }
     }
@@ -425,6 +432,8 @@ impl ProjectGit {
         let (next, versions) = match result {
             Ok(read) => read,
             Err(error) => {
+                // What the failed read was meant to report is still owed.
+                self.touched.merge(carried);
                 if self.error.as_deref() != Some(error.as_str()) {
                     self.error = Some(error);
                     cx.notify();
@@ -696,8 +705,70 @@ pub(crate) mod tests {
         cx.run_until_parked();
         git.update(cx, |git, cx| {
             git.watcher = Some(cx.spawn(async move |_, _| {}));
+            git.active = true;
             git.nudge(cx);
             assert!(!git.in_flight, "a watch reports what the turn did");
+            git.set_polling(false, cx);
+            git.nudge(cx);
+            assert!(
+                git.in_flight,
+                "out of focus the watch is not read, so the turn's end still is"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn switching_checkout_during_a_read_reads_the_new_one(cx: &mut gpui::TestAppContext) {
+        let (git, _) = settled("/work/before-switch", cx);
+        git.update(cx, |git, cx| {
+            git.watcher = Some(cx.spawn(async move |_, _| {}));
+            git.active = true;
+            git.reload(cx);
+            assert!(git.in_flight);
+            git.set_project("/work/after-switch".into(), cx);
+        });
+        // The read under way returns for the old checkout and is dropped, so
+        // another must follow for the new one.
+        cx.run_until_parked();
+        git.read_with(cx, |git, _| {
+            assert_eq!(git.project(), "/work/after-switch");
+            assert!(!git.pending);
+            assert!(
+                git.stats_loaded.is_some() || git.error().is_some(),
+                "the new checkout was read"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn what_the_watcher_saw_during_a_read_is_read_after_it(cx: &mut gpui::TestAppContext) {
+        let (git, _) = settled("/work/seen-meanwhile", cx);
+        git.update(cx, |git, cx| {
+            git.watcher = Some(cx.spawn(async move |_, _| {}));
+            git.reload(cx);
+            git.saw(
+                Touched {
+                    content: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+            git.set_polling(true, cx);
+            assert!(git.pending, "the read under way began before the change");
+        });
+    }
+
+    #[gpui::test]
+    fn a_hidden_surface_lets_its_watch_go(cx: &mut gpui::TestAppContext) {
+        let (git, _) = settled("/work/hidden", cx);
+        git.update(cx, |git, cx| {
+            git.watcher = Some(cx.spawn(async move |_, _| {}));
+            git.active = true;
+            git.stop_watching();
+            assert!(git.watcher.is_none() && !git.active);
+            git.set_polling(true, cx);
+            assert!(git.watcher.is_some(), "showing it again watches anew");
+            assert!(git.in_flight, "and reads what it missed");
         });
     }
 

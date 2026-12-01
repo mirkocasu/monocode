@@ -335,7 +335,7 @@ impl Monos {
         for surface in self.project_changes.surfaces.values_mut() {
             if surface.enabled {
                 surface.enabled = false;
-                surface.git.update(cx, |v, cx| v.set_polling(false, cx));
+                surface.git.update(cx, |v, _| v.stop_watching());
                 surface.changes.update(cx, |v, cx| v.set_enabled(false, cx));
             }
         }
@@ -359,7 +359,7 @@ impl Monos {
         for (other, surface) in &mut self.project_changes.surfaces {
             if other != &key && surface.enabled {
                 surface.enabled = false;
-                surface.git.update(cx, |v, cx| v.set_polling(false, cx));
+                surface.git.update(cx, |v, _| v.stop_watching());
                 surface.changes.update(cx, |v, cx| v.set_enabled(false, cx));
             }
         }
