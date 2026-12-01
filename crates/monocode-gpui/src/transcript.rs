@@ -2566,13 +2566,13 @@ impl TranscriptView {
             history_generation: 0,
             highlight_order: VecDeque::new(),
             highlight_bytes: 0,
-            copied: Feedback::default(),
+            copied: Feedback::single(),
             response_prose: HashMap::new(),
             #[cfg(test)]
             prose_passes: 0,
             #[cfg(test)]
             row_scans: 0,
-            copied_response: Feedback::default(),
+            copied_response: Feedback::single(),
             note_pending: HashSet::new(),
             note_saved: Feedback::default(),
             note_error: HashMap::new(),
@@ -2612,7 +2612,7 @@ impl TranscriptView {
             introduced_prompt: None,
             show_jump: false,
             commit_files: HashMap::new(),
-            copied_commit: Feedback::default(),
+            copied_commit: Feedback::single(),
             jump_beside_pill: false,
             jump_anchor: Default::default(),
             scroll_bound: false,
@@ -7852,6 +7852,26 @@ mod scroll_tests {
         cx.run_until_parked();
         view.read_with(cx, |view, _| {
             assert!(!view.copied.is_shown(&Copied::Prompt(0)));
+        });
+    }
+
+    #[gpui::test]
+    fn copying_another_message_takes_the_copied_mark_from_the_first(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |view, cx| {
+            view.copied.flash(
+                Copied::Fence((1, 0)),
+                CODE_COPIED,
+                |view| &mut view.copied,
+                cx,
+            );
+            view.copy_prompt(0, "Show".into(), cx);
+            view.copy_prompt(4, "Again".into(), cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(!view.copied.is_shown(&Copied::Fence((1, 0))));
+            assert!(!view.copied.is_shown(&Copied::Prompt(0)));
+            assert!(view.copied.is_shown(&Copied::Prompt(4)));
         });
     }
 

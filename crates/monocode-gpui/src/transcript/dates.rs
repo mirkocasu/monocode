@@ -2,6 +2,7 @@
 //! Like a messaging app, a badge marks each new day; times stay on messages.
 use super::*;
 use chrono::{DateTime, Datelike, Local, NaiveDate};
+use monocode_core::time::local_day;
 use monocode_core::transcript::Role as RowRole;
 
 pub(super) fn full_stamp(at: u64) -> String {
@@ -11,8 +12,6 @@ pub(super) fn full_stamp(at: u64) -> String {
         .map(|date| date.with_timezone(&Local).format("%c").to_string())
         .unwrap_or_default()
 }
-
-use monocode_core::time::local_day;
 
 pub(crate) fn opens_stretch(at: Option<u64>, previous: Option<u64>) -> bool {
     let Some(at) = at.filter(|at| local_day(*at).is_some()) else {

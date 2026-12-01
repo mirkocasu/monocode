@@ -5,7 +5,6 @@ use crate::ui::icon;
 use gpui::{AnyElement, Context, Div, Role, div, prelude::*, px, rgb};
 use monocode_core::tool::{CommandStep, ToolAction, ToolCall, ToolState};
 
-/// Shell plumbing that says nothing about what a chained command was for.
 /// A step's file path as a button: it lights up on hover and opens the file
 /// without toggling the step it sits in.
 fn file_link<E: StatefulInteractiveElement + Styled>(element: E, path: String) -> E {
@@ -20,6 +19,7 @@ fn file_link<E: StatefulInteractiveElement + Styled>(element: E, path: String) -
         })
 }
 
+/// Shell plumbing that says nothing about what a chained command was for.
 fn is_noise(step: &CommandStep) -> bool {
     step.action == ToolAction::Run
         && matches!(

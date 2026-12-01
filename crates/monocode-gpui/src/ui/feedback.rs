@@ -8,6 +8,8 @@ use std::{collections::HashMap, hash::Hash, time::Duration};
 pub(crate) struct Feedback<K> {
     shown: HashMap<K, u64>,
     presses: u64,
+    /// A press ends whatever another key was showing.
+    single: bool,
 }
 
 impl<K> Default for Feedback<K> {
@@ -15,11 +17,20 @@ impl<K> Default for Feedback<K> {
         Self {
             shown: HashMap::new(),
             presses: 0,
+            single: false,
         }
     }
 }
 
 impl<K: Hash + Eq + Clone + 'static> Feedback<K> {
+    /// Feedback that shows on one key at a time.
+    pub(crate) fn single() -> Self {
+        Self {
+            single: true,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn is_shown(&self, key: &K) -> bool {
         self.shown.contains_key(key)
     }
@@ -53,6 +64,9 @@ impl<K: Hash + Eq + Clone + 'static> Feedback<K> {
     ) {
         self.presses += 1;
         let press = self.presses;
+        if self.single {
+            self.shown.clear();
+        }
         self.shown.insert(key, press);
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -149,6 +163,20 @@ mod tests {
             assert!(!this.copied.is_shown(&"a"));
             assert!(this.copied.is_shown(&"b"));
         });
+    }
+
+    #[gpui::test]
+    fn single_feedback_moves_to_the_key_pressed_last(cx: &mut TestAppContext) {
+        let buttons = setup(cx);
+        buttons.update(cx, |this, _| this.copied = Feedback::single());
+        buttons.update(cx, |this, cx| this.flash("a", cx));
+        buttons.update(cx, |this, cx| this.flash("b", cx));
+        buttons.read_with(cx, |this, _| {
+            assert!(!this.copied.is_shown(&"a"));
+            assert!(this.copied.is_shown(&"b"));
+        });
+        after(cx, 2.1);
+        buttons.read_with(cx, |this, _| assert!(!this.copied.is_shown(&"b")));
     }
 
     #[gpui::test]

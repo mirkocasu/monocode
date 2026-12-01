@@ -84,7 +84,7 @@ pub(crate) struct Inbox {
     summary_rows: std::cell::RefCell<ui::SummaryRows>,
     focus_comment: bool,
     selected: Option<String>,
-    /// The addresses whose copy button shows its tick.
+    /// The address whose copy button shows its tick.
     copied_link: Feedback<String>,
     details: Option<Details>,
     thread: Option<Thread>,
@@ -353,7 +353,7 @@ impl Inbox {
             summary_rows: Default::default(),
             focus_comment: false,
             selected: None,
-            copied_link: Feedback::default(),
+            copied_link: Feedback::single(),
             details: None,
             thread: None,
             document: None,
