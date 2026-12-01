@@ -431,13 +431,17 @@ pub(crate) fn syntax_color(kind: SyntaxKind) -> Hsla {
     };
     let color = TOKENS
         .with(|t| t.borrow().as_ref().map(|t| t.syntax[index]))
-        .unwrap_or_else(|| syntax_palette("default", false)[index]);
+        .unwrap_or_else(|| default_dark_syntax()[index]);
     rgb(color).into()
+}
+fn default_dark_syntax() -> &'static [u32; 11] {
+    static PALETTE: std::sync::OnceLock<[u32; 11]> = std::sync::OnceLock::new();
+    PALETTE.get_or_init(|| syntax_palette("default", false))
 }
 /// A kind's colour in the default dark palette, for surfaces that colour code
 /// away from the main thread and its theme, such as the phone's viewer.
 pub(crate) fn default_dark_syntax_rgb(kind: SyntaxKind) -> Option<u32> {
-    Some(syntax_palette("default", false)[kind.painted()?])
+    Some(default_dark_syntax()[kind.painted()?])
 }
 /// Every kind's colour in the theme on screen, to tell when painted lines
 /// that cached them have gone stale.

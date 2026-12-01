@@ -809,7 +809,6 @@ impl DiffView {
         true
     }
 
-    /// Highlights files on screen that have no tokens yet, one at a time.
     fn drop_lines_drawn_in_other_colours(&mut self) {
         let syntax_colors = crate::theme::syntax_colors();
         if syntax_colors != self.syntax_colors {
@@ -817,6 +816,7 @@ impl DiffView {
             self.lines.clear();
         }
     }
+    /// Highlights files on screen that have no tokens yet, one at a time.
     fn request_highlights(&mut self, visible: &[usize], cx: &mut Context<Self>) {
         if self.highlighting.is_some() {
             return;
