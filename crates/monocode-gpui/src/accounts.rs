@@ -164,7 +164,6 @@ struct Editor {
 struct SignIn {
     kind: Kind,
     profile: Profile,
-    action: AuthAction,
     surface: Surface,
     cancel: Arc<AtomicBool>,
     complete: bool,
@@ -634,13 +633,7 @@ impl Accounts {
             }
         } else {
             match book.add(kind, &label) {
-                Ok(account) => self.begin_auth(
-                    kind,
-                    &account.id.clone(),
-                    AuthAction::SignIn,
-                    Some(account),
-                    cx,
-                ),
+                Ok(account) => self.begin_auth(kind, &account.id.clone(), Some(account), cx),
                 Err(error) => {
                     self.error = Some(error);
                     cx.notify();
@@ -652,7 +645,6 @@ impl Accounts {
         &mut self,
         kind: Kind,
         id: &str,
-        action: AuthAction,
         adding: Option<Account>,
         cx: &mut Context<Self>,
     ) {
@@ -661,16 +653,15 @@ impl Accounts {
             .as_ref()
             .filter(|_| adding.is_some())
             .map_or(Surface::Settings, |editor| editor.surface);
-        self.start_auth(kind, id, action, adding, surface, cx);
+        self.start_auth(kind, id, adding, surface, cx);
     }
     pub(crate) fn begin_footer_auth(&mut self, kind: Kind, id: &str, cx: &mut Context<Self>) {
-        self.start_auth(kind, id, AuthAction::SignIn, None, Surface::Footer, cx);
+        self.start_auth(kind, id, None, Surface::Footer, cx);
     }
     fn start_auth(
         &mut self,
         kind: Kind,
         id: &str,
-        action: AuthAction,
         adding: Option<Account>,
         surface: Surface,
         cx: &mut Context<Self>,
@@ -698,13 +689,9 @@ impl Accounts {
         if self.signin.is_none() {
             self.dialog_presented = false;
         }
-        if action == AuthAction::SignOut {
-            cx.emit(AccountEvent::Removing(kind, id.into()));
-        }
         self.signin = Some(SignIn {
             kind,
             profile: profile.clone(),
-            action,
             surface,
             cancel: cancel.clone(),
             complete: false,
@@ -721,10 +708,7 @@ impl Accounts {
                 .update(cx, |input, _| input.set_read_only(true));
         }
         let work = cx.background_executor().spawn(async move {
-            if action == AuthAction::SignOut {
-                accounts::stop_processes(kind, &profile);
-            }
-            let result = accounts::authenticate(kind, &profile, action, cancel);
+            let result = accounts::authenticate(kind, &profile, AuthAction::SignIn, cancel);
             monocode_core::catalog::invalidate(kind, &profile);
             result
         });
@@ -856,7 +840,6 @@ impl Accounts {
         };
         if signin.complete
             || signin.error.is_some()
-            || signin.action != AuthAction::SignIn
             || signin.started.elapsed() < Duration::from_secs(2)
         {
             return;

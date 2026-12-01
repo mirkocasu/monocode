@@ -29,8 +29,8 @@ pub(crate) use visuals::placements;
 
 use crate::markdown_model::MarkdownParser;
 use crate::popover::{Anchor, AnchorSlot, Side, popover};
-use crate::response_actions::{self, Request as ResponseRequest};
 use crate::syntax::{HighlightRequest, HighlightedDocument};
+use crate::{conversation::ResponseRequest, response_actions};
 use crate::{
     markdown::{self, Fence, MarkdownRow, Part},
     reveal::{Disclosure, Motion, PacedText},

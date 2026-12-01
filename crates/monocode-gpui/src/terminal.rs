@@ -80,6 +80,10 @@ struct GridSize {
     columns: usize,
     lines: usize,
 }
+const INITIAL_SIZE: GridSize = GridSize {
+    columns: 80,
+    lines: 24,
+};
 impl Dimensions for GridSize {
     fn total_lines(&self) -> usize {
         self.lines
@@ -123,9 +127,15 @@ pub(crate) struct Terminal {
     pub foreground: Option<String>,
     pub exited: bool,
     size: GridSize,
+    /// The cell size the PTY was last told about.
+    cell: Size<gpui::Pixels>,
     geometry: Rc<Cell<Option<Geometry>>>,
     master_fd: i32,
     shell_pid: u32,
+    /// The PTY is still being started off the UI thread; what is written to
+    /// it meanwhile waits in `pending_input`.
+    starting: bool,
+    pending_input: Vec<u8>,
     selecting: bool,
     selection_pointer: Option<gpui::Point<gpui::Pixels>>,
     selection_scroll: Option<Task<()>>,
@@ -133,6 +143,9 @@ pub(crate) struct Terminal {
     url_regex: Option<RegexSearch>,
     /// The pointer over the grid, for underlining the link beneath it.
     hover: Option<gpui::Point<gpui::Pixels>>,
+    /// The link under `hover`, found when the pointer moves or the grid changes.
+    hover_link: Option<Link>,
+    hover_link_stale: bool,
     /// The link a plain click pressed; releasing on it opens it.
     pressed_link: Option<Link>,
     pub(crate) visible: bool,
@@ -146,16 +159,42 @@ impl Focusable for Terminal {
     }
 }
 
-struct Spawned {
-    term: Arc<FairMutex<Term<Listener>>>,
+/// What the PTY thread needs to reach the shell once it runs.
+struct Started {
     sender: Option<EventLoopSender>,
     master_fd: i32,
     shell_pid: u32,
-    events: async_channel::Receiver<TermEvent>,
 }
-/// Start the login shell on a PTY with TerminalView's environment. A failure
-/// is written into the grid, as TerminalView prints it.
-fn spawn(cwd: &str, size: GridSize, id: u64) -> Spawned {
+impl Drop for Started {
+    fn drop(&mut self) {
+        hang_up(self.sender.take(), self.shell_pid);
+    }
+}
+/// What a closing terminal does to its shell: stop the event loop and send
+/// the hangup the shell and its job expect.
+fn hang_up(sender: Option<EventLoopSender>, shell_pid: u32) {
+    if let Some(sender) = sender {
+        let _ = sender.send(Msg::Shutdown);
+    }
+    #[cfg(unix)]
+    if shell_pid > 1 {
+        let pid = shell_pid as i32;
+        unsafe {
+            libc::kill(pid, libc::SIGHUP);
+            libc::kill(-pid, libc::SIGHUP);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = shell_pid;
+}
+
+fn fresh_term(
+    size: GridSize,
+) -> (
+    Arc<FairMutex<Term<Listener>>>,
+    Listener,
+    async_channel::Receiver<TermEvent>,
+) {
     let (tx, rx) = async_channel::unbounded();
     let listener = Listener(tx);
     let config = Config {
@@ -167,6 +206,21 @@ fn spawn(cwd: &str, size: GridSize, id: u64) -> Spawned {
         ..Config::default()
     };
     let term = Arc::new(FairMutex::new(Term::new(config, &size, listener.clone())));
+    (term, listener, rx)
+}
+
+/// Start the login shell on a PTY with TerminalView's environment. A failure
+/// is written into the grid, as TerminalView prints it. Resolving the login
+/// shell's PATH and forking can block, so this runs off the UI thread; the
+/// theme's lightness is read by the caller because the tokens live there.
+fn start(
+    term: &Arc<FairMutex<Term<Listener>>>,
+    listener: Listener,
+    cwd: &str,
+    size: GridSize,
+    id: u64,
+    light: bool,
+) -> Started {
     let workdir = working_dir(cwd);
     let search_path = monocode_core::util::env::gui_search_path();
     let (program, args) = default_shell(&search_path);
@@ -174,7 +228,7 @@ fn spawn(cwd: &str, size: GridSize, id: u64) -> Spawned {
     for (key, value) in [
         ("TERM", "xterm-256color".to_owned()),
         ("COLORTERM", "truecolor".to_owned()),
-        ("COLORFGBG", "15;0".to_owned()),
+        ("COLORFGBG", color_fg_bg(light).to_owned()),
         ("TERM_PROGRAM", "MonoCode".to_owned()),
         ("PATH", search_path),
         ("PWD", workdir.to_string_lossy().into_owned()),
@@ -212,59 +266,46 @@ fn spawn(cwd: &str, size: GridSize, id: u64) -> Spawned {
                     Some(sender)
                 }
                 Err(error) => {
-                    write_note(&term, &format!("\x1b[31m{error}\x1b[0m"));
+                    write_note(term, &format!("\x1b[31m{error}\x1b[0m"));
                     None
                 }
             }
         }
         Err(error) => {
             write_note(
-                &term,
+                term,
                 &format!("\x1b[31mCould not start the shell ({program}): {error}\x1b[0m"),
             );
             None
         }
     };
-    Spawned {
-        term,
+    Started {
         sender,
         master_fd,
         shell_pid,
-        events: rx,
-    }
-}
-
-fn detached(size: GridSize) -> Spawned {
-    let (tx, rx) = async_channel::unbounded();
-    let term = Term::new(Config::default(), &size, Listener(tx));
-    Spawned {
-        term: Arc::new(FairMutex::new(term)),
-        sender: None,
-        master_fd: -1,
-        shell_pid: 0,
-        events: rx,
     }
 }
 
 impl Terminal {
     pub(crate) fn new(cwd: String, cx: &mut Context<Self>) -> Self {
-        let size = GridSize {
-            columns: 80,
-            lines: 24,
-        };
-        let Spawned {
-            term,
-            sender,
-            master_fd,
-            shell_pid,
-            events: rx,
-        } = if cfg!(test) {
-            // GPUI's deterministic test scheduler rejects wakeups from the
-            // PTY thread; UI tests run the dock without a shell behind it.
-            detached(size)
-        } else {
-            spawn(&cwd, size, cx.entity_id().as_u64())
-        };
+        let size = INITIAL_SIZE;
+        let (term, listener, rx) = fresh_term(size);
+        let id = cx.entity_id().as_u64();
+        // GPUI's deterministic test scheduler rejects wakeups from the
+        // PTY thread; UI tests run the dock without a shell behind it.
+        let starting = !cfg!(test);
+        if starting {
+            let (term, light) = (term.clone(), is_light());
+            let cwd = cwd.clone();
+            let started = cx
+                .background_executor()
+                .spawn(async move { start(&term, listener, &cwd, size, id, light) });
+            cx.spawn(async move |this, cx| {
+                let started = started.await;
+                let _ = this.update(cx, |this, cx| this.attach(started, cx));
+            })
+            .detach();
+        }
         let events = cx.spawn(async move |this, cx| {
             while let Ok(event) = rx.recv().await {
                 // Output arrives in bursts; one repaint covers the burst.
@@ -311,22 +352,27 @@ impl Terminal {
         Self {
             context_menu: None,
             term,
-            sender,
+            sender: None,
             focus: cx.focus_handle(),
             title: default_title(&cwd),
             cwd,
             foreground: None,
             exited: false,
             size,
+            cell: gpui::size(px(8.), px(16.)),
             geometry: Rc::default(),
-            master_fd,
-            shell_pid,
+            master_fd: -1,
+            shell_pid: 0,
+            starting,
+            pending_input: Vec::new(),
             selecting: false,
             selection_pointer: None,
             selection_scroll: None,
             scroll_remainder: 0.,
             url_regex: RegexSearch::new(URL_PATTERN).ok(),
             hover: None,
+            hover_link: None,
+            hover_link_stale: false,
             pressed_link: None,
             visible: true,
             _events: events,
@@ -337,6 +383,7 @@ impl Terminal {
     fn on_event(&mut self, event: TermEvent, cx: &mut Context<Self>) {
         match event {
             TermEvent::Wakeup | TermEvent::MouseCursorDirty | TermEvent::CursorBlinkingChange => {
+                self.hover_link_stale = true;
                 cx.notify()
             }
             TermEvent::PtyWrite(text) => self.write(text.into_bytes()),
@@ -406,8 +453,12 @@ impl Terminal {
         }
         self.set_foreground(None, cx);
     }
-    fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
-        if let Some(sender) = &self.sender {
+    /// Until the shell is attached, what would reach it waits, including
+    /// the replies the grid gives to the shell's first queries.
+    fn write(&mut self, bytes: impl Into<Cow<'static, [u8]>>) {
+        if self.starting {
+            self.pending_input.extend_from_slice(&bytes.into());
+        } else if let Some(sender) = &self.sender {
             let _ = sender.send(Msg::Input(bytes.into()));
         }
     }
@@ -419,7 +470,24 @@ impl Terminal {
             term.scroll_display(Scroll::Bottom);
             term.selection = None;
         }
+        self.hover_link_stale = true;
         self.write(bytes);
+        cx.notify();
+    }
+    /// The shell is up: it learns the grid size the view settled on while it
+    /// started, then receives whatever was typed meanwhile.
+    fn attach(&mut self, mut started: Started, cx: &mut Context<Self>) {
+        self.starting = false;
+        self.sender = started.sender.take();
+        self.master_fd = started.master_fd;
+        self.shell_pid = std::mem::take(&mut started.shell_pid);
+        if self.size != INITIAL_SIZE {
+            self.send_size();
+        }
+        if !self.pending_input.is_empty() {
+            let bytes = std::mem::take(&mut self.pending_input);
+            self.write(bytes);
+        }
         cx.notify();
     }
     /// Types `command` at the prompt and runs it. The footer names it at
@@ -439,13 +507,18 @@ impl Terminal {
             return;
         }
         self.size = next;
+        self.cell = cell;
+        self.hover_link_stale = true;
         self.term.lock().resize(next);
+        self.send_size();
+    }
+    fn send_size(&self) {
         if let Some(sender) = &self.sender {
             let _ = sender.send(Msg::Resize(WindowSize {
-                num_lines: lines as u16,
-                num_cols: columns as u16,
-                cell_width: cell.width.as_f32() as u16,
-                cell_height: cell.height.as_f32() as u16,
+                num_lines: self.size.lines as u16,
+                num_cols: self.size.columns as u16,
+                cell_width: self.cell.width.as_f32() as u16,
+                cell_height: self.cell.height.as_f32() as u16,
             }));
         }
     }
@@ -541,6 +614,17 @@ impl Terminal {
             GridPoint::new(y as usize, Column(x as usize)),
         );
         link_at(&term, self.url_regex.as_mut()?, at)
+    }
+    /// Only the link underline depends on the pointer, so the view repaints
+    /// when the link under it changes, not on every move.
+    fn hover_to(&mut self, position: Option<gpui::Point<gpui::Pixels>>, cx: &mut Context<Self>) {
+        self.hover = position;
+        let link = position.and_then(|position| self.link_at(position));
+        self.hover_link_stale = false;
+        if link != self.hover_link {
+            self.hover_link = link;
+            cx.notify();
+        }
     }
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
@@ -642,6 +726,7 @@ impl Terminal {
             term.grid().display_offset() != before
         };
         if changed {
+            self.hover_link_stale = true;
             if let Some((at, side)) = self.grid_point(position)
                 && let Some(selection) = self.term.lock().selection.as_mut()
             {
@@ -695,24 +780,17 @@ impl Terminal {
             self.write(key.repeat(lines.unsigned_abs() as usize));
         } else {
             self.term.lock().scroll_display(Scroll::Delta(lines));
+            self.hover_link_stale = true;
             cx.notify();
         }
     }
 }
 impl Drop for Terminal {
     fn drop(&mut self) {
-        if let Some(sender) = self.sender.take() {
-            let _ = sender.send(Msg::Shutdown);
-        }
-        // The hangup a closing shell expects, for it and its job.
-        #[cfg(unix)]
-        if self.shell_pid > 1 && !self.exited {
-            let pid = self.shell_pid as i32;
-            unsafe {
-                libc::kill(pid, libc::SIGHUP);
-                libc::kill(-pid, libc::SIGHUP);
-            }
-        }
+        hang_up(
+            self.sender.take(),
+            if self.exited { 0 } else { self.shell_pid },
+        );
     }
 }
 
@@ -726,14 +804,11 @@ impl Render for Terminal {
             .size_full()
             .cursor(gpui::CursorStyle::IBeam)
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                if this.hover != Some(event.position) {
-                    this.hover = Some(event.position);
-                    cx.notify();
-                }
+                this.hover_to(Some(event.position), cx)
             }))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if !hovered && this.hover.take().is_some() {
-                    cx.notify();
+                if !hovered {
+                    this.hover_to(None, cx)
                 }
             }))
             .on_key_down(cx.listener(|this, event, _, cx| this.key_down(event, cx)))
@@ -844,8 +919,11 @@ impl Element for Grid {
         let (term, link) = self.terminal.update(cx, |t, _| {
             t.resize(columns, lines, cell);
             t.geometry.set(Some(Geometry { origin, cell }));
-            let link = t.hover.and_then(|position| t.link_at(position));
-            (t.term.clone(), link)
+            if t.hover_link_stale {
+                t.hover_link_stale = false;
+                t.hover_link = t.hover.and_then(|position| t.link_at(position));
+            }
+            (t.term.clone(), t.hover_link.clone())
         });
 
         let term = term.lock();
@@ -871,7 +949,7 @@ impl Element for Grid {
                 other => Some(color(other, colors, false)),
             };
             if cell.flags.contains(Flags::INVERSE) {
-                let back = bg.unwrap_or(rgb(CHAT).into());
+                let back = bg.unwrap_or_else(surface);
                 bg = Some(fg);
                 fg = back;
             }
@@ -1150,17 +1228,58 @@ fn write_note(term: &Arc<FairMutex<Term<Listener>>>, text: &str) {
 }
 
 /// TerminalView's ANSI_DARK palette.
-const ANSI: [u32; 16] = [
+const ANSI_DARK: [u32; 16] = [
     0x1d2428, 0xf87171, 0x4ade80, 0xfbbf24, 0x60a5fa, 0xc084fc, 0x22d3ee, 0xe8eef2, 0x64748b,
     0xfca5a5, 0x86efac, 0xfde68a, 0x93c5fd, 0xd8b4fe, 0x67e8f9, 0xf8fafc,
 ];
-/// oscColors(): what a CLI asking for colours is told.
-const OSC_FOREGROUND: u32 = TEXT;
-const OSC_BACKGROUND: u32 = 0x171717;
+/// The same hues darkened to stay readable on the light theme's pale surface,
+/// where white and bright white must be ink-like greys.
+const ANSI_LIGHT: [u32; 16] = [
+    0x1d2428, 0xdc2626, 0x16a34a, 0xb45309, 0x2563eb, 0x9333ea, 0x0e7490, 0x6b7280, 0x475569,
+    0xb91c1c, 0x15803d, 0x92400e, 0x1d4ed8, 0x7e22ce, 0x155e75, 0x1f2937,
+];
+fn ansi(light: bool) -> &'static [u32; 16] {
+    if light { &ANSI_LIGHT } else { &ANSI_DARK }
+}
+fn rgb_value(color: Hsla) -> u32 {
+    let color = color.to_rgb();
+    let channel = |value: f32| (value.clamp(0., 1.) * 255.).round() as u32;
+    (channel(color.r) << 16) | (channel(color.g) << 8) | channel(color.b)
+}
+/// What a CLI asking for colours (OSC 10/11) is told, from the theme: the
+/// dark values are oscColors() and the light ones are the theme's own ink and
+/// opaque surface.
+fn osc_foreground() -> u32 {
+    if is_light() {
+        rgb_value(content(1.))
+    } else {
+        TEXT
+    }
+}
+fn osc_background() -> u32 {
+    if is_light() {
+        rgb_value(background_base())
+    } else {
+        0x171717
+    }
+}
+/// The surface colour a cell shows where it has no background of its own.
+fn surface() -> Hsla {
+    if is_light() {
+        background_base()
+    } else {
+        rgb(CHAT).into()
+    }
+}
 
-fn indexed_rgb(index: u8) -> u32 {
+/// xterm's hint for CLIs that read the background from the environment.
+fn color_fg_bg(light: bool) -> &'static str {
+    if light { "0;15" } else { "15;0" }
+}
+
+fn indexed_rgb(index: u8, light: bool) -> u32 {
     match index {
-        0..=15 => ANSI[index as usize],
+        0..=15 => ansi(light)[index as usize],
         16..=231 => {
             let i = index - 16;
             let level = |v: u8| if v == 0 { 0 } else { 55 + v as u32 * 40 };
@@ -1188,14 +1307,14 @@ fn color_rgb(index: usize, colors: &Colors) -> Rgb {
         return rgb;
     }
     to_rgb(match index {
-        0..=255 => indexed_rgb(index as u8),
-        256 => OSC_FOREGROUND,
-        257 => OSC_BACKGROUND,
+        0..=255 => indexed_rgb(index as u8, is_light()),
+        257 => osc_background(),
         258 => ACCENT,
-        _ => OSC_FOREGROUND,
+        _ => osc_foreground(),
     })
 }
 fn color(value: AnsiColor, colors: &Colors, foreground: bool) -> Hsla {
+    let palette = ansi(is_light());
     let dim = |c: u32| {
         let mut h: Hsla = rgb(c).into();
         h.a *= 0.66;
@@ -1203,8 +1322,10 @@ fn color(value: AnsiColor, colors: &Colors, foreground: bool) -> Hsla {
     };
     match value {
         AnsiColor::Spec(spec) => rgb(hex(spec)).into(),
-        AnsiColor::Indexed(index) => colors[index as usize]
-            .map_or_else(|| rgb(indexed_rgb(index)).into(), |c| rgb(hex(c)).into()),
+        AnsiColor::Indexed(index) => colors[index as usize].map_or_else(
+            || rgb(indexed_rgb(index, is_light())).into(),
+            |c| rgb(hex(c)).into(),
+        ),
         AnsiColor::Named(name) => {
             if let Some(c) = colors[name] {
                 return rgb(hex(c)).into();
@@ -1214,21 +1335,21 @@ fn color(value: AnsiColor, colors: &Colors, foreground: bool) -> Hsla {
                 NamedColor::DimForeground => content(0.66),
                 NamedColor::Background => {
                     if foreground {
-                        rgb(CHAT).into()
+                        surface()
                     } else {
                         gpui::transparent_black()
                     }
                 }
                 NamedColor::Cursor => accent_color(),
-                NamedColor::DimBlack => dim(ANSI[0]),
-                NamedColor::DimRed => dim(ANSI[1]),
-                NamedColor::DimGreen => dim(ANSI[2]),
-                NamedColor::DimYellow => dim(ANSI[3]),
-                NamedColor::DimBlue => dim(ANSI[4]),
-                NamedColor::DimMagenta => dim(ANSI[5]),
-                NamedColor::DimCyan => dim(ANSI[6]),
-                NamedColor::DimWhite => dim(ANSI[7]),
-                other => rgb(ANSI[(other as usize).min(15)]).into(),
+                NamedColor::DimBlack => dim(palette[0]),
+                NamedColor::DimRed => dim(palette[1]),
+                NamedColor::DimGreen => dim(palette[2]),
+                NamedColor::DimYellow => dim(palette[3]),
+                NamedColor::DimBlue => dim(palette[4]),
+                NamedColor::DimMagenta => dim(palette[5]),
+                NamedColor::DimCyan => dim(palette[6]),
+                NamedColor::DimWhite => dim(palette[7]),
+                other => rgb(palette[(other as usize).min(15)]).into(),
             }
         }
     }
@@ -1650,14 +1771,108 @@ mod tests {
 
     #[test]
     fn colours_follow_the_dark_palette_and_xterm_cube() {
-        assert_eq!(indexed_rgb(1), 0xf87171);
-        assert_eq!(indexed_rgb(16), 0x000000);
-        assert_eq!(indexed_rgb(196), 0xff0000);
-        assert_eq!(indexed_rgb(232), 0x080808);
-        assert_eq!(indexed_rgb(255), 0xeeeeee);
+        assert_eq!(indexed_rgb(1, false), 0xf87171);
+        assert_eq!(indexed_rgb(16, false), 0x000000);
+        assert_eq!(indexed_rgb(196, false), 0xff0000);
+        assert_eq!(indexed_rgb(232, false), 0x080808);
+        assert_eq!(indexed_rgb(255, false), 0xeeeeee);
         let colors = Colors::default();
-        assert_eq!(hex(color_rgb(257, &colors)), OSC_BACKGROUND);
+        assert_eq!(hex(color_rgb(257, &colors)), 0x171717);
+        assert_eq!(hex(color_rgb(256, &colors)), TEXT);
         assert_eq!(hex(color_rgb(258, &colors)), ACCENT);
+        assert_eq!(color_fg_bg(false), "15;0");
+    }
+
+    #[test]
+    fn light_theme_palette_replies_and_inverse_fallback_follow_the_theme() {
+        let light = crate::settings::Preferences {
+            theme: "light".into(),
+            ..Default::default()
+        };
+        crate::theme::configure(&light, false);
+        let colors = Colors::default();
+        let background = hex(color_rgb(257, &colors));
+        let foreground = hex(color_rgb(256, &colors));
+        let luminance = |value: u32| {
+            let channel = |shift: u32| ((value >> shift) & 0xff) as f32 / 255.;
+            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+        };
+        assert!(luminance(background) > 0.8, "{background:06x}");
+        assert!(luminance(foreground) < 0.4, "{foreground:06x}");
+        assert_eq!(background, rgb_value(background_base()));
+        assert_eq!(color_fg_bg(true), "0;15");
+        for index in [7, 15] {
+            assert!(
+                luminance(hex(color_rgb(index, &colors))) < 0.5,
+                "ANSI {index} must stay readable on the light surface"
+            );
+        }
+        assert_ne!(indexed_rgb(7, true), indexed_rgb(7, false));
+        let inverse_fallback = surface();
+        assert!(inverse_fallback.l > 0.8, "{inverse_fallback:?}");
+        crate::theme::configure(&crate::settings::Preferences::default(), false);
+        assert!(surface().l < 0.2);
+    }
+
+    #[gpui::test]
+    fn hovering_repaints_only_when_the_link_underneath_changes(cx: &mut gpui::TestAppContext) {
+        let view = cx.new(|cx| Terminal::new("/tmp".into(), cx));
+        let repaints = Rc::new(Cell::new(0));
+        let seen = repaints.clone();
+        let _watch = cx.update(|cx| cx.observe(&view, move |_, _| seen.set(seen.get() + 1)));
+        view.update(cx, |terminal, _| {
+            let cell = size(px(8.), px(16.));
+            terminal.resize(30, 4, cell);
+            terminal.geometry.set(Some(Geometry {
+                origin: point(px(0.), px(0.)),
+                cell,
+            }));
+            write_note(&terminal.term, "plain words https://example.com/a tail");
+        });
+        let hover = |column: Option<usize>, cx: &mut gpui::TestAppContext| {
+            let position = column.map(|column| point(px(column as f32 * 8. + 1.), px(1.)));
+            view.update(cx, |terminal, cx| terminal.hover_to(position, cx));
+            cx.run_until_parked();
+            repaints.get()
+        };
+        assert_eq!(hover(Some(1), cx), 0);
+        assert_eq!(hover(Some(3), cx), 0);
+        assert_eq!(hover(Some(9), cx), 0, "plain text has no underline to move");
+        assert_eq!(hover(Some(15), cx), 1, "entering the link underlines it");
+        assert_eq!(hover(Some(20), cx), 1);
+        assert_eq!(hover(Some(25), cx), 1, "moving along the same link is free");
+        view.read_with(cx, |terminal, _| {
+            assert_eq!(
+                terminal.hover_link.as_ref().map(|link| link.uri.as_str()),
+                Some("https://example.com/a")
+            );
+        });
+        assert_eq!(hover(Some(1), cx), 2, "leaving the link clears it");
+        assert_eq!(hover(None, cx), 2);
+    }
+
+    #[gpui::test]
+    fn input_typed_while_the_shell_starts_is_kept_for_it(cx: &mut gpui::TestAppContext) {
+        let view = cx.new(|cx| Terminal::new("/tmp".into(), cx));
+        view.update(cx, |terminal, cx| {
+            terminal.starting = true;
+            terminal.run("ls -la", cx);
+            terminal.input(b"x".to_vec(), cx);
+            // The shell's first device-attributes query is answered by the
+            // grid before the UI has attached the PTY.
+            terminal.on_event(TermEvent::PtyWrite("\x1b[?6c".into()), cx);
+            assert_eq!(terminal.pending_input, b"ls -la\rx\x1b[?6c");
+            terminal.attach(
+                Started {
+                    sender: None,
+                    master_fd: -1,
+                    shell_pid: 0,
+                },
+                cx,
+            );
+            assert!(!terminal.starting);
+            assert!(terminal.pending_input.is_empty());
+        });
     }
 
     #[test]
@@ -1667,12 +1882,14 @@ mod tests {
             columns: 60,
             lines: 10,
         };
-        let spawned = spawn(&dir, size, 1);
-        let sender = spawned.sender.expect("the shell started");
-        assert!(spawned.shell_pid > 1);
+        let (term, listener, events) = fresh_term(size);
+        let mut started = start(&term, listener, &dir, size, 1, false);
+        let sender = started.sender.take().expect("the shell started");
+        let (master_fd, shell_pid) = (started.master_fd, std::mem::take(&mut started.shell_pid));
+        assert!(shell_pid > 1);
         let _ = sender.send(Msg::Input(Cow::Borrowed(b"printf 'mono%scode\\n' -\r")));
         let screen = || {
-            let term = spawned.term.lock();
+            let term = term.lock();
             let grid = term.grid();
             (0..grid.screen_lines())
                 .map(|line| {
@@ -1692,14 +1909,14 @@ mod tests {
             }
         }
         assert!(seen, "{}", screen());
-        assert_eq!(spawned.term.lock().columns(), 60);
+        assert_eq!(term.lock().columns(), 60);
         // The shell owns the foreground while it waits at a prompt.
-        assert_eq!(foreground_label(spawned.master_fd, spawned.shell_pid), None);
+        assert_eq!(foreground_label(master_fd, shell_pid), None);
         let _ = sender.send(Msg::Input(Cow::Borrowed(b"exit\r")));
         let mut exited = false;
         for _ in 0..250 {
             std::thread::sleep(Duration::from_millis(20));
-            if let Ok(TermEvent::ChildExit(_)) = spawned.events.try_recv() {
+            if let Ok(TermEvent::ChildExit(_)) = events.try_recv() {
                 exited = true;
                 break;
             }

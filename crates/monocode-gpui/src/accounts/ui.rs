@@ -99,7 +99,7 @@ impl Accounts {
                         d.child(crate::pulse::looping(
                             "footer-account-spinner",
                             std::time::Duration::from_secs(1),
-                            crate::pulse::Rate::Smooth,
+                            crate::pulse::Rate::Half,
                             move |delta| {
                                 icon("refresh-cw", 14.).with_transformation(
                                     gpui::Transformation::rotate(gpui::percentage(delta)),
@@ -198,7 +198,7 @@ impl Accounts {
                             d.child(crate::pulse::looping(
                                 "account-editor-spinner",
                                 std::time::Duration::from_secs(1),
-                                crate::pulse::Rate::Smooth,
+                                crate::pulse::Rate::Half,
                                 move |delta| {
                                     icon("refresh-cw", 12.).with_transformation(
                                         gpui::Transformation::rotate(gpui::percentage(delta)),
@@ -950,17 +950,8 @@ impl Render for Accounts {
         let kind = signin.kind;
         let complete = signin.complete;
         let failed = signin.error.is_some();
-        let action = signin.action;
         let title = if complete {
-            format!(
-                "Signed {} {}",
-                if action == AuthAction::SignIn {
-                    "in to"
-                } else {
-                    "out of"
-                },
-                kind.label()
-            )
+            format!("Signed in to {}", kind.label())
         } else if failed {
             "Authentication required".into()
         } else {
@@ -1071,7 +1062,7 @@ impl Render for Accounts {
                                 if complete {
                                     this.close_auth(window, cx);
                                 } else if failed {
-                                    this.begin_auth(kind, &retry_id, action, adding.clone(), cx);
+                                    this.begin_auth(kind, &retry_id, adding.clone(), cx);
                                 }
                             },
                         )),

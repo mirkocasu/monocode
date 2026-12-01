@@ -1,4 +1,5 @@
 //! Shared app updater: one check/install across windows; no I/O on the UI thread.
+use super::app_update as installed;
 use crate::{
     runtime::{Database, locked},
     theme::*,
@@ -185,7 +186,7 @@ impl Updater {
         })
         .detach();
     }
-    fn install(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn install(&mut self, cx: &mut Context<Self>) {
         if self.busy() {
             return;
         }
@@ -205,8 +206,12 @@ impl Updater {
                 let mut last_bytes = 0;
                 let mut last_percent = None;
                 let download = update.download(|n, total| {
-                    let percent = total.filter(|n| *n > 0).map(|total| n.saturating_mul(100) / total);
-                    if (percent.is_some() && percent != last_percent) || (percent.is_none() && n - last_bytes >= 1024 * 1024) {
+                    let percent = total
+                        .filter(|n| *n > 0)
+                        .map(|total| n.saturating_mul(100) / total);
+                    if (percent.is_some() && percent != last_percent)
+                        || (percent.is_none() && n - last_bytes >= 1024 * 1024)
+                    {
                         let _ = tx.try_send(Progress::Download(n, total));
                         last_percent = percent;
                         last_bytes = n;
@@ -214,20 +219,19 @@ impl Updater {
                 })?;
                 {
                     let mut gate = gate.lock().unwrap_or_else(|e| e.into_inner());
-                    if gate.quitting { return Err("The app is closing; the update was not installed".into()); }
+                    if gate.quitting {
+                        return Err("The app is closing; the update was not installed".into());
+                    }
                     gate.installing = true;
                 }
                 let _ = tx.send_blocking(Progress::Installing);
-                locked(&store)?.save_setting(
-                    app_update::INSTALLED_UPDATE_KEY,
-                    &serde_json::json!({"version": update.version.to_string()}).to_string(),
-                )?;
-                locked(&store)?.save_setting(app_update::RELEASE_NOTES_KEY, &serde_json::json!({"version": update.version.to_string(), "body": update.notes}).to_string())?;
+                let guard = locked(&store)?;
+                installed::record_install(&guard, &update.version.to_string(), &update.notes)?;
+                drop(guard);
                 update.install(download, &installation)
             })();
             if result.is_err() {
-                let _ = locked(&store)
-                    .and_then(|store| store.save_setting(app_update::INSTALLED_UPDATE_KEY, ""));
+                let _ = locked(&store).and_then(|store| installed::clear_install_marker(&store));
             }
             gate.lock().unwrap_or_else(|e| e.into_inner()).installing = false;
             result
@@ -258,7 +262,8 @@ impl Updater {
                         this.phase = Phase::Available;
                         this.message = Some(error.clone());
                         cx.emit(Event::Error(format!(
-                            "The update was installed. Reopen Monocode Native to finish: {error}"
+                            "The update was installed. Reopen {} to finish: {error}",
+                            crate::app_menu::APP_NAME
                         )));
                         this.changed(cx);
                     } else {
@@ -288,28 +293,23 @@ pub(crate) enum Action {
     Install(String),
     Busy(String),
 }
-pub(crate) fn action(entity: &Entity<Updater>, cx: &App) -> Action {
-    let state = entity.read(cx);
-    match state.phase {
-        Phase::Available => Action::Install(state.pending_version()),
-        Phase::Checking => Action::Busy("Checking…".into()),
-        Phase::Downloading | Phase::Installing => Action::Busy(state.progress_label()),
-        Phase::Disabled | Phase::Idle | Phase::Current => Action::Check,
-    }
-}
-/// A line for Settings' About description: the last check's outcome, if any.
-pub(crate) fn status(entity: &Entity<Updater>, cx: &App) -> Option<String> {
-    let state = entity.read(cx);
-    match state.phase {
-        Phase::Current => Some("You’re on the latest version.".into()),
-        Phase::Checking => None,
-        _ => state.message.clone(),
-    }
-}
-pub(crate) fn install(entity: &Entity<Updater>, cx: &mut App) {
-    entity.update(cx, |updater, cx| updater.install(cx));
-}
 impl Updater {
+    pub(crate) fn action(&self) -> Action {
+        match self.phase {
+            Phase::Available => Action::Install(self.pending_version()),
+            Phase::Checking => Action::Busy("Checking…".into()),
+            Phase::Downloading | Phase::Installing => Action::Busy(self.progress_label()),
+            Phase::Disabled | Phase::Idle | Phase::Current => Action::Check,
+        }
+    }
+    /// A line for Settings' About description: the last check's outcome, if any.
+    pub(crate) fn status(&self) -> Option<String> {
+        match self.phase {
+            Phase::Current => Some("You’re on the latest version.".into()),
+            Phase::Checking => None,
+            _ => self.message.clone(),
+        }
+    }
     fn pending_version(&self) -> String {
         self.pending
             .as_ref()
@@ -341,7 +341,7 @@ pub(crate) fn row(entity: Entity<Updater>, cx: &App) -> gpui::AnyElement {
         crate::pulse::looping(
             "native-update-spin",
             Duration::from_secs(1),
-            crate::pulse::Rate::Smooth,
+            crate::pulse::Rate::Half,
             |turn| {
                 icon("loader", 16.)
                     .text_color(content(0.7))
@@ -404,7 +404,10 @@ pub(crate) fn row(entity: Entity<Updater>, cx: &App) -> gpui::AnyElement {
         );
     if available {
         button = button
-            .aria_label("Install the available Monocode Native update")
+            .aria_label(format!(
+                "Install the available {} update",
+                crate::app_menu::APP_NAME
+            ))
             .cursor_pointer()
             .hover(|s| s.bg(accent_color().opacity(0.2)))
             .on_click(move |_, _, cx| action.update(cx, |updater, cx| updater.install(cx)));
@@ -458,5 +461,37 @@ mod tests {
             view.phase = Phase::Current;
             assert!(!view.actionable());
         });
+    }
+
+    #[gpui::test]
+    fn the_install_spinner_turns_at_half_pace(cx: &mut TestAppContext) {
+        use std::{cell::Cell, rc::Rc};
+        struct Host {
+            updater: Entity<Updater>,
+            renders: Rc<Cell<usize>>,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                row(self.updater.clone(), cx)
+            }
+        }
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let store = Arc::new(Mutex::new(
+            monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        ));
+        let updater = cx.update(|cx| shared(store, cx));
+        updater.update(cx, |updater, _| updater.phase = Phase::Downloading);
+        let renders = Rc::new(Cell::new(0));
+        let (_host, cx) = cx.add_window_view(|_, _| Host {
+            updater,
+            renders: renders.clone(),
+        });
+        cx.run_until_parked();
+        let start = renders.get();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(33 * 4));
+        cx.run_until_parked();
+        assert_eq!(renders.get() - start, 2, "a wait of minutes ticks at 15fps");
     }
 }

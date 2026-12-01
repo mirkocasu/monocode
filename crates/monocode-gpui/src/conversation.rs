@@ -19,6 +19,7 @@ mod readiness;
 mod remote;
 pub(crate) mod remote_plans;
 mod response_menu;
+pub(crate) use response_menu::{Request as ResponseRequest, Transfer};
 #[cfg(test)]
 mod submission_tests;
 mod title;
@@ -34,7 +35,6 @@ use crate::{
         Align, Anchor, AnchorSlot, Flyout, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, Side,
         menu_popover, popover,
     },
-    response_actions::{Request as ResponseRequest, Transfer},
     runtime::{Database, locked, run_turn},
     theme::*,
     transcript::TranscriptView,

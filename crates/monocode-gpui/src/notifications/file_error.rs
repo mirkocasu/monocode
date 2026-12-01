@@ -2,15 +2,15 @@
 use crate::theme::*;
 use gpui::{Context, EventEmitter, Render, Window, div, prelude::*};
 
-pub(crate) enum FileActionErrorEvent {
+pub(crate) enum FileErrorNoticeEvent {
     Dismiss,
 }
 #[derive(Default)]
-pub(crate) struct FileActionError {
+pub(crate) struct FileErrorNotice {
     message: Option<String>,
 }
-impl EventEmitter<FileActionErrorEvent> for FileActionError {}
-impl FileActionError {
+impl EventEmitter<FileErrorNoticeEvent> for FileErrorNotice {}
+impl FileErrorNotice {
     pub(crate) fn new() -> Self {
         Self::default()
     }
@@ -24,7 +24,7 @@ impl FileActionError {
         self.message.is_some()
     }
 }
-impl Render for FileActionError {
+impl Render for FileErrorNotice {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(message) = &self.message else {
             return div().into_any_element();
@@ -38,7 +38,7 @@ impl Render for FileActionError {
                 "close",
             )
             .debug_selector(|| "dismiss-file-action-error".into())
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(FileActionErrorEvent::Dismiss))),
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(FileErrorNoticeEvent::Dismiss))),
         )
         .into_any_element()
     }

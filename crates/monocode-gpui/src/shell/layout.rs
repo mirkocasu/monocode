@@ -568,7 +568,7 @@ impl Shell {
         let current = self
             .right_panel
             .as_ref()
-            .map_or(self.workspace.right_panel_tab, |p| p.read(cx).tab());
+            .map_or(self.workspace.right_panel_tab, |p| p.read(cx).tab(cx));
         // How far the open tab's label has unfolded, and the old one folded.
         let progress = self
             .corner_reveal
@@ -638,7 +638,7 @@ impl Shell {
                                         let Some(panel) = this.right_panel.clone() else {
                                             return;
                                         };
-                                        let closing = panel.read(cx).tab();
+                                        let closing = panel.read(cx).tab(cx);
                                         if closing == tab {
                                             return;
                                         }
@@ -1000,7 +1000,7 @@ mod tests {
                     window
                         .update(visual, |shell, _, cx| {
                             assert_eq!(
-                                shell.right_panel.as_ref().unwrap().read(cx).tab(),
+                                shell.right_panel.as_ref().unwrap().read(cx).tab(cx),
                                 RightTab::Files
                             )
                         })

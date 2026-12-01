@@ -18,7 +18,7 @@ use monocode_core::{
     transcript::{Interjection, Role as RowRole, Row, decode_tool, message_end},
 };
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 const MAX_STEPS: usize = 40;
 const MAX_MESSAGES: usize = 200;
@@ -37,19 +37,19 @@ pub(crate) struct Source<'a> {
     pub waiting: Option<&'a str>,
     /// The Mono's display name, for a Mono conversation (inline work).
     pub mono: Option<&'a str>,
-    /// Approvals and questions the live chat waits on. Rows never record
-    /// them, so they come from the conversation and end the latest turn.
+    /// Approvals the live chat waits on. Rows never record them, so they
+    /// come from the conversation and end the latest turn.
     pub pending: &'a [Pending],
     /// The sessions a Mono started, as the phone's cards show them, by
     /// session: where each runs and how it stands. Only these get cards.
     pub launches: &'a HashMap<i64, Value>,
 }
 
-/// An approval or question waiting on the desktop.
+/// An approval waiting on the desktop. The phone shows a waiting question as
+/// a card of its own, so questions never come here.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Pending {
     pub id: String,
-    pub question: bool,
     pub label: String,
 }
 
@@ -169,15 +169,10 @@ pub(crate) fn build(source: &Source, range: std::ops::Range<usize>) -> Vec<Value
                 && let Some(items) = turn["items"].as_array_mut()
             {
                 items.extend(source.pending.iter().map(|pending| {
-                    let what = if pending.question {
-                        "Question waiting on desktop"
-                    } else {
-                        "Waiting for approval on desktop"
-                    };
                     json!({
                         "type": "notice",
                         "id": format!("input:{}", pending.id),
-                        "text": format!("{what}: {}", pending.label),
+                        "text": format!("Waiting for approval on desktop: {}", pending.label),
                     })
                 }));
             }
@@ -345,28 +340,56 @@ fn notice(rows: &[Row], at: usize, end: usize) -> Option<Value> {
     }
 }
 
+/// How many visuals' first renders the phone's transcript keeps.
+const VISUAL_TREES: usize = 64;
+
+/// Recently used renders by source hash; the least recently used goes first.
+struct TreeCache {
+    order: VecDeque<u64>,
+    trees: HashMap<u64, Option<Value>>,
+}
+impl TreeCache {
+    fn get(&mut self, key: u64) -> Option<Option<Value>> {
+        let tree = self.trees.get(&key)?.clone();
+        self.order.retain(|k| *k != key);
+        self.order.push_back(key);
+        Some(tree)
+    }
+    fn insert(&mut self, key: u64, tree: Option<Value>) {
+        self.order.retain(|k| *k != key);
+        self.order.push_back(key);
+        self.trees.insert(key, tree);
+        while self.order.len() > VISUAL_TREES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.trees.remove(&oldest);
+            }
+        }
+    }
+}
+
 /// A visual's first render, kept by its source: the phone's transcript is
 /// rebuilt on every push while a turn streams, and a render runs script.
 fn visual_tree(source: &str) -> Option<Value> {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     use std::sync::{LazyLock, Mutex};
-    static RENDERED: LazyLock<Mutex<HashMap<u64, Option<Value>>>> = LazyLock::new(Default::default);
+    static RENDERED: LazyLock<Mutex<TreeCache>> = LazyLock::new(|| {
+        Mutex::new(TreeCache {
+            order: VecDeque::new(),
+            trees: HashMap::new(),
+        })
+    });
     let mut hasher = DefaultHasher::new();
     source.hash(&mut hasher);
     let key = hasher.finish();
-    if let Some(tree) = RENDERED.lock().ok()?.get(&key) {
-        return tree.clone();
+    if let Some(tree) = RENDERED.lock().ok()?.get(key) {
+        return tree;
     }
     let tree = monocode_core::visual::VisualRuntime::new(source)
         .and_then(|mut runtime| runtime.render())
         .ok()
         .and_then(|tree| serde_json::to_value(tree).ok());
-    let mut rendered = RENDERED.lock().ok()?;
-    if rendered.len() > 64 {
-        rendered.clear();
-    }
-    rendered.insert(key, tree.clone());
+    RENDERED.lock().ok()?.insert(key, tree.clone());
     tree
 }
 
@@ -870,19 +893,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn waiting_approvals_and_questions_end_the_latest_turn() {
+    fn waiting_approvals_end_the_latest_turn() {
         let rows = [row("user", "fix it"), row("assistant", "on it")];
         let turns = HashMap::new();
         let pending = [
             Pending {
                 id: "a1".into(),
-                question: false,
                 label: "Run npm test".into(),
             },
             Pending {
-                id: "q1".into(),
-                question: true,
-                label: "Which branch?".into(),
+                id: "a2".into(),
+                label: "Delete build".into(),
             },
         ];
         let mut source = source(&rows, &turns, true);
@@ -897,7 +918,7 @@ mod tests {
         );
         assert_eq!(
             notices[1]["text"],
-            "Question waiting on desktop: Which branch?"
+            "Waiting for approval on desktop: Delete build"
         );
     }
     fn row(role: &str, text: &str) -> Row {
@@ -1369,5 +1390,27 @@ mod tests {
         let mut open = source(&rows[..5], &infos, false);
         open.mono = Some("Ada");
         assert!(all(&open)[0]["items"][3].get("chosen").is_none());
+    }
+
+    #[test]
+    fn the_visual_cache_drops_its_least_recently_used_render() {
+        let mut cache = TreeCache {
+            order: VecDeque::new(),
+            trees: HashMap::new(),
+        };
+        for key in 0..VISUAL_TREES as u64 {
+            cache.insert(key, Some(json!(key)));
+        }
+        assert_eq!(cache.get(0), Some(Some(json!(0))), "0 is now the newest");
+        cache.insert(1_000, None);
+        assert_eq!(cache.trees.len(), VISUAL_TREES);
+        assert!(cache.get(0).is_some(), "a render in use survives");
+        assert!(cache.get(1).is_none(), "the oldest went");
+        assert_eq!(
+            cache.get(1_000),
+            Some(None),
+            "a failed render is cached too"
+        );
+        assert!(cache.get(2).is_some(), "the rest stay");
     }
 }

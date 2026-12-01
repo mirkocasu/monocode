@@ -220,7 +220,7 @@ impl SettingsView {
                     ),
                 Some(
                     cx.try_global::<updater::Shared>()
-                        .and_then(|shared| updater::status(&shared.0, cx))
+                        .and_then(|shared| shared.0.read(cx).status())
                         .unwrap_or_else(|| {
                             "View release notes and check for app and agent updates.".into()
                         })
@@ -268,7 +268,7 @@ impl SettingsView {
         let updater = cx
             .try_global::<updater::Shared>()
             .map(|shared| shared.0.clone());
-        match updater.as_ref().map(|u| updater::action(u, cx)) {
+        match updater.as_ref().map(|u| u.read(cx).action()) {
             Some(Action::Install(version)) => {
                 let label = format!("Update to {version}");
                 let mut ink = shell_fill();
@@ -278,7 +278,7 @@ impl SettingsView {
                     .child(label)
                     .on_click(move |_, _, cx| {
                         if let Some(updater) = &updater {
-                            updater::install(updater, cx)
+                            updater.update(cx, |updater, cx| updater.install(cx))
                         }
                     })
                     .into_any_element()

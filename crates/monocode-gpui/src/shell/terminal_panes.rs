@@ -640,7 +640,7 @@ mod tests {
                     // The panel stays open on a new shell.
                     assert!(shell.workspace.right_panel_open);
                     let panel = shell.right_panel.clone().unwrap();
-                    assert_eq!(panel.read(cx).tab(), RightTab::Terminal);
+                    assert_eq!(panel.read(cx).tab(cx), RightTab::Terminal);
                     assert_eq!(shell.terminals[&project].len(), 1);
                     assert_ne!(shell.terminals[&project][0], pulled);
                     assert_eq!(shell.workspace.docks[&project].terminals.len(), 1);

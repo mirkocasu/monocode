@@ -51,7 +51,7 @@ mod window_chrome;
 mod worktrees;
 
 use crate::{
-    conversation::{Conversation, SessionChanged},
+    conversation::{Conversation, SessionChanged, Transfer},
     input,
     notes::Notes,
     pane_layout::{Edge, LayoutLeaf, Rect, SplitDir},
@@ -62,7 +62,6 @@ use crate::{
         menu_popover, popover,
     },
     resource_pressure::{ResourceMonitor, StopSession},
-    response_actions::Transfer,
     right_panel::{PanelEvent, RightPanel},
     runtime::{Database, locked},
     session_mark::{SessionMark, State as MarkState},
@@ -1997,7 +1996,7 @@ impl Shell {
         };
         let answer = window.prompt(
             gpui::PromptLevel::Warning,
-            "Reload Monocode Native?",
+            &format!("Reload {}?", crate::app_menu::APP_NAME),
             Some(detail),
             &["Reload", "Cancel"],
             cx,
@@ -4543,7 +4542,7 @@ impl Shell {
                         .into_any_element()
                 }
             } else if self.terminal_in_panel(cx)
-                && panel.read(cx).tab() == crate::right_panel::RightTab::Terminal
+                && panel.read(cx).tab(cx) == crate::right_panel::RightTab::Terminal
             {
                 self.panel_terminal(window, cx)
             } else {
@@ -4947,7 +4946,7 @@ impl Shell {
             && self
                 .right_panel
                 .as_ref()
-                .is_some_and(|p| p.read(cx).tab() == crate::right_panel::RightTab::Changes);
+                .is_some_and(|p| p.read(cx).tab(cx) == crate::right_panel::RightTab::Changes);
         (width > 0.).then(|| {
             crate::right_panel::diff_stat(self.git.read(cx).stats().as_ref(), width)
                 .when(selected, |d| d.bg(content(0.1)))
@@ -4958,7 +4957,7 @@ impl Shell {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.ensure_right_panel(window, cx);
                             let panel = this.right_panel.clone().unwrap();
-                            let previous = panel.read(cx).tab();
+                            let previous = panel.read(cx).tab(cx);
                             let changes = crate::right_panel::RightTab::Changes;
                             if previous != changes {
                                 this.corner_reveal =
@@ -8517,7 +8516,7 @@ impl Shell {
             .id("monocode-workspace")
             .relative()
             .role(Role::Application)
-            .aria_label("Monocode Native")
+            .aria_label(crate::app_menu::APP_NAME)
             .key_context("Workspace")
             .track_focus(&self.focus)
             .capture_key_up(cx.listener(|this, _, _, _| this.archive_shortcut_held = false))
@@ -8612,7 +8611,7 @@ impl Shell {
                 let detail = format!("Version {}", crate::notifications::updater::version());
                 drop(window.prompt(
                     gpui::PromptLevel::Info,
-                    "Monocode Native",
+                    crate::app_menu::APP_NAME,
                     Some(&detail),
                     &["OK"],
                     cx,
@@ -8801,7 +8800,7 @@ impl Shell {
                     && this.right_panel_shown(cx)
                     && !this.mono_active(cx)
                     && let Some(panel) = &this.right_panel
-                    && panel.read(cx).tab() == crate::right_panel::RightTab::Files
+                    && panel.read(cx).tab(cx) == crate::right_panel::RightTab::Files
                 {
                     let explorer = panel.read(cx).explorer.clone();
                     if explorer.update(cx, |explorer, cx| explorer.close_search(window, cx)) {
@@ -11234,7 +11233,7 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 let panel = shell.right_panel.clone().unwrap();
-                assert_eq!(panel.read(cx).tab(), crate::right_panel::RightTab::Graph);
+                assert_eq!(panel.read(cx).tab(cx), crate::right_panel::RightTab::Graph);
                 assert_eq!(
                     shell.workspace.right_panel_tab,
                     crate::right_panel::RightTab::Graph

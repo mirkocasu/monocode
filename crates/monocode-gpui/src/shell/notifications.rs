@@ -5,7 +5,7 @@ use crate::notifications::{
     approvals::{self, ApprovalNotices, SessionInputs},
     delivery::{self, Permission, Target},
     errors,
-    file_error::{FileActionError, FileActionErrorEvent},
+    file_error::{FileErrorNotice, FileErrorNoticeEvent},
     github_activity::{self, GithubActivity, GithubActivityEvent},
     harness_updates::{HarnessUpdates, HarnessUpdatesEvent},
     layout_notice::{LayoutNotice, LayoutNoticeEvent},
@@ -23,7 +23,7 @@ pub(super) struct State {
     pub layout: Entity<LayoutNotice>,
     pub installed: Entity<InstalledUpdateNotice>,
     pub updater: Entity<Updater>,
-    pub file_error: Entity<FileActionError>,
+    pub file_error: Entity<FileErrorNotice>,
     pub reminder_error: Option<String>,
     pub github: Entity<GithubActivity>,
     linked: HashMap<i64, Entity<LinkedActivity>>,
@@ -64,7 +64,7 @@ impl State {
             }),
             installed: cx.new(|_| InstalledUpdateNotice::new(None)),
             updater: updater::shared(store, cx),
-            file_error: cx.new(|_| FileActionError::new()),
+            file_error: cx.new(|_| FileErrorNotice::new()),
             reminder_error: None,
             github: cx.new(|_| GithubActivity::new(HashMap::new())),
             linked: HashMap::new(),
@@ -264,7 +264,7 @@ impl Shell {
         ));
         self.observations.push(cx.subscribe(
             &self.notification_state.file_error,
-            |this, _, _: &FileActionErrorEvent, cx| {
+            |this, _, _: &FileErrorNoticeEvent, cx| {
                 this.notification_state
                     .file_error
                     .update(cx, |notice, cx| notice.set_message(None, cx));
@@ -916,16 +916,11 @@ impl Shell {
         let weak = view.downgrade();
         let store = self.store.clone();
         let work = cx.background_executor().spawn(async move {
-            locked(&store)
-                .and_then(|store| store.setting(monocode_core::app_update::RELEASE_NOTES_KEY))
+            locked(&store).and_then(|store| app_update::recorded_notes(&store, &version))
         });
         cx.spawn(async move |_, cx| {
-            if let Ok(Some(raw)) = work.await
-                && let Ok(notes) = serde_json::from_str::<serde_json::Value>(&raw)
-                && notes["version"].as_str() == Some(version.as_str())
-                && let Some(body) = notes["body"].as_str()
-            {
-                let _ = weak.update(cx, |view, cx| view.set_release_notes(body, cx));
+            if let Ok(Some(body)) = work.await {
+                let _ = weak.update(cx, |view, cx| view.set_release_notes(&body, cx));
             }
         })
         .detach();
