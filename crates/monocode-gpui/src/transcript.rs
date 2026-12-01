@@ -719,7 +719,7 @@ pub(crate) struct TranscriptView {
     source: Arc<Vec<Row>>,
     source_bytes: usize,
     attachment_images: HashMap<String, gpui::Entity<attachments::Photo>>,
-    visuals: HashMap<usize, visuals::CachedVisual>,
+    visuals: crate::visuals::pool::VisualPool<usize>,
     /// Entrance clocks by visual id, which outlive an evicted view.
     visual_entrances: HashMap<String, crate::visuals::dither::Motion>,
     /// Visual ids the answers place in their prose.
@@ -2522,7 +2522,7 @@ impl TranscriptView {
             source: Default::default(),
             source_bytes: 0,
             attachment_images: HashMap::new(),
-            visuals: HashMap::new(),
+            visuals: crate::visuals::pool::VisualPool::new(crate::visuals::pool::RETAINED),
             visual_entrances: HashMap::new(),
             placed: HashSet::new(),
             published: Default::default(),
@@ -2982,7 +2982,7 @@ impl TranscriptView {
             }
             self.source_bytes = self.source_bytes.saturating_add(bytes);
         }
-        self.visuals.retain(|&start, _| {
+        self.visuals.retain(|&start| {
             self.source
                 .get(start)
                 .is_some_and(|row| row.role == RowRole::Visual)

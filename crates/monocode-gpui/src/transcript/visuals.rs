@@ -1,19 +1,8 @@
 //! Visuals are persistent transcript messages with lazily created native views.
 use super::*;
-use crate::visuals::{VisualChanged, VisualView};
+use crate::visuals::VisualView;
 use monocode_core::transcript::Role as RowRole;
 use monocode_core::visual::VisualDocument;
-
-// Each view owns a bounded script interpreter. Long conversations must not
-// keep one interpreter alive for every visual that has ever been painted.
-const RETAINED_VISUALS: usize = 8;
-
-pub(super) struct CachedVisual {
-    document: Arc<VisualDocument>,
-    view: gpui::Entity<VisualView>,
-    touched: Instant,
-    _changes: gpui::Subscription,
-}
 
 /// The published visuals placed ids were looked up for, by id, with their
 /// message's start. An id nothing published is remembered too: finding that
@@ -59,47 +48,31 @@ impl TranscriptView {
         document: Arc<VisualDocument>,
         cx: &mut Context<Self>,
     ) -> gpui::Entity<VisualView> {
-        let unchanged = self.visuals.get(&message).is_some_and(|cached| {
-            cached.document.id == document.id
-                && cached.document.title == document.title
-                && cached.document.source == document.source
+        let unchanged = self.visuals.document(&message).is_some_and(|cached| {
+            cached.id == document.id
+                && cached.title == document.title
+                && cached.source == document.source
         });
         if !unchanged {
-            self.visuals.remove(&message);
-            if self.visuals.len() >= RETAINED_VISUALS
-                && let Some(oldest) = self
-                    .visuals
-                    .iter()
-                    .min_by_key(|(_, cached)| cached.touched)
-                    .map(|(&key, _)| key)
-            {
-                self.visuals.remove(&oldest);
-            }
             let motion = self
                 .visual_entrances
                 .entry(document.id.clone())
                 .or_default()
                 .clone();
-            let view = cx.new(|cx| VisualView::entering((*document).clone(), motion, cx));
-            let changes = cx.subscribe(&view, |this, _, _: &VisualChanged, cx| {
-                this.remeasure_visual_rows();
-                this.list
-                    .remeasure_items(this.footer_ix()..this.footer_ix() + 1);
-                cx.notify();
-            });
             self.visuals.insert(
                 message,
-                CachedVisual {
-                    document,
-                    view,
-                    touched: Instant::now(),
-                    _changes: changes,
+                document,
+                motion,
+                |this: &mut Self, cx| {
+                    this.remeasure_visual_rows();
+                    this.list
+                        .remeasure_items(this.footer_ix()..this.footer_ix() + 1);
+                    cx.notify();
                 },
+                cx,
             );
         }
-        let cached = self.visuals.get_mut(&message).unwrap();
-        cached.touched = Instant::now();
-        cached.view.clone()
+        self.visuals.touch(&message).unwrap()
     }
 
     /// A visual's own row, for one no answer placed in its prose.
@@ -206,6 +179,7 @@ impl TranscriptView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::visuals::{VisualChanged, pool::RETAINED};
     use gpui::TestAppContext;
 
     fn row(role: &str, text: String) -> Row {
@@ -282,7 +256,7 @@ mod tests {
         render_both(cx);
         let shared = view.read_with(cx, |view, _| {
             assert_eq!(view.visuals.len(), 1);
-            view.visuals.values().next().unwrap().view.clone()
+            view.visuals.views().remove(0)
         });
         let changes = std::rc::Rc::new(std::cell::Cell::new(0));
         let _subscription = cx.update(|cx| {
@@ -319,19 +293,36 @@ mod tests {
         let view = cx.new(|_| TranscriptView::new());
         view.update(cx, |view, cx| {
             let initial = view.history_weight();
-            for index in 0..RETAINED_VISUALS + 2 {
+            for index in 0..RETAINED + 2 {
                 let document = Arc::new(document(&format!("visual-{index}")));
                 let _ = view.visual_row(index, document, cx);
-                assert!(view.visuals.len() <= RETAINED_VISUALS);
+                assert!(view.visuals.len() <= RETAINED);
             }
-            assert_eq!(view.visuals.len(), RETAINED_VISUALS);
-            assert!(!view.visuals.contains_key(&0));
+            assert_eq!(view.visuals.len(), RETAINED);
+            assert!(!view.visuals.contains(&0));
             assert_eq!(
                 view.history_weight() - initial,
-                RETAINED_VISUALS * monocode_core::visual::MEMORY_LIMIT_BYTES,
+                RETAINED * monocode_core::visual::MEMORY_LIMIT_BYTES,
             );
             view.replace_history(Vec::new(), cx);
-            assert!(view.visuals.is_empty());
+            assert_eq!(view.visuals.len(), 0);
+        });
+    }
+
+    #[gpui::test]
+    fn replacing_history_drops_the_tiles_of_rows_that_are_gone(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |view, cx| {
+            for key in [1, 7] {
+                view.phase_tiles
+                    .insert(key, cx.new(|_| crate::phase_tile::PhaseTile::new()));
+                view.work_tiles
+                    .insert(key, cx.new(|_| crate::phase_tile::PhaseTile::new()));
+            }
+            let rows = vec![row("user", "a".into()), row("assistant", "b".into())];
+            view.replace_history(rows, cx);
+            assert_eq!(view.phase_tiles.keys().copied().collect::<Vec<_>>(), [1]);
+            assert_eq!(view.work_tiles.keys().copied().collect::<Vec<_>>(), [1]);
         });
     }
 
@@ -340,11 +331,11 @@ mod tests {
         let view = cx.new(|_| TranscriptView::new());
         view.update(cx, |view, cx| {
             let first = view.visual_view(0, Arc::new(document("visual-0")), cx);
-            for index in 1..=RETAINED_VISUALS {
+            for index in 1..=RETAINED {
                 let document = Arc::new(document(&format!("visual-{index}")));
                 let _ = view.visual_view(index, document, cx);
             }
-            assert!(!view.visuals.contains_key(&0));
+            assert!(!view.visuals.contains(&0));
             let again = view.visual_view(0, Arc::new(document("visual-0")), cx);
             assert_ne!(first, again);
             assert!(

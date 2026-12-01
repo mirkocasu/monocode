@@ -8,8 +8,8 @@ fn document(source: &str) -> VisualDocument {
         source: source.into(),
     }
 }
-fn first_text(node: &Option<Node>) -> &str {
-    match node.as_ref().unwrap() {
+fn first_text(node: &Option<Arc<Node>>) -> &str {
+    match &**node.as_ref().unwrap() {
         Node::Column { children, .. } => match &children[0] {
             Node::Text { text, .. } => text,
             _ => panic!("Expected text"),
@@ -91,7 +91,7 @@ fn native_tabs_render_and_rebind_selection_across_clicks(cx: &mut TestAppContext
             .update(visual, |view, _, _| {
                 assert!(view.error.is_none(), "{:?}", view.error);
                 assert_eq!(first_text(&view.tree), selected.to_string());
-                let Some(Node::Column { children, .. }) = &view.tree else {
+                let Some(Node::Column { children, .. }) = view.tree.as_deref() else {
                     panic!("Expected column")
                 };
                 let Node::Tabs {
@@ -148,6 +148,53 @@ fn slider_drag_rebinds_callbacks_after_each_native_update(cx: &mut TestAppContex
         .update(visual, |view, _, _| {
             assert!(view.error.is_none(), "{:?}", view.error);
             assert_eq!(first_text(&view.tree), "75");
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_drag_within_one_step_runs_the_script_once(cx: &mut TestAppContext) {
+    let window = cx.update(|cx| {
+        cx.open_window(Default::default(), |_, cx| {
+            cx.new(|cx| {
+                VisualView::new(
+                    document(
+                        r#"
+        const state = visual.state({amount: 0, calls: 0});
+        return () => visual.column([
+            visual.text(state.calls + ':' + state.amount),
+            visual.slider('Amount', state.amount, 0, 100, value => { state.amount = value; state.calls++; })
+        ]);
+    "#,
+                    ),
+                    cx,
+                )
+            })
+        })
+        .unwrap()
+    });
+    let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.run_until_parked();
+    let track = visual.debug_bounds("visual-slider-root/1").unwrap();
+    let at = |fraction: f32| point(track.left() + track.size.width * fraction, track.center().y);
+    visual.simulate_event(gpui::MouseDownEvent {
+        position: at(0.25),
+        button: MouseButton::Left,
+        modifiers: Default::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    for fraction in [0.25, 0.2501, 0.25, 0.75, 0.7501, 0.75, 0.25] {
+        visual.simulate_event(gpui::MouseMoveEvent {
+            position: at(fraction),
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Default::default(),
+        });
+        visual.run_until_parked();
+    }
+    window
+        .update(visual, |view, _, _| {
+            assert_eq!(first_text(&view.tree), "3:25");
         })
         .unwrap();
 }

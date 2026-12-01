@@ -269,7 +269,7 @@ impl TranscriptView {
                 f(at)
             }
         };
-        map(&mut self.visuals, f);
+        self.visuals.rekey(|&row| f(row));
         self.fence_highlights.shift(f);
         map(&mut self.prepared_parsers, f);
         map(&mut self.entrances, f);
@@ -377,6 +377,8 @@ impl TranscriptView {
         self.work_item_cards.retain_sources(len);
         self.phase_layouts.clear();
         self.phase_scrolls.clear();
+        self.phase_tiles.retain(|&group, _| group < len);
+        self.work_tiles.retain(|&turn, _| turn < len);
         self.attachment_images.clear();
         self.visuals.clear();
         self.visual_entrances.clear();
@@ -451,7 +453,7 @@ impl TranscriptView {
         self.prepared_parsers = HashMap::new();
         self.mono_groups = Default::default();
         self.attachment_images = HashMap::new();
-        self.visuals = HashMap::new();
+        self.visuals.clear();
         self.visual_entrances = HashMap::new();
         self.messages = Vec::new();
         self.rows = Vec::new();
@@ -460,6 +462,8 @@ impl TranscriptView {
         self.measurements = Default::default();
         self.phase_layouts = HashMap::new();
         self.phase_scrolls = HashMap::new();
+        self.phase_tiles = HashMap::new();
+        self.work_tiles = HashMap::new();
         self.motions = HashMap::new();
         self.entrances = HashMap::new();
         self.taken = Vec::new();
