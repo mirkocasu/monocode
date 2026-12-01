@@ -19,7 +19,6 @@ use std::{
 };
 
 const MAX_WIRE_BYTES: usize = 1_048_576;
-const MAX_SOURCE_BYTES: usize = visual::MAX_SOURCE_BYTES;
 const ENV_ENDPOINT: &str = "MONOCODE_VISUAL_ENDPOINT";
 const ENV_TOKEN: &str = "MONOCODE_VISUAL_TOKEN";
 const ENV_SESSION: &str = "MONOCODE_VISUAL_SESSION";
@@ -321,24 +320,9 @@ impl Server {
     }
 }
 
+/// The document's own rules, then a run of the program. Only the server runs
+/// the program; the client leaves it to the server that publishes.
 fn valid_document(document: &VisualDocument) -> Result<(), String> {
-    if document.source.len() > MAX_SOURCE_BYTES {
-        return Err("Visual source exceeds 64 KiB".into());
-    }
-    if document.id.is_empty()
-        || document.id.len() > 96
-        || !document
-            .id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-    {
-        return Err(
-            "Visual id must be 1–96 ASCII letters, numbers, underscores, or hyphens".into(),
-        );
-    }
-    if document.title.chars().count() > 160 {
-        return Err("Visual title exceeds 160 characters".into());
-    }
     document.validate()?;
     visual::check(&document.source)?;
     Ok(())
@@ -493,9 +477,7 @@ fn serve(mut stream: TcpStream, hub: &Hub) -> Result<(), String> {
 
 /// Local validation never requires an active session capability.
 pub fn check(source: &str) -> Result<Value, String> {
-    if source.len() > MAX_SOURCE_BYTES {
-        return Err("Visual source exceeds 64 KiB".into());
-    }
+    visual::validate_source(source)?;
     let tree = visual::check(source)?;
     Ok(json!({"ok":true,"tree":tree}))
 }
@@ -535,7 +517,7 @@ fn publish_with_environment(
         title: input["title"].as_str().unwrap_or("Visual").to_owned(),
         source: source.to_owned(),
     };
-    valid_document(&document)?;
+    document.validate()?;
     let get = |key| {
         environment
             .get(key)
@@ -906,10 +888,27 @@ mod tests {
     }
 
     #[test]
+    fn the_client_leaves_running_the_program_to_the_server() {
+        let mut runaway = input();
+        runaway["source"] = "while (true) {}".into();
+        let error = publish_with_environment(runaway.clone(), &HashMap::new()).unwrap_err();
+        assert!(error.contains("running MonoCode session"), "{error}");
+        let server = session();
+        let environment = server.environment(std::path::Path::new("/test/app"));
+        let error = publish_with_environment(runaway, &environment).unwrap_err();
+        assert!(error.contains("time budget"), "{error}");
+        assert!(server.drain().is_empty());
+        let mut untitled = input();
+        untitled["title"] = " ".into();
+        let error = publish_with_environment(untitled, &HashMap::new()).unwrap_err();
+        assert!(error.contains("title"), "{error}");
+    }
+
+    #[test]
     fn local_validation_and_mcp_notifications_need_no_capability() {
         assert!(check("return () => visual.text('Local');").is_ok());
         assert!(check("while (true) {}").is_err());
-        assert!(check(&" ".repeat(MAX_SOURCE_BYTES + 1)).is_err());
+        assert!(check(&" ".repeat(visual::MAX_SOURCE_BYTES + 1)).is_err());
         let environment = HashMap::new();
         assert!(
             mcp_response(json!({"method":"notifications/initialized"}), &environment).is_none()

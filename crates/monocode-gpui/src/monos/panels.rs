@@ -1621,13 +1621,17 @@ impl Monos {
                     html.into_any_element()
                 } else if document.kind == "visual" {
                     // The same native dither visual the chat shows, on its own page.
-                    let visual = match self.visual_documents.get(&id) {
-                        Some(view) => Some(view.clone()),
+                    let visual = match self.visual_documents.touch(&id) {
+                        Some(view) => Some(view),
                         None => serde_json::from_str(&document.body).ok().map(|visual| {
                             // The page header already titles it.
-                            let view = cx.new(|cx| crate::visuals::VisualView::new(visual, cx));
-                            self.visual_documents.insert(id.clone(), view.clone());
-                            view
+                            self.visual_documents.insert(
+                                id.clone(),
+                                std::sync::Arc::new(visual),
+                                Default::default(),
+                                |_, cx| cx.notify(),
+                                cx,
+                            )
                         }),
                     };
                     match visual {

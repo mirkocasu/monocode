@@ -5,29 +5,31 @@ use gpui::{
     MouseButton, MouseMoveEvent, PathBuilder, Pixels, Point, Render, Role, SharedString, Stateful,
     Window, canvas, div, fill, point, prelude::*, px, relative, size,
 };
-use monocode_core::visual::{
-    Camera, Node, SceneObject, Shape, TextSize, ThemeColor, VisualDocument, VisualRuntime,
-};
+use monocode_core::visual::{Node, Shape, TextSize, ThemeColor, VisualDocument, VisualRuntime};
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     rc::Rc,
+    sync::Arc,
 };
 
 mod charts;
 pub(crate) mod dither;
 pub(crate) mod halftone;
+pub(crate) mod pool;
 mod scene;
 #[cfg(test)]
 mod tests;
 
-/// The transcript must remeasure this row when its content changes.
+/// Emitted when a visual's content or its width-dependent layout changed.
+/// A host that sizes the visual's row itself must remeasure it, and every
+/// host must repaint; `pool::VisualPool` takes the handler for that.
 pub(crate) struct VisualChanged;
 pub(crate) struct VisualView {
     document: VisualDocument,
     runtime: Option<VisualRuntime>,
-    tree: Option<Node>,
+    tree: Option<Arc<Node>>,
     error: Option<String>,
     width: Rc<Cell<f32>>,
     tracks: HashMap<String, Rc<Cell<Option<Bounds<Pixels>>>>>,
@@ -48,6 +50,8 @@ struct SliderDrag {
     min: f64,
     max: f64,
     step: f64,
+    /// The value the script last got, so a drag over one step runs it once.
+    sent: f64,
 }
 struct InputSlot {
     input: gpui::Entity<crate::input::Input>,
@@ -161,6 +165,7 @@ fn activated(event: &gpui::KeyDownEvent) -> bool {
 }
 
 impl VisualView {
+    #[cfg(test)]
     pub(crate) fn new(document: VisualDocument, cx: &mut Context<Self>) -> Self {
         Self::entering(document, dither::Motion::default(), cx)
     }
@@ -294,7 +299,13 @@ impl VisualView {
         let raw = drag.min + (drag.max - drag.min) * fraction;
         let value = (drag.min + ((raw - drag.min) / drag.step).round() * drag.step)
             .clamp(drag.min, drag.max);
+        if drag.sent == value {
+            return;
+        }
         let handler = drag.handler.clone();
+        if let Some(drag) = self.slider_drag.as_mut() {
+            drag.sent = value;
+        }
         self.dispatch(&handler, json!(value), cx);
     }
     fn node(&mut self, node: &Node, key: String, cx: &mut Context<Self>) -> AnyElement {
@@ -643,6 +654,7 @@ impl VisualView {
                                         min,
                                         max,
                                         step,
+                                        sent: current,
                                     });
                                     this.slide(event.position.x, cx);
                                     cx.stop_propagation();
@@ -888,22 +900,14 @@ impl VisualView {
                 height,
                 shapes,
             } => drawing(*width, *height, shapes.clone()),
-            Node::Scene {
-                width: _,
-                height,
-                objects,
-                camera,
-            } => self.scene(key, *height, objects.clone(), camera.clone(), cx),
+            Node::Scene { height, .. } => self.scene(key, *height, cx),
         }
     }
-    fn scene(
-        &mut self,
-        key: String,
-        height: f32,
-        objects: Vec<SceneObject>,
-        camera: Camera,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// The scene reads its objects from the shared tree, and only when its
+    /// projection is stale, so an orbit drag copies none of its geometry.
+    fn scene(&mut self, key: String, height: f32, cx: &mut Context<Self>) -> AnyElement {
+        let tree = self.tree.clone();
+        let at = key.clone();
         let orbit = *self.orbits.entry(key.clone()).or_default();
         let wheel_key = key.clone();
         let reset_key = key.clone();
@@ -947,13 +951,19 @@ impl VisualView {
                                         || c.dimensions != dimensions
                                         || c.orbit != orbit
                                 }) {
+                                    let Some(Node::Scene {
+                                        objects, camera, ..
+                                    }) = tree.as_deref().and_then(|tree| node_at(tree, &at))
+                                    else {
+                                        return;
+                                    };
                                     *cached = Some(SceneCache {
                                         revision,
                                         dimensions,
                                         orbit,
                                         projection: Rc::new(scene::project(
-                                            &objects,
-                                            &camera,
+                                            objects,
+                                            camera,
                                             orbit,
                                             dimensions[0],
                                             dimensions[1],
@@ -1193,14 +1203,7 @@ fn node_at<'a>(mut node: &'a Node, key: &str) -> Option<&'a Node> {
         return None;
     }
     for part in parts {
-        let index = part.parse::<usize>().ok()?;
-        node = match node {
-            Node::Column { children, .. }
-            | Node::Row { children, .. }
-            | Node::Grid { children, .. }
-            | Node::Card { children, .. } => children.get(index)?,
-            _ => return None,
-        };
+        node = node.children().get(part.parse::<usize>().ok()?)?;
     }
     Some(node)
 }

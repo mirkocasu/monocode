@@ -200,7 +200,7 @@ pub(crate) struct Monos {
     documents: HashMap<String, Entity<crate::transcript::TranscriptView>>,
     html_documents: HashMap<String, Entity<html::Html>>,
     /// Native visuals the Mono published in its chat, opened as documents.
-    visual_documents: HashMap<String, Entity<crate::visuals::VisualView>>,
+    visual_documents: crate::visuals::pool::VisualPool<String>,
     project_changes: changes::ProjectChanges,
     review: Option<Entity<crate::review::ReviewPane>>,
     activity: Option<(u64, Entity<crate::transcript::TranscriptView>)>,
@@ -445,7 +445,7 @@ impl Monos {
             menu_anchor: Anchor::Point(gpui::Point::default()),
             documents: HashMap::new(),
             html_documents: HashMap::new(),
-            visual_documents: HashMap::new(),
+            visual_documents: crate::visuals::pool::VisualPool::new(crate::visuals::pool::RETAINED),
             project_changes: Default::default(),
             review: None,
             activity: None,

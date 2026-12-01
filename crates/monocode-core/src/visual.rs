@@ -7,16 +7,30 @@ mod model;
 pub use model::*;
 
 use rquickjs::{Context, Function, Object, Persistent, Runtime};
-use std::{
-    cell::Cell,
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 
 /// Conservative per-interpreter bound for transcript cache accounting.
 pub const MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 const TREE_BYTES: usize = 1024 * 1024;
 const CALL_DEADLINE: Duration = Duration::from_millis(60);
+
+/// CPU time the calling thread has used. The time budget is charged in CPU
+/// time so a call that a busy machine preempted is not cut short for waiting.
+fn thread_cpu_time() -> Duration {
+    #[cfg(unix)]
+    {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `now` is a valid timespec for the call to fill in.
+        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) } == 0 {
+            return Duration::new(now.tv_sec as u64, now.tv_nsec as u32);
+        }
+    }
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed()
+}
 
 /// An isolated program. Keep it alive to preserve state between native events.
 /// Field order ensures all persistent JS values are dropped before their VM.
@@ -24,10 +38,10 @@ pub struct VisualRuntime {
     controller: Persistent<Object<'static>>,
     context: Context,
     _runtime: Runtime,
-    deadline: Rc<Cell<Instant>>,
+    deadline: Rc<Cell<Duration>>,
     interrupted: Rc<Cell<bool>>,
     stopped: bool,
-    current: Option<Node>,
+    current: Option<Arc<Node>>,
 }
 
 impl VisualRuntime {
@@ -36,12 +50,12 @@ impl VisualRuntime {
         let runtime = Runtime::new().map_err(|e| format!("Could not start visual runtime: {e}"))?;
         runtime.set_memory_limit(MEMORY_LIMIT_BYTES);
         runtime.set_max_stack_size(256 * 1024);
-        let deadline = Rc::new(Cell::new(Instant::now() + CALL_DEADLINE));
+        let deadline = Rc::new(Cell::new(thread_cpu_time() + CALL_DEADLINE));
         let interrupted = Rc::new(Cell::new(false));
         let interrupt_deadline = deadline.clone();
         let interrupt_flag = interrupted.clone();
         runtime.set_interrupt_handler(Some(Box::new(move || {
-            let expired = Instant::now() >= interrupt_deadline.get();
+            let expired = thread_cpu_time() >= interrupt_deadline.get();
             if expired {
                 interrupt_flag.set(true);
             }
@@ -69,19 +83,23 @@ impl VisualRuntime {
         })
     }
 
-    pub fn render(&mut self) -> Result<Node, String> {
+    pub fn render(&mut self) -> Result<Arc<Node>, String> {
         self.call("render", None)
     }
 
     /// Dispatch only the current render's handler. Values are checked against the
     /// original control before script code sees them (slider bounds, tab index,
     /// boolean toggle). Stale callbacks cannot mutate a replacement render.
-    pub fn dispatch(&mut self, handler: &str, value: serde_json::Value) -> Result<Node, String> {
+    pub fn dispatch(
+        &mut self,
+        handler: &str,
+        value: serde_json::Value,
+    ) -> Result<Arc<Node>, String> {
         if handler.len() > 64 {
             return Err("Invalid visual event handler".into());
         }
         self.current
-            .as_ref()
+            .as_deref()
             .and_then(|node| validate_event(node, handler, &value))
             .unwrap_or_else(|| Err("This visual control is stale; use the current view".into()))?;
         let payload = serde_json::to_string(&value).map_err(|e| e.to_string())?;
@@ -91,11 +109,11 @@ impl VisualRuntime {
         self.call("dispatch", Some((handler, &payload)))
     }
 
-    fn call(&mut self, method: &str, event: Option<(&str, &str)>) -> Result<Node, String> {
+    fn call(&mut self, method: &str, event: Option<(&str, &str)>) -> Result<Arc<Node>, String> {
         if self.stopped {
             return Err("Visual stopped after an execution error; reload it to continue".into());
         }
-        self.deadline.set(Instant::now() + CALL_DEADLINE);
+        self.deadline.set(thread_cpu_time() + CALL_DEADLINE);
         self.interrupted.set(false);
         let result = self.context.with(|ctx| {
             let result = (|| -> rquickjs::Result<String> {
@@ -115,7 +133,7 @@ impl VisualRuntime {
             let node: Node = serde_json::from_str(&json)
                 .map_err(|e| format!("Invalid visual component tree: {e}"))?;
             node.validate()?;
-            Ok(node)
+            Ok(Arc::new(node))
         });
         match &result {
             Ok(node) => self.current = Some(node.clone()),
@@ -127,11 +145,9 @@ impl VisualRuntime {
 
 fn validate_event(node: &Node, id: &str, value: &serde_json::Value) -> Option<Result<(), String>> {
     let accepted = match node {
-        Node::Column { children, .. }
-        | Node::Row { children, .. }
-        | Node::Grid { children, .. }
-        | Node::Card { children, .. } => {
-            return children
+        Node::Column { .. } | Node::Row { .. } | Node::Grid { .. } | Node::Card { .. } => {
+            return node
+                .children()
                 .iter()
                 .find_map(|child| validate_event(child, id, value));
         }
@@ -170,7 +186,7 @@ fn validate_event(node: &Node, id: &str, value: &serde_json::Value) -> Option<Re
 /// Validate the initial view and a bounded sample of its interactive controls.
 /// Each event runs in a fresh VM so checking never changes the published state.
 pub fn check(source: &str) -> Result<Node, String> {
-    let initial = VisualRuntime::new(source)?.render()?;
+    let initial = Arc::unwrap_or_clone(VisualRuntime::new(source)?.render()?);
     let mut probes = Vec::new();
     collect_probes(&initial, &mut probes);
     for (handler, value) in probes.into_iter().take(8) {
@@ -189,11 +205,8 @@ fn collect_probes(node: &Node, probes: &mut Vec<(String, serde_json::Value)>) {
         return;
     }
     match node {
-        Node::Column { children, .. }
-        | Node::Row { children, .. }
-        | Node::Grid { children, .. }
-        | Node::Card { children, .. } => {
-            for child in children {
+        Node::Column { .. } | Node::Row { .. } | Node::Grid { .. } | Node::Card { .. } => {
+            for child in node.children() {
                 collect_probes(child, probes);
             }
         }

@@ -307,6 +307,17 @@ impl Default for Camera {
 }
 
 impl Node {
+    /// The nodes a layout holds, in order; none for any other node.
+    pub fn children(&self) -> &[Node] {
+        match self {
+            Self::Column { children, .. }
+            | Self::Row { children, .. }
+            | Self::Grid { children, .. }
+            | Self::Card { children, .. } => children,
+            _ => &[],
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let mut budget = Budget::default();
         self.validate_with(0, &mut budget)
@@ -318,26 +329,14 @@ impl Node {
             return Err("Visual tree exceeds 512 nodes or 16 levels".into());
         }
         match self {
-            Self::Column { children, gap }
-            | Self::Row { children, gap }
-            | Self::Card { children, gap } => {
+            Self::Column { gap, .. } | Self::Row { gap, .. } | Self::Card { gap, .. } => {
                 bounded(*gap as f64, 0., 48., "layout gap")?;
-                children
-                    .iter()
-                    .try_for_each(|n| n.validate_with(depth + 1, budget))?;
             }
-            Self::Grid {
-                children,
-                columns,
-                gap,
-            } => {
+            Self::Grid { columns, gap, .. } => {
                 if !(1..=12).contains(columns) {
                     return Err("Grid columns must be 1–12".into());
                 }
                 bounded(*gap as f64, 0., 48., "layout gap")?;
-                children
-                    .iter()
-                    .try_for_each(|n| n.validate_with(depth + 1, budget))?;
             }
             Self::Text { text, .. } => budget.text(text, 16_384)?,
             Self::Stat {
@@ -590,7 +589,9 @@ impl Node {
                 }
             }
         }
-        Ok(())
+        self.children()
+            .iter()
+            .try_for_each(|n| n.validate_with(depth + 1, budget))
     }
 }
 

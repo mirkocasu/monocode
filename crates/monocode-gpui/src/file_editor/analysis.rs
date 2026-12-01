@@ -1,12 +1,15 @@
 //! The Tauri editor's CodeMirror/Lezer analysis, without a web view. The bundled
-//! parsers and editorLint.ts run in a bounded interpreter, one per call, off
-//! the UI thread. Languages with a Tree-sitter grammar are analysed natively
-//! by `file_editor::syntax`.
+//! parsers and editorLint.ts run in a bounded interpreter off the UI thread,
+//! on the lanes of `crate::js_service`. Languages with a Tree-sitter grammar
+//! are analysed natively by `file_editor::syntax`.
 use super::limits;
-use crate::syntax::SyntaxKind;
-use rquickjs::{Context, Function, Promise, Runtime};
+use crate::{
+    js_service::{ANALYSIS, EDITOR, FORMAT},
+    syntax::SyntaxKind,
+};
+use rquickjs::{Function, Promise};
 use serde::Deserialize;
-use std::{ops::Range, time::Instant};
+use std::ops::Range;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(crate) struct Analysis {
@@ -88,27 +91,27 @@ pub(crate) struct Formatted {
     #[serde(rename = "cursorOffset")]
     pub cursor: usize,
 }
-fn byte(source: &str, offset: usize) -> usize {
-    let mut units = 0;
-    for (at, ch) in source.char_indices() {
-        if units >= offset {
-            return at;
-        }
-        units += ch.len_utf16();
-    }
-    source.len()
-}
 fn utf16(source: &str, at: usize) -> usize {
     source[..at].encode_utf16().count()
 }
-fn runtime() -> Result<(Runtime, Context), String> {
-    let runtime = Runtime::new().map_err(|e| e.to_string())?;
-    runtime.set_memory_limit(limits::QUICKJS_MEMORY);
-    runtime.set_max_stack_size(4 * 1024 * 1024);
-    let deadline = Instant::now() + limits::QUICKJS_TIME;
-    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() > deadline)));
-    let context = Context::full(&runtime).map_err(|e| e.to_string())?;
-    Ok((runtime, context))
+/// Rewrites the UTF-16 offsets the script counts in as byte offsets, in one
+/// pass over the text whatever order they come in (nested folds and
+/// overlapping ranges go back and forth). An offset inside a surrogate pair
+/// maps to the start of its character, one past the end to the end.
+fn to_bytes<'o>(source: &str, offsets: impl IntoIterator<Item = &'o mut usize>) {
+    let mut offsets: Vec<&mut usize> = offsets.into_iter().collect();
+    offsets.sort_unstable_by_key(|offset| **offset);
+    let (mut units, mut at) = (0, 0);
+    let mut chars = source.chars().peekable();
+    for offset in offsets {
+        while let Some(ch) = chars.next_if(|ch| units + ch.len_utf16() <= *offset) {
+            #[cfg(test)]
+            offset_tests::STEPS.set(offset_tests::STEPS.get() + 1);
+            units += ch.len_utf16();
+            at += ch.len_utf8();
+        }
+        *offset = at;
+    }
 }
 pub(crate) fn complete(
     path: &str,
@@ -116,21 +119,22 @@ pub(crate) fn complete(
     at: usize,
     explicit: bool,
 ) -> Result<Vec<Completion>, String> {
-    let (_runtime, context) = runtime()?;
-    let json = context
-        .with(|ctx| -> rquickjs::Result<String> {
-            ctx.eval::<(), _>(include_str!("../../assets/native-editor.js"))?;
-            let function: Function = ctx.globals().get("monocodeComplete")?;
-            function
-                .call::<_, Promise>((path, source, utf16(source, at), explicit))?
-                .finish()
-        })
-        .map_err(|e| e.to_string())?;
+    let (job_path, job_source, offset) = (path.to_owned(), source.to_owned(), utf16(source, at));
+    let json = EDITOR.call(limits::QUICKJS_TIME, move |ctx| {
+        let function: Function = ctx.globals().get("monocodeComplete")?;
+        function
+            .call::<_, Promise>((job_path, job_source, offset, explicit))?
+            .finish()
+    })?;
     let mut options: Vec<Completion> = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+    to_bytes(
+        source,
+        options
+            .iter_mut()
+            .flat_map(|option| [&mut option.from, &mut option.to]),
+    );
     for option in &mut options {
-        option.from = byte(source, option.from);
-        option.to = byte(source, option.to);
-        option.cursor = byte(&option.insert, option.cursor);
+        to_bytes(&option.insert, [&mut option.cursor]);
     }
     Ok(options)
 }
@@ -142,21 +146,20 @@ pub(crate) fn search(
     word: bool,
     regex: bool,
 ) -> Result<SearchResult, String> {
-    let (_runtime, context) = runtime()?;
-    let json = context
-        .with(|ctx| -> rquickjs::Result<String> {
-            ctx.eval::<(), _>(include_str!("../../assets/native-editor.js"))?;
-            let function: Function = ctx.globals().get("monocodeSearch")?;
-            function.call((source, query, replacement, case, word, regex))
-        })
-        .map_err(|e| e.to_string())?;
+    let (job_source, query, replacement) =
+        (source.to_owned(), query.to_owned(), replacement.to_owned());
+    let json = EDITOR.call(limits::QUICKJS_TIME, move |ctx| {
+        let function: Function = ctx.globals().get("monocodeSearch")?;
+        function.call((job_source, query, replacement, case, word, regex))
+    })?;
     let mut result: SearchResult = serde_json::from_str(&json).map_err(|e| e.to_string())?;
-    // Convert all positions in one pass, including large replace-all results.
-    let offsets = byte_offsets(source);
-    for m in &mut result.matches {
-        m.from = offsets[m.from.min(offsets.len() - 1)];
-        m.to = offsets[m.to.min(offsets.len() - 1)];
-    }
+    to_bytes(
+        source,
+        result
+            .matches
+            .iter_mut()
+            .flat_map(|m| [&mut m.from, &mut m.to]),
+    );
     Ok(result)
 }
 pub(crate) fn chunk_action(
@@ -166,71 +169,43 @@ pub(crate) fn chunk_action(
     selection: Range<usize>,
     stage: bool,
 ) -> Result<Option<String>, String> {
-    let (_runtime, context) = runtime()?;
-    let json = context
-        .with(|ctx| -> rquickjs::Result<String> {
-            ctx.eval::<(), _>(include_str!("../../assets/native-editor.js"))?;
-            let function: Function = ctx.globals().get("monocodeChunkAction")?;
-            function.call((
-                original,
-                current,
-                utf16(current, at),
-                utf16(current, selection.start),
-                utf16(current, selection.end),
-                stage,
-            ))
-        })
-        .map_err(|e| e.to_string())?;
+    let (original, job_current) = (original.to_owned(), current.to_owned());
+    let (at, start, end) = (
+        utf16(current, at),
+        utf16(current, selection.start),
+        utf16(current, selection.end),
+    );
+    let json = EDITOR.call(limits::QUICKJS_TIME, move |ctx| {
+        let function: Function = ctx.globals().get("monocodeChunkAction")?;
+        function.call((original, job_current, at, start, end, stage))
+    })?;
     serde_json::from_str(&json).map_err(|e| e.to_string())
 }
 pub(crate) fn format(path: &str, source: &str, at: usize) -> Result<Option<Formatted>, String> {
-    transform(
-        "monocodeFormat",
-        path,
-        source,
-        at,
-        include_str!("../../assets/native-format.js"),
-    )
+    transform(&FORMAT, "monocodeFormat", path, source, at)
 }
 pub(crate) fn emmet(path: &str, source: &str, at: usize) -> Result<Option<Formatted>, String> {
-    transform(
-        "monocodeEmmet",
-        path,
-        source,
-        at,
-        include_str!("../../assets/native-editor.js"),
-    )
+    transform(&EDITOR, "monocodeEmmet", path, source, at)
 }
 fn transform(
-    name: &str,
+    lane: &'static crate::js_service::Lane,
+    name: &'static str,
     path: &str,
     source: &str,
     at: usize,
-    bundle: &str,
 ) -> Result<Option<Formatted>, String> {
-    let (_runtime, context) = runtime()?;
-    let json = context
-        .with(|ctx| -> rquickjs::Result<String> {
-            ctx.eval::<(), _>(bundle)?;
-            let function: Function = ctx.globals().get(name)?;
-            function
-                .call::<_, Promise>((path, source, utf16(source, at)))?
-                .finish()
-        })
-        .map_err(|e| e.to_string())?;
+    let (path, job_source, offset) = (path.to_owned(), source.to_owned(), utf16(source, at));
+    let json = lane.call(limits::QUICKJS_TIME, move |ctx| {
+        let function: Function = ctx.globals().get(name)?;
+        function
+            .call::<_, Promise>((path, job_source, offset))?
+            .finish()
+    })?;
     let mut result: Option<Formatted> = serde_json::from_str(&json).map_err(|e| e.to_string())?;
     if let Some(result) = &mut result {
-        result.cursor = byte(&result.formatted, result.cursor);
+        to_bytes(&result.formatted, [&mut result.cursor]);
     }
     Ok(result)
-}
-fn byte_offsets(source: &str) -> Vec<usize> {
-    let mut offsets = Vec::with_capacity(source.len() + 1);
-    for (at, ch) in source.char_indices() {
-        offsets.extend(std::iter::repeat_n(at, ch.len_utf16()));
-    }
-    offsets.push(source.len());
-    offsets
 }
 /// The one contiguous replacement between two texts, found by trimming their
 /// common prefix and suffix. Typing, undo, reloads and IME all reduce to it.
@@ -369,51 +344,47 @@ pub(crate) fn analyze(
     source: &str,
     original: Option<&str>,
 ) -> Result<Analysis, String> {
-    let runtime = Runtime::new().map_err(|e| e.to_string())?;
-    runtime.set_memory_limit(limits::ANALYSIS_MEMORY);
-    runtime.set_max_stack_size(2 * 1024 * 1024);
     let bytes = source.len().saturating_add(
         original
             .filter(|original| *original != source)
             .map_or(0, str::len),
     );
-    let deadline = Instant::now() + limits::analysis_time(bytes);
-    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() > deadline)));
-    let context = Context::full(&runtime).map_err(|e| e.to_string())?;
-    let json = context
-        .with(|ctx| -> rquickjs::Result<String> {
-            ctx.eval::<(), _>(include_str!("../../assets/native-editor.js"))?;
-            let function: Function = ctx.globals().get("monocodeAnalyze")?;
-            function
-                .call::<_, Promise>((path, source, original))?
-                .finish()
-        })
-        .map_err(|e| e.to_string())?;
+    let (path, job_source, original) = (
+        path.to_owned(),
+        source.to_owned(),
+        original.map(str::to_owned),
+    );
+    let json = ANALYSIS.call(limits::analysis_time(bytes), move |ctx| {
+        let function: Function = ctx.globals().get("monocodeAnalyze")?;
+        function
+            .call::<_, Promise>((path, job_source, original))?
+            .finish()
+    })?;
     let mut analysis: Analysis = serde_json::from_str(&json).map_err(|e| e.to_string())?;
     // CodeMirror offsets are UTF-16, while native selection/IME uses UTF-8.
-    let offsets = byte_offsets(source);
-    let byte = |at: usize| offsets[at.min(offsets.len() - 1)];
-    for diagnostic in &mut analysis.diagnostics {
-        diagnostic.from = byte(diagnostic.from);
-        diagnostic.to = byte(diagnostic.to);
-    }
     for change in &mut analysis.changes {
-        change.from = byte(change.from);
-        change.to = byte(change.to);
-        let offsets = byte_offsets(&change.original);
-        for token in &mut change.tokens {
-            token.from = offsets[token.from.min(offsets.len() - 1)];
-            token.to = offsets[token.to.min(offsets.len() - 1)];
-        }
+        to_bytes(
+            &change.original,
+            change
+                .tokens
+                .iter_mut()
+                .flat_map(|t| [&mut t.from, &mut t.to]),
+        );
     }
-    for token in &mut analysis.tokens {
-        token.from = byte(token.from);
-        token.to = byte(token.to);
-    }
-    for fold in &mut analysis.folds {
-        fold.from = byte(fold.from);
-        fold.to = byte(fold.to);
-    }
+    let Analysis {
+        diagnostics,
+        changes,
+        tokens,
+        folds,
+    } = &mut analysis;
+    to_bytes(
+        source,
+        (diagnostics.iter_mut().map(|d| [&mut d.from, &mut d.to]))
+            .chain(changes.iter_mut().map(|c| [&mut c.from, &mut c.to]))
+            .chain(tokens.iter_mut().map(|t| [&mut t.from, &mut t.to]))
+            .chain(folds.iter_mut().map(|f| [&mut f.from, &mut f.to]))
+            .flatten(),
+    );
     Ok(analysis)
 }
 
@@ -721,5 +692,82 @@ mod edit_tests {
             new_end: 4,
         };
         assert_eq!(analysis.remapped(gone).tokens.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod offset_tests {
+    use super::*;
+
+    thread_local! {
+        /// Characters `to_bytes` has stepped over on this thread.
+        pub(super) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// One byte offset per UTF-16 unit, the table the walk replaces.
+    fn table(source: &str) -> Vec<usize> {
+        let mut offsets = Vec::new();
+        for (at, ch) in source.char_indices() {
+            offsets.extend(std::iter::repeat_n(at, ch.len_utf16()));
+        }
+        offsets.push(source.len());
+        offsets
+    }
+
+    #[test]
+    fn offsets_map_like_the_full_table_in_any_order() {
+        let source = "a🙂é\n中🙂🙂z";
+        let table = table(source);
+        let expected = |offset: usize| table[offset.min(table.len() - 1)];
+        let units = table.len() + 3;
+        let mut offsets: Vec<usize> = (0..units)
+            .chain((0..units).rev())
+            .chain([5, 2, 9, 0, 7, 7, 3, units])
+            .collect();
+        let wanted: Vec<usize> = offsets.iter().map(|&o| expected(o)).collect();
+        to_bytes(source, offsets.iter_mut());
+        assert_eq!(offsets, wanted);
+        let mut past = 4;
+        to_bytes("", [&mut past]);
+        assert_eq!(past, 0);
+    }
+
+    #[test]
+    fn nested_folds_in_a_large_file_map_in_one_pass() {
+        // Each fold opens before the previous one closes, the order that sent
+        // a walk back to the start of the text for every fold.
+        let source = "{🙂\n".repeat(20_000) + &"}\n".repeat(20_000);
+        let table = table(&source);
+        let units = table.len() - 1;
+        let mut folds: Vec<Fold> = (0..20_000)
+            .map(|line| Fold {
+                from: line * 4 + 1,
+                to: units - line * 2 - 2,
+            })
+            .collect();
+        let wanted: Vec<(usize, usize)> =
+            folds.iter().map(|f| (table[f.from], table[f.to])).collect();
+        STEPS.set(0);
+        to_bytes(
+            &source,
+            folds.iter_mut().flat_map(|f| [&mut f.from, &mut f.to]),
+        );
+        assert!(
+            STEPS.get() <= source.chars().count(),
+            "one pass over the text"
+        );
+        let got: Vec<(usize, usize)> = folds.iter().map(|f| (f.from, f.to)).collect();
+        assert_eq!(got, wanted);
+        assert_eq!(&source[got[0].0..got[0].1], &source[1..source.len() - 2]);
+        assert_eq!(&source[got[19_999].0..got[19_999].1], "🙂\n");
+    }
+
+    #[test]
+    fn search_positions_stay_exact_in_a_large_file() {
+        let source = "🙂 find me\n".repeat(20_000);
+        let found = search(&source, "find", "", true, false, false).unwrap();
+        assert_eq!(found.matches.len(), 20_000);
+        let last = found.matches.last().unwrap();
+        assert_eq!(&source[last.from..last.to], "find");
     }
 }
