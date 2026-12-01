@@ -179,21 +179,21 @@ fn sidebar_edge_mask(
                     gpui::size(bounds.size.width, height),
                 );
                 #[cfg(target_os = "macos")]
-                window.paint_quad(gpui::fill(band, gpui::black()).border_color(
-                    gpui_apple::metal_renderer::edge_fade_marker(
-                        begin,
-                        if at_top {
+                window.paint_quad(
+                    gpui_apple::metal_renderer::Marker::EdgeFade {
+                        top: if at_top {
                             height.as_f32() * window.scale_factor()
                         } else {
                             0.
                         },
-                        if at_top {
+                        bottom: if at_top {
                             0.
                         } else {
                             height.as_f32() * window.scale_factor()
                         },
-                    ),
-                ));
+                    }
+                    .quad(begin, band),
+                );
                 #[cfg(not(target_os = "macos"))]
                 if !begin {
                     let background = if inset {

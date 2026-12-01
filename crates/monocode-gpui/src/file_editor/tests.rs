@@ -481,3 +481,45 @@ fn the_diff_state_reaches_the_input_without_a_frame(cx: &mut TestAppContext) {
         "a staged file cannot be staged"
     );
 }
+
+#[gpui::test]
+fn a_small_svg_is_rendered_at_the_width_its_pane_shows(cx: &mut TestAppContext) {
+    let path = std::env::temp_dir().join(format!("monocode-icon-{}.svg", std::process::id()));
+    std::fs::write(
+        &path,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="red"/></svg>"#,
+    )
+    .unwrap();
+    cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
+    let window = cx.update(|cx| {
+        cx.open_window(Default::default(), |_, cx| {
+            let git = cx
+                .new(|cx| ProjectGit::new(std::env::temp_dir().to_string_lossy().into_owned(), cx));
+            cx.new(|cx| FileEditor::new(path.to_string_lossy().into_owned(), git, cx))
+        })
+        .unwrap()
+    });
+    for _ in 0..3 {
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.simulate_next_frame(cx);
+        })
+        .unwrap();
+    }
+    cx.run_until_parked();
+    let (rendered, shown) = window
+        .update(cx, |editor, _, _| {
+            (
+                editor
+                    .svg_preview
+                    .as_ref()
+                    .map(|image| image.size(0).width.0),
+                editor.svg_wanted.get(),
+            )
+        })
+        .unwrap();
+    // 24 units drawn at twice their size would be 48px; the pane is far wider.
+    assert!(shown >= 256, "the pane reported no width");
+    assert_eq!(rendered, Some(shown as i32));
+}

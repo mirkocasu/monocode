@@ -67,7 +67,12 @@ fn mount_remount_same_title_zero_width_and_reduced_motion_do_not_replay(cx: &mut
         cx.refresh().unwrap();
         window
             .update(cx, |_, window, _| {
-                let hue = gpui_apple::metal_renderer::text_reveal_marker(true, 0., 18.).h;
+                let hue = gpui_apple::metal_renderer::Marker::TextReveal {
+                    start: 0.,
+                    end: 18.,
+                }
+                .color(true)
+                .h;
                 window
                     .painted_quads()
                     .iter()

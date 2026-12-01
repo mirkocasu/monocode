@@ -1,18 +1,100 @@
-//! Real Metal regression for the translucent inset shell. No window is opened.
-use crate::theme::{content, pane_fill, shell_fill};
-use gpui::{Bounds, ContentMask, Corners, DevicePixels, Quad, ScaledPixels, Scene, point, size};
-// `backdrop_marker_blurs_only_inside_its_rounded_bounds` also needs Edges, Hsla.
-use gpui_apple::metal_renderer::{InstanceBufferPool, MetalRenderer};
+//! Real Metal regressions for the marker effects and the translucent shell. No
+//! window is opened, and each test is skipped where there is no Metal device.
+use crate::metal_renderer::{InstanceBufferPool, Marker, MetalRenderer, edge_fade_kind};
+use gpui::{
+    Bounds, ContentMask, Corners, DevicePixels, Hsla, Quad, ScaledPixels, Scene, point, size,
+};
 use std::sync::Arc;
 
+/// The shell and pane fills and the content ink of the app's dark theme.
+fn shell_fill() -> Hsla {
+    gpui::rgba(0x1b1b1bcf).into()
+}
+fn pane_fill() -> Hsla {
+    gpui::rgba(0x06060666).into()
+}
+fn content(alpha: f32) -> Hsla {
+    let mut ink: Hsla = gpui::rgb(0xebebeb).into();
+    ink.a = alpha;
+    ink
+}
+
 #[test]
-#[ignore = "Requires a Metal device; run explicitly on macOS"]
+fn every_marker_begins_and_ends_with_a_quad_the_renderer_recognises() {
+    let markers = [
+        Marker::CornerClip { corner: 3 },
+        Marker::EdgeFade {
+            top: 16.,
+            bottom: 24.,
+        },
+        Marker::SideFade {
+            left: 0.,
+            right: 40.,
+        },
+        Marker::TextReveal {
+            start: -8.,
+            end: 18.,
+        },
+        Marker::BackgroundMask {
+            empty: true,
+            haze: false,
+            preview: false,
+            opacity: 0.5,
+        },
+    ];
+    let bounds = Bounds::new(
+        point(ScaledPixels(0.), ScaledPixels(0.)),
+        size(ScaledPixels(8.), ScaledPixels(8.)),
+    );
+    for marker in markers {
+        let quad = |begin| Quad {
+            order: 0,
+            border_style: Default::default(),
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: gpui::black().into(),
+            border_color: marker.color(begin),
+            corner_radii: Default::default(),
+            border_widths: Default::default(),
+        };
+        assert_eq!(edge_fade_kind(&quad(true)), Some(true), "{marker:?}");
+        assert_eq!(edge_fade_kind(&quad(false)), Some(false), "{marker:?}");
+    }
+}
+
+/// The React worker's vertical fade for a plain empty chat, as stops.
+fn react_fade(y: f32) -> f32 {
+    const STOPS: [(f32, f32); 7] = [
+        (0., 1.),
+        (0.19, 1.),
+        (0.30, 0.79),
+        (0.42, 0.50),
+        (0.54, 0.20),
+        (0.64, 0.05),
+        (0.72, 0.),
+    ];
+    for pair in STOPS.windows(2) {
+        if y <= pair[1].0 {
+            let t = ((y - pair[0].0) / (pair[1].0 - pair[0].0)).clamp(0., 1.);
+            return pair[0].1 + (pair[1].1 - pair[0].1) * t;
+        }
+    }
+    0.
+}
+
+fn headless() -> Option<MetalRenderer> {
+    metal::Device::system_default()?;
+    Some(MetalRenderer::new_headless(Arc::new(
+        parking_lot::Mutex::new(InstanceBufferPool::default()),
+    )))
+}
+
+#[test]
 fn rounded_children_restore_each_translucent_corner_without_touching_the_footer() {
-    use gpui::{Hsla, black, white};
-    use gpui_apple::metal_renderer::corner_clip_marker;
-    let mut renderer = MetalRenderer::new_headless(Arc::new(parking_lot::Mutex::new(
-        InstanceBufferPool::default(),
-    )));
+    use gpui::{black, white};
+    let Some(mut renderer) = headless() else {
+        return;
+    };
     renderer.update_transparency(true);
     let full = Bounds::new(
         point(ScaledPixels(0.), ScaledPixels(0.)),
@@ -51,7 +133,11 @@ fn rounded_children_restore_each_translucent_corner_without_touching_the_footer(
                 size(ScaledPixels(8.), ScaledPixels(8.)),
             );
             // Fully clipped corners do not occupy an unallocated scratch slot.
-            scene.insert_primitive(quad(outside, black(), corner_clip_marker(true, 0)));
+            scene.insert_primitive(quad(
+                outside,
+                black(),
+                Marker::CornerClip { corner: 0 }.color(true),
+            ));
             let marker = |begin, corner: usize| {
                 let (x, y) = corners[corner];
                 quad(
@@ -60,7 +146,10 @@ fn rounded_children_restore_each_translucent_corner_without_touching_the_footer(
                         size(ScaledPixels(8.), ScaledPixels(8.)),
                     ),
                     black(),
-                    corner_clip_marker(begin, corner as u8),
+                    Marker::CornerClip {
+                        corner: corner as u8,
+                    }
+                    .color(begin),
                 )
             };
             for corner in 0..4 {
@@ -70,7 +159,11 @@ fn rounded_children_restore_each_translucent_corner_without_touching_the_footer(
             for corner in 0..4 {
                 scene.insert_primitive(marker(false, corner));
             }
-            scene.insert_primitive(quad(outside, black(), corner_clip_marker(false, 0)));
+            scene.insert_primitive(quad(
+                outside,
+                black(),
+                Marker::CornerClip { corner: 0 }.color(false),
+            ));
         }
         scene.finish();
         renderer
@@ -88,13 +181,11 @@ fn rounded_children_restore_each_translucent_corner_without_touching_the_footer(
 }
 
 #[test]
-#[ignore = "Requires a Metal device; run explicitly on macOS"]
 fn title_particle_reveal_matches_opposed_css_masks_over_a_translucent_backdrop() {
-    use gpui::{Hsla, black, white};
-    use gpui_apple::metal_renderer::text_reveal_marker;
-    let mut renderer = MetalRenderer::new_headless(Arc::new(parking_lot::Mutex::new(
-        InstanceBufferPool::default(),
-    )));
+    use gpui::{black, white};
+    let Some(mut renderer) = headless() else {
+        return;
+    };
     renderer.update_transparency(true);
     let full = Bounds::new(
         point(ScaledPixels(0.), ScaledPixels(0.)),
@@ -121,9 +212,17 @@ fn title_particle_reveal_matches_opposed_css_masks_over_a_translucent_backdrop()
             gpui::rgba(0x20408080).into(),
             Default::default(),
         ));
-        scene.insert_primitive(quad(label, black(), text_reveal_marker(true, start, end)));
+        scene.insert_primitive(quad(
+            label,
+            black(),
+            Marker::TextReveal { start, end }.color(true),
+        ));
         scene.insert_primitive(quad(label, white(), Default::default()));
-        scene.insert_primitive(quad(label, black(), text_reveal_marker(false, start, end)));
+        scene.insert_primitive(quad(
+            label,
+            black(),
+            Marker::TextReveal { start, end }.color(false),
+        ));
         scene.finish();
         let image = renderer
             .render_scene_to_image(&scene, size(DevicePixels(120), DevicePixels(40)))
@@ -146,13 +245,11 @@ fn title_particle_reveal_matches_opposed_css_masks_over_a_translucent_backdrop()
 }
 
 #[test]
-#[ignore = "Requires a Metal device; run explicitly on macOS"]
 fn background_artwork_mask_rounds_fades_and_blurs_without_touching_the_backdrop() {
-    use gpui::{Edges, Hsla, black, white};
-    use gpui_apple::metal_renderer::background_mask_marker;
-    let mut renderer = MetalRenderer::new_headless(Arc::new(parking_lot::Mutex::new(
-        InstanceBufferPool::default(),
-    )));
+    use gpui::{Edges, black, white};
+    let Some(mut renderer) = headless() else {
+        return;
+    };
     renderer.update_transparency(true);
     let full = Bounds::new(
         point(ScaledPixels(0.), ScaledPixels(0.)),
@@ -177,7 +274,13 @@ fn background_artwork_mask_rounds_fades_and_blurs_without_touching_the_backdrop(
         scene.insert_primitive(quad(full, gpui::rgba(0x20408080).into()));
         let marker = |begin| {
             let mut q = quad(layer, black());
-            q.border_color = background_mask_marker(begin, empty, haze, false, 0.65);
+            q.border_color = Marker::BackgroundMask {
+                empty,
+                haze,
+                preview: false,
+                opacity: 0.65,
+            }
+            .color(begin);
             q.border_widths = Edges {
                 left: ScaledPixels(1.),
                 ..Default::default()
@@ -225,7 +328,7 @@ fn background_artwork_mask_rounds_fades_and_blurs_without_touching_the_backdrop(
     for percent in [30., 42., 54., 64., 72., 90.] {
         let y = (8. + 184. * percent / 100.) as u32;
         let fraction = (y as f32 + 0.5 - 8.) / 184.;
-        let fade = monocode_core::project_appearance::background_fade(fraction, true, false);
+        let fade = react_fade(fraction);
         let expected = 128. + 127. * 0.65 * fade;
         assert!(
             (plain.get_pixel(35, y)[3] as f32 - expected).abs() < 3.,
@@ -262,13 +365,11 @@ fn background_artwork_mask_rounds_fades_and_blurs_without_touching_the_backdrop(
 }
 
 #[test]
-#[ignore = "Requires a Metal device; run explicitly on macOS"]
 fn tab_title_fade_preserves_the_background_and_only_fades_the_right_edge() {
-    use gpui::{Hsla, black, white};
-    use gpui_apple::metal_renderer::horizontal_fade_marker;
-    let mut renderer = MetalRenderer::new_headless(Arc::new(parking_lot::Mutex::new(
-        InstanceBufferPool::default(),
-    )));
+    use gpui::{black, white};
+    let Some(mut renderer) = headless() else {
+        return;
+    };
     renderer.update_transparency(true);
     let full = Bounds::new(
         point(ScaledPixels(0.), ScaledPixels(0.)),
@@ -300,9 +401,25 @@ fn tab_title_fade_preserves_the_background_and_only_fades_the_right_edge() {
         label,
         Bounds::new(point(ScaledPixels(104.), ScaledPixels(4.)), label.size),
     ] {
-        scene.insert_primitive(quad(label, black(), horizontal_fade_marker(true, 40.)));
+        scene.insert_primitive(quad(
+            label,
+            black(),
+            Marker::SideFade {
+                left: 0.,
+                right: 40.,
+            }
+            .color(true),
+        ));
         scene.insert_primitive(quad(label, white(), Default::default()));
-        scene.insert_primitive(quad(label, black(), horizontal_fade_marker(false, 40.)));
+        scene.insert_primitive(quad(
+            label,
+            black(),
+            Marker::SideFade {
+                left: 0.,
+                right: 40.,
+            }
+            .color(false),
+        ));
     }
     scene.finish();
     let image = renderer
@@ -344,13 +461,11 @@ fn tab_title_fade_preserves_the_background_and_only_fades_the_right_edge() {
 }
 
 #[test]
-#[ignore = "Requires a Metal device; run explicitly on macOS"]
 fn tab_strip_fade_ramps_each_requested_side() {
-    use gpui::{Hsla, black, white};
-    use gpui_apple::metal_renderer::side_fade_marker;
-    let mut renderer = MetalRenderer::new_headless(Arc::new(parking_lot::Mutex::new(
-        InstanceBufferPool::default(),
-    )));
+    use gpui::{black, white};
+    let Some(mut renderer) = headless() else {
+        return;
+    };
     renderer.update_transparency(true);
     let full = Bounds::new(
         point(ScaledPixels(0.), ScaledPixels(0.)),
@@ -368,9 +483,17 @@ fn tab_strip_fade_ramps_each_requested_side() {
     };
     let mut render = |left: f32, right: f32| {
         let mut scene = Scene::default();
-        scene.insert_primitive(quad(full, black(), side_fade_marker(true, left, right)));
+        scene.insert_primitive(quad(
+            full,
+            black(),
+            Marker::SideFade { left, right }.color(true),
+        ));
         scene.insert_primitive(quad(full, white(), Default::default()));
-        scene.insert_primitive(quad(full, black(), side_fade_marker(false, left, right)));
+        scene.insert_primitive(quad(
+            full,
+            black(),
+            Marker::SideFade { left, right }.color(false),
+        ));
         scene.finish();
         renderer
             .render_scene_to_image(&scene, size(DevicePixels(200), DevicePixels(16)))
@@ -395,13 +518,11 @@ fn tab_strip_fade_ramps_each_requested_side() {
 }
 
 #[test]
-#[ignore = "Requires a Metal device; run explicitly on macOS"]
 fn transcript_fades_mask_the_group_and_preserve_the_native_background() {
-    use gpui::{Hsla, black, white};
-    use gpui_apple::metal_renderer::edge_fade_marker;
-    let mut renderer = MetalRenderer::new_headless(Arc::new(parking_lot::Mutex::new(
-        InstanceBufferPool::default(),
-    )));
+    use gpui::{black, white};
+    let Some(mut renderer) = headless() else {
+        return;
+    };
     renderer.update_transparency(true);
     let full = Bounds::new(
         point(ScaledPixels(0.), ScaledPixels(0.)),
@@ -427,11 +548,27 @@ fn transcript_fades_mask_the_group_and_preserve_the_native_background() {
         gpui::rgba(0x20408080).into(),
         Default::default(),
     ));
-    scene.insert_primitive(quad(mask, black(), edge_fade_marker(true, 16., 24.)));
+    scene.insert_primitive(quad(
+        mask,
+        black(),
+        Marker::EdgeFade {
+            top: 16.,
+            bottom: 24.,
+        }
+        .color(true),
+    ));
     // Overlapping fills must fade as one group, rather than accumulate alpha.
     scene.insert_primitive(quad(mask, white().opacity(0.6), Default::default()));
     scene.insert_primitive(quad(mask, white().opacity(0.6), Default::default()));
-    scene.insert_primitive(quad(mask, black(), edge_fade_marker(false, 16., 24.)));
+    scene.insert_primitive(quad(
+        mask,
+        black(),
+        Marker::EdgeFade {
+            top: 16.,
+            bottom: 24.,
+        }
+        .color(false),
+    ));
     // A control drawn after the mask must remain fully visible.
     let control = Bounds::new(
         point(ScaledPixels(18.), ScaledPixels(82.)),
@@ -472,11 +609,10 @@ fn transcript_fades_mask_the_group_and_preserve_the_native_background() {
 }
 
 #[test]
-#[ignore = "Requires a Metal device; run explicitly on macOS"]
 fn overlapping_shell_pane_and_hover_preserve_source_over_alpha() {
-    let mut renderer = MetalRenderer::new_headless(Arc::new(parking_lot::Mutex::new(
-        InstanceBufferPool::default(),
-    )));
+    let Some(mut renderer) = headless() else {
+        return;
+    };
     renderer.update_transparency(true);
     let bounds = Bounds::new(
         point(ScaledPixels(0.), ScaledPixels(0.)),
@@ -523,12 +659,11 @@ fn overlapping_shell_pane_and_hover_preserve_source_over_alpha() {
     );
 }
 #[test]
-#[ignore = "Requires a Metal device; run explicitly on macOS"]
 fn backdrop_marker_blurs_only_inside_its_rounded_bounds() {
-    use gpui::{Edges, Hsla, black, white};
-    let mut renderer = MetalRenderer::new_headless(Arc::new(parking_lot::Mutex::new(
-        InstanceBufferPool::default(),
-    )));
+    use gpui::{Edges, black, white};
+    let Some(mut renderer) = headless() else {
+        return;
+    };
     let full = Bounds::new(
         point(ScaledPixels(0.), ScaledPixels(0.)),
         size(ScaledPixels(64.), ScaledPixels(32.)),
@@ -564,7 +699,7 @@ fn backdrop_marker_blurs_only_inside_its_rounded_bounds() {
         2,
         glass,
         gpui::transparent_black(),
-        gpui_apple::metal_renderer::backdrop_blur_marker(6.),
+        crate::metal_renderer::backdrop_blur_marker(6.),
     ));
     scene.finish();
     let pixels = renderer
@@ -587,11 +722,10 @@ fn backdrop_marker_blurs_only_inside_its_rounded_bounds() {
 }
 
 #[test]
-#[ignore = "Requires a Metal device; run explicitly on macOS"]
 fn drop_shadows_paint_only_outside_their_element() {
-    let mut renderer = MetalRenderer::new_headless(Arc::new(parking_lot::Mutex::new(
-        InstanceBufferPool::default(),
-    )));
+    let Some(mut renderer) = headless() else {
+        return;
+    };
     renderer.update_transparency(true);
     let full = Bounds::new(
         point(ScaledPixels(0.), ScaledPixels(0.)),
@@ -625,31 +759,38 @@ fn drop_shadows_paint_only_outside_their_element() {
 }
 
 #[test]
-fn system_font_resolves_medium_to_its_own_face() {
-    use gpui::{FontRun, FontWeight, PlatformTextSystem, font, px};
-    let text = gpui_apple::AppleTextSystem::new();
-    let width = |weight| {
-        let mut f = font(".AppleSystemUIFont");
-        f.weight = weight;
-        let id = text.font_id(&f).unwrap();
-        (
-            id,
-            text.layout_line(
-                "Search",
-                px(14.),
-                &[FontRun {
-                    len: 6,
-                    font_id: id,
-                }],
-            )
-            .width,
-        )
+fn glass_of_different_sizes_in_one_frame_keeps_its_scratch_textures() {
+    let Some(mut renderer) = headless() else {
+        return;
     };
-    let (regular, regular_width) = width(FontWeight::NORMAL);
-    let (medium, medium_width) = width(FontWeight::MEDIUM);
-    let (semibold, _) = width(FontWeight::SEMIBOLD);
-    // `font-medium` labels (rail rows, search, titles) must not fall back to Regular.
-    assert_ne!(medium, regular);
-    assert_ne!(medium, semibold);
-    assert!(medium_width > regular_width);
+    let full = Bounds::new(
+        point(ScaledPixels(0.), ScaledPixels(0.)),
+        size(ScaledPixels(96.), ScaledPixels(64.)),
+    );
+    let glass = |order, x, width| Quad {
+        order,
+        border_style: Default::default(),
+        bounds: Bounds::new(
+            point(ScaledPixels(x), ScaledPixels(8.)),
+            size(ScaledPixels(width), ScaledPixels(24.)),
+        ),
+        content_mask: ContentMask { bounds: full },
+        background: gpui::transparent_black().into(),
+        border_color: crate::metal_renderer::backdrop_blur_marker(2.),
+        corner_radii: Corners::all(ScaledPixels(0.)),
+        border_widths: Default::default(),
+    };
+    let mut scene = Scene::default();
+    scene.insert_primitive(glass(0, 4., 30.));
+    scene.insert_primitive(glass(1, 40., 46.));
+    scene.finish();
+    let render = |renderer: &mut MetalRenderer| {
+        renderer
+            .render_scene_to_image(&scene, size(DevicePixels(96), DevicePixels(64)))
+            .unwrap();
+        renderer.backdrop_scratch_textures()
+    };
+    let first = render(&mut renderer);
+    assert_eq!(first.len(), 2, "one pair per region size");
+    assert_eq!(render(&mut renderer), first, "the next frame reuses both");
 }

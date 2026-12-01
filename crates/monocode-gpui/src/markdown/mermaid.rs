@@ -3,7 +3,10 @@ use super::*;
 use crate::ui::{Feedback, icon_button};
 use gpui::{ClipboardItem, Context, IntoElement, RenderImage, RenderOnce, Subscription, Task};
 use mermaid_rs_renderer::{LayoutConfig, Theme, compute_layout, parse_mermaid_strict, render_svg};
-use std::{collections::VecDeque, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    time::Duration,
+};
 #[path = "mermaid_curves.rs"]
 mod curves;
 use curves::flowchart_curves;
@@ -18,8 +21,8 @@ const SOURCE_HEIGHT: f32 = 320.;
 const LOADING_HEIGHT: f32 = 128.;
 const MAX_PREVIEW_HEIGHT: f32 = 640.;
 const PREVIEW_PADDING: f32 = 16.;
-const CACHE_BYTES: usize = 32 * 1024 * 1024;
-const CACHE_ITEMS: usize = 32;
+const CACHE_BYTES: usize = crate::memory_policy::MERMAID_BYTES;
+const CACHE_ITEMS: usize = crate::memory_policy::MERMAID_ITEMS;
 const MAX_SOURCE_BYTES: usize = 32 * 1024;
 const MAX_SOURCE_LINES: usize = 512;
 const MAX_GRAPH_ITEMS: usize = 256;
@@ -31,10 +34,13 @@ type PreviewKey = (SharedString, bool);
 #[derive(Default)]
 struct DiagramCache {
     entries: VecDeque<(PreviewKey, PreviewResult, usize)>,
+    /// How many previews show each key. A diagram on screen is never evicted.
+    users: HashMap<PreviewKey, usize>,
     generation: u64,
 }
 impl gpui::Global for DiagramCache {}
 
+/// Changes whenever a result lands that rows showing it have to measure again.
 pub(crate) fn generation(cx: &App) -> u64 {
     cx.try_global::<DiagramCache>()
         .map_or(0, |cache| cache.generation)
@@ -49,6 +55,12 @@ fn cached(key: &PreviewKey, cx: &mut App) -> Option<PreviewResult> {
     Some(result)
 }
 
+fn image_size(result: &PreviewResult) -> Option<(i32, i32)> {
+    let image = result.as_ref().ok()?;
+    let size = image.size(0);
+    Some((size.width.0, size.height.0))
+}
+
 fn remember(key: PreviewKey, result: PreviewResult, cx: &mut App) {
     let bytes = key.0.len()
         + result.as_ref().map_or(0, |image| {
@@ -56,30 +68,49 @@ fn remember(key: PreviewKey, result: PreviewResult, cx: &mut App) {
             size.width.0 as usize * size.height.0 as usize * 4
         });
     let cache = cx.default_global::<DiagramCache>();
-    cache.generation = cache.generation.wrapping_add(1);
     if bytes > CACHE_BYTES {
+        cache.generation = cache.generation.wrapping_add(1);
         return;
     }
     let mut evicted = Vec::new();
+    let mut resized = true;
     if let Some(ix) = cache.entries.iter().position(|entry| entry.0 == key)
-        && let Some((_, Ok(image), _)) = cache.entries.remove(ix)
+        && let Some((_, old, _)) = cache.entries.remove(ix)
     {
-        evicted.push(image);
+        resized = image_size(&old) != image_size(&result);
+        if let Ok(image) = old {
+            evicted.push(image);
+        }
+    }
+    if resized {
+        cache.generation = cache.generation.wrapping_add(1);
     }
     cache.entries.push_back((key, result, bytes));
     while cache.entries.len() > CACHE_ITEMS
         || cache.entries.iter().map(|entry| entry.2).sum::<usize>() > CACHE_BYTES
     {
-        if let Some((_, Ok(image), _)) = cache.entries.pop_front() {
+        let Some(ix) = cache
+            .entries
+            .iter()
+            .position(|entry| !cache.users.contains_key(&entry.0))
+        else {
+            break;
+        };
+        if let Some((_, Ok(image), _)) = cache.entries.remove(ix) {
             evicted.push(image);
         }
     }
-    for image in evicted {
-        cx.drop_image(image, None);
-        // Other panes may still be painting the same image; redraw them so
-        // they upload it again instead of referring to an evicted sprite.
-        cx.refresh_windows();
-    }
+    crate::image_memory::release(evicted, cx);
+}
+
+/// Pixels per diagram unit: at least two, since a small diagram is stretched to
+/// the pane's width and the window can move to a sharper display, but no more
+/// than what the preview's tallest box or the side limit can show.
+fn raster_scale(width: f32, height: f32, device_scale: f32) -> f32 {
+    let scale = device_scale.max(2.);
+    scale
+        .min((MAX_PREVIEW_HEIGHT - 2. * PREVIEW_PADDING) * scale / height)
+        .min(MAX_IMAGE_SIDE / width.max(height))
 }
 
 #[derive(IntoElement)]
@@ -111,32 +142,60 @@ impl Preview {
             .flash((), Duration::from_millis(1500), |this| &mut this.copied, cx);
     }
 
-    fn clear_image(&mut self, cx: &mut App) {
-        if let Some(Ok(image)) = self.result.take() {
-            let retained = cx.try_global::<DiagramCache>().is_some_and(|cache| {
-                cache
-                    .entries
-                    .iter()
-                    .any(|entry| matches!(&entry.1, Ok(cached) if cached.id == image.id))
-            });
+    /// Stop showing the current diagram. A cached one stays for the next row
+    /// that asks, unless the source itself moved on, as while it streams in:
+    /// that result belongs to a revision nobody will ask for again.
+    fn clear_image(&mut self, superseded_by: Option<&str>, cx: &mut App) {
+        let Some(key) = self.key.take() else {
+            return;
+        };
+        let result = self.result.take();
+        let cache = cx.default_global::<DiagramCache>();
+        if let Some(count) = cache.users.get_mut(&key) {
+            *count -= 1;
+            if *count == 0 {
+                cache.users.remove(&key);
+            }
+        }
+        if !cache.users.contains_key(&key)
+            && superseded_by.is_some_and(|source| source != key.0.as_ref())
+            && let Some(ix) = cache.entries.iter().position(|entry| entry.0 == key)
+        {
+            cache.entries.remove(ix);
+        }
+        if let Some(Ok(image)) = result {
+            let retained = cache
+                .entries
+                .iter()
+                .any(|entry| matches!(&entry.1, Ok(cached) if cached.id == image.id));
             if !retained {
-                cx.drop_image(image, None);
-                cx.refresh_windows();
+                crate::image_memory::release([image], cx);
             }
         }
     }
 
-    fn prepare(&mut self, source: SharedString, dark: bool, cx: &mut Context<Self>) {
+    fn prepare(
+        &mut self,
+        source: SharedString,
+        dark: bool,
+        device_scale: f32,
+        cx: &mut Context<Self>,
+    ) {
         if self.key.as_ref() == Some(&(source.clone(), dark)) {
             return;
         }
         self.task = None;
         self.copied.clear(&());
-        self.clear_image(cx);
+        self.clear_image(Some(source.as_ref()), cx);
         let key = (source.clone(), dark);
+        cx.default_global::<DiagramCache>()
+            .users
+            .entry(key.clone())
+            .and_modify(|count| *count += 1)
+            .or_insert(1);
         self.key = Some(key.clone());
         if self._release.is_none() {
-            self._release = Some(cx.on_release(|this, cx| this.clear_image(cx)));
+            self._release = Some(cx.on_release(|this, cx| this.clear_image(None, cx)));
         }
         if let Some(result) = cached(&key, cx) {
             self.result = Some(result);
@@ -149,7 +208,7 @@ impl Preview {
             // Completed work belongs only to this revision and theme.
             executor.timer(Duration::from_millis(150)).await;
             let result = executor
-                .spawn(async move { rasterize(&source, dark, &renderer) })
+                .spawn(async move { rasterize(&source, dark, device_scale, &renderer) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 remember(key, result.clone(), cx);
@@ -200,10 +259,11 @@ fn diagram_svg(source: &str, dark: bool) -> Result<(String, f32, f32), String> {
 fn rasterize(
     source: &str,
     dark: bool,
+    device_scale: f32,
     renderer: &gpui::SvgRenderer,
 ) -> Result<Arc<RenderImage>, String> {
     let (svg, width, height) = diagram_svg(source, dark)?;
-    let scale = (MAX_IMAGE_SIDE / width.max(height)).min(2.);
+    let scale = raster_scale(width, height, device_scale);
     let svg = renderer
         .parse_svg_without_images(svg.as_bytes())
         .map_err(|error| error.to_string())?;
@@ -240,8 +300,9 @@ impl RenderOnce for Diagram {
             cx,
             |_, _| Preview::default(),
         );
+        let scale = window.scale_factor();
         state.update(cx, |state, cx| {
-            state.prepare(self.fence.code.clone(), !is_light(), cx)
+            state.prepare(self.fence.code.clone(), !is_light(), scale, cx)
         });
         let preview = state.read(cx);
         let is_copied = preview.copied.is_shown(&());
@@ -413,6 +474,7 @@ impl RenderOnce for Diagram {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{point, size};
 
     struct Fixture {
         visible: bool,
@@ -840,11 +902,11 @@ mod tests {
     ) {
         let preview = cx.new(|_| Preview::default());
         preview.update(cx, |this, cx| {
-            this.prepare("not a diagram".into(), false, cx)
+            this.prepare("not a diagram".into(), false, 2., cx)
         });
         cx.run_until_parked();
         preview.update(cx, |this, cx| {
-            this.prepare("graph TD; A-->B".into(), false, cx)
+            this.prepare("graph TD; A-->B".into(), false, 2., cx)
         });
         cx.run_until_parked();
         preview.read_with(cx, |this, _| assert!(this.result.is_none()));
@@ -857,7 +919,7 @@ mod tests {
         assert!(size.width.0 > 0 && size.height.0 > 0);
         assert!(size.width.0 <= MAX_IMAGE_SIDE as i32 && size.height.0 <= MAX_IMAGE_SIDE as i32);
         preview.update(cx, |this, cx| {
-            this.prepare("graph TD; A-->B".into(), false, cx)
+            this.prepare("graph TD; A-->B".into(), false, 2., cx)
         });
         preview.read_with(cx, |this, _| {
             assert!(Arc::ptr_eq(
@@ -866,7 +928,7 @@ mod tests {
             ))
         });
         preview.update(cx, |this, cx| {
-            this.prepare("graph TD; A-->B".into(), true, cx)
+            this.prepare("graph TD; A-->B".into(), true, 2., cx)
         });
         preview.read_with(cx, |this, _| assert!(this.result.is_none()));
         cx.run_until_parked();
@@ -879,7 +941,7 @@ mod tests {
             ))
         });
         preview.update(cx, |this, cx| {
-            this.prepare("not a diagram".into(), true, cx)
+            this.prepare("not a diagram".into(), true, 2., cx)
         });
         cx.run_until_parked();
         cx.executor().advance_clock(Duration::from_millis(200));
@@ -887,11 +949,122 @@ mod tests {
         preview.read_with(cx, |this, _| assert!(matches!(this.result, Some(Err(_)))));
     }
 
+    fn pixels(side: u32) -> Arc<RenderImage> {
+        Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::new(side, side),
+        )]))
+    }
+
+    #[test]
+    fn rasterising_never_asks_for_more_than_the_display_or_the_preview_can_show() {
+        // Two pixels per unit on any display, as many as a sharper one has.
+        assert_eq!(raster_scale(400., 200., 2.), 2.);
+        assert_eq!(raster_scale(400., 200., 1.), 2.);
+        assert_eq!(raster_scale(400., 200., 3.), 3.);
+        // A tall diagram is shown at most 608pt high, so no more pixels than that.
+        let tall = raster_scale(300., 2000., 2.);
+        assert!(2000. * tall <= (MAX_PREVIEW_HEIGHT - 2. * PREVIEW_PADDING) * 2. + 0.01);
+        // A wide one stops at the side limit.
+        assert!(5000. * raster_scale(5000., 100., 2.) <= MAX_IMAGE_SIDE + 0.01);
+    }
+
+    #[gpui::test]
+    fn a_diagram_on_screen_is_never_evicted_and_an_unused_one_goes_first(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let shown = pixels(1024);
+            remember(("shown".into(), false), Ok(shown), cx);
+            cx.default_global::<DiagramCache>()
+                .users
+                .insert(("shown".into(), false), 1);
+            for n in 0..12 {
+                remember((format!("other-{n}").into(), false), Ok(pixels(1024)), cx);
+            }
+            let cache = cx.global::<DiagramCache>();
+            assert!(cache.entries.iter().any(|entry| entry.0.0 == "shown"));
+            let bytes: usize = cache.entries.iter().map(|entry| entry.2).sum();
+            assert!(bytes <= CACHE_BYTES, "{bytes} bytes kept");
+            assert!(!cache.entries.iter().any(|entry| entry.0.0 == "other-0"));
+        });
+    }
+
+    #[gpui::test]
+    fn a_result_that_lands_again_at_the_same_size_does_not_remeasure_every_row(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            remember(("graph".into(), false), Ok(pixels(64)), cx);
+            let landed = generation(cx);
+            remember(("graph".into(), false), Ok(pixels(64)), cx);
+            assert_eq!(generation(cx), landed);
+            remember(("graph".into(), false), Ok(pixels(128)), cx);
+            assert_ne!(generation(cx), landed);
+        });
+    }
+
+    #[gpui::test]
+    fn an_edited_source_drops_the_revision_it_replaced_but_a_theme_switch_keeps_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let preview = cx.new(|_| Preview::default());
+        let show = |cx: &mut gpui::TestAppContext, source: &'static str, dark| {
+            preview.update(cx, |this, cx| this.prepare(source.into(), dark, 2., cx));
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(200));
+            cx.run_until_parked();
+        };
+        let cached_now = |cx: &mut gpui::TestAppContext, source: &'static str, dark| {
+            cx.update(|cx| cached(&(source.into(), dark), cx).is_some())
+        };
+        show(cx, "graph LR; A-->B", false);
+        show(cx, "graph LR; A-->B", true);
+        assert!(
+            cached_now(cx, "graph LR; A-->B", false),
+            "a theme switch can come back"
+        );
+        show(cx, "graph LR; A-->B-->C", true);
+        assert!(
+            !cached_now(cx, "graph LR; A-->B", true),
+            "the half-streamed revision is not kept"
+        );
+        assert!(cached_now(cx, "graph LR; A-->B-->C", true));
+    }
+
+    #[gpui::test]
+    fn leaving_a_diagram_during_a_draw_gives_its_sprite_back(cx: &mut gpui::TestAppContext) {
+        let image = pixels(8);
+        let preview = cx.new(|_| Preview {
+            key: Some(("old source".into(), false)),
+            result: Some(Ok(image.clone())),
+            ..Default::default()
+        });
+        let window = cx.add_empty_window();
+        window.draw(point(px(0.), px(0.)), size(px(10.), px(10.)), {
+            let image = image.clone();
+            move |_, _| gpui::img(image.clone()).into_any_element()
+        });
+        assert!(window.update(|window, _| window.has_image_atlas_entry(&image)));
+        // Preparing a new source inside the draw drops the old image while
+        // this window is mid-update.
+        window.draw(point(px(0.), px(0.)), size(px(10.), px(10.)), {
+            let preview = preview.clone();
+            move |_, cx| {
+                preview.update(cx, |this, cx| {
+                    this.prepare("new source".into(), false, 2., cx)
+                });
+                div().into_any_element()
+            }
+        });
+        window.run_until_parked();
+        window.update(|window, _| assert!(!window.has_image_atlas_entry(&image)));
+    }
+
     #[gpui::test]
     fn cache_reuses_pixels_after_row_release_and_bounds_errors(cx: &mut gpui::TestAppContext) {
         let preview = cx.new(|_| Preview::default());
         preview.update(cx, |this, cx| {
-            this.prepare("graph LR; A-->B".into(), false, cx)
+            this.prepare("graph LR; A-->B".into(), false, 2., cx)
         });
         cx.run_until_parked();
         cx.executor().advance_clock(Duration::from_millis(200));
@@ -903,13 +1076,16 @@ mod tests {
         cx.run_until_parked();
         let remounted = cx.new(|_| Preview::default());
         remounted.update(cx, |this, cx| {
-            this.prepare("graph LR; A-->B".into(), false, cx);
+            this.prepare("graph LR; A-->B".into(), false, 2., cx);
             assert!(this.task.is_none());
             assert!(Arc::ptr_eq(
                 this.result.as_ref().unwrap().as_ref().unwrap(),
                 &image
             ));
         });
+        drop(remounted);
+        // Dropped entities are released at the end of an update.
+        cx.update(|_| {});
         cx.update(|cx| {
             for n in 0..CACHE_ITEMS * 3 {
                 remember(

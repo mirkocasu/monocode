@@ -720,7 +720,7 @@ pub(crate) struct TranscriptView {
     /// snapshot is out copies the rows once.
     source: Arc<Vec<Row>>,
     source_bytes: usize,
-    attachment_images: HashMap<String, gpui::Entity<attachments::Photo>>,
+    attachment_images: attachments::PhotoCache,
     visuals: crate::visuals::pool::VisualPool<usize>,
     /// Entrance clocks by visual id, which outlive an evicted view.
     visual_entrances: HashMap<String, crate::visuals::dither::Motion>,
@@ -2540,7 +2540,7 @@ impl TranscriptView {
             work_item_cards: Default::default(),
             source: Default::default(),
             source_bytes: 0,
-            attachment_images: HashMap::new(),
+            attachment_images: Default::default(),
             visuals: crate::visuals::pool::VisualPool::new(crate::visuals::pool::RETAINED),
             visual_entrances: HashMap::new(),
             placed: HashSet::new(),
@@ -4827,7 +4827,9 @@ impl TranscriptView {
         let attachments = message.attachments.clone();
         // A Mono's chat shows sent images above the bubble, like photos in a
         // messaging app; only other files stay inside it.
-        let (photos, bubble_files) = if user && first && self.mono {
+        let (photos, bubble_files) = if !(user && first) {
+            (Vec::new(), Vec::new())
+        } else if self.mono {
             attachments::split_photos(&attachments)
         } else {
             (Vec::new(), attachments.to_vec())
@@ -6094,13 +6096,13 @@ pub(crate) fn floating_surface() -> impl IntoElement {
 
 fn paint_edge_fade(bounds: Bounds<Pixels>, begin: bool, window: &mut Window) {
     #[cfg(target_os = "macos")]
-    window.paint_quad(gpui::fill(bounds, gpui::black()).border_color(
-        gpui_apple::metal_renderer::edge_fade_marker(
-            begin,
-            TOP_FADE * window.scale_factor(),
-            BOTTOM_INSET * window.scale_factor(),
-        ),
-    ));
+    window.paint_quad(
+        gpui_apple::metal_renderer::Marker::EdgeFade {
+            top: TOP_FADE * window.scale_factor(),
+            bottom: BOTTOM_INSET * window.scale_factor(),
+        }
+        .quad(begin, bounds),
+    );
     // A color overlay cannot mask text without tinting the pane and creating
     // a seam above the composer. Only the Metal backend supports a real mask.
     #[cfg(not(target_os = "macos"))]
@@ -7642,22 +7644,16 @@ mod scroll_tests {
             .update(cx, |view, w, cx| {
                 #[cfg(target_os = "macos")]
                 {
+                    let fade = gpui_apple::metal_renderer::Marker::EdgeFade {
+                        top: TOP_FADE * w.scale_factor(),
+                        bottom: BOTTOM_INSET * w.scale_factor(),
+                    };
                     let markers: Vec<_> = w
                         .painted_quads()
                         .into_iter()
                         .filter(|q| {
-                            q.border_color
-                                == gpui_apple::metal_renderer::edge_fade_marker(
-                                    true,
-                                    TOP_FADE * w.scale_factor(),
-                                    BOTTOM_INSET * w.scale_factor(),
-                                )
-                                || q.border_color
-                                    == gpui_apple::metal_renderer::edge_fade_marker(
-                                        false,
-                                        TOP_FADE * w.scale_factor(),
-                                        BOTTOM_INSET * w.scale_factor(),
-                                    )
+                            q.border_color == fade.color(true)
+                                || q.border_color == fade.color(false)
                         })
                         .collect();
                     assert_eq!(

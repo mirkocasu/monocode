@@ -7,7 +7,7 @@ use monocode_core::visual::VisualDocument;
 use std::{borrow::Borrow, collections::HashMap, hash::Hash, sync::Arc, time::Instant};
 
 /// How many visual views a host keeps.
-pub(crate) const RETAINED: usize = 8;
+pub(crate) const RETAINED: usize = crate::memory_policy::VISUALS_RETAINED;
 
 struct Pooled {
     document: Arc<VisualDocument>,

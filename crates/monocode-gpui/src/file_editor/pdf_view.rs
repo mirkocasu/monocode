@@ -19,20 +19,7 @@ const SETTLE: Duration = Duration::from_millis(300);
 const CLOSE_HIDDEN: Duration = Duration::from_secs(60);
 
 /// Metal's largest texture side; a longer raster could never be uploaded.
-const MAX_RASTER_SIDE: f32 = 16384.;
-
-/// Frees page sprites once the window being updated is back in the app:
-/// `drop_image` cannot reach a window while it is drawing or handling input.
-pub(super) fn release(images: Vec<Arc<RenderImage>>, cx: &mut App) {
-    if images.is_empty() {
-        return;
-    }
-    cx.defer(move |cx| {
-        for image in images {
-            cx.drop_image(image, None);
-        }
-    });
-}
+const MAX_RASTER_SIDE: f32 = crate::image_memory::ATLAS_MAX_SIDE as f32;
 
 /// The pixel size a page of this many GPUI pixels is drawn at: what the
 /// display shows, within the memory and texture limits.
@@ -295,8 +282,8 @@ impl MediaPreview {
     pub(super) fn pdf_release(&mut self, cx: &mut App) {
         if let Kind::Pdf(state) = &mut self.kind {
             state.wanted.clear();
-            let images = state.rasters.drain().map(|(_, r)| r.image).collect();
-            release(images, cx);
+            let images: Vec<_> = state.rasters.drain().map(|(_, r)| r.image).collect();
+            crate::image_memory::release(images, cx);
         }
     }
     fn pdf_sizes(&self) -> &[(f32, f32)] {
@@ -443,7 +430,7 @@ impl MediaPreview {
                     generation,
                 };
                 if let Some(old) = state.rasters.insert(page, raster) {
-                    release(vec![old.image], cx);
+                    crate::image_memory::release([old.image], cx);
                 }
             }
             None => {
@@ -472,12 +459,12 @@ impl MediaPreview {
             .copied()
             .filter(|page| !keep.contains(page))
             .collect();
-        let gone = gone
+        let gone: Vec<_> = gone
             .into_iter()
             .filter_map(|page| state.rasters.remove(&page))
             .map(|raster| raster.image)
             .collect();
-        release(gone, cx);
+        crate::image_memory::release(gone, cx);
         let mut wanted: Vec<(usize, u32, u32)> = draw
             .filter_map(|page| {
                 let &(_, _, width, height) = layout.pages.get(page)?;

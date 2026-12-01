@@ -3,7 +3,7 @@ use derive_more::{Deref, DerefMut};
 use etagere::BucketedAtlasAllocator;
 use gpui::{
     AtlasBackend, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind, AtlasTextureList,
-    AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
+    AtlasTile, AtlasUsage, Bounds, DevicePixels, PlatformAtlas, Point, Size,
 };
 use metal::Device;
 use parking_lot::Mutex;
@@ -11,6 +11,9 @@ use std::{
     borrow::Cow,
     sync::atomic::{AtomicU64, Ordering},
 };
+
+/// Max texture size on all modern Apple GPUs. Anything bigger than that crashes in validateWithDevice.
+const MAX_ATLAS_SIDE: i32 = 16384;
 
 /// Bytes of atlas textures alive, monochrome then polychrome, for diagnostics.
 static TEXTURE_BYTES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -69,6 +72,19 @@ impl MetalAtlas {
         })))
     }
 
+    /// The textures this atlas holds, for tests and diagnostics.
+    pub fn texture_count(&self) -> usize {
+        let state = self.0.lock();
+        let backend = &state.backend;
+        backend
+            .monochrome_textures
+            .textures
+            .iter()
+            .chain(&backend.polychrome_textures.textures)
+            .flatten()
+            .count()
+    }
+
     /// Returns the GPU texture backing `id`, or `None` once every tile in it
     /// has been removed. A scene can still reference such a texture when a
     /// cached view replays a paint from before the image was dropped, so
@@ -115,6 +131,34 @@ impl PlatformAtlas for MetalAtlas {
             drop(textures.monochrome_textures.drain());
             drop(textures.polychrome_textures.drain());
         });
+    }
+
+    fn begin_frame(&self) {
+        self.0.lock().begin_frame();
+    }
+
+    fn evict_idle(&self, idle_frames: u64) -> usize {
+        self.0.lock().evict_idle(idle_frames, |key, tile| {
+            let (bucket, bytes) = tile_bytes(key, tile);
+            TILE_BYTES[bucket].fetch_sub(bytes, Ordering::Relaxed);
+        })
+    }
+
+    fn usage(&self) -> AtlasUsage {
+        let state = self.0.lock();
+        let backend = &state.backend;
+        let bytes = backend
+            .monochrome_textures
+            .textures
+            .iter()
+            .chain(&backend.polychrome_textures.textures)
+            .flatten()
+            .map(|texture| texture.bytes)
+            .sum();
+        AtlasUsage {
+            frames: state.frame(),
+            bytes,
+        }
     }
 
     fn remove(&self, key: &AtlasKey) {
@@ -177,6 +221,11 @@ impl MetalAtlasTextures {
         size: Size<DevicePixels>,
         texture_kind: AtlasTextureKind,
     ) -> Option<AtlasTile> {
+        // A texture is never larger than this, so a bigger tile could not be
+        // placed in a fresh one; refuse it rather than leave an empty texture.
+        if size.width.0 > MAX_ATLAS_SIDE || size.height.0 > MAX_ATLAS_SIDE {
+            return None;
+        }
         {
             let textures = match texture_kind {
                 AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
@@ -206,10 +255,9 @@ impl MetalAtlasTextures {
             width: DevicePixels(1024),
             height: DevicePixels(1024),
         };
-        // Max texture size on all modern Apple GPUs. Anything bigger than that crashes in validateWithDevice.
         const MAX_ATLAS_SIZE: Size<DevicePixels> = Size {
-            width: DevicePixels(16384),
-            height: DevicePixels(16384),
+            width: DevicePixels(MAX_ATLAS_SIDE),
+            height: DevicePixels(MAX_ATLAS_SIDE),
         };
         let size = min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE);
         let texture_descriptor = metal::TextureDescriptor::new();
@@ -488,6 +536,51 @@ mod tests {
         atlas.remove(&big_key_a);
         let tile_b = insert_tile(&atlas, big_key_b, big);
         assert_eq!(tile_b.texture_id, keeper_tile.texture_id);
+    }
+
+    #[test]
+    fn test_oversized_tile_is_refused_without_leaving_a_texture() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let key = make_image_key(1, 0);
+        let result = atlas.get_or_insert_with(key.clone(), &mut || {
+            let size = Size {
+                width: DevicePixels(1280),
+                height: DevicePixels(MAX_ATLAS_SIDE + 1),
+            };
+            Ok(Some((
+                size,
+                Cow::Owned(vec![0u8; 1280 * (MAX_ATLAS_SIDE as usize + 1) * 4]),
+            )))
+        });
+        assert!(result.is_err());
+        assert_eq!(atlas.texture_count(), 0);
+        assert_eq!(atlas.usage().bytes, 0);
+    }
+
+    #[test]
+    fn test_idle_tiles_are_evicted_and_their_textures_freed() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let small = Size {
+            width: DevicePixels(64),
+            height: DevicePixels(64),
+        };
+        let idle = make_image_key(1, 0);
+        let tile = insert_tile(&atlas, idle.clone(), small);
+        for _ in 0..4 {
+            atlas.begin_frame();
+        }
+        let used = make_image_key(2, 0);
+        insert_tile(&atlas, used.clone(), small);
+        assert_eq!(atlas.evict_idle(2), 1);
+        assert!(atlas.usage().bytes > 0, "the used tile keeps its texture");
+        assert_eq!(atlas.usage().frames, 4);
+        let _ = tile;
+        atlas.remove(&used);
+        assert_eq!(atlas.texture_count(), 0);
     }
 
     #[test]

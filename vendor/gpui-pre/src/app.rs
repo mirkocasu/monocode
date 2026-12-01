@@ -1320,6 +1320,36 @@ impl App {
         self.refresh_windows();
     }
 
+    /// Drop the sprites no frame drew in the last `idle_frames` frames from
+    /// every window's atlas, and redraw so no cached scene points at one. A
+    /// window mid-update is skipped. Returns how many sprites went.
+    pub fn evict_idle_sprites(&mut self, idle_frames: u64) -> usize {
+        let evicted: usize = self
+            .windows
+            .values_mut()
+            .flatten()
+            .map(|window| window.sprite_atlas.evict_idle(idle_frames))
+            .sum();
+        if evicted > 0 {
+            self.refresh_windows();
+        }
+        evicted
+    }
+
+    /// Frames drawn and texture bytes held, summed over every window's atlas.
+    pub fn sprite_atlas_usage(&self) -> crate::AtlasUsage {
+        self.windows
+            .values()
+            .flatten()
+            .fold(crate::AtlasUsage::default(), |total, window| {
+                let usage = window.sprite_atlas.usage();
+                crate::AtlasUsage {
+                    frames: total.frames + usage.frames,
+                    bytes: total.bytes + usage.bytes,
+                }
+            })
+    }
+
     #[inline(always)]
     pub(crate) fn update<R>(&mut self, update: impl FnOnce(&mut Self) -> R) -> R {
         self.start_update();

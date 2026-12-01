@@ -70,6 +70,15 @@ const INSTANCE_BUFFER_SHRINK_AFTER: Duration = Duration::from_secs(5);
 /// dropped at the next frame and made again when the effect returns.
 const SCRATCH_IDLE: Duration = Duration::from_secs(2);
 
+/// Sizes of frosted regions whose textures are kept at once.
+const BACKDROP_SCRATCH_SIZES: usize = 6;
+
+struct BackdropScratch {
+    original: metal::Texture,
+    blurred: metal::Texture,
+    used: Instant,
+}
+
 static SCRATCH_BYTES: AtomicU64 = AtomicU64::new(0);
 static INSTANCE_BUFFER_BYTES: AtomicU64 = AtomicU64::new(DEFAULT_INSTANCE_BUFFER_SIZE as u64);
 /// Bumped to make each renderer give back its spare GPU memory on its next
@@ -272,10 +281,10 @@ pub struct MetalRenderer {
     backdrop_composite_pipeline_state: metal::RenderPipelineState,
     /// `MPSImageGaussianBlur` kernels by sigma, most recently used last.
     backdrop_kernels: Vec<(f32, Retained<AnyObject>)>,
-    /// The snapshot and blurred copy of the last backdrop region, reused
-    /// while a popover keeps its size.
-    backdrop_scratch: Option<(metal::Texture, metal::Texture)>,
-    backdrop_used: Option<Instant>,
+    /// The snapshot and blurred copy of recent backdrop regions by size, so
+    /// glass of several sizes in one frame, such as a stack of toasts, keeps
+    /// its textures instead of making them again every frame.
+    backdrop_scratch: Vec<BackdropScratch>,
     edge_fade_pipeline_state: metal::RenderPipelineState,
     text_reveal_pipeline_state: metal::RenderPipelineState,
     edge_fade_scratch: Vec<(metal::Texture, metal::Texture)>,
@@ -606,8 +615,7 @@ impl MetalRenderer {
             surfaces_pipeline_state,
             backdrop_composite_pipeline_state,
             backdrop_kernels: Vec::new(),
-            backdrop_scratch: None,
-            backdrop_used: None,
+            backdrop_scratch: Vec::new(),
             edge_fade_pipeline_state,
             text_reveal_pipeline_state,
             edge_fade_scratch: Vec::new(),
@@ -998,10 +1006,7 @@ impl MetalRenderer {
         }
         self.background_blurs
             .truncate(self.background_blur_used.len());
-        if self.backdrop_used.as_ref().is_none_or(idle) {
-            self.backdrop_scratch = None;
-            self.backdrop_used = None;
-        }
+        self.backdrop_scratch.retain(|scratch| !idle(&scratch.used));
         if self.paths_used.as_ref().is_none_or(idle) {
             self.path_intermediate_texture = None;
             self.path_intermediate_msaa_texture = None;
@@ -1011,9 +1016,13 @@ impl MetalRenderer {
             .edge_fade_scratch
             .iter()
             .chain(&self.background_blurs)
-            .chain(&self.backdrop_scratch)
             .map(|(a, b)| texture_bytes(a) + texture_bytes(b))
             .sum::<u64>()
+            + self
+                .backdrop_scratch
+                .iter()
+                .map(|scratch| texture_bytes(&scratch.original) + texture_bytes(&scratch.blurred))
+                .sum::<u64>()
             + self
                 .path_intermediate_texture
                 .as_ref()
@@ -1598,12 +1607,14 @@ impl MetalRenderer {
         }
         let region = ((right - left) as u64, (bottom - top) as u64);
         let format = target.pixel_format();
-        let reusable = self.backdrop_scratch.as_ref().is_some_and(|(original, _)| {
-            original.width() == region.0
-                && original.height() == region.1
-                && original.pixel_format() == format
+        let found = self.backdrop_scratch.iter().position(|scratch| {
+            scratch.original.width() == region.0
+                && scratch.original.height() == region.1
+                && scratch.original.pixel_format() == format
         });
-        if !reusable {
+        let slot = if let Some(slot) = found {
+            slot
+        } else {
             let new_texture = || {
                 let descriptor = metal::TextureDescriptor::new();
                 descriptor.set_width(region.0);
@@ -1615,14 +1626,28 @@ impl MetalRenderer {
                 descriptor.set_storage_mode(metal::MTLStorageMode::Private);
                 self.device.new_texture(&descriptor)
             };
-            self.backdrop_scratch = Some((new_texture(), new_texture()));
-        }
-        self.backdrop_used = Some(Instant::now());
+            if self.backdrop_scratch.len() >= BACKDROP_SCRATCH_SIZES
+                && let Some(oldest) = self
+                    .backdrop_scratch
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, scratch)| scratch.used)
+                    .map(|(ix, _)| ix)
+            {
+                self.backdrop_scratch.swap_remove(oldest);
+            }
+            self.backdrop_scratch.push(BackdropScratch {
+                original: new_texture(),
+                blurred: new_texture(),
+                used: Instant::now(),
+            });
+            self.backdrop_scratch.len() - 1
+        };
+        self.backdrop_scratch[slot].used = Instant::now();
         let kernel = self.gaussian_kernel(sigma);
-        let (original, blurred) = self
-            .backdrop_scratch
-            .as_ref()
-            .expect("just ensured the backdrop scratch exists");
+        let BackdropScratch {
+            original, blurred, ..
+        } = &self.backdrop_scratch[slot];
 
         let blit = command_buffer.new_blit_command_encoder();
         blit.copy_from_texture(
@@ -1675,6 +1700,20 @@ impl MetalRenderer {
         encoder.set_fragment_texture(1, Some(original));
         encoder.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 6);
         encoder.end_encoding();
+    }
+
+    /// The backdrop scratch textures, as a size and an identity each.
+    #[cfg(test)]
+    pub(crate) fn backdrop_scratch_textures(&self) -> Vec<((u64, u64), usize)> {
+        self.backdrop_scratch
+            .iter()
+            .map(|scratch| {
+                (
+                    (scratch.original.width(), scratch.original.height()),
+                    scratch.original.as_ptr() as usize,
+                )
+            })
+            .collect()
     }
 
     /// The cached `MPSImageGaussianBlur` for `sigma` device pixels.
@@ -2190,10 +2229,77 @@ const CORNER_CLIP_BEGIN: f32 = 0.316228;
 const CORNER_CLIP_END: f32 = 0.331662;
 const EDGE_FADE_MAX: f32 = 4096.;
 
+/// An effect the renderer applies to the group drawn between a begin and an
+/// end marker quad. The quads carry the effect in `border_color`, so GPUI
+/// has to keep both: give them a nontransparent fill, and keep each on its own
+/// layer apart from the group's text, since GPUI otherwise batches a layer's
+/// quads before its text. All lengths are device pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Marker {
+    /// Restore the pixels outside one rounded corner after the group. The
+    /// quad covers only the radius-sized corner square; corners run clockwise
+    /// from the top left, and only these small tiles are captured.
+    CornerClip { corner: u8 },
+    /// Fade the group's top and bottom edges to the background drawn before
+    /// it, preserving native-window transparency and overlapping contents.
+    EdgeFade { top: f32, bottom: f32 },
+    /// The same group mask with ramps on the left and right edges, either of
+    /// which may be zero. A ramp stays anchored to a label when it is clipped.
+    SideFade { left: f32, right: f32 },
+    /// CSS linear alpha mask: opaque at `start`, transparent at `end`, as
+    /// signed offsets from the label's left edge in either order.
+    TextReveal { start: f32, end: f32 },
+    /// A source-image layer with a view-local fade, four rounded corners and
+    /// optional Haze. Give the quad a 1px left border to carry the display
+    /// scale.
+    BackgroundMask {
+        empty: bool,
+        haze: bool,
+        preview: bool,
+        opacity: f32,
+    },
+}
+
+impl Marker {
+    /// The `border_color` the begin or end quad carries.
+    pub fn color(self, begin: bool) -> Hsla {
+        match self {
+            Marker::CornerClip { corner } => corner_clip_marker(begin, corner),
+            Marker::EdgeFade { top, bottom } => edge_fade_marker(begin, top, bottom),
+            Marker::SideFade { left, right } => side_fade_marker(begin, left, right),
+            Marker::TextReveal { start, end } => text_reveal_marker(begin, start, end),
+            Marker::BackgroundMask {
+                empty,
+                haze,
+                preview,
+                opacity,
+            } => background_mask_marker(begin, empty, haze, preview, opacity),
+        }
+    }
+
+    /// The begin or end quad over `bounds`.
+    pub fn quad(self, begin: bool, bounds: Bounds<gpui::Pixels>) -> gpui::PaintQuad {
+        gpui::fill(bounds, gpui::black()).border_color(self.color(begin))
+    }
+
+    /// Paint `group` between this marker's begin and end quads over `bounds`,
+    /// each on its own layer.
+    pub fn bracket(
+        self,
+        bounds: Bounds<gpui::Pixels>,
+        window: &mut gpui::Window,
+        group: impl FnOnce(&mut gpui::Window),
+    ) {
+        window.paint_layer(bounds, |window| window.paint_quad(self.quad(true, bounds)));
+        window.paint_layer(bounds, group);
+        window.paint_layer(bounds, |window| window.paint_quad(self.quad(false, bounds)));
+    }
+}
+
 /// Restore the pixels outside one rounded corner after a group's drawing.
 /// The quad covers only the radius-sized corner square. Corners run clockwise
 /// from the top left. Only these small tiles are captured, not the whole pane.
-pub fn corner_clip_marker(begin: bool, corner: u8) -> Hsla {
+fn corner_clip_marker(begin: bool, corner: u8) -> Hsla {
     Hsla {
         h: if begin {
             CORNER_CLIP_BEGIN
@@ -2210,7 +2316,7 @@ pub fn corner_clip_marker(begin: bool, corner: u8) -> Hsla {
 /// are ignored; use a nontransparent fill so GPUI retains the marker quad.
 /// Heights are device pixels. The group fades to the actual background drawn
 /// before it, preserving native-window transparency and overlapping contents.
-pub fn edge_fade_marker(begin: bool, top: f32, bottom: f32) -> Hsla {
+fn edge_fade_marker(begin: bool, top: f32, bottom: f32) -> Hsla {
     Hsla {
         h: if begin {
             EDGE_FADE_BEGIN
@@ -2222,14 +2328,9 @@ pub fn edge_fade_marker(begin: bool, top: f32, bottom: f32) -> Hsla {
         a: 0.,
     }
 }
-/// The same transparent group mask, fading only the right edge. Width is in
-/// device pixels, so the ramp stays anchored to the label when it is clipped.
-pub fn horizontal_fade_marker(begin: bool, right: f32) -> Hsla {
-    side_fade_marker(begin, 0., right)
-}
 /// The horizontal mask with both sides: `left` and `right` are ramp widths in
 /// device pixels, either of which may be zero.
-pub fn side_fade_marker(begin: bool, left: f32, right: f32) -> Hsla {
+fn side_fade_marker(begin: bool, left: f32, right: f32) -> Hsla {
     Hsla {
         h: if begin {
             HORIZONTAL_FADE_BEGIN
@@ -2243,7 +2344,7 @@ pub fn side_fade_marker(begin: bool, left: f32, right: f32) -> Hsla {
 }
 /// CSS linear alpha mask: opaque at `start`, transparent at `end`. Stops
 /// are signed device-pixel offsets from the label's left edge, in either order.
-pub fn text_reveal_marker(begin: bool, start: f32, end: f32) -> Hsla {
+fn text_reveal_marker(begin: bool, start: f32, end: f32) -> Hsla {
     Hsla {
         h: if begin {
             TEXT_REVEAL_BEGIN
@@ -2257,7 +2358,7 @@ pub fn text_reveal_marker(begin: bool, start: f32, end: f32) -> Hsla {
 }
 /// A source-image layer with a view-local fade, four rounded corners and
 /// optional Haze. Give the marker a 1px left border to carry the display scale.
-pub fn background_mask_marker(
+fn background_mask_marker(
     begin: bool,
     empty: bool,
     haze: bool,
@@ -2287,7 +2388,7 @@ pub fn background_mask_marker(
 fn is_background_marker(quad: &Quad) -> bool {
     matches!(quad.border_color.h, BACKGROUND_BEGIN | BACKGROUND_END)
 }
-fn edge_fade_kind(quad: &Quad) -> Option<bool> {
+pub(crate) fn edge_fade_kind(quad: &Quad) -> Option<bool> {
     let c = quad.border_color;
     if c.a != 0. {
         return None;

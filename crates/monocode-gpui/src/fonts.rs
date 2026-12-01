@@ -195,4 +195,35 @@ mod tests {
         assert_eq!(font.family.as_ref(), "Menlo");
         assert!(font.fallbacks.is_none());
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_font_resolves_medium_to_its_own_face() {
+        use gpui::{FontRun, FontWeight, PlatformTextSystem, font, px};
+        let text = gpui_apple::AppleTextSystem::new();
+        let width = |weight| {
+            let mut f = font(".AppleSystemUIFont");
+            f.weight = weight;
+            let id = text.font_id(&f).unwrap();
+            (
+                id,
+                text.layout_line(
+                    "Search",
+                    px(14.),
+                    &[FontRun {
+                        len: 6,
+                        font_id: id,
+                    }],
+                )
+                .width,
+            )
+        };
+        let (regular, regular_width) = width(FontWeight::NORMAL);
+        let (medium, medium_width) = width(FontWeight::MEDIUM);
+        let (semibold, _) = width(FontWeight::SEMIBOLD);
+        // `font-medium` labels (rail rows, search, titles) must not fall back to Regular.
+        assert_ne!(medium, regular);
+        assert_ne!(medium, semibold);
+        assert!(medium_width > regular_width);
+    }
 }

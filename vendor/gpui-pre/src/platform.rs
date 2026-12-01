@@ -1753,10 +1753,34 @@ pub trait PlatformAtlas {
     /// what they draw again.
     fn clear(&self) {}
 
+    /// Count a drawn frame. Tiles are aged in frames, so an app that draws
+    /// nothing never loses any.
+    fn begin_frame(&self) {}
+
+    /// Drop the tiles no drawn frame asked for in the last `idle_frames`
+    /// frames. A scene replayed from before the call may still point at them.
+    fn evict_idle(&self, _idle_frames: u64) -> usize {
+        0
+    }
+
+    /// Frames drawn so far, and the bytes of every live texture.
+    fn usage(&self) -> AtlasUsage {
+        AtlasUsage::default()
+    }
+
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, _key: &AtlasKey) -> bool {
         false
     }
+}
+
+/// What a sprite atlas holds, for deciding when to give memory back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AtlasUsage {
+    /// Frames drawn through the atlas.
+    pub frames: u64,
+    /// Bytes of GPU textures backing it.
+    pub bytes: u64,
 }
 
 #[doc(hidden)]
@@ -1773,7 +1797,8 @@ pub trait AtlasBackend {
 
 #[doc(hidden)]
 pub struct AtlasState<Backend> {
-    tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+    tiles_by_key: FxHashMap<AtlasKey, (AtlasTile, u64)>,
+    frame: u64,
     pub backend: Backend,
 }
 
@@ -1781,6 +1806,7 @@ impl<Backend> AtlasState<Backend> {
     pub fn new(backend: Backend) -> Self {
         Self {
             tiles_by_key: FxHashMap::default(),
+            frame: 0,
             backend,
         }
     }
@@ -1791,12 +1817,22 @@ impl<Backend> AtlasState<Backend> {
 
     /// Every cached key and its tile.
     pub fn tiles(&self) -> impl Iterator<Item = (&AtlasKey, &AtlasTile)> {
-        self.tiles_by_key.iter()
+        self.tiles_by_key.iter().map(|(key, (tile, _))| (key, tile))
     }
 
     /// The tile cached for `key`, if any.
     pub fn tile(&self, key: &AtlasKey) -> Option<&AtlasTile> {
-        self.tiles_by_key.get(key)
+        self.tiles_by_key.get(key).map(|(tile, _)| tile)
+    }
+
+    /// Frames drawn so far, as counted by [`AtlasState::begin_frame`].
+    pub fn frame(&self) -> u64 {
+        self.frame
+    }
+
+    /// Mark the start of a drawn frame; tiles are aged in these.
+    pub fn begin_frame(&mut self) {
+        self.frame += 1;
     }
 
     pub fn clear(&mut self, reset_backend: impl FnOnce(&mut Backend)) {
@@ -1817,8 +1853,12 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
+        let frame = self.frame;
         match self.tiles_by_key.entry(key) {
-            Entry::Occupied(entry) => Ok(Some(*entry.get())),
+            Entry::Occupied(mut entry) => {
+                entry.get_mut().1 = frame;
+                Ok(Some(entry.get().0))
+            }
             Entry::Vacant(entry) => {
                 profiling::scope!("new tile");
                 let Some((size, bytes)) = build()? else {
@@ -1827,16 +1867,39 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
                 let tile = self
                     .backend
                     .insert(entry.key().texture_kind(), size, &bytes)?;
-                entry.insert(tile);
+                entry.insert((tile, frame));
                 Ok(Some(tile))
             }
         }
     }
 
     pub fn remove(&mut self, key: &AtlasKey) {
-        if let Some(tile) = self.tiles_by_key.remove(key) {
+        if let Some((tile, _)) = self.tiles_by_key.remove(key) {
             self.backend.remove(tile);
         }
+    }
+
+    /// Remove every tile no frame asked for in the last `idle_frames` frames,
+    /// handing each to `evicted` first. Returns how many went.
+    pub fn evict_idle(
+        &mut self,
+        idle_frames: u64,
+        mut evicted: impl FnMut(&AtlasKey, &AtlasTile),
+    ) -> usize {
+        let cutoff = self.frame.saturating_sub(idle_frames);
+        let idle: Vec<AtlasKey> = self
+            .tiles_by_key
+            .iter()
+            .filter(|(_, (_, used))| *used < cutoff)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &idle {
+            if let Some((tile, _)) = self.tiles_by_key.remove(key) {
+                evicted(key, &tile);
+                self.backend.remove(tile);
+            }
+        }
+        idle.len()
     }
 }
 
@@ -1895,6 +1958,21 @@ impl PlatformAtlas for HeadlessAtlas {
 
     fn clear(&self) {
         self.0.lock().clear(|_| {});
+    }
+
+    fn begin_frame(&self) {
+        self.0.lock().begin_frame();
+    }
+
+    fn evict_idle(&self, idle_frames: u64) -> usize {
+        self.0.lock().evict_idle(idle_frames, |_, _| {})
+    }
+
+    fn usage(&self) -> AtlasUsage {
+        AtlasUsage {
+            frames: self.0.lock().frame(),
+            bytes: 0,
+        }
     }
 
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
@@ -3617,6 +3695,31 @@ mod atlas_tests {
         assert_eq!(reset_calls, 1);
         assert!(!state.contains(&other_key));
         assert_eq!(state.backend.removed_tiles, vec![tile]);
+        Ok(())
+    }
+
+    #[test]
+    fn evict_idle_drops_only_tiles_no_recent_frame_asked_for() -> Result<()> {
+        let mut state = AtlasState::new(RecordingAtlasBackend::default());
+        let (stale, used, fresh) = (image_key(1), image_key(2), image_key(3));
+        for key in [&stale, &used] {
+            state.get_or_insert_with(key.clone(), &mut build_tile)?;
+        }
+        for _ in 0..10 {
+            state.begin_frame();
+        }
+        // A hit counts as use even though the tile is already cached.
+        state.get_or_insert_with(used.clone(), &mut build_tile)?;
+        state.get_or_insert_with(fresh.clone(), &mut build_tile)?;
+
+        let mut gone = Vec::new();
+        assert_eq!(state.evict_idle(5, |key, _| gone.push(key.clone())), 1);
+        assert!(gone == vec![stale.clone()]);
+        assert!(!state.contains(&stale));
+        assert!(state.contains(&used) && state.contains(&fresh));
+        assert_eq!(state.backend.removed_tiles.len(), 1);
+        // Nothing drawn since: nothing more is idle.
+        assert_eq!(state.evict_idle(5, |_, _| {}), 0);
         Ok(())
     }
 }
