@@ -76,7 +76,14 @@ impl Update {
     /// applying the result equals applying both in order. An update whose rows
     /// do not continue these (one was dropped in between) is handed back.
     pub(crate) fn absorb(&mut self, next: Update) -> Option<Update> {
-        if next.start > self.start + self.rows.len() {
+        let (held, incoming) = (
+            self.start..self.start + self.rows.len(),
+            next.start..next.start + next.rows.len(),
+        );
+        if !held.is_empty()
+            && !incoming.is_empty()
+            && (incoming.start > held.end || incoming.end < held.start)
+        {
             return Some(next);
         }
         let Update {
@@ -106,12 +113,20 @@ impl Update {
             status,
             end,
         } = next;
-        if start <= self.start {
+        // A patch overwrites its rows and leaves the ones after it, so held rows
+        // past the incoming ones survive, as they would applied one by one.
+        if held.is_empty() {
             self.start = start;
             self.rows = rows;
-        } else {
-            self.rows.truncate(start - self.start);
+        } else if !incoming.is_empty() {
+            let tail = self
+                .rows
+                .split_off((incoming.end - held.start).min(self.rows.len()));
+            self.rows
+                .truncate(incoming.start.saturating_sub(held.start));
             self.rows.extend(rows);
+            self.rows.extend(tail);
+            self.start = held.start.min(incoming.start);
         }
         self.worktree_cwd = worktree_cwd.or(self.worktree_cwd.take());
         self.commands = commands.or(self.commands.take());
@@ -134,6 +149,10 @@ impl Update {
         self.background = background.or(self.background.take());
         self.approvals.extend(approvals);
         self.approvals_resolved.extend(approvals_resolved);
+        // The reducer dismisses resolved questions before it shows new ones, so
+        // a question asked and resolved within the fold must not reach it.
+        self.questions
+            .retain(|question| !questions_resolved.contains(&question.id));
         self.questions.extend(questions);
         self.questions_resolved.extend(questions_resolved);
         self.handoff = handoff.or(self.handoff.take());
@@ -200,6 +219,60 @@ mod tests {
             (1, vec!["x", "a2", "b3", "d"]),
             "an update from an earlier row supersedes everything after it"
         );
+    }
+
+    #[test]
+    fn folded_rows_patch_the_view_as_the_updates_would_one_by_one() {
+        let mut held = Update::rows(2, &rows(&["a", "b", "c"]), "Streaming…");
+        assert!(
+            held.absorb(Update::rows(3, &rows(&["b2"]), "Streaming…"))
+                .is_none()
+        );
+        assert_eq!(
+            (held.start, texts(&held)),
+            (2, vec!["a", "b2", "c"]),
+            "a shorter patch leaves the rows after it"
+        );
+        assert!(held.absorb(Update::status("Ready")).is_none());
+        assert_eq!(
+            (held.start, texts(&held)),
+            (2, vec!["a", "b2", "c"]),
+            "an update without rows patches nothing"
+        );
+        let mut empty = Update::status("Connecting…");
+        assert!(
+            empty
+                .absorb(Update::rows(5, &rows(&["e"]), "Streaming…"))
+                .is_none()
+        );
+        assert_eq!((empty.start, texts(&empty)), (5, vec!["e"]));
+        let before = held.absorb(Update::rows(0, &rows(&["x"]), "Streaming…"));
+        assert_eq!(
+            before.map(|update| update.start),
+            Some(0),
+            "rows ending before the held ones leave a gap between them"
+        );
+    }
+
+    #[test]
+    fn a_question_asked_and_resolved_within_a_fold_is_never_shown() {
+        let question = Question {
+            id: "q".into(),
+            title: "Pick one".into(),
+            items: Vec::new(),
+            auto_resolve_at: None,
+        };
+        let mut held = Update {
+            questions: vec![question],
+            ..Update::status("Waiting for your answer")
+        };
+        let next = Update {
+            questions_resolved: vec!["q".into()],
+            ..Update::status("Streaming…")
+        };
+        assert!(held.absorb(next).is_none());
+        assert!(held.questions.is_empty());
+        assert_eq!(held.questions_resolved, ["q"]);
     }
 
     #[test]

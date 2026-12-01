@@ -437,15 +437,21 @@ fn serve(mut stream: TcpStream, hub: &Hub) -> Result<(), String> {
                     return Err("Visual receipt capacity reached".into());
                 }
             }
-            active
+            // Counted before it is sent, so a drain that takes it at once
+            // never brings the count below zero.
+            active.queued.fetch_add(1, Ordering::Relaxed);
+            if active
                 .send
                 .try_send(Publication {
                     document: wire.document,
                     reply,
                     generation,
                 })
-                .map_err(|_| "Visual publication queue unavailable")?;
-            active.queued.fetch_add(1, Ordering::Relaxed);
+                .is_err()
+            {
+                active.queued.fetch_sub(1, Ordering::Relaxed);
+                return Err("Visual publication queue unavailable".into());
+            }
             active.publications += 1;
             capability
                 .receipts

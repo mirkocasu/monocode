@@ -244,11 +244,7 @@ impl Conversation {
         };
         self.attach_account(cx);
         let settings = self.settings.clone();
-        let mut turn = TurnRequest {
-            environment: self.mono_environment.clone(),
-            ..Default::default()
-        };
-        turn.environment.extend(self.app_environment.clone());
+        let turn = self.bridged_request();
         let request = provider::Request {
             owner: None,
             kind,

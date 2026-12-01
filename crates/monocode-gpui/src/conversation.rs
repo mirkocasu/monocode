@@ -864,14 +864,17 @@ impl Conversation {
         let id = self.summary.id;
         let mono = self.mono.is_some();
         let work = cx.background_executor().spawn(async move {
-            let settings = locked(&store).and_then(|s| {
-                let operator = s.operator_in_history(id)?;
-                Ok(s.agent_settings(id)?.map(|mut settings| {
-                    settings.operator_enabled |= operator;
-                    settings
-                }))
-            });
-            let receipts = locked(&store).and_then(|s| s.turn_receipts(id));
+            let record = locked(&store).and_then(|s| s.history_record(id));
+            let settings = record
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|(_, operator)| {
+                    Ok(locked(&store)?.agent_settings(id)?.map(|mut settings| {
+                        settings.operator_enabled |= operator;
+                        settings
+                    }))
+                });
+            let receipts = record.map(|(receipts, _)| receipts);
             (
                 locked(&store)
                     .and_then(|s| {
@@ -1214,6 +1217,17 @@ impl Conversation {
         let prepared = self.completion.read(cx).prepare_prompt(text);
         (prepared != text).then_some(prepared)
     }
+    /// A request carrying this chat's Mono and the bridges it may call, which
+    /// every provider run for the chat starts from.
+    pub(super) fn bridged_request(&self) -> TurnRequest {
+        let mut environment = self.mono_environment.clone();
+        environment.extend(self.app_environment.clone());
+        TurnRequest {
+            mono: self.mono.clone(),
+            environment,
+            ..Default::default()
+        }
+    }
     fn start_turn(
         &mut self,
         prompt: String,
@@ -1303,9 +1317,9 @@ impl Conversation {
             .map(|p| p.disabled_skill_paths.clone())
             .unwrap_or_default();
         settings.model = self.model.clone();
-        request.mono = self.mono.clone();
-        request.environment = self.mono_environment.clone();
-        request.environment.extend(self.app_environment.clone());
+        let bridged = self.bridged_request();
+        request.mono = bridged.mono;
+        request.environment = bridged.environment;
         if !own_attachments
             && request.remote_action.as_ref().is_none_or(|action| {
                 (action["type"] == "send"
@@ -1445,16 +1459,12 @@ impl Conversation {
         }
         if self.needs_history_restore() || self.stopping {
             self.defer_history_action(
-                move |this, cx| {
-                    // Mono callers may configure their live context immediately
-                    // after installing a transfer. Keep that context at replay.
-                    match prompt {
-                        Some(prompt) if this.preserve_new_composer(cx) => {
-                            this.install_transfer(settings, None, cx);
-                            this.enqueue_restored_prompt(prompt, cx);
-                        }
-                        prompt => this.install_transfer(settings, prompt, cx),
+                move |this, cx| match prompt {
+                    Some(prompt) if this.preserve_new_composer(cx) => {
+                        this.install_transfer(settings, None, cx);
+                        this.enqueue_restored_prompt(prompt, cx);
                     }
+                    prompt => this.install_transfer(settings, prompt, cx),
                 },
                 cx,
             );

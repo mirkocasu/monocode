@@ -131,13 +131,14 @@ impl Store {
         }
         self.save_turns(id, receipts)
     }
-    /// Whether the history opened Operator access for this conversation, which
-    /// only imported desktop conversations record nowhere else.
-    pub fn operator_in_history(&self, id: i64) -> Result<bool, String> {
+    /// The receipts of a local conversation, and whether its history opened
+    /// Operator access, which only imported desktop conversations record
+    /// nowhere else. Both come from one read of the history.
+    pub fn history_record(&self, id: i64) -> Result<(crate::agent::TurnReceipts, bool), String> {
         if id < 0 || self.remote_session(id)?.is_some() {
-            return Ok(false);
+            return Ok(Default::default());
         }
-        self.history_grants_operator(id)
+        self.read_history_record(id)
     }
     pub fn save_context_usage(&self, id: i64, usage: &crate::context::Usage) -> Result<(), String> {
         // Usage is advisory; a schema without its columns must not fail a turn.

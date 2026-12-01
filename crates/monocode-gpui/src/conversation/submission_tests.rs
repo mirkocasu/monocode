@@ -649,6 +649,39 @@ fn a_started_turn_carries_the_mono_and_environment_only_in_its_request(cx: &mut 
         .unwrap();
 }
 
+/// Compaction and rewinds run outside a turn, but a Mono chat's Codex thread
+/// lives in the Mono's own home, so they need its context as much as a turn.
+#[gpui::test]
+fn every_provider_run_of_a_mono_chat_carries_its_mono_and_bridges(cx: &mut TestAppContext) {
+    let window = conversation(cx);
+    window
+        .update(cx, |view, _, cx| {
+            let mono = monocode_core::mono::Mono {
+                id: "mono".into(),
+                ..Default::default()
+            };
+            view.configure_mono(
+                mono,
+                "/tmp/monos".into(),
+                std::collections::HashMap::from([("MONO_KEY".into(), "secret".into())]),
+                cx,
+            );
+            view.app_environment
+                .insert("APP_KEY".into(), "bridge".into());
+            let request = view.bridged_request();
+            assert_eq!(
+                request
+                    .mono
+                    .as_ref()
+                    .map(|context| context.mono.id.as_str()),
+                Some("mono")
+            );
+            assert_eq!(request.environment["MONO_KEY"], "secret");
+            assert_eq!(request.environment["APP_KEY"], "bridge");
+        })
+        .unwrap();
+}
+
 #[gpui::test]
 fn an_update_that_does_not_end_the_turn_still_tells_the_chrome_about_a_new_title(
     cx: &mut TestAppContext,

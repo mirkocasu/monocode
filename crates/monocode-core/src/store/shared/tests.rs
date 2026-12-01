@@ -30,7 +30,7 @@ fn desktop_operator_access_restores_only_from_submitted_user_messages() {
     ] {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let (id, _) = saved(&store, json!([block]));
-        assert_eq!(store.operator_in_history(id).unwrap(), enabled);
+        assert_eq!(store.history_record(id).unwrap().1, enabled);
     }
 }
 

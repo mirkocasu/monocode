@@ -323,7 +323,7 @@ fn snapshot_load_restores_host_draft_without_replacing_unsent_composer(cx: &mut 
 /// The GPUI test executor runs the remote observer inline, so the host itself
 /// scripts the turn: it renames the conversation on sync 3 and goes idle on 4.
 /// The consumer folds what queued up, so the rename and the idle arrive
-/// together here; the update-by-update case is covered in `apply_tests`.
+/// together here; the update-by-update case is covered in `submission_tests`.
 #[gpui::test]
 fn a_host_title_change_reaches_the_busy_view_without_a_rename_request(cx: &mut TestAppContext) {
     let host = HostFixture::new(true, false);

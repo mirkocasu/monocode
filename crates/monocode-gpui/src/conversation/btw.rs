@@ -1881,8 +1881,7 @@ impl Conversation {
             return None;
         }
         let mut settings = self.settings.clone();
-        let mut environment = self.mono_environment.clone();
-        environment.extend(self.app_environment.clone());
+        let environment = self.bridged_request().environment;
         if provider != Kind::from_id(&self.summary.provider) {
             settings.account = crate::accounts::get(cx)
                 .map(|center| center.read(cx).selected(provider, self.execution_cwd()))

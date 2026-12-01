@@ -701,11 +701,12 @@ impl Store {
         settings.account.id = account.unwrap_or_else(|| crate::accounts::DEFAULT.into());
         Ok(Some(settings))
     }
-    /// Whether a user message in the history ever opened Operator access. A
-    /// conversation imported from the desktop app has no saved grant, so the
-    /// history is the only record; the whole history is read for it.
-    pub(super) fn history_grants_operator(&self, id: i64) -> Result<bool, String> {
-        Ok(self.session_blocks(id)?.iter().any(|block| {
+    /// The receipts the history carries, and whether a user message in it ever
+    /// opened Operator access. A conversation imported from the desktop app
+    /// has no saved grant, so the history is the only record of one.
+    pub(super) fn read_history_record(&self, id: i64) -> Result<(TurnReceipts, bool), String> {
+        let blocks = self.session_blocks(id)?;
+        let operator = blocks.iter().any(|block| {
             block["role"] == "user"
                 && block["draft"] != true
                 && block["internal"] != true
@@ -717,7 +718,8 @@ impl Store {
                         )
                         .is_some()
                     }))
-        }))
+        });
+        Ok((project_turns(&blocks)?, operator))
     }
     /// The receipts the history carries. Desktop blocks are authoritative, so
     /// this is the only place they are read from.
