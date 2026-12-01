@@ -2270,6 +2270,25 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_discarded_draft_deletes_its_staged_files(cx: &mut TestAppContext) {
+        let window = open(cx);
+        let staged =
+            paste_staging_dir().join(format!("test-{}.png", monocode_core::util::ids::new_id()));
+        std::fs::create_dir_all(paste_staging_dir()).unwrap();
+        std::fs::write(&staged, b"png").unwrap();
+        window
+            .update(cx, |view, window, cx| {
+                view.attachments.paths = vec![staged.clone()];
+                // Without the macOS panel, dismissing closes the window and
+                // the draft with it.
+                view.dismiss(window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!staged.exists());
+    }
+
+    #[gpui::test]
     fn launch_carries_the_workspace_choice_and_clears_the_draft(cx: &mut TestAppContext) {
         let window = open(cx);
         let launched = std::rc::Rc::new(std::cell::RefCell::new(None));
