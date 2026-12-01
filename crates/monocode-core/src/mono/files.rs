@@ -34,7 +34,32 @@ const HEARTBEAT_FILE: &str = "heartbeat.json";
 /// Larger than anything that would load: the soul and memory both have far
 /// smaller prompt budgets, this only stops a runaway write.
 const FILE_MAX: usize = 256 * 1024;
-pub const CONFLICT: &str = "conflict";
+
+/// Why [`save`] did not write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveError {
+    /// The file is no longer the version the caller read.
+    Conflict,
+    Failed(String),
+}
+impl std::fmt::Display for SaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflict => f.write_str("conflict"),
+            Self::Failed(error) => f.write_str(error),
+        }
+    }
+}
+impl From<SaveError> for String {
+    fn from(error: SaveError) -> Self {
+        error.to_string()
+    }
+}
+impl From<String> for SaveError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
 
 /// Serializes index updates, so two Monos opening at once cannot both read
 /// the old index and drop each other's entry.
@@ -136,11 +161,17 @@ fn read_optional(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
-fn read_index(root: &Path) -> AgentIndex {
-    std::fs::read_to_string(root.join(INDEX_FILE))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+/// The desktop app's index of Mono folders. One that cannot be read is an
+/// error: reading it as empty would start a Mono over in a new folder while
+/// its memory sits in the old one.
+fn read_index(root: &Path) -> Result<AgentIndex, String> {
+    let path = root.join(INDEX_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| format!("Cannot read the Mono index {}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AgentIndex::default()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
 }
 
 fn valid_id(id: &str) -> bool {
@@ -173,7 +204,7 @@ fn agent_dir(root: &Path, mono: &str, legacy_project: Option<&str>) -> Result<Pa
 /// the index so no other Mono can take it too.
 fn adopt_legacy_folder(root: &Path, dir: &Path, project: &str) -> Result<(), String> {
     let _guard = INDEX_LOCK.lock().map_err(|e| e.to_string())?;
-    let mut index = read_index(root);
+    let mut index = read_index(root)?;
     let Some(position) = index
         .agents
         .iter()
@@ -235,9 +266,9 @@ pub fn save(
     relative: &str,
     text: &str,
     expected_hash: Option<&str>,
-) -> Result<String, String> {
+) -> Result<String, SaveError> {
     if text.len() > FILE_MAX {
-        return Err(format!("{relative} is too large"));
+        return Err(format!("{relative} is too large").into());
     }
     let _guard = FILES_LOCK.lock().map_err(|e| e.to_string())?;
     let dir = agent_dir(root, mono, legacy_project)?;
@@ -245,7 +276,7 @@ pub fn save(
     if let Some(expected) = expected_hash {
         let current = read_optional(&path)?.unwrap_or_default();
         if content_hash(&current) != expected {
-            return Err(CONFLICT.into());
+            return Err(SaveError::Conflict);
         }
     }
     write_private(&path, text)?;
@@ -299,6 +330,17 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_index_is_reported_instead_of_starting_over() {
+        let root = temp_root();
+        std::fs::create_dir_all(root.join("old-id")).unwrap();
+        std::fs::write(root.join(INDEX_FILE), "{not json").unwrap();
+        let error = load(&root, "mono-a", Some("/code/app")).unwrap_err();
+        assert!(error.contains("Mono index"), "{error}");
+        assert!(!root.join("mono-a").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn refuses_to_overwrite_a_changed_file() {
         let root = temp_root();
         let files = load(&root, "m", None).unwrap();
@@ -320,7 +362,7 @@ mod tests {
                 "- b",
                 Some(&files.memory_hash)
             ),
-            Err(CONFLICT.into())
+            Err(SaveError::Conflict)
         );
         save(&root, "m", None, MEMORY_FILE, "- c", Some(&hash)).unwrap();
         save(&root, "m", None, SOUL_FILE, "soul", None).unwrap();
@@ -380,7 +422,7 @@ mod tests {
             .collect();
         assert_eq!(winners.len(), 1);
         for (_, result) in results.iter().filter(|(_, result)| result.is_err()) {
-            assert_eq!(result.as_ref().unwrap_err(), CONFLICT);
+            assert_eq!(result.as_ref().unwrap_err(), &SaveError::Conflict);
         }
         let saved = read(&root, "m", None, HABITS_FILE).unwrap();
         assert_eq!(saved.text.as_ref(), Some(&winners[0].0));

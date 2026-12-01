@@ -178,7 +178,6 @@ pub fn azure_devops_list_work_items(
     app: PathBuf,
     cwd: String,
     kind: String,
-    assigned_to_me: bool,
     state: String,
     limit: Option<u32>,
 ) -> Result<Vec<AzureDevOpsWorkItem>, String> {
@@ -188,7 +187,6 @@ pub fn azure_devops_list_work_items(
         &config,
         &repo,
         &kind,
-        assigned_to_me,
         &state,
         limit.unwrap_or(DEFAULT_LIMIT),
     )
@@ -250,7 +248,6 @@ fn azure_devops_list_work_items_for(
     config: &AzureDevOpsConfig,
     repo: &str,
     kind: &str,
-    assigned_to_me: bool,
     state: &str,
     limit: u32,
 ) -> Result<Vec<AzureDevOpsWorkItem>, String> {
@@ -258,14 +255,9 @@ fn azure_devops_list_work_items_for(
     let (project, repo_name) = split_repo(repo)?;
     let limit = limit.clamp(1, 100);
     if kind == "pr" {
-        let me = if assigned_to_me {
-            Some(azure_current_user_id(config)?)
-        } else {
-            None
-        };
-        return azure_list_prs_for(config, &project, &repo_name, me.as_deref(), state, limit);
+        return azure_list_prs_for(config, &project, &repo_name, state, limit);
     }
-    azure_list_wit_for(config, Some(&project), assigned_to_me, state, limit)
+    azure_list_wit_for(config, Some(&project), false, state, limit)
 }
 
 fn azure_devops_list_todos_for(
@@ -419,6 +411,16 @@ fn azure_devops_mr_diff_for(
     );
     let response = azure_get(config, &changes_path)?;
     let changes = parse_iteration_change_list(&response.value);
+    assemble_diff(&changes, response.truncated, |change| {
+        diff_iteration_file(config, &project, &repo_name, change, &source_sha, &base_sha)
+    })
+}
+
+fn assemble_diff(
+    changes: &[IterationChange],
+    mut truncated: bool,
+    mut diff_file: impl FnMut(&IterationChange) -> Result<FileDiff, String>,
+) -> Result<AzureDevOpsMrDiff, String> {
     let mut files: Vec<AzureDevOpsMrFile> = changes
         .iter()
         .map(|change| AzureDevOpsMrFile {
@@ -430,14 +432,17 @@ fn azure_devops_mr_diff_for(
     let mut patch = String::new();
     let mut additions = 0_i64;
     let mut deletions = 0_i64;
-    let mut truncated = response.truncated;
     let mut hunked = 0_usize;
+    let mut read_any = false;
+    let mut failure = None;
     for (index, change) in changes.iter().enumerate() {
         if hunked >= MAX_DIFF_HUNK_FILES {
             truncated = true;
             break;
         }
-        match diff_iteration_file(config, &project, &repo_name, change, &source_sha, &base_sha) {
+        let diff = diff_file(change);
+        read_any |= diff.is_ok();
+        match diff {
             Ok(FileDiff::Ready {
                 additions: file_adds,
                 deletions: file_dels,
@@ -462,11 +467,16 @@ fn azure_devops_mr_diff_for(
             Ok(FileDiff::Skipped { too_large }) => {
                 truncated = truncated || too_large;
             }
-            Err(_) => {
-                // A single unreadable file must not fail the whole diff; the
-                // file stays listed without hunks.
+            // A single unreadable file must not fail the whole diff; the file
+            // stays listed without hunks and the diff says it is incomplete.
+            Err(error) => {
+                failure.get_or_insert(error);
+                truncated = true;
             }
         }
+    }
+    if let Some(error) = failure.filter(|_| !read_any) {
+        return Err(error);
     }
     Ok(AzureDevOpsMrDiff {
         additions,
@@ -483,41 +493,17 @@ fn azure_list_prs_for(
     config: &AzureDevOpsConfig,
     project: &str,
     repo_name: &str,
-    assigned_user_id: Option<&str>,
     state: &str,
     limit: u32,
 ) -> Result<Vec<AzureDevOpsWorkItem>, String> {
     let repo = format!("{project}/{repo_name}");
-    let reviewer = assigned_user_id.map(str::trim).filter(|id| !id.is_empty());
     if state.trim().eq_ignore_ascii_case("all") {
-        let mut active = azure_fetch_prs(
-            config,
-            project,
-            repo_name,
-            &repo,
-            "active",
-            limit * 2,
-            reviewer,
-        )?;
-        let mut completed = azure_fetch_prs(
-            config,
-            project,
-            repo_name,
-            &repo,
-            "completed",
-            limit * 2,
-            reviewer,
-        )?;
+        let mut active = azure_fetch_prs(config, project, repo_name, &repo, "active", limit * 2)?;
+        let mut completed =
+            azure_fetch_prs(config, project, repo_name, &repo, "completed", limit * 2)?;
         // Abandoned PRs surface through the "all" view too, like closed GitHub PRs.
-        let mut abandoned = azure_fetch_prs(
-            config,
-            project,
-            repo_name,
-            &repo,
-            "abandoned",
-            limit * 2,
-            reviewer,
-        )?;
+        let mut abandoned =
+            azure_fetch_prs(config, project, repo_name, &repo, "abandoned", limit * 2)?;
         let mut items = Vec::new();
         items.append(&mut active);
         items.append(&mut completed);
@@ -526,7 +512,7 @@ fn azure_list_prs_for(
         items.truncate(limit as usize);
         return Ok(items);
     }
-    azure_fetch_prs(config, project, repo_name, &repo, "active", limit, reviewer)
+    azure_fetch_prs(config, project, repo_name, &repo, "active", limit)
 }
 
 fn azure_fetch_prs(
@@ -536,17 +522,12 @@ fn azure_fetch_prs(
     repo: &str,
     status: &str,
     limit: u32,
-    reviewer_id: Option<&str>,
 ) -> Result<Vec<AzureDevOpsWorkItem>, String> {
-    let reviewer = reviewer_id
-        .map(|id| format!("&searchCriteria.reviewerId={}", encode_segment(id)))
-        .unwrap_or_default();
     let path = format!(
-        "/{}/_apis/git/repositories/{}/pullrequests?searchCriteria.status={}{}&$top={}&api-version={}",
+        "/{}/_apis/git/repositories/{}/pullrequests?searchCriteria.status={}&$top={}&api-version={}",
         encode_segment(project),
         encode_segment(repo_name),
         status,
-        reviewer,
         limit.clamp(1, 100),
         API_VERSION
     );
@@ -653,6 +634,21 @@ fn azure_fetch_wit_batch(
     config: &AzureDevOpsConfig,
     ids: &[i64],
 ) -> Result<Vec<AzureDevOpsWorkItem>, String> {
+    let response = azure_get(config, &wit_batch_path(ids))?;
+    let rows = response
+        .value
+        .get("value")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Azure DevOps did not return work items".to_string())?;
+    let mut items: Vec<AzureDevOpsWorkItem> = rows.iter().filter_map(parse_wit).collect();
+    for item in items.iter_mut().filter(|item| item.url.is_empty()) {
+        item.url = wit_web_url(&config.url, &item.repo, item.number);
+    }
+    items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    Ok(items)
+}
+
+fn wit_batch_path(ids: &[i64]) -> String {
     let joined = ids
         .iter()
         .map(ToString::to_string)
@@ -669,18 +665,9 @@ fn azure_fetch_wit_batch(
         "System.TeamProject",
     ]
     .join(",");
-    let path = format!(
-        "/_apis/wit/workitems?ids={joined}&fields={fields}&$expand=relations&api-version={API_VERSION}"
-    );
-    let response = azure_get(config, &path)?;
-    let rows = response
-        .value
-        .get("value")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "Azure DevOps did not return work items".to_string())?;
-    let mut items: Vec<AzureDevOpsWorkItem> = rows.iter().filter_map(parse_wit).collect();
-    items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    Ok(items)
+    // Azure DevOps refuses $expand together with fields, and the list reads
+    // no relations.
+    format!("/_apis/wit/workitems?ids={joined}&fields={fields}&api-version={API_VERSION}")
 }
 
 // ---- Parsing ----
@@ -1106,10 +1093,8 @@ fn azure_file_content(
         encode_segment(sha.trim()),
         API_VERSION
     );
-    let (bytes, _) = match azure_get_bytes(config, &url_path) {
-        Ok(content) => content,
-        Err(error) if error == "Azure DevOps did not find that item" => return Ok(None),
-        Err(error) => return Err(error),
+    let Some((bytes, _)) = azure_get_bytes(config, &url_path)? else {
+        return Ok(None);
     };
     if bytes.len() > MAX_DIFF_FILE_BYTES {
         // Oversized bodies stay listed without hunks; the caller marks the
@@ -1423,6 +1408,15 @@ fn pr_repo_parts(row: &Value) -> (Option<String>, Option<String>) {
     (project, repo_name)
 }
 
+/// A work item's page, for responses without `_links`.
+fn wit_web_url(base_url: &str, project: &str, number: i64) -> String {
+    format!(
+        "{}/{}/_workitems/edit/{number}",
+        base_url.trim_end_matches('/'),
+        encode_segment(project.trim())
+    )
+}
+
 fn pr_web_url(config: &AzureDevOpsConfig, project: &str, repo: &str, number: i64) -> String {
     format!(
         "{}/{}/_git/{}/pullrequest/{}",
@@ -1611,16 +1605,24 @@ fn read_azure_response(
 }
 
 /// Raw-bytes variant for file content, which is not necessarily UTF-8 JSON.
-fn azure_get_bytes(config: &AzureDevOpsConfig, path: &str) -> Result<(Vec<u8>, bool), String> {
+/// None when there is no such item.
+fn azure_get_bytes(
+    config: &AzureDevOpsConfig,
+    path: &str,
+) -> Result<Option<(Vec<u8>, bool)>, String> {
     let url = format!("{}{}", config.url.trim_end_matches('/'), path);
     let agent = azure_agent();
+    let result = agent
+        .get(&url)
+        .set("Authorization", &basic_auth(&config.token))
+        .set("Accept", "application/json")
+        .set("User-Agent", USER_AGENT)
+        .call();
+    if matches!(result, Err(ureq::Error::Status(404, _))) {
+        return Ok(None);
+    }
     let (bytes, status, truncated) = read_azure_bytes(
-        agent
-            .get(&url)
-            .set("Authorization", &basic_auth(&config.token))
-            .set("Accept", "application/json")
-            .set("User-Agent", USER_AGENT)
-            .call(),
+        result,
         // One byte past the cap is enough to flag the content as too large
         // without buffering an unbounded blob.
         Some(MAX_DIFF_FILE_BYTES),
@@ -1629,7 +1631,7 @@ fn azure_get_bytes(config: &AzureDevOpsConfig, path: &str) -> Result<(Vec<u8>, b
         let body = String::from_utf8_lossy(&bytes);
         return Err(azure_http_error(status, &body));
     }
-    Ok((bytes, truncated))
+    Ok(Some((bytes, truncated)))
 }
 
 fn read_azure_bytes(
@@ -1949,12 +1951,12 @@ fn valid_repo_parts(project: &str, repo: &str) -> bool {
 
 // ---- Config storage ----
 
-fn config_path(app: &Path) -> Result<PathBuf, String> {
-    Ok(app.join("azure-devops-config.json"))
+fn config_path(app: &Path) -> PathBuf {
+    app.join("azure-devops-config.json")
 }
 
 fn read_config(app: &Path) -> Result<Option<AzureDevOpsConfig>, String> {
-    let path = config_path(app)?;
+    let path = config_path(app);
     match fs::read_to_string(path) {
         Ok(raw) => {
             let mut config: AzureDevOpsConfig = serde_json::from_str(&raw)
@@ -1977,7 +1979,7 @@ fn require_config(app: &Path) -> Result<AzureDevOpsConfig, String> {
 }
 
 fn write_config(app: &Path, config: &AzureDevOpsConfig) -> Result<(), String> {
-    let path = config_path(app)?;
+    let path = config_path(app);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
@@ -1986,10 +1988,49 @@ fn write_config(app: &Path, config: &AzureDevOpsConfig) -> Result<(), String> {
 }
 
 fn delete_config(app: &Path) -> Result<(), String> {
-    let path = config_path(app)?;
+    let path = config_path(app);
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_work_item_list_asks_for_fields_without_expand() {
+        let path = wit_batch_path(&[1, 2]);
+        assert!(path.contains("ids=1,2&fields=System.Id,"));
+        assert!(!path.contains("$expand"), "{path}");
+        let item =
+            parse_wit(&json!({"id": 7, "fields": {"System.TeamProject": "My Team"}})).unwrap();
+        assert!(item.url.is_empty());
+        assert_eq!(
+            wit_web_url("https://dev.azure.com/acme/", &item.repo, item.number),
+            "https://dev.azure.com/acme/My%20Team/_workitems/edit/7"
+        );
+    }
+
+    #[test]
+    fn unreadable_files_mark_the_diff_incomplete_and_fail_it_only_when_none_was_read() {
+        let changes: Vec<_> = ["big.bin", "gone.rs"]
+            .into_iter()
+            .map(|path| IterationChange {
+                path: path.into(),
+                change_type: "edit".into(),
+            })
+            .collect();
+        let diff = assemble_diff(&changes, false, |change| match change.path.as_str() {
+            "big.bin" => Ok(FileDiff::Skipped { too_large: false }),
+            _ => Err("Azure DevOps request failed (500)".into()),
+        })
+        .unwrap();
+        assert!(diff.truncated);
+        assert_eq!(diff.files.len(), 2);
+        let error = assemble_diff(&changes, false, |_| Err("expired token".into())).unwrap_err();
+        assert_eq!(error, "expired token");
     }
 }

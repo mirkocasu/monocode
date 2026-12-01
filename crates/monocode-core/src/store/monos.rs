@@ -1,5 +1,6 @@
 use super::{Session, Store};
-use rusqlite::OptionalExtension;
+use crate::transcript::Row;
+use rusqlite::{params, OptionalExtension};
 
 impl Store {
     /// Look up an existing Mono conversation independently of the sidebar.
@@ -50,6 +51,38 @@ impl Store {
             )
             .optional()
             .map_err(|e| e.to_string())
+    }
+    /// The transcript from its `turns`-th last user prompt on, for a recap.
+    /// A local session reads only those rows; other histories are stored as
+    /// one value and are cut after loading.
+    pub fn recent_turns(&self, session: i64, turns: usize) -> Result<Vec<Row>, String> {
+        if self.shared.is_some() || self.remote_session(session)?.is_some() {
+            let rows = self.load(session)?.rows;
+            let skip = rows.len() - crate::mono::recap::last_turns(&rows, turns).len();
+            return Ok(rows.into_iter().skip(skip).collect());
+        }
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT role,body,first,sent_at FROM native_rows WHERE session_id=?1 AND row_ix>=COALESCE(
+                    (SELECT row_ix FROM native_rows WHERE session_id=?1 AND role='user' AND first
+                     ORDER BY row_ix DESC LIMIT 1 OFFSET ?2),0)
+                 ORDER BY row_ix",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = statement
+            .query_map(params![session, turns.saturating_sub(1) as i64], |r| {
+                Ok(Row {
+                    role: r.get::<_, String>(0)?.into(),
+                    text: r.get(1)?,
+                    first: r.get(2)?,
+                    sent_at: r
+                        .get::<_, Option<i64>>(3)?
+                        .and_then(|at| u64::try_from(at).ok()),
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
     }
     /// Cheap freshness token; the blocks themselves are loaded only on change.
     pub fn mono_work_revision(&self, id: i64) -> Result<Option<(u64, u64, u64)>, String> {
@@ -151,17 +184,7 @@ impl Store {
         } else {
             "SELECT value AS block,key AS seq FROM sessions,json_each(sessions.blocks_json) WHERE sessions.id=?1"
         };
-        let query = format!(
-            r#"SELECT json_object('id',json_extract(block,'$.id'),'role',json_extract(block,'$.role'),
-            'artifactCards',json_extract(block,'$.artifactCards'),'monoSpawnedSessions',json_extract(block,'$.monoSpawnedSessions'),
-            'text',CASE WHEN json_extract(block,'$.role') IN ('tool','visual') THEN json_extract(block,'$.text') ELSE '' END,
-            'sentAt',json_extract(block,'$.sentAt'),
-            'tool',CASE WHEN json_extract(block,'$.role')='tool' THEN json_extract(block,'$.tool') ELSE NULL END)
-            FROM ({source}) WHERE json_type(block,'$.artifactCards')='array' OR json_type(block,'$.monoSpawnedSessions')='array'
-            OR json_extract(block,'$.role')='visual'
-            OR (json_extract(block,'$.role')='tool' AND json_extract(block,'$.tool.status') IN ('completed','success')
-                AND COALESCE(json_extract(block,'$.tool.preview.title'),json_extract(block,'$.tool.title'),json_extract(block,'$.text'),'') LIKE '%monocode%app%sessions.%') ORDER BY seq"#
-        );
+        let query = crate::mono::work::candidates_query(source);
         let mut statement = self.conn.prepare(&query).map_err(|e| e.to_string())?;
         let values = statement
             .query_map([&original], |r| r.get::<_, String>(0))
@@ -249,6 +272,38 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    #[test]
+    fn recent_turns_read_only_the_last_exchanges_of_a_local_session() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let session = store.create("codex", "/project").unwrap();
+        let row = |role: &str, text: &str, first: bool| Row {
+            role: role.into(),
+            text: text.into(),
+            first,
+            sent_at: None,
+        };
+        let mut rows = Vec::new();
+        for turn in 0..50 {
+            rows.push(row("user", &format!("ask {turn}"), true));
+            rows.push(row("tool", "{}", true));
+            rows.push(row("assistant", &format!("reply {turn}"), true));
+        }
+        store.write_rows(session.id, 0, &rows).unwrap();
+        let recent = store.recent_turns(session.id, 2).unwrap();
+        assert_eq!(recent.len(), 6);
+        assert_eq!(recent[0].text, "ask 48");
+        let full = store.load(session.id).unwrap().rows;
+        assert_eq!(
+            crate::mono::heartbeat::brief(&recent),
+            crate::mono::heartbeat::brief(&full)
+        );
+        assert_eq!(
+            store.recent_turns(session.id, 99).unwrap().len(),
+            rows.len()
+        );
+        let empty = store.create("codex", "/project").unwrap();
+        assert!(store.recent_turns(empty.id, 2).unwrap().is_empty());
+    }
     #[test]
     fn hidden_mono_summary_preserves_original_session_and_provider() {
         let store = Store::open_monocode(Path::new(":memory:")).unwrap();

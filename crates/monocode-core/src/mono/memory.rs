@@ -3,7 +3,7 @@ use super::files;
 use chrono::{Local, NaiveDate};
 use regex::Regex;
 use serde::Serialize;
-use std::{path::Path, sync::LazyLock};
+use std::{collections::HashSet, path::Path, sync::LazyLock};
 pub const MAX_LINES: usize = 200;
 pub const MAX_BYTES: usize = 24 * 1024;
 static SECRETS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
@@ -33,10 +33,7 @@ pub fn date() -> String {
     Local::now().format("%Y-%m-%d").to_string()
 }
 pub fn entry(fact: &str, day: &str, until: Option<&str>) -> Result<String, String> {
-    let fact = redact(fact)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let fact = super::recap::one_line(&redact(fact));
     if fact.is_empty() || fact.chars().count() > 1000 {
         return Err("A memory fact must contain 1–1000 characters".into());
     }
@@ -218,9 +215,14 @@ pub fn edit(
         .unwrap_or_else(|| "MEMORY.md".into());
     for _ in 0..5 {
         let file = files::read(root, id, None, &path)?;
-        let changed = change(file.text.as_deref().unwrap_or_default())?;
+        let old = file.text.as_deref().unwrap_or_default();
+        let changed = change(old)?;
         let (text, moved) = if topic_name.is_none() {
-            fit(&changed, changed.lines().last(), &date())
+            // The entry this change wrote, wherever it landed: a replacement
+            // takes the place of the entry it supersedes.
+            let old: HashSet<&str> = old.lines().collect();
+            let written = changed.lines().rfind(|line| !old.contains(line));
+            fit(&changed, written.or(changed.lines().last()), &date())
         } else {
             (changed, Vec::new())
         };
@@ -244,8 +246,8 @@ pub fn edit(
         }
         match files::save(root, id, None, &path, &text, Some(&file.hash)) {
             Ok(hash) => return Ok(hash),
-            Err(e) if e == files::CONFLICT => continue,
-            Err(e) => return Err(e),
+            Err(files::SaveError::Conflict) => continue,
+            Err(e) => return Err(e.into()),
         }
     }
     Err("Memory kept changing; try again".into())

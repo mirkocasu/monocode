@@ -5,6 +5,7 @@ use gpui::{
     MouseButton, Pixels, Role, SharedString, Stateful, Window, canvas, div, list, prelude::*, px,
     rgb,
 };
+use monocode_core::inbox::ItemStatus;
 
 fn action(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Stateful<Div> {
     plain_action(id, label).hover(|s| s.bg(content(0.07)).text_color(content(1.)))
@@ -242,16 +243,16 @@ fn provider_mark(provider: &str) -> gpui::Svg {
 }
 fn status_color(item: &Item) -> Hsla {
     match item.status() {
-        "Merged" => rgb(0xa78bfa).into(),
-        "Closed" => rgb(0xf87171).into(),
-        "Draft" => content(0.4),
-        _ => rgb(0x4ade80).into(),
+        ItemStatus::Merged => rgb(0xa78bfa).into(),
+        ItemStatus::Closed => rgb(0xf87171).into(),
+        ItemStatus::Draft => content(0.4),
+        ItemStatus::Open => rgb(0x4ade80).into(),
     }
 }
 fn status_icon(item: &Item) -> &'static str {
     if item.kind == "pr" {
         "git-pull-request"
-    } else if item.status() == "Closed" {
+    } else if item.status() == ItemStatus::Closed {
         "check-circle"
     } else {
         "circle-dot"
@@ -772,7 +773,7 @@ impl Inbox {
                                         icon(status_icon(&item), 14.)
                                             .text_color(status_color(&item)),
                                     )
-                                    .child(item.status()),
+                                    .child(item.status().label()),
                             )
                             .when(!item.attention_reason.is_empty(), |d| {
                                 d.child(
@@ -2944,7 +2945,7 @@ mod tests {
                     id: format!("comment-{ix}"), body: (0..30).map(|line| format!("### Finding {line}\n\nReview **retry handling** in `src/main.rs` before returning.\n\n")).collect(),
                     created_at: format!("2026-10-22T08:{:02}:00Z", ix % 60), ..Default::default()
                 }).collect::<Vec<_>>();
-                view.comments = comments.iter().map(|comment| (comment.clone(), cx.new(|cx| document::InboxDocument::new(comment.body.clone(), PathBuf::from("/repo"), cx)))).collect();
+                view.comments = comments.iter().map(|comment| (comment.clone(), cx.new(|cx| document::InboxDocument::new(comment.body.clone(), PathBuf::from("/repo"), PathBuf::new(), cx)))).collect();
                 view.thread = Some(Thread { comments, ..Default::default() });
                 view.rebuild_activity(); view
             });
@@ -3208,6 +3209,7 @@ mod tests {
                         document::InboxDocument::new(
                             comment.body.clone(),
                             PathBuf::from("/repo"),
+                            PathBuf::new(),
                             cx,
                         )
                     });

@@ -166,7 +166,6 @@ pub(super) fn git_github_work_items_for(
     kind: &str,
     assigned_to_me: bool,
     state: &str,
-    search: &str,
     limit: u32,
 ) -> Result<Vec<GitHubWorkItem>, String> {
     let kind = kind.trim();
@@ -201,11 +200,6 @@ pub(super) fn git_github_work_items_for(
     if assigned_to_me {
         args.push("--assignee".into());
         args.push("@me".into());
-    }
-    let search = search.trim();
-    if !search.is_empty() {
-        args.push("--search".into());
-        args.push(search.to_string());
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let json = super::run_gh(root, &refs, false)?;
@@ -1022,7 +1016,6 @@ pub(super) fn git_github_pr_diff_for(
     root: &Path,
     repo: &str,
     number: i64,
-    full_context: bool,
 ) -> Result<GitHubPrDiff, String> {
     if number <= 0 {
         return Err("Invalid pull request number".into());
@@ -1030,55 +1023,32 @@ pub(super) fn git_github_pr_diff_for(
     let (owner, name) = split_github_repo(repo)?;
     let repo = format!("{owner}/{name}");
     let number = number.to_string();
-    let fields = if full_context {
-        "files,additions,deletions,baseRefOid,headRefOid"
-    } else {
-        "files,additions,deletions"
-    };
     let json = super::run_gh(
         root,
-        &["pr", "view", &number, "--repo", &repo, "--json", fields],
+        &[
+            "pr",
+            "view",
+            &number,
+            "--repo",
+            &repo,
+            "--json",
+            "files,additions,deletions",
+        ],
         false,
     )?;
     let mut diff = parse_github_pr_diff_meta(&json)?;
-    let (patch, truncated) = if full_context {
-        let (base, head) = parse_github_pr_oids(&json)?;
-        git_diff_full_context(root, &base, &head)?
-    } else {
-        match crate::util::gh::gh(root)?
-            .args(["pr", "diff", &number, "--repo", &repo])
-            .run_capped(MAX_PR_DIFF_BYTES)?
-        {
-            Some(patch) => (patch, false),
-            None => (String::new(), true),
-        }
-    };
-    if truncated || patch.len() > MAX_PR_DIFF_BYTES {
-        diff.truncated = true;
-    } else {
-        diff.patch = patch;
+    match crate::util::gh::gh(root)?
+        .args(["pr", "diff", &number, "--repo", &repo])
+        .run_capped(MAX_PR_DIFF_BYTES)?
+    {
+        Some(patch) => diff.patch = patch,
+        None => diff.truncated = true,
     }
     if diff.additions == 0 && diff.deletions == 0 {
         diff.additions = diff.files.iter().map(|file| file.additions).sum();
         diff.deletions = diff.files.iter().map(|file| file.deletions).sum();
     }
     Ok(diff)
-}
-
-fn parse_github_pr_oids(json: &str) -> Result<(String, String), String> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Row {
-        base_ref_oid: String,
-        head_ref_oid: String,
-    }
-    let row: Row = serde_json::from_str(json).map_err(|error| error.to_string())?;
-    let base = row.base_ref_oid.trim();
-    let head = row.head_ref_oid.trim();
-    if base.is_empty() || head.is_empty() {
-        return Err("Pull request is missing base or head commit".into());
-    }
-    Ok((base.to_string(), head.to_string()))
 }
 
 pub(super) fn git_github_pr_checks_for(
@@ -1326,30 +1296,4 @@ fn parse_github_work_item(json: &str, kind: &str, repo: &str) -> Result<GitHubWo
         .into_iter()
         .next()
         .ok_or_else(|| "GitHub did not return a work item".into())
-}
-
-fn git_diff_full_context(root: &Path, base: &str, head: &str) -> Result<(String, bool), String> {
-    let output = crate::util::git::git(root)
-        .login_path()
-        .args([
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "-U999999",
-            &format!("{base}...{head}"),
-        ])
-        .stdout(crate::util::run::Keep::Head(MAX_PR_DIFF_BYTES))
-        .deadline(super::GIT_DEADLINE)
-        .output()
-        .map_err(super::git_failure)?;
-    if output.truncated {
-        return Ok((String::new(), true));
-    }
-    if !output.status.success() {
-        return Err(output.complaint());
-    }
-    Ok((
-        String::from_utf8_lossy(&output.stdout).trim().to_owned(),
-        false,
-    ))
 }

@@ -2,7 +2,7 @@
 //! validation, response parsers and credential file formats.
 mod avatar;
 mod media;
-pub use media::png as media_png;
+pub use media::thumbnail as media_thumbnail;
 pub mod azure_devops;
 pub use avatar::png as avatar_png;
 mod github;
@@ -70,6 +70,28 @@ pub struct Item {
     pub project_path: String,
     pub attention_reason: String,
 }
+/// Where an item stands, across providers' own state names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemStatus {
+    Open,
+    Draft,
+    Closed,
+    Merged,
+}
+impl ItemStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Open => "Open",
+            Self::Draft => "Draft",
+            Self::Closed => "Closed",
+            Self::Merged => "Merged",
+        }
+    }
+    /// Done with: nothing more will happen to it.
+    pub fn is_done(self) -> bool {
+        matches!(self, Self::Closed | Self::Merged)
+    }
+}
 impl Item {
     pub fn key(&self) -> String {
         let identity = if self.provider == "linear" {
@@ -118,19 +140,19 @@ impl Item {
     pub fn updated_ms(&self) -> i64 {
         timestamp_ms(&self.updated_at)
     }
-    pub fn status(&self) -> &'static str {
+    pub fn status(&self) -> ItemStatus {
         if self.state.eq_ignore_ascii_case("merged") {
-            "Merged"
+            ItemStatus::Merged
         } else if matches!(
             self.state.to_lowercase().as_str(),
             "closed" | "done" | "resolved" | "removed" | "completed"
         ) || matches!(self.state_type.as_str(), "completed" | "canceled" | "done")
         {
-            "Closed"
+            ItemStatus::Closed
         } else if self.draft {
-            "Draft"
+            ItemStatus::Draft
         } else {
-            "Open"
+            ItemStatus::Open
         }
     }
     pub fn work_item(&self) -> WorkItem {
@@ -326,11 +348,10 @@ impl Filters {
         let s = &self.status;
         if (s.open || s.closed || (!tracker && (s.draft || s.merged)))
             && !match item.status() {
-                "Open" => s.open,
-                "Draft" => s.draft && !tracker,
-                "Closed" => s.closed,
-                "Merged" => s.merged && !tracker,
-                _ => true,
+                ItemStatus::Open => s.open,
+                ItemStatus::Draft => s.draft && !tracker,
+                ItemStatus::Closed => s.closed,
+                ItemStatus::Merged => s.merged && !tracker,
             }
         {
             return false;
@@ -438,6 +459,8 @@ impl ViewState {
             jira.join(",")
         )
     }
+    /// A saved state that cannot be read is replaced, like a missing one, by
+    /// the desktop app's preferences: it holds only view choices.
     pub fn load(store: &Store) -> Self {
         if let Some(state) = store
             .setting("native-inbox-state")
@@ -590,6 +613,28 @@ fn repo_checkouts<'a>(
     }
     checkouts
 }
+/// The local checkout of an item's repository, for items listed across
+/// repositories (to-dos). An Azure Boards item names only its project, so it
+/// belongs to the first checkout in that project.
+fn checkout_of<'a>(repo: &str, checkouts: &[(&'a PathBuf, String)]) -> Option<&'a PathBuf> {
+    let repo = repo.trim();
+    if repo.is_empty() {
+        return None;
+    }
+    checkouts
+        .iter()
+        .find(|(_, known)| known.eq_ignore_ascii_case(repo))
+        .or_else(|| {
+            (!repo.contains('/')).then(|| {
+                checkouts.iter().find(|(_, known)| {
+                    known
+                        .split_once('/')
+                        .is_some_and(|(project, _)| project.eq_ignore_ascii_case(repo))
+                })
+            })?
+        })
+        .map(|(project, _)| *project)
+}
 fn convert<T: Serialize, U: DeserializeOwned>(value: T) -> Result<U, String> {
     serde_json::from_value(serde_json::to_value(value).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())
@@ -715,6 +760,22 @@ impl Service {
                     )?);
                 }
                 let mut items = Vec::new();
+                let checkouts = repo_checkouts(projects, &self.cwd, |project| {
+                    match provider {
+                        "github" => github::git_github_repositories_for(project),
+                        "gitlab" => gitlab::gitlab_repo(
+                            self.data_dir.clone(),
+                            project.to_string_lossy().into_owned(),
+                        )
+                        .map(|r| vec![r]),
+                        _ => azure_devops::azure_devops_repo(
+                            self.data_dir.clone(),
+                            project.to_string_lossy().into_owned(),
+                        )
+                        .map(|r| vec![r]),
+                    }
+                    .ok()
+                });
                 if state.filters.assigned_to_me && provider != "github" {
                     for kind in ["issue", "pr"] {
                         let rows: Vec<Item> = if provider == "gitlab" {
@@ -732,27 +793,14 @@ impl Service {
                         };
                         items.extend(rows.into_iter().map(|mut item| {
                             item.provider = provider.into();
+                            item.project_path = checkout_of(&item.repo, &checkouts)
+                                .map(|project| project.to_string_lossy().into_owned())
+                                .unwrap_or_default();
                             item
                         }));
                     }
                     return Ok(items);
                 }
-                let checkouts = repo_checkouts(projects, &self.cwd, |project| {
-                    match provider {
-                        "github" => github::git_github_repositories_for(project),
-                        "gitlab" => gitlab::gitlab_repo(
-                            self.data_dir.clone(),
-                            project.to_string_lossy().into_owned(),
-                        )
-                        .map(|r| vec![r]),
-                        _ => azure_devops::azure_devops_repo(
-                            self.data_dir.clone(),
-                            project.to_string_lossy().into_owned(),
-                        )
-                        .map(|r| vec![r]),
-                    }
-                    .ok()
-                });
                 for (project, repo) in checkouts {
                     for kind in ["issue", "pr"] {
                         let rows: Vec<Item> = match provider {
@@ -762,14 +810,12 @@ impl Service {
                                 kind,
                                 state.filters.assigned_to_me,
                                 state.filters.fetch_state(),
-                                "",
                                 limit,
                             )?)?,
                             "gitlab" => convert(gitlab::gitlab_list_work_items(
                                 self.data_dir.clone(),
                                 project.to_string_lossy().into_owned(),
                                 kind.into(),
-                                false,
                                 state.filters.fetch_state().into(),
                                 Some(limit),
                             )?)?,
@@ -777,7 +823,6 @@ impl Service {
                                 self.data_dir.clone(),
                                 project.to_string_lossy().into_owned(),
                                 kind.into(),
-                                false,
                                 state.filters.fetch_state().into(),
                                 Some(limit),
                             )?)?,
@@ -907,9 +952,6 @@ impl Service {
         }
     }
     pub fn diff(&self, item: &Item) -> Result<Diff, String> {
-        self.diff_context(item, false)
-    }
-    pub fn diff_context(&self, item: &Item, full_context: bool) -> Result<Diff, String> {
         match item.provider.as_str() {
             "gitlab" => convert(gitlab::gitlab_mr_diff(
                 self.data_dir.clone(),
@@ -925,7 +967,6 @@ impl Service {
                 self.project(item),
                 &item.repo,
                 item.number,
-                full_context,
             )?),
             _ => Err("This issue has no pull request diff".into()),
         }
@@ -986,15 +1027,6 @@ fn gh_root(cwd: &Path) -> PathBuf {
 /// Inbox reads must fail, not hang the list (and the Mono habits that fetch
 /// it), when git stalls.
 pub(super) const GIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
-
-pub(super) fn git_failure(failure: crate::util::run::Failure) -> String {
-    match failure {
-        crate::util::run::Failure::Start(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            "git is not installed. Install git and check again.".into()
-        }
-        failure => format!("git failed: {failure}"),
-    }
-}
 
 pub(super) fn run_gh(root: &Path, args: &[&str], allow_empty: bool) -> Result<String, String> {
     let output = crate::util::gh::gh(root)
@@ -1097,6 +1129,20 @@ mod notification_tests {
         linear.id = "stable-id".into();
         linear.identifier = "MON-7".into();
         assert_eq!(linear.key(), "linear:mon-7");
+    }
+
+    #[test]
+    fn items_listed_across_repositories_find_their_checkout() {
+        let app = PathBuf::from("/work/app");
+        let site = PathBuf::from("/work/site");
+        let checkouts = [
+            (&app, "Team/App".to_string()),
+            (&site, "Team/Site".to_string()),
+        ];
+        assert_eq!(checkout_of("team/site", &checkouts), Some(&site));
+        assert_eq!(checkout_of("Team", &checkouts), Some(&app), "a Boards item");
+        assert_eq!(checkout_of("Other/App", &checkouts), None);
+        assert_eq!(checkout_of("", &checkouts), None);
     }
 
     #[test]

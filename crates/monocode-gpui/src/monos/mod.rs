@@ -107,7 +107,8 @@ impl MonoStatus {
 }
 struct RunningHabit {
     mono: String,
-    habit: String,
+    /// None for a heartbeat.
+    habit: Option<String>,
     view: Entity<Conversation>,
     started: u64,
     launched: u64,
@@ -224,6 +225,10 @@ pub(crate) struct Monos {
     skip_click: bool,
     floating: Vec<gpui::AnyWindowHandle>,
     scheduling: bool,
+    /// Whether a scheduling pass has recorded the runs the last process left
+    /// unfinished. Only that first pass may: later, a claimed habit is one
+    /// this app or the desktop app sharing habits.json is running.
+    habits_recovered: bool,
     persisted_messages: HashSet<String>,
     failed_reports: HashSet<String>,
     inflight: HashMap<String, Message>,
@@ -457,6 +462,7 @@ impl Monos {
             skip_click: false,
             floating: Vec::new(),
             scheduling: false,
+            habits_recovered: false,
             persisted_messages,
             failed_reports: HashSet::new(),
             inflight: HashMap::new(),

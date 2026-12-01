@@ -6,11 +6,14 @@ use crate::{
 };
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, Context, Element, ElementId, Entity, GlobalElementId,
-    Image, ImageCacheError, ImageFormat, InspectorElementId, LayoutId, Pixels, RenderImage, Role,
-    SharedString, Style, TextStyle, Window, div, img, point, prelude::*, px, size,
+    ImageCacheError, InspectorElementId, LayoutId, Pixels, RenderImage, Role, SharedString, Style,
+    TextStyle, Window, div, img, point, prelude::*, px, size,
 };
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 enum Row {
     Markdown(MarkdownRow, Pixels),
@@ -19,6 +22,8 @@ enum Row {
 
 pub(super) struct InboxDocument {
     rows: Vec<Row>,
+    /// Where the inbox credentials that private attachments need are kept.
+    data_dir: PathBuf,
     layout: Option<Measurements>,
     #[cfg(test)]
     measured: usize,
@@ -29,7 +34,12 @@ pub(super) struct InboxDocument {
 }
 
 impl InboxDocument {
-    pub(super) fn new(text: String, cwd: PathBuf, _: &mut Context<Self>) -> Self {
+    pub(super) fn new(
+        text: String,
+        cwd: PathBuf,
+        data_dir: PathBuf,
+        _: &mut Context<Self>,
+    ) -> Self {
         let mut spans = Vec::new();
         let mut open: Option<(usize, String, String)> = None;
         for (event, range) in Parser::new_ext(&text, Options::all()).into_offset_iter() {
@@ -61,6 +71,7 @@ impl InboxDocument {
         append_markdown(&mut rows, &text[at..], &cwd);
         Self {
             rows,
+            data_dir,
             layout: None,
             #[cfg(test)]
             measured: 0,
@@ -113,25 +124,26 @@ fn append_markdown(rows: &mut Vec<Row>, text: &str, cwd: &std::path::Path) {
 /// asset cache, so pages read long ago give their pixels back.
 fn attachment(
     url: &str,
+    data_dir: &Path,
     window: &mut Window,
     cx: &mut App,
 ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
     let url = url.to_owned();
+    let data_dir = data_dir.to_owned();
     let view = window.current_view();
     let key = gpui::hash(&("inbox", &url));
     crate::image_memory::images(cx).update(cx, |cache, cx| {
         cache.request(
             key,
             view,
-            move |cx| {
-                let renderer = cx.svg_renderer();
-                async move {
-                    let bytes = monocode_core::inbox::media_png(&url)
-                        .map_err(|error| ImageCacheError::Asset(error.into()))?;
-                    Image::from_bytes(ImageFormat::Png, bytes)
-                        .to_image_data(renderer)
-                        .map_err(|error| ImageCacheError::Other(Arc::new(error)))
+            move |_| async move {
+                let mut pixels = monocode_core::inbox::media_thumbnail(&data_dir, &url)
+                    .map_err(|error| ImageCacheError::Asset(error.into()))?;
+                // GPUI draws BGRA.
+                for pixel in pixels.pixels_mut() {
+                    pixel.0.swap(0, 2);
                 }
+                Ok(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
             },
             cx,
         )
@@ -161,7 +173,7 @@ impl InboxDocument {
         let row = &self.rows[ix];
         match row {
             Row::Image { url, alt } => {
-                let source = attachment(url, window, cx);
+                let source = attachment(url, &self.data_dir, window, cx);
                 let label = if alt.trim().is_empty() { "Image" } else { alt }.to_string();
                 let url = url.clone();
                 let media = match source {
@@ -270,7 +282,9 @@ impl InboxDocument {
             .iter()
             .take(count)
             .filter_map(|row| match row {
-                Row::Image { url, .. } => Some(attachment(url, window, cx).is_some()),
+                Row::Image { url, .. } => {
+                    Some(attachment(url, &self.data_dir, window, cx).is_some())
+                }
                 _ => None,
             })
             .collect()
@@ -605,7 +619,9 @@ mod tests {
                 },
                 |_, cx| {
                     cx.new(|cx| Fixture {
-                        document: cx.new(|cx| InboxDocument::new(text, PathBuf::from("/repo"), cx)),
+                        document: cx.new(|cx| {
+                            InboxDocument::new(text, PathBuf::from("/repo"), PathBuf::new(), cx)
+                        }),
                         scroll: ScrollHandle::new(),
                         width: px(640.),
                         limit,

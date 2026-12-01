@@ -841,12 +841,12 @@ fn normalize_jira_site(raw: &str) -> Result<String, String> {
     })
 }
 
-fn config_path(app: &Path) -> Result<PathBuf, String> {
-    Ok(app.join("jira-config.json"))
+fn config_path(app: &Path) -> PathBuf {
+    app.join("jira-config.json")
 }
 
 fn read_config(app: &Path) -> Result<Option<JiraConfig>, String> {
-    let path = config_path(app)?;
+    let path = config_path(app);
     match fs::read_to_string(path) {
         Ok(raw) => {
             let mut config: JiraConfig =
@@ -870,7 +870,7 @@ fn require_config(app: &Path) -> Result<JiraConfig, String> {
 }
 
 fn write_config(app: &Path, config: &JiraConfig) -> Result<(), String> {
-    let path = config_path(app)?;
+    let path = config_path(app);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
@@ -879,7 +879,7 @@ fn write_config(app: &Path, config: &JiraConfig) -> Result<(), String> {
 }
 
 fn delete_config(app: &Path) -> Result<(), String> {
-    let path = config_path(app)?;
+    let path = config_path(app);
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),

@@ -1,5 +1,6 @@
 use super::*;
 use chrono::{Local, TimeZone};
+use monocode_core::automations::RunStatus;
 
 pub(super) fn toggle(id: impl Into<gpui::ElementId>, on: bool) -> gpui::Stateful<gpui::Div> {
     div()
@@ -1081,30 +1082,29 @@ impl Automations {
                         .map(|t| format!("Scheduled · {}", t.label()))
                         .unwrap_or_else(|| "Scheduled".into())
                 };
-                let (label, color, fill): (&str, gpui::Hsla, gpui::Hsla) = match run.status.as_str()
-                {
-                    "succeeded" => (
+                let (label, color, fill): (&str, gpui::Hsla, gpui::Hsla) = match run.status {
+                    RunStatus::Succeeded => (
                         "Succeeded",
                         rgb(0x34d399).into(),
                         rgb(0x10b981).alpha(0.12).into(),
                     ),
-                    "failed" => (
+                    RunStatus::Failed => (
                         "Failed",
                         rgb(0xfb7185).into(),
                         rgb(0xf43f5e).alpha(0.12).into(),
                     ),
-                    "skipped" => (
+                    RunStatus::Skipped => (
                         "Skipped",
                         rgb(0xfbbf24).into(),
                         rgb(0xf59e0b).alpha(0.12).into(),
                     ),
-                    "cancelled" => ("Cancelled", content(0.5), content(0.08)),
-                    "running" => (
+                    RunStatus::Cancelled => ("Cancelled", content(0.5), content(0.08)),
+                    RunStatus::Running => (
                         "Running",
                         rgb(0x60a5fa).into(),
                         rgb(0x3b82f6).alpha(0.12).into(),
                     ),
-                    _ => (
+                    RunStatus::Pending => (
                         "Pending",
                         rgb(0x60a5fa).into(),
                         rgb(0x3b82f6).alpha(0.12).into(),
@@ -1147,7 +1147,7 @@ impl Automations {
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(color)
                                     .bg(fill)
-                                    .when(run.status == "running", |d| {
+                                    .when(run.status == RunStatus::Running, |d| {
                                         d.child(crate::pulse::looping(
                                             SharedString::from(format!(
                                                 "automation-run-spinner-{index}"
@@ -1312,10 +1312,10 @@ fn at(timestamp: i64) -> String {
         .unwrap_or_else(|| "—".into())
 }
 fn duration(run: &AutomationRun) -> String {
-    let live = matches!(run.status.as_str(), "pending" | "running");
+    let live = !run.status.is_finished();
     let start = run
         .started_at
-        .or_else(|| (run.status != "pending").then_some(run.created_at));
+        .or_else(|| (run.status != RunStatus::Pending).then_some(run.created_at));
     let end = run
         .completed_at
         .or_else(|| (live && start.is_some()).then(|| monocode_core::time::now_ms() as i64));

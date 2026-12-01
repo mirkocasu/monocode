@@ -67,6 +67,33 @@ fn memory_supersedes_uniquely_redacts_and_archives_before_prompt_budget() {
     assert!(memory::topic("../secret").is_err());
 }
 #[test]
+fn a_replacement_that_overflows_memory_is_not_the_entry_archived() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let id = "memory-replace";
+    let fact = |n: usize, len: usize| format!("fact {n:02} {}", "x".repeat(len));
+    let mut full = String::new();
+    for n in 0..47 {
+        full.push_str(&memory::entry(&fact(n, 490), "2026-10-18", None).unwrap());
+        full.push('\n');
+    }
+    assert!(full.len() <= memory::MAX_BYTES);
+    memory::edit(root, id, None, |_| Ok(full.clone())).unwrap();
+    let longer = memory::entry(&fact(0, 990), &memory::date(), None).unwrap();
+    memory::edit(root, id, None, |old| {
+        memory::replace(old, "fact 00 ", Some(&longer), &memory::date())
+    })
+    .unwrap();
+    let file = memory::read(root, id, None).unwrap().text.unwrap();
+    assert!(file.contains(&longer), "the new entry stays in MEMORY.md");
+    let archive = files::read(root, id, None, "memory/archive.md")
+        .unwrap()
+        .text
+        .unwrap();
+    assert!(!archive.contains(&fact(0, 990)));
+    assert!(archive.contains(&fact(1, 490)));
+}
+#[test]
 fn habit_updates_retry_conflicts_without_losing_other_edits() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

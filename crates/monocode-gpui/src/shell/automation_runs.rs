@@ -1,6 +1,6 @@
 //! Runs use the same conversation lifecycle as an ordinary native submission.
 use super::*;
-use monocode_core::automations::{self, DueAutomationRun, Service};
+use monocode_core::automations::{self, DueAutomationRun, RunStatus, Service};
 
 pub(super) type ServiceHandle = Arc<Mutex<Service>>;
 
@@ -136,24 +136,29 @@ impl Shell {
             } else {
                 Vec::new()
             };
-            runs.extend(service.claim_due(monocode_core::time::now_ms() as i64)?);
+            let (due, failure) = service.claim_due(monocode_core::time::now_ms() as i64)?;
+            runs.extend(due);
             let has_events = service.list()?.iter().any(|automation| {
                 automation.enabled
                     && automation.triggers.as_ref().is_some_and(|triggers| {
                         triggers.iter().any(|trigger| trigger.kind != "time")
                     })
             });
-            Ok::<_, String>((runs, has_events))
+            Ok::<_, String>((runs, has_events, failure))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.automation_state.polling = false;
                 match result {
-                    Ok((runs, has_events)) => {
+                    Ok((runs, has_events, failure)) => {
                         this.automation_state.recovered = true;
                         for run in runs {
                             this.launch_automation(run, false, cx);
+                        }
+                        if let Some(error) = failure {
+                            this.error = Some(format!("Could not evaluate automations: {error}"));
+                            cx.notify();
                         }
                         if has_events {
                             this.ensure_background_inbox(window, cx);
@@ -473,7 +478,7 @@ impl Shell {
                         );
                         this.update_automation_run(
                             due.run.id.clone(),
-                            "running",
+                            RunStatus::Running,
                             Some(persisted),
                             None,
                             cx,
@@ -509,7 +514,7 @@ impl Shell {
                     Err(error) => {
                         this.update_automation_run(
                             due.run.id.clone(),
-                            "failed",
+                            RunStatus::Failed,
                             None,
                             Some(error.clone()),
                             cx,
@@ -546,11 +551,11 @@ impl Shell {
             message = "The selected agent session could not start this run.".into();
         }
         let status = if cancelled {
-            "cancelled"
+            RunStatus::Cancelled
         } else if ok {
-            "succeeded"
+            RunStatus::Succeeded
         } else {
-            "failed"
+            RunStatus::Failed
         };
         let run = self.automation_state.running.remove(&id).unwrap();
         self.update_automation_run(
@@ -565,7 +570,7 @@ impl Shell {
     fn update_automation_run(
         &mut self,
         run_id: String,
-        status: &str,
+        status: RunStatus,
         session: Option<String>,
         error: Option<String>,
         cx: &mut Context<Self>,
@@ -574,7 +579,6 @@ impl Shell {
             return;
         };
         let previous = self.automation_state.writes.take();
-        let status = status.to_string();
         self.automation_state.writes = Some(cx.spawn(async move |this, cx| {
             if let Some(previous) = previous {
                 previous.await;
@@ -582,7 +586,7 @@ impl Shell {
             let work = cx.background_executor().spawn(async move {
                 service_lock(&service)?.update_run(
                     &run_id,
-                    &status,
+                    status,
                     session,
                     error,
                     monocode_core::time::now_ms() as i64,

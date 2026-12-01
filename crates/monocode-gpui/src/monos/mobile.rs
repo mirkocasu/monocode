@@ -221,11 +221,11 @@ impl Monos {
                 Some((text, expected)) => {
                     match files::save(&root, &target, None, path, &text, expected.as_deref()) {
                         Ok(hash) => Ok(json!({ "hash": hash })),
-                        Err(e) if e == files::CONFLICT => Err(
+                        Err(files::SaveError::Conflict) => Err(
                             "It changed on the desktop while you were editing. Reopen it to see the latest."
                                 .into(),
                         ),
-                        Err(e) => Err(e),
+                        Err(e) => Err(e.into()),
                     }
                 }
                 None => files::read(&root, &target, None, path).map(|file| {

@@ -997,3 +997,31 @@ fn settings_back_and_sidebar_toggle_in_new_layout(cx: &mut TestAppContext) {
 fn settings_back_and_sidebar_toggle_in_original_layout(cx: &mut TestAppContext) {
     assert_settings_navigation(true, cx);
 }
+
+#[gpui::test]
+fn inbox_notifies_redraw_the_chrome_only_when_its_marks_change(cx: &mut TestAppContext) {
+    let (window, _) = setup(cx, true, false);
+    let inbox = window
+        .update(cx, |shell, window, cx| {
+            shell.ensure_background_inbox(window, cx);
+            shell.inbox.clone().unwrap()
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let tabs = window
+        .read_with(cx, |shell, _| shell.tabs_frame.clone())
+        .unwrap();
+    let redraws = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = redraws.clone();
+    let _observe = cx.update(|cx| {
+        cx.observe(&tabs, move |_, _| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })
+    });
+    // Typing in the filter or moving the selection notifies the Inbox.
+    for _ in 0..3 {
+        inbox.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+    }
+    assert_eq!(redraws.load(std::sync::atomic::Ordering::Relaxed), 0);
+}

@@ -3,7 +3,7 @@ fn text(v: &Value, key: &str, max: usize) -> Result<String, String> {
     v.get(key)
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty() && s.chars().count() <= max)
-        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .map(super::recap::one_line)
         .ok_or_else(|| format!("Provide {key} under {max} characters"))
 }
 pub fn parse(v: &Value) -> Result<Value, String> {
@@ -75,7 +75,7 @@ pub fn parse(v: &Value) -> Result<Value, String> {
                 serde_json::from_value(v.get("schedule").cloned().ok_or("Provide schedule")?)
                     .map_err(|e| e.to_string())?;
             schedule.validate()?;
-            json!({"type":"habit","name":text(v,"name",80)?,"instructions":text(v,"instructions",4000)?,"schedule":schedule})
+            json!({"type":"habit","name":text(v,"name",super::habits::CARD_NAME_MAX)?,"instructions":text(v,"instructions",super::habits::CARD_INSTRUCTIONS_MAX)?,"schedule":schedule})
         }
         _ => unreachable!(),
     };
