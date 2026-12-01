@@ -2797,3 +2797,108 @@ fn a_written_document_body_lives_in_its_own_row_not_in_the_roster(cx: &mut TestA
         .unwrap();
     assert_eq!(read["body"], body);
 }
+
+#[gpui::test]
+fn rewriting_the_open_document_shows_its_new_body(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let write = |request: &str, body: &str, cx: &mut TestAppContext| {
+        call(
+            &s,
+            request,
+            "artifacts.write",
+            json!({"id":"plan","title":"Plan","body":body}),
+            cx,
+        )
+        .try_recv()
+        .unwrap()
+        .unwrap();
+    };
+    write("first", "Step one", cx);
+    s.manager.update(cx, |m, cx| {
+        m.open_document("plan", cx);
+        m.route = Some(Route::Document("plan".into()));
+    });
+    cx.run_until_parked();
+    write("second", "Step two", cx);
+    s.manager.read_with(cx, |m, _| {
+        let open = m
+            .work
+            .documents
+            .get("plan")
+            .expect("the open reader reloads");
+        assert_eq!(open.body, "Step two");
+    });
+}
+
+#[gpui::test]
+fn a_visual_the_roster_keeps_without_a_body_is_read_from_the_chat(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let source =
+        json!({"id":"deploys","title":"Deploys","source":"return () => visual.text('Ready');"})
+            .to_string();
+    locked(&s.store)
+        .unwrap()
+        .write_rows(
+            s.session,
+            0,
+            &[monocode_core::transcript::Row {
+                role: "visual".into(),
+                text: source.clone(),
+                first: true,
+                sent_at: Some(10),
+            }],
+        )
+        .unwrap();
+    s.manager.update(cx, |m, _| {
+        m.roster
+            .get_mut(&s.id)
+            .unwrap()
+            .documents
+            .push(mono::Document {
+                id: "visual:deploys".into(),
+                kind: "visual".into(),
+                title: "Deploys".into(),
+                summary: String::new(),
+                body: String::new(),
+                created_at: 10,
+                updated_at: 10,
+            });
+    });
+    let read = call(
+        &s,
+        "read",
+        "artifacts.read",
+        json!({"id":"visual:deploys"}),
+        cx,
+    )
+    .try_recv()
+    .unwrap()
+    .unwrap();
+    let body: Value = serde_json::from_str(read["body"].as_str().unwrap()).unwrap();
+    assert_eq!(body["title"], "Deploys");
+}
+
+#[gpui::test]
+fn a_start_retried_after_its_receipt_expired_does_not_launch_again(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let input = json!({"project":s.project,"prompt":"Review","draft":true});
+    let first = call(&s, "start", "sessions.start", input.clone(), cx)
+        .try_recv()
+        .unwrap()
+        .unwrap();
+    let key = monocode_core::store::keys::app_receipt(s.session, "start");
+    let fingerprint = monocode_core::app_access::ledger::fingerprint("sessions.start", &input);
+    locked(&s.store)
+        .unwrap()
+        .save_setting(&key, &json!([fingerprint, {"Ok": first}, 0]).to_string())
+        .unwrap();
+    s.manager.update(cx, |m, _| m.ledger.forget_cached());
+    let again = call(&s, "start", "sessions.start", input, cx)
+        .try_recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(again["sessionId"], first["sessionId"]);
+    s.manager.read_with(cx, |m, _| {
+        assert_eq!(m.roster.get(&s.id).unwrap().launches.len(), 1);
+    });
+}

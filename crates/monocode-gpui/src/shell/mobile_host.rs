@@ -1993,11 +1993,11 @@ impl Shell {
                 let document = mono.documents.iter().find(|d| d.id == id);
                 (document.is_some() || mono.desktop_document_ids.contains(&id)).then(|| {
                     let native = mono.native_document(&id).is_some();
-                    (mono.id.clone(), native, document.cloned())
+                    (mono.id.clone(), mono.session_id, native, document.cloned())
                 })
             })
         });
-        let Some((mono, native, document)) = listed else {
+        let Some((mono, session, native, document)) = listed else {
             return request.reply(Err("This document is no longer available".into()));
         };
         // A visual runs here and goes as its rendered tree, which the phone
@@ -2019,12 +2019,16 @@ impl Shell {
         let store = self.store.clone();
         let work = cx.background_executor().spawn(async move {
             let db = locked(&store)?;
-            match document.filter(|_| native) {
-                Some(mut written) => {
+            match document {
+                Some(mut written) if native => {
                     written.body = db.mono_body(&mono, &id)?.unwrap_or_default();
                     Ok(Some(written))
                 }
-                None => db.mono_document(&id),
+                Some(visual) if visual.kind == "visual" => match session {
+                    Some(session) => db.mono_visual(session, &id),
+                    None => Ok(None),
+                },
+                _ => db.mono_document(&id),
             }
         });
         cx.spawn(async move |_, _| {

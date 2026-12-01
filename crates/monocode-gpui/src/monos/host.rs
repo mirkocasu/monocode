@@ -111,6 +111,11 @@ impl Monos {
                                 }
                             }
                             this.forget_document(&id);
+                            if this.active.as_deref() == Some(mono_id.as_str())
+                                && this.route == Some(Route::Document(id.clone()))
+                            {
+                                this.open_document(&id, cx);
+                            }
                             this.hold_card(call.session, &mono_id, json!({"id":monocode_core::util::ids::new_id(),"type":"document","documentId":id,"title":document.title,"summary":document.summary}));
                             this.save(cx);
                         }
@@ -317,7 +322,9 @@ impl Monos {
                     target,
                     move |store| {
                         let app::Started {
-                            summary, settings, ..
+                            summary,
+                            settings,
+                            fresh,
                         } = app::start_session(
                             &store,
                             app::Start {
@@ -333,10 +340,16 @@ impl Monos {
                                 link_caller: false,
                             },
                         )?;
-                        Ok((
-                            json!({"sessionId":summary.id,"accepted":true,"project":project}),
-                            Effect::Start(summary, Box::new(settings), prompt, draft, placement),
-                        ))
+                        let value =
+                            json!({"sessionId":summary.id,"accepted":true,"project":project});
+                        // A request that already started its session (its
+                        // receipt expired) answers as a replay would.
+                        let effect = if fresh {
+                            Effect::Start(summary, Box::new(settings), prompt, draft, placement)
+                        } else {
+                            Effect::None
+                        };
+                        Ok((value, effect))
                     },
                     cx,
                 );
@@ -581,10 +594,12 @@ impl Monos {
                     return;
                 };
                 let native = mono.native_document(&id).is_some();
-                if document.kind == "visual" {
+                let visual = document.kind == "visual";
+                if visual && !document.body.is_empty() {
                     Ok(json!(document))
                 } else {
                     let mono_id = mono.id.clone();
+                    let session = mono.session_id;
                     self.call_work(
                         call,
                         target,
@@ -595,6 +610,12 @@ impl Monos {
                                     body: db.mono_body(&mono_id, &id)?.unwrap_or_default(),
                                     ..document
                                 }
+                            } else if visual {
+                                session
+                                    .map(|session| db.mono_visual(session, &id))
+                                    .transpose()?
+                                    .flatten()
+                                    .ok_or("Document not found")?
                             } else {
                                 db.mono_document(&id)?.ok_or("Document not found")?
                             };
