@@ -6,7 +6,11 @@ mod fence_highlights;
 mod follow_tests;
 pub(crate) mod git_turns;
 mod history;
+mod indexed;
+mod keys;
 pub(crate) use history::{HistoryPager, PreparedHistory};
+use keys::PromptAnchor;
+pub(crate) use keys::{RowKey, Slot};
 pub(crate) use links::existing_or_located;
 mod links;
 mod live_phase;
@@ -145,7 +149,7 @@ struct RenderedBlock {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Copied {
     /// A code fence, by its row.
-    Fence((usize, usize)),
+    Fence(RowKey),
     /// A sent message, by its source start.
     Prompt(usize),
 }
@@ -191,9 +195,10 @@ enum Body {
 }
 #[derive(Clone)]
 struct UiRow {
-    key: (usize, usize),
+    key: RowKey,
     body: Body,
-    message: usize,
+    /// The message the row shows; the draft and queued bubbles show none.
+    message: Option<usize>,
     first: bool,
     last: bool,
     work: bool,
@@ -206,7 +211,7 @@ struct UiRow {
     stamp: u64,
 }
 impl UiRow {
-    fn new(key: (usize, usize), body: Body, message: usize) -> Self {
+    fn new(key: RowKey, body: Body, message: Option<usize>) -> Self {
         Self {
             key,
             body,
@@ -218,6 +223,13 @@ impl UiRow {
             thought_phase: None,
             stamp: 0,
         }
+    }
+    /// A message's row whose key is set once all the message's rows exist.
+    fn unkeyed(body: Body, message: usize) -> Self {
+        Self::new(RowKey::new(0, Slot::WorkLine), body, Some(message))
+    }
+    fn owner<'a>(&self, messages: &'a [Message]) -> Option<&'a Message> {
+        messages.get(self.message?)
     }
     fn phase_group(&self) -> Option<usize> {
         self.thought_phase
@@ -235,8 +247,6 @@ impl UiRow {
 /// one shown, so scrolling up does not stop at the edge of a page.
 const HISTORY_LEAD_ROWS: usize = 16;
 const TOP_INSET: f32 = 20.;
-// Saved drafts are presentation rows, outside the provider transcript.
-const SAVED_DRAFT_START: usize = usize::MAX - 1;
 const BOTTOM_INSET: f32 = 40.;
 #[cfg(target_os = "macos")]
 const TOP_FADE: f32 = 24.;
@@ -302,7 +312,7 @@ struct FollowMeasure {
     viewport: gpui::Size<Pixels>,
     bottom: Pixels,
     window_size: gpui::Size<Pixels>,
-    rows: Vec<((usize, usize), f32)>,
+    rows: Vec<(RowKey, f32)>,
     /// Regular chats fill the space below an anchored prompt before scrolling.
     footer: f32,
     /// A top-aligned chat that fits the viewport has no scroll distance yet.
@@ -699,10 +709,10 @@ pub(crate) fn is_emoji_only(text: &str) -> bool {
 struct PhaseLayout {
     width: Pixels,
     height: f32,
-    rows: HashMap<(usize, usize), (f32, f32)>,
+    rows: HashMap<RowKey, (f32, f32)>,
 }
 impl PhaseLayout {
-    fn row_progress(&self, key: (usize, usize), progress: f32) -> f32 {
+    fn row_progress(&self, key: RowKey, progress: f32) -> f32 {
         let (top, height) = self.rows[&key];
         if height <= 0. {
             return 0.;
@@ -712,6 +722,8 @@ impl PhaseLayout {
 }
 
 pub(crate) struct TranscriptView {
+    /// State kept by source row, which the history operations move together.
+    indexed: indexed::Indexed,
     selection: selection::Selection,
     selection_focus: Option<gpui::FocusHandle>,
     links: links::State,
@@ -726,8 +738,6 @@ pub(crate) struct TranscriptView {
     visual_entrances: HashMap<String, crate::visuals::dither::Motion>,
     /// Visual ids the answers place in their prose.
     placed: HashSet<String>,
-    /// Placed visuals by id: their message's start and document.
-    published: visuals::Published,
     /// Which source rows changed since the session's edits and commits were read.
     work: crate::session_work::WorkEvidence,
     history_position: Option<history::HistoryPosition>,
@@ -747,7 +757,6 @@ pub(crate) struct TranscriptView {
     history_search: Option<(usize, String)>,
     /// The outline prompt to scroll to once the turns down to it are shown.
     history_jump: Option<usize>,
-    prepared_parsers: HashMap<usize, MarkdownParser>,
     mono: bool,
     mono_groups: std::cell::RefCell<HashMap<usize, usize>>,
     /// The Mono's mascot, colour and name, which sign its turns.
@@ -761,11 +770,7 @@ pub(crate) struct TranscriptView {
     hovered_prompt_actions: Option<usize>,
     /// Every hovered row and its turn. Entering the next row can arrive
     /// before leaving the last, so the turn is hovered while any row is.
-    hover_rows: HashMap<(usize, usize), usize>,
-    /// Messages entering the chat, by source start, as useBottomChatMotion.
-    entrances: HashMap<usize, Instant>,
-    /// The emoji a Mono answered a prompt with, by the prompt's start.
-    reactions: HashMap<usize, (String, Option<Instant>)>,
+    hover_rows: HashMap<RowKey, usize>,
     follow: Follow,
     /// monoPendingTranscriptBlocks: queued messages, after the transcript.
     pending: Vec<PendingMessage>,
@@ -817,46 +822,30 @@ pub(crate) struct TranscriptView {
     #[cfg(test)]
     row_scans: usize,
     copied_response: Feedback<usize>,
-    note_pending: HashSet<usize>,
     note_saved: Feedback<usize>,
-    note_error: HashMap<usize, String>,
     action_anchors: HashMap<(usize, &'static str), AnchorSlot>,
     hovered_action: Option<(usize, &'static str)>,
-    /// Each work phase's tile, its own view so a hover redraws only it.
-    phase_tiles: HashMap<usize, Entity<crate::phase_tile::PhaseTile>>,
-    /// Each reply's "worked for" tile, keyed by turn.
-    work_tiles: HashMap<usize, Entity<crate::phase_tile::PhaseTile>>,
     pub(crate) target_action: Option<(usize, monocode_core::response::TransferKind)>,
     document: bool,
     side_question: bool,
     pub(crate) file_link_base: Option<String>,
-    expanded: HashSet<usize>,
     agent_panels: tasks::AgentPanels,
     tool_details: tools::ToolDetails,
     tool_cache: presented::ToolCache,
     /// The id of a tool the chat runs outside a turn (a manual compaction).
     tool_outside_turn: Option<String>,
-    /// User messages opened past their four-line clamp, by start.
-    expanded_prompts: HashSet<usize>,
-    /// Collapsed user messages whose later chunks are hidden, by start.
-    clamped_prompts: HashSet<usize>,
-    phases: HashMap<usize, bool>,
     phase_toggle: Option<usize>,
     phase_layouts: HashMap<usize, PhaseLayout>,
-    phase_scrolls: HashMap<usize, live_phase::LiveScroll>,
-    windowed_phases: HashSet<usize>,
     phase_max_height: Pixels,
-    work_folds: HashMap<usize, bool>,
-    reveals: HashMap<usize, PacedText>,
     live_start: usize,
-    motions: HashMap<(usize, usize), DisclosureMotion>,
+    motions: HashMap<RowKey, DisclosureMotion>,
     reflow: crate::motion::reflow::ReflowMotion,
     frame_scheduled: bool,
     last_motion_frame: Option<Instant>,
     visible: bool,
     viewport: Bounds<Pixels>,
-    anchor_turn: Option<usize>,
-    prompt_rise: Option<(usize, Instant)>,
+    anchor_turn: Option<PromptAnchor>,
+    prompt_rise: Option<(PromptAnchor, Instant)>,
     /// The mode or /visualize burst inside a just-sent prompt.
     burst: Option<crate::motion::burst::Burst>,
     prompt_rise_pending: bool,
@@ -869,15 +858,11 @@ pub(crate) struct TranscriptView {
     jump_beside_pill: bool,
     jump_anchor: crate::ui::AnchorSlot,
     scroll_bound: bool,
-    fold_targets: HashMap<usize, Option<usize>>,
-    step_queue: HashMap<usize, Instant>,
-    seen_steps: HashSet<usize>,
     pub(crate) turns: HashMap<usize, monocode_core::agent::TurnInfo>,
     provider: String,
     model: String,
     active_provider_turn_id: Option<String>,
     started: Option<std::time::Instant>,
-    elapsed: HashMap<usize, std::time::Duration>,
     outline: outline::Outline,
     pub(crate) list: ListState,
     pub(crate) rendered: usize,
@@ -934,12 +919,12 @@ impl TranscriptView {
             .map(|m| m.turn)
             .unwrap_or(0);
         self.search_match = Some((start, query.to_owned()));
-        self.expanded.insert(start);
-        self.expanded_prompts.insert(start);
-        self.work_folds.insert(turn, true);
+        self.indexed.expanded.insert(start);
+        self.indexed.expanded_prompts.insert(start);
+        self.indexed.work_folds.insert(turn, true);
         for message in &self.messages {
             if message.turn == turn {
-                self.phases.insert(message.start, true);
+                self.indexed.phases.insert(message.start, true);
             }
         }
         self.list.pause_following_tail();
@@ -948,7 +933,7 @@ impl TranscriptView {
             self.rows
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| r.key.0 == start && !matches!(r.body, Body::WorkLine { .. }))
+                .filter(|(_, r)| r.key.at == start && !matches!(r.body, Body::WorkLine { .. }))
         };
         let matching = candidates()
             .find(|(_, r)| {
@@ -1120,10 +1105,10 @@ impl TranscriptView {
         result: Result<(), String>,
         cx: &mut Context<Self>,
     ) {
-        self.note_pending.remove(&turn);
+        self.indexed.note_pending.remove(&turn);
         match result {
             Ok(()) => {
-                self.note_error.remove(&turn);
+                self.indexed.note_error.remove(&turn);
                 if self.selection_turn() == Some(turn) {
                     self.selection.clear();
                 }
@@ -1132,7 +1117,7 @@ impl TranscriptView {
             }
             Err(error) => {
                 self.note_saved.clear(&turn);
-                self.note_error.insert(turn, error);
+                self.indexed.note_error.insert(turn, error);
                 cx.notify();
             }
         }
@@ -1148,7 +1133,7 @@ impl TranscriptView {
     ) -> gpui::AnyElement {
         let copied = self.copied_response.is_shown(&turn);
         let saved = self.note_saved.is_shown(&turn);
-        let pending = self.note_pending.contains(&turn);
+        let pending = self.indexed.note_pending.contains(&turn);
         let opacity = match self.hovered_turn {
             Some((hovered, since)) if hovered == turn => {
                 (since.elapsed().as_secs_f32() / HOVER_FADE).min(1.)
@@ -1210,9 +1195,9 @@ impl TranscriptView {
                     )
                     .when(pending, |d| d.opacity(0.4))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.note_pending.insert(turn) {
+                        if this.indexed.note_pending.insert(turn) {
                             this.note_saved.clear(&turn);
-                            this.note_error.remove(&turn);
+                            this.indexed.note_error.remove(&turn);
                             cx.emit(ResponseRequest::SaveNote {
                                 turn,
                                 text: output.to_string(),
@@ -1387,7 +1372,7 @@ impl TranscriptView {
     }
     /// MonoReactionBadge, on the top left corner of the message it answers.
     fn reaction_badge(&self, prompt: usize) -> Option<gpui::AnyElement> {
-        let (emoji, born) = self.reactions.get(&prompt)?;
+        let (emoji, born) = self.indexed.reactions.get(&prompt)?;
         // agent-chat-bubble-in: it lands with a small bounce.
         let (scale, opacity) = born.map_or((1., 1.), |born| {
             let t = (born.elapsed().as_secs_f32() / 0.32).min(1.);
@@ -1543,7 +1528,7 @@ impl TranscriptView {
         prompt: bool,
         start: usize,
         turn: usize,
-        key: (usize, usize),
+        key: RowKey,
         hovered: bool,
         cx: &mut Context<Self>,
     ) {
@@ -1860,8 +1845,11 @@ impl TranscriptView {
             if Some(&self.pending[i].id) == self.submitted_mono_message.as_ref() {
                 continue;
             }
-            self.rows
-                .push(UiRow::new((at, 100_000 + i), Body::Pending(i), usize::MAX));
+            self.rows.push(UiRow::new(
+                RowKey::new(at, Slot::Pending(i)),
+                Body::Pending(i),
+                None,
+            ));
         }
     }
     /// Starting the provider precedes its new prompt. Until that prompt
@@ -2229,9 +2217,13 @@ impl TranscriptView {
     }
     /// Motions a person started: these run at the display's full rate.
     fn chat_animating(&self) -> bool {
-        !self.entrances.is_empty()
+        !self.indexed.entrances.is_empty()
             || !self.pending_entrances.is_empty()
-            || self.reactions.values().any(|(_, born)| born.is_some())
+            || self
+                .indexed
+                .reactions
+                .values()
+                .any(|(_, born)| born.is_some())
             || self
                 .hovered_turn
                 .is_some_and(|(_, since)| since.elapsed().as_secs_f32() < HOVER_FADE)
@@ -2240,7 +2232,7 @@ impl TranscriptView {
     /// easing after growth. Only while one is under way, never for as long as
     /// the provider is busy: a stalled stream must not keep redrawing.
     fn stream_animating(&self, now: Instant) -> bool {
-        self.reveals.values().any(|r| r.active(now)) || self.follow.offset.abs() >= 0.25
+        self.indexed.reveals.values().any(|r| r.active(now)) || self.follow.offset.abs() >= 0.25
     }
     fn action_hover(
         &mut self,
@@ -2280,7 +2272,7 @@ impl TranscriptView {
         }
         let copied = self.copied_response.is_shown(&turn);
         let saved = self.note_saved.is_shown(&turn);
-        let pending = self.note_pending.contains(&turn);
+        let pending = self.indexed.note_pending.contains(&turn);
         let info = self.turns.get(&turn).cloned().unwrap_or_default();
         let metrics = info.metrics.filter(|m| m.reported());
         // Reserve the full icon strip before the sibling clock is laid out.
@@ -2350,9 +2342,9 @@ impl TranscriptView {
                     this.action_hover(turn, "note", *hovered, cx)
                 }))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.note_pending.insert(turn) {
+                    if this.indexed.note_pending.insert(turn) {
                         this.note_saved.clear(&turn);
-                        this.note_error.remove(&turn);
+                        this.indexed.note_error.remove(&turn);
                         cx.emit(ResponseRequest::SaveNote {
                             turn,
                             text: output.to_string(),
@@ -2454,7 +2446,7 @@ impl TranscriptView {
                         .child(monocode_core::time::local_clock(time)),
                 )
             });
-        if let Some(error) = self.note_error.get(&turn) {
+        if let Some(error) = self.indexed.note_error.get(&turn) {
             row = row.child(
                 div()
                     .id(("note-save-error", turn))
@@ -2551,7 +2543,6 @@ impl TranscriptView {
             visuals: crate::visuals::pool::VisualPool::new(crate::visuals::pool::RETAINED),
             visual_entrances: HashMap::new(),
             placed: HashSet::new(),
-            published: Default::default(),
             work: Default::default(),
             history_position: None,
             history_start: 0,
@@ -2564,7 +2555,6 @@ impl TranscriptView {
             history_failed: false,
             history_search: None,
             history_jump: None,
-            prepared_parsers: HashMap::new(),
             mono: false,
             mono_groups: Default::default(),
             mono_look: None,
@@ -2572,8 +2562,6 @@ impl TranscriptView {
             hovered_prompt: None,
             hovered_prompt_actions: None,
             hover_rows: HashMap::new(),
-            entrances: HashMap::new(),
-            reactions: HashMap::new(),
             follow: Follow::default(),
             pending: Vec::new(),
             submitted_mono_message: None,
@@ -2608,32 +2596,20 @@ impl TranscriptView {
             #[cfg(test)]
             row_scans: 0,
             copied_response: Feedback::single(),
-            note_pending: HashSet::new(),
             note_saved: Feedback::default(),
-            note_error: HashMap::new(),
             action_anchors: HashMap::new(),
             hovered_action: None,
-            phase_tiles: HashMap::new(),
-            work_tiles: HashMap::new(),
             target_action: None,
             document: false,
             side_question: false,
             file_link_base: None,
-            expanded: HashSet::new(),
             agent_panels: Default::default(),
             tool_details: Default::default(),
             tool_cache: Default::default(),
             tool_outside_turn: None,
-            expanded_prompts: HashSet::new(),
-            clamped_prompts: HashSet::new(),
-            phases: HashMap::new(),
             phase_toggle: None,
             phase_layouts: HashMap::new(),
-            phase_scrolls: HashMap::new(),
-            windowed_phases: HashSet::new(),
             phase_max_height: px(280.),
-            work_folds: HashMap::new(),
-            reveals: HashMap::new(),
             live_start: 0,
             motions: HashMap::new(),
             reflow: Default::default(),
@@ -2652,16 +2628,13 @@ impl TranscriptView {
             jump_beside_pill: false,
             jump_anchor: Default::default(),
             scroll_bound: false,
-            fold_targets: HashMap::new(),
-            step_queue: HashMap::new(),
-            seen_steps: HashSet::new(),
             turns: HashMap::new(),
             provider: "codex".into(),
             model: "Codex".into(),
             active_provider_turn_id: None,
             started: None,
-            elapsed: HashMap::new(),
             outline: outline::Outline::default(),
+            indexed: Default::default(),
             list: {
                 // The trailing item holds the viewport's bottom padding and,
                 // after a send, the unused part of the current turn's min-height.
@@ -2702,7 +2675,7 @@ impl TranscriptView {
             self.anchor_turn = None;
         }
         if !self.smooth_reveal {
-            for reveal in self.reveals.values_mut() {
+            for reveal in self.indexed.reveals.values_mut() {
                 reveal.settle();
             }
         }
@@ -2734,7 +2707,7 @@ impl TranscriptView {
                     .saturating_add(bytes(&self.source[message]));
             }
         }
-        for reveal in self.reveals.values_mut() {
+        for reveal in self.indexed.reveals.values_mut() {
             reveal.settle();
         }
         // The cancelled tools changed the source even when nothing was streaming.
@@ -2806,7 +2779,7 @@ impl TranscriptView {
             if let Some(started) = self.started.take()
                 && let Some(turn) = self.active_turn()
             {
-                self.elapsed.insert(turn, started.elapsed());
+                self.indexed.elapsed.insert(turn, started.elapsed());
                 let completed_at = monocode_core::time::now_ms();
                 let started_at =
                     Some(completed_at.saturating_sub(started.elapsed().as_millis() as u64));
@@ -2834,7 +2807,7 @@ impl TranscriptView {
                     && !shown.contains(&at)
                     && !row.text.trim_start().starts_with("<reaction>")
                 {
-                    self.entrances.insert(at, now);
+                    self.indexed.entrances.insert(at, now);
                 }
             }
         }
@@ -2862,6 +2835,7 @@ impl TranscriptView {
         // anchor. Only undisplayed text or outgoing animation rows need a
         // source rebuild when visibility changes.
         let rebuild_from = self
+            .indexed
             .reveals
             .iter()
             .filter(|(_, reveal)| reveal.behind())
@@ -2870,14 +2844,14 @@ impl TranscriptView {
                 self.motions
                     .iter()
                     .filter(|(_, motion)| !motion.opening)
-                    .map(|(key, _)| key.0),
+                    .map(|(key, _)| key.at),
             )
             .min();
         let panels: HashSet<_> = self.agent_panels.animate().into_iter().collect();
         if !self.motions.is_empty() || !panels.is_empty() {
             self.phase_layouts.clear();
             for (ix, row) in self.rows.iter().enumerate() {
-                if self.motions.contains_key(&row.key) || panels.contains(&row.key.0) {
+                if self.motions.contains_key(&row.key) || panels.contains(&row.key.at) {
                     self.list.remeasure_items(ix..ix + 1);
                 }
             }
@@ -2885,13 +2859,13 @@ impl TranscriptView {
         self.prompt_rise = None;
         self.prompt_rise_pending = false;
         self.burst = None;
-        self.entrances.clear();
+        self.indexed.entrances.clear();
         self.follow = Follow::default();
-        for reveal in self.reveals.values_mut() {
+        for reveal in self.indexed.reveals.values_mut() {
             reveal.settle();
         }
         self.visible = false;
-        for scroll in self.phase_scrolls.values_mut() {
+        for scroll in self.indexed.phase_scrolls.values_mut() {
             scroll.enable(false);
         }
         self.motions.clear();
@@ -3003,7 +2977,7 @@ impl TranscriptView {
         if start == 0 {
             self.placed.clear();
         }
-        self.published.patched(start, patches_visual);
+        self.indexed.published.patched(start, patches_visual);
         self.work.changed(start);
         let placed = self.placed.len();
         for row in &self.source[start..] {
@@ -3075,14 +3049,14 @@ impl TranscriptView {
             && let Some(prompt) = (known..self.source.len())
                 .rfind(|&ix| self.source[ix].first && self.source[ix].is_prompt())
         {
-            self.anchor_turn = self.anchor_prompts.then_some(prompt);
+            self.anchor_turn = self.anchor_prompts.then_some(PromptAnchor::Prompt(prompt));
             // React's ordinary transcript introduces a sent prompt itself.
             // Start a fresh follow baseline instead of adding a second glide.
             self.follow = Follow::default();
             self.show_jump = false;
             self.list.set_follow_mode(FollowMode::Tail);
         }
-        if let Some(prompt) = self.anchor_turn
+        if let Some(prompt) = self.anchor_turn.and_then(PromptAnchor::prompt)
             && self.source.get(prompt).is_some_and(|r| r.is_prompt())
             && self.introduced_prompt != Some(prompt)
             && self.streaming
@@ -3090,7 +3064,7 @@ impl TranscriptView {
         {
             self.introduced_prompt = Some(prompt);
             if self.visible && !cx.reduce_motion() {
-                self.prompt_rise = Some((prompt, Instant::now()));
+                self.prompt_rise = Some((PromptAnchor::Prompt(prompt), Instant::now()));
                 self.prompt_rise_pending = true;
             }
         }
@@ -3137,7 +3111,7 @@ impl TranscriptView {
                     born.filter(|born| now.duration_since(*born).as_secs_f32() < 0.36)
                 });
                 if let Some(born) = entrance {
-                    self.entrances.insert(ix, born);
+                    self.indexed.entrances.insert(ix, born);
                 }
             }
         }
@@ -3172,7 +3146,7 @@ impl TranscriptView {
         let anchor_turn = self
             .rows
             .get(offset.item_ix)
-            .and_then(|r| self.messages.get(r.message))
+            .and_then(|r| r.owner(&self.messages))
             .map(|m| m.turn);
         let current_turn = self.source[..(start + 1).min(self.source.len())]
             .iter()
@@ -3208,7 +3182,13 @@ impl TranscriptView {
                 .iter()
                 .any(|r| r.role == RowRole::Tool)
         });
-        let layout_changed = self.fold_targets.get(&current_turn).copied().flatten() != target;
+        let layout_changed = self
+            .indexed
+            .fold_targets
+            .get(&current_turn)
+            .copied()
+            .flatten()
+            != target;
         let known_message = self.messages.iter().any(|m| {
             m.start <= start
                 && m.role == RowRole::Assistant
@@ -3265,8 +3245,7 @@ impl TranscriptView {
         if !self.mono
             && (agent_in_turn
                 || self.rows.iter().any(|row| {
-                    self.messages
-                        .get(row.message)
+                    row.owner(&self.messages)
                         .is_some_and(|message| message.turn == current_turn)
                         && matches!(
                             &row.body,
@@ -3387,7 +3366,10 @@ impl TranscriptView {
                 .map(|p| (p.parser, p.markdown_blocks))
                 .unwrap_or_else(|| {
                     (
-                        self.prepared_parsers.remove(&at).unwrap_or_default(),
+                        self.indexed
+                            .prepared_parsers
+                            .remove(&at)
+                            .unwrap_or_default(),
                         Vec::new(),
                     )
                 });
@@ -3424,7 +3406,8 @@ impl TranscriptView {
                             .any(|r| r.role == RowRole::Tool)
                     });
                 ready = final_answer.is_some_and(|answer| self.answer_visible(answer));
-                self.fold_targets
+                self.indexed
+                    .fold_targets
                     .insert(turn, final_answer.filter(|_| has_work && ready));
                 git_card = self.git_card(turn, turn_end, final_answer);
                 git_live_shown = false;
@@ -3436,6 +3419,7 @@ impl TranscriptView {
                 && ready
                 && final_answer.is_some_and(|answer| at < answer)
                 && !self
+                    .indexed
                     .work_folds
                     .get(&turn)
                     .copied()
@@ -3467,8 +3451,7 @@ impl TranscriptView {
                     && self.mono_group_start(turn) != turn
                     && !(self.history_start > 0 && self.prompt_start(turn) == self.history_start))
             {
-                self.rows.push(UiRow::new(
-                    (0, 0),
+                self.rows.push(UiRow::unkeyed(
                     Body::WorkLine {
                         turn,
                         // Unfolded work is always shown; the header only labels it.
@@ -3491,6 +3474,7 @@ impl TranscriptView {
             let phase_open = phase.is_none_or(|group| {
                 !grouped
                     || self
+                        .indexed
                         .phases
                         .get(&group.start)
                         .copied()
@@ -3514,7 +3498,7 @@ impl TranscriptView {
             {
                 git_live_shown = true;
                 self.rows
-                    .push(UiRow::new((0, 0), Body::GitAction(card.clone()), message));
+                    .push(UiRow::unkeyed(Body::GitAction(card.clone()), message));
             }
             let git_hidden = git_stand_in.as_ref().is_some_and(|card| card.live());
             if !self.mono
@@ -3532,8 +3516,7 @@ impl TranscriptView {
                 } else {
                     crate::activity::summary(&group.calls, active)
                 };
-                self.rows.push(UiRow::new(
-                    (0, 0),
+                self.rows.push(UiRow::unkeyed(
                     Body::Phase {
                         title,
                         group: group.start,
@@ -3547,23 +3530,17 @@ impl TranscriptView {
                 self.mono && role == RowRole::Assistant && text.trim().starts_with("<reaction>");
             if git_hidden {
                 if role == RowRole::Tool {
-                    self.seen_steps.insert(at);
+                    self.indexed.seen_steps.insert(at);
                 }
             } else if role == RowRole::Interjection {
                 if let Ok(note) = serde_json::from_str(&text) {
-                    self.rows.push(UiRow::new(
-                        (0, 0),
-                        Body::Interjection(Arc::new(note)),
-                        message,
-                    ));
+                    self.rows
+                        .push(UiRow::unkeyed(Body::Interjection(Arc::new(note)), message));
                 }
             } else if role == RowRole::RemotePlan {
                 if let Ok(plan) = serde_json::from_str(&text) {
-                    self.rows.push(UiRow::new(
-                        (0, 0),
-                        Body::RemotePlan(Arc::new(plan)),
-                        message,
-                    ));
+                    self.rows
+                        .push(UiRow::unkeyed(Body::RemotePlan(Arc::new(plan)), message));
                 }
             } else if role == RowRole::Visual {
                 let document = serde_json::from_str::<monocode_core::visual::VisualDocument>(&text)
@@ -3580,12 +3557,12 @@ impl TranscriptView {
                         Some(document) => Body::Visual(Arc::new(document)),
                         None => Body::Plain("This visual could not be loaded.".into()),
                     };
-                    self.rows.push(UiRow::new((0, 0), body, message));
+                    self.rows.push(UiRow::unkeyed(body, message));
                 }
             } else if matches!(role, RowRole::MonoCard | RowRole::MonoNote) {
                 if let Ok(value) = serde_json::from_str(&text) {
                     self.rows
-                        .push(UiRow::new((0, 0), Body::MonoCard(Arc::new(value)), message));
+                        .push(UiRow::unkeyed(Body::MonoCard(Arc::new(value)), message));
                 }
             } else if stopped_notice
                 || matches!(
@@ -3608,10 +3585,11 @@ impl TranscriptView {
                         .rposition(|r| r.first)
                         .unwrap_or(prompt);
                     let live = self.streaming && at >= self.live_start && self.visible;
-                    match self.reactions.get(&prompt) {
+                    match self.indexed.reactions.get(&prompt) {
                         Some((current, _)) if current == emoji => {}
                         _ => {
-                            self.reactions
+                            self.indexed
+                                .reactions
                                 .insert(prompt, (emoji.into(), live.then_some(now)));
                         }
                     }
@@ -3623,11 +3601,11 @@ impl TranscriptView {
                 // groupMonoTurnItems: the header carries the process, and the
                 // prose said while working stays in the activity trail.
                 if role == RowRole::Tool {
-                    self.seen_steps.insert(at);
+                    self.indexed.seen_steps.insert(at);
                 }
             } else if folded || activity.hidden.contains(&at) || !phase_open {
                 if role == RowRole::Tool {
-                    self.seen_steps.insert(at);
+                    self.indexed.seen_steps.insert(at);
                 }
                 // WorkFoldLine puts earlier commentary and work behind its receipt.
             } else if role == RowRole::Tool
@@ -3635,8 +3613,7 @@ impl TranscriptView {
                     self.tool_cache
                         .get(&self.source, at, self.file_link_base.as_deref())
             {
-                self.rows.push(UiRow::new(
-                    (0, 0),
+                self.rows.push(UiRow::unkeyed(
                     Body::Tool {
                         call: tool,
                         group: phase.filter(|_| grouped).map(|group| group.start),
@@ -3647,7 +3624,7 @@ impl TranscriptView {
                 ));
             } else if matches!(role, RowRole::Assistant | RowRole::Reasoning) {
                 if role == RowRole::Reasoning {
-                    self.rows.push(UiRow::new((0, 0), Body::Reasoning, message));
+                    self.rows.push(UiRow::unkeyed(Body::Reasoning, message));
                 }
                 self.prepare_reveal(
                     at,
@@ -3657,8 +3634,13 @@ impl TranscriptView {
                     now,
                     cx.reduce_motion(),
                 );
-                parser.set_text(self.reveals.get(&at).map_or(text.as_str(), PacedText::text));
-                let tree = if self.reveals.get(&at).is_some_and(PacedText::behind)
+                parser.set_text(
+                    self.indexed
+                        .reveals
+                        .get(&at)
+                        .map_or(text.as_str(), PacedText::text),
+                );
+                let tree = if self.indexed.reveals.get(&at).is_some_and(PacedText::behind)
                     || (self.streaming && end == self.source.len())
                 {
                     parser.display_tree()
@@ -3671,7 +3653,7 @@ impl TranscriptView {
                 for (block_ix, block) in tree
                     .blocks
                     .iter()
-                    .filter(|_| role != RowRole::Reasoning || self.expanded.contains(&at))
+                    .filter(|_| role != RowRole::Reasoning || self.indexed.expanded.contains(&at))
                     .enumerate()
                 {
                     let (rows, words) = if let Some(old) = markdown_blocks
@@ -3697,7 +3679,7 @@ impl TranscriptView {
                     };
                     for row in &rows {
                         self.rows
-                            .push(UiRow::new((0, 0), Body::Markdown(row.clone()), message));
+                            .push(UiRow::unkeyed(Body::Markdown(row.clone()), message));
                     }
                     word_cursor += words;
                     cached.push(RenderedBlock {
@@ -3707,7 +3689,7 @@ impl TranscriptView {
                     });
                 }
                 markdown_blocks = cached;
-                if let Some(paced) = self.reveals.get_mut(&at) {
+                if let Some(paced) = self.indexed.reveals.get_mut(&at) {
                     paced.words(word_cursor, now);
                 }
             } else {
@@ -3735,20 +3717,20 @@ impl TranscriptView {
                 // A message with a link preview is never clamped, as in React.
                 let clamped = role == RowRole::User
                     && user_link.is_none()
-                    && !self.expanded_prompts.contains(&at)
+                    && !self.indexed.expanded_prompts.contains(&at)
                     && text_rows.len() > 1;
                 if clamped {
-                    self.clamped_prompts.insert(at);
+                    self.indexed.clamped_prompts.insert(at);
                 } else {
-                    self.clamped_prompts.remove(&at);
+                    self.indexed.clamped_prompts.remove(&at);
                 }
                 let shown = if clamped { 1 } else { text_rows.len() };
                 for text in text_rows.into_iter().take(shown) {
                     self.rows
-                        .push(UiRow::new((0, 0), Body::Plain(text.into()), message));
+                        .push(UiRow::unkeyed(Body::Plain(text.into()), message));
                 }
             }
-            let mut prose_ordinal = 16;
+            let mut prose_ordinal = 0;
             for row in &mut self.rows[first..] {
                 if role == RowRole::Reasoning
                     && matches!(row.body, Body::Reasoning | Body::Markdown(_))
@@ -3757,18 +3739,18 @@ impl TranscriptView {
                         .filter(|_| grouped)
                         .map(|group| (group.start, group.last == at));
                 }
-                let ordinal = match row.body {
-                    Body::WorkLine { .. } => 0,
-                    Body::Phase { .. } => 1,
-                    Body::Tool { .. } => 2,
-                    Body::Reasoning => 4,
+                let slot = match row.body {
+                    Body::WorkLine { .. } => Slot::WorkLine,
+                    Body::Phase { .. } => Slot::Phase,
+                    Body::Tool { .. } => Slot::Tool,
+                    Body::Reasoning => Slot::Reasoning,
                     _ => {
-                        let key = prose_ordinal;
+                        let slot = Slot::Prose(prose_ordinal);
                         prose_ordinal += 1;
-                        key
+                        slot
                     }
                 };
-                row.key = (at, ordinal);
+                row.key = RowKey::new(at, slot);
                 // Unfolded work lays out like the answer: no rail, indent or
                 // dimmed text. Tool groups keep their own connectors.
                 row.work = self.fold_work
@@ -3847,16 +3829,16 @@ impl TranscriptView {
                     }
                     for (k, value) in documents.into_iter().enumerate() {
                         self.rows.push(UiRow::new(
-                            (at, usize::MAX - 128 + k.min(60)),
+                            RowKey::new(at, Slot::Document(k)),
                             Body::MonoCard(Arc::new(value)),
-                            message,
+                            Some(message),
                         ));
                     }
                     for (k, id) in self.run_launches(turn, turn_end).into_iter().enumerate() {
                         self.rows.push(UiRow::new(
-                            (at, usize::MAX - 64 + k.min(60)),
+                            RowKey::new(at, Slot::Launch(k)),
                             Body::Launch(id),
-                            message,
+                            Some(message),
                         ));
                     }
                 }
@@ -3870,7 +3852,7 @@ impl TranscriptView {
                 && !(self.mono && self.mono_next_run_continues(turn, turn_end))
             {
                 self.rows.push(UiRow::new(
-                    (at, usize::MAX - 1),
+                    RowKey::new(at, Slot::Actions),
                     Body::Actions {
                         turn: if self.mono {
                             self.mono_group_start(turn)
@@ -3879,12 +3861,12 @@ impl TranscriptView {
                         },
                         complete: !self.streaming || end < self.source.len(),
                     },
-                    message,
+                    Some(message),
                 ));
             }
             at = end;
         }
-        self.prepared_parsers.clear();
+        self.indexed.prepared_parsers.clear();
         if self.mono && !self.rows.iter().any(|r| matches!(r.body, Body::Pending(_))) {
             self.push_pending(self.source.len());
         }
@@ -3902,7 +3884,7 @@ impl TranscriptView {
             });
             let tail = self.source.len();
             self.rows[display_start..].sort_by_key(|row| {
-                let message = messages.get(row.message);
+                let message = row.owner(messages);
                 let pending = matches!(row.body, Body::Pending(_));
                 let group = message
                     .map(|m| m.turn)
@@ -3923,23 +3905,22 @@ impl TranscriptView {
             let mut ordered = Vec::new();
             for row in self.rows.drain(display_start..) {
                 // The saved draft's row belongs to no message.
-                let answer = self
-                    .messages
-                    .get(row.message)
-                    .and_then(|message| self.fold_targets.get(&message.turn))
+                let answer = row
+                    .owner(&self.messages)
+                    .and_then(|message| self.indexed.fold_targets.get(&message.turn))
                     .copied()
                     .flatten();
-                if activity.pinned.contains(&row.key.0)
+                if activity.pinned.contains(&row.key.at)
                     && matches!(row.body, Body::Tool { .. })
-                    && let Some(answer) = answer.filter(|answer| row.key.0 < *answer)
+                    && let Some(answer) = answer.filter(|answer| row.key.at < *answer)
                 {
-                    pinned_answers.insert(row.key.0, answer);
+                    pinned_answers.insert(row.key.at, answer);
                     parked.entry(answer).or_default().push(row);
                 } else {
                     let mut due: Vec<_> = parked
                         .keys()
                         .copied()
-                        .filter(|answer| *answer <= row.key.0)
+                        .filter(|answer| *answer <= row.key.at)
                         .collect();
                     due.sort_unstable();
                     for answer in due {
@@ -3969,12 +3950,14 @@ impl TranscriptView {
         let target = self.rows.split_off(display_start);
         let merged = if self.visible && !cx.reduce_motion() {
             let replaced_work = self
+                .indexed
                 .fold_targets
                 .get(&current_turn)
                 .copied()
                 .flatten()
                 .filter(|_| {
                     !self
+                        .indexed
                         .work_folds
                         .get(&current_turn)
                         .copied()
@@ -4006,31 +3989,37 @@ impl TranscriptView {
         }
         drop(replaced);
         let mut live_phases = HashSet::new();
-        self.windowed_phases.clear();
+        self.indexed.windowed_phases.clear();
         for row in &self.rows {
             if let Body::Phase { group, active, .. } = row.body {
                 if active {
                     live_phases.insert(group);
                 }
                 if active
-                    || (self.phase_scrolls.contains_key(&group)
+                    || (self.indexed.phase_scrolls.contains_key(&group)
                         && !self
+                            .indexed
                             .phases
                             .get(&group)
                             .copied()
                             .unwrap_or(self.phase_opens(active)))
                 {
-                    self.windowed_phases.insert(group);
+                    self.indexed.windowed_phases.insert(group);
                 }
             }
         }
         // A closing live phase keeps its bounded window for the exit. Once
         // settled, an explicitly opened group returns to virtualized rows.
         let opens_running = self.phase_opens(true);
-        for (&group, scroll) in &mut self.phase_scrolls {
+        for (&group, scroll) in &mut self.indexed.phase_scrolls {
             let enabled = self.visible
                 && live_phases.contains(&group)
-                && self.phases.get(&group).copied().unwrap_or(opens_running);
+                && self
+                    .indexed
+                    .phases
+                    .get(&group)
+                    .copied()
+                    .unwrap_or(opens_running);
             scroll.enable(enabled);
         }
         self.index_messages_from(message_ix, display_start);
@@ -4074,8 +4063,7 @@ impl TranscriptView {
                 // turn, on the nearest surviving row at or above it, else the
                 // first below, rather than on whatever now holds the old
                 // index or the index GPUI's splice moved the scroll to.
-                let in_turn =
-                    |r: &UiRow| self.messages.get(r.message).is_some_and(|m| m.turn == turn);
+                let in_turn = |r: &UiRow| r.owner(&self.messages).is_some_and(|m| m.turn == turn);
                 let item_ix = self
                     .rows
                     .iter()
@@ -4096,7 +4084,8 @@ impl TranscriptView {
             .streaming
             .then(|| self.source.iter().rposition(|row| row.first))
             .flatten();
-        self.reveals
+        self.indexed
+            .reveals
             .retain(|at, reveal| Some(*at) == latest || reveal.active(now));
     }
     fn prepare_reveal(
@@ -4108,7 +4097,7 @@ impl TranscriptView {
         now: Instant,
         reduced: bool,
     ) {
-        if !self.reveals.contains_key(&at)
+        if !self.indexed.reveals.contains_key(&at)
             && !(self.visible
                 && self.smooth_reveal
                 && !reduced
@@ -4119,7 +4108,7 @@ impl TranscriptView {
         {
             return;
         }
-        let paced = self.reveals.entry(at).or_insert_with(|| {
+        let paced = self.indexed.reveals.entry(at).or_insert_with(|| {
             PacedText::new(
                 text,
                 self.visible
@@ -4144,7 +4133,8 @@ impl TranscriptView {
         if answer < self.live_start || !self.visible || !self.smooth_reveal {
             return true;
         }
-        self.reveals
+        self.indexed
+            .reveals
             .get(&answer)
             .is_none_or(|r| !r.text().trim().is_empty())
     }
@@ -4159,9 +4149,12 @@ impl TranscriptView {
         let mut first = HashMap::new();
         let mut lowest = messages_from;
         for (ix, row) in self.rows.iter().enumerate().skip(rows_from) {
-            first.entry(row.message).or_insert(ix);
+            let Some(message) = row.message else {
+                continue;
+            };
+            first.entry(message).or_insert(ix);
             // A reordered run can sit below rows of a later message.
-            lowest = lowest.min(row.message);
+            lowest = lowest.min(message);
         }
         let mut next = self.rows.len();
         for (ix, message) in self.messages.iter_mut().enumerate().rev() {
@@ -4189,8 +4182,8 @@ impl TranscriptView {
             .map(|(index, message)| (message.start, index))
             .collect();
         old.retain_mut(|row| {
-            if let Some(&message) = owners.get(&row.key.0) {
-                row.message = message;
+            if let Some(&message) = owners.get(&row.key.at) {
+                row.message = Some(message);
                 true
             } else {
                 self.motions.remove(&row.key);
@@ -4203,11 +4196,11 @@ impl TranscriptView {
         }
         let order = |row: &UiRow| {
             if matches!(row.body, Body::Tool { .. })
-                && let Some(&answer) = pinned_answers.get(&row.key.0)
+                && let Some(&answer) = pinned_answers.get(&row.key.at)
             {
-                (answer, 0, row.key.0, row.key.1)
+                (answer, 0, row.key.at, row.key.slot)
             } else {
-                (row.key.0, 1, row.key.0, row.key.1)
+                (row.key.at, 1, row.key.at, row.key.slot)
             }
         };
         // Source keys stay stable when runs are lifted below the work. The
@@ -4219,13 +4212,13 @@ impl TranscriptView {
         let mut merged = Vec::new();
         let mut cursor = 0;
         let source = &self.source;
-        let windowed = &self.windowed_phases;
+        let windowed = &self.indexed.windowed_phases;
         let keep_old = |row: &UiRow, motions: &mut HashMap<_, DisclosureMotion>| -> bool {
             // "Show less" hides the rest of a message at once, as in React.
             if matches!(row.body, Body::Plain(_))
-                && wanted.contains(&(row.key.0, 16))
+                && wanted.contains(&RowKey::prose(row.key.at, 0))
                 && source
-                    .get(row.key.0)
+                    .get(row.key.at)
                     .is_some_and(|r| r.role == RowRole::User)
             {
                 return false;
@@ -4249,7 +4242,7 @@ impl TranscriptView {
             // Explicit disclosure toggles still animate in place.
             if replaced_work
                 .as_ref()
-                .is_some_and(|range| range.contains(&row.key.0))
+                .is_some_and(|range| range.contains(&row.key.at))
             {
                 motions.remove(&row.key);
                 return false;
@@ -4293,19 +4286,19 @@ impl TranscriptView {
                 }
             } else {
                 let unseen = if matches!(row.body, Body::Tool { .. }) {
-                    self.seen_steps.insert(row.key.0)
+                    self.indexed.seen_steps.insert(row.key.at)
                 } else {
                     false
                 };
                 let phase = row.phase_group().filter(|g| Some(*g) == phase_toggle);
                 let step = phase.is_none()
                     && self.streaming
-                    && row.key.0 >= self.live_start
+                    && row.key.at >= self.live_start
                     && unseen
                     && !row.work;
                 if step
                     || matches!(row.body, Body::Tool { .. } | Body::Reasoning)
-                    || self.expanded.contains(&row.key.0)
+                    || self.indexed.expanded.contains(&row.key.at)
                     || row.work
                 {
                     let mut motion = phase.map_or_else(
@@ -4314,15 +4307,23 @@ impl TranscriptView {
                     );
                     if step {
                         let group = match row.body {
-                            Body::Tool { group, .. } => group.unwrap_or(row.key.0),
-                            _ => row.key.0,
+                            Body::Tool { group, .. } => group.unwrap_or(row.key.at),
+                            _ => row.key.at,
                         };
-                        let start = self.step_queue.get(&group).copied().unwrap_or(now).max(now);
+                        let start = self
+                            .indexed
+                            .step_queue
+                            .get(&group)
+                            .copied()
+                            .unwrap_or(now)
+                            .max(now);
                         let wait = start.duration_since(now).as_secs_f32();
                         let pace = (0.48 * ((2. - wait) / (2. - 0.96)).min(1.)).max(0.16);
                         motion.start = start;
                         motion.duration = std::time::Duration::from_secs_f32(pace);
-                        self.step_queue.insert(group, start + motion.duration);
+                        self.indexed
+                            .step_queue
+                            .insert(group, start + motion.duration);
                     }
                     self.motions.insert(row.key, motion);
                 }
@@ -4376,7 +4377,7 @@ impl TranscriptView {
         let panels: HashSet<usize> = self.agent_panels.animate().into_iter().collect();
         let now = Instant::now();
         let mut changed = None;
-        for (&at, reveal) in &mut self.reveals {
+        for (&at, reveal) in &mut self.indexed.reveals {
             if reveal.step(now, self.streaming) {
                 changed = Some(changed.map_or(at, |old: usize| old.min(at)));
             }
@@ -4391,12 +4392,13 @@ impl TranscriptView {
         }
         self.motions.retain(|_, motion| !motion.finished(now));
         self.burst = self.burst.filter(|burst| burst.active(now));
-        self.entrances
+        self.indexed
+            .entrances
             .retain(|_, born| now.duration_since(*born).as_secs_f32() < 0.4);
         self.pending_entrances
             .retain(|_, born| now.duration_since(*born).as_secs_f32() < 0.4);
         self.prune_reveals(now);
-        for (_, born) in self.reactions.values_mut() {
+        for (_, born) in self.indexed.reactions.values_mut() {
             if born.is_some_and(|b| now.duration_since(b).as_secs_f32() >= 0.4) {
                 *born = None;
             }
@@ -4420,7 +4422,7 @@ impl TranscriptView {
         let mut changed_phases = HashSet::new();
         let mut removed = Vec::new();
         for (ix, row) in self.rows.iter().enumerate() {
-            let mut remeasure = panels.contains(&row.key.0);
+            let mut remeasure = panels.contains(&row.key.at);
             if let Some(motion) = self.motions.get(&row.key) {
                 if motion.finished(now) && !motion.opening {
                     removed.push(ix);
@@ -4507,7 +4509,7 @@ impl TranscriptView {
     ) -> gpui::AnyElement {
         let row_key = self.rows[ix].key;
         let chunk = lines.start / markdown::PART_LINES;
-        let fence_id = (row_key.0, row_key.1.saturating_sub(chunk));
+        let fence_id = row_key.block_start(chunk);
         if !self.measuring {
             self.fence_highlights.want(fence_id, &fence);
             self.pump_highlights(cx);
@@ -4523,7 +4525,9 @@ impl TranscriptView {
                 Some(fence.start_line),
             )
         });
-        let message = &self.messages[self.rows[ix].message];
+        let message = self.rows[ix]
+            .owner(&self.messages)
+            .expect("code rows belong to a message");
         let (message_start, assistant) = (message.start, message.role == RowRole::Assistant);
         let selection = self
             .text_selection(row_key, message_start, assistant, cx)
@@ -4645,7 +4649,7 @@ impl TranscriptView {
                         &fence,
                         lines,
                         self.fence_highlights.get(fence_id, &fence),
-                        self.markdown_cache.search_for(row_key.0),
+                        self.markdown_cache.search_for(row_key.at),
                         selection,
                     )),
             )
@@ -4738,7 +4742,7 @@ impl TranscriptView {
             .clone()
     }
     fn windowed_phase(&self, group: usize) -> bool {
-        self.windowed_phases.contains(&group)
+        self.indexed.windowed_phases.contains(&group)
     }
     fn phase_window(
         &mut self,
@@ -4750,6 +4754,7 @@ impl TranscriptView {
     ) -> gpui::AnyElement {
         let header = self.row_body(ix, true, window, cx);
         let open = self
+            .indexed
             .phases
             .get(&group)
             .copied()
@@ -4774,7 +4779,7 @@ impl TranscriptView {
         let scroll = if self.measuring {
             &mut unshown
         } else {
-            self.phase_scrolls.entry(group).or_default()
+            self.indexed.phase_scrolls.entry(group).or_default()
         };
         let body = live_phase::live_phase(
             steps.into_any_element(),
@@ -4818,7 +4823,9 @@ impl TranscriptView {
     ) -> gpui::AnyElement {
         let row = self.rows[ix].clone();
         let prompt_width = self.split_prompt_width(ix, window);
-        let message = &self.messages[row.message];
+        let Some(message) = row.owner(&self.messages) else {
+            return div().into_any_element();
+        };
         let user = message.role == RowRole::User;
         let stacked = user && self.mono && self.stacks_on_next(message.start);
         let message_turn = message.turn;
@@ -4831,7 +4838,7 @@ impl TranscriptView {
         // is leaving. Its padding must not change when those rows are removed.
         let after_receipt = message.under_line
             || (ix > 0 && matches!(self.rows[ix - 1].body, Body::WorkLine { .. }));
-        let first_prose = row.key.1 == 16;
+        let first_prose = row.key.is_first_prose();
         let nested_phase = row.in_phase();
         let thought_header = matches!(row.body, Body::Reasoning);
         let attachments = message.attachments.clone();
@@ -4862,7 +4869,7 @@ impl TranscriptView {
             Body::RemotePlan(plan) => self.remote_plan_card(&plan, cx),
             Body::Visual(document) => self.visual_row(message_start, document, cx),
             Body::Interjection(ref note) => {
-                let open = self.expanded.contains(&message_start);
+                let open = self.indexed.expanded.contains(&message_start);
                 let long = note.text.lines().count() > 4 || note.text.len() > 300;
                 let severity = note.severity.as_deref();
                 let color = match severity {
@@ -4936,7 +4943,7 @@ impl TranscriptView {
                     .into_any_element()
             }
             Body::MonoCard(ref value) => {
-                let chosen = self.reply_after(row.message);
+                let chosen = row.message.and_then(|message| self.reply_after(message));
                 crate::monos::cards::render(value, chosen.as_deref(), cx)
             }
             Body::MonoDivider => mono_divider::render(),
@@ -4947,11 +4954,15 @@ impl TranscriptView {
                 let before_user = self.mono
                     && ix > 0
                     && matches!(self.rows[ix - 1].body, Body::Markdown(_))
-                    && self.messages[self.rows[ix - 1].message].role == RowRole::Assistant
+                    && self.rows[ix - 1]
+                        .owner(&self.messages)
+                        .is_some_and(|message| message.role == RowRole::Assistant)
                     && self.rows.get(ix + 1).is_some_and(|next| {
                         matches!(next.body, Body::Pending(_))
                             || (matches!(next.body, Body::Plain(_))
-                                && self.messages[next.message].role == RowRole::User)
+                                && next
+                                    .owner(&self.messages)
+                                    .is_some_and(|message| message.role == RowRole::User))
                     });
                 self.response_actions(turn, complete, before_user, cx)
             }
@@ -4963,7 +4974,7 @@ impl TranscriptView {
                 let elapsed = if live {
                     self.started.map(|at| at.elapsed())
                 } else {
-                    self.elapsed.get(&turn).copied().or_else(|| {
+                    self.indexed.elapsed.get(&turn).copied().or_else(|| {
                         self.turns
                             .get(&turn)
                             .filter(|info| info.has_duration())
@@ -4982,6 +4993,7 @@ impl TranscriptView {
                     live,
                 );
                 let open = self
+                    .indexed
                     .work_folds
                     .get(&turn)
                     .copied()
@@ -5003,7 +5015,7 @@ impl TranscriptView {
                     .unwrap_or(self.provider.as_str())
                     .to_owned()
                     .into();
-                let work_tile = Self::tile(&mut self.work_tiles, self.measuring, turn, cx);
+                let work_tile = Self::tile(&mut self.indexed.work_tiles, self.measuring, turn, cx);
                 // Only a fold that opens shows the chevron; a header that just
                 // labels unfolded work keeps the logo.
                 work_tile.update(cx, |tile, cx| {
@@ -5071,7 +5083,7 @@ impl TranscriptView {
                     .when(expandable, |d| d.hover(|s| s.text_color(content(0.8))))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if expandable {
-                            this.work_folds.insert(turn, !open);
+                            this.indexed.work_folds.insert(turn, !open);
                             this.list.pause_following_tail();
                             this.rebuild(turn, cx);
                         }
@@ -5085,6 +5097,7 @@ impl TranscriptView {
                 active,
             } => {
                 let open = self
+                    .indexed
                     .phases
                     .get(&group)
                     .copied()
@@ -5094,7 +5107,8 @@ impl TranscriptView {
                     .values()
                     .find(|m| m.group == Some(group))
                     .map_or(if open { 1. } else { 0. }, |m| m.rotation(self.frame_now));
-                let phase_tile = Self::tile(&mut self.phase_tiles, self.measuring, group, cx);
+                let phase_tile =
+                    Self::tile(&mut self.indexed.phase_tiles, self.measuring, group, cx);
                 let spinning = active && !cx.reduce_motion();
                 // A running phase keeps its spinner unless pointed at.
                 phase_tile.update(cx, |tile, cx| {
@@ -5208,11 +5222,14 @@ impl TranscriptView {
                     .into_any_element()
             }
             Body::Reasoning => {
-                let summary = match self.messages[row.message].parser.summary(markdown::summary) {
+                let summary = match row
+                    .owner(&self.messages)
+                    .map_or("", |message| message.parser.summary(markdown::summary))
+                {
                     "" => "Thinking…".to_owned(),
                     summary => summary.to_owned(),
                 };
-                let open = self.expanded.contains(&message_start);
+                let open = self.indexed.expanded.contains(&message_start);
                 div()
                     .id(("thinking", message_start))
                     .debug_selector(move || format!("thinking-{message_start}"))
@@ -5257,7 +5274,7 @@ impl TranscriptView {
                         } else {
                             markdown::Tone::Normal
                         },
-                        self.reveals.get(&message_start).map(|r| &r.fades),
+                        self.indexed.reveals.get(&message_start).map(|r| &r.fades),
                         if reasoning {
                             None
                         } else {
@@ -5270,7 +5287,7 @@ impl TranscriptView {
                 div()
                     .when(self.mono, |d| {
                         let key = row.key;
-                        d.debug_selector(move || format!("mono-prose-{}-{}", key.0, key.1))
+                        d.debug_selector(move || format!("mono-prose-{key}"))
                     })
                     .w_full()
                     .flex()
@@ -5319,12 +5336,15 @@ impl TranscriptView {
                     user && first && burst.prompt == message_start && burst.active(self.frame_now)
                 });
                 // UserLinkPreview: the prompt's first link, drawn in its chunk.
-                let message_link = self.messages[row.message].user_link.clone();
+                let message_link = row
+                    .message
+                    .and_then(|message| self.messages.get(message))
+                    .and_then(|message| message.user_link.clone());
                 let link = message_link
                     .as_ref()
-                    .filter(|(chunk, _)| user && *chunk + 16 == row.key.1)
+                    .filter(|(chunk, _)| user && row.key.slot == Slot::Prose(*chunk))
                     .map(|(_, link)| link.clone());
-                let collapsed = !self.expanded_prompts.contains(&message_start);
+                let collapsed = !self.indexed.expanded_prompts.contains(&message_start);
                 let clamp = user && first && collapsed && message_link.is_none();
                 // Images sent on their own need no bubble beneath them.
                 let bare = photo_body.is_some() && text.is_empty() && attachment_body.is_none();
@@ -5334,7 +5354,7 @@ impl TranscriptView {
                     && message_link.is_none()
                     && last
                     && (!first
-                        || self.clamped_prompts.contains(&message_start)
+                        || self.indexed.clamped_prompts.contains(&message_start)
                         || self.prompt_lines(&text, window) > 4);
                 let bubble = div()
                     .when(photo_body.is_none(), |d| d.w_full())
@@ -5538,7 +5558,7 @@ impl TranscriptView {
         let receipt_open = match self.rows[ix].body {
             // Only folding work hangs it from the header on a rail.
             Body::WorkLine { turn, .. } if self.fold_work => {
-                self.work_folds.get(&turn).copied().unwrap_or(false)
+                self.indexed.work_folds.get(&turn).copied().unwrap_or(false)
             }
             _ => leads_into_group,
         };
@@ -5685,8 +5705,8 @@ impl TranscriptView {
             );
         let outer = div()
             .id(gpui::SharedString::from(format!(
-                "motion-{}-{}",
-                key.0, key.1
+                "motion-{}-{:?}",
+                key.at, key.slot
             )))
             .w_full()
             .flex()
@@ -5702,7 +5722,7 @@ impl TranscriptView {
         if let Some(((_, fade), step)) = motion {
             opacity = if step { 1. } else { fade };
         }
-        if let Some((prompt, born)) = self.prompt_rise
+        if let Some((PromptAnchor::Prompt(prompt), born)) = self.prompt_rise
             && message_start >= prompt
             && !cx.reduce_motion()
         {
@@ -5721,7 +5741,7 @@ impl TranscriptView {
             }
         }
         if matches!(self.rows[ix].body, Body::Plain(_) | Body::Markdown(_))
-            && let Some(born) = self.entrances.get(&message_start)
+            && let Some(born) = self.indexed.entrances.get(&message_start)
             && !cx.reduce_motion()
         {
             // The identity line and footer persist while only the message body
@@ -5757,17 +5777,16 @@ impl TranscriptView {
     }
 
     fn anchor_row(&self) -> Option<usize> {
-        self.anchor_turn.and_then(|prompt| {
-            if prompt == SAVED_DRAFT_START {
-                self.rows
-                    .iter()
-                    .position(|row| matches!(row.body, Body::SavedDraft))
-            } else {
-                self.messages
-                    .binary_search_by_key(&prompt, |m| m.start)
-                    .ok()
-                    .map(|message| self.messages[message].display_start)
-            }
+        self.anchor_turn.and_then(|anchor| match anchor {
+            PromptAnchor::Draft => self
+                .rows
+                .iter()
+                .position(|row| matches!(row.body, Body::SavedDraft)),
+            PromptAnchor::Prompt(prompt) => self
+                .messages
+                .binary_search_by_key(&prompt, |m| m.start)
+                .ok()
+                .map(|message| self.messages[message].display_start),
         })
     }
     // Only measure enough of the live turn to fill the viewport. Older history
@@ -5820,16 +5839,16 @@ impl TranscriptView {
         cx.notify();
     }
     fn toggle(&mut self, start: usize, cx: &mut Context<Self>) {
-        if !self.expanded.remove(&start) {
-            self.expanded.insert(start);
+        if !self.indexed.expanded.remove(&start) {
+            self.indexed.expanded.insert(start);
         }
         self.list.pause_following_tail();
         self.rebuild(start, cx);
     }
     /// "Show more" opens a message in place, without a transition.
     fn toggle_prompt(&mut self, start: usize, cx: &mut Context<Self>) {
-        if !self.expanded_prompts.remove(&start) {
-            self.expanded_prompts.insert(start);
+        if !self.indexed.expanded_prompts.remove(&start) {
+            self.indexed.expanded_prompts.insert(start);
         }
         self.list.pause_following_tail();
         self.rebuild(start, cx);
@@ -5859,7 +5878,7 @@ impl TranscriptView {
     }
     fn toggle_phase(&mut self, group: usize, open: bool, cx: &mut Context<Self>) {
         self.phase_toggle = Some(group);
-        self.phases.insert(group, open);
+        self.indexed.phases.insert(group, open);
         self.list.pause_following_tail();
         self.rebuild(group, cx);
     }
@@ -5889,7 +5908,7 @@ impl Render for TranscriptView {
         self.selection.begin_frame();
         self.phase_max_height = live_phase::max_height(window);
         self.frame_now = Instant::now();
-        for reveal in self.reveals.values_mut() {
+        for reveal in self.indexed.reveals.values_mut() {
             reveal.fades.advance(self.frame_now);
         }
         self.markdown_cache
@@ -6220,7 +6239,7 @@ mod scroll_tests {
         }
     }
     fn settle(view: &mut TranscriptView, cx: &mut Context<TranscriptView>) {
-        for reveal in view.reveals.values_mut() {
+        for reveal in view.indexed.reveals.values_mut() {
             reveal.settle();
         }
         view.prompt_rise = None;
@@ -6383,7 +6402,7 @@ mod scroll_tests {
             window
                 .update(cx, |view, _, cx| {
                     view.patch(0, transcript.rows, cx);
-                    if !view.expanded_prompts.contains(&0) {
+                    if !view.indexed.expanded_prompts.contains(&0) {
                         view.toggle_prompt(0, cx);
                     }
                     settle(view, cx);
@@ -6525,7 +6544,7 @@ mod scroll_tests {
             .update(cx, |view, _, cx| {
                 // The second source row now continues the first message, so
                 // the answer's row exits while only one message remains.
-                assert!(view.rows.iter().any(|r| r.key.0 == 1));
+                assert!(view.rows.iter().any(|r| r.key.at == 1));
                 let mut continuation = row("assistant", " continued");
                 continuation.first = false;
                 view.patch(0, vec![row("assistant", "Answer"), continuation], cx);
@@ -6536,7 +6555,10 @@ mod scroll_tests {
         cx.run_until_parked();
         window
             .update(cx, |view, _, _| {
-                assert!(view.rows.iter().all(|r| r.message < view.messages.len()));
+                assert!(view.rows.iter().all(|r| {
+                    r.message
+                        .is_none_or(|message| message < view.messages.len())
+                }));
             })
             .unwrap();
     }
@@ -6556,7 +6578,7 @@ mod scroll_tests {
                 cx,
             );
             // Reproduce a response still catching up to its received text.
-            view.reveals.insert(
+            view.indexed.reveals.insert(
                 1,
                 PacedText::new(
                     "The complete live answer has arrived.",
@@ -6564,11 +6586,11 @@ mod scroll_tests {
                     Instant::now(),
                 ),
             );
-            assert!(view.reveals[&1].behind());
+            assert!(view.indexed.reveals[&1].behind());
             let before = view.rebuild_passes;
             view.visible(false, cx);
             assert_eq!(view.rebuild_passes, before + 1);
-            assert!(!view.reveals[&1].behind());
+            assert!(!view.indexed.reveals[&1].behind());
             view.patch(1, vec![row("assistant", "Updated while hidden.")], cx);
             let updated = view.rebuild_passes;
             view.visible(true, cx);
@@ -6648,14 +6670,14 @@ mod scroll_tests {
             width: px(600.),
             height: 100.,
             rows: HashMap::from([
-                ((1, 2), (0., 20.)),
-                ((2, 2), (20., 50.)),
-                ((3, 2), (70., 30.)),
+                (RowKey::new(1, Slot::Tool), (0., 20.)),
+                (RowKey::new(2, Slot::Tool), (20., 50.)),
+                (RowKey::new(3, Slot::Tool), (70., 30.)),
             ]),
         };
-        assert_eq!(layout.row_progress((1, 2), 0.5), 1.);
-        assert_eq!(layout.row_progress((2, 2), 0.5), 0.6);
-        assert_eq!(layout.row_progress((3, 2), 0.5), 0.);
+        assert_eq!(layout.row_progress(RowKey::new(1, Slot::Tool), 0.5), 1.);
+        assert_eq!(layout.row_progress(RowKey::new(2, Slot::Tool), 0.5), 0.6);
+        assert_eq!(layout.row_progress(RowKey::new(3, Slot::Tool), 0.5), 0.);
         for progress in [0., 0.2, 0.5, 0.9, 1.] {
             let visible: f32 = layout
                 .rows
@@ -6703,7 +6725,7 @@ mod scroll_tests {
                     ],
                     cx,
                 );
-                view.work_folds.insert(1, true);
+                view.indexed.work_folds.insert(1, true);
                 view.rebuild(1, cx);
                 view.motions.clear();
                 view.toggle_phase(1, true, cx);
@@ -6799,9 +6821,9 @@ mod scroll_tests {
                     source.push(row("assistant", "The tools have finished."));
                     source.push(row("assistant", "Here is the final answer."));
                     view.patch(0, source, cx);
-                    view.work_folds.insert(1, true);
-                    view.phases.insert(2, true);
-                    view.expanded.insert(3);
+                    view.indexed.work_folds.insert(1, true);
+                    view.indexed.phases.insert(2, true);
+                    view.indexed.expanded.insert(3);
                     view.rebuild(0, cx);
                     view.list.pause_following_tail();
                     view.list.scroll_to(ListOffset {
@@ -6954,8 +6976,8 @@ mod scroll_tests {
                 .update(cx, |view, w, cx| {
                     w.resize(size(px(width), px(1200.)));
                     view.visible = true;
-                    view.work_folds.insert(1, true);
-                    view.phases.insert(2, true);
+                    view.indexed.work_folds.insert(1, true);
+                    view.indexed.phases.insert(2, true);
                     view.rebuild(1, cx);
                     view.motions.clear();
                     for row in view.rows.iter().filter(|row| row.work) {
@@ -7002,7 +7024,7 @@ mod scroll_tests {
                 assert!(view.action_anchors.contains_key(&(1, "copy")));
                 assert!(view.action_anchors.contains_key(&(1, "note")));
                 assert!(!view.action_anchors.contains_key(&(1, "activity")));
-                view.work_folds.insert(1, false);
+                view.indexed.work_folds.insert(1, false);
                 view.rebuild(1, cx);
             }).unwrap();
         }
@@ -7024,11 +7046,11 @@ mod scroll_tests {
                 cx,
             );
             // The next row reports its enter before the last one leaves.
-            view.mono_hover(false, 1, 1, (1, 16), true, cx);
-            view.mono_hover(false, 1, 1, (1, usize::MAX - 1), true, cx);
-            view.mono_hover(false, 1, 1, (1, 16), false, cx);
+            view.mono_hover(false, 1, 1, RowKey::prose(1, 0), true, cx);
+            view.mono_hover(false, 1, 1, RowKey::new(1, Slot::Actions), true, cx);
+            view.mono_hover(false, 1, 1, RowKey::prose(1, 0), false, cx);
             assert_eq!(view.hovered_turn.map(|(t, _)| t), Some(1));
-            view.mono_hover(false, 1, 1, (1, usize::MAX - 1), false, cx);
+            view.mono_hover(false, 1, 1, RowKey::new(1, Slot::Actions), false, cx);
             assert!(view.hovered_turn.is_none());
         });
     }
@@ -7071,7 +7093,7 @@ mod scroll_tests {
             view.patch(3, vec![row("user", "Queued")], cx);
             view.set_pending(Vec::new(), cx);
             assert_eq!(
-                view.entrances.get(&3),
+                view.indexed.entrances.get(&3),
                 Some(&born),
                 "delivery continues the same entrance without restarting it"
             );
@@ -7217,6 +7239,41 @@ mod scroll_tests {
     }
 
     #[gpui::test]
+    fn a_run_with_more_than_sixty_documents_and_launches_gives_every_card_its_own_key(
+        cx: &mut TestAppContext,
+    ) {
+        let view = cx.new(|_| {
+            let mut view = TranscriptView::new();
+            view.mono_mode("cat", 0xe86b5f, "MonoCat");
+            view
+        });
+        view.update(cx, |view, cx| {
+            let mut rows = vec![row("user", "Write the reports")];
+            for n in 0..70 {
+                rows.push(row(
+                    "mono-document",
+                    &format!(r#"{{"id":"artifact:{n}","type":"document","documentId":"d{n}","title":"Report {n}"}}"#),
+                ));
+                rows.push(row("mono-launch", &format!(r#"{{"sessionId":{}}}"#, n + 1)));
+            }
+            rows.push(row("assistant", "Written and checked."));
+            view.patch(0, rows, cx);
+            let cards = |is_card: fn(&Body) -> bool| {
+                view.rows
+                    .iter()
+                    .filter(|r| is_card(&r.body))
+                    .map(|r| r.key)
+                    .collect::<Vec<_>>()
+            };
+            let documents = cards(|body| matches!(body, Body::MonoCard(_)));
+            let launches = cards(|body| matches!(body, Body::Launch(_)));
+            assert_eq!((documents.len(), launches.len()), (70, 70));
+            let keys: HashSet<_> = view.rows.iter().map(|r| r.key).collect();
+            assert_eq!(keys.len(), view.rows.len(), "no two rows share a key");
+        });
+    }
+
+    #[gpui::test]
     fn mono_document_and_session_cards_are_one_line_like_react(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
         let start = serde_json::to_string(&ToolCall {
@@ -7329,7 +7386,10 @@ mod scroll_tests {
         cx.run_until_parked();
         window
             .update(cx, |view, w, _| {
-                assert!(view.entrances.is_empty(), "history must not slide in");
+                assert!(
+                    view.indexed.entrances.is_empty(),
+                    "history must not slide in"
+                );
                 assert!(
                     bubble_top(w) > 400.,
                     "a short Mono chat sits at the bottom, like justify-end"
@@ -7348,9 +7408,16 @@ mod scroll_tests {
                 );
                 view.streaming(true, cx);
                 view.patch(2, vec![row("user", "A sent line")], cx);
-                assert!(view.entrances.contains_key(&2), "the sent message enters");
-                assert_eq!(view.reactions.get(&0).map(|r| r.0.as_str()), Some("👍"));
-                view.entrances
+                assert!(
+                    view.indexed.entrances.contains_key(&2),
+                    "the sent message enters"
+                );
+                assert_eq!(
+                    view.indexed.reactions.get(&0).map(|r| r.0.as_str()),
+                    Some("👍")
+                );
+                view.indexed
+                    .entrances
                     .insert(2, Instant::now() - std::time::Duration::from_millis(10));
             })
             .unwrap();
@@ -7367,7 +7434,7 @@ mod scroll_tests {
             .unwrap();
         window
             .update(cx, |view, _, cx| {
-                view.entrances.clear();
+                view.indexed.entrances.clear();
                 cx.notify();
             })
             .unwrap();
@@ -7407,7 +7474,10 @@ mod scroll_tests {
                 );
                 view.streaming(false, cx);
                 view.prompt_rise_pending = false;
-                view.prompt_rise = Some((0, Instant::now() - std::time::Duration::from_millis(40)));
+                view.prompt_rise = Some((
+                    PromptAnchor::Prompt(0),
+                    Instant::now() - std::time::Duration::from_millis(40),
+                ));
             })
             .unwrap();
         cx.refresh().unwrap();
@@ -7429,8 +7499,10 @@ mod scroll_tests {
                 );
                 let position = bubble.bounds.top().0 / w.scale_factor();
                 let anchor = view.list.logical_scroll_top();
-                view.prompt_rise =
-                    Some((0, Instant::now() - std::time::Duration::from_millis(900)));
+                view.prompt_rise = Some((
+                    PromptAnchor::Prompt(0),
+                    Instant::now() - std::time::Duration::from_millis(900),
+                ));
                 cx.notify();
                 (position, anchor)
             })
@@ -7524,8 +7596,11 @@ mod scroll_tests {
                         view.live_start, 2,
                         "steering keeps the provider turn running"
                     );
-                    assert_eq!(view.anchor_turn, Some(start));
-                    assert_eq!(view.prompt_rise.map(|(at, _)| at), Some(start));
+                    assert_eq!(view.anchor_turn, Some(PromptAnchor::Prompt(start)));
+                    assert_eq!(
+                        view.prompt_rise.map(|(at, _)| at),
+                        Some(PromptAnchor::Prompt(start))
+                    );
                     assert!(view.list.is_following_tail());
                     assert!(!view.show_jump);
                     settle(view, cx);
@@ -7586,7 +7661,7 @@ mod scroll_tests {
             view.streaming(true, cx);
             view.visible(false, cx);
             view.patch(1, vec![row("user", "A steer while hidden")], cx);
-            assert_eq!(view.anchor_turn, Some(1));
+            assert_eq!(view.anchor_turn, Some(PromptAnchor::Prompt(1)));
             assert!(view.prompt_rise.is_none());
             view.visible(true, cx);
             view.patch(1, vec![row("user", "A steer while hidden")], cx);
@@ -7681,7 +7756,7 @@ mod scroll_tests {
                 let prompt = view
                     .rows
                     .iter()
-                    .position(|r| view.messages[r.message].start == 2)
+                    .position(|r| view.messages[r.message.unwrap()].start == 2)
                     .unwrap();
                 let bounds = view.list.bounds_for_item(prompt).unwrap();
                 assert!(
@@ -7700,7 +7775,7 @@ mod scroll_tests {
                 let prompt = view
                     .rows
                     .iter()
-                    .position(|r| view.messages[r.message].start == 2)
+                    .position(|r| view.messages[r.message.unwrap()].start == 2)
                     .unwrap();
                 assert!(
                     (view.list.bounds_for_item(prompt).unwrap().top() - view.viewport.top()).abs()
@@ -7868,7 +7943,7 @@ mod scroll_tests {
         let view = cx.new(|_| TranscriptView::new());
         view.update(cx, |view, cx| {
             view.copied.flash(
-                Copied::Fence((1, 0)),
+                Copied::Fence(RowKey::prose(1, 0)),
                 CODE_COPIED,
                 |view| &mut view.copied,
                 cx,
@@ -7877,7 +7952,7 @@ mod scroll_tests {
             view.copy_prompt(4, "Again".into(), cx);
         });
         view.read_with(cx, |view, _| {
-            assert!(!view.copied.is_shown(&Copied::Fence((1, 0))));
+            assert!(!view.copied.is_shown(&Copied::Fence(RowKey::prose(1, 0))));
             assert!(!view.copied.is_shown(&Copied::Prompt(0)));
             assert!(view.copied.is_shown(&Copied::Prompt(4)));
         });
@@ -7912,7 +7987,7 @@ mod scroll_tests {
         cx.run_until_parked();
         view.read_with(cx, |view, _| {
             assert_eq!(
-                view.note_error.get(&3).map(String::as_str),
+                view.indexed.note_error.get(&3).map(String::as_str),
                 Some("disk full")
             );
             assert!(!view.note_saved.is_shown(&3));
@@ -7920,7 +7995,7 @@ mod scroll_tests {
         view.update(cx, |view, cx| view.note_result(3, Ok(()), cx));
         view.read_with(cx, |view, _| {
             assert!(view.note_saved.is_shown(&3));
-            assert!(view.note_error.is_empty());
+            assert!(view.indexed.note_error.is_empty());
         });
     }
 }

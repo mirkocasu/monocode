@@ -1324,7 +1324,7 @@ mod inline_tests {
         let row = Arc::new(first_row("| a | **b** |\n|---|---|\n| c | d |\n"));
         let mut cache = RenderCache::default();
         cache.begin_frame(&None, &None);
-        let prepared = cache.get((1, 16), &row);
+        let prepared = cache.get(crate::transcript::RowKey::prose(1, 0), &row);
         let Part::Table { cells, .. } = &prepared.row.part else {
             panic!("a table part")
         };

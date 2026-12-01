@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-type Key = (usize, usize);
+type Key = crate::transcript::RowKey;
 /// Exponential time constant: steps arriving every frame blend into a glide
 /// that trails the layout by roughly one line.
 const SETTLE: f32 = 0.085;
@@ -157,6 +157,7 @@ impl Element for Glide {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcript::RowKey;
     use gpui::size;
 
     fn at(top: f32, width: f32) -> Bounds<Pixels> {
@@ -167,15 +168,21 @@ mod tests {
     fn rewrap_keeps_the_painted_position_then_eases_into_layout() {
         let motion = ReflowMotion::default();
         let start = Instant::now();
-        assert_eq!(motion.offset((0, 0), at(300., 600.), start, false), 0.);
+        assert_eq!(
+            motion.offset(RowKey::prose(0, 0), at(300., 600.), start, false),
+            0.
+        );
         // Narrower: a paragraph above gained a line and pushed this row down.
         let frame = start + Duration::from_millis(16);
-        assert_eq!(motion.offset((0, 0), at(324., 590.), frame, false), -24.);
+        assert_eq!(
+            motion.offset(RowKey::prose(0, 0), at(324., 590.), frame, false),
+            -24.
+        );
         let mut previous = 24.;
         let mut now = frame;
         for _ in 0..40 {
             now += Duration::from_millis(16);
-            let offset = motion.offset((0, 0), at(324., 590.), now, false);
+            let offset = motion.offset(RowKey::prose(0, 0), at(324., 590.), now, false);
             assert!(offset <= 0. && (-offset < previous || offset == 0.));
             previous = -offset;
         }
@@ -186,27 +193,39 @@ mod tests {
     fn scrolling_at_a_fixed_width_is_never_smoothed() {
         let motion = ReflowMotion::default();
         let start = Instant::now();
-        motion.offset((0, 0), at(300., 600.), start, false);
+        motion.offset(RowKey::prose(0, 0), at(300., 600.), start, false);
         let frame = start + Duration::from_millis(16);
-        assert_eq!(motion.offset((0, 0), at(180., 600.), frame, false), 0.);
+        assert_eq!(
+            motion.offset(RowKey::prose(0, 0), at(180., 600.), frame, false),
+            0.
+        );
     }
 
     #[test]
     fn stale_rows_reduced_motion_and_scrolled_in_neighbours() {
         let motion = ReflowMotion::default();
         let start = Instant::now();
-        motion.offset((0, 1), at(300., 600.), start, false);
+        motion.offset(RowKey::prose(0, 1), at(300., 600.), start, false);
         let late = start + STALE + Duration::from_millis(1);
-        assert_eq!(motion.offset((0, 1), at(200., 590.), late, false), 0.);
+        assert_eq!(
+            motion.offset(RowKey::prose(0, 1), at(200., 590.), late, false),
+            0.
+        );
         let frame = late + Duration::from_millis(16);
-        let offset = motion.offset((0, 1), at(260., 580.), frame, false);
+        let offset = motion.offset(RowKey::prose(0, 1), at(260., 580.), frame, false);
         assert_eq!(offset, -60.);
         // A row entering above joins the motion of the row it borders.
-        assert_eq!(motion.offset((0, 0), at(200., 580.), frame, false), -60.);
-        assert_eq!(motion.offset((0, 1), at(0., 300.), frame, true), 0.);
+        assert_eq!(
+            motion.offset(RowKey::prose(0, 0), at(200., 580.), frame, false),
+            -60.
+        );
+        assert_eq!(
+            motion.offset(RowKey::prose(0, 1), at(0., 300.), frame, true),
+            0.
+        );
         assert_eq!(
             motion.offset(
-                (0, 1),
+                RowKey::prose(0, 1),
                 at(600., 600.),
                 frame + Duration::from_millis(16),
                 false

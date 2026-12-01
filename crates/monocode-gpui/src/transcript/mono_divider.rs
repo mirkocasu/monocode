@@ -7,17 +7,23 @@ pub(super) fn insert(rows: &mut Vec<UiRow>, messages: &[Message], from: usize) {
     let tail = rows.split_off(from);
     for row in tail {
         let prose = |row: &UiRow| matches!(&row.body, Body::Markdown(md) if !matches!(md.part, Part::Visual { .. }));
-        if row.key.1 == 16
+        if row.key.is_first_prose()
             && prose(&row)
             && let Some(previous) = rows.last().filter(|previous| prose(previous))
             && previous.message != row.message
-            && let (Some(before), Some(after)) =
-                (messages.get(previous.message), messages.get(row.message))
+            && let (Some(before), Some(after)) = (
+                previous.message.and_then(|message| messages.get(message)),
+                row.message.and_then(|message| messages.get(message)),
+            )
             && before.role == RowRole::Assistant
             && after.role == RowRole::Assistant
             && before.turn == after.turn
         {
-            rows.push(UiRow::new((row.key.0, 8), Body::MonoDivider, row.message));
+            rows.push(UiRow::new(
+                RowKey::new(row.key.at, Slot::Divider),
+                Body::MonoDivider,
+                row.message,
+            ));
         }
         rows.push(row);
     }

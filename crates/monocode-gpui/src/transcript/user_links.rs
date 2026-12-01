@@ -157,7 +157,7 @@ impl TranscriptView {
         &mut self,
         text: &SharedString,
         link: &UserMessageLink,
-        row: (usize, usize),
+        row: RowKey,
         message_start: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -914,7 +914,7 @@ mod tests {
                 assert_eq!(chunk, 0);
                 assert_eq!(link.link.github_work_item, Some(work.clone()));
                 // React shows a message with a link preview in full.
-                assert!(view.clamped_prompts.is_empty());
+                assert!(view.indexed.clamped_prompts.is_empty());
                 // The chip sits on the third line, after the blank one, below
                 // the transcript's top inset and the bubble's padding.
                 let chip = view.work_item_cards.anchors[&0].get().unwrap();
