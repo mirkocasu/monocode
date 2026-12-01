@@ -25,6 +25,7 @@ pub(crate) enum Event {
 pub(crate) struct Notes {
     store: Database,
     notes: Vec<Note>,
+    index: NoteIndex,
     selected: Option<String>,
     query: Entity<Input>,
     title: Entity<Input>,
@@ -50,6 +51,76 @@ pub(crate) struct Notes {
     resize: Option<(f32, f32)>,
     blurs_bound: bool,
     _subscriptions: Vec<Subscription>,
+}
+
+/// What the list filters and shows for each note, rebuilt only when the saved
+/// note changes so a keystroke in the filter never re-reads the bodies.
+#[derive(Default)]
+struct NoteIndex {
+    rows: HashMap<String, NoteRow>,
+}
+struct NoteRow {
+    stamp: (i64, usize, usize, usize),
+    title: String,
+    body: String,
+    slug: String,
+    preview: String,
+}
+impl NoteIndex {
+    fn sync(&mut self, notes: &[Note]) {
+        for note in notes {
+            let stamp = (
+                note.updated_at,
+                note.title.len(),
+                note.body.len(),
+                note.slug.len(),
+            );
+            if self
+                .rows
+                .get(&note.id)
+                .is_some_and(|row| row.stamp == stamp)
+            {
+                continue;
+            }
+            self.rows.insert(
+                note.id.clone(),
+                NoteRow {
+                    stamp,
+                    title: note.title.to_lowercase(),
+                    body: note.body.to_lowercase(),
+                    slug: note.slug.to_lowercase(),
+                    preview: note.preview(),
+                },
+            );
+        }
+        if self.rows.len() > notes.len() {
+            let ids: std::collections::HashSet<_> = notes.iter().map(|note| &note.id).collect();
+            self.rows.retain(|id, _| ids.contains(id));
+        }
+    }
+
+    /// [`Note::matches`] over the cached lowercase text; `needle` is already
+    /// trimmed and lowercased.
+    fn matches(&self, note: &Note, needle: &str) -> bool {
+        let Some(row) = self.rows.get(&note.id) else {
+            return note.matches(needle);
+        };
+        needle.is_empty()
+            || [&row.title, &row.body, &row.slug]
+                .iter()
+                .any(|value| value.contains(needle))
+            || note
+                .tags
+                .iter()
+                .any(|tag| tag.contains(needle.trim_start_matches('#')))
+            || note
+                .project_name()
+                .is_some_and(|name| name.to_lowercase().contains(needle))
+    }
+
+    fn preview(&self, id: &str) -> &str {
+        self.rows.get(id).map_or("", |row| row.preview.as_str())
+    }
 }
 
 impl EventEmitter<Event> for Notes {}
@@ -107,6 +178,7 @@ impl Notes {
         let mut this = Self {
             store,
             notes: Vec::new(),
+            index: NoteIndex::default(),
             selected: None,
             query,
             title,
@@ -146,11 +218,29 @@ impl Notes {
         cx.notify();
     }
 
+    fn project_label(&self, path: &str) -> String {
+        self.appearances.get(path).map_or_else(
+            || monocode_core::files::leaf_name(path),
+            |appearance| appearance.label(path),
+        )
+    }
+
     fn project_mark(&self, path: &str, side: f32) -> AnyElement {
-        crate::project_settings::project_icon(
-            &self.appearances.get(path).cloned().unwrap_or_default(),
-            &monocode_core::files::leaf_name(path),
-            side,
+        let (appearance, seed) = self.mark_of(path);
+        crate::project_settings::project_icon(&appearance, seed, side)
+    }
+
+    /// The appearance and the string its default colour and mascot hash.
+    fn mark_of<'a>(
+        &self,
+        path: &'a str,
+    ) -> (
+        monocode_core::project_appearance::ProjectAppearance,
+        &'a str,
+    ) {
+        (
+            self.appearances.get(path).cloned().unwrap_or_default(),
+            path,
         )
     }
 
@@ -239,12 +329,14 @@ impl Notes {
         .detach();
     }
 
-    fn draft(&self, cx: &App) -> Option<Note> {
-        let mut note = self
-            .notes
+    fn selected_note(&self) -> Option<&Note> {
+        self.notes
             .iter()
-            .find(|note| Some(&note.id) == self.selected.as_ref())?
-            .clone();
+            .find(|note| Some(&note.id) == self.selected.as_ref())
+    }
+
+    fn draft(&self, cx: &App) -> Option<Note> {
+        let mut note = self.selected_note()?.clone();
         note.title = self.title.read(cx).text().to_string();
         note.body = self.body.read(cx).text().to_string();
         Some(note)
@@ -298,8 +390,9 @@ impl Notes {
             Ok(saved) => {
                 self.revision = self.revision.wrapping_add(1);
                 if finalize {
-                    self.title
-                        .update(cx, |input, cx| input.set_text(saved.title.clone(), cx));
+                    self.title.update(cx, |input, cx| {
+                        input.set_text_silently(saved.title.clone(), cx)
+                    });
                 }
                 self.notes.retain(|note| note.id != saved.id);
                 self.notes.push(saved);
@@ -334,7 +427,7 @@ impl Notes {
             .find(|note| Some(&note.id) == self.selected.as_ref())
             .cloned();
         self.title.update(cx, |input, cx| {
-            input.set_text(
+            input.set_text_silently(
                 note.as_ref()
                     .map(|note| note.title.clone())
                     .unwrap_or_default(),
@@ -342,7 +435,7 @@ impl Notes {
             )
         });
         self.body.update(cx, |input, cx| {
-            input.set_text(
+            input.set_text_silently(
                 note.as_ref()
                     .map(|note| note.body.clone())
                     .unwrap_or_default(),
@@ -664,10 +757,9 @@ impl Notes {
         .into_any_element()
     }
 
-    fn detail(&mut self, note: Note, cx: &mut Context<Self>) -> AnyElement {
-        let body = note.body.clone();
+    fn detail(&self, note: &Note, cx: &mut Context<Self>) -> AnyElement {
         let source = note.source_session_id.clone();
-        let can_add = !body.trim().is_empty();
+        let can_add = !self.body.read(cx).text().trim().is_empty();
         let project = div()
             .relative()
             .id("note-move-project")
@@ -689,7 +781,12 @@ impl Notes {
                             .map(|path| self.project_mark(path, 12.))
                             .unwrap_or_else(|| icon("folder", 12.).into_any_element()),
                     )
-                    .child(note.project_name().unwrap_or_else(|| "No project".into()))
+                    .child(
+                        note.project_name()
+                            .and_then(|_| note.source_cwd.as_deref())
+                            .map(|path| self.project_label(path))
+                            .unwrap_or_else(|| "No project".into()),
+                    )
                     .child(icon("chevron-down", 11.)),
             )
             .on_click(cx.listener(|this, _, window, cx| {
@@ -822,22 +919,31 @@ impl Notes {
                             if this.dirty {
                                 return;
                             }
-                            if let Some(id) = locked(&this.store)
-                                .ok()
-                                .and_then(|store| store.resolve_existing_session_id(&source))
-                            {
-                                cx.emit(Event::OpenSource(id));
-                            } else {
-                                this.error = Some("Source conversation no longer exists.".into());
-                                cx.notify();
+                            match locked(&this.store) {
+                                Ok(store) => {
+                                    if let Some(id) = store.resolve_existing_session_id(&source) {
+                                        cx.emit(Event::OpenSource(id));
+                                    } else {
+                                        this.error =
+                                            Some("Source conversation no longer exists.".into());
+                                        cx.notify();
+                                    }
+                                }
+                                Err(error) => {
+                                    this.error = Some(error);
+                                    cx.notify();
+                                }
                             }
                         })),
                 )
             })
             .child(
-                icon_button("copy-note", "Copy note", "response-copy").on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(body.clone()))
-                }),
+                icon_button("copy-note", "Copy note", "response-copy").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        let body = this.body.read(cx).text().to_string();
+                        cx.write_to_clipboard(ClipboardItem::new_string(body))
+                    },
+                )),
             );
         let tabs = div()
             .id("note-sections")
@@ -1018,11 +1124,12 @@ impl gpui::Render for Notes {
             self.image_drag = false;
         }
         let query = self.query.read(cx).text().to_string();
-        let visible: Vec<_> = self
+        self.index.sync(&self.notes);
+        let needle = query.trim().to_lowercase();
+        let visible: Vec<&Note> = self
             .notes
             .iter()
-            .filter(|note| note.matches(&query))
-            .cloned()
+            .filter(|note| self.index.matches(note, &needle))
             .collect();
         let list = div().relative().w(px(self.list_width)).h_full().flex_shrink_0().min_h_0().flex().flex_col().border_r_1().border_color(content(0.07))
             .child(div().h(px(36.)).flex_shrink_0().px_2().flex().items_center().gap_1().border_b_1().border_color(content(0.07)).child(icon("search", 12.))
@@ -1033,10 +1140,10 @@ impl gpui::Render for Notes {
                 .children(visible.iter().enumerate().map(|(ix, note)| {
                     let id = note.id.clone();
                     let active = self.selected.as_ref() == Some(&id);
-                    let preview = note.preview();
+                    let preview = self.index.preview(&note.id).to_owned();
                     div().id(("saved-note", ix)).role(Role::Button).aria_label(note.title.clone()).aria_selected(active).mb(px(2.)).px(px(10.)).py_2().rounded_md().text_color(content(0.8)).hover(|style| style.bg(content(0.05))).when(active, |d| d.bg(content(0.1)))
                         .child(div().flex().items_center().gap_2().text_size(px(11.)).text_color(content(0.45))
-                            .child(div().flex_1().truncate().when_some(note.project_name(), |d, name| d.child(div().flex().items_center().gap_1p5().child(self.project_mark(note.source_cwd.as_deref().unwrap_or(""), 12.)).child(name))))
+                            .child(div().flex_1().truncate().when_some(note.project_name().and(note.source_cwd.as_deref()), |d, path| d.child(div().flex().items_center().gap_1p5().child(self.project_mark(path, 12.)).child(self.project_label(path)))))
                             .child(relative_time(note.updated_at)))
                         .child(div().mt_1().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(content(1.)).child(note.title.clone()))
                         .when(!preview.is_empty(), |d| d.child(div().mt_1().truncate().text_size(px(12.)).text_color(content(0.45)).child(preview)))
@@ -1047,7 +1154,7 @@ impl gpui::Render for Notes {
                 })))
             .child(div().id("resize-notes-list").role(Role::Splitter).aria_label("Resize notes list").absolute().top_0().bottom_0().right(px(-3.)).w(px(6.)).cursor(CursorStyle::ResizeLeftRight).hover(|style| style.bg(content(0.1)))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| { if event.click_count == 2 { this.list_width = 280.; } else { this.resize = Some((event.position.x.as_f32(), this.list_width)); } cx.notify(); })));
-        let detail = if let Some(note) = self.draft(cx) {
+        let detail = if let Some(note) = self.selected_note() {
             self.detail(note, cx)
         } else {
             div()
@@ -1168,5 +1275,146 @@ fn relative_time(at: i64) -> String {
         3600..86400 => format!("{}h", seconds / 3600),
         86400..604800 => format!("{}d", seconds / 86400),
         _ => monocode_core::time::date_label(at.max(0) as u64),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, WindowHandle};
+    use std::sync::{Arc, Mutex};
+
+    fn note(id: &str, title: &str, body: &str) -> Note {
+        Note {
+            id: id.into(),
+            slug: format!("{id}-slug"),
+            title: title.into(),
+            body: body.into(),
+            tags: vec!["Work".to_lowercase()],
+            source_session_id: None,
+            source_cwd: Some("/work/app".into()),
+            slug_pending: false,
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    fn open(cx: &mut TestAppContext, notes: usize) -> WindowHandle<Notes> {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        for _ in 0..notes {
+            store.create_note(Some("/work/app".into())).unwrap();
+        }
+        let store: Database = Arc::new(Mutex::new(store));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| Notes::new(store, cx))
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        window
+    }
+
+    #[gpui::test]
+    fn selecting_a_note_loads_it_without_marking_it_edited(cx: &mut TestAppContext) {
+        let window = open(cx, 2);
+        window
+            .update(cx, |notes, _, cx| {
+                assert!(notes.selected.is_some());
+                assert!(!notes.dirty && notes.debounce.is_none());
+                let other = notes.notes[1].id.clone();
+                notes.select(other, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |notes, _, _| {
+                assert!(
+                    !notes.dirty && notes.debounce.is_none(),
+                    "a load is not an edit, so it schedules no save"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn flushing_an_edit_leaves_the_note_clean(cx: &mut TestAppContext) {
+        let window = open(cx, 1);
+        window
+            .update(cx, |notes, _, cx| {
+                notes
+                    .title
+                    .update(cx, |input, cx| input.set_text("Plan".into(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |notes, _, cx| {
+                assert!(notes.dirty);
+                notes.flush(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |notes, _, _| {
+                assert!(
+                    !notes.dirty && notes.debounce.is_none(),
+                    "writing the title back must not queue another write"
+                );
+                assert_eq!(notes.notes[0].title, "Plan");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_projects_mark_hashes_its_full_path_and_label_follows_its_appearance(
+        cx: &mut TestAppContext,
+    ) {
+        let window = open(cx, 0);
+        window
+            .update(cx, |notes, _, cx| {
+                assert_eq!(notes.mark_of("/work/app").1, "/work/app");
+                assert_eq!(notes.project_label("/work/app"), "app");
+                notes.set_appearances(
+                    HashMap::from([(
+                        "/work/app".to_string(),
+                        monocode_core::project_appearance::ProjectAppearance {
+                            name: "Shop".into(),
+                            ..Default::default()
+                        },
+                    )]),
+                    cx,
+                );
+                assert_eq!(notes.project_label("/work/app"), "Shop");
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn the_index_filters_like_the_note_and_rebuilds_only_changed_notes() {
+        let mut notes = vec![
+            note("a", "Release Plan", "Ship on FRIDAY"),
+            note("b", "Groceries", "milk"),
+        ];
+        let mut index = NoteIndex::default();
+        index.sync(&notes);
+        for query in ["", "plan", "friday", "#work", "app", "b-slug", "zzz"] {
+            for note in &notes {
+                assert_eq!(index.matches(note, query), note.matches(query), "{query}");
+            }
+        }
+        assert_eq!(index.preview("a"), notes[0].preview());
+
+        let kept = index.rows["b"].body.as_ptr();
+        notes[0].body = "Ship on Monday".into();
+        notes[0].updated_at = 2;
+        index.sync(&notes);
+        assert!(index.matches(&notes[0], "monday"));
+        assert!(!index.matches(&notes[0], "friday"));
+        assert_eq!(index.rows["b"].body.as_ptr(), kept, "b was left alone");
+
+        notes.pop();
+        index.sync(&notes);
+        assert_eq!(index.rows.len(), 1);
     }
 }
