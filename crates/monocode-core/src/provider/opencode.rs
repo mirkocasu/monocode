@@ -648,26 +648,15 @@ fn catalog_row(id: &str, row: &Value, provider: Option<&str>, agents: &[Value]) 
             .map(|id| json!({"value":id,"name":id}))
             .collect()
     };
-    let order = [
-        "none",
-        "minimal",
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "extra-high",
-        "max",
-        "ultra",
-    ];
+    // Some OpenCode providers name levels between and beyond the common ladder.
+    let rank = |value: &str| match value {
+        "extra-high" => Some(Effort::XHigh as usize * 2 + 1),
+        "ultra" => Some(Effort::Max as usize * 2 + 1),
+        _ => Effort::parse(value).map(|effort| effort as usize * 2),
+    };
     variants.sort_by_key(|row| {
         let value = row["value"].as_str().unwrap_or("").to_lowercase();
-        (
-            order
-                .iter()
-                .position(|rank| *rank == value)
-                .unwrap_or(usize::MAX),
-            value,
-        )
+        (rank(&value).unwrap_or(usize::MAX), value)
     });
     let mut config = Vec::new();
     let provider_id = id.split('/').next().unwrap_or("");

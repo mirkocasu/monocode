@@ -132,23 +132,18 @@ pub fn fetch_for(
     profile: &crate::accounts::Profile,
     model: Option<&str>,
 ) -> Result<Snapshot, FetchError> {
-    if kind == Kind::Devin {
-        return fetch_devin();
-    }
-    if kind == Kind::OpenCode {
-        return fetch_opencode();
-    }
-    if kind == Kind::Pi {
-        return fetch_pi(model);
-    }
-    if !kind.subscription_usage() {
-        return Err(FetchError::unavailable(format!(
-            "No subscription usage is available for {}.",
-            kind.label()
-        )));
-    }
-    if kind == Kind::Claude {
-        return claude::fetch_for(profile);
+    match kind {
+        Kind::Devin => return fetch_devin(),
+        Kind::OpenCode => return fetch_opencode(),
+        Kind::Pi => return fetch_pi(model),
+        Kind::Claude => return claude::fetch_for(profile),
+        Kind::Codex => {}
+        _ => {
+            return Err(FetchError::unavailable(format!(
+                "No subscription usage is available for {}.",
+                kind.label()
+            )))
+        }
     }
     let value =
         catalog::codex_request_blocking(profile, "account/rateLimits/read", serde_json::json!({}))

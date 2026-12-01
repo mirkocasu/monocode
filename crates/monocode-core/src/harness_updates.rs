@@ -22,13 +22,7 @@ pub struct Update {
     pub latest: String,
 }
 fn package(kind: Kind) -> Option<&'static str> {
-    match kind {
-        Kind::Claude => Some("@anthropic-ai/claude-code"),
-        Kind::Codex => Some("@openai/codex"),
-        Kind::OpenCode => Some("opencode-ai"),
-        Kind::Pi => Some("@earendil-works/pi-coding-agent"),
-        _ => None,
-    }
+    kind.facts().npm_package
 }
 pub fn parse_version(text: &str) -> Option<String> {
     regex::Regex::new(r"\d+\.\d+\.\d+")
@@ -100,12 +94,11 @@ pub fn find_updates(hidden: &[String]) -> Vec<Update> {
 /// Use exactly the resolved CLI's own updater, then verify its actual version
 /// and refresh models before reporting success (exit status alone is insufficient).
 pub fn run_update(update: &Update) -> Result<String, String> {
-    let args: &[&str] = match update.harness {
-        Kind::Claude | Kind::Codex => &["update"],
-        Kind::OpenCode => &["upgrade"],
-        Kind::Pi => &["update", "--self"],
-        _ => return Err("No updater for harness".into()),
-    };
+    let args = update
+        .harness
+        .facts()
+        .update_args
+        .ok_or("No updater for harness")?;
     let path = provider::resolve(update.harness).ok_or("CLI could not be resolved")?;
     cli::output_blocking(
         &path,

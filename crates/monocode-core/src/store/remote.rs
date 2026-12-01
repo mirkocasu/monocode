@@ -4,6 +4,7 @@
 use super::{shared, Session, Store};
 use crate::{
     agent::{Settings, TurnInfo},
+    provider::Kind,
     remote::{Connections, Machine},
     transcript::Transcript,
 };
@@ -66,29 +67,22 @@ impl RemoteSession {
     }
 }
 fn host_settings(project: &RemoteProject, host: &Value) -> Settings {
-    let mut settings = Settings::default();
-    settings.model = host["model"].as_str().map(str::to_owned);
-    settings.access =
-        crate::agent::AccessMode::from_id(host["runtimeMode"].as_str().unwrap_or("supervised"));
-    settings.model_settings = host
-        .get("modelSettings")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
-    settings.effort = settings
-        .model_settings
-        .get("reasoningEffort")
-        .or_else(|| settings.model_settings.get("effort"))
-        .cloned();
-    settings.fast = settings
-        .model_settings
-        .get("fast")
-        .is_some_and(|value| value == "true");
-    settings.service_tier = settings.model_settings.get("serviceTier").cloned();
-    settings.thinking = settings
-        .model_settings
-        .get("thinking")
-        .and_then(|value| value.parse::<bool>().ok());
+    let mut settings = Settings {
+        model: host["model"].as_str().map(str::to_owned),
+        access: crate::agent::AccessMode::from_id(
+            host["runtimeMode"].as_str().unwrap_or("supervised"),
+        ),
+        ..Default::default()
+    };
+    let kind = Kind::from_id(host["harness"].as_str().unwrap_or("codex"));
+    settings.set_controls(
+        kind,
+        host.get("modelSettings")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default(),
+    );
+    settings.effort = crate::remote::protocol::wire_effort(kind, &settings.model_settings);
     if let Some(cwd) = host["cwd"].as_str().filter(|cwd| *cwd != project.cwd) {
         settings.worktree_cwd = Some(crate::util::paths::remote_path(
             &project.environment_id,
@@ -521,6 +515,17 @@ mod tests {
             "session":{"id":id,"harness":"codex","title":"Host conversation","model":"codex:live-model",
                 "runtimeMode":"auto","modelSettings":{"reasoningEffort":"high"},"cwd":"/host/repo/worktree",
                 "blocks":[{"id":"prompt","role":"user","text":"hello"}]}})
+    }
+
+    #[test]
+    fn a_host_session_without_a_harness_reads_its_effort_as_codex() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = project(&store, "env");
+        let both = json!({"effort":"low","reasoningEffort":"xhigh"});
+        let unnamed = host_settings(&project, &json!({"modelSettings":both}));
+        assert_eq!(unnamed.effort.as_deref(), Some("xhigh"));
+        let claude = host_settings(&project, &json!({"harness":"claude","modelSettings":both}));
+        assert_eq!(claude.effort.as_deref(), Some("low"));
     }
 
     #[test]

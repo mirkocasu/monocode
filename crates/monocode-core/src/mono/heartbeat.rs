@@ -96,19 +96,9 @@ pub fn model(
     current: Option<&str>,
     available: &[crate::catalog::Model],
 ) -> Option<(String, Option<String>)> {
-    let candidates: &[&str] = match provider {
-        "claude" => &["haiku", "claude-haiku-5-5"],
-        "codex" => &["gpt-6-luna", "gpt-5.6-luna"],
-        "pi" | "omp" => &["openai-codex/gpt-6-luna", "openai-codex/gpt-5.6-luna"],
-        "cursor" => &["composer-2.5", "default"],
-        "fx" => &["anthropic/claude-haiku-5.5", "openai/gpt-5.4-mini"],
-        // Stay on the route (and account) the Mono already uses.
-        "hermes" => &[
-            "anthropic:claude-haiku-5-5",
-            "openrouter:anthropic/claude-haiku-5.5",
-        ],
-        _ => &[],
-    };
+    let candidates = crate::provider::Kind::from_id(provider)
+        .facts()
+        .triage_models;
     let route = current.and_then(|m| m.split_once(':')).map(|(r, _)| r);
     candidates
         .iter()

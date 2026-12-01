@@ -4,6 +4,7 @@ use rusqlite::OptionalExtension;
 
 #[derive(Clone, Debug, Default)]
 pub struct SessionPreviewData {
+    /// The provider's own model id, whichever backend stores the session.
     pub model: Option<String>,
     pub worktree_cwd: Option<String>,
 }
@@ -17,12 +18,14 @@ impl Store {
             self.conn
                 .query_row(
                     &format!(
-                        "SELECT substr(model,1,512),substr({cwd},1,4096) FROM sessions WHERE id=?1"
+                        "SELECT substr(model,1,512),substr({cwd},1,4096),harness FROM sessions WHERE id=?1"
                     ),
                     [self.persisted_session_id(id)?],
                     |row| {
+                        let model: Option<String> = row.get(0)?;
+                        let provider: String = row.get(2)?;
                         Ok(SessionPreviewData {
-                            model: row.get(0)?,
+                            model: model.and_then(|model| super::native_model(&model, &provider)),
                             worktree_cwd: row.get(1)?,
                         })
                     },
@@ -55,7 +58,7 @@ mod tests {
         let original = store.persisted_session_id(session.id).unwrap();
         store.conn.execute("UPDATE sessions SET model='codex:gpt-6-sol',model_settings='broken JSON',blocks_json='broken JSON',worktree_cwd='/linked' WHERE id=?1", [original]).unwrap();
         let preview = store.session_preview(session.id).unwrap();
-        assert_eq!(preview.model.as_deref(), Some("codex:gpt-6-sol"));
+        assert_eq!(preview.model.as_deref(), Some("gpt-6-sol"));
         assert_eq!(preview.worktree_cwd.as_deref(), Some("/linked"));
     }
 

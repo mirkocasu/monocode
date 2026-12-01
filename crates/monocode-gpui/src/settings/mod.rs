@@ -404,7 +404,7 @@ impl SettingsView {
             && let Some(center) = crate::accounts::get(cx)
         {
             center.update(cx, |center, cx| {
-                for kind in monocode_core::accounts::PROVIDERS {
+                for kind in monocode_core::accounts::providers() {
                     center.load_provider(kind, true, cx);
                 }
             });

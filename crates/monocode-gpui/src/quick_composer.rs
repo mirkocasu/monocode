@@ -357,7 +357,7 @@ impl QuickComposer {
             .get(&self.cwd)
             .and_then(|v| v.provider.as_deref())
             .or(p.default_provider.as_deref())
-            .map(Kind::from_id)
+            .and_then(Kind::parse)
             .unwrap_or(self.kind);
         let model = p
             .project_providers

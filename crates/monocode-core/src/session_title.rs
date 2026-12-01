@@ -70,30 +70,16 @@ pub struct TextModel {
 impl TextModel {
     /// The harness's own quick model, on the session's account.
     pub fn automatic(kind: Kind, account: crate::accounts::Profile) -> Self {
-        let model = match kind {
-            Kind::Codex => Some("gpt-5.6-luna".into()),
-            Kind::Claude => Some("claude-haiku-4-5".into()),
-            _ => None,
-        };
         Self {
             kind,
-            model,
+            model: kind.facts().quick_model.map(str::to_owned),
             account,
         }
     }
 }
 
 pub fn supports(kind: Kind) -> bool {
-    matches!(
-        kind,
-        Kind::Codex
-            | Kind::Claude
-            | Kind::Cursor
-            | Kind::Grok
-            | Kind::OpenCode
-            | Kind::Pi
-            | Kind::Omp
-    )
+    kind.facts().quick_text
 }
 pub fn prompt(message: &str) -> String {
     format!(

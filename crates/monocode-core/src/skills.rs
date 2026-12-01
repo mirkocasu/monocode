@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::provider::Kind;
 use crate::util::env::{expand_home, home};
 
 const MAX_SKILLS: usize = 5_000;
@@ -150,20 +151,25 @@ pub(crate) fn list_skills_from(
         add_root(home.join(".agents/skills"), "user", "agents");
     }
 
-    for (dir, source) in [
-        (".claude/skills", "claude"),
-        (".cursor/skills", "cursor"),
-        (".codex/skills", "codex"),
-        (".opencode/skills", "opencode"),
-        (".pi/skills", "pi"),
-        (".omp/skills", "omp"),
-        (".fx/skills", "fx"),
-        (".grok/skills", "grok"),
-        (".hermes/skills", "hermes"),
+    // A name found under an earlier provider is kept, so this order is the
+    // priority between providers and differs from the picker order.
+    for kind in [
+        Kind::Claude,
+        Kind::Cursor,
+        Kind::Codex,
+        Kind::OpenCode,
+        Kind::Pi,
+        Kind::Omp,
+        Kind::Fx,
+        Kind::Grok,
+        Kind::Hermes,
     ] {
-        add_root(project.join(dir), "project", source);
+        let Some(dir) = kind.facts().skills_dir else {
+            continue;
+        };
+        add_root(project.join(dir), "project", kind.id());
         if let Some(home) = home {
-            add_root(home.join(dir), "user", source);
+            add_root(home.join(dir), "user", kind.id());
         }
     }
     if let Some(home) = home {

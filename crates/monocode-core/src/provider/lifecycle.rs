@@ -157,7 +157,8 @@ impl Protocol {
     }
 
     pub(super) fn codex_access(&self) -> (Value, &'static str, Value, &'static str) {
-        let (policy, sandbox, mut sandbox_policy, reviewer) = self.request.settings.access.codex();
+        let (policy, sandbox, mut sandbox_policy, reviewer) =
+            super::access::codex(self.request.settings.access);
         if (self.request.settings.operator
             || self.request.settings.operator_enabled
             || self.request.settings.orchestrator)

@@ -358,18 +358,14 @@ impl AgentRun {
             format!("{label}, {failed} failed")
         }
     }
-    pub fn model_name(&self, provider: crate::provider::Kind) -> Option<String> {
+    /// The model this run names, unless it only defers to the parent's choice.
+    pub fn model_id(&self) -> Option<&str> {
         let id = self.model.as_deref()?.trim();
-        if id.is_empty()
-            || ["auto", "default", "inherit", "unspecified"]
+        (!id.is_empty()
+            && !["auto", "default", "inherit", "unspecified"]
                 .iter()
-                .any(|value| id.eq_ignore_ascii_case(value))
-        {
-            return None;
-        }
-        crate::catalog::cached_name(provider, id)
-            .or_else(|| desktop_model_name(id).map(str::to_owned))
-            .or_else(|| Some(id.into()))
+                .any(|value| id.eq_ignore_ascii_case(value)))
+        .then_some(id)
     }
     pub fn upsert(&mut self, mut step: AgentStep) {
         step.bound();
@@ -430,36 +426,6 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-// The React model picker's built-in labels; live catalogs take precedence.
-fn desktop_model_name(id: &str) -> Option<&'static str> {
-    Some(match id {
-        "claude:sonnet-5" | "claude-sonnet-5" => "Claude Sonnet 5",
-        "claude:opus-5" | "claude-opus-5" => "Claude Opus 5",
-        "claude:opus-5-5" | "claude-opus-5-5" => "Claude Opus 5.5",
-        "claude:fable-5" | "claude-fable-5" => "Claude Fable 5",
-        "claude:opus-4.6" | "claude-opus-4-6" => "Opus 4.6",
-        "claude:sonnet-4.6" | "cursor:claude-sonnet-4-6" | "claude-sonnet-4-6" => "Sonnet 4.6",
-        "claude:haiku-4.5" | "claude-haiku-4-5" => "Haiku 4.5",
-        "claude:opus-4.5" | "claude-opus-4-5" => "Opus 4.5",
-        "cursor:composer-2.5" | "composer-2.5" => "Composer 2.5",
-        "cursor:gpt-5.4" | "opencode:gpt-5.4" | "gpt-5.4" => "GPT-5.4",
-        "cursor:grok-4.6" => "Cursor Grok 4.6",
-        "grok:grok-4.6" | "grok-4.6" => "Grok 4.6",
-        "grok:grok-4.5" | "opencode:grok-4.5" | "grok-4.5" => "Grok 4.5",
-        "opencode:glm-5" => "GLM 5",
-        "opencode:minimax-m2.5" => "MiniMax M2.5",
-        "opencode:kimi-k2.5" => "Kimi K2.5",
-        "opencode:deepseek-v4-flash" => "DeepSeek V4 Flash",
-        "opencode:qwen-3.5" => "Qwen 3.5",
-        "opencode:claude-sonnet-4.6" => "Claude Sonnet 4.6",
-        "pi:default" | "omp:default" => "Default",
-        "fx:zai/glm-5.2-fast" | "zai/glm-5.2-fast" => "GLM 5.2 Fast",
-        "hermes:default" => "Configured model",
-        "antigravity:gemini-3.8-flash-high" | "gemini-3.8-flash-high" => "Gemini 3.8 Flash (High)",
-        "devin:adaptive" | "adaptive" => "Adaptive",
-        _ => return None,
-    })
-}
 /// Codex reports task names as paths in both collaboration item formats.
 /// Match the retained Tauri adapter's leaf formatting and "subagent" suffix.
 fn agent_path_name(input: &Value) -> Option<String> {

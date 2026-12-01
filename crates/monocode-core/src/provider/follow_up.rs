@@ -109,7 +109,7 @@ impl Protocol {
                 self.text_key = None;
                 return Ok(vec![Event::FollowUp(message)]);
             }
-            Kind::Hermes | Kind::OpenCode => write_json(
+            Kind::Hermes => write_json(
                 stdin,
                 json!({"jsonrpc":"2.0","id":wire,"method":"session/prompt","params":{"sessionId":self.acp_active_session(),"prompt":request.acp_content()?}}),
             )?,
@@ -155,7 +155,6 @@ impl Protocol {
         let timeout = match self.request.kind {
             Kind::Pi | Kind::Omp => Duration::from_secs(15),
             Kind::Hermes => Duration::from_secs(20),
-            Kind::OpenCode => Duration::from_secs(30),
             _ => return Vec::new(),
         };
         let expired: Vec<_> = self

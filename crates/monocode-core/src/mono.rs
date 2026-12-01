@@ -393,10 +393,7 @@ Save substantial written reports with artifacts.write, kind document, title, sum
 /// Whether this provider takes a Mono's rules as system instructions:
 /// Claude's appended system prompt and Codex's developer instructions.
 pub fn system_instructions_supported(kind: crate::provider::Kind) -> bool {
-    matches!(
-        kind,
-        crate::provider::Kind::Claude | crate::provider::Kind::Codex
-    )
+    kind.facts().system_instructions
 }
 
 /// Whether this turn can leave a Mono's rules to the system instructions.

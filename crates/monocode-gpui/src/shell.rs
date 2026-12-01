@@ -3585,7 +3585,8 @@ impl Shell {
             .workspace
             .active
             .and_then(|id| self.sessions.get(&id))
-            .map_or(Kind::Codex, |s| Kind::from_id(&s.read(cx).summary.provider));
+            .and_then(|s| Kind::parse(&s.read(cx).summary.provider))
+            .unwrap_or(Kind::Codex);
         let defaults = session_loading::NewSessionDefaults::read(
             self.explicit_choice(kind),
             &self.workspace.project,
@@ -13132,6 +13133,36 @@ mod tests {
                 })
                 .unwrap();
         }
+    }
+    #[gpui::test]
+    fn a_split_beside_an_unknown_provider_session_starts_a_runnable_one(cx: &mut TestAppContext) {
+        let (window, _, b) = window(cx);
+        cx.update(|cx| {
+            bind_keys(cx);
+            cx.set_reduce_motion(true);
+            cx.set_global(crate::settings::Preferences::default());
+        });
+        window
+            .update(cx, |shell, w, cx| {
+                shell.open(b, w, cx);
+                shell.sessions[&b].update(cx, |conversation, _| {
+                    conversation.summary.provider = "newer-provider".into();
+                });
+                shell.focus_active(w, cx);
+            })
+            .unwrap();
+        let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-d");
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                let new = shell.workspace.active.unwrap();
+                assert_ne!(new, b);
+                let provider = &shell.sessions[&new].read(cx).summary.provider;
+                assert_eq!(provider, "codex");
+            })
+            .unwrap();
     }
     #[gpui::test]
     fn the_sidebar_follows_the_room_however_it_changes(cx: &mut TestAppContext) {

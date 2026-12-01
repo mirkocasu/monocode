@@ -428,10 +428,12 @@ fn agent(
     let rotation = view.agent_panels.progress(&key, open).2;
     let toggle_key = key.clone();
     let status = run.status_line(&call.state);
-    let model = run.model_name(
-        monocode_core::provider::Kind::parse(&view.provider)
-            .unwrap_or(monocode_core::provider::Kind::Codex),
-    );
+    let model = run.model_id().map(|id| {
+        monocode_core::catalog::display_name(
+            monocode_core::provider::Kind::from_id(&view.provider),
+            id,
+        )
+    });
     let header = div()
         .id(SharedString::from(key.clone()))
         .debug_selector(move || format!("subagent-{start}"))

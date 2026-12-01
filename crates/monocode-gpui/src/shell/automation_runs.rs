@@ -359,15 +359,9 @@ impl Shell {
         settings.account = account;
         settings.model = monocode_core::store::native_model(&automation.model, kind.id());
         settings.model_settings = automation.model_settings.clone();
-        settings.effort = [
-            "effort",
-            "reasoning",
-            "reasoningEffort",
-            "reasoning_effort",
-            "variant",
-        ]
-        .into_iter()
-        .find_map(|key| automation.model_settings.get(key).cloned());
+        settings.effort = monocode_core::agent::control::EFFORT_KEYS
+            .into_iter()
+            .find_map(|key| automation.model_settings.get(key).cloned());
         settings.fast = automation
             .model_settings
             .get("fast")

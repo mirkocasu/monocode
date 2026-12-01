@@ -78,10 +78,9 @@ pub fn validate(action: &str, input: &Value) -> Result<(), String> {
         return Err("An unsent draft cannot send a completion notification".into());
     }
     if input.get("runtimeMode").is_some_and(|v| {
-        !matches!(
-            v.as_str(),
-            Some("read-only" | "supervised" | "auto-accept-edits" | "auto" | "full-access")
-        )
+        v.as_str()
+            .and_then(crate::agent::AccessMode::parse)
+            .is_none()
     }) {
         return Err("Unknown runtimeMode".into());
     }
