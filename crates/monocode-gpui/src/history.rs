@@ -9,8 +9,8 @@ use crate::{
 };
 use gpui::{
     App, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla, KeyBinding, Role,
-    ScrollStrategy, SharedString, Subscription, UniformListScrollHandle, Window, actions, canvas,
-    div, fill, point, prelude::*, px, rgb, size, uniform_list,
+    SharedString, Subscription, UniformListScrollHandle, Window, actions, canvas, div, fill, point,
+    prelude::*, px, rgb, size, uniform_list,
 };
 use monocode_core::scm::{self, HistoryCommit};
 use std::{cell::OnceCell, collections::HashMap, path::PathBuf, rc::Rc};
@@ -45,8 +45,18 @@ struct Item {
 struct Graph {
     shape: RowGraph,
     lanes: OnceCell<Vec<(gpui::Path<gpui::Pixels>, Hsla)>>,
+    fills: OnceCell<Vec<Option<Hsla>>>,
 }
 impl Graph {
+    fn fills(&self) -> &[Option<Hsla>] {
+        self.fills.get_or_init(|| {
+            self.shape
+                .circles
+                .iter()
+                .map(|circle| circle.fill.map(soft))
+                .collect()
+        })
+    }
     fn lanes(&self) -> &[(gpui::Path<gpui::Pixels>, Hsla)] {
         self.lanes.get_or_init(|| {
             self.shape
@@ -78,7 +88,7 @@ pub(crate) struct History {
     query: String,
     visible: Vec<usize>,
     selected: Option<String>,
-    hovered: Option<usize>,
+    hovered: Option<String>,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -225,6 +235,7 @@ impl History {
                 let graph = Rc::new(Graph {
                     shape: git_graph::row_graph(&row, ROW),
                     lanes: OnceCell::new(),
+                    fills: OnceCell::new(),
                 });
                 Item { commit, row, graph }
             })
@@ -265,8 +276,13 @@ impl History {
         window.focus(&self.focus, cx);
         cx.notify();
     }
-    fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let commit = &self.items[ix].commit;
+    /// Rows name their commit rather than a position, which a reload can move
+    /// before the click lands.
+    fn select(&mut self, sha: &str, cx: &mut Context<Self>) {
+        let Some(item) = self.items.iter().find(|item| item.commit.sha == sha) else {
+            return;
+        };
+        let commit = &item.commit;
         self.selected = Some(commit.sha.clone());
         cx.emit(HistoryEvent::OpenCommit {
             cwd: self.cwd.clone(),
@@ -388,7 +404,8 @@ impl History {
         let item = &self.items[ix];
         let commit = &item.commit;
         let active = self.selected.as_deref() == Some(commit.sha.as_str());
-        let hovered = self.hovered == Some(ix);
+        let hovered = self.hovered.as_deref() == Some(commit.sha.as_str());
+        let sha = commit.sha.clone();
         let filtered = !self.query.trim().is_empty();
         let head = item.row.kind == NodeKind::Head;
         let badge = item
@@ -427,20 +444,23 @@ impl History {
             .text_color(content(1.))
             .when(active, |d| d.bg(selection()))
             .when(!active, |d| d.hover(|s| s.bg(content(0.05))))
-            .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
-                let next = if *hovering {
-                    Some(ix)
-                } else if this.hovered == Some(ix) {
-                    None
-                } else {
-                    this.hovered
-                };
-                if next != this.hovered {
-                    this.hovered = next;
-                    cx.notify();
-                }
-            }))
-            .on_click(cx.listener(move |this, _, _, cx| this.select(ix, cx)))
+            .on_hover({
+                let sha = sha.clone();
+                cx.listener(move |this, hovering: &bool, _, cx| {
+                    let next = if *hovering {
+                        Some(sha.clone())
+                    } else if this.hovered.as_ref() == Some(&sha) {
+                        None
+                    } else {
+                        this.hovered.clone()
+                    };
+                    if next != this.hovered {
+                        this.hovered = next;
+                        cx.notify();
+                    }
+                })
+            })
+            .on_click(cx.listener(move |this, _, _, cx| this.select(&sha, cx)))
             .child(
                 canvas(
                     |_, _, _| (),
@@ -674,7 +694,7 @@ fn paint_graph(
         let fill_color = if head && ix + 1 == count {
             Some(tint)
         } else {
-            circle.fill.map(soft)
+            graph.fills()[ix]
         };
         let disc = |r: f32, color: Hsla, window: &mut Window| {
             window.paint_quad(
@@ -773,13 +793,6 @@ impl Render for History {
     }
 }
 
-impl History {
-    #[allow(dead_code)]
-    fn reveal(&self, ix: usize) {
-        self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -843,6 +856,11 @@ mod tests {
                     lanes(history, 199).is_none(),
                     "rows never painted build nothing"
                 );
+                assert!(history.items[199].graph.fills.get().is_none());
+                assert!(
+                    history.items[0].graph.fills.get().is_some(),
+                    "a painted row keeps its node colours too"
+                );
                 lanes(history, 0).expect("a painted row keeps its lanes")
             })
             .unwrap();
@@ -853,5 +871,46 @@ mod tests {
                 assert_eq!(lanes(history, 0), Some(first), "the next frame reuses them");
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_click_lands_on_its_commit_after_the_list_changed(cx: &mut gpui::TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                let git = cx.new(|cx| ProjectGit::new("/nonexistent-monocode-history".into(), cx));
+                cx.new(|cx| History::new(git, window, cx))
+            })
+            .unwrap()
+        });
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let history = window.root(cx).unwrap();
+        let _subscription = cx.update(|cx| {
+            let events = events.clone();
+            cx.subscribe(&history, move |_, event: &HistoryEvent, _| {
+                let HistoryEvent::OpenCommit { sha, .. } = event;
+                events.borrow_mut().push(sha.clone());
+            })
+        });
+        window
+            .update(cx, |history, _, cx| {
+                history.set_commits(linear(5));
+                let wanted = history.items[3].commit.sha.clone();
+                // The reload moves every row before the old row's click arrives.
+                let mut commits = linear(6);
+                commits.reverse();
+                history.set_commits(commits);
+                history.select(&wanted, cx);
+                assert_eq!(history.selected.as_deref(), Some(wanted.as_str()));
+                // The list shrank under a click on a commit that is gone.
+                history.set_commits(linear(2));
+                history.select(&wanted, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            events.borrow().len(),
+            1,
+            "only the commit still listed opens"
+        );
     }
 }

@@ -7,15 +7,33 @@ use monocode_core::{
 };
 use std::sync::Arc;
 
-fn patch_path(section: &str) -> Option<String> {
-    section
-        .lines()
-        .find_map(|line| line.strip_prefix("+++ "))
-        .filter(|path| *path != "/dev/null")
-        .map(|path| {
-            let path = serde_json::from_str::<String>(path).unwrap_or_else(|_| path.to_string());
-            path.strip_prefix("b/").unwrap_or(&path).to_string()
+/// The paths a patch section names: its `+++` and `---` lines (a deleted file
+/// has only the old one) and, for binary files that have neither, the
+/// `diff --git` header it begins with.
+fn section_paths(section: &str) -> Vec<String> {
+    let unquote = |path: &str| {
+        let path = serde_json::from_str::<String>(path).unwrap_or_else(|_| path.to_string());
+        path.strip_prefix("a/")
+            .or_else(|| path.strip_prefix("b/"))
+            .unwrap_or(&path)
+            .to_string()
+    };
+    let mut paths: Vec<String> = ["+++ ", "--- "]
+        .into_iter()
+        .filter_map(|marker| {
+            section
+                .lines()
+                .find_map(|line| line.strip_prefix(marker))
+                .filter(|path| *path != "/dev/null")
+                .map(unquote)
         })
+        .collect();
+    if let Some(header) = section.lines().next()
+        && let Some((_, new)) = header.rsplit_once(" b/")
+    {
+        paths.push(new.to_string());
+    }
+    paths
 }
 fn hunk_start(value: &str) -> u32 {
     value
@@ -84,13 +102,11 @@ pub(super) fn models(diff: &Diff) -> Vec<DiffFile> {
     let sections = diff.patch.split("diff --git ").skip(1).collect::<Vec<_>>();
     diff.files
         .iter()
-        .enumerate()
-        .map(|(ix, file)| {
+        .map(|file| {
             let section = sections
                 .iter()
-                .find(|section| patch_path(section).as_deref() == Some(file.path.as_str()))
+                .find(|section| section_paths(section).contains(&file.path))
                 .copied()
-                .or_else(|| sections.get(ix).copied())
                 .unwrap_or("");
             let binary = section.contains("Binary files ") || section.contains("GIT binary patch");
             DiffFile {
@@ -113,4 +129,40 @@ pub(super) fn models(diff: &Diff) -> Vec<DiffFile> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use monocode_core::inbox::DiffFile as ProviderFile;
+
+    fn file(path: &str) -> ProviderFile {
+        ProviderFile {
+            path: path.into(),
+            additions: 0,
+            deletions: 2,
+        }
+    }
+
+    #[test]
+    fn sections_follow_their_paths_never_their_position() {
+        let diff = Diff {
+            files: vec![file("big.rs"), file("gone.rs"), file("logo.png")],
+            patch: "diff --git a/gone.rs b/gone.rs\ndeleted file mode 100644\n--- a/gone.rs\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-one\n-two\n\
+                    diff --git a/logo.png b/logo.png\nBinary files a/logo.png and b/logo.png differ\n"
+                .into(),
+            ..Default::default()
+        };
+        let models = models(&diff);
+        assert!(
+            models[0].blocks.is_empty() && models[0].empty_message.is_some(),
+            "a file with no section must not borrow the first one"
+        );
+        let Block::Hunk { lines, .. } = &models[1].blocks[0] else {
+            panic!("the deleted file keeps its own hunk")
+        };
+        assert_eq!(lines.len(), 3);
+        assert!(!models[1].binary);
+        assert!(models[2].binary && models[2].blocks.is_empty());
+    }
 }

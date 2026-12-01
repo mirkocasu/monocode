@@ -458,13 +458,6 @@ impl Input {
     }
     /// Sets the text without emitting [`Changed`], for a value that comes
     /// from the model the field edits rather than from the user.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Notes loads switch to it in the inbox package (P21)"
-        )
-    )]
     pub(crate) fn set_text_silently(&mut self, text: String, cx: &mut Context<Self>) {
         self.load_text(text);
         cx.notify();

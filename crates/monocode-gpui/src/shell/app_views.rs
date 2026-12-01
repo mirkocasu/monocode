@@ -274,7 +274,8 @@ impl Shell {
 
     pub(super) fn open_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prepare_app_view(window, cx);
-        if self.notes.is_none() {
+        let fresh = self.notes.is_none();
+        if fresh {
             let view = cx.new(|cx| notes::Notes::new(self.store.clone(), cx));
             self.app_view_events.push(cx.subscribe_in(
                 &view,
@@ -302,7 +303,9 @@ impl Shell {
             notes.update(cx, |notes, cx| {
                 notes.set_appearances(self.workspace.project_appearance.clone(), cx);
                 notes.set_context(cwd, projects, cx);
-                notes.refresh(cx);
+                if !fresh {
+                    notes.refresh(cx);
+                }
             });
         }
         self.show_app_view(AppView::Notes, window, cx);
@@ -312,7 +315,7 @@ impl Shell {
         self.prepare_app_view(window, cx);
         self.ensure_background_inbox(window, cx);
         if let Some(inbox) = &self.inbox {
-            inbox.update(cx, |inbox, cx| inbox.refresh(cx));
+            inbox.update(cx, |inbox, cx| inbox.refresh_unless_loading(cx));
         }
         self.show_app_view(AppView::Inbox, window, cx);
     }
@@ -379,11 +382,12 @@ impl Shell {
             return;
         };
         self.prepare_app_view(window, cx);
-        if self.automations.is_none() {
+        let fresh = self.automations.is_none();
+        if fresh {
             let cwd = self.workspace.project.clone();
             let projects = self.workspace.projects.clone();
             let view = cx.new(|cx| automations::Automations::new(service, cwd, projects, cx));
-            view.update(cx, |view, cx| view.set_database(self.store.clone(), cx));
+            view.update(cx, |view, _| view.set_database(self.store.clone()));
             self.app_view_events.push(cx.subscribe_in(
                 &view,
                 window,
@@ -412,14 +416,13 @@ impl Shell {
                 let connections = self
                     .inbox
                     .as_ref()
-                    .map(|inbox| inbox.read(cx).connection_statuses())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(provider, (connected, _))| (provider, connected))
-                    .collect();
+                    .map(|inbox| inbox.read(cx).connected_providers())
+                    .unwrap_or_default();
                 view.set_trigger_connections(connections, cx);
                 view.set_context(cwd, projects, cx);
-                view.refresh(cx);
+                if !fresh {
+                    view.refresh(cx);
+                }
             });
         }
         self.show_app_view(AppView::Automations, window, cx);

@@ -33,16 +33,16 @@ pub(super) struct InboxDocument {
     code_rendered: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
-impl InboxDocument {
-    pub(super) fn new(
-        text: String,
-        cwd: PathBuf,
-        data_dir: PathBuf,
-        _: &mut Context<Self>,
-    ) -> Self {
+/// A document's rows, parsed away from the UI thread.
+pub(super) struct Parsed(Vec<Row>);
+
+impl Parsed {
+    pub(super) fn new(text: &str, cwd: &Path) -> Self {
+        #[cfg(test)]
+        PARSES.with(|parses| parses.set(parses.get() + 1));
         let mut spans = Vec::new();
         let mut open: Option<(usize, String, String)> = None;
-        for (event, range) in Parser::new_ext(&text, Options::all()).into_offset_iter() {
+        for (event, range) in Parser::new_ext(text, Options::all()).into_offset_iter() {
             match event {
                 Event::Start(Tag::Image { dest_url, .. }) => {
                     open = Some((range.start, dest_url.into_string(), String::new()));
@@ -64,13 +64,35 @@ impl InboxDocument {
             if range.start < at || range.end > text.len() {
                 continue;
             }
-            append_markdown(&mut rows, &text[at..range.start], &cwd);
+            append_markdown(&mut rows, &text[at..range.start], cwd);
             rows.push(Row::Image { url, alt });
             at = range.end;
         }
-        append_markdown(&mut rows, &text[at..], &cwd);
+        append_markdown(&mut rows, &text[at..], cwd);
+        Self(rows)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many documents this thread has parsed.
+    pub(super) static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl InboxDocument {
+    #[cfg(test)]
+    pub(super) fn new(
+        text: String,
+        cwd: PathBuf,
+        data_dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::from_parsed(Parsed::new(&text, &cwd), data_dir, cx)
+    }
+
+    pub(super) fn from_parsed(parsed: Parsed, data_dir: PathBuf, _: &mut Context<Self>) -> Self {
         Self {
-            rows,
+            rows: parsed.0,
             data_dir,
             layout: None,
             #[cfg(test)]
