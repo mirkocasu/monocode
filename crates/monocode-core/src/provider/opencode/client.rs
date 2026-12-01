@@ -9,6 +9,10 @@ pub(super) struct Client {
     pub v2: bool,
     pub password: Option<String>,
     agent: ureq::Agent,
+    /// A read of the event stream gives up after `deadlines::OPENCODE_STREAM_POLL`
+    /// so the reader can notice Stop; a quiet stream is not an error. Nothing
+    /// else can interrupt a blocked read, as ureq keeps the socket to itself.
+    stream_agent: ureq::Agent,
 }
 impl Client {
     pub fn new(url: String, directory: String, v2: bool, password: Option<String>) -> Self {
@@ -20,6 +24,10 @@ impl Client {
             agent: ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(15))
                 .build(),
+            stream_agent: ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(15))
+                .timeout_read(deadlines::OPENCODE_STREAM_POLL)
+                .build(),
         }
     }
     pub fn path(&self, path: &str) -> String {
@@ -30,7 +38,10 @@ impl Client {
         }
     }
     fn wire(&self, method: &str, path: &str) -> ureq::Request {
-        let mut request = self.agent.request(
+        self.wire_on(&self.agent, method, path)
+    }
+    fn wire_on(&self, agent: &ureq::Agent, method: &str, path: &str) -> ureq::Request {
+        let mut request = agent.request(
             method,
             &format!("{}{}", self.url.trim_end_matches('/'), path),
         );
@@ -82,32 +93,35 @@ impl Client {
         }
         Ok(value)
     }
-    pub fn events(
-        &self,
-        send: mpsc::Sender<Wire>,
-        stop: Arc<AtomicBool>,
-        shutdown: Arc<Mutex<Option<std::net::TcpStream>>>,
-    ) {
+    pub fn events(&self, send: mpsc::Sender<Wire>, stop: Arc<AtomicBool>) {
         let client = self.clone();
         thread::spawn(move || {
             let result = (|| -> Result<(), String> {
-                // Own a clone of the loopback socket so Stop/Done can close a
-                // silent SSE stream without imposing an active read deadline.
-                let body = client.event_body(&shutdown, &stop)?;
+                let body = client.event_body(&stop)?;
                 send.send(Wire::Connected).map_err(|e| e.to_string())?;
                 let mut reader = BufReader::new(body);
+                let mut line = Vec::new();
                 let mut data = String::new();
                 loop {
-                    let mut line = String::new();
-                    let bytes = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+                    // A read that times out keeps what it has in `line`.
+                    let bytes = match reader.read_until(b'\n', &mut line) {
+                        Err(error) if is_timeout(&error) => {
+                            if stop.load(Ordering::Relaxed) {
+                                return Ok(());
+                            }
+                            continue;
+                        }
+                        read => read.map_err(|e| e.to_string())?,
+                    };
                     if stop.load(Ordering::Relaxed) {
                         return Ok(());
                     }
                     if bytes == 0 {
                         return Err("OpenCode event stream ended unexpectedly.".into());
                     }
-                    let line = line.trim_end_matches(['\r', '\n']);
-                    if line.is_empty() {
+                    let text = String::from_utf8_lossy(&line);
+                    let text = text.trim_end_matches(['\r', '\n']);
+                    if text.is_empty() {
                         if !data.is_empty() {
                             if let Ok(event) = serde_json::from_str::<Value>(data.trim_end()) {
                                 if send.send(Wire::Frame(event)).is_err() {
@@ -116,10 +130,11 @@ impl Client {
                             }
                             data.clear();
                         }
-                    } else if let Some(part) = line.strip_prefix("data:") {
+                    } else if let Some(part) = text.strip_prefix("data:") {
                         data.push_str(part.strip_prefix(' ').unwrap_or(part));
                         data.push('\n');
                     }
+                    line.clear();
                 }
             })();
             if let Err(error) = result {
@@ -129,128 +144,23 @@ impl Client {
             }
         });
     }
-    fn event_body(
-        &self,
-        shutdown: &Mutex<Option<std::net::TcpStream>>,
-        stop: &AtomicBool,
-    ) -> Result<HttpBody, String> {
-        use std::net::ToSocketAddrs;
-        let mut url = url::Url::parse(&format!(
-            "{}{}",
-            self.url.trim_end_matches('/'),
-            self.path("/event")
-        ))
-        .map_err(|e| e.to_string())?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err("OpenCode's event service must use HTTP or HTTPS".into());
-        }
-        if !self.directory.is_empty() {
-            url.query_pairs_mut()
-                .append_pair("directory", &self.directory);
-        }
-        let host = url.host_str().ok_or("OpenCode event URL has no host")?;
-        let port = url
-            .port_or_known_default()
-            .ok_or("OpenCode event URL has no port")?;
-        let addresses = (host, port).to_socket_addrs().map_err(|e| e.to_string())?;
-        let mut socket = addresses
-            .filter_map(|address| {
-                std::net::TcpStream::connect_timeout(&address, Duration::from_secs(15)).ok()
-            })
-            .next()
-            .ok_or("Could not connect to OpenCode's event service")?;
-        socket
-            .set_read_timeout(Some(Duration::from_secs(15)))
-            .map_err(|e| e.to_string())?;
-        socket
-            .set_write_timeout(Some(Duration::from_secs(15)))
-            .map_err(|e| e.to_string())?;
-        *shutdown.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(socket.try_clone().map_err(|e| e.to_string())?);
+    /// The open event stream. A quiet stream stays open; the response head
+    /// must arrive within one poll.
+    fn event_body(&self, stop: &AtomicBool) -> Result<Box<dyn Read + Send + Sync>, String> {
         if stop.load(Ordering::Relaxed) {
-            let _ = socket.shutdown(std::net::Shutdown::Both);
             return Err("Stopped".into());
         }
-        let mut socket = if url.scheme() == "https" {
-            // Match ureq's default TLS backend and trust roots, keeping normal
-            // certificate and hostname verification for the local service.
-            let roots = ureq::rustls::RootCertStore {
-                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-            };
-            let config = ureq::rustls::ClientConfig::builder_with_provider(
-                ureq::rustls::crypto::ring::default_provider().into(),
-            )
-            .with_protocol_versions(&[&ureq::rustls::version::TLS12, &ureq::rustls::version::TLS13])
-            .map_err(|e| format!("Could not configure OpenCode event TLS: {e}"))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-            let name = ureq::rustls::pki_types::ServerName::try_from(host.to_owned())
-                .map_err(|e| format!("Invalid OpenCode event TLS hostname: {e}"))?;
-            let mut connection = ureq::rustls::ClientConnection::new(Arc::new(config), name)
-                .map_err(|e| e.to_string())?;
-            connection
-                .complete_io(&mut socket)
-                .map_err(|e| format!("OpenCode event TLS handshake failed: {e}"))?;
-            EventSocket::Tls(Box::new(ureq::rustls::StreamOwned::new(connection, socket)))
-        } else {
-            EventSocket::Plain(socket)
-        };
-        let target = url
-            .query()
-            .map(|query| format!("{}?{query}", url.path()))
-            .unwrap_or_else(|| url.path().into());
-        let mut headers = format!(
-            "GET {target} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: text/event-stream\r\nConnection: close\r\n"
-        );
-        if !self.directory.is_empty() {
-            headers.push_str(&format!(
-                "x-opencode-directory: {}\r\n",
-                encode(&self.directory)
-            ));
-        }
-        if let Some(password) = &self.password {
-            let auth =
-                base64::engine::general_purpose::STANDARD.encode(format!("opencode:{password}"));
-            headers.push_str(&format!("Authorization: Basic {auth}\r\n"));
-        }
-        headers.push_str("\r\n");
-        socket
-            .write_all(headers.as_bytes())
-            .map_err(|e| e.to_string())?;
-        let mut reader = BufReader::new(socket);
-        let mut line = String::new();
-        reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        if line.split_whitespace().nth(1) != Some("200") {
-            return Err(format!("OpenCode event stream failed: {}", line.trim()));
-        }
-        let mut chunked = false;
-        loop {
-            line.clear();
-            if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
-                return Err("OpenCode event stream closed during startup".into());
+        match self
+            .wire_on(&self.stream_agent, "GET", &self.path("/event"))
+            .set("Accept", "text/event-stream")
+            .call()
+        {
+            Ok(response) => Ok(response.into_reader()),
+            Err(ureq::Error::Status(code, _)) => {
+                Err(format!("OpenCode event stream failed: HTTP {code}"))
             }
-            if line.trim().is_empty() {
-                break;
-            }
-            if line.to_lowercase().starts_with("transfer-encoding:")
-                && line.to_lowercase().contains("chunked")
-            {
-                chunked = true;
-            }
+            Err(error) => Err(format!("OpenCode event stream failed: {error}")),
         }
-        // Only the handshake is bounded. Quiet active streams remain open.
-        reader
-            .get_ref()
-            .socket()
-            .set_read_timeout(None)
-            .map_err(|e| e.to_string())?;
-        Ok(HttpBody {
-            reader,
-            chunked,
-            remaining: 0,
-            separator: false,
-            ended: false,
-        })
     }
     pub fn session(&self, request: &Request) -> Result<String, String> {
         let permissions = self.permissions(request);
@@ -320,11 +230,20 @@ impl Client {
                             }
                         }
                     }
-                    let _ = self.request(
+                    // A resumed session keeps the rules it was created with
+                    // unless this replaces them.
+                    self.request(
                         "PATCH",
                         &self.path(&format!("/session/{}", encode(&resolved))),
                         Some(permissions),
-                    );
+                    )
+                    .map_err(|error| {
+                        format!("OpenCode did not apply the session's permissions: {error}")
+                    })?;
+                    self.repair_unsupported_file_turn(&resolved)
+                        .map_err(|error| {
+                            format!("OpenCode could not repair the session's last turn: {error}")
+                        })?;
                     return Ok(resolved);
                 }
                 Err(error) if error.contains("HTTP 404") || error.contains("empty_session") => {}
@@ -579,6 +498,24 @@ pub(super) fn encode(value: &str) -> String {
 fn normalize_directory(value: &str) -> String {
     value.replace('\\', "/").trim_end_matches('/').into()
 }
+/// Whether the start of the file reads as text: the whole file is not worth
+/// loading to decide how to label it.
+fn looks_like_text(path: &Path) -> bool {
+    const SNIFF: u64 = 8 * 1024;
+    let mut head = Vec::new();
+    if std::fs::File::open(path)
+        .and_then(|file| file.take(SNIFF).read_to_end(&mut head))
+        .is_err()
+    {
+        return false;
+    }
+    !head.contains(&0)
+        && match std::str::from_utf8(&head) {
+            Ok(_) => true,
+            // The cut may land inside a character.
+            Err(error) => error.error_len().is_none() && head.len() as u64 == SNIFF,
+        }
+}
 fn parts(request: &Request) -> Result<Vec<Value>, String> {
     let mut parts = Vec::new();
     if !request.prompt.is_empty() {
@@ -587,12 +524,7 @@ fn parts(request: &Request) -> Result<Vec<Value>, String> {
     for path in &request.settings.attachments {
         let mime = crate::composer::image_mime(path)
             .map(str::to_owned)
-            .or_else(|| {
-                std::fs::read(path)
-                    .ok()
-                    .filter(|bytes| !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok())
-                    .map(|_| "text/plain".into())
-            });
+            .or_else(|| looks_like_text(path).then(|| "text/plain".into()));
         if let Some(mime) = mime {
             let file = url::Url::from_file_path(path)
                 .map_err(|_| "OpenCode attachment path must be absolute")?;
@@ -601,93 +533,236 @@ fn parts(request: &Request) -> Result<Vec<Value>, String> {
     }
     Ok(parts)
 }
+fn is_timeout(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    )
+}
 
-enum EventSocket {
-    Plain(std::net::TcpStream),
-    Tls(Box<ureq::rustls::StreamOwned<ureq::rustls::ClientConnection, std::net::TcpStream>>),
-}
-impl EventSocket {
-    fn socket(&self) -> &std::net::TcpStream {
-        match self {
-            Self::Plain(socket) => socket,
-            Self::Tls(stream) => &stream.sock,
-        }
-    }
-}
-impl Read for EventSocket {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Plain(socket) => socket.read(buffer),
-            Self::Tls(stream) => stream.read(buffer),
-        }
-    }
-}
-impl Write for EventSocket {
-    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Plain(socket) => socket.write(buffer),
-            Self::Tls(stream) => stream.write(buffer),
-        }
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            Self::Plain(socket) => socket.flush(),
-            Self::Tls(stream) => stream.flush(),
-        }
-    }
-}
-struct HttpBody {
-    reader: BufReader<EventSocket>,
-    chunked: bool,
-    remaining: usize,
-    separator: bool,
-    ended: bool,
-}
-impl Read for HttpBody {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        if buffer.is_empty() || self.ended {
-            return Ok(0);
-        }
-        if !self.chunked {
-            return self.reader.read(buffer);
-        }
-        if self.remaining == 0 {
-            if self.separator {
-                let mut crlf = [0; 2];
-                self.reader.read_exact(&mut crlf)?;
-                self.separator = false;
+#[cfg(test)]
+pub(super) mod testing {
+    use super::*;
+    use std::net::TcpListener;
+
+    pub(in crate::provider) fn read_head(socket: &mut std::net::TcpStream) -> String {
+        let mut head = Vec::new();
+        let mut byte = [0];
+        while !head.ends_with(b"\r\n\r\n") {
+            if socket.read(&mut byte).unwrap_or(0) == 0 {
+                break;
             }
-            let mut size = String::new();
-            if self.reader.read_line(&mut size)? == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "OpenCode event stream ended within a chunk",
-                ));
+            head.push(byte[0]);
+        }
+        String::from_utf8_lossy(&head).to_lowercase()
+    }
+
+    /// Answers each request with `reply(method, path)`, as status and body.
+    pub(in crate::provider) fn serve(reply: fn(&str, &str) -> (u16, &'static str)) -> String {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for socket in listener.incoming().flatten() {
+                thread::spawn(move || {
+                    let mut socket = socket;
+                    let head = read_head(&mut socket);
+                    let mut words = head.split_whitespace();
+                    let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+                    let length = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length: "))
+                        .and_then(|length| length.trim().parse().ok())
+                        .unwrap_or(0);
+                    let mut body = vec![0; length];
+                    let _ = socket.read_exact(&mut body);
+                    let (status, text) = reply(method, path);
+                    let _ = write!(
+                        socket,
+                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                });
             }
-            self.remaining = usize::from_str_radix(size.trim().split(';').next().unwrap_or(""), 16)
-                .map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "OpenCode event stream sent an invalid chunk",
-                    )
-                })?;
-            if self.remaining == 0 {
-                self.ended = true;
-                return Ok(0);
-            }
+        });
+        url
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::{read_head, serve};
+    use super::*;
+    use std::net::TcpListener;
+
+    fn quick_polls(mut client: Client) -> Client {
+        client.stream_agent = ureq::AgentBuilder::new()
+            .timeout_read(Duration::from_millis(100))
+            .build();
+        client
+    }
+
+    fn chunk(text: &str) -> String {
+        format!("{:x}\r\n{text}\r\n", text.len())
+    }
+
+    #[test]
+    fn a_resumed_session_whose_permissions_were_not_applied_is_not_used() {
+        let url = serve(
+            |method, path| match (method, path.split('?').next().unwrap()) {
+                ("get", "/session/ses") => (200, r#"{"id":"ses","directory":"/work"}"#),
+                _ => (500, "boom"),
+            },
+        );
+        let client = Client::new(url, "/work".into(), false, None);
+        let request = Request {
+            owner: None,
+            kind: Kind::OpenCode,
+            binary: "unused".into(),
+            cwd: "/work".into(),
+            prompt: String::new(),
+            provider_id: Some("ses".into()),
+            model: None,
+            settings: Default::default(),
+        };
+        let error = client.session(&request).unwrap_err();
+        assert!(
+            error.contains("permissions") && error.contains("500"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_resumed_session_whose_broken_turn_cannot_be_repaired_is_not_used() {
+        let url = serve(
+            |method, path| match (method, path.split('?').next().unwrap()) {
+                ("get", "/session/ses") => (200, r#"{"id":"ses","directory":"/work"}"#),
+                ("patch", "/session/ses") => (200, "{}"),
+                _ => (500, "boom"),
+            },
+        );
+        let client = Client::new(url, "/work".into(), false, None);
+        let request = Request {
+            owner: None,
+            kind: Kind::OpenCode,
+            binary: "unused".into(),
+            cwd: "/work".into(),
+            prompt: String::new(),
+            provider_id: Some("ses".into()),
+            model: None,
+            settings: Default::default(),
+        };
+        let error = client.session(&request).unwrap_err();
+        assert!(error.contains("repair"), "{error}");
+    }
+
+    fn frame(wire: Wire) -> Value {
+        match wire {
+            Wire::Frame(value) => value,
+            _ => panic!("expected an event"),
         }
-        let length = buffer.len().min(self.remaining);
-        let bytes = self.reader.read(&mut buffer[..length])?;
-        if bytes == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "OpenCode event stream ended within a chunk",
-            ));
-        }
-        self.remaining -= bytes;
-        if self.remaining == 0 {
-            self.separator = true;
-        }
-        Ok(bytes)
+    }
+
+    #[test]
+    fn a_quiet_chunked_stream_keeps_its_events_and_closes_when_stopped() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (closed, closed_at) = mpsc::channel();
+        let (head, head_at) = mpsc::channel();
+        thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            head.send(read_head(&mut socket)).unwrap();
+            let mut write = |text: &str| {
+                socket.write_all(text.as_bytes()).unwrap();
+                thread::sleep(Duration::from_millis(350));
+            };
+            write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
+            write(&chunk("data: {\"n\":1}\n\n"));
+            write(&chunk("data: {\"n\""));
+            write(&chunk(":2}\n\n"));
+            let mut rest = [0; 8];
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            closed.send(socket.read(&mut rest).unwrap_or(1)).unwrap();
+        });
+        let client = quick_polls(Client::new(
+            url,
+            "/work tree".into(),
+            false,
+            Some("secret".into()),
+        ));
+        let (send, receive) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        client.events(send, stop.clone());
+        assert!(matches!(receive.recv().unwrap(), Wire::Connected));
+        assert_eq!(frame(receive.recv().unwrap())["n"], 1);
+        assert_eq!(frame(receive.recv().unwrap())["n"], 2);
+        let head = head_at.recv().unwrap();
+        assert!(head.starts_with("get /event?directory="));
+        assert!(head.contains("accept: text/event-stream"));
+        assert!(head.contains("x-opencode-directory: %2fwork%20tree"));
+        assert!(head.contains("authorization: basic "));
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(closed_at.recv_timeout(Duration::from_secs(8)).unwrap(), 0);
+        assert!(receive.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_stream_without_chunking_is_read_to_its_end() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            read_head(&mut socket);
+            socket
+                .write_all(b"HTTP/1.0 200 OK\r\n\r\ndata: {\"n\":1}\r\n\r\n")
+                .unwrap();
+        });
+        let client = quick_polls(Client::new(url, String::new(), false, None));
+        let (send, receive) = mpsc::channel();
+        client.events(send, Arc::new(AtomicBool::new(false)));
+        assert!(matches!(receive.recv().unwrap(), Wire::Connected));
+        assert_eq!(frame(receive.recv().unwrap())["n"], 1);
+        assert!(matches!(receive.recv().unwrap(), Wire::Ended(_)));
+    }
+
+    #[test]
+    fn a_refused_stream_reports_its_status() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            read_head(&mut socket);
+            socket
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        let client = quick_polls(Client::new(url, String::new(), false, None));
+        let (send, receive) = mpsc::channel();
+        client.events(send, Arc::new(AtomicBool::new(false)));
+        let Wire::Ended(error) = receive.recv().unwrap() else {
+            panic!("the stream should have failed")
+        };
+        assert!(error.contains("401"), "{error}");
+    }
+
+    #[test]
+    fn attachments_are_sorted_into_text_from_their_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let write = |name: &str, bytes: &[u8]| {
+            let path = temp.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        assert!(looks_like_text(&write("notes.txt", "héllo\n".as_bytes())));
+        assert!(!looks_like_text(&write("blob", &[0, 1, 2])));
+        assert!(!looks_like_text(&write("latin", &[b'a', 0xE9, b'b'])));
+        let mut cut = vec![b'a'; 8 * 1024 - 1];
+        cut.extend("é".as_bytes());
+        assert!(looks_like_text(&write("cut", &cut)));
+        let mut late = vec![b'a'; 64 * 1024];
+        late.push(0);
+        assert!(looks_like_text(&write("late", &late)));
+        assert!(!looks_like_text(&temp.path().join("missing")));
     }
 }
