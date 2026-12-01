@@ -257,7 +257,7 @@ impl Protocol {
             questions.push(json!({"id":format!("q{}", ix+1),"question":row["title"],"options":row["options"],"isOther":true}));
         }
         self.question(json!(format!("native-async-{id}")), QuestionReply::CodexAsync,
-            json!({"questions":questions,"threadId":self.request.provider_id,"turnId":self.active_turn,"isBlocking":false}), events, stdin)
+            json!({"questions":questions,"threadId":self.request.provider_id,"turnId":self.codex.active_turn,"isBlocking":false}), events, stdin)
     }
 }
 

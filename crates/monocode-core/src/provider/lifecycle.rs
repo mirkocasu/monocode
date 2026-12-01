@@ -46,7 +46,7 @@ impl Protocol {
     }
 
     pub(super) fn claude_prompt(&mut self, stdin: &mut impl Write) -> Result<(), String> {
-        if self.claude_prompt_sent {
+        if self.claude.prompt_sent {
             return Ok(());
         }
         write_json(
@@ -54,7 +54,7 @@ impl Protocol {
             json!({"type":"user","session_id":"","parent_tool_use_id":null,
                 "message":{"role":"user","content":self.request.claude_content()?}}),
         )?;
-        self.claude_prompt_sent = true;
+        self.claude.prompt_sent = true;
         self.follow_up_ready = true;
         Ok(())
     }
@@ -70,14 +70,14 @@ impl Protocol {
         } else if self.request.kind.is_pi() {
             events.extend(self.pi_tick(stdin)?);
         } else if self.request.kind == Kind::Claude {
-            if !self.claude_prompt_sent && started.elapsed() >= deadlines::CLAUDE_INITIALIZE {
+            if !self.claude.prompt_sent && started.elapsed() >= deadlines::CLAUDE_INITIALIZE {
                 self.claude_prompt(stdin)?;
             }
             self.sync_background(&mut events);
-            if self.claude_result_seen
+            if self.claude.result_seen
                 && self.activities.claude_background.is_empty()
                 && self.activities.claude_pending.is_empty()
-                && self.claude_resume_at.is_none_or(|at| Instant::now() >= at)
+                && self.claude.resume_at.is_none_or(|at| Instant::now() >= at)
             {
                 self.done = true;
                 events.push(Event::Done);
@@ -95,11 +95,13 @@ impl Protocol {
             CONTROL_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         );
         self.interrupt_id = Some(interrupt_id.clone());
-        match self.request.kind {
-            Kind::Codex => {
+        match self.request.kind.wire() {
+            Wire::Codex => {
                 self.approvals.clear();
                 self.questions.clear();
-                if let (Some(thread), Some(turn)) = (&self.request.provider_id, &self.active_turn) {
+                if let (Some(thread), Some(turn)) =
+                    (&self.request.provider_id, &self.codex.active_turn)
+                {
                     write_json(
                         stdin,
                         json!({"id":interrupt_id,"method":"turn/interrupt","params":{"threadId":thread,"turnId":turn}}),
@@ -108,7 +110,7 @@ impl Protocol {
                 }
                 Ok(Stop::Return)
             }
-            Kind::Claude => {
+            Wire::Claude => {
                 // Deny outstanding permissions and skip questions before interrupt,
                 // exactly as cancelClaudeTurn does. Stop includes background tasks.
                 for id in self.approvals.keys().cloned().collect::<Vec<_>>() {
@@ -142,7 +144,7 @@ impl Protocol {
                 )?;
                 Ok(Stop::Return)
             }
-            kind if kind.is_pi() => {
+            Wire::Pi => {
                 self.pi_cancel(stdin)?;
                 Ok(if self.follow_up_ready {
                     Stop::Await
@@ -150,7 +152,7 @@ impl Protocol {
                     Stop::Return
                 })
             }
-            _ => {
+            Wire::Acp | Wire::OpenCode | Wire::None => {
                 self.acp_cancel(stdin)?;
                 Ok(Stop::Return)
             }

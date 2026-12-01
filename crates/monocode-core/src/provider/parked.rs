@@ -396,7 +396,7 @@ fn parked(wire: Wire, mut protocol: Protocol) -> Option<Entry> {
     protocol.emitted.clear();
     protocol.tools.clear();
     protocol.active_compaction = None;
-    protocol.claude_tools.clear();
+    protocol.claude.tools.clear();
     protocol.request.prompt.clear();
     protocol.request.settings.attachments.clear();
     protocol.request.settings.turns.clear();
@@ -450,8 +450,8 @@ pub(super) fn take(key: &str) -> Option<Warm> {
 /// that frame could complete a new user prompt on the same process.
 pub(super) fn settle_cancelled(mut wire: Wire, mut protocol: Protocol) {
     if LIMIT.load(Ordering::Relaxed) == 0
-        || (protocol.request.kind == Kind::Codex && protocol.active_turn.is_none())
-        || (protocol.request.kind == Kind::Claude && !protocol.claude_prompt_sent)
+        || (protocol.request.kind == Kind::Codex && protocol.codex.active_turn.is_none())
+        || (protocol.request.kind == Kind::Claude && !protocol.claude.prompt_sent)
         || (protocol.request.kind.is_acp() && protocol.acp_active_session().is_none())
     {
         return;
@@ -493,7 +493,7 @@ pub(super) fn settle_cancelled(mut wire: Wire, mut protocol: Protocol) {
                             value["method"].as_str(),
                             Some("turn/completed" | "turn/aborted")
                         )
-                        && turn.is_none_or(|id| Some(id) == protocol.active_turn.as_deref())
+                        && turn.is_none_or(|id| Some(id) == protocol.codex.active_turn.as_deref())
                         && thread
                             .is_none_or(|id| Some(id) == protocol.request.provider_id.as_deref());
                     let claude_terminal = kind == Kind::Claude && super::claude_turn_result(&value);

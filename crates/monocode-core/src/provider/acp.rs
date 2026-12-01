@@ -178,6 +178,12 @@ impl Protocol {
         Ok(std::mem::take(&mut self.acp.notices))
     }
 
+    #[cfg(test)]
+    pub(super) fn acp_prompting(&mut self, session: &str) {
+        self.acp.stage = Stage::Prompt;
+        self.acp.session = session.into();
+    }
+
     pub(super) fn acp_active_session(&self) -> Option<&str> {
         (matches!(self.acp.stage, Stage::Prompt | Stage::Background)
             && !self.acp.session.is_empty())
