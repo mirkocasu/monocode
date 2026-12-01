@@ -987,12 +987,12 @@ fn conversation_history(rows: &[Row]) -> String {
         if !rows[at].first || !matches!(rows[at].role, RowRole::User | RowRole::Assistant) {
             continue;
         }
-        let text = message_text(rows, at);
-        if size + text.len() > LIMIT {
+        let message = format!("{}: {}\n\n", rows[at].role, message_text(rows, at));
+        if size + message.len() > LIMIT {
             break;
         }
-        size += text.len();
-        messages.push(format!("{}: {text}\n\n", rows[at].role));
+        size += message.len();
+        messages.push(message);
     }
     messages.reverse();
     messages.concat()
@@ -1051,6 +1051,6 @@ mod history_tests {
         assert!(history.starts_with("assistant: mid mid"));
         assert!(history.ends_with("user: newest\n\n"));
         assert!(!history.contains("old old"));
-        assert!(history.len() <= 32_100);
+        assert!(history.len() <= 32_000);
     }
 }
