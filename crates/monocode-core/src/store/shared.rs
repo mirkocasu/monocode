@@ -1549,6 +1549,7 @@ impl Store {
         sql(self
             .conn
             .progress_handler(2000, Some(move || flag.load(Ordering::Acquire))))?;
+        let matcher = crate::search::LiteralMatcher::new(query);
         let result = (|| {
             let summaries = self.shared_sessions()?;
             let mut hits = Vec::new();
@@ -1588,7 +1589,7 @@ impl Store {
                         from,
                         &rows[from].role,
                         &text,
-                        query,
+                        &matcher,
                         false,
                     ) {
                         hits.push(hit);

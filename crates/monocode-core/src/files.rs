@@ -26,7 +26,7 @@ use crate::util::{env::expand_home, paths::path_to_js};
 pub use name::{
     leaf_name, validate_file_name, well_formed_file_name, NameIssue, NameIssueKind, Severity,
 };
-pub use paths::{create_parent_of, dirs_touched_by_create, dirs_touched_by_move};
+pub use paths::{create_parent_of, dirs_touched_by_create, dirs_touched_by_move, resolve_path};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -267,6 +267,11 @@ fn missing(path: &Path) -> String {
     format!("{}: No such file or directory", path.display())
 }
 
+/// Whether anything is at `path`, a symlink whose target is gone included.
+fn entry_exists(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+
 /// Create a file or folder under `parent`. `name` may contain `/` or `\` to
 /// nest. Returns the created path.
 pub fn create_path(parent: &Path, name: &str, is_dir: bool) -> Result<String, String> {
@@ -308,7 +313,7 @@ pub fn rename_path(path: &Path, name: &str) -> Result<String, String> {
         return remote::command("rename_path", serde_json::json!({"path":path,"name":name}));
     }
     let from = expand_home(path);
-    if !from.exists() {
+    if !entry_exists(&from) {
         return Err(missing(&from));
     }
     let parent = from
@@ -335,7 +340,7 @@ pub fn rename_path(path: &Path, name: &str) -> Result<String, String> {
         }
         return Ok(dest.to_string_lossy().into_owned());
     }
-    if dest.exists() {
+    if entry_exists(&dest) {
         return Err(already_exists(&file_label(&dest, name)));
     }
     if dest.starts_with(&from) {
@@ -354,10 +359,10 @@ pub fn delete_path(path: &Path) -> Result<(), String> {
         return remote::command("delete_path", serde_json::json!({"path":path}));
     }
     let path = expand_home(path);
-    if !path.exists() {
+    let Ok(meta) = path.symlink_metadata() else {
         return Err(missing(&path));
-    }
-    if path.is_dir() {
+    };
+    if meta.is_dir() {
         std::fs::remove_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))
     } else {
         std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))
@@ -374,7 +379,7 @@ pub fn copy_path(from: &Path, dest_parent: &Path) -> Result<String, String> {
         );
     }
     let from = expand_home(from);
-    if !from.exists() {
+    if !entry_exists(&from) {
         return Err(missing(&from));
     }
     let dest_parent = expand_home(dest_parent);
@@ -402,7 +407,7 @@ pub fn move_path(from: &Path, dest_parent: &Path) -> Result<String, String> {
         );
     }
     let from = expand_home(from);
-    if !from.exists() {
+    if !entry_exists(&from) {
         return Err(missing(&from));
     }
     let dest_parent = expand_home(dest_parent);
@@ -417,7 +422,7 @@ pub fn move_path(from: &Path, dest_parent: &Path) -> Result<String, String> {
     if same_entry(&from, &dest) {
         return Ok(from.to_string_lossy().into_owned());
     }
-    if dest.exists() {
+    if entry_exists(&dest) {
         return Err(already_exists(&name));
     }
     std::fs::rename(&from, &dest).map_err(|e| e.to_string())?;
@@ -551,7 +556,7 @@ fn unique_name_in(dir: &Path, name: &str) -> String {
             1 => format!("{stem} copy{ext}"),
             _ => format!("{stem} copy {n}{ext}"),
         };
-        if !dir.join(&candidate).exists() {
+        if !entry_exists(&dir.join(&candidate)) {
             return candidate;
         }
         n += 1;
@@ -565,9 +570,16 @@ fn unique_name_in(dir: &Path, name: &str) -> String {
     }
 }
 
+/// Copies a folder's contents, and a symlink as a link: following one could
+/// copy a whole other tree, or loop through a link to a parent.
 fn copy_recursive(from: &Path, to: &Path) -> Result<(), String> {
-    let meta = std::fs::metadata(from).map_err(|e| format!("{}: {e}", from.display()))?;
-    if meta.is_dir() {
+    let meta = from
+        .symlink_metadata()
+        .map_err(|e| format!("{}: {e}", from.display()))?;
+    if meta.is_symlink() {
+        let target = std::fs::read_link(from).map_err(|e| format!("{}: {e}", from.display()))?;
+        copy_link(&target, to).map_err(|e| format!("{}: {e}", to.display()))
+    } else if meta.is_dir() {
         std::fs::create_dir(to).map_err(|e| format!("{}: {e}", to.display()))?;
         for ent in std::fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))? {
             let ent = ent.map_err(|e| e.to_string())?;
@@ -578,6 +590,23 @@ fn copy_recursive(from: &Path, to: &Path) -> Result<(), String> {
         std::fs::copy(from, to)
             .map(|_| ())
             .map_err(|e| format!("{}: {e}", to.display()))
+    }
+}
+
+#[cfg(unix)]
+fn copy_link(target: &Path, to: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, to)
+}
+
+#[cfg(windows)]
+fn copy_link(target: &Path, to: &Path) -> std::io::Result<()> {
+    let resolved = to
+        .parent()
+        .map_or_else(|| target.to_path_buf(), |dir| dir.join(target));
+    if resolved.is_dir() {
+        std::os::windows::fs::symlink_dir(target, to)
+    } else {
+        std::os::windows::fs::symlink_file(target, to)
     }
 }
 
@@ -709,6 +738,54 @@ mod tests {
         std::os::unix::fs::symlink(&src, &alias).unwrap();
         assert!(copy_path(&src, &alias).unwrap_err().contains("itself"));
         assert!(move_path(&src, &alias).unwrap_err().contains("itself"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copying_a_folder_keeps_its_symlinks_as_links() {
+        let dir = tmp();
+        let src = dir.path().join("src");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("big.bin"), "x").unwrap();
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("a.rs"), "fn a() {}\n").unwrap();
+        std::os::unix::fs::symlink("..", src.join("loop")).unwrap();
+        std::os::unix::fs::symlink(&outside, src.join("data")).unwrap();
+        std::os::unix::fs::symlink("gone", src.join("dangling")).unwrap();
+        let copied = PathBuf::from(copy_path(&src, dir.path()).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(copied.join("a.rs")).unwrap(),
+            "fn a() {}\n"
+        );
+        for (name, target) in [
+            ("loop", PathBuf::from("..")),
+            ("data", outside),
+            ("dangling", "gone".into()),
+        ] {
+            let link = copied.join(name);
+            assert!(link.symlink_metadata().unwrap().is_symlink(), "{name}");
+            assert_eq!(std::fs::read_link(link).unwrap(), target);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_can_be_renamed_and_deleted() {
+        let dir = tmp();
+        let link = dir.path().join("broken");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &link).unwrap();
+        let renamed = PathBuf::from(rename_path(&link, "still-broken").unwrap());
+        assert!(renamed.symlink_metadata().unwrap().is_symlink());
+        delete_path(&renamed).unwrap();
+        assert!(renamed.symlink_metadata().is_err());
+        let target = dir.path().join("kept");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("file"), "x").unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+        delete_path(&alias).unwrap();
+        assert!(target.join("file").exists());
     }
 
     #[test]

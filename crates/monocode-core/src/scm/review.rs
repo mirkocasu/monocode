@@ -3,8 +3,9 @@
 //! `git_commit_file_diff_for` and `git_stage_contents_for`.
 use super::*;
 use crate::util::limits::MAX_TEXT_FILE_BYTES;
+use crate::util::run::Keep;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, io::Read, path::Path};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -182,12 +183,9 @@ pub fn file_diff(cwd: &Path, relative: &str, staged: bool) -> Result<FileDiff, S
         let head_spec = format!("HEAD:{prefix}{relative}");
         (git_blob(&root, &head_spec), git_blob(&root, &index_spec))
     } else {
-        let current = abs
-            .is_file()
-            .then(|| std::fs::read(&abs).unwrap_or_default());
-        (git_blob(&root, &index_spec), current)
+        (git_blob(&root, &index_spec), worktree_side(&abs))
     };
-    let status = match (original.is_some(), current.is_some()) {
+    let status = match (original.exists(), current.exists()) {
         (false, true) if !staged => "untracked",
         (before, after) => change_status(before, after),
     };
@@ -195,8 +193,8 @@ pub fn file_diff(cwd: &Path, relative: &str, staged: bool) -> Result<FileDiff, S
         path_to_js(&abs),
         relative,
         status,
-        original.unwrap_or_default(),
-        current.unwrap_or_default(),
+        original,
+        current,
     ))
 }
 
@@ -218,6 +216,7 @@ pub fn commit_files(cwd: &Path, sha: &str) -> Result<Vec<ChangedFile>, String> {
             "-r",
             "--root",
             "--no-renames",
+            "--relative",
             "--raw",
             "--numstat",
             &sha,
@@ -257,20 +256,15 @@ pub fn commit_file_diff(cwd: &Path, sha: &str, relative: &str) -> Result<FileDif
         return Err("Not a git repository".into());
     }
     let sha = peel_commit(&root, sha)?;
+    let prefix = repo_prefix(&root);
     let parent = git(&root)
         .args(["rev-parse", "--verify", &format!("{sha}^")])
         .value();
-    let original = parent
-        .and_then(|parent| git_blob(&root, &format!("{parent}:{relative}")))
-        .unwrap_or_default();
-    let current = git_blob(&root, &format!("{sha}:{relative}")).unwrap_or_default();
-    let status = if original.is_empty() && !current.is_empty() {
-        "added"
-    } else if !original.is_empty() && current.is_empty() {
-        "deleted"
-    } else {
-        "modified"
-    };
+    let original = parent.map_or(Side::Missing, |parent| {
+        git_blob(&root, &format!("{parent}:{prefix}{relative}"))
+    });
+    let current = git_blob(&root, &format!("{sha}:{prefix}{relative}"));
+    let status = change_status(original.exists(), current.exists());
     Ok(text_diff(
         path_to_js(&root.join(&relative)),
         relative,
@@ -307,23 +301,103 @@ pub fn stage_contents(cwd: &Path, relative: &str, contents: &[u8]) -> Result<(),
     ]))
 }
 
+/// One side of a file diff, read no further than the diff can show.
+enum Side {
+    Missing,
+    Bytes(Vec<u8>),
+    /// Past `MAX_TEXT_FILE_BYTES`; only its start was read.
+    TooLarge {
+        binary: bool,
+    },
+}
+impl Side {
+    fn exists(&self) -> bool {
+        !matches!(self, Self::Missing)
+    }
+    fn binary(&self) -> bool {
+        match self {
+            Self::Missing => false,
+            Self::Bytes(bytes) => bytes.contains(&0),
+            Self::TooLarge { binary } => *binary,
+        }
+    }
+    fn text(self) -> String {
+        match self {
+            Self::Bytes(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Self::Missing | Self::TooLarge { .. } => String::new(),
+        }
+    }
+}
+
+/// The working-tree side. A symlink is its target path, as the index
+/// stores it, never the contents it points at.
+fn worktree_side(abs: &Path) -> Side {
+    let Ok(meta) = abs.symlink_metadata() else {
+        return Side::Missing;
+    };
+    if meta.is_symlink() {
+        return std::fs::read_link(abs).map_or(Side::Missing, |target| {
+            Side::Bytes(link_target_bytes(&target))
+        });
+    }
+    if !meta.is_file() {
+        return Side::Missing;
+    }
+    if meta.len() > MAX_TEXT_FILE_BYTES {
+        // git's own test: a NUL among the first 8000 bytes.
+        let mut start = Vec::new();
+        let binary = std::fs::File::open(abs)
+            .and_then(|file| file.take(8000).read_to_end(&mut start))
+            .is_ok_and(|_| start.contains(&0));
+        counted(start.len());
+        return Side::TooLarge { binary };
+    }
+    let bytes = std::fs::read(abs).unwrap_or_default();
+    counted(bytes.len());
+    Side::Bytes(bytes)
+}
+
+#[cfg(test)]
+thread_local! {
+    static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn counted(_bytes: usize) {
+    #[cfg(test)]
+    READ.with(|read| read.set(read.get() + _bytes));
+}
+
+/// Bytes this thread's diffs have read from files and blobs.
+#[cfg(test)]
+pub(super) fn read() -> usize {
+    READ.with(std::cell::Cell::get)
+}
+
+#[cfg(unix)]
+fn link_target_bytes(target: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    target.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn link_target_bytes(target: &Path) -> Vec<u8> {
+    path_to_js(target).into_bytes()
+}
+
 fn text_diff(
     path: String,
     relative: String,
     status: &str,
-    original: Vec<u8>,
-    current: Vec<u8>,
+    original: Side,
+    current: Side,
 ) -> FileDiff {
-    let binary = original.contains(&0) || current.contains(&0);
+    let binary = original.binary() || current.binary();
     let too_large =
-        original.len() as u64 > MAX_TEXT_FILE_BYTES || current.len() as u64 > MAX_TEXT_FILE_BYTES;
+        matches!(original, Side::TooLarge { .. }) || matches!(current, Side::TooLarge { .. });
     let (original, current) = if binary || too_large {
         (String::new(), String::new())
     } else {
-        (
-            String::from_utf8_lossy(&original).into_owned(),
-            String::from_utf8_lossy(&current).into_owned(),
-        )
+        (original.text(), current.text())
     };
     FileDiff {
         path,
@@ -335,8 +409,22 @@ fn text_diff(
         too_large,
     }
 }
-fn git_blob(root: &Path, spec: &str) -> Option<Vec<u8>> {
-    git(root).args(["cat-file", "-p", spec]).read()
+fn git_blob(root: &Path, spec: &str) -> Side {
+    let output = git(root)
+        .args(["cat-file", "-p", spec])
+        .stdout(Keep::Head(MAX_TEXT_FILE_BYTES as usize))
+        .stderr(Keep::Nothing)
+        .output();
+    if let Ok(output) = &output {
+        counted(output.stdout.len());
+    }
+    match output {
+        Ok(output) if output.truncated => Side::TooLarge {
+            binary: output.stdout.contains(&0),
+        },
+        Ok(output) if output.status.success() => Side::Bytes(output.stdout),
+        _ => Side::Missing,
+    }
 }
 fn peel_commit(root: &Path, spec: &str) -> Result<String, String> {
     let spec = spec.trim();

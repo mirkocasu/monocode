@@ -531,7 +531,11 @@ impl SettingsView {
                                     )
                                     .debug_selector(|| "skill-reveal-action".into())
                                     .rounded(px(4.))
-                                    .on_click(move |_, _, cx| cx.reveal_path(&reveal)),
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            crate::file_editor::reveal(&reveal, cx).detach()
+                                        },
+                                    ),
                                 ),
                         )
                         .into_any_element(),

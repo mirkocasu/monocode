@@ -101,7 +101,7 @@ impl Store {
     }
 
     /// A presentation-only read, without persisting newly resolved paths.
-    pub fn status_readonly(&self, session_id: &str, cwd: &str) -> Result<CheckpointStatus, String> {
+    fn status_readonly(&self, session_id: &str, cwd: &str) -> Result<CheckpointStatus, String> {
         validate_id(session_id, "session")?;
         Ok(self
             .turn_status_inner(session_id, cwd, false)?
@@ -372,100 +372,6 @@ impl Store {
             write_review(&self.session_dir(session_id), &review)?;
         }
         Ok(true)
-    }
-
-    /// Repair the interrupted-turn state left by versions that replaced its
-    /// baseline on Continue. Only transcript-confirmed edits can be recovered.
-    pub fn recover_orphaned_turn(
-        &self,
-        session_id: &str,
-        cwd: &str,
-        paths: &[String],
-    ) -> Result<(), String> {
-        if paths.is_empty() {
-            return Ok(());
-        }
-        let Some(mut review) = self.matching_turn_review(session_id, cwd)? else {
-            return Ok(());
-        };
-        if review.active.is_some() {
-            return Ok(());
-        }
-        let turn = completed_turn(&review)?;
-        let root = Path::new(&review.cwd);
-        if !turn.edited.is_empty() || !changes(root, turn)?.is_empty() {
-            return Ok(());
-        }
-        let workspace = project_root(cwd)?;
-        let edited: BTreeSet<_> = paths
-            .iter()
-            .filter_map(|path| resolve_edit_path(&workspace, root, path).ok())
-            .collect();
-        if edited.is_empty() {
-            return Ok(());
-        }
-        let prefix = format!("refs/monocode/checkpoints/{session_id}/");
-        let refs = run_git(
-            root,
-            &[
-                "for-each-ref",
-                "--sort=-committerdate",
-                "--format=%(refname) %(objectname)",
-                &prefix,
-            ],
-        )?;
-        let refs: Vec<_> = String::from_utf8_lossy(&refs)
-            .lines()
-            .filter_map(|line| {
-                line.split_once(' ')
-                    .map(|(name, oid)| (name.to_string(), oid.to_string()))
-            })
-            .collect();
-        let names: HashSet<_> = refs.iter().map(|(name, _)| name.as_str()).collect();
-        let dir = self.session_dir(session_id);
-        for (reference, before) in &refs {
-            let Some(id) = reference
-                .strip_prefix(&prefix)
-                .and_then(|name| name.strip_suffix("/before"))
-            else {
-                continue;
-            };
-            if id == turn.id
-                || names.contains(turn_ref(session_id, id, "after").as_str())
-                || dir.join("turns").join(format!("{id}.json")).exists()
-            {
-                continue;
-            }
-            validate_id(id, "turn")?;
-            let mut recovered = turn.clone();
-            recovered.before = Some(before.clone());
-            recovered.edited = edited.clone();
-            // The orphan lost its original HEAD and overlap metadata. Review
-            // remains available, but recovery must never make Undo available.
-            recovered.head = None;
-            recovered.shared = true;
-            if !changes(root, &recovered)?
-                .iter()
-                .any(|change| edited.contains(&change.relative))
-            {
-                continue;
-            }
-            let mut archived = recovered.clone();
-            archived.id = id.into();
-            for saved in [archived, recovered.clone()] {
-                write_json(
-                    &dir.join("turns").join(format!("{}.json", saved.id)),
-                    &SavedTurn {
-                        cwd: review.cwd.clone(),
-                        repo: review.repo.clone(),
-                        turn: saved,
-                    },
-                )?;
-            }
-            review.latest = Some(recovered);
-            return write_review(&dir, &review);
-        }
-        Ok(())
     }
 
     fn matching_turn_review(
@@ -781,13 +687,19 @@ struct TurnOwner {
     pid: u32,
     /// Tells this launch apart from an earlier process that had the same pid.
     launch: String,
+    /// The process's start, where the system can tell it: another process
+    /// given the same pid later has a different one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    started: Option<String>,
 }
 
 impl TurnOwner {
     fn current() -> Self {
+        let pid = std::process::id();
         Self {
-            pid: std::process::id(),
+            pid,
             launch: launch_id().to_owned(),
+            started: crate::resources::identity(pid),
         }
     }
 
@@ -795,7 +707,10 @@ impl TurnOwner {
         if self.pid == std::process::id() {
             return self.launch == launch_id();
         }
-        process_running(self.pid)
+        match &self.started {
+            Some(started) => crate::resources::identity(self.pid).as_ref() == Some(started),
+            None => process_running(self.pid),
+        }
     }
 }
 
@@ -896,11 +811,58 @@ fn run_git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     git_command(root, args).checked()
 }
 
-struct PrivateIndex(PathBuf);
-impl Drop for PrivateIndex {
+/// A throwaway index for writing checkpoint commits, removed when dropped.
+struct PrivateIndex<'a> {
+    root: &'a Path,
+    path: PathBuf,
+}
+impl Drop for PrivateIndex<'_> {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let _ = std::fs::remove_file(self.0.with_extension("lock"));
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(self.path.with_extension("lock"));
+    }
+}
+impl<'a> PrivateIndex<'a> {
+    fn new(root: &'a Path) -> Self {
+        Self {
+            root,
+            path: std::env::temp_dir().join(format!(
+                "monocode-checkpoint-{}",
+                crate::util::ids::new_id()
+            )),
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> Result<Vec<u8>, String> {
+        git_command(self.root, args)
+            .env("GIT_INDEX_FILE", &self.path)
+            .env("GIT_AUTHOR_NAME", "MonoCode")
+            .env("GIT_AUTHOR_EMAIL", "checkpoint@monocode.local")
+            .env("GIT_COMMITTER_NAME", "MonoCode")
+            .env("GIT_COMMITTER_EMAIL", "checkpoint@monocode.local")
+            .checked()
+    }
+
+    /// `run`, with the objects and refs it writes synced to disk.
+    fn durable(&self, args: &[&str]) -> Result<String, String> {
+        let durable = [
+            "-c",
+            "core.fsync=objects,reference",
+            "-c",
+            "core.fsyncMethod=fsync",
+        ];
+        String::from_utf8(self.run(&[durable.as_slice(), args].concat())?)
+            .map(|out| out.trim().to_owned())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Commits the index as a checkpoint and points `reference` at it.
+    fn commit(&self, reference: &str) -> Result<String, String> {
+        let tree = self.durable(&["write-tree"])?;
+        let commit =
+            self.durable(&["commit-tree", &tree, "-m", "MonoCode workspace checkpoint"])?;
+        self.durable(&["update-ref", reference, &commit])?;
+        Ok(commit)
     }
 }
 
@@ -911,50 +873,14 @@ fn capture_workspace(root: &Path, reference: &str) -> Result<String, String> {
     {
         return Err("Workspace checkpoints are unavailable for sparse checkouts".into());
     }
-    let index = PrivateIndex(std::env::temp_dir().join(format!(
-        "monocode-checkpoint-{}",
-        crate::util::ids::new_id()
-    )));
-    let run = |args: &[&str]| {
-        git_command(root, args)
-            .env("GIT_INDEX_FILE", &index.0)
-            .env("GIT_AUTHOR_NAME", "MonoCode")
-            .env("GIT_AUTHOR_EMAIL", "checkpoint@monocode.local")
-            .env("GIT_COMMITTER_NAME", "MonoCode")
-            .env("GIT_COMMITTER_EMAIL", "checkpoint@monocode.local")
-            .checked()
-    };
+    let index = PrivateIndex::new(root);
     if run_git(root, &["rev-parse", "--verify", "HEAD"]).is_ok() {
-        run(&["read-tree", "HEAD"])?;
+        index.run(&["read-tree", "HEAD"])?;
     } else {
-        run(&["read-tree", "--empty"])?;
+        index.run(&["read-tree", "--empty"])?;
     }
-    let durable = [
-        "-c",
-        "core.fsync=objects,reference",
-        "-c",
-        "core.fsyncMethod=fsync",
-    ];
-    run(&[durable.as_slice(), &["add", "-A", "--", "."]].concat())?;
-    let tree = String::from_utf8(run(&[durable.as_slice(), &["write-tree"]].concat())?)
-        .map_err(|e| e.to_string())?;
-    let commit = String::from_utf8(run(&[
-        durable.as_slice(),
-        &[
-            "commit-tree",
-            tree.trim(),
-            "-m",
-            "MonoCode workspace checkpoint",
-        ],
-    ]
-    .concat())?)
-    .map_err(|e| e.to_string())?;
-    run(&[
-        durable.as_slice(),
-        &["update-ref", reference, commit.trim()],
-    ]
-    .concat())?;
-    Ok(commit.trim().to_string())
+    index.durable(&["add", "-A", "--", "."])?;
+    index.commit(reference)
 }
 
 /// Files carried into a new turn's baseline from the turn before it.
@@ -973,56 +899,20 @@ fn overlay_baseline(
     files: &[(String, Option<Blob>)],
     reference: &str,
 ) -> Result<String, String> {
-    let index = PrivateIndex(std::env::temp_dir().join(format!(
-        "monocode-checkpoint-{}",
-        crate::util::ids::new_id()
-    )));
-    let run = |args: &[&str]| {
-        git_command(root, args)
-            .env("GIT_INDEX_FILE", &index.0)
-            .env("GIT_AUTHOR_NAME", "MonoCode")
-            .env("GIT_AUTHOR_EMAIL", "checkpoint@monocode.local")
-            .env("GIT_COMMITTER_NAME", "MonoCode")
-            .env("GIT_COMMITTER_EMAIL", "checkpoint@monocode.local")
-            .checked()
-    };
-    run(&["read-tree", fresh])?;
+    let index = PrivateIndex::new(root);
+    index.run(&["read-tree", fresh])?;
     for (relative, blob) in files {
         match blob {
-            Some(blob) => run(&[
+            Some(blob) => index.run(&[
                 "update-index",
                 "--add",
                 "--cacheinfo",
                 &format!("{},{},{relative}", blob.mode, blob.oid),
             ])?,
-            None => run(&["update-index", "--force-remove", "--", relative])?,
+            None => index.run(&["update-index", "--force-remove", "--", relative])?,
         };
     }
-    let durable = [
-        "-c",
-        "core.fsync=objects,reference",
-        "-c",
-        "core.fsyncMethod=fsync",
-    ];
-    let tree = String::from_utf8(run(&[durable.as_slice(), &["write-tree"]].concat())?)
-        .map_err(|e| e.to_string())?;
-    let commit = String::from_utf8(run(&[
-        durable.as_slice(),
-        &[
-            "commit-tree",
-            tree.trim(),
-            "-m",
-            "MonoCode workspace checkpoint",
-        ],
-    ]
-    .concat())?)
-    .map_err(|e| e.to_string())?;
-    run(&[
-        durable.as_slice(),
-        &["update-ref", reference, commit.trim()],
-    ]
-    .concat())?;
-    Ok(commit.trim().to_string())
+    index.commit(reference)
 }
 
 fn changes(root: &Path, turn: &RecordedTurn) -> Result<Vec<Change>, String> {

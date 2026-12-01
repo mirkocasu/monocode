@@ -685,7 +685,7 @@ impl SettingsView {
                             .child("Open location")
                             .on_click(move |_, _, cx| {
                                 if let Some(path) = &path {
-                                    cx.reveal_path(path);
+                                    crate::file_editor::reveal(path, cx).detach();
                                 }
                             }),
                     )

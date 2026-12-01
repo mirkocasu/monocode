@@ -9,6 +9,7 @@ use crate::util::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -63,43 +64,57 @@ pub fn list_project_files_sync_cancellable(
     if cancel.is_some_and(|token| token.load(Ordering::Acquire)) {
         return Ok(Vec::new());
     }
-    if let Some(files) = git_ls_files(&root, cancel) {
+    if let Some(files) = git_ls_files(&root, cancel, MAX_LS_FILES_BYTES) {
         return Ok(files);
     }
-    // `git_ls_files` returns `None` for "not a git repo", truncation, and
-    // cancel. The first two should walk; cancel must not, or a cancelled
-    // `ls-files` would start enumerating the tree it just avoided.
+    // `git_ls_files` returns `None` for "not a git repo" and for cancel. The
+    // first should walk; cancel must not, or a cancelled `ls-files` would
+    // start enumerating the tree it just avoided.
     if cancel.is_some_and(|token| token.load(Ordering::Acquire)) {
         return Ok(Vec::new());
     }
-    Ok(walk_project_files(&root, cancel.into()))
+    Ok(walk_project_files(&root, cancel))
 }
 
 const MAX_LS_FILES_BYTES: usize = 8 * 1024 * 1024;
 
-fn git_ls_files(root: &Path, cancel: Option<&AtomicBool>) -> Option<Vec<ProjectFile>> {
+fn git_ls_files(
+    root: &Path,
+    cancel: Option<&AtomicBool>,
+    max_bytes: usize,
+) -> Option<Vec<ProjectFile>> {
     // Routed through the bounded reader rather than `Command::output()`: this
     // is the path a cancelled search actually takes, because a repository with
     // a git index never reaches the walk. `output()` buffers the whole listing
     // before anything can look at it, so on a large monorepo it held ~100 MB
-    // and ran to completion with no way to interrupt it — the exact cost the
-    // walk's cancel check was added to avoid, one function earlier.
+    // and ran to completion with no way to interrupt it.
+    //
+    // `-d -t` lists a tracked file deleted from the worktree a second time,
+    // tagged R, so it can be left out.
     let output = git_output_capped(
-        git(root).args(["ls-files", "-co", "--exclude-standard", "-z"]),
-        MAX_LS_FILES_BYTES,
+        git(root).args(["ls-files", "-co", "-d", "-t", "--exclude-standard", "-z"]),
+        max_bytes,
         cancel,
     )?;
+    if !output.truncated && !output.status.success() {
+        return None;
+    }
+    let mut raw = output.stdout;
     if output.truncated {
-        // A partial listing would silently hide files from search. Fall back to
-        // the walk, which is bounded by its own budget.
-        return None;
+        // The listing is sorted, so a stopped one is its start: still
+        // gitignore-aware, unlike the walk. The cut can land inside a record.
+        raw.truncate(raw.iter().rposition(|b| *b == 0).map_or(0, |end| end + 1));
     }
-
-    if !output.status.success() {
-        return None;
-    }
+    let records = || {
+        raw.split(|b| *b == 0)
+            .filter_map(|record| Some((*record.first()?, record.get(2..)?)))
+    };
+    let deleted: HashSet<&[u8]> = records()
+        .filter(|(tag, _)| *tag == b'R')
+        .map(|(_, rel)| rel)
+        .collect();
     let mut files = Vec::new();
-    for rel in output.stdout.split(|b| *b == 0) {
+    for (_, rel) in records().filter(|(_, rel)| !deleted.contains(rel)) {
         if cancel.is_some_and(|token| token.load(Ordering::Acquire)) {
             return Some(Vec::new());
         }
@@ -129,9 +144,9 @@ fn git_ls_files(root: &Path, cancel: Option<&AtomicBool>) -> Option<Vec<ProjectF
     Some(files)
 }
 
-/// What `git` printed, up to `max_bytes` (past them it is stopped and the
-/// output marked truncated), or `None` when it could not start, was cancelled
-/// or ran past 5 seconds.
+/// What `git` printed, up to `max_bytes` or 5 seconds (past either it is
+/// stopped and the output marked truncated), or `None` when it could not
+/// start or was cancelled.
 pub(crate) fn git_output_capped<'a>(
     git: Git<'a>,
     max_bytes: usize,
@@ -141,50 +156,20 @@ pub(crate) fn git_output_capped<'a>(
         .stderr(Keep::Nothing)
         .cancel(cancel)
         .deadline(Duration::from_secs(5))
+        .truncate_at_deadline()
         .output()
         .ok()
 }
 
-/// When a file walk should stop early.
-///
-/// The flag variant is what a search uses. `AfterEntries` exists so the
-/// per-entry check can be tested without a thread and a sleep: setting the flag
-/// from outside only proves the walk stops *somewhere*, which the up-front
-/// check would satisfy on its own, and timing a real cancellation is flaky on
-/// loaded CI.
-#[derive(Clone, Copy)]
-enum WalkStop<'a> {
-    Never,
-    Flag(&'a AtomicBool),
-}
-
-impl<'a> WalkStop<'a> {
-    fn stopped(&self, _entries: usize) -> bool {
-        match self {
-            WalkStop::Never => false,
-            WalkStop::Flag(flag) => flag.load(Ordering::Acquire),
-        }
-    }
-}
-
-impl<'a> From<Option<&'a AtomicBool>> for WalkStop<'a> {
-    fn from(cancel: Option<&'a AtomicBool>) -> Self {
-        match cancel {
-            Some(flag) => WalkStop::Flag(flag),
-            None => WalkStop::Never,
-        }
-    }
-}
-
-fn walk_project_files(root: &Path, stop: WalkStop<'_>) -> Vec<ProjectFile> {
+fn walk_project_files(root: &Path, cancel: Option<&AtomicBool>) -> Vec<ProjectFile> {
+    let stopped = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
     let ignore = Ignore::load(root);
     let mut files = Vec::new();
     let mut dirs = vec![root.to_path_buf()];
     let mut visited = 0usize;
-    let mut seen = 0usize;
 
     while let Some(dir) = dirs.pop() {
-        if stop.stopped(seen) {
+        if stopped() {
             break;
         }
         visited += 1;
@@ -195,8 +180,7 @@ fn walk_project_files(root: &Path, stop: WalkStop<'_>) -> Vec<ProjectFile> {
             continue;
         };
         for ent in reader {
-            seen += 1;
-            if stop.stopped(seen) {
+            if stopped() {
                 return files;
             }
             let Ok(ent) = ent else { continue };
@@ -345,5 +329,49 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    fn relatives(files: &[ProjectFile]) -> Vec<&str> {
+        files.iter().map(|file| file.relative.as_str()).collect()
+    }
+
+    #[test]
+    fn files_deleted_from_the_worktree_are_not_listed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        assert!(git(root).args(["init", "-q"]).succeeds());
+        for name in ["kept.rs", "old.rs"] {
+            std::fs::write(root.join(name), "x").unwrap();
+        }
+        assert!(git(root).args(["add", "."]).succeeds());
+        std::fs::remove_file(root.join("old.rs")).unwrap();
+        std::fs::write(root.join("new.rs"), "x").unwrap();
+        let mut files = list_project_files(root.to_str().unwrap()).unwrap();
+        files.sort_by(|a, b| a.relative.cmp(&b.relative));
+        assert_eq!(relatives(&files), ["kept.rs", "new.rs"]);
+    }
+
+    #[test]
+    fn a_stopped_listing_keeps_its_start_and_every_gitignore() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        assert!(git(root).args(["init", "-q"]).succeeds());
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/.gitignore"), "secret.txt\n").unwrap();
+        std::fs::write(root.join("sub/secret.txt"), "x").unwrap();
+        for name in ["a.txt", "b.txt", "z.txt"] {
+            std::fs::write(root.join(name), "x").unwrap();
+        }
+        assert!(git(root).args(["add", "."]).succeeds());
+        let full = git_ls_files(root, None, MAX_LS_FILES_BYTES).unwrap();
+        assert_eq!(
+            relatives(&full),
+            ["a.txt", "b.txt", "sub/.gitignore", "z.txt"]
+        );
+        let start = git_ls_files(root, None, 20).unwrap();
+        assert_eq!(relatives(&start), ["a.txt", "b.txt"]);
+        assert!(walk_project_files(root, None)
+            .iter()
+            .any(|file| file.relative == "sub/secret.txt"));
     }
 }

@@ -168,7 +168,6 @@ impl ProjectSearch {
             regex: self.regex,
             include: filter(&self.include),
             exclude: filter(&self.exclude),
-            search_id: String::new(),
         }
     }
 

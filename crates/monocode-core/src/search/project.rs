@@ -19,8 +19,6 @@ pub struct SearchOptions {
     pub regex: bool,
     pub include: Option<String>,
     pub exclude: Option<String>,
-    #[serde(default)]
-    pub search_id: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -46,15 +44,7 @@ pub fn preview_ranges(
     matches: &[SearchMatch],
     options: &SearchOptions,
 ) -> Vec<Option<std::ops::Range<usize>>> {
-    let pattern = if options.regex {
-        options.query.trim().to_owned()
-    } else {
-        regex::escape(options.query.trim())
-    };
-    let matcher = regex::RegexBuilder::new(&pattern)
-        .case_insensitive(!options.case_sensitive)
-        .build()
-        .ok();
+    let matcher = matcher(options);
     matches
         .iter()
         .map(|m| {
@@ -62,6 +52,18 @@ pub fn preview_ranges(
                 .map(|found| found.range())
         })
         .collect()
+}
+
+/// The query as the app reads it, for columns and highlights alike; `None`
+/// for a regex the app cannot read.
+fn matcher(options: &SearchOptions) -> Option<regex::Regex> {
+    let query = options.query.trim();
+    let pattern = if options.regex {
+        query.to_owned()
+    } else {
+        regex::escape(query)
+    };
+    super::compile(&pattern, !options.case_sensitive)
 }
 
 pub fn search_project(
@@ -106,7 +108,7 @@ pub fn search_project(
         return Ok(result);
     }
 
-    scan_files(root, options, query, cancel)
+    scan_files(root, options, cancel)
 }
 
 fn git_grep(
@@ -125,14 +127,20 @@ fn git_grep_capped(
     max_bytes: usize,
     cancel: &AtomicBool,
 ) -> Option<SearchResult> {
-    let mut args = vec!["grep".to_string(), "-z".to_string(), "-n".to_string()];
+    // -I: a binary file's "Binary file X matches" line has no NUL fields to
+    // parse. --untracked: files an agent just created are searched too.
+    let mut args = ["grep", "-z", "-n", "-I", "--untracked"]
+        .map(String::from)
+        .to_vec();
     if !options.case_sensitive {
         args.push("-i".to_string());
     }
     if options.whole_word {
         args.push("-w".to_string());
     }
-    args.push(if options.regex { "-E" } else { "-F" }.to_string());
+    // Perl syntax is the closest git has to the regex the columns and
+    // highlights are found with; a git built without it falls back to the scan.
+    args.push(if options.regex { "-P" } else { "-F" }.to_string());
     args.push("-e".to_string());
     args.push(query.to_string());
 
@@ -168,6 +176,7 @@ fn git_grep_capped(
     }
 
     let root = root.to_path_buf();
+    let matcher = matcher(options);
     let mut matches = Vec::new();
     let mut offset = 0;
     while offset < raw.len() {
@@ -199,13 +208,10 @@ fn git_grep_capped(
             .unwrap_or(1);
         let preview = String::from_utf8_lossy(preview_bytes).to_string();
         let path = crate::util::paths::path_to_js(&root.join(&relative));
-        let column = match_column(
-            &preview,
-            query,
-            options.case_sensitive,
-            options.whole_word,
-            options.regex,
-        );
+        let column = matcher
+            .as_ref()
+            .and_then(|matcher| find_with_matcher(&preview, matcher, options.whole_word))
+            .unwrap_or(1);
         matches.push(SearchMatch {
             path,
             relative,
@@ -230,15 +236,14 @@ fn read_until(bytes: &[u8], delimiter: u8) -> Option<(&[u8], usize)> {
 fn scan_files(
     root: &Path,
     options: &SearchOptions,
-    query: &str,
     cancel: &AtomicBool,
 ) -> Result<SearchResult, String> {
-    if options.regex || cancel.load(Ordering::Acquire) {
+    let Some(matcher) = matcher(options).filter(|_| !cancel.load(Ordering::Acquire)) else {
         return Ok(SearchResult {
             matches: Vec::new(),
             truncated: false,
         });
-    }
+    };
 
     let files = list_project_files_sync_cancellable(&root.to_string_lossy(), Some(cancel))?;
     if cancel.load(Ordering::Acquire) {
@@ -249,12 +254,6 @@ fn scan_files(
     }
     let include = glob_tokens(&options.include);
     let exclude = glob_tokens(&options.exclude);
-    let needle = query.to_string();
-
-    let matcher = regex::RegexBuilder::new(&regex::escape(&needle))
-        .case_insensitive(!options.case_sensitive)
-        .build()
-        .map_err(|e| e.to_string())?;
     let mut matches = Vec::new();
     let mut truncated = false;
 
@@ -311,14 +310,6 @@ fn scan_files(
     Ok(SearchResult { matches, truncated })
 }
 
-fn find_on_line(line: &str, needle: &str, options: &SearchOptions) -> Option<u32> {
-    let matcher = regex::RegexBuilder::new(&regex::escape(needle))
-        .case_insensitive(!options.case_sensitive)
-        .build()
-        .ok()?;
-    find_with_matcher(line, &matcher, options.whole_word)
-}
-
 fn find_with_matcher(line: &str, matcher: &regex::Regex, whole_word: bool) -> Option<u32> {
     first_match(line, matcher, whole_word).map(|m| (line[..m.start()].chars().count() + 1) as u32)
 }
@@ -339,34 +330,6 @@ fn is_word_boundary(line: &str, start: usize, len: usize) -> bool {
         && !line[start + len..].chars().next().is_some_and(word)
 }
 
-fn match_column(
-    line: &str,
-    query: &str,
-    case_sensitive: bool,
-    whole_word: bool,
-    regex: bool,
-) -> u32 {
-    if regex {
-        return 1;
-    }
-    let needle = query.to_string();
-    find_on_line(
-        line,
-        &needle,
-        &SearchOptions {
-            cwd: String::new(),
-            query: query.to_string(),
-            case_sensitive,
-            whole_word,
-            regex: false,
-            include: None,
-            exclude: None,
-            search_id: String::new(),
-        },
-    )
-    .unwrap_or(1)
-}
-
 fn glob_tokens(value: &Option<String>) -> Vec<String> {
     value
         .as_deref()
@@ -385,20 +348,83 @@ fn matches_pathspec(relative: &str, include: &[String], exclude: &[String]) -> b
     !exclude.iter().any(|glob| glob_match(glob, relative))
 }
 
+/// `path` against one pathspec as git reads it without magic: the path
+/// itself, a folder holding it, or a glob where `*` also crosses folders.
 fn glob_match(glob: &str, path: &str) -> bool {
     let glob = glob.trim_start_matches("./");
-    if glob.contains('*') || glob.contains('?') {
-        if let Some(prefix) = glob.strip_suffix('*') {
-            let prefix = prefix.trim_end_matches('/');
-            return path == prefix || path.starts_with(&format!("{prefix}/"));
-        }
-        if let Some(suffix) = glob.strip_prefix('*') {
-            let suffix = suffix.trim_start_matches('/');
-            return path.ends_with(suffix) || path.contains(suffix);
-        }
-        return path.contains(glob.trim_matches('*'));
+    if !glob.contains(['*', '?', '[']) {
+        let glob = glob.trim_end_matches('/');
+        return path == glob || path.starts_with(&format!("{glob}/"));
     }
-    path == glob || path.starts_with(&format!("{glob}/"))
+    let pattern: Vec<char> = glob.chars().collect();
+    let text: Vec<char> = path.chars().collect();
+    path == glob || wildmatch(&pattern, &text)
+}
+
+/// fnmatch without FNM_PATHNAME: `*` any run, `?` one character, `[...]`
+/// a class (`!` or `^` negates), `\` takes the next character literally.
+fn wildmatch(glob: &[char], text: &[char]) -> bool {
+    let (mut g, mut t) = (0, 0);
+    let mut star = None;
+    while t < text.len() {
+        let next = match glob.get(g) {
+            Some('*') => {
+                star = Some((g + 1, t));
+                g += 1;
+                continue;
+            }
+            Some('?') => Some(g + 1),
+            Some('[') => class(glob, g, text[t]),
+            Some('\\') if g + 1 < glob.len() => (glob[g + 1] == text[t]).then_some(g + 2),
+            Some(&ch) => (ch == text[t]).then_some(g + 1),
+            None => None,
+        };
+        match (next, star) {
+            (Some(next), _) => {
+                g = next;
+                t += 1;
+            }
+            (None, Some((after, from))) => {
+                g = after;
+                t = from + 1;
+                star = Some((after, t));
+            }
+            (None, None) => return false,
+        }
+    }
+    glob[g..].iter().all(|ch| *ch == '*')
+}
+
+/// Where the glob goes on after the class at `glob[at]` when `ch` is in it.
+fn class(glob: &[char], at: usize, ch: char) -> Option<usize> {
+    let mut i = at + 1;
+    let negated = matches!(glob.get(i), Some('!' | '^'));
+    if negated {
+        i += 1;
+    }
+    let mut found = false;
+    let mut first = true;
+    while let Some(&member) = glob.get(i) {
+        if member == ']' && !first {
+            return (found != negated).then_some(i + 1);
+        }
+        first = false;
+        let start = if member == '\\' {
+            i += 1;
+            *glob.get(i)?
+        } else {
+            member
+        };
+        if glob.get(i + 1) == Some(&'-') && glob.get(i + 2).is_some_and(|end| *end != ']') {
+            found |= (start..=glob[i + 2]).contains(&ch);
+            i += 3;
+        } else {
+            found |= start == ch;
+            i += 1;
+        }
+    }
+    // An unclosed `[` is a literal bracket.
+    (ch == '[').then_some(at + 1)
 }
 
 fn pathspecs(include: &Option<String>, exclude: &Option<String>) -> Vec<String> {
@@ -421,7 +447,6 @@ mod tests {
             regex: false,
             include: None,
             exclude: None,
-            search_id: String::new(),
         }
     }
     fn git(root: &Path, args: &[&str]) {
@@ -506,6 +531,111 @@ mod tests {
     fn whole_word_unicode_does_not_slice_inside_utf8() {
         let mut opts = options("é");
         opts.whole_word = true;
-        assert_eq!(find_on_line("café é!", "é", &opts), Some(6));
+        let matcher = matcher(&opts).unwrap();
+        assert_eq!(find_with_matcher("café é!", &matcher, true), Some(6));
+    }
+    fn found(root: &Path, opts: &SearchOptions) -> Vec<(String, u32, u32)> {
+        let mut found: Vec<_> = search_project(root, opts, &AtomicBool::new(false))
+            .unwrap()
+            .matches
+            .into_iter()
+            .map(|m| (m.relative, m.line, m.column))
+            .collect();
+        found.sort();
+        found
+    }
+    #[test]
+    fn git_search_skips_binary_matches_and_finds_untracked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "--quiet"]);
+        std::fs::write(dir.path().join("asset.bin"), b"needle\0binary").unwrap();
+        std::fs::write(dir.path().join("tracked.rs"), "let needle = 1;\n").unwrap();
+        git(dir.path(), &["add", "."]);
+        std::fs::write(dir.path().join("new.rs"), "fn needle() {}\n").unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "ignored.rs\n").unwrap();
+        std::fs::write(dir.path().join("ignored.rs"), "needle\n").unwrap();
+        assert_eq!(
+            found(dir.path(), &options("needle")),
+            [("new.rs".into(), 1, 4), ("tracked.rs".into(), 1, 5)]
+        );
+    }
+    #[test]
+    fn regex_search_finds_columns_with_the_highlight_regex_with_or_without_git() {
+        let plain = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init", "--quiet"]);
+        for dir in [plain.path(), repo.path()] {
+            std::fs::write(dir.join("a.txt"), "version: v12 and v3\nnone here\n").unwrap();
+        }
+        git(repo.path(), &["add", "."]);
+        let mut opts = options(r"v\d+");
+        opts.regex = true;
+        for dir in [plain.path(), repo.path()] {
+            assert_eq!(found(dir, &opts), [("a.txt".into(), 1, 10)]);
+        }
+        opts.query = "(?i)NONE".into();
+        opts.case_sensitive = true;
+        for dir in [plain.path(), repo.path()] {
+            assert_eq!(found(dir, &opts), [("a.txt".into(), 2, 1)]);
+        }
+        opts.query = "(".into();
+        assert!(found(plain.path(), &opts).is_empty());
+    }
+    #[test]
+    fn include_filters_match_the_same_files_with_or_without_git() {
+        let plain = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init", "--quiet"]);
+        let files = [
+            "a.rs",
+            "x.rsx",
+            "a.rs.bak",
+            "src/b.ts",
+            "src/deep/c.ts",
+            "src/deep/c.tsx",
+            "docs/[id].md",
+            "docs/i.md",
+        ];
+        for dir in [plain.path(), repo.path()] {
+            for file in files {
+                let path = dir.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "needle\n").unwrap();
+            }
+        }
+        git(repo.path(), &["add", "."]);
+        for include in [
+            "*.rs",
+            "src/**/*.ts",
+            "src/*.ts",
+            "src",
+            "src/",
+            "docs/[!i]*",
+            "docs/[a-z].md",
+            "*.t?",
+            "*.rs,src/deep",
+        ] {
+            let mut opts = options("needle");
+            opts.include = Some(include.into());
+            let in_git = found(repo.path(), &opts);
+            assert!(!in_git.is_empty(), "{include}");
+            assert_eq!(found(plain.path(), &opts), in_git, "{include}");
+        }
+        assert!(!glob_match("*.rs", "x.rsx"));
+        assert!(!glob_match("*.rs", "a.rs.bak"));
+        assert!(glob_match("src/**/*.ts", "src/deep/c.ts"));
+        assert!(glob_match(r"docs/\[id].md", "docs/[id].md"));
+        assert!(!glob_match(r"docs/\[id].md", "docs/i.md"));
+    }
+    #[test]
+    fn one_search_compiles_its_matcher_once() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "--quiet"]);
+        std::fs::write(dir.path().join("many.txt"), "a needle\n".repeat(50)).unwrap();
+        git(dir.path(), &["add", "."]);
+        let before = crate::search::compiled();
+        let result = search_project(dir.path(), &options("needle"), &AtomicBool::new(false));
+        assert_eq!(result.unwrap().matches.len(), 50);
+        assert_eq!(crate::search::compiled() - before, 1);
     }
 }

@@ -9,6 +9,17 @@ type Record = Map<String, Value>;
 
 const GIT_TEXT_KEYS: [&str; 5] = ["subject", "title", "message", "body", "branch"];
 
+/// How much of each git output a prompt keeps, in UTF-16 units.
+pub(super) const STAGED_FILES_UNITS: usize = 6_000;
+pub(super) const RANGE_SECTION_UNITS: usize = 12_000;
+pub(super) const PATCH_UNITS: usize = 40_000;
+
+/// Bytes of UTF-8 that hold more than `units` UTF-16 units whenever the
+/// text is longer: no character takes more than 3 bytes per unit.
+pub(super) fn bytes_for_units(units: usize) -> usize {
+    units * 3 + 4
+}
+
 /// Prompt asking a model for `{subject, body}` describing the staged change.
 pub fn commit_message_prompt(
     branch: Option<&str>,
@@ -27,10 +38,10 @@ pub fn commit_message_prompt(
         &format!("Branch: {}", branch.unwrap_or("(detached)")),
         "",
         "Staged files:",
-        &limit_section(staged_summary, 6_000),
+        &limit_section(staged_summary, STAGED_FILES_UNITS),
         "",
         "Staged patch:",
-        &limit_section(staged_patch, 40_000),
+        &limit_section(staged_patch, PATCH_UNITS),
     ]
     .join("\n")
 }
@@ -51,13 +62,13 @@ pub fn pr_content_prompt(range: &RangeContext) -> String {
         &format!("Head branch: {}", range.head),
         "",
         "Commits:",
-        &limit_section(&range.commit_summary, 12_000),
+        &limit_section(&range.commit_summary, RANGE_SECTION_UNITS),
         "",
         "Diff stat:",
-        &limit_section(&range.diff_summary, 12_000),
+        &limit_section(&range.diff_summary, RANGE_SECTION_UNITS),
         "",
         "Diff patch:",
-        &limit_section(&range.diff_patch, 40_000),
+        &limit_section(&range.diff_patch, PATCH_UNITS),
     ]
     .join("\n")
 }

@@ -607,6 +607,7 @@ impl Store {
         self.conn
             .progress_handler(2000, Some(move || flag.load(Ordering::Acquire)))
             .map_err(|e| e.to_string())?;
+        let matcher = crate::search::LiteralMatcher::new(query);
         let result = (|| {
             let summaries = self.sessions()?;
             // Walk each conversation's primary-key range in recency order.
@@ -635,7 +636,7 @@ impl Store {
                              hits: &mut Vec<crate::search::Hit>| {
                     if let Some((row, role, text)) = current {
                         if let Some(hit) =
-                            crate::search::message_hit(summary, row, &role, &text, query, false)
+                            crate::search::message_hit(summary, row, &role, &text, &matcher, false)
                         {
                             hits.push(hit);
                         }

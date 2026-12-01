@@ -225,6 +225,51 @@ fn rpc(
         .ok_or_else(|| "Invalid host response".into())
 }
 
+/// Asks a host to describe itself, refusing one that speaks another protocol.
+fn describe(endpoint: &str, token: &str, environment_id: Option<&str>) -> Result<Value, String> {
+    let descriptor = rpc(
+        endpoint,
+        token,
+        environment_id,
+        "environment.describe",
+        json!({"supportedProviders":protocol::supported_providers()}),
+    )?;
+    if descriptor.get("protocolVersion").and_then(Value::as_u64)
+        != Some(protocol::HOST_PROTOCOL_VERSION)
+    {
+        return Err("This host uses an incompatible protocol version".into());
+    }
+    Ok(descriptor)
+}
+
+/// A device token as `monocode-host pair` issues it.
+fn valid_token(token: &str) -> bool {
+    token.len() == 43
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+const MAX_NAME_CHARS: usize = 100;
+
+fn machine_name(name: &str) -> String {
+    name.chars().take(MAX_NAME_CHARS).collect()
+}
+
+/// The JSON a host script prints on its last line, after any log output.
+fn script_reply(output: &str, invalid: &str) -> Result<Value, String> {
+    serde_json::from_str(output.lines().last().unwrap_or("")).map_err(|_| invalid.to_owned())
+}
+
+fn reported_port(reply: &Value) -> Result<u16, String> {
+    reply
+        .get("port")
+        .and_then(Value::as_u64)
+        .and_then(|v| u16::try_from(v).ok())
+        .filter(|p| *p > 0)
+        .ok_or_else(|| "Host did not report a valid port".into())
+}
+
 // Only a refused connection proves the local forwarding listener is gone.
 // A slow request or an interrupted response says nothing about SSH health.
 fn connection_refused(error: &ureq::Transport) -> bool {
@@ -256,23 +301,10 @@ impl Connections {
     pub fn connect(&self, name: String, url: String, token: String) -> Result<Machine, String> {
         let endpoint = endpoint(&url)?;
         let token = token.trim().to_string();
-        if token.len() != 43
-            || !token
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
+        if !valid_token(&token) {
             return Err("Enter the device token issued by monocode-host pair".into());
         }
-        let descriptor = rpc(
-            &endpoint,
-            &token,
-            None,
-            "environment.describe",
-            json!({"supportedProviders":protocol::supported_providers()}),
-        )?;
-        if descriptor.get("protocolVersion").and_then(Value::as_u64) != Some(1) {
-            return Err("This host uses an incompatible protocol version".into());
-        }
+        let descriptor = describe(&endpoint, &token, None)?;
         let environment_id = descriptor
             .get("environmentId")
             .and_then(Value::as_str)
@@ -286,7 +318,7 @@ impl Connections {
                 .unwrap_or("Remote machine")
                 .to_string()
         } else {
-            name.trim().chars().take(100).collect()
+            machine_name(name.trim())
         };
         let _guard = self
             .store
@@ -464,14 +496,10 @@ impl Connections {
                             &job,
                             &askpass,
                         )?;
-                        let info: Value = serde_json::from_str(output.lines().last().unwrap_or(""))
-                            .map_err(|_| "Host update returned an invalid response")?;
-                        target.remote_port = info
-                            .get("port")
-                            .and_then(Value::as_u64)
-                            .and_then(|v| u16::try_from(v).ok())
-                            .filter(|p| *p > 0)
-                            .ok_or("Host did not report a valid port")?;
+                        target.remote_port = reported_port(&script_reply(
+                            &output,
+                            "Host update returned an invalid response",
+                        )?)?;
                         existing.ssh = Some(target.clone());
                     } else {
                         job.message("Reconnecting to the machine…");
@@ -487,14 +515,10 @@ impl Connections {
                         &job,
                         &askpass,
                     )?;
-                    let info: Value = serde_json::from_str(output.lines().last().unwrap_or(""))
-                        .map_err(|_| "Host setup returned an invalid response")?;
-                    target.remote_port = info
-                        .get("port")
-                        .and_then(Value::as_u64)
-                        .and_then(|v| u16::try_from(v).ok())
-                        .filter(|p| *p > 0)
-                        .ok_or("Host did not report a valid port")?;
+                    target.remote_port = reported_port(&script_reply(
+                        &output,
+                        "Host setup returned an invalid response",
+                    )?)?;
                     job.message("Pairing this desktop with the host…");
                     let pair = ssh::run_script(
                         &target,
@@ -503,16 +527,11 @@ impl Connections {
                         &job,
                         &askpass,
                     )?;
-                    let pair: Value = serde_json::from_str(pair.lines().last().unwrap_or(""))
-                        .map_err(|_| "Host pairing returned an invalid response")?;
+                    let pair = script_reply(&pair, "Host pairing returned an invalid response")?;
                     let token = pair
                         .get("token")
                         .and_then(Value::as_str)
-                        .filter(|s| {
-                            s.len() == 43
-                                && s.bytes()
-                                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                        })
+                        .filter(|s| valid_token(s))
                         .ok_or("Host returned an invalid device credential")?
                         .to_string();
                     let environment_id = pair
@@ -532,16 +551,11 @@ impl Connections {
                 };
                 job.message("Opening the secure connection…");
                 let tunnel = Tunnel::start(&target, Some(&job), Some(&askpass))?;
-                let descriptor = rpc(
+                let descriptor = describe(
                     &format!("http://127.0.0.1:{}", tunnel.port),
                     &machine.token,
                     Some(&machine.environment_id),
-                    "environment.describe",
-                    json!({"supportedProviders":protocol::supported_providers()}),
                 )?;
-                if descriptor.get("protocolVersion").and_then(Value::as_u64) != Some(1) {
-                    return Err("This host uses an incompatible protocol version".into());
-                }
                 if descriptor.get("environmentId").and_then(Value::as_str)
                     != Some(&machine.environment_id)
                 {
@@ -566,13 +580,12 @@ impl Connections {
                     }
                 }
                 if machine.name.trim().is_empty() {
-                    machine.name = descriptor
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&target.target)
-                        .chars()
-                        .take(100)
-                        .collect();
+                    machine.name = machine_name(
+                        descriptor
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&target.target),
+                    );
                 }
                 Ok((machine, tunnel))
             })();
@@ -613,7 +626,7 @@ impl Connections {
                 port,
                 remote_port: 3774,
             },
-            name.trim().chars().take(100).collect(),
+            machine_name(name.trim()),
             None,
             false,
         )

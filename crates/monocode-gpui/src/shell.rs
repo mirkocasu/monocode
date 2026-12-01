@@ -5917,7 +5917,7 @@ impl Shell {
                         self.error = Some("Remote folders stay on their host machine.".into());
                         cx.notify();
                     } else {
-                        cx.reveal_path(std::path::Path::new(&path));
+                        crate::file_editor::reveal(std::path::Path::new(&path), cx).detach();
                     }
                 } else if action == "project-theme" {
                     self.open_project_theme(path, window, cx);

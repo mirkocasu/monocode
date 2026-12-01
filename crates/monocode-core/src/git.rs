@@ -126,7 +126,7 @@ pub fn session_changes(cwd: &Path, paths: &[String]) -> SessionChanges {
     let inside: Vec<String> = paths
         .iter()
         .filter(|path| !path.is_empty())
-        .map(|path| crate::files::document::resolve_path(Path::new(path), cwd))
+        .map(|path| crate::files::resolve_path(Path::new(path), cwd))
         // Resolve directory aliases even for deleted files, without following
         // a final symlink that Git tracks as a file in its own right.
         .map(|path| {
@@ -208,7 +208,19 @@ pub fn snapshot(cwd: &Path) -> Result<Snapshot, String> {
     if crate::files::remote::is_remote(cwd) {
         return remote::snapshot(cwd);
     }
-    let root = git(cwd, &["rev-parse", "--show-toplevel"])?;
+    // A linked worktree keeps its own Git directory inside the shared one.
+    let dirs = git(
+        cwd,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-dir",
+            "--git-common-dir",
+        ],
+    )?;
+    let mut dirs = dirs.lines().skip(1);
+    let linked = dirs.next() != dirs.next();
     let current = git(cwd, &["symbolic-ref", "--short", "HEAD"])
         .ok()
         .map(|s| s.trim().to_owned());
@@ -219,11 +231,6 @@ pub fn snapshot(cwd: &Path) -> Result<Snapshot, String> {
             .map(|s| s.trim().to_owned())
     });
     let trees = worktrees(cwd)?;
-    let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
-    let root = std::fs::canonicalize(root.trim()).unwrap_or(canonical);
-    let linked = trees
-        .iter()
-        .any(|t| !t.main && std::fs::canonicalize(&t.path).ok().as_ref() == Some(&root));
     let branches = git(
         cwd,
         &[
@@ -327,8 +334,8 @@ pub fn create_worktree(cwd: &Path, base: &str, session: i64) -> Result<PathBuf, 
         )
         .map(|tree| PathBuf::from(tree.path));
     }
-    let state = snapshot(cwd)?;
-    let main = state.worktrees.first().ok_or("No working copies found")?;
+    let trees = worktrees(cwd)?;
+    let main = trees.first().ok_or("No working copies found")?;
     let main = Path::new(&main.path);
     let parent = main.with_file_name(format!(
         "{}-worktrees",
@@ -366,12 +373,9 @@ pub fn create_worktree(cwd: &Path, base: &str, session: i64) -> Result<PathBuf, 
     Ok(path)
 }
 
-/// SidebarWorktreeSwitcher: create a named copy from the selected checkout's
-/// HEAD, alongside the main project's other worktrees. Existing files and
-/// branches are never replaced.
-pub fn create_named_worktree(cwd: &Path, branch: &str) -> Result<Worktree, String> {
-    create_project_worktree(cwd, branch, None, false)
-}
+/// A copy on `branch` beside the main project's other worktrees: a new
+/// branch from `base` (the checkout's HEAD when None), or the existing one.
+/// Existing files and branches are never replaced.
 pub fn create_project_worktree(
     cwd: &Path,
     branch: &str,
@@ -383,21 +387,14 @@ pub fn create_project_worktree(
     }
     let branch = branch.trim();
     valid_branch(cwd, branch)?;
-    let state = snapshot(cwd)?;
-    if state
-        .worktrees
+    let trees = worktrees(cwd)?;
+    if trees
         .iter()
         .any(|tree| tree.branch.as_deref() == Some(branch))
     {
         return Err("This branch already has a working copy. Select it from the picker.".into());
     }
-    let main = Path::new(
-        &state
-            .worktrees
-            .first()
-            .ok_or("No working copies found")?
-            .path,
-    );
+    let main = Path::new(&trees.first().ok_or("No working copies found")?.path);
     let parent = main.with_file_name(format!(
         "{}-worktrees",
         main.file_name().unwrap_or_default().to_string_lossy()
@@ -454,8 +451,7 @@ pub fn create_project_worktree(
             ],
         )?;
     }
-    snapshot(cwd)?
-        .worktrees
+    worktrees(cwd)?
         .into_iter()
         .find(|tree| Path::new(&tree.path) == path)
         .ok_or_else(|| {
@@ -683,7 +679,11 @@ mod tests {
         )
         .unwrap();
         std::fs::write(cwd.join("file"), "unsaved checkout changes\n").unwrap();
-        let tree = create_named_worktree(&cwd, "feature/sidebar").unwrap();
+        let spawned = crate::util::run::spawned();
+        let tree = create_project_worktree(&cwd, "feature/sidebar", None, false).unwrap();
+        // Branch check, worktree list, base commit, add, worktree list: no
+        // branch listing.
+        assert_eq!(crate::util::run::spawned() - spawned, 5);
         assert_eq!(tree.branch.as_deref(), Some("feature/sidebar"));
         assert_eq!(
             Path::new(&tree.path).file_name().unwrap(),
@@ -697,14 +697,16 @@ mod tests {
             std::fs::read_to_string(Path::new(&tree.path).join("file")).unwrap(),
             "committed\n"
         );
-        assert!(create_named_worktree(&cwd, "feature/sidebar")
-            .unwrap_err()
-            .contains("already has a working copy"));
-        assert!(create_named_worktree(&cwd, "-invalid").is_err());
+        assert!(
+            create_project_worktree(&cwd, "feature/sidebar", None, false)
+                .unwrap_err()
+                .contains("already has a working copy")
+        );
+        assert!(create_project_worktree(&cwd, "-invalid", None, false).is_err());
         let collision = temp.path().join("project-worktrees/collision");
         std::fs::create_dir(&collision).unwrap();
         std::fs::write(collision.join("keep"), "keep").unwrap();
-        assert!(create_named_worktree(&cwd, "collision")
+        assert!(create_project_worktree(&cwd, "collision", None, false)
             .unwrap_err()
             .contains("already exists"));
         assert_eq!(
@@ -761,6 +763,7 @@ mod tests {
         let tree = create_worktree(&cwd, "feature", 7).unwrap();
         let state = snapshot(&tree).unwrap();
         assert!(state.linked);
+        assert!(!snapshot(&cwd).unwrap().linked);
         assert_eq!(state.worktrees.len(), 2);
         assert_eq!(
             std::fs::read_to_string(tree.join("file")).unwrap(),

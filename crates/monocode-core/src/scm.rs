@@ -291,14 +291,16 @@ pub fn staged_context(cwd: &Path) -> Result<StagedContext, String> {
     }
     let root = expand_home(cwd);
     let root = root.as_path();
-    let text = |args: &[&str]| git(root).args(args).text();
-    let mut summary = text(&["diff", "--cached", "--stat", "--", "."]).unwrap_or_default();
-    let mut patch = text(&["diff", "--cached", "--no-ext-diff", "--", "."]).unwrap_or_default();
+    let summary_text = |args: &[&str]| prompt_text(git(root).args(args), text::STAGED_FILES_UNITS);
+    let patch_text = |args: &[&str]| prompt_text(git(root).args(args), text::PATCH_UNITS);
+    let mut summary = summary_text(&["diff", "--cached", "--stat", "--", "."]).unwrap_or_default();
+    let mut patch =
+        patch_text(&["diff", "--cached", "--no-ext-diff", "--", "."]).unwrap_or_default();
 
     if summary.trim().is_empty() && patch.trim().is_empty() {
-        summary = text(&["diff", "HEAD", "--stat", "--", "."]).unwrap_or_default();
-        patch = text(&["diff", "HEAD", "--no-ext-diff", "--", "."]).unwrap_or_default();
-        if let Some(untracked) = text(&["ls-files", "--others", "--exclude-standard"]) {
+        summary = summary_text(&["diff", "HEAD", "--stat", "--", "."]).unwrap_or_default();
+        patch = patch_text(&["diff", "HEAD", "--no-ext-diff", "--", "."]).unwrap_or_default();
+        if let Some(untracked) = summary_text(&["ls-files", "--others", "--exclude-standard"]) {
             let names = untracked.trim();
             if !names.is_empty() {
                 if !summary.trim().is_empty() {
@@ -341,10 +343,13 @@ pub fn range_context(cwd: &Path) -> Result<RangeContext, String> {
         _ => default_branch.clone(),
     };
     let spec = format!("{base_ref}...HEAD");
-    let text = |args: &[&str]| git(root).args(args).text().unwrap_or_default();
-    let commit_summary = text(&["log", "--format=%s", &format!("{base_ref}..HEAD")]);
-    let diff_summary = text(&["diff", "--stat", &spec]);
-    let diff_patch = text(&["diff", "--no-ext-diff", &spec]);
+    let read = |args: &[&str], units| prompt_text(git(root).args(args), units).unwrap_or_default();
+    let commit_summary = read(
+        &["log", "--format=%s", &format!("{base_ref}..HEAD")],
+        text::RANGE_SECTION_UNITS,
+    );
+    let diff_summary = read(&["diff", "--stat", &spec], text::RANGE_SECTION_UNITS);
+    let diff_patch = read(&["diff", "--no-ext-diff", &spec], text::PATCH_UNITS);
     if commit_summary.trim().is_empty() && diff_patch.trim().is_empty() {
         return Err("No commits to include in a pull request".into());
     }
@@ -355,6 +360,18 @@ pub fn range_context(cwd: &Path) -> Result<RangeContext, String> {
         diff_summary,
         diff_patch,
     })
+}
+
+/// As much of git's output as a prompt section of `units` keeps, and enough
+/// past it for the section to show it was cut: a lockfile rewrite or a
+/// long branch is not read whole only to be cut.
+fn prompt_text(git: Git<'_>, units: usize) -> Option<String> {
+    let output = git
+        .stdout(crate::util::run::Keep::Head(text::bytes_for_units(units)))
+        .output()
+        .ok()?;
+    (output.truncated || output.status.success())
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Latest pull request for the current branch, if `gh` can see one.

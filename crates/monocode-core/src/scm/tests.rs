@@ -1239,3 +1239,126 @@ fn commit_files_and_diffs_include_the_root_commit() {
     assert_eq!(commit_files(dir.path(), &root).unwrap().len(), 1);
     assert!(commit_files(dir.path(), "not-a-sha").is_err());
 }
+
+#[test]
+fn commit_files_in_a_nested_workspace_stay_inside_it() {
+    let dir = tmp();
+    let dir = dir.path();
+    std::fs::create_dir_all(dir.join("app/src")).unwrap();
+    assert!(init_git_commit(
+        dir,
+        &[("app/src/a.rs", "one\n"), ("other.rs", "x\n")]
+    ));
+    std::fs::write(dir.join("app/src/a.rs"), "one\ntwo\n").unwrap();
+    std::fs::write(dir.join("other.rs"), "y\n").unwrap();
+    assert!(git(dir, &["commit", "-am", "both"]));
+    let head = git_stdout(dir, &["rev-parse", "HEAD"]).unwrap();
+    let workspace = dir.join("app");
+    let files = commit_files(&workspace, &head).unwrap();
+    let listed: Vec<_> = files
+        .iter()
+        .map(|file| (file.relative.as_str(), file.path.clone()))
+        .collect();
+    assert_eq!(
+        listed,
+        [("src/a.rs", path_to_js(&workspace.join("src/a.rs")))]
+    );
+    let diff = commit_file_diff(&workspace, &head, "src/a.rs").unwrap();
+    assert_eq!(
+        (diff.original.as_str(), diff.current.as_str()),
+        ("one\n", "one\ntwo\n")
+    );
+}
+
+#[test]
+fn commit_file_status_comes_from_the_trees_not_from_emptiness() {
+    let dir = tmp();
+    let dir = dir.path();
+    assert!(init_git_commit(dir, &[("full.txt", "text\n")]));
+    std::fs::write(dir.join("__init__.py"), "").unwrap();
+    std::fs::write(dir.join("full.txt"), "").unwrap();
+    assert!(git(dir, &["add", "."]) && git(dir, &["commit", "-m", "empty"]));
+    let head = git_stdout(dir, &["rev-parse", "HEAD"]).unwrap();
+    assert_eq!(
+        commit_file_diff(dir, &head, "__init__.py").unwrap().status,
+        "added"
+    );
+    assert_eq!(
+        commit_file_diff(dir, &head, "full.txt").unwrap().status,
+        "modified"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_tracked_symlink_diffs_as_its_target_path() {
+    let dir = tmp();
+    let dir = dir.path();
+    assert!(init_git(dir, "main"));
+    std::fs::create_dir(dir.join("shared")).unwrap();
+    std::fs::write(dir.join("shared/config"), "contents\n").unwrap();
+    std::os::unix::fs::symlink("shared/config", dir.join("config")).unwrap();
+    std::os::unix::fs::symlink("shared", dir.join("folder")).unwrap();
+    assert!(git(dir, &["add", "."]) && git(dir, &["commit", "-m", "links"]));
+    let link = file_diff(dir, "config", false).unwrap();
+    assert_eq!(
+        (
+            link.original.as_str(),
+            link.current.as_str(),
+            link.status.as_str()
+        ),
+        ("shared/config", "shared/config", "modified")
+    );
+    let folder = file_diff(dir, "folder", false).unwrap();
+    assert_eq!(
+        (folder.current.as_str(), folder.status.as_str()),
+        ("shared", "modified")
+    );
+    std::fs::remove_file(dir.join("config")).unwrap();
+    std::os::unix::fs::symlink("shared/other", dir.join("config")).unwrap();
+    assert_eq!(
+        file_diff(dir, "config", false).unwrap().current,
+        "shared/other"
+    );
+}
+
+#[test]
+fn a_file_past_the_diff_limit_is_not_read() {
+    let dir = tmp();
+    let dir = dir.path();
+    assert!(init_git_commit(dir, &[("a.txt", "one\n")]));
+    let limit = crate::util::limits::MAX_TEXT_FILE_BYTES as usize;
+    let large = vec![b'x'; 2 * limit];
+    std::fs::write(dir.join("big.log"), &large).unwrap();
+    let before = review::read();
+    let untracked = file_diff(dir, "big.log", false).unwrap();
+    assert!(untracked.too_large && !untracked.binary);
+    assert_eq!(untracked.status, "untracked");
+    assert!(review::read() - before <= 8000);
+    assert!(git(dir, &["add", "big.log"]));
+    let before = review::read();
+    let staged = file_diff(dir, "big.log", true).unwrap();
+    assert!(staged.too_large);
+    assert_eq!(staged.status, "added");
+    assert!(review::read() - before <= limit);
+    let mut binary = large;
+    binary[10] = 0;
+    std::fs::write(dir.join("big.log"), &binary).unwrap();
+    let unstaged = file_diff(dir, "big.log", false).unwrap();
+    assert!(unstaged.too_large && unstaged.binary);
+}
+
+#[test]
+fn commit_prompts_read_no_more_of_a_patch_than_they_keep() {
+    let dir = tmp();
+    let dir = dir.path();
+    assert!(init_git_commit(dir, &[("a.txt", "one\n")]));
+    let lock: String = (0..200_000).map(|i| format!("package-{i}\n")).collect();
+    std::fs::write(dir.join("lock.txt"), &lock).unwrap();
+    stage_file(dir, "lock.txt").unwrap();
+    let context = staged_context(dir).unwrap();
+    assert!(context.patch.len() <= text::bytes_for_units(text::PATCH_UNITS));
+    let prompt = commit_message_prompt(context.branch.as_deref(), &context.summary, &context.patch);
+    assert!(prompt.ends_with("\n\n[truncated]"));
+    assert!(prompt.contains("+package-0\n"));
+}

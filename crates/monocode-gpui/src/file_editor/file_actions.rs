@@ -43,8 +43,10 @@ pub(super) fn open_externally(path: &str, cx: &App) {
     }
 }
 
-pub(super) fn reveal(path: &str, cx: &App) -> Task<Result<(), String>> {
-    let path = PathBuf::from(path);
+/// Shows `path` in the platform's file manager. Every reveal in the app
+/// goes through here, so each gets the same checks and the same behaviour.
+pub(crate) fn reveal(path: &std::path::Path, cx: &App) -> Task<Result<(), String>> {
+    let path = path.to_path_buf();
     cx.background_executor()
         .spawn(async move { monocode_core::files::reveal_path(&path) })
 }

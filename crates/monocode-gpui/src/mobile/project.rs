@@ -272,24 +272,18 @@ pub(crate) fn changes(root: &Path, worktree_echo: Option<&str>) -> Result<Value,
                     && diff.original.len() + diff.current.len() <= budget
             }) {
                 budget -= diff.original.len() + diff.current.len();
-                let unified =
-                    diff::build_unified_file(&diff.original, &diff.current, diff::CONTEXT_DEFAULT);
+                let unified = diff::unified_lines(&diff.original, &diff.current);
                 // Its syntax colours too; the diff is still worth sending without them.
-                let highlighted = highlight_diff(
-                    &file.relative,
-                    &diff.original,
-                    &diff.current,
-                    &unified.lines,
-                );
+                let highlighted =
+                    highlight_diff(&file.relative, &diff.original, &diff.current, &unified);
                 let runs = match highlighted {
                     Some((colors, runs)) => {
                         palette = Some(colors);
                         runs
                     }
-                    None => vec![None; unified.lines.len()],
+                    None => vec![None; unified.len()],
                 };
                 lines = unified
-                    .lines
                     .iter()
                     .zip(runs)
                     .map(|(line, runs)| diff_line_json(line, runs))
