@@ -266,7 +266,11 @@ impl WorktreeSwitcher {
         self.creating = true;
         self.error = None;
         let work = cx.background_executor().spawn(async move {
-            git::create_project_worktree(Path::new(&cwd), &branch, None, false)
+            let created = git::create_project_worktree(Path::new(&cwd), &branch, None, false);
+            // The worktree list read when the menu opened may still count as
+            // fresh.
+            crate::git_status::invalidate(&cwd);
+            created
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;

@@ -79,6 +79,44 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_branch_picked_right_after_opening_is_what_the_chat_reads_next(cx: &mut TestAppContext) {
+        let root =
+            std::env::temp_dir().join(format!("monocode-git-picker-pick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let run = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        run(&["init", "-b", "main"]);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "base"]);
+        run(&["branch", "feature"]);
+        let picker = cx.new(|cx| GitPicker::new(root.clone(), Mode::Branch, None, cx));
+        cx.run_until_parked();
+        picker.update(cx, |view, cx| {
+            let ix = view
+                .choices(cx)
+                .iter()
+                .position(|choice| matches!(choice, Choice::Branch(b) if b.name == "feature"))
+                .unwrap();
+            view.pick(ix, cx);
+        });
+        cx.run_until_parked();
+        // The menu's own read moments ago must not answer for the new HEAD.
+        let state = crate::git_status::load(&root).unwrap();
+        assert_eq!(state.current.as_deref(), Some("feature"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[gpui::test]
     fn the_current_worktree_is_resolved_once_per_snapshot(cx: &mut TestAppContext) {
         let root = std::env::temp_dir().join(format!("monocode-git-picker-{}", std::process::id()));
         let real = root.join("project");
@@ -319,11 +357,15 @@ impl GitPicker {
                 self.error = None;
                 let cwd = self.cwd.clone();
                 let work = cx.background_executor().spawn(async move {
-                    match choice {
+                    let result = match choice {
                         Choice::Branch(branch) => git::checkout(&cwd, &branch),
                         Choice::Create(name) => git::create_branch(&cwd, &name),
                         _ => unreachable!(),
-                    }
+                    };
+                    // The list this menu opened on may still count as fresh;
+                    // the chat rereads its branch right after.
+                    crate::git_status::invalidate(&cwd.to_string_lossy());
+                    result
                 });
                 cx.spawn(async move |this, cx| {
                     let result = work.await;
