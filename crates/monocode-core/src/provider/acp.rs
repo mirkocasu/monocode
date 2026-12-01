@@ -109,7 +109,10 @@ impl Protocol {
         let mut servers = crate::visual_bridge::acp_servers(&turn.environment);
         if let (Some(list), Some(app)) = (
             servers.as_array_mut(),
-            crate::mono::bridge::acp_server(turn.mono.as_ref(), &turn.environment),
+            crate::mono::bridge::acp_server(
+                turn.mono.as_ref().map(|mono| mono.executable.as_path()),
+                &turn.environment,
+            ),
         ) {
             list.push(app);
         }

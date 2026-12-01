@@ -1,16 +1,17 @@
 //! Session-scoped local app access. Provider children inherit only their own
 //! capability; all requests are checked again against the Mono's project list.
-use crate::util::ids::{content_hash, new_id};
+use crate::{
+    loopback::{self, Capability},
+    util::ids::{content_hash, new_id},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    io::{BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc, Arc,
-    },
+    io::{Read, Write},
+    net::TcpStream,
+    path::Path,
+    sync::{mpsc, Arc},
     time::Duration,
 };
 
@@ -58,66 +59,24 @@ pub struct Call {
     pub reply: mpsc::Sender<Result<Value, String>>,
 }
 pub struct Server {
-    endpoint: String,
+    listener: loopback::Listener,
     secret: Arc<String>,
-    stop: Arc<AtomicBool>,
-}
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        // Wake the blocking accept so its thread sees the stop flag.
-        let _ = TcpStream::connect(&self.endpoint);
-    }
 }
 impl Server {
     pub fn start() -> Result<(Self, async_channel::Receiver<Call>), String> {
-        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-        let endpoint = listener
-            .local_addr()
-            .map_err(|e| e.to_string())?
-            .to_string();
         let secret = Arc::new(new_id() + &new_id());
-        let stop = Arc::new(AtomicBool::new(false));
-        let connections = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = async_channel::bounded(32);
-        let owner = stop.clone();
         let key = secret.clone();
-        std::thread::spawn(move || {
-            while !owner.load(Ordering::Relaxed) && !tx.is_closed() {
-                match listener.accept() {
-                    Ok(_) if owner.load(Ordering::Relaxed) => break,
-                    Ok((stream, _)) => {
-                        if connections.fetch_add(1, Ordering::Relaxed) >= 16 {
-                            connections.fetch_sub(1, Ordering::Relaxed);
-                            continue;
-                        }
-                        let tx = tx.clone();
-                        let key = key.clone();
-                        let connections = connections.clone();
-                        std::thread::spawn(move || {
-                            let _ = serve(stream, &key, &tx);
-                            connections.fetch_sub(1, Ordering::Relaxed);
-                        });
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(_) => break,
-                }
-            }
-        });
-        Ok((
-            Self {
-                endpoint,
-                secret,
-                stop,
-            },
-            rx,
-        ))
+        let listener = loopback::Listener::start(move |stream| {
+            let _ = serve(stream, &key, &tx);
+        })?;
+        Ok((Self { listener, secret }, rx))
     }
     pub fn environment(&self, session: i64) -> HashMap<String, String> {
         HashMap::from([
-            ("MONOCODE_APP_ENDPOINT".into(), self.endpoint.clone()),
-            ("MONOCODE_APP_TOKEN".into(), token(&self.secret, session)),
-            ("MONOCODE_APP_SESSION".into(), session.to_string()),
+            (ENV_ENDPOINT.into(), self.listener.endpoint().to_owned()),
+            (ENV_TOKEN.into(), token(&self.secret, session)),
+            (ENV_SESSION.into(), session.to_string()),
         ])
     }
 }
@@ -129,28 +88,9 @@ fn serve(
     secret: &str,
     tx: &async_channel::Sender<Call>,
 ) -> Result<(), String> {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .map_err(|e| e.to_string())?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .map_err(|e| e.to_string())?;
-    let mut reader = BufReader::new((&stream).take(1_048_577));
-    let mut line = String::new();
-    reader.read_line(&mut line).map_err(|e| e.to_string())?;
-    if line.len() > 1_048_576 || !line.ends_with('\n') {
-        return Err("Invalid app request".into());
-    }
+    let line = loopback::read_request(&stream, MAX_WIRE_BYTES)?;
     let wire: Wire = serde_json::from_str(&line).map_err(|_| "Invalid app request")?;
-    let expected = token(secret, wire.session);
-    let equal = wire.token.len() == expected.len()
-        && wire
-            .token
-            .bytes()
-            .zip(expected.bytes())
-            .fold(0, |diff, (a, b)| diff | a ^ b)
-            == 0;
-    if !equal
+    if !loopback::tokens_match(&wire.token, &token(secret, wire.session))
         || !wire.input.is_object()
         || wire.request_id.len() > 128
         || wire.request_id.is_empty()
@@ -224,15 +164,10 @@ pub fn client(args: &[String]) -> Result<Value, String> {
 /// One authenticated request to the running app, with the capability this
 /// provider process inherited.
 fn call(action: String, input: Value, request_id: String) -> Result<Value, String> {
-    let endpoint: SocketAddr = std::env::var("MONOCODE_APP_ENDPOINT")
-        .map_err(|_| "App access is unavailable outside a Mono's provider process")?
-        .parse()
-        .map_err(|_| "Invalid app endpoint")?;
-    if !endpoint.ip().is_loopback() {
-        return Err("App access requires a local endpoint".into());
-    }
-    let token = std::env::var("MONOCODE_APP_TOKEN").map_err(|_| "App capability missing")?;
-    let session = std::env::var("MONOCODE_APP_SESSION")
+    let endpoint = std::env::var(ENV_ENDPOINT)
+        .map_err(|_| "App access is unavailable outside a Mono's provider process")?;
+    let token = std::env::var(ENV_TOKEN).map_err(|_| "App capability missing")?;
+    let session = std::env::var(ENV_SESSION)
         .map_err(|_| "App session missing")?
         .parse()
         .map_err(|_| "Invalid app session")?;
@@ -243,27 +178,14 @@ fn call(action: String, input: Value, request_id: String) -> Result<Value, Strin
         action,
         input,
     };
-    let mut stream =
-        TcpStream::connect_timeout(&endpoint, Duration::from_secs(3)).map_err(|e| e.to_string())?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(65)))
-        .map_err(|e| e.to_string())?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .map_err(|e| e.to_string())?;
-    writeln!(
-        stream,
-        "{}",
-        serde_json::to_string(&wire).map_err(|e| e.to_string())?
-    )
-    .map_err(|e| e.to_string())?;
-    let mut line = String::new();
-    BufReader::new(stream.take(4_194_305))
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
-    if line.len() > 4_194_304 || line.is_empty() {
-        return Err("App response unavailable".into());
-    }
+    let request = serde_json::to_string(&wire).map_err(|e| e.to_string())?;
+    let line = loopback::exchange(
+        "app",
+        &endpoint,
+        &request,
+        Duration::from_secs(65),
+        MAX_RESPONSE_BYTES,
+    )?;
     serde_json::from_str(&line).map_err(|e| e.to_string())
 }
 
@@ -274,61 +196,62 @@ pub const MCP_SERVER: &str = "monocode_app";
 /// Claude's allowlist entry: the app checks every call against the Mono's own
 /// capability and projects, so it needs no second permission check.
 pub const CLAUDE_ALLOWED_TOOLS: &str = "mcp__monocode_app";
-const ENV_KEYS: [&str; 3] = [
-    "MONOCODE_APP_ENDPOINT",
-    "MONOCODE_APP_TOKEN",
-    "MONOCODE_APP_SESSION",
-];
+const ENV_ENDPOINT: &str = "MONOCODE_APP_ENDPOINT";
+const ENV_TOKEN: &str = "MONOCODE_APP_TOKEN";
+const ENV_SESSION: &str = "MONOCODE_APP_SESSION";
+const ENV_KEYS: [&str; 3] = [ENV_ENDPOINT, ENV_TOKEN, ENV_SESSION];
+const CAPABILITY: Capability = Capability {
+    server: MCP_SERVER,
+    env_keys: &ENV_KEYS,
+    subcommand: "app-mcp",
+};
+const MAX_WIRE_BYTES: usize = 1_048_576;
+const MAX_RESPONSE_BYTES: usize = 4_194_304;
+const MAX_FRAME: usize = 4 * 1024 * 1024;
 
-fn configured(environment: &HashMap<String, String>) -> bool {
-    ENV_KEYS.iter().all(|key| environment.contains_key(*key))
+/// The app executable a provider launches as the stdio server, when this turn
+/// is a Mono's and carries the capability.
+fn executable<'a>(
+    executable: Option<&'a Path>,
+    environment: &HashMap<String, String>,
+) -> Option<&'a str> {
+    executable
+        .filter(|_| CAPABILITY.configured(environment))?
+        .to_str()
 }
 
 /// Claude's stdio server entry for a Mono, or None without app access.
 pub fn mcp_server(
-    mono: Option<&crate::agent::MonoContext>,
+    mono_executable: Option<&Path>,
     environment: &HashMap<String, String>,
 ) -> Option<Value> {
-    let mono = mono.filter(|_| configured(environment))?;
-    Some(json!({"type":"stdio","command":mono.executable,"args":["app-mcp"]}))
+    Some(CAPABILITY.stdio_server(executable(mono_executable, environment)?))
 }
 
 /// ACP's stdio server shape, which names the server and passes its env.
 pub fn acp_server(
-    mono: Option<&crate::agent::MonoContext>,
+    mono_executable: Option<&Path>,
     environment: &HashMap<String, String>,
 ) -> Option<Value> {
-    let mut server = mcp_server(mono, environment)?;
-    server.as_object_mut()?.remove("type");
-    server["name"] = MCP_SERVER.into();
-    server["env"] = ENV_KEYS
-        .iter()
-        .map(|key| json!({"name":key,"value":environment[*key]}))
-        .collect::<Vec<_>>()
-        .into();
-    Some(server)
+    Some(CAPABILITY.acp_server(executable(mono_executable, environment)?, environment))
 }
 
 pub fn configure_codex(
     command: &mut std::process::Command,
-    mono: Option<&crate::agent::MonoContext>,
+    mono_executable: Option<&Path>,
     environment: &HashMap<String, String>,
 ) {
-    let Some(server) = mcp_server(mono, environment) else {
+    let Some(executable) = executable(mono_executable, environment) else {
         return;
     };
-    for (key, value) in [
-        ("command", server["command"].clone()),
-        ("args", server["args"].clone()),
-        ("env_vars", json!(ENV_KEYS)),
-        // The app checks every call against the Mono's own capability and
-        // projects. Without this, Codex's auto-review spends a model call
-        // (~3s) approving each one.
-        ("default_tools_approval_mode", json!("approve")),
-    ] {
-        // JSON's strings and arrays are valid TOML literals for these values.
-        command.args(["-c", &format!("mcp_servers.{MCP_SERVER}.{key}={value}")]);
-    }
+    // The app checks every call against the Mono's own capability and
+    // projects. Without this, Codex's auto-review spends a model call (~3s)
+    // approving each one.
+    CAPABILITY.configure_codex(
+        command,
+        executable,
+        &[("default_tools_approval_mode", json!("approve"))],
+    );
 }
 
 pub fn tool_definitions() -> Vec<Value> {
@@ -349,89 +272,51 @@ pub fn tool_definitions() -> Vec<Value> {
     })]
 }
 
-fn mcp_response(request: Value) -> Option<Value> {
-    let id = request.get("id")?.clone();
-    let result = match request["method"].as_str().unwrap_or("") {
-        "initialize" => Ok(json!({
-            "protocolVersion": request["params"]["protocolVersion"].as_str().unwrap_or("2024-11-05"),
-            "capabilities": {"tools": {"listChanged": false}},
-            "serverInfo": {"name": MCP_SERVER, "version": env!("CARGO_PKG_VERSION")}
-        })),
-        "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools": tool_definitions()})),
-        "tools/call" => {
-            let arguments = &request["params"]["arguments"];
-            let result = if request["params"]["name"].as_str() != Some("app") {
-                Err("Unknown MonoCode app tool".to_string())
-            } else if let Some(action) = arguments["action"].as_str() {
-                let input = match &arguments["input"] {
-                    Value::Null => json!({}),
-                    input => input.clone(),
-                };
-                let request_id = arguments["requestId"]
-                    .as_str()
-                    .filter(|id| !id.is_empty())
-                    .map_or_else(new_id, str::to_owned);
-                call(action.to_owned(), input, request_id)
-            } else {
-                Err("action is required".to_string())
-            };
-            Ok(match result {
-                Ok(value) => {
-                    let failed = value.get("ok") == Some(&Value::Bool(false));
-                    json!({"content":[{"type":"text","text":value.to_string()}],"isError":failed})
-                }
-                Err(error) => json!({"content":[{"type":"text","text":error}],"isError":true}),
-            })
-        }
-        _ => Err(json!({"code":-32601,"message":"Method not found"})),
+fn call_tool(params: &Value) -> Value {
+    let arguments = &params["arguments"];
+    let result = if params["name"].as_str() != Some("app") {
+        Err("Unknown MonoCode app tool".to_string())
+    } else if let Some(action) = arguments["action"].as_str() {
+        let input = match &arguments["input"] {
+            Value::Null => json!({}),
+            input => input.clone(),
+        };
+        let request_id = arguments["requestId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map_or_else(new_id, str::to_owned);
+        call(action.to_owned(), input, request_id)
+    } else {
+        Err("action is required".to_string())
     };
-    Some(match result {
-        Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
-        Err(error) => json!({"jsonrpc":"2.0","id":id,"error":error}),
-    })
+    match result {
+        Ok(value) => {
+            let failed = value.get("ok") == Some(&Value::Bool(false));
+            loopback::tool_result(value.to_string(), failed)
+        }
+        Err(error) => loopback::tool_result(error, true),
+    }
+}
+
+fn mcp_response(request: Value) -> Option<Value> {
+    loopback::mcp_response(&request, MCP_SERVER, tool_definitions, call_tool)
 }
 
 /// Runs before GUI initialization. stdout carries MCP JSON-RPC frames only.
 pub fn mcp_stdio() -> Result<(), String> {
-    const MAX_FRAME: usize = 4 * 1024 * 1024;
-    let mut input = std::io::stdin().lock();
-    let mut output = std::io::stdout().lock();
-    loop {
-        let mut line = String::new();
-        (&mut input)
-            .take((MAX_FRAME + 1) as u64)
-            .read_line(&mut line)
-            .map_err(|e| e.to_string())?;
-        if line.is_empty() {
-            return Ok(());
-        }
-        if line.len() > MAX_FRAME || !line.ends_with('\n') {
-            return Err("Oversized or incomplete MCP frame".into());
-        }
-        let response = match serde_json::from_str(&line) {
-            Ok(request) => mcp_response(request),
-            Err(_) => Some(
-                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
-            ),
-        };
-        if let Some(response) = response {
-            writeln!(output, "{response}")
-                .and_then(|_| output.flush())
-                .map_err(|e| e.to_string())?;
-        }
-    }
+    loopback::mcp_stdio(MAX_FRAME, mcp_response)
 }
 
 #[cfg(test)]
 mod capability_tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
     fn send(
         server: &Server,
         session: i64,
         credential: String,
     ) -> std::thread::JoinHandle<Option<Value>> {
-        let endpoint = server.endpoint.clone();
+        let endpoint = server.listener.endpoint().to_owned();
         std::thread::spawn(move || {
             let mut stream = TcpStream::connect(endpoint).unwrap();
             stream
@@ -452,19 +337,15 @@ mod capability_tests {
     }
     #[test]
     fn mcp_server_offers_one_app_tool_only_to_a_mono_with_app_access() {
-        let mono = crate::agent::MonoContext {
-            mono: Default::default(),
-            root: "/monos".into(),
-            executable: "/bin/monocode-gpui".into(),
-        };
+        let mono = Path::new("/bin/monocode-gpui");
         let (server, _rx) = Server::start().unwrap();
         let environment = server.environment(7);
         assert!(mcp_server(None, &environment).is_none());
-        assert!(mcp_server(Some(&mono), &HashMap::new()).is_none());
-        let entry = mcp_server(Some(&mono), &environment).unwrap();
+        assert!(mcp_server(Some(mono), &HashMap::new()).is_none());
+        let entry = mcp_server(Some(mono), &environment).unwrap();
         assert_eq!(entry["args"], json!(["app-mcp"]));
         let mut codex = std::process::Command::new("codex");
-        configure_codex(&mut codex, Some(&mono), &environment);
+        configure_codex(&mut codex, Some(mono), &environment);
         let args: Vec<_> = codex
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -472,7 +353,7 @@ mod capability_tests {
         assert!(args.contains(
             &r#"mcp_servers.monocode_app.default_tools_approval_mode="approve""#.to_string()
         ));
-        let acp = acp_server(Some(&mono), &environment).unwrap();
+        let acp = acp_server(Some(mono), &environment).unwrap();
         assert_eq!(acp["name"], MCP_SERVER);
         assert_eq!(acp["env"].as_array().unwrap().len(), 3);
 
