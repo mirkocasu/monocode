@@ -118,7 +118,7 @@ pub(crate) fn upsert_content(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let now = crate::time::now_ms() as i64;
+    let now = super::shared::db_int(crate::time::now_ms());
 
     if let Some(existing) = get_content(conn, &note.id, kind)? {
         let project_cwd = source_cwd.map(str::to_string).or(existing.source_cwd);
@@ -427,13 +427,11 @@ impl Store {
             title: note.title.clone(),
             body: note.body.clone(),
             tags: note.tags.clone(),
-            source_session_id: if note.source_session == 0
-                || self.remote_session(note.source_session)?.is_some()
-            {
-                None
-            } else {
-                self.persisted_session_id(note.source_session).ok()
-            },
+            // A native remote conversation has a negative handle and no
+            // desktop row a note could point at.
+            source_session_id: (note.source_session > 0)
+                .then(|| self.persisted_session_id(note.source_session).ok())
+                .flatten(),
             source_cwd: (!note.source_cwd.is_empty()).then(|| note.source_cwd.clone()),
             finalize_slug: true,
         };

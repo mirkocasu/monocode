@@ -546,6 +546,28 @@ mod tests {
     }
 
     #[test]
+    fn a_note_from_a_legacy_remote_tab_keeps_its_desktop_source_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop.db");
+        let (bound, original, _, blank_original) = fixture(&path);
+        let prefs = Arc::new(preferences(&original, &blank_original));
+        let store = Store::open_with_preferences(&path, false, prefs).unwrap();
+        assert!(store.remote_session(bound).unwrap().is_some());
+        store
+            .save_note(&crate::response::Note {
+                id: 7,
+                title: "Legacy answer".into(),
+                body: "Body".into(),
+                tags: Vec::new(),
+                source_session: bound,
+                source_cwd: "/home/repo".into(),
+            })
+            .unwrap();
+        let saved = store.list_notes().unwrap().pop().unwrap();
+        assert_eq!(saved.source_session_id.as_deref(), Some(original.as_str()));
+    }
+
+    #[test]
     fn native_host_refresh_reuses_legacy_handle_and_deletion_cannot_resurrect_shell_rows() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("desktop.db");
