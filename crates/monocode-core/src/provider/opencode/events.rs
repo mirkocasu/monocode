@@ -440,26 +440,13 @@ impl State {
                         .as_str()
                         .or_else(|| permission["action"].as_str())
                         .unwrap_or("tool");
-                    let planning = self.protocol.request.settings.plan
-                        || self.protocol.request.settings.access == AccessMode::ReadOnly;
-                    if planning
-                        || self.protocol.request.settings.access == AccessMode::FullAccess
-                        || !interactive
-                    {
-                        let action = action.to_lowercase();
-                        let writing = ["bash", "command", "shell", "edit", "write", "patch"]
-                            .iter()
-                            .any(|kind| action.contains(kind));
-                        let reading = ["read", "grep", "glob", "search", "find"]
-                            .iter()
-                            .any(|kind| action.contains(kind));
-                        let allow = if planning {
-                            !writing && reading
-                        } else {
-                            interactive
-                                && self.protocol.request.settings.access == AccessMode::FullAccess
-                        };
-                        client.permission(&session, id, allow)?;
+                    let asked = access::Asked::OpenCode {
+                        action,
+                        interactive,
+                    };
+                    let request = &self.protocol.request;
+                    if let Some(decision) = access::decide(request.kind, &request.settings, asked) {
+                        client.permission(&session, id, matches!(decision, Decision::Allow))?;
                     } else {
                         let ui = format!("opencode-permission-{id}");
                         self.approvals.insert(

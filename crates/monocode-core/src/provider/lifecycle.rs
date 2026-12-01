@@ -26,7 +26,8 @@ impl Protocol {
                 json!({"id":wire,"result":{"action":"cancel","content":null,"_meta":null}}),
             );
         };
-        if !self.request.settings.plan && self.request.settings.access == AccessMode::FullAccess {
+        let asked = access::Asked::CodexMcp;
+        if access::decide(self.request.kind, &self.request.settings, asked).is_some() {
             return write_json(
                 stdin,
                 json!({"id":wire,"result":{"action":"accept","content":content,"_meta":null}}),

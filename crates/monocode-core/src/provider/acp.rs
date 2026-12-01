@@ -58,7 +58,7 @@ pub(super) fn configure(command: &mut Command, request: &Request) -> Result<(), 
         }
         Kind::Grok => {
             command.arg("--no-auto-update");
-            if settings.plan || settings.access == AccessMode::ReadOnly {
+            if access::planning(settings) {
                 command.args(["--permission-mode", "plan"]);
             }
             command.args(["agent", "--no-leader"]);
@@ -312,7 +312,7 @@ impl Protocol {
     fn acp_options(&mut self, setup: &Value) -> Result<(), String> {
         let kind = self.request.kind;
         let settings = &self.request.settings;
-        let planning = settings.plan || settings.access == AccessMode::ReadOnly;
+        let planning = access::planning(settings);
         let mode = match kind {
             Kind::Antigravity => {
                 if planning {
@@ -666,23 +666,6 @@ impl Protocol {
                         id.clone(),
                         (v["id"].clone(), ApprovalReply::Acp, permission),
                     );
-                    let read = matches!(kind, Some("read" | "search"));
-                    let planning = self.operation == Operation::Models
-                        || self.request.settings.plan
-                        || self.request.settings.access == AccessMode::ReadOnly;
-                    let access = self.request.settings.access;
-                    let auto = self.request.kind == Kind::Fx
-                        || access == AccessMode::FullAccess
-                        || (access == AccessMode::Auto
-                            && self.request.kind != Kind::Antigravity
-                            && self.request.kind != Kind::Devin)
-                        || (access == AccessMode::AutoAcceptEdits
-                            && if self.request.kind == Kind::Antigravity {
-                                kind == Some("edit")
-                            } else {
-                                self.request.kind != Kind::Devin
-                                    && !matches!(kind, Some("execute" | "other" | "fetch"))
-                            });
                     if self.acp.stage != Stage::Prompt || self.acp.cancelling {
                         self.approvals.remove(&id);
                         write_json(
@@ -691,22 +674,13 @@ impl Protocol {
                         )?;
                         return Ok(events);
                     }
-                    if planning || auto {
-                        self.respond(
-                            Control {
-                                id,
-                                decision: if (planning && !read)
-                                    || self.operation == Operation::Models
-                                {
-                                    Decision::Deny
-                                } else if self.request.kind == Kind::Fx && !planning {
-                                    Decision::Session
-                                } else {
-                                    Decision::Allow
-                                },
-                            },
-                            stdin,
-                        )?;
+                    let asked = access::Asked::Acp {
+                        tool: kind,
+                        probe: self.operation == Operation::Models,
+                    };
+                    let decided = access::decide(self.request.kind, &self.request.settings, asked);
+                    if let Some(decision) = decided {
+                        self.respond(Control { id, decision }, stdin)?;
                     } else {
                         events.push(Event::Approval(Approval {
                             id,

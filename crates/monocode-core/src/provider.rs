@@ -505,41 +505,16 @@ impl Protocol {
                 .unwrap_or_else(|| "The agent is requesting permission to continue.".into());
         }
         self.approvals.insert(id.clone(), (wire, reply, request));
-        if self.request.settings.plan || self.request.settings.access == AccessMode::ReadOnly {
-            return self.respond(
-                Control {
-                    id,
-                    decision: Decision::Deny,
-                },
-                stdin,
-            );
-        }
-        let file_change = codex.is_some_and(CodexApproval::changes_files);
-        let permissions = codex == Some(CodexApproval::Permissions);
-        if self.request.settings.access == AccessMode::FullAccess
-            || (self.request.kind == Kind::Codex
-                && self.request.settings.access == AccessMode::AutoAcceptEdits
-                && file_change)
-            || (self.request.kind == Kind::Codex
-                && permissions
-                && matches!(
-                    self.request.settings.access,
-                    AccessMode::Auto | AccessMode::AutoAcceptEdits
-                ))
-        {
-            return self.respond(
-                Control {
-                    id,
-                    decision: Decision::Allow,
-                },
-                stdin,
-            );
+        let asked = access::Asked::Native(codex);
+        if let Some(decision) = access::decide(self.request.kind, &self.request.settings, asked) {
+            return self.respond(Control { id, decision }, stdin);
         }
         events.push(Event::Approval(Approval {
             id,
             title,
             detail,
-            can_remember: self.request.kind != Kind::Codex && !file_change,
+            can_remember: self.request.kind != Kind::Codex
+                && !codex.is_some_and(CodexApproval::changes_files),
         }));
         Ok(())
     }

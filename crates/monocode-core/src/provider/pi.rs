@@ -34,7 +34,7 @@ pub(super) fn configure(command: &mut Command, request: &Request, operation: Ope
         } else {
             "--no-context-files"
         });
-    } else if request.settings.plan || request.settings.access == AccessMode::ReadOnly {
+    } else if access::planning(&request.settings) {
         command.args([
             "--tools",
             if request.kind == Kind::Omp {
