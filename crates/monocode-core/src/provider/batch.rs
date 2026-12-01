@@ -24,21 +24,34 @@ impl Batch {
         }
     }
 
-    /// Add an event from the provider stream. A tool snapshot replaces a
+    /// Add an event from the provider stream. A status replaces the queued
+    /// one, as the consumer shows only the last. A tool snapshot replaces a
     /// queued snapshot of the same call where that one stands, so the call
-    /// keeps its place in the batch.
+    /// keeps its place in the batch, and counts only what it grew by: a
+    /// snapshot is the whole bounded output again, which would otherwise
+    /// make every chunk of a long-running command due at once.
     pub(super) fn push(&mut self, event: Event) {
-        self.bytes += match &event {
-            Event::Text(text) | Event::Reasoning(text) | Event::Status(text) => text.len(),
-            Event::Tool(tool) => tool.input.len() + tool.output.len(),
-            Event::Approval(approval) => approval.detail.len(),
-            Event::Question(question) => question.items.iter().map(|q| q.prompt.len()).sum(),
-            _ => 64,
-        };
+        if matches!(event, Event::Status(_)) {
+            // The newest status replaces every earlier one in the batch.
+            if let Some(old) = self
+                .events
+                .iter()
+                .rposition(|e| matches!(e, Event::Status(_)))
+            {
+                self.events.remove(old);
+            }
+        }
         let Event::Tool(tool) = event else {
+            self.bytes += match &event {
+                Event::Text(text) | Event::Reasoning(text) | Event::Status(text) => text.len(),
+                Event::Approval(approval) => approval.detail.len(),
+                Event::Question(question) => question.items.iter().map(|q| q.prompt.len()).sum(),
+                _ => 64,
+            };
             self.events.push(event);
             return;
         };
+        let size = |tool: &crate::tool::ToolCall| tool.input.len() + tool.output.len();
         let queued = self
             .events
             .iter_mut()
@@ -48,8 +61,14 @@ impl Batch {
                 _ => None,
             });
         match queued {
-            Some(old) => *old = tool,
-            None => self.events.push(Event::Tool(tool)),
+            Some(old) => {
+                self.bytes += size(&tool).saturating_sub(size(old)).max(64);
+                *old = tool;
+            }
+            None => {
+                self.bytes += 64;
+                self.events.push(Event::Tool(tool));
+            }
         }
     }
 
@@ -105,5 +124,30 @@ mod tests {
         deliveries += 1;
         assert_eq!(delivered, 500);
         assert!(deliveries <= 2, "{deliveries}");
+    }
+
+    #[test]
+    fn a_batch_keeps_only_its_latest_status() {
+        let mut batch = Batch::new();
+        for _ in 0..100 {
+            batch.push(Event::Reasoning("hm ".into()));
+            batch.push(Event::Status("Thinking…".into()));
+        }
+        let events = batch.take();
+        assert_eq!(events.len(), 101);
+        assert!(matches!(events.last(), Some(Event::Status(_))));
+    }
+
+    #[test]
+    fn a_long_running_commands_output_chunks_wait_for_the_tick() {
+        let mut batch = Batch::new();
+        let mut tool = crate::tool::ToolCall::new("build", "Bash");
+        for round in 0..50 {
+            tool.output = format!("{}{round}", "x".repeat(64 * 1024 - 8)).into();
+            batch.push(Event::Tool(tool.clone()));
+            batch.push(Event::Tool(tool.clone()));
+            assert!(batch.bytes < BATCH_BYTES, "{}", batch.bytes);
+            batch.take();
+        }
     }
 }

@@ -21,6 +21,22 @@ pub(super) fn initialized() -> Value {
     json!({"method":"initialized"})
 }
 
+/// A Mono's conversations live in the Mono's own Codex home, so every Codex
+/// process that touches one of its threads must start there.
+pub(super) fn use_mono_home(command: &mut Command, request: &Request) -> Result<(), String> {
+    let Some(mono) = &request.settings.mono else {
+        return Ok(());
+    };
+    if let Some(home) = crate::mono::codex_home(&mono.root, &request.settings.account.id)? {
+        let sqlite_home = serde_json::to_string(&home).map_err(|e| e.to_string())?;
+        command
+            .env("CODEX_HOME", &home)
+            .env("CODEX_SQLITE_HOME", &home)
+            .args(["-c", &format!("sqlite_home={sqlite_home}")]);
+    }
+    Ok(())
+}
+
 /// Codex asks for the client's clock at any time, even before `thread/start`
 /// has replied. Answers `v` when it is that request.
 pub(super) fn answer_clock(v: &Value, stdin: &mut impl Write) -> Result<bool, String> {

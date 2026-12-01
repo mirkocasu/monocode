@@ -100,19 +100,10 @@ impl Protocol {
             SteerWire::AcpNotify => {
                 let params =
                     json!({"sessionId":self.acp_active_session(),"prompt":request.acp_content()?});
-                // Match Cursor's adapter: retry the older notification name
-                // only when writing the current one fails.
-                if write_json(
+                write_json(
                     stdin,
                     json!({"jsonrpc":"2.0","method":"session/steer","params":params}),
-                )
-                .is_err()
-                {
-                    write_json(
-                        stdin,
-                        json!({"jsonrpc":"2.0","method":"_session/steer","params":params}),
-                    )?;
-                }
+                )?;
                 return Ok(vec![self.between_answers(Event::FollowUp(message))]);
             }
             SteerWire::AcpPrompt => write_json(
@@ -256,6 +247,39 @@ mod tests {
             assert_eq!(refused, !steers, "{kind:?}");
             assert_eq!(out.is_empty(), !steers, "{kind:?}");
         }
+    }
+    #[test]
+    fn a_cursor_steer_that_cannot_be_written_is_reported_and_not_resent_under_another_name() {
+        struct FailsOnce {
+            failed: bool,
+            written: Vec<u8>,
+        }
+        impl Write for FailsOnce {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if !self.failed {
+                    self.failed = true;
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                self.written.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut p = protocol(Kind::Cursor);
+        p.acp_prompting("session");
+        let mut stdin = FailsOnce {
+            failed: false,
+            written: Vec::new(),
+        };
+        let message = Message {
+            id: "three".into(),
+            text: "follow up".into(),
+            ..Default::default()
+        };
+        assert!(p.steer(message, &mut stdin).is_err());
+        assert!(stdin.written.is_empty());
     }
     #[test]
     fn claude_and_pi_use_their_existing_stream_protocols() {

@@ -19,7 +19,7 @@ pub struct NativeSubcommand {
     pub usage: Option<String>,
 }
 
-pub fn native_invocation(kind: Kind, name: &str) -> String {
+fn native_invocation(kind: Kind, name: &str) -> String {
     if matches!(name, "plan" | "compact" | "add-to-folder" | "visualize") {
         format!("{}:{name}", kind.id())
     } else {

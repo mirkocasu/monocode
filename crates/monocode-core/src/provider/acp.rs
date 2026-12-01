@@ -3,6 +3,7 @@
 //! filesystem/terminal access; we never claim client capabilities we cannot serve.
 use super::*;
 use std::collections::VecDeque;
+use std::io::Seek;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Stage {
@@ -23,7 +24,11 @@ struct BackgroundDispatch {
     call_id: String,
     delegation_id: String,
     transcripts: Vec<String>,
+    /// Each manifest's size and time when last read, and whether it said its
+    /// work was done, so an unchanged file is not parsed again.
+    manifests: HashMap<String, ManifestRead>,
 }
+type ManifestRead = (u64, Option<std::time::SystemTime>, bool);
 #[derive(Default)]
 pub(super) struct State {
     sequence: u64,
@@ -35,7 +40,8 @@ pub(super) struct State {
     settings_applied: bool,
     tool_kinds: HashMap<String, String>,
     pending_method: &'static str,
-    pending_params: Value,
+    /// The `value` the pending request sets, which the reply handler compares.
+    pending_value: Value,
     deadline: Option<Instant>,
     cancelling: bool,
     background: HashMap<String, BackgroundDispatch>,
@@ -200,7 +206,7 @@ impl Protocol {
         self.acp.sequence += 1;
         self.acp.stage = stage;
         self.acp.pending_method = method;
-        self.acp.pending_params = params.clone();
+        self.acp.pending_value = params["value"].clone();
         let api_key = params["_meta"]["api_key"].is_string();
         self.acp.deadline = deadlines::acp_request(
             self.request.kind,
@@ -567,7 +573,7 @@ impl Protocol {
                 // older model method, then tolerates unsupported controls.
                 if kind == Kind::Cursor {
                     if method == "session/set_config_option"
-                        && self.acp.pending_params["value"]
+                        && self.acp.pending_value
                             == self
                                 .request
                                 .model
@@ -874,7 +880,7 @@ impl Protocol {
             Stage::Background => {}
             Stage::ThoughtProbe => {
                 if let Some(catalog) = self.catalog_result.as_mut() {
-                    let model = self.acp.pending_params["value"].as_str().unwrap_or("");
+                    let model = self.acp.pending_value.as_str().unwrap_or("");
                     catalog["_monocodeThoughtLevels"][model] = result.clone();
                 }
                 self.acp_probe_next(stdin)?;
@@ -1021,9 +1027,8 @@ impl Protocol {
         let finished: Vec<_> = self
             .acp
             .background
-            .iter()
-            .filter(|(_, dispatch)| background_finished(dispatch))
-            .map(|(id, _)| id.clone())
+            .iter_mut()
+            .filter_map(|(id, dispatch)| background_finished(dispatch).then(|| id.clone()))
             .collect();
         if finished.is_empty() {
             return Ok(Vec::new());
@@ -1039,14 +1044,9 @@ impl Protocol {
                 events.push(Event::Tool(tool.clone()));
             }
             for path in dispatch.transcripts {
-                let tail = std::fs::read_to_string(&path).unwrap_or_default();
-                let offset = tail
-                    .char_indices()
-                    .rev()
-                    .nth(5_999)
-                    .map(|(index, _)| index)
-                    .unwrap_or(0);
-                reports.push(json!({"delegationId":dispatch.delegation_id,"path":path,"tail":&tail[offset..]}));
+                let tail = transcript_tail(&path);
+                reports
+                    .push(json!({"delegationId":dispatch.delegation_id,"path":path,"tail":tail}));
             }
         }
         let prompt = format!(
@@ -1174,6 +1174,7 @@ fn background_dispatch(update: &Value) -> Option<BackgroundDispatch> {
                 .unwrap_or(id)
                 .into(),
             transcripts,
+            manifests: HashMap::new(),
         });
     }
     None
@@ -1190,7 +1191,30 @@ fn collect_background_content(content: &Value, output: &mut Vec<Value>) {
         collect_background_content(&content["content"], output);
     }
 }
-fn background_finished(dispatch: &BackgroundDispatch) -> bool {
+/// The last 6000 characters of a subagent's transcript, without reading the
+/// rest of it.
+fn transcript_tail(path: &str) -> String {
+    const CHARS: usize = 6_000;
+    // Enough bytes for CHARS characters and one cut in half at the start.
+    const BYTES: u64 = 4 * CHARS as u64 + 4;
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut file = std::fs::File::open(path)?;
+        let length = file.metadata()?.len();
+        file.seek(std::io::SeekFrom::Start(length.saturating_sub(BYTES)))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let text = String::from_utf8_lossy(&read().unwrap_or_default()).into_owned();
+    let offset = text
+        .char_indices()
+        .rev()
+        .nth(CHARS - 1)
+        .map(|(index, _)| index)
+        .unwrap_or(0);
+    text[offset..].to_owned()
+}
+fn background_finished(dispatch: &mut BackgroundDispatch) -> bool {
     let manifests: Vec<_> = dispatch
         .transcripts
         .iter()
@@ -1201,23 +1225,39 @@ fn background_finished(dispatch: &BackgroundDispatch) -> bool {
         .collect();
     !manifests.is_empty()
         && manifests.iter().all(|path| {
-            std::fs::read_to_string(path)
+            let meta = std::fs::metadata(path).ok();
+            let stamp = meta.as_ref().map(|meta| (meta.len(), meta.modified().ok()));
+            if let (Some(&(length, modified, finished)), Some(stamp)) =
+                (dispatch.manifests.get(path), stamp)
+            {
+                if (length, modified) == stamp {
+                    return finished;
+                }
+            }
+            let finished = std::fs::read_to_string(path)
                 .ok()
                 .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                .is_some_and(|manifest| {
-                    manifest["completed"] == true
-                        && manifest["tasks"].as_array().is_some_and(|tasks| {
-                            !tasks.is_empty()
-                                && tasks.iter().all(|task| {
-                                    task["status"].as_str().is_some_and(|status| {
-                                        !status.is_empty()
-                                            && !matches!(
-                                                status.to_lowercase().as_str(),
-                                                "running" | "pending" | "finalizing"
-                                            )
-                                    })
-                                })
-                        })
+                .is_some_and(|manifest| manifest_finished(&manifest));
+            if let Some((length, modified)) = stamp {
+                dispatch
+                    .manifests
+                    .insert(path.clone(), (length, modified, finished));
+            }
+            finished
+        })
+}
+fn manifest_finished(manifest: &Value) -> bool {
+    manifest["completed"] == true
+        && manifest["tasks"].as_array().is_some_and(|tasks| {
+            !tasks.is_empty()
+                && tasks.iter().all(|task| {
+                    task["status"].as_str().is_some_and(|status| {
+                        !status.is_empty()
+                            && !matches!(
+                                status.to_lowercase().as_str(),
+                                "running" | "pending" | "finalizing"
+                            )
+                    })
                 })
         })
 }
@@ -1346,6 +1386,56 @@ pub(super) fn respond(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn dispatch_in(dir: &Path) -> BackgroundDispatch {
+        BackgroundDispatch {
+            call_id: "call".into(),
+            delegation_id: "run".into(),
+            transcripts: vec![dir.join("a.jsonl").display().to_string()],
+            manifests: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn an_unchanged_manifest_is_not_read_again_and_a_changed_one_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manifest.json");
+        let running = r#"{"completed":false,"tasks":[{"status":"running"}]}"#;
+        let done = r#"{"completed":true ,"tasks":[{"status":"done   "}]}"#;
+        assert_eq!(running.len(), done.len());
+        std::fs::write(&path, running).unwrap();
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let mut dispatch = dispatch_in(dir.path());
+        assert!(!background_finished(&mut dispatch));
+        std::fs::write(&path, done).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before)
+            .unwrap();
+        assert!(!background_finished(&mut dispatch));
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before + Duration::from_secs(5))
+            .unwrap();
+        assert!(background_finished(&mut dispatch));
+    }
+
+    #[test]
+    fn only_the_end_of_a_long_transcript_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let text: String = (0..40_000).map(|i| ['é', '日', 'x'][i % 3]).collect();
+        std::fs::write(&path, &text).unwrap();
+        let tail = transcript_tail(path.to_str().unwrap());
+        assert_eq!(tail.chars().count(), 6_000);
+        assert!(text.ends_with(&tail));
+        std::fs::write(&path, "short").unwrap();
+        assert_eq!(transcript_tail(path.to_str().unwrap()), "short");
+        assert_eq!(transcript_tail("/missing/transcript"), "");
+    }
     fn protocol(kind: Kind) -> Protocol {
         Protocol::new(Request {
             owner: None,
@@ -1357,6 +1447,17 @@ mod tests {
             model: None,
             settings: Default::default(),
         })
+    }
+    #[test]
+    fn a_sent_prompt_is_not_kept_while_waiting_for_its_reply() {
+        let mut p = protocol(Kind::Cursor);
+        let images = "x".repeat(1 << 20);
+        let params = json!({"sessionId":"s","prompt":[{"type":"image","data":images}]});
+        let mut out = Vec::new();
+        p.acp_send(Stage::Prompt, "session/prompt", params, &mut out)
+            .unwrap();
+        assert!(out.len() > 1 << 20);
+        assert!(p.acp.pending_value.is_null());
     }
     fn last(out: &mut Vec<u8>) -> Value {
         let text = String::from_utf8(std::mem::take(out)).unwrap();

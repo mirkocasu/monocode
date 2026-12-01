@@ -3,6 +3,25 @@
 use super::*;
 use crate::tool::tasks::{AgentRun, AgentStep, Panel, TaskList};
 
+/// Whether `value` serializes to at most `limit` bytes, without building the
+/// text and giving up as soon as it is longer.
+fn serializes_within(value: &Value, limit: usize) -> bool {
+    struct Budget(usize);
+    impl Write for Budget {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or(std::io::ErrorKind::OutOfMemory)?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Budget(limit), value).is_ok()
+}
+
 #[derive(Default)]
 pub(super) struct Activities {
     main_thread: Option<String>,
@@ -80,7 +99,7 @@ impl Protocol {
                         | "turn/aborted"
                         | "thread/started"
                 ) && self.activities.pending.len() < 64
-                    && value.to_string().len() <= 16 * 1024
+                    && serializes_within(value, 16 * 1024)
                 {
                     self.activities.pending.push(value.clone());
                 }
@@ -683,6 +702,17 @@ fn text_content(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_frame_is_measured_against_its_limit_without_being_serialized_whole() {
+        let frame = json!({"text":"x".repeat(100)});
+        let size = frame.to_string().len();
+        assert!(serializes_within(&frame, size));
+        assert!(!serializes_within(&frame, size - 1));
+        assert!(!serializes_within(
+            &json!({"text":"x".repeat(1 << 20)}),
+            1024
+        ));
+    }
     fn protocol(kind: Kind) -> Protocol {
         Protocol::new(Request {
             owner: None,

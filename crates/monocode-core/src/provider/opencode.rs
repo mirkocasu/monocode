@@ -3,6 +3,7 @@
 use super::*;
 use std::collections::VecDeque;
 use std::sync::OnceLock;
+use std::time::SystemTime;
 mod client;
 mod events;
 use client::Client;
@@ -14,16 +15,10 @@ enum Wire {
     Admitted(Result<Option<String>, String>),
     Steered(crate::follow_up::Message, Result<Option<String>, String>),
 }
-struct StreamStop {
-    stopped: Arc<AtomicBool>,
-    socket: Arc<Mutex<Option<std::net::TcpStream>>>,
-}
+struct StreamStop(Arc<AtomicBool>);
 impl Drop for StreamStop {
     fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Relaxed);
-        if let Some(socket) = self.socket.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = socket.shutdown(std::net::Shutdown::Both);
-        }
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 pub(super) struct Server {
@@ -105,11 +100,37 @@ fn exec(request: &Request, args: &[&str], cancel: &AtomicBool) -> Result<String,
         }
     })
 }
+/// Starting `opencode` just to read its version costs a process (Bun) per
+/// turn, so the answer is kept for as long as the binary is unchanged.
 fn generation(request: &Request, cancel: &AtomicBool) -> Result<bool, String> {
+    type Known = HashMap<PathBuf, (Option<SystemTime>, bool)>;
+    static KNOWN: OnceLock<Mutex<Known>> = OnceLock::new();
+    let modified = std::fs::metadata(&request.binary)
+        .and_then(|meta| meta.modified())
+        .ok();
+    let known = KNOWN.get_or_init(Default::default);
+    if let Some(&(at, v2)) = known
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&request.binary)
+    {
+        if modified.is_some() && at == modified {
+            return Ok(v2);
+        }
+    }
+    let v2 = read_generation(request, cancel)?;
+    known
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(request.binary.clone(), (modified, v2));
+    Ok(v2)
+}
+fn read_generation(request: &Request, cancel: &AtomicBool) -> Result<bool, String> {
     let output = exec(request, &["--version"], cancel)?;
     // No word boundaries: `v1.14.20` and ANSI-colored output must still match,
     // as with the Tauri parser.
-    let re = regex::Regex::new(r"(\d+)\.(\d+)\.(\d+)").unwrap();
+    static VERSION: OnceLock<regex::Regex> = OnceLock::new();
+    let re = VERSION.get_or_init(|| regex::Regex::new(r"(\d+)\.(\d+)\.(\d+)").unwrap());
     let version = re.captures(&output).ok_or_else(|| {
         format!(
             "Unable to determine OpenCode version from {:?}. MonoCode requires v1.14.19 or newer.",
@@ -142,6 +163,45 @@ fn service_url(output: &str) -> Option<String> {
         .find(|line| re.is_match(line))
         .map(|line| line.trim_end_matches('/').into())
 }
+/// Where the managed service listens and its password, as last found. Asking
+/// costs several `opencode` processes, so a turn reuses the answer until a
+/// request to the service fails.
+type ServiceKey = (PathBuf, String);
+type Service = (String, String);
+fn services() -> &'static Mutex<HashMap<ServiceKey, Service>> {
+    static SERVICES: OnceLock<Mutex<HashMap<ServiceKey, Service>>> = OnceLock::new();
+    SERVICES.get_or_init(Default::default)
+}
+fn service_key(request: &Request) -> ServiceKey {
+    (request.binary.clone(), request.settings.account.id.clone())
+}
+/// Forget the service found for this request; true if one was known.
+fn forget_service(request: &Request) -> bool {
+    services()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&service_key(request))
+        .is_some()
+}
+fn find_service(request: &Request, cancel: &AtomicBool) -> Result<Service, String> {
+    let mut url = exec(request, &["service", "status"], cancel)
+        .ok()
+        .and_then(|output| service_url(&output));
+    if url.is_none() {
+        url = service_url(&exec(request, &["service", "start"], cancel)?);
+        if url.is_none() {
+            url = service_url(&exec(request, &["service", "status"], cancel)?);
+        }
+    }
+    let url = url.ok_or("OpenCode background service did not report a local URL.")?;
+    let password = exec(request, &["service", "get", "password"], cancel)?
+        .trim()
+        .to_owned();
+    if password.is_empty() {
+        return Err("OpenCode background service did not report a password.".into());
+    }
+    Ok((url, password))
+}
 fn connect(
     request: &Request,
     cancel: &AtomicBool,
@@ -149,22 +209,22 @@ fn connect(
 ) -> Result<(Client, Option<Server>), String> {
     let directory = request.cwd.to_string_lossy().into_owned();
     if v2 {
-        let mut url = exec(request, &["service", "status"], cancel)
-            .ok()
-            .and_then(|output| service_url(&output));
-        if url.is_none() {
-            url = service_url(&exec(request, &["service", "start"], cancel)?);
-            if url.is_none() {
-                url = service_url(&exec(request, &["service", "status"], cancel)?);
+        let known = services()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&service_key(request))
+            .cloned();
+        let (url, password) = match known {
+            Some(service) => service,
+            None => {
+                let service = find_service(request, cancel)?;
+                services()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(service_key(request), service.clone());
+                service
             }
-        }
-        let url = url.ok_or("OpenCode background service did not report a local URL.")?;
-        let password = exec(request, &["service", "get", "password"], cancel)?
-            .trim()
-            .to_owned();
-        if password.is_empty() {
-            return Err("OpenCode background service did not report a password.".into());
-        }
+        };
         return Ok((Client::new(url, directory, true, Some(password)), None));
     }
     if request.provider_id.is_some() {
@@ -175,6 +235,22 @@ fn connect(
             ));
         }
     }
+    // The port is only known free until `serve` binds it, so a server that
+    // dies before it is ready gets another port.
+    let mut attempts = 3;
+    loop {
+        match start_server(request, cancel, &directory) {
+            Err(error) if error.starts_with(SERVER_EXITED) && attempts > 1 => attempts -= 1,
+            started => return started,
+        }
+    }
+}
+const SERVER_EXITED: &str = "OpenCode server exited before";
+fn start_server(
+    request: &Request,
+    cancel: &AtomicBool,
+    directory: &str,
+) -> Result<(Client, Option<Server>), String> {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     drop(listener);
@@ -221,15 +297,18 @@ fn connect(
             return Err("Stopped".into());
         }
         if !matches!(server.child.try_wait(), Ok(None)) {
-            return Err("OpenCode server exited before it was ready".into());
+            return Err(format!("{SERVER_EXITED} it was ready"));
         }
         match receive.recv_timeout(batch::POLL) {
             Ok(url) => {
                 server.url = url.clone();
-                return Ok((Client::new(url, directory, false, None), Some(server)));
+                return Ok((
+                    Client::new(url, directory.to_owned(), false, None),
+                    Some(server),
+                ));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err("OpenCode server exited before reporting a URL".into());
+                return Err(format!("{SERVER_EXITED} reporting a URL"));
             }
             _ => {}
         }
@@ -249,7 +328,11 @@ pub(super) fn run(
     let v2 = generation(&request, &cancel)?;
     let compact = operation == Operation::Compact;
     if operation == Operation::Models {
-        return catalog(&request, &cancel, v2).map(Some);
+        return catalog(&request, &cancel, v2)
+            .inspect_err(|_| {
+                forget_service(&request);
+            })
+            .map(Some);
     }
     if cancel.load(Ordering::Relaxed) {
         return Err("Stopped".into());
@@ -265,20 +348,24 @@ pub(super) fn run(
         &request.settings.attachments,
         &request.settings.disabled_skill_paths,
     )?;
-    let (client, mut server) = connect(&request, &cancel, v2)?;
-    let session = client.session(&request)?;
-    if request.provider_id.is_some() {
-        let _ = client.repair_unsupported_file_turn(&session);
-    }
+    let (client, mut server, session) = match connect(&request, &cancel, v2)
+        .and_then(|(client, server)| client.session(&request).map(|s| (client, server, s)))
+    {
+        Ok(opened) => opened,
+        // The service may have restarted since it was last found.
+        Err(error) if v2 && forget_service(&request) => {
+            let (client, server) = connect(&request, &cancel, v2).map_err(|_| error)?;
+            let session = client.session(&request)?;
+            (client, server, session)
+        }
+        Err(error) => return Err(error),
+    };
     request.provider_id = Some(session.clone());
     emit(vec![Event::SessionId(session.clone())])?;
     let mut state = events::State::new(request.clone(), session.clone(), compact);
     let (send, receive) = mpsc::channel();
-    let stop = StreamStop {
-        stopped: Arc::new(AtomicBool::new(false)),
-        socket: Arc::new(Mutex::new(None)),
-    };
-    client.events(send.clone(), stop.stopped.clone(), stop.socket.clone());
+    let stop = StreamStop(Arc::new(AtomicBool::new(false)));
+    client.events(send.clone(), stop.0.clone());
     let started = Instant::now();
     let mut connected = false;
     let mut steering = false;
@@ -580,11 +667,15 @@ pub(super) fn rewind(
     forget_session(session, &request.settings.account.id, &request.cwd);
     let v2 = generation(request, &cancel)?;
     let (client, server) = connect(request, &cancel, v2)?;
-    let messages = client.request(
-        "GET",
-        &client.path(&format!("/session/{}/message", client::encode(session))),
-        None,
-    )?;
+    let messages = client
+        .request(
+            "GET",
+            &client.path(&format!("/session/{}/message", client::encode(session))),
+            None,
+        )
+        .inspect_err(|_| {
+            forget_service(request);
+        })?;
     let mut candidates: Vec<_> = messages
         .as_array()
         .into_iter()
@@ -615,4 +706,87 @@ pub(super) fn rewind(
     // A reverted history must never be resumed by the old warm generation.
     drop(server);
     Ok(session.into())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// An `opencode` that logs each call and answers like a v2 install.
+    fn fake_opencode(dir: &Path) -> Request {
+        let binary = dir.join("opencode");
+        std::fs::write(
+            &binary,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> {}/calls\ncase \"$1 $2\" in\n\"--version \") echo 2.0.15;;\n\"service status\") echo http://127.0.0.1:4096;;\n\"service get\") echo secret;;\nesac\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Request {
+            owner: None,
+            kind: Kind::OpenCode,
+            binary,
+            cwd: dir.into(),
+            prompt: String::new(),
+            provider_id: None,
+            model: None,
+            settings: Default::default(),
+        }
+    }
+    fn calls(dir: &Path) -> usize {
+        std::fs::read_to_string(dir.join("calls")).map_or(0, |calls| calls.lines().count())
+    }
+
+    #[test]
+    fn a_server_that_loses_its_port_is_started_again_on_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut request = fake_opencode(dir.path());
+        std::fs::write(
+            &request.binary,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> {0}/serves\nif [ \"$(wc -l < {0}/serves)\" -lt 2 ]; then echo 'address in use' >&2; exit 1; fi\necho 'opencode server listening on http://127.0.0.1:4096'\nsleep 30\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        request.provider_id = None;
+        let (client, server) = connect(&request, &AtomicBool::new(false), false).unwrap();
+        assert_eq!(client.url, "http://127.0.0.1:4096");
+        assert!(server.is_some());
+        let serves = std::fs::read_to_string(dir.path().join("serves")).unwrap();
+        let ports: Vec<_> = serves.lines().map(|line| line.rsplit('=').next()).collect();
+        assert_eq!(ports.len(), 2);
+        assert_ne!(ports[0], ports[1]);
+    }
+
+    #[test]
+    fn the_version_is_read_once_per_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let request = fake_opencode(dir.path());
+        let cancel = AtomicBool::new(false);
+        for _ in 0..3 {
+            assert!(generation(&request, &cancel).unwrap());
+        }
+        assert_eq!(calls(dir.path()), 1);
+    }
+
+    #[test]
+    fn the_service_is_looked_up_once_until_a_request_to_it_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let request = fake_opencode(dir.path());
+        let cancel = AtomicBool::new(false);
+        for _ in 0..3 {
+            let (client, server) = connect(&request, &cancel, true).unwrap();
+            assert_eq!(client.url, "http://127.0.0.1:4096");
+            assert_eq!(client.password.as_deref(), Some("secret"));
+            assert!(server.is_none());
+        }
+        assert_eq!(calls(dir.path()), 2);
+        assert!(forget_service(&request));
+        connect(&request, &cancel, true).unwrap();
+        assert_eq!(calls(dir.path()), 4);
+    }
 }
