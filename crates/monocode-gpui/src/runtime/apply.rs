@@ -336,6 +336,7 @@ fn carries_only_transcript(update: &Update) -> bool {
         handoff,
         status: _,
         end,
+        truncate: _,
     } = update;
     worktree_cwd.is_none()
         && commands.is_none()
