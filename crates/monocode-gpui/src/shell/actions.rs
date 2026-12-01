@@ -46,6 +46,7 @@ impl Shell {
         self.workspace
             .last_actions
             .insert(project.clone(), action.id.clone());
+        self.action_terminals.retain(|_, t| t.upgrade().is_some());
         self.ensure_terminals(&project, cx);
         let key = (project.clone(), action.id.clone());
         let live = self.terminals.get(&project).cloned().unwrap_or_default();
@@ -559,6 +560,43 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
+    #[gpui::test]
+    fn a_closed_action_terminal_leaves_no_entry_behind(cx: &mut gpui::TestAppContext) {
+        let (window, _, _) = crate::shell::tests::window(cx);
+        let action = |id: &str| crate::workspace::ProjectAction {
+            id: id.into(),
+            name: id.into(),
+            command: "true".into(),
+            icon: "play".into(),
+        };
+        window
+            .update(cx, |shell, window, cx| {
+                let project = shell.workspace.project.clone();
+                shell
+                    .workspace
+                    .actions
+                    .insert(project, vec![action("build"), action("test")]);
+                shell.run_action("build", window, cx);
+                assert_eq!(shell.action_terminals.len(), 1);
+                let terminal = shell.terminals[&shell.workspace.project][0].clone();
+                terminal.update(cx, |t, _| t.foreground = None);
+                shell.close_terminal(0, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, window, cx| {
+                shell.run_action("test", window, cx);
+                let keys: Vec<_> = shell
+                    .action_terminals
+                    .keys()
+                    .map(|k| k.1.as_str())
+                    .collect();
+                assert_eq!(keys, ["test"]);
+            })
+            .unwrap();
+    }
+
     #[gpui::test]
     fn saved_actions_run_in_one_reused_terminal(cx: &mut gpui::TestAppContext) {
         let (window, _, _) = crate::shell::tests::window(cx);
