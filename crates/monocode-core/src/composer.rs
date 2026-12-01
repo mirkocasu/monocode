@@ -87,11 +87,7 @@ pub fn token_at(text: &str, cursor: usize) -> Option<Token> {
     {
         return None;
     }
-    if text[..start]
-        .lines()
-        .last()
-        .is_some_and(|line| line.trim_start().starts_with('>'))
-    {
+    if !live_text(text)[start..].starts_with(['/', '@']) {
         return None;
     }
     let end = text[cursor..]
@@ -239,13 +235,36 @@ fn scaled_bgra(image: image::DynamicImage, scale: f64) -> image::RgbaImage {
 }
 /// Resolve only exact, boundary-delimited known skill invocations. The original
 /// draft remains the visible user message; these instructions travel on the wire.
-pub fn prepare_prompt(text: &str, cwd: &str, attachments: &[PathBuf]) -> Result<String, String> {
+/// Skills the user disabled are never expanded.
+pub fn prepare_prompt(
+    text: &str,
+    cwd: &str,
+    attachments: &[PathBuf],
+    disabled_skills: &[String],
+) -> Result<String, String> {
+    expand_prompt(
+        text,
+        cwd,
+        attachments,
+        disabled_skills,
+        crate::skills::list_skills,
+    )
+}
+fn expand_prompt(
+    text: &str,
+    cwd: &str,
+    attachments: &[PathBuf],
+    disabled_skills: &[String],
+    discover: impl FnOnce(String, Option<Vec<String>>) -> Result<Vec<DiscoveredSkill>, String>,
+) -> Result<String, String> {
     validate_attachments(attachments)?;
+    let live = live_text(text);
     let mut blocks = Vec::new();
     let mut context_bytes = 0;
-    if text.split_whitespace().any(|word| word.starts_with('/')) {
-        for skill in crate::skills::list_skills(cwd.to_owned(), None)? {
-            if invoked(text, &skill) {
+    let invoked = invoked_skills(&live);
+    if !invoked.is_empty() {
+        for skill in discover(cwd.to_owned(), Some(disabled_skills.to_vec()))? {
+            if invoked.contains(skill.name.as_str()) {
                 let body = read_text(Path::new(&skill.path), 256 * 1024)?;
                 context_bytes += body.len();
                 if context_bytes > 512 * 1024 {
@@ -259,8 +278,7 @@ pub fn prepare_prompt(text: &str, cwd: &str, attachments: &[PathBuf]) -> Result<
         }
     }
     // Mentions use full project-relative paths, including quoted paths with spaces.
-    let mentions = mentions(text);
-    for relative in mentions {
+    for relative in mentions(&live) {
         let path = Path::new(cwd).join(&relative);
         if let (Ok(root), Ok(path)) = (Path::new(cwd).canonicalize(), path.canonicalize()) {
             if path.starts_with(&root) && path.is_file() {
@@ -297,16 +315,107 @@ pub fn prepare_prompt(text: &str, cwd: &str, attachments: &[PathBuf]) -> Result<
         Ok(format!("{}\n\n---\n\n{text}", blocks.join("\n\n")))
     }
 }
-fn invoked(text: &str, skill: &DiscoveredSkill) -> bool {
-    text.lines()
-        .filter(|line| !line.trim_start().starts_with('>'))
-        .any(|line| {
-            line.split_whitespace().any(|word| {
-                word.strip_prefix('/').is_some_and(|name| {
-                    name.trim_end_matches([',', '.', ';', '!', '?']) == skill.name
-                })
-            })
+/// The skill names `/name` words of `live` text invoke. Words that cannot be a
+/// skill name, such as absolute paths, need no skill discovery.
+fn invoked_skills(live: &str) -> std::collections::HashSet<&str> {
+    live.split_whitespace()
+        .filter_map(|word| word.strip_prefix('/'))
+        .map(|name| name.trim_end_matches([',', '.', ';', '!', '?']))
+        .filter(|name| {
+            let (namespace, skill) = name.split_once(':').unwrap_or(("", name));
+            (namespace.is_empty() || crate::skills::is_valid_skill_name(namespace))
+                && crate::skills::is_valid_skill_name(skill)
         })
+        .collect()
+}
+/// What the composer treats as the user's own words. Quoted lines, fenced code
+/// blocks and inline code spans are inert: their skill and mention tokens are
+/// never expanded. Inert text is blanked with spaces byte for byte, so offsets
+/// into the result are offsets into `text`.
+pub fn live_text(text: &str) -> String {
+    let mut live = String::with_capacity(text.len());
+    let mut fence: Option<(u8, usize)> = None;
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_start();
+        let marker = fence_marker(body);
+        let inert = if let Some((mark, open)) = fence {
+            if marker.is_some_and(|(m, count)| {
+                m == mark && count >= open && body[count..].trim().is_empty()
+            }) {
+                fence = None;
+            }
+            true
+        } else if marker.is_some() {
+            fence = marker;
+            true
+        } else {
+            body.starts_with('>')
+        };
+        if inert {
+            blank(line, &mut live);
+        } else {
+            live_line(line, &mut live);
+        }
+    }
+    live
+}
+/// An opening or closing code fence: three or more backticks or tildes.
+fn fence_marker(line: &str) -> Option<(u8, usize)> {
+    let mark = *line
+        .as_bytes()
+        .first()
+        .filter(|b| matches!(b, b'`' | b'~'))?;
+    let count = line.bytes().take_while(|b| *b == mark).count();
+    // A backtick fence's info string has no backticks; otherwise it's inline code.
+    (count >= 3 && (mark == b'~' || !line[count..].contains('`'))).then_some((mark, count))
+}
+fn blank(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        if matches!(ch, '\n' | '\r') {
+            out.push(ch);
+        } else {
+            out.extend(std::iter::repeat_n(' ', ch.len_utf8()));
+        }
+    }
+}
+/// A line with its inline code spans blanked: a run of backticks up to the
+/// next run of the same length. An unmatched run stays text.
+fn live_line(line: &str, out: &mut String) {
+    let bytes = line.as_bytes();
+    let run = |at: usize| bytes[at..].iter().take_while(|b| **b == b'`').count();
+    let mut copied = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != b'`' {
+            at += 1;
+            continue;
+        }
+        let open = run(at);
+        let mut close = at + open;
+        let end = loop {
+            match bytes[close..].iter().position(|b| *b == b'`') {
+                Some(found) => {
+                    let start = close + found;
+                    let length = run(start);
+                    if length == open {
+                        break Some(start + length);
+                    }
+                    close = start + length;
+                }
+                None => break None,
+            }
+        };
+        match end {
+            Some(end) => {
+                out.push_str(&line[copied..at]);
+                blank(&line[at..end], out);
+                copied = end;
+                at = end;
+            }
+            None => at += open,
+        }
+    }
+    out.push_str(&line[copied..]);
 }
 fn read_text(path: &Path, max: usize) -> Result<String, String> {
     let mut data = Vec::new();
@@ -320,6 +429,16 @@ fn read_text(path: &Path, max: usize) -> Result<String, String> {
         ));
     }
     String::from_utf8(data).map_err(|e| e.to_string())
+}
+/// Opens the transport context that names the MCP servers a message selected.
+/// Queued messages recognise it to keep that context through edits.
+pub const MCP_CONTEXT: &str = "MCP context:";
+pub fn with_mcp_context(servers: &[String], text: &str) -> String {
+    format!(
+        "{MCP_CONTEXT} Use the configured server{} {} when relevant to this request.\n\n{text}",
+        if servers.len() == 1 { "" } else { "s" },
+        servers.join(", ")
+    )
 }
 pub fn mention_text(relative: &str) -> String {
     if relative.chars().any(char::is_whitespace) {
@@ -338,25 +457,15 @@ pub fn highlight_ranges(
             .expect("composer token pattern")
     });
     pattern
-        .captures_iter(text)
+        .captures_iter(&live_text(text))
         .filter_map(|capture| {
             let token = capture.get(1)?;
-            if !known.contains(token.as_str()) {
-                return None;
-            }
-            let line_start = text[..token.start()].rfind('\n').map_or(0, |i| i + 1);
-            (!text[line_start..token.start()]
-                .trim_start()
-                .starts_with('>'))
-            .then(|| token.range())
+            known.contains(token.as_str()).then(|| token.range())
         })
         .collect()
 }
-fn mentions(text: &str) -> Vec<String> {
-    text.lines()
-        .filter(|line| !line.trim_start().starts_with('>'))
-        .flat_map(mentions_in_line)
-        .collect()
+fn mentions(live: &str) -> Vec<String> {
+    live.lines().flat_map(mentions_in_line).collect()
 }
 fn mentions_in_line(text: &str) -> Vec<String> {
     let mut result = Vec::new();
@@ -417,32 +526,127 @@ mod tests {
         assert_eq!(consume_command(" /PLAN fix this", "plan"), Some("fix this"));
         assert_eq!(consume_command("/plan-extra", "plan"), None);
         assert_eq!(
-            mentions("Use @\"src/my file.rs\" and @src/lib.rs"),
+            mentions(&live_text("Use @\"src/my file.rs\" and @src/lib.rs")),
             vec!["src/my file.rs", "src/lib.rs"]
         );
         assert_eq!(
-            mentions("> @quoted.rs\n  > @also-quoted.rs\nUse @actual.rs"),
+            mentions(&live_text(
+                "> @quoted.rs\n  > @also-quoted.rs\nUse @actual.rs"
+            )),
             vec!["actual.rs"]
         );
         assert!(score("cpr", "src/composer.rs").is_some());
         assert!(score("xyz", "src/composer.rs").is_none());
     }
+    fn skill(root: &Path, name: &str, body: &str) -> DiscoveredSkill {
+        let path = root.join(format!(".agents/skills/{name}/SKILL.md"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body).unwrap();
+        DiscoveredSkill {
+            name: name.into(),
+            description: String::new(),
+            path: path.to_string_lossy().into_owned(),
+            scope: "project".into(),
+            source: "agents".into(),
+        }
+    }
     #[test]
     fn skills_and_text_attachments_reach_the_prompt() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        std::fs::create_dir_all(root.join(".agents/skills/native-test-skill")).unwrap();
-        std::fs::write(
-            root.join(".agents/skills/native-test-skill/SKILL.md"),
-            "---\nname: native-test-skill\n---\nInspect before edits.",
-        )
-        .unwrap();
+        let found = skill(root, "native-test-skill", "Inspect before edits.");
         let file = root.join("context.txt");
         std::fs::write(&file, "useful context").unwrap();
-        let prompt =
-            prepare_prompt("/native-test-skill do it", root.to_str().unwrap(), &[file]).unwrap();
+        let prompt = expand_prompt(
+            "/native-test-skill do it",
+            root.to_str().unwrap(),
+            &[file],
+            &[],
+            |_, _| Ok(vec![found]),
+        )
+        .unwrap();
         assert!(prompt.contains("Inspect before edits."));
         assert!(prompt.contains("useful context"));
         assert!(prompt.ends_with("/native-test-skill do it"));
+    }
+    #[test]
+    fn disabled_skills_are_not_expanded() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let disabled = skill(project.path(), "review", "Disabled project review.");
+        skill(home.path(), "review", "Personal review.");
+        // list_skills reads the real home folder; this discovery reads a
+        // temporary one with the disabled list the prompt hands it.
+        let prompt = expand_prompt(
+            "/review this",
+            project.path().to_str().unwrap(),
+            &[],
+            std::slice::from_ref(&disabled.path),
+            |cwd, disabled| {
+                Ok(crate::skills::list_skills_from(
+                    Path::new(&cwd),
+                    Some(home.path()),
+                    None,
+                    disabled.as_deref(),
+                ))
+            },
+        )
+        .unwrap();
+        assert!(prompt.contains("Personal review."), "{prompt}");
+        assert!(!prompt.contains("Disabled project review."), "{prompt}");
+    }
+    #[test]
+    fn words_that_cannot_name_a_skill_skip_skill_discovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().to_str().unwrap();
+        let discovers = |text: &str| {
+            let mut discovered = false;
+            expand_prompt(text, cwd, &[], &[], |_, _| {
+                discovered = true;
+                Ok(Vec::new())
+            })
+            .unwrap();
+            discovered
+        };
+        assert!(!discovers("read /Users/me/notes.txt and /tmp/a.log"));
+        assert!(!discovers(
+            "```\n/deploy now\n```\n> /review\nrun `/deploy`"
+        ));
+        assert!(discovers("run /deploy, please"));
+        assert!(discovers("/plugin:review"));
+    }
+    #[test]
+    fn fenced_and_inline_code_never_expand_skills_or_mentions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let deploy = skill(root, "deploy", "Deploy instructions.");
+        std::fs::write(root.join("secret.txt"), "x").unwrap();
+        let text = "Explain this:\n```sh\n/deploy @secret.txt\n```\n~~~\n/deploy\n~~~\nand `run /deploy @secret.txt` ``a ` /deploy``";
+        let prompt = expand_prompt(text, root.to_str().unwrap(), &[], &[], |_, _| {
+            Ok(vec![deploy.clone()])
+        })
+        .unwrap();
+        assert_eq!(prompt, text);
+        let prompt = expand_prompt(
+            "```\nunclosed\n```\n/deploy @secret.txt",
+            root.to_str().unwrap(),
+            &[],
+            &[],
+            |_, _| Ok(vec![deploy]),
+        )
+        .unwrap();
+        assert!(prompt.contains("Deploy instructions."));
+        assert!(prompt.contains("Referenced project file"));
+    }
+    #[test]
+    fn live_text_keeps_offsets_and_blanks_only_inert_text() {
+        let text = "café `/x` /y\n> @q 🙂\n```\n/z\n```\n/w";
+        let live = live_text(text);
+        assert_eq!(live.len(), text.len());
+        assert_eq!(live, "café      /y\n         \n   \n  \n   \n/w");
+        assert!(token_at("```\n/rev", 8).is_none());
+        assert!(token_at("`/rev` /rev", 11).is_some());
+        let known = ["/y".to_owned(), "/x".to_owned()].into();
+        assert_eq!(highlight_ranges(text, &known), vec![11..13]);
     }
 }

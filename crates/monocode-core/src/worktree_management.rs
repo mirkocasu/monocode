@@ -1,22 +1,8 @@
 //! Settings worktree guards; removal keeps the branch and commits.
 use std::path::{Path, PathBuf};
-pub fn default_root(main: &Path) -> PathBuf {
-    main.with_file_name(format!(
-        "{}-worktrees",
-        main.file_name().unwrap_or_default().to_string_lossy()
-    ))
-}
-pub fn status_blocking(cwd: &Path, tree: &crate::git::Worktree) -> (bool, Option<bool>, usize) {
-    let locked = crate::git::git(cwd, &["worktree", "list", "--porcelain", "-z"])
-        .ok()
-        .is_some_and(|s| {
-            s.split("\0\0").any(|block| {
-                block.starts_with(&format!("worktree {}\0", tree.path))
-                    && block
-                        .split('\0')
-                        .any(|v| v == "locked" || v.starts_with("locked "))
-            })
-        });
+/// Whether a worktree has uncommitted changes, and how many of its commits
+/// no remote has.
+pub fn status_blocking(tree: &crate::git::Worktree) -> (Option<bool>, usize) {
     let dirty = crate::git::git(
         Path::new(&tree.path),
         &["status", "--porcelain", "--untracked-files=normal"],
@@ -30,7 +16,7 @@ pub fn status_blocking(cwd: &Path, tree: &crate::git::Worktree) -> (bool, Option
     .ok()
     .and_then(|s| s.trim().parse().ok())
     .unwrap_or(0);
-    (locked, dirty, unpushed)
+    (dirty, unpushed)
 }
 pub fn check_blocking(cwd: &Path, path: &Path) -> Result<crate::git::Worktree, String> {
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
@@ -51,7 +37,7 @@ pub fn check_blocking(cwd: &Path, path: &Path) -> Result<crate::git::Worktree, S
     if tree.branch.is_none() {
         return Err("Create a branch for this detached worktree before deleting it.".into());
     }
-    if status_blocking(cwd, &tree).0 {
+    if tree.locked {
         return Err("This worktree is locked. Unlock it in Git before deleting it.".into());
     }
     Ok(tree)
@@ -86,11 +72,19 @@ mod tests {
             .unwrap();
         let path = Path::new(&tree.path);
         std::fs::write(path.join("untracked"), "discard in disposable test").unwrap();
-        assert_eq!(status_blocking(dir.path(), &tree).1, Some(true));
+        assert_eq!(status_blocking(&tree).0, Some(true));
         crate::git::git(dir.path(), &["worktree", "lock", "--", &tree.path]).unwrap();
+        let spawned = crate::util::run::spawned();
+        crate::git::snapshot(dir.path()).unwrap();
+        let listing = crate::util::run::spawned() - spawned;
         assert!(check_blocking(dir.path(), path)
             .unwrap_err()
             .contains("locked"));
+        assert_eq!(
+            crate::util::run::spawned() - spawned - listing,
+            listing,
+            "the lock comes from the listing the check already reads"
+        );
         crate::git::git(dir.path(), &["worktree", "unlock", "--", &tree.path]).unwrap();
         remove_blocking(dir.path(), path).unwrap();
         assert!(!path.exists());
@@ -99,7 +93,7 @@ mod tests {
             &["show-ref", "--verify", "refs/heads/settings-parity"]
         )
         .is_ok());
-        let _ = std::fs::remove_dir(default_root(dir.path()));
+        let _ = std::fs::remove_dir(crate::git::worktrees_root(dir.path()));
     }
     #[test]
     fn detached_commits_cannot_be_orphaned() {

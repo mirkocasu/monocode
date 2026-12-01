@@ -20,6 +20,8 @@ pub struct Worktree {
     #[serde(alias = "isMain")]
     pub main: bool,
     pub missing: bool,
+    #[serde(default)]
+    pub locked: bool,
 }
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
@@ -286,9 +288,18 @@ pub fn worktrees(cwd: &Path) -> Result<Vec<Worktree>, String> {
             tree.branch = Some(branch.into());
         } else if let Some(head) = field.strip_prefix("HEAD ") {
             tree.head = head.into();
+        } else if field == "locked" || field.starts_with("locked ") {
+            tree.locked = true;
         }
     }
     Ok(trees)
+}
+/// Where new worktrees of the main working copy `main` go: a sibling folder.
+pub fn worktrees_root(main: &Path) -> PathBuf {
+    main.with_file_name(format!(
+        "{}-worktrees",
+        main.file_name().unwrap_or_default().to_string_lossy()
+    ))
 }
 fn valid_branch(cwd: &Path, name: &str) -> Result<(), String> {
     if name.is_empty() || name.starts_with(['-', '@']) {
@@ -337,10 +348,7 @@ pub fn create_worktree(cwd: &Path, base: &str, session: i64) -> Result<PathBuf, 
     let trees = worktrees(cwd)?;
     let main = trees.first().ok_or("No working copies found")?;
     let main = Path::new(&main.path);
-    let parent = main.with_file_name(format!(
-        "{}-worktrees",
-        main.file_name().unwrap_or_default().to_string_lossy()
-    ));
+    let parent = worktrees_root(main);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -395,10 +403,7 @@ pub fn create_project_worktree(
         return Err("This branch already has a working copy. Select it from the picker.".into());
     }
     let main = Path::new(&trees.first().ok_or("No working copies found")?.path);
-    let parent = main.with_file_name(format!(
-        "{}-worktrees",
-        main.file_name().unwrap_or_default().to_string_lossy()
-    ));
+    let parent = worktrees_root(main);
     let slug: String = branch
         .chars()
         .map(|c| {

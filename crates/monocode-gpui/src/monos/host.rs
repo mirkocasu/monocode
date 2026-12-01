@@ -370,6 +370,7 @@ impl Monos {
                             monocode_core::catalog::models_for_blocking(kind, &settings.account)?
                         } else {
                             monocode_core::catalog::cached_models_for(kind, &settings.account)
+                                .map(|models| models.to_vec())
                                 .unwrap_or_default()
                         };
                         let mut settings = app::launch_settings(
@@ -863,7 +864,7 @@ if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=ena
                             .unwrap_or_else(|_| "Session was removed".into());
                         format!(
                             "Session {id}: {title}\n{}",
-                            monocode_core::response::limit(&rows, 12000)
+                            monocode_core::util::text::limit(&rows, 12000)
                         )
                     })
                     .collect::<Vec<_>>()

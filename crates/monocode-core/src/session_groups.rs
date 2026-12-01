@@ -301,50 +301,22 @@ pub struct WorkItem {
 
 /// parseGithubWorkItemUrl: the first github.com issue or pull request URL.
 pub fn parse_github_work_item(text: &str) -> Option<WorkItem> {
-    let name = |s: &str| {
-        !s.is_empty()
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-    };
     let lower = text.to_ascii_lowercase();
-    for (start, _) in lower.match_indices("github.com/") {
-        let scheme = &lower[..start];
-        if !(scheme.ends_with("https://") || scheme.ends_with("http://")) {
-            continue;
-        }
-        let mut parts = text[start + "github.com/".len()..].splitn(4, '/');
-        let (Some(owner), Some(repo), Some(kind), Some(rest)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        let kind = match kind.to_ascii_lowercase().as_str() {
-            "pull" => "pr",
-            "issues" => "issue",
-            _ => continue,
-        };
-        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        // `\b` after the number: it must not run on into a word.
-        let after = rest[digits.len()..].chars().next();
-        if !name(owner) || !name(repo) || after.is_some_and(|c| c.is_alphanumeric() || c == '_') {
-            continue;
-        }
-        let Some(number) = digits.parse::<u64>().ok().filter(|&n| n > 0) else {
-            continue;
-        };
-        let repo = format!("{owner}/{repo}");
-        let url = format!(
-            "https://github.com/{repo}/{}/{number}",
-            if kind == "pr" { "pull" } else { "issues" }
-        );
-        return Some(WorkItem {
-            kind: kind.into(),
-            repo,
-            number,
-            url,
-        });
-    }
-    None
+    lower
+        .match_indices("github.com/")
+        .find_map(|(start, host)| {
+            let scheme = &lower[..start];
+            if !(scheme.ends_with("https://") || scheme.ends_with("http://")) {
+                return None;
+            }
+            let link = crate::user_links::github_work_item_path(&text[start + host.len()..])?;
+            Some(WorkItem {
+                kind: link.kind.into(),
+                url: github_url(&link.repo, link.kind, link.number),
+                repo: link.repo,
+                number: link.number,
+            })
+        })
 }
 
 fn github_url(repo: &str, kind: &str, number: u64) -> String {
@@ -354,12 +326,7 @@ fn github_url(repo: &str, kind: &str, number: u64) -> String {
 
 fn valid_repo(repo: &str) -> bool {
     repo.split_once('/').is_some_and(|(owner, name)| {
-        [owner, name].iter().all(|part| {
-            !part.is_empty()
-                && part
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-        })
+        crate::user_links::is_github_name(owner) && crate::user_links::is_github_name(name)
     })
 }
 
@@ -566,6 +533,29 @@ mod tests {
         ] {
             assert_eq!(parse_github_work_item(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_github_url_links_the_same_work_item_everywhere() {
+        for url in [
+            "https://github.com/acme/app/pull/12",
+            "https://github.com/acme/app/pull/12/files",
+            "https://github.com/acme/app/issues/7#issuecomment-1",
+            "https://github.com/acme/app/pull/012",
+            "https://github.com/acme/app/pull/9007199254740993",
+            "https://github.com/a%41/app/pull/3",
+            "https://github.com/acme/app/pull/12-fix",
+        ] {
+            let sidebar = parse_github_work_item(url).map(|item| (item.repo, item.number));
+            let preview = crate::user_links::parse_user_message_link(url)
+                .and_then(|found| found.link.github_work_item)
+                .map(|item| (item.repo, item.number));
+            assert_eq!(sidebar, preview, "{url}");
+        }
+        assert_eq!(
+            parse_github_work_item("https://github.com/acme/app/pull/012"),
+            None
+        );
     }
 
     #[test]

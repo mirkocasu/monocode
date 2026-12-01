@@ -134,7 +134,7 @@ impl Conversation {
                 (!self.is_remote())
                     .then(|| catalog::cached_models_for(provider, &profile))
                     .flatten()
-                    .map(Ok)
+                    .map(|models| Ok(models.to_vec()))
             });
             let options = cached
                 .map(|result| self.response_model_items(turn, kind, provider, result, cx))

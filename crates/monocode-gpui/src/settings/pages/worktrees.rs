@@ -85,7 +85,7 @@ impl SettingsView {
                         } else {
                             "Status unavailable"
                         };
-                        let blocked = tree.locked || t.branch.is_none();
+                        let blocked = t.locked || t.branch.is_none();
                         div()
                             .p_4()
                             .flex()
@@ -156,7 +156,7 @@ impl SettingsView {
                                                 } else {
                                                     String::new()
                                                 },
-                                                if tree.locked { " · Locked" } else { "" }
+                                                if t.locked { " · Locked" } else { "" }
                                             )),
                                     ),
                             )

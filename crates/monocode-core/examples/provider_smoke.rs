@@ -6,7 +6,7 @@ fn main() -> Result<(), String> {
     let kind = Kind::parse(&name).ok_or_else(|| format!("Unknown provider: {name}"))?;
     let binary = provider::resolve(kind).ok_or("CLI not installed")?;
     if std::env::args().nth(2).as_deref() == Some("--models") {
-        for model in monocode_core::catalog::models_blocking(kind)? {
+        for model in monocode_core::catalog::models_for_blocking(kind, &Default::default())? {
             println!(
                 "{} | {} | {:?} | fast={}",
                 model.id, model.name, model.efforts, model.fast
@@ -154,7 +154,7 @@ fn approval(kind: Kind, binary: std::path::PathBuf) -> Result<(), String> {
     let (tx, rx) = std::sync::mpsc::channel();
     let mut asked = 0;
     let mut completed = false;
-    let models = monocode_core::catalog::models_blocking(kind)?;
+    let models = monocode_core::catalog::models_for_blocking(kind, &Default::default())?;
     let model = std::env::var(format!("MONOCODE_{}_MODEL", kind.id().to_uppercase()))
         .ok()
         .or_else(|| {

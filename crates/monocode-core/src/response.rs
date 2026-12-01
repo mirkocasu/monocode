@@ -1,6 +1,9 @@
 //! Response actions use the same prose and recap rules as transcriptActivity.ts,
 //! secondOpinion.ts and handoff.ts. Tool chrome and private reasoning aren't copied.
-use crate::transcript::{tool_calls, Role, Row};
+use crate::{
+    transcript::{tool_calls, Role, Row},
+    util::text::limit,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,32 +28,6 @@ pub struct Note {
     pub tags: Vec<String>,
     pub source_session: i64,
     pub source_cwd: String,
-}
-pub fn local_clock(epoch_ms: u64) -> String {
-    #[cfg(unix)]
-    {
-        let time = (epoch_ms / 1000) as libc::time_t;
-        let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
-        // localtime_r writes the caller-owned buffer and doesn't share tm storage.
-        if !unsafe { libc::localtime_r(&time, local.as_mut_ptr()) }.is_null() {
-            let local = unsafe { local.assume_init() };
-            return format!("{:02}:{:02}", local.tm_hour, local.tm_min);
-        }
-    }
-    let minutes = epoch_ms / 60_000;
-    format!("{:02}:{:02}", (minutes / 60) % 24, minutes % 60)
-}
-pub fn limit(text: &str, count: usize) -> String {
-    if text.chars().count() <= count {
-        text.into()
-    } else {
-        format!(
-            "{}\n\n[truncated]",
-            text.chars()
-                .take(count.saturating_sub(13))
-                .collect::<String>()
-        )
-    }
 }
 pub fn prose(rows: &[Row]) -> String {
     let mut messages: Vec<String> = Vec::new();

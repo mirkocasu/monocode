@@ -34,7 +34,6 @@ pub fn configure_child(command: &mut Command) {
         use std::os::windows::process::CommandExt;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let _ = command;
 }
 
 #[cfg(windows)]

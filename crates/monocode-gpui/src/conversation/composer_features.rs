@@ -445,7 +445,7 @@ impl Conversation {
         let text = monocode_core::response::prose(&rows[start..]);
         (
             self.status == "Ready",
-            monocode_core::response::limit(&format!("{}\n{}", self.status, text), 12_000),
+            monocode_core::util::text::limit(&format!("{}\n{}", self.status, text), 12_000),
         )
     }
     pub(crate) fn ready_for_external(&self, cx: &gpui::App) -> bool {
@@ -549,7 +549,7 @@ impl Conversation {
                 .child(
                     div()
                         .text_color(content(0.6))
-                        .child(monocode_core::response::limit(&plan.summary, 600)),
+                        .child(monocode_core::util::text::limit(&plan.summary, 600)),
                 )
                 .child(
                     div()

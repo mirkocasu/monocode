@@ -1207,9 +1207,11 @@ impl Conversation {
                 settings.prepared_prompt = Some(prepared);
             }
         }
-        settings.disable_claude_hooks = cx
-            .try_global::<crate::settings::Preferences>()
-            .is_some_and(|p| !p.claude_hooks);
+        let preferences = cx.try_global::<crate::settings::Preferences>();
+        settings.disable_claude_hooks = preferences.is_some_and(|p| !p.claude_hooks);
+        settings.disabled_skill_paths = preferences
+            .map(|p| p.disabled_skill_paths.clone())
+            .unwrap_or_default();
         settings.model = self.model.clone();
         settings.environment.extend(self.app_environment.clone());
         if settings.remote_action.as_ref().is_none_or(|action| {

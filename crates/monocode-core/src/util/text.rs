@@ -40,6 +40,21 @@ pub fn truncate(text: &str, max_chars: usize) -> String {
     cut
 }
 
+/// `text` cut to at most `count` characters, ending in a "[truncated]" line
+/// when cut.
+pub fn limit(text: &str, count: usize) -> String {
+    if text.chars().count() <= count {
+        text.into()
+    } else {
+        format!(
+            "{}\n\n[truncated]",
+            text.chars()
+                .take(count.saturating_sub(13))
+                .collect::<String>()
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

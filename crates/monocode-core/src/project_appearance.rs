@@ -5,7 +5,6 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
 };
-pub type SourceImage = RgbaImage;
 
 pub const COLORS: [u32; 9] = [
     0x8b949c, 0x459cf7, 0xea603e, 0xf4bf25, 0x39c363, 0xe45a9f, 0xb168d4, 0x37beb4, 0xef8c39,
@@ -293,98 +292,26 @@ pub fn background_texture(source: RgbaImage, effect: Effect) -> RgbaImage {
     if matches!(effect, Effect::None | Effect::GradientBlur) {
         source
     } else {
-        effect_pixels(&source, effect, true, false, 1.)
+        effect_pixels(&source, effect, true, false)
     }
 }
 
 /// Backends without the Metal layer compositor bake Haze into the source;
 /// their cover crop and opacity mask still follow the current view immediately.
 pub fn software_background_texture(
-    source: &RgbaImage,
+    source: RgbaImage,
     effect: Effect,
     empty: bool,
     preview: bool,
 ) -> RgbaImage {
     if effect == Effect::GradientBlur {
-        effect_pixels(source, effect, empty, preview, 1.)
+        effect_pixels(&source, effect, empty, preview)
     } else {
-        background_texture(source.clone(), effect)
+        background_texture(source, effect)
     }
 }
 
-/// React processes texture effects at the artwork's resolution, then the view
-/// cover-crops the result and applies its own fade. CSS blur uses view pixels.
-pub fn render_background(
-    source: &RgbaImage,
-    effect: Effect,
-    width: u32,
-    height: u32,
-    empty: bool,
-) -> RgbaImage {
-    render_background_scaled(source, effect, width, height, empty, false, 1.)
-}
-pub fn render_background_scaled(
-    source: &RgbaImage,
-    effect: Effect,
-    width: u32,
-    height: u32,
-    empty: bool,
-    preview: bool,
-    scale: f32,
-) -> RgbaImage {
-    let textured = if matches!(
-        effect,
-        Effect::Dither | Effect::Ascii | Effect::Halftone | Effect::Scanlines
-    ) {
-        effect_pixels(source, effect, empty, preview, scale)
-    } else {
-        source.clone()
-    };
-    let covered = cover_image(&textured, width, height);
-    let mut output = if effect == Effect::GradientBlur {
-        effect_pixels(&covered, effect, empty, preview, scale)
-    } else {
-        covered
-    };
-    let height = output.height();
-    for (_, y, pixel) in output.enumerate_pixels_mut() {
-        pixel[3] = (pixel[3] as f32
-            * background_fade(
-                y as f32 / height as f32,
-                empty,
-                effect == Effect::GradientBlur,
-            ))
-        .round() as u8;
-    }
-    output
-}
-fn cover_image(source: &RgbaImage, width: u32, height: u32) -> RgbaImage {
-    let width = width.clamp(1, 2048);
-    let height = height.clamp(1, 2048);
-    let aspect = width as f64 / height as f64;
-    let crop_width = source
-        .width()
-        .min((source.height() as f64 * aspect).round().max(1.) as u32);
-    let crop_height = source
-        .height()
-        .min((source.width() as f64 / aspect).round().max(1.) as u32);
-    let cropped = imageops::crop_imm(
-        source,
-        (source.width() - crop_width) / 2,
-        (source.height() - crop_height) / 2,
-        crop_width,
-        crop_height,
-    )
-    .to_image();
-    imageops::resize(&cropped, width, height, imageops::FilterType::Triangle)
-}
-fn effect_pixels(
-    source: &RgbaImage,
-    effect: Effect,
-    empty: bool,
-    preview: bool,
-    scale: f32,
-) -> RgbaImage {
+fn effect_pixels(source: &RgbaImage, effect: Effect, empty: bool, preview: bool) -> RgbaImage {
     let (width, height) = source.dimensions();
     let mut output = source.clone();
     let soft = (effect == Effect::GradientBlur).then(|| {
@@ -396,7 +323,7 @@ fn effect_pixels(
                 7.
             } else {
                 5.
-            } * scale,
+            },
         )
     });
     let strong = (effect == Effect::GradientBlur).then(|| {
@@ -408,7 +335,7 @@ fn effect_pixels(
                 18.
             } else {
                 12.
-            } * scale,
+            },
         )
     });
     const BAYER: [[f32; 4]; 4] = [
@@ -529,38 +456,28 @@ mod tests {
         );
     }
     #[test]
-    fn dither_texture_scales_with_the_artwork_in_the_preview() {
-        let source = RgbaImage::from_pixel(128, 64, image::Rgba([130, 180, 210, 255]));
-        let full = render_background(&source, Effect::Dither, 128, 64, true);
-        let preview = render_background(&source, Effect::Dither, 64, 32, true);
-        let reduced = imageops::resize(&full, 64, 32, imageops::FilterType::Triangle);
-        for x in 0..64 {
-            assert_eq!(
-                preview.get_pixel(x, 0).0[..3],
-                reduced.get_pixel(x, 0).0[..3]
-            );
-        }
-    }
-    #[test]
-    fn effects_keep_cover_dimensions_fade_and_change_pixels() {
+    fn software_textures_keep_the_artwork_size_and_own_its_pixels() {
         let source = RgbaImage::from_fn(64, 48, |x, y| {
             image::Rgba([(x * 4) as u8, (y * 5) as u8, 90, 255])
         });
-        let plain = render_background(&source, Effect::None, 41, 33, true);
         for effect in Effect::ALL {
-            let result = render_background(&source, effect, 41, 33, true);
-            assert_eq!(result.dimensions(), (41, 33));
-            assert_eq!(result.get_pixel(0, 0)[3], 255);
-            assert_eq!(result.get_pixel(20, 32)[3], 0);
+            let result = software_background_texture(source.clone(), effect, true, false);
+            assert_eq!(result.dimensions(), (64, 48));
             if effect != Effect::None {
-                assert_ne!(result, plain, "{effect:?}");
+                assert_ne!(result, source, "{effect:?}");
             }
         }
+        let plain = source.clone();
+        let pixels = plain.as_raw().as_ptr();
+        let result = software_background_texture(plain, Effect::None, true, false);
+        assert_eq!(
+            result.as_raw().as_ptr(),
+            pixels,
+            "plain artwork is not copied"
+        );
         let dark = RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 100]));
         assert_eq!(
-            render_background(&dark, Effect::Dither, 4, 4, true)
-                .get_pixel(0, 0)
-                .0,
+            background_texture(dark, Effect::Dither).get_pixel(0, 0).0,
             [0, 0, 0, 100]
         );
     }

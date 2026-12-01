@@ -86,37 +86,22 @@ pub fn list_skills(
     cwd: String,
     disabled_paths: Option<Vec<String>>,
 ) -> Result<Vec<DiscoveredSkill>, String> {
-    let project = expand_home(&cwd);
     let home = home();
-    let mut skills = list_skills_from(&project, home.as_deref(), disabled_paths.as_deref());
-    let disabled = DisabledFilter::new(disabled_paths.as_deref());
     let codex_home = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
-        .or_else(|| home.map(|home| home.join(".codex")));
-    if let Some(codex_home) = codex_home {
-        let mut seen: HashSet<_> = skills.iter().map(|s| s.name.clone()).collect();
-        for root in [codex_home.join("skills"), codex_home.join("skills/.system")] {
-            for skill in scan_root(&root, "user", "codex") {
-                if skills.len() >= MAX_SKILLS {
-                    break;
-                }
-                if !disabled
-                    .as_ref()
-                    .is_some_and(|f| f.is_disabled(&skill.path))
-                    && seen.insert(skill.name.clone())
-                {
-                    skills.push(skill);
-                }
-            }
-        }
-        skills.sort_by(|a, b| a.name.cmp(&b.name));
-    }
-    Ok(skills)
+        .or_else(|| home.as_ref().map(|home| home.join(".codex")));
+    Ok(list_skills_from(
+        &expand_home(&cwd),
+        home.as_deref(),
+        codex_home.as_deref(),
+        disabled_paths.as_deref(),
+    ))
 }
 
 pub(crate) fn list_skills_from(
     project: &Path,
     home: Option<&Path>,
+    codex_home: Option<&Path>,
     disabled_paths: Option<&[String]>,
 ) -> Vec<DiscoveredSkill> {
     let disabled_filter = DisabledFilter::new(disabled_paths);
@@ -193,6 +178,14 @@ pub(crate) fn list_skills_from(
             "devin",
         );
         add_root(project.join(".devin/skills"), "project", "devin");
+    }
+    // CODEX_HOME can move Codex's skills away from ~/.codex; they rank after
+    // every other plain name. Plugin skills are namespaced and never collide.
+    if let Some(codex_home) = codex_home {
+        add_root(codex_home.join("skills"), "user", "codex");
+        add_root(codex_home.join("skills/.system"), "user", "codex");
+    }
+    if let Some(home) = home {
         for (root, scope, namespace) in claude_plugin_skill_roots(home, project) {
             add_namespaced_root(
                 &mut by_name,
@@ -399,10 +392,17 @@ fn path_is_within(path: &Path, root: &Path) -> bool {
     path == root || path.starts_with(root)
 }
 
+#[cfg(test)]
+thread_local! {
+    static SCANNED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn scan_root(root: &Path, scope: &str, source: &str) -> Vec<DiscoveredSkill> {
     let Ok(reader) = std::fs::read_dir(root) else {
         return Vec::new();
     };
+    #[cfg(test)]
+    SCANNED.with(|scanned| scanned.borrow_mut().push(root.to_path_buf()));
     let mut out = Vec::new();
     for ent in reader.flatten() {
         let dir = ent.path();
@@ -605,12 +605,7 @@ pub fn slug_name(raw: &str) -> String {
 
 /// Create the same starter SKILL.md as React. Existing skills are never overwritten.
 pub fn create_blank(cwd: &str, raw: &str, personal: bool) -> Result<PathBuf, String> {
-    let name = slug_name(raw)
-        .chars()
-        .take(64)
-        .collect::<String>()
-        .trim_end_matches('-')
-        .to_owned();
+    let name = slug_name(raw);
     if !is_valid_skill_name(&name) {
         return Err("Use a lowercase name with letters, numbers, and hyphens.".into());
     }
@@ -750,7 +745,7 @@ mod tests {
         body.push_str(&"ж".repeat(1_000));
         write_skill(&home.0.join(".agents/skills"), "big-cyrillic", &body);
 
-        let skills = list_skills_from(&project.0, Some(&home.0), None);
+        let skills = list_skills_from(&project.0, Some(&home.0), None, None);
         let skill = skills.iter().find(|s| s.name == "big-cyrillic").unwrap();
         assert_eq!(skill.description, "Big skill");
     }
@@ -780,7 +775,7 @@ mod tests {
             "---\nname: cursor-only\ndescription: Cursor native\n---\n",
         );
 
-        let skills = list_skills_from(&project.0, Some(&home.0), None);
+        let skills = list_skills_from(&project.0, Some(&home.0), None, None);
         let ship = skills.iter().find(|s| s.name == "ship").unwrap();
         assert_eq!(ship.description, "MonoCode ship");
         assert_eq!(ship.source, "agents");
@@ -813,7 +808,7 @@ mod tests {
             "---\nname: codex-only\ndescription: Codex native\n---\n",
         );
 
-        let skills = list_skills_from(&project.0, Some(&home.0), None);
+        let skills = list_skills_from(&project.0, Some(&home.0), None, None);
         assert_eq!(skills.len(), 1_401);
         assert!(skills.iter().any(|s| s.name == "shared-1399"));
         let codex = skills.iter().find(|s| s.name == "codex-only").unwrap();
@@ -835,7 +830,7 @@ mod tests {
             "---\nname: pi-global\ndescription: Pi user skill\n---\n",
         );
 
-        let skills = list_skills_from(&project.0, Some(&home.0), None);
+        let skills = list_skills_from(&project.0, Some(&home.0), None, None);
         let project_skill = skills.iter().find(|s| s.name == "pi-review").unwrap();
         assert_eq!(project_skill.source, "pi");
         assert_eq!(project_skill.scope, "project");
@@ -859,7 +854,7 @@ mod tests {
             "---\nname: fx-global\ndescription: fx user skill\n---\n",
         );
 
-        let skills = list_skills_from(&project.0, Some(&home.0), None);
+        let skills = list_skills_from(&project.0, Some(&home.0), None, None);
         let project_skill = skills.iter().find(|s| s.name == "fx-review").unwrap();
         assert_eq!(project_skill.source, "fx");
         assert_eq!(project_skill.scope, "project");
@@ -883,7 +878,7 @@ mod tests {
             "---\nname: grok-global\ndescription: grok user skill\n---\n",
         );
 
-        let skills = list_skills_from(&project.0, Some(&home.0), None);
+        let skills = list_skills_from(&project.0, Some(&home.0), None, None);
         let project_skill = skills.iter().find(|s| s.name == "grok-review").unwrap();
         assert_eq!(project_skill.source, "grok");
         assert_eq!(project_skill.scope, "project");
@@ -907,7 +902,7 @@ mod tests {
             "---\nname: hermes-global\ndescription: Hermes user skill\n---\n",
         );
 
-        let skills = list_skills_from(&project.0, Some(&home.0), None);
+        let skills = list_skills_from(&project.0, Some(&home.0), None, None);
         let project_skill = skills.iter().find(|s| s.name == "hermes-review").unwrap();
         assert_eq!(project_skill.source, "hermes");
         assert_eq!(project_skill.scope, "project");
@@ -931,7 +926,7 @@ mod tests {
             "---\nname: devin-global\ndescription: Devin user skill\n---\n",
         );
 
-        let skills = list_skills_from(&project.0, Some(&home.0), None);
+        let skills = list_skills_from(&project.0, Some(&home.0), None, None);
         let project_skill = skills.iter().find(|s| s.name == "devin-review").unwrap();
         assert_eq!(project_skill.source, "devin");
         assert_eq!(project_skill.scope, "project");
@@ -949,7 +944,7 @@ mod tests {
             "agy-review",
             "---\nname: agy-review\ndescription: Antigravity user skill\n---\n",
         );
-        let skills = list_skills_from(&project.0, Some(&home.0), None);
+        let skills = list_skills_from(&project.0, Some(&home.0), None, None);
         let agy = skills.iter().find(|s| s.name == "agy-review").unwrap();
         assert_eq!(agy.source, "antigravity");
         assert_eq!(agy.scope, "user");
@@ -972,7 +967,7 @@ mod tests {
                 &format!("---\nname: shared-name\ndescription: {desc}\n---\n"),
             );
         }
-        let skills = list_skills_from(&project.0, Some(&home.0), None);
+        let skills = list_skills_from(&project.0, Some(&home.0), None, None);
         let skill = skills.iter().find(|s| s.name == "shared-name").unwrap();
         assert_eq!(skill.description, "OMP agent skill");
         assert_eq!(skill.source, "omp");
@@ -1002,7 +997,7 @@ mod tests {
         )
         .unwrap();
 
-        let skills = list_skills_from(&project.0, Some(&home.0), None);
+        let skills = list_skills_from(&project.0, Some(&home.0), None, None);
         let skill = skills
             .iter()
             .find(|skill| skill.name == "workflow-kit:quick-plan")
@@ -1049,14 +1044,14 @@ mod tests {
 
         let nested = project.0.join("src");
         std::fs::create_dir_all(&nested).unwrap();
-        let matching = list_skills_from(&nested, Some(&home.0), None);
+        let matching = list_skills_from(&nested, Some(&home.0), None, None);
         let skill = matching
             .iter()
             .find(|skill| skill.name == "workflow-kit:feature-delivery")
             .unwrap();
         assert_eq!(skill.scope, "project");
 
-        let unrelated = list_skills_from(&other.0, Some(&home.0), None);
+        let unrelated = list_skills_from(&other.0, Some(&home.0), None, None);
         assert!(!unrelated
             .iter()
             .any(|skill| skill.name == "workflow-kit:feature-delivery"));
@@ -1082,7 +1077,7 @@ mod tests {
         .unwrap();
         write_plugin_setting(&home.0, "settings.json", "workflow-kit@community", false);
 
-        let skills = list_skills_from(&project.0, Some(&home.0), None);
+        let skills = list_skills_from(&project.0, Some(&home.0), None, None);
         assert!(!skills
             .iter()
             .any(|skill| skill.name == "workflow-kit:quick-plan"));
@@ -1174,15 +1169,63 @@ mod tests {
         )
         .unwrap();
 
-        let skills = list_skills_from(&project.0, Some(&home.0), None);
+        let skills = list_skills_from(&project.0, Some(&home.0), None, None);
         assert!(!skills.iter().any(|skill| skill.name == "stale-skill"));
+    }
+
+    #[test]
+    fn codex_home_skills_are_scanned_once_and_rank_last() {
+        let project = tmp("proj-codex-home");
+        let home = tmp("home-codex-home");
+        write_skill(
+            &home.0.join(".codex/skills"),
+            "lint",
+            "---\nname: lint\ndescription: Codex lint\n---\n",
+        );
+        write_skill(
+            &home.0.join(".codex/skills/.system"),
+            "setup",
+            "---\nname: setup\ndescription: Codex setup\n---\n",
+        );
+        write_skill(
+            &home.0.join(".claude/skills"),
+            "setup",
+            "---\nname: setup\ndescription: Claude setup\n---\n",
+        );
+        let codex_root = home.0.join(".codex/skills");
+        SCANNED.with(|scanned| scanned.borrow_mut().clear());
+        let skills = list_skills_from(
+            &project.0,
+            Some(&home.0),
+            Some(&home.0.join(".codex")),
+            None,
+        );
+        let scans = SCANNED.with(|scanned| {
+            scanned
+                .borrow()
+                .iter()
+                .filter(|root| **root == codex_root)
+                .count()
+        });
+        assert_eq!(scans, 1);
+        let find = |name: &str| skills.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(find("lint").source, "codex");
+        assert_eq!(find("setup").description, "Claude setup");
+        let moved = tmp("codex-home-moved");
+        write_skill(
+            &moved.0.join("skills/.system"),
+            "bootstrap",
+            "---\nname: bootstrap\ndescription: Moved\n---\n",
+        );
+        let skills = list_skills_from(&project.0, Some(&home.0), Some(&moved.0), None);
+        assert!(skills.iter().any(|s| s.name == "bootstrap"));
     }
 
     #[test]
     fn skips_dirs_without_skill_md() {
         let project = tmp("empty");
         std::fs::create_dir_all(project.0.join(".agents/skills/nope")).unwrap();
-        let skills = list_skills_from(&project.0, None, None);
+        let skills = list_skills_from(&project.0, None, None, None);
         assert!(skills.is_empty());
     }
     #[test]
@@ -1206,7 +1249,7 @@ mod tests {
             crate::util::paths::path_to_js(&home.0.join(".agents/skills/review/SKILL.md"));
 
         // 1. When neither is disabled, project skill wins.
-        let enabled_skills = list_skills_from(&project.0, Some(&home.0), None);
+        let enabled_skills = list_skills_from(&project.0, Some(&home.0), None, None);
         let review = enabled_skills.iter().find(|s| s.name == "review").unwrap();
         assert_eq!(review.description, "Project review");
         assert_eq!(review.path, project_skill_path);
@@ -1216,6 +1259,7 @@ mod tests {
         let fallback_skills = list_skills_from(
             &project.0,
             Some(&home.0),
+            None,
             Some(std::slice::from_ref(&project_skill_path)),
         );
         let review = fallback_skills.iter().find(|s| s.name == "review").unwrap();
@@ -1224,7 +1268,7 @@ mod tests {
         assert_eq!(review.scope, "user");
 
         // 3. When project skill is re-enabled, project skill wins again.
-        let restored_skills = list_skills_from(&project.0, Some(&home.0), Some(&[]));
+        let restored_skills = list_skills_from(&project.0, Some(&home.0), None, Some(&[]));
         let review = restored_skills.iter().find(|s| s.name == "review").unwrap();
         assert_eq!(review.description, "Project review");
         assert_eq!(review.path, project_skill_path);
@@ -1233,6 +1277,7 @@ mod tests {
         let none_skills = list_skills_from(
             &project.0,
             Some(&home.0),
+            None,
             Some(&[project_skill_path.clone(), personal_skill_path.clone()]),
         );
         assert!(none_skills.iter().all(|s| s.name != "review"));
@@ -1241,6 +1286,7 @@ mod tests {
         let winner_skills = list_skills_from(
             &project.0,
             Some(&home.0),
+            None,
             Some(std::slice::from_ref(&personal_skill_path)),
         );
         let review = winner_skills.iter().find(|s| s.name == "review").unwrap();
@@ -1271,7 +1317,7 @@ mod tests {
             .to_string_lossy()
             .replace('/', "\\")
             .to_uppercase();
-        let skills = list_skills_from(&project.0, Some(&home.0), Some(&[raw_project_path]));
+        let skills = list_skills_from(&project.0, Some(&home.0), None, Some(&[raw_project_path]));
         let fmt = skills.iter().find(|s| s.name == "fmt").unwrap();
         assert_eq!(fmt.description, "Personal fmt");
         assert_eq!(fmt.scope, "user");
@@ -1299,7 +1345,7 @@ mod tests {
         assert!(nested_file.exists());
 
         let nested_path = crate::util::paths::path_to_js(&nested_file);
-        let skills = list_skills_from(&project.0, None, Some(&[nested_path]));
+        let skills = list_skills_from(&project.0, None, None, Some(&[nested_path]));
         let slash_skill = skills.iter().find(|s| s.name == "slash-skill");
         assert!(
             slash_skill.is_some(),

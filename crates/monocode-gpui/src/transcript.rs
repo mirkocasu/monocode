@@ -1231,7 +1231,7 @@ impl TranscriptView {
                     div()
                         .flex_shrink_0()
                         .text_color(content(0.35))
-                        .child(monocode_core::response::local_clock(time)),
+                        .child(monocode_core::time::local_clock(time)),
                 )
             })
             .into_any_element()
@@ -1471,7 +1471,7 @@ impl TranscriptView {
                         .text_color(content(0.4))
                         .aria_label(label.clone())
                         .child(stamp_anchor.probe())
-                        .child(monocode_core::response::local_clock(at))
+                        .child(monocode_core::time::local_clock(at))
                         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                             this.action_hover(start, "sent-at", *hovered, cx)
                         })),
@@ -2416,7 +2416,7 @@ impl TranscriptView {
                     div()
                         .flex_shrink_0()
                         .text_color(content(0.35))
-                        .child(monocode_core::response::local_clock(time)),
+                        .child(monocode_core::time::local_clock(time)),
                 )
             });
         if let Some(Err(error)) = self.note_feedback.get(&turn) {

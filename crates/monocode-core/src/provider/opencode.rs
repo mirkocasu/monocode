@@ -263,6 +263,7 @@ pub(super) fn run(
             .unwrap_or(&request.prompt),
         &request.cwd.to_string_lossy(),
         &request.settings.attachments,
+        &request.settings.disabled_skill_paths,
     )?;
     let (client, mut server) = connect(&request, &cancel, v2)?;
     let session = client.session(&request)?;
@@ -319,6 +320,7 @@ pub(super) fn run(
                             message.prepared_prompt.as_deref().unwrap_or(&message.text),
                             &request.cwd.to_string_lossy(),
                             &message.attachments,
+                            &request.settings.disabled_skill_paths,
                         )
                         .and_then(|prompt| {
                             request.prompt = prompt;

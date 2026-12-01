@@ -241,17 +241,6 @@ pub fn inject_prompt(text: &str, notes: &[Note]) -> String {
     format!("{}\n\n---\n{}", text.trim_end(), blocks.join("\n"))
 }
 
-pub fn compose_message(note: &Note, text: &str) -> String {
-    inject_prompt(
-        if text.trim().is_empty() {
-            "Use this note."
-        } else {
-            text.trim()
-        },
-        std::slice::from_ref(note),
-    )
-}
-
 pub fn slugs_in_text(text: &str) -> Vec<String> {
     static SLUG: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"(?:^|\s)@note/([A-Za-z0-9_-]+)").unwrap());
