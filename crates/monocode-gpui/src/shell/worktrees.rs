@@ -289,7 +289,7 @@ mod tests {
                         .read(cx)
                         .input
                         .read(cx)
-                        .content
+                        .text()
                         .is_empty(),
                     "typing belongs to the flyout"
                 );
@@ -496,7 +496,7 @@ mod tests {
                 assert_eq!(shell.terminal_cwd(cx), other.path);
                 let running = shell.sessions[&feature_session].read(cx);
                 assert!(running.busy);
-                assert_eq!(running.input.read(cx).content.as_ref(), "keep this draft");
+                assert_eq!(running.input.read(cx).text().as_ref(), "keep this draft");
                 assert!(shell.worktree_focus.contains_key(project));
                 // A directly opened chat joins the selected workspace without
                 // changing either its checkout or the explicit sidebar filter.

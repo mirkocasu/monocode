@@ -128,7 +128,7 @@ impl QuickOpen {
         this
     }
     fn rank(&mut self, cx: &gpui::App) {
-        let query = self.search.read(cx).content.trim();
+        let query = self.search.read(cx).text().trim();
         self.rows = if let Some(query) = query.strip_prefix('>') {
             let mut commands: Vec<_> = COMMANDS
                 .iter()

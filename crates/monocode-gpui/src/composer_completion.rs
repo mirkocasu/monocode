@@ -107,6 +107,8 @@ pub(crate) struct Completion {
     _observe: Subscription,
 }
 impl EventEmitter<ModePicked> for Completion {}
+/// Rows the slash menu builds; typing narrows the rest into view.
+const MAX_COMMAND_CHOICES: usize = 60;
 /// Composer.tsx's `buildMentionIndex`: a name is a label only when it is
 /// unique and needs no quoting.
 fn short_mentions(files: &[ProjectFile]) -> std::collections::HashMap<String, String> {
@@ -137,7 +139,21 @@ impl Drop for Completion {
 impl Completion {
     pub(crate) fn new(input: Entity<input::Input>, cwd: String, cx: &mut Context<Self>) -> Self {
         input.update(cx, |input, cx| input.enable_inline_commands(cx));
-        let observe = cx.observe(&input, |this, _, cx| this.sync(cx));
+        // The caret moves the token as much as typing does; focus,
+        // placeholder and layout notifies change neither.
+        let mut seen = None;
+        let observe = cx.observe(&input, move |this, input, cx| {
+            let input = input.read(cx);
+            let caret = (
+                input.text_revision(),
+                input.selection_range(),
+                input.is_composing(),
+            );
+            if seen.as_ref() != Some(&caret) {
+                seen = Some(caret);
+                this.sync(cx);
+            }
+        });
         Self {
             input,
             store: None,
@@ -301,7 +317,7 @@ impl Completion {
             .any(|command| command.trim_start_matches('/').eq_ignore_ascii_case(name))
     }
     pub(crate) fn open_mcp(&mut self, cx: &mut Context<Self>) {
-        let content = &self.input.read(cx).content;
+        let content = &self.input.read(cx).text();
         self.token = composer::token_at(content, content.trim_end().len());
         self.dismissed = None;
         self.mcp_open = true;
@@ -317,12 +333,15 @@ impl Completion {
         }
         let text = self.expand_mentions(text);
         let text = monocode_core::provider::native_prompt(self.provider, &text);
-        let text = self
-            .store
-            .as_ref()
-            .and_then(|store| crate::runtime::locked(store).ok())
-            .and_then(|store| store.apply_notes_to_turn(&text).ok())
-            .unwrap_or(text);
+        let text = if monocode_core::notes::slugs_in_text(&text).is_empty() {
+            text
+        } else {
+            self.store
+                .as_ref()
+                .and_then(|store| crate::runtime::locked(store).ok())
+                .and_then(|store| store.apply_notes_to_turn(&text).ok())
+                .unwrap_or(text)
+        };
         let live = composer::live_text(&text);
         let servers = self
             .selected_mcp
@@ -568,7 +587,7 @@ impl Completion {
         .detach();
     }
     fn highlight(&self, cx: &mut Context<Self>) {
-        let ranges = composer::highlight_ranges(&self.input.read(cx).content, &self.known);
+        let ranges = composer::highlight_ranges(self.input.read(cx).text(), &self.known);
         self.input
             .update(cx, |input, cx| input.highlight_composer_tokens(ranges, cx));
     }
@@ -825,12 +844,11 @@ impl Completion {
                 }
             }
             choices.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.label.cmp(&y.label)));
-            let limit = if self.native_commands.is_empty() {
-                60
-            } else {
-                usize::MAX
-            };
-            self.choices = choices.into_iter().take(limit).map(|(_, c)| c).collect();
+            self.choices = choices
+                .into_iter()
+                .take(MAX_COMMAND_CHOICES)
+                .map(|(_, c)| c)
+                .collect();
         }
         self.active = self.active.min(self.choices.len().saturating_sub(1));
         self.scroll.scroll_to_item(self.active);
@@ -855,7 +873,7 @@ impl Completion {
         let live = self.input.read(cx);
         let current_token = live.completion_token().or_else(|| {
             self.mcp_open
-                .then(|| composer::token_at(&live.content, live.content.trim_end().len()))
+                .then(|| composer::token_at(live.text(), live.text().trim_end().len()))
                 .flatten()
         });
         if current_token.as_ref() != Some(&token) {
@@ -898,7 +916,7 @@ impl Completion {
         };
         self.mcp_open = false;
         let mut range = token.range;
-        if self.input.read(cx).content[range.end..].starts_with(' ') {
+        if self.input.read(cx).text()[range.end..].starts_with(' ') {
             range.end += 1;
         }
         self.input.update(cx, |input, cx| {
@@ -1234,6 +1252,110 @@ mod tests {
             .unwrap();
     }
     #[gpui::test]
+    fn the_slash_menu_builds_a_bounded_list_however_many_commands_exist(cx: &mut TestAppContext) {
+        let window = window(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.provider = monocode_core::provider::Kind::Claude;
+                let commands = (0..200)
+                    .map(|n| monocode_core::provider::NativeCommand {
+                        name: format!("cmd{n:03}"),
+                        description: String::new(),
+                        invocation: format!("cmd{n:03}"),
+                        source: monocode_core::provider::Kind::Claude,
+                        origin: None,
+                        aliases: Vec::new(),
+                        input_hint: None,
+                        subcommands: Vec::new(),
+                    })
+                    .collect();
+                view.set_native_commands(commands, cx);
+                view.input
+                    .update(cx, |input, cx| input.set_text("/".into(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.choices.len(), MAX_COMMAND_CHOICES);
+                view.input
+                    .update(cx, |input, cx| input.set_text("/cmd199".into(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert_eq!(view.choices[0].insertion, "/cmd199");
+            })
+            .unwrap();
+    }
+    #[gpui::test]
+    fn a_send_without_note_mentions_does_not_wait_for_the_store(cx: &mut TestAppContext) {
+        let window = window(cx);
+        let store: crate::runtime::Database = std::sync::Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        ));
+        window
+            .update(cx, |view, _, _| view.store = Some(store.clone()))
+            .unwrap();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn({
+            let store = store.clone();
+            move || {
+                let _guard = store.lock().unwrap();
+                held_tx.send(()).unwrap();
+                done_rx.recv_timeout(Duration::from_secs(5)).is_ok()
+            }
+        });
+        held_rx.recv().unwrap();
+        let prepared = window
+            .update(cx, |view, _, _| view.prepare_prompt("Ordinary request"))
+            .unwrap();
+        done_tx.send(()).unwrap();
+        assert!(
+            holder.join().unwrap(),
+            "prepare_prompt waited for the store lock"
+        );
+        assert_eq!(prepared, "Ordinary request");
+    }
+    #[gpui::test]
+    fn notifies_that_keep_the_text_and_caret_do_not_rescan_the_draft(cx: &mut TestAppContext) {
+        let window = window(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.input
+                    .update(cx, |input, cx| input.set_text("hello".into(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let disabled = vec!["/skills/alpha/SKILL.md".to_owned()];
+        cx.update(|cx| {
+            cx.set_global(crate::settings::Preferences {
+                disabled_skill_paths: disabled.clone(),
+                ..Default::default()
+            })
+        });
+        window
+            .update(cx, |view, _, cx| {
+                view.input
+                    .update(cx, |input, cx| input.set_placeholder("Ask anything", cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.disabled_paths.is_empty());
+                view.input
+                    .update(cx, |input, cx| input.set_text("/".into(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| assert_eq!(view.disabled_paths, disabled))
+            .unwrap();
+    }
+    #[gpui::test]
     fn a_users_skill_wins_over_the_git_command_of_its_name(cx: &mut TestAppContext) {
         let window = window(cx);
         window
@@ -1287,7 +1409,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |v, w, cx| {
-                assert_eq!(v.input.read(cx).content, "/plan ");
+                assert_eq!(v.input.read(cx).text(), "/plan ");
                 assert!(v.token.is_none());
                 assert!(v.input.focus_handle(cx).is_focused(w));
             })
@@ -1314,7 +1436,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |view, _, cx| {
-                assert_eq!(view.input.read(cx).content, "/visualize ");
+                assert_eq!(view.input.read(cx).text(), "/visualize ");
             })
             .unwrap();
     }
@@ -1332,7 +1454,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |view, _, cx| {
-                assert_eq!(view.input.read(cx).content, "/compact ")
+                assert_eq!(view.input.read(cx).text(), "/compact ")
             })
             .unwrap();
     }
@@ -1356,7 +1478,7 @@ mod tests {
                 }];
                 view.open_mcp(cx);
                 view.pick(0, window, cx);
-                assert_eq!(view.input.read(cx).content, "@mcp/docs ");
+                assert_eq!(view.input.read(cx).text(), "@mcp/docs ");
                 assert!(
                     view.prepare_prompt("Use @mcp/docs.")
                         .starts_with("MCP context: Use the configured server ")
@@ -1392,7 +1514,7 @@ mod tests {
             .update(cx, |v, _, cx| {
                 assert!(v.input.read(cx).is_composing());
                 assert!(v.token.is_none());
-                assert_eq!(v.input.read(cx).content, "/pla");
+                assert_eq!(v.input.read(cx).text(), "/pla");
             })
             .unwrap();
     }
@@ -1417,7 +1539,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |v, _, cx| {
-                assert_eq!(v.input.read(cx).content, "Use @\"src/my file.rs\" trailing");
+                assert_eq!(v.input.read(cx).text(), "Use @\"src/my file.rs\" trailing");
                 v.input.update(cx, |i, cx| i.set_text("@my".into(), cx));
             })
             .unwrap();
@@ -1426,7 +1548,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |v, _, cx| {
-                assert_eq!(v.input.read(cx).content, "@my");
+                assert_eq!(v.input.read(cx).text(), "@my");
                 assert!(v.token.is_none());
             })
             .unwrap();
@@ -1458,7 +1580,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |v, _, cx| {
-                assert_eq!(v.input.read(cx).content.trim_end(), "@README.md");
+                assert_eq!(v.input.read(cx).text().trim_end(), "@README.md");
                 assert_eq!(v.mention_label(&v.files[1]), "@src/mod.rs");
                 assert_eq!(
                     v.expand_mentions("see @README.md and @src/mod.rs\n> @README.md"),

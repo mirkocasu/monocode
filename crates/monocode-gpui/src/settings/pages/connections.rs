@@ -183,7 +183,7 @@ impl SettingsView {
     fn connection_value(&self, key: &'static str, cx: &Context<Self>) -> String {
         self.fields
             .get(key)
-            .map(|input| input.read(cx).content.to_string())
+            .map(|input| input.read(cx).text().to_string())
             .unwrap_or_default()
     }
 

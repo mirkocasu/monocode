@@ -3,8 +3,8 @@
 // owns a search field; arrows and Enter in it move and pick in the list.
 use crate::{input, theme::*, workspace::project_name};
 use gpui::{
-    AnyElement, Context, Entity, EventEmitter, FocusHandle, Focusable, Role, SharedString,
-    Subscription, Window, div, prelude::*, px,
+    AnyElement, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, Hsla, Role,
+    SharedString, Stateful, Subscription, Window, div, prelude::*, px,
 };
 use monocode_core::catalog::{self, Model};
 use monocode_core::provider::{self, Kind};
@@ -340,6 +340,26 @@ mod model_label_tests {
     }
 
     #[gpui::test]
+    fn hovering_a_provider_tab_keeps_the_query_and_clicking_one_clears_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
+        let (window, _picks, _events) =
+            rendered_picker(cx, Kind::Codex, "/work", &["example-model"]);
+        window
+            .update(cx, |list, window, cx| {
+                list.search
+                    .update(cx, |search, cx| search.set_text("exam".into(), cx));
+                list.select_tab(ModelTab::Favorites, true, window, cx);
+                assert!(list.tab == ModelTab::Favorites);
+                assert_eq!(list.search.read(cx).text().as_ref(), "exam");
+                list.select_tab(ModelTab::Harness(Kind::Codex), false, window, cx);
+                assert_eq!(list.search.read(cx).text().as_ref(), "");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn picking_the_option_still_picks_and_leaves_favorites_alone(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
         let (window, picks, _events) =
@@ -447,6 +467,45 @@ struct ModelEntry {
     id: Option<String>,
     name: SharedString,
     enabled: bool,
+}
+
+struct RowState {
+    highlighted: bool,
+    current: bool,
+    starred: bool,
+    favorite_target: (Kind, Option<String>),
+}
+
+impl ModelTab {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Favorites => "Favorites",
+            Self::Harness(kind) => kind.label(),
+        }
+    }
+    /// The tab's glyph in `ink`; `hover_group` brightens the star with the
+    /// group it belongs to.
+    fn glyph(
+        self,
+        selected: bool,
+        side: f32,
+        ink: Hsla,
+        hover_group: Option<SharedString>,
+    ) -> AnyElement {
+        match self {
+            Self::Favorites => {
+                let star =
+                    icon(if selected { "star-filled" } else { "star" }, side).text_color(ink);
+                match hover_group {
+                    Some(group) => star
+                        .group_hover(group, |s| s.text_color(content(1.)))
+                        .into_any_element(),
+                    None => star.into_any_element(),
+                }
+            }
+            Self::Harness(kind) => provider_icon(kind.id(), side).into_any_element(),
+        }
+    }
 }
 
 /// The model the next turn uses; `None` is the provider's default.
@@ -725,7 +784,7 @@ impl ModelList {
         self.search.focus_handle(cx)
     }
     fn query(&self, cx: &gpui::App) -> String {
-        self.search.read(cx).content.to_lowercase()
+        self.search.read(cx).text().to_lowercase()
     }
     fn entries(&self, cx: &gpui::App) -> Vec<ModelEntry> {
         let ModelTab::Harness(kind) = self.tab else {
@@ -852,7 +911,13 @@ impl ModelList {
             .position(|entry| entry.kind == self.provider && entry.id == self.current)
             .unwrap_or(0)
     }
-    fn select_tab(&mut self, tab: ModelTab, window: &mut Window, cx: &mut Context<Self>) {
+    fn select_tab(
+        &mut self,
+        tab: ModelTab,
+        keep_query: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.tab == tab {
             return;
         }
@@ -874,9 +939,11 @@ impl ModelList {
         {
             self.discover(kind, cx);
         }
-        self.search.update(cx, |search, cx| {
-            search.take(cx);
-        });
+        if !keep_query {
+            self.search.update(cx, |search, cx| {
+                search.take(cx);
+            });
+        }
         self.highlighted = self.current_index(cx);
         window.focus(&self.search.focus_handle(cx), cx);
         cx.notify();
@@ -897,25 +964,43 @@ impl ModelList {
             cx.emit(ModelPicked(entry.kind, entry.id));
         }
     }
+    /// What both layouts say about one row.
+    fn row_state(&self, ix: usize, entry: &ModelEntry, cx: &gpui::App) -> RowState {
+        RowState {
+            highlighted: self.highlighted == ix,
+            current: entry.kind == self.provider && entry.id == self.current,
+            starred: self.favorite(entry.kind, entry.id.as_deref(), cx),
+            favorite_target: (entry.kind, entry.id.clone()),
+        }
+    }
+    /// Arrow keys and Enter act on the highlighted row from anywhere in the
+    /// list, including its search field.
+    fn navigable(&self, list: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        list.capture_action(cx.listener(|this, _: &input::Up, _, cx| {
+            this.step(-1, cx);
+            cx.stop_propagation();
+        }))
+        .capture_action(cx.listener(|this, _: &input::Down, _, cx| {
+            this.step(1, cx);
+            cx.stop_propagation();
+        }))
+        .capture_action(cx.listener(|this, _: &input::Submit, _, cx| {
+            this.pick(this.highlighted, cx);
+            cx.stop_propagation();
+        }))
+    }
     fn tab(&self, tab: ModelTab, cx: &mut Context<Self>) -> AnyElement {
         let selected = self.tab == tab;
-        let (id, label): (&'static str, SharedString) = match tab {
-            ModelTab::Favorites => ("model-tab-favorites", "Favorites".into()),
-            ModelTab::Harness(kind) => (
-                if kind == Kind::Claude {
-                    "model-tab-claude"
-                } else if kind == Kind::Codex {
-                    "model-tab-codex"
-                } else {
-                    kind.id()
-                },
-                kind.label().into(),
-            ),
+        let id: &'static str = match tab {
+            ModelTab::Favorites => "model-tab-favorites",
+            ModelTab::Harness(Kind::Claude) => "model-tab-claude",
+            ModelTab::Harness(Kind::Codex) => "model-tab-codex",
+            ModelTab::Harness(kind) => kind.id(),
         };
         div()
             .id(id)
             .role(Role::Tab)
-            .aria_label(label)
+            .aria_label(tab.label())
             .aria_selected(selected)
             .group(id)
             .cursor_pointer()
@@ -927,20 +1012,22 @@ impl ModelList {
             .justify_center()
             .when(selected, |d| d.bg(content(0.12)))
             .when(!selected, |d| d.hover(|s| s.bg(content(0.08))))
-            .child(match tab {
-                ModelTab::Favorites => icon(if selected { "star-filled" } else { "star" }, 16.)
-                    .text_color(content(if selected { 1. } else { 0.45 }))
-                    .group_hover(id, |s| s.text_color(content(1.)))
-                    .into_any_element(),
-                ModelTab::Harness(kind) => provider_icon(kind.id(), 16.).into_any_element(),
-            })
-            // Hovering an unselected provider selects it, as in the rail.
+            .child(tab.glyph(
+                selected,
+                16.,
+                content(if selected { 1. } else { 0.45 }),
+                Some(id.into()),
+            ))
+            // Hovering an unselected provider selects it, as in the rail; the
+            // pointer crossing the rail must not erase what was typed.
             .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
                 if *hovered && !this.quick {
-                    this.select_tab(tab, window, cx);
+                    this.select_tab(tab, true, window, cx);
                 }
             }))
-            .on_click(cx.listener(move |this, _, window, cx| this.select_tab(tab, window, cx)))
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.select_tab(tab, false, window, cx)),
+            )
             .into_any()
     }
 }
@@ -970,10 +1057,10 @@ impl Render for ModelList {
             .into_iter()
             .enumerate()
             .map(|(ix, entry)| {
-                let highlighted = self.highlighted == ix && entry.enabled;
-                let current = entry.kind == self.provider && entry.id == self.current;
-                let starred = self.favorite(entry.kind, entry.id.as_deref(), cx);
-                let (star_kind, star_id) = (entry.kind, entry.id.clone());
+                let state = self.row_state(ix, &entry, cx);
+                let highlighted = state.highlighted && entry.enabled;
+                let (current, starred) = (state.current, state.starred);
+                let (star_kind, star_id) = state.favorite_target;
                 let row_group: SharedString = format!("model-row-{ix}").into();
                 div()
                     .id(("model-row", ix))
@@ -1064,140 +1151,131 @@ impl Render for ModelList {
                     .into_any()
             })
             .collect();
-        div()
-            .id("model-flyout")
-            .role(Role::Dialog)
-            .aria_label("Models")
-            .size_full()
-            .min_h_0()
-            .flex()
-            .capture_action(cx.listener(|this, _: &input::Up, _, cx| {
-                this.step(-1, cx);
-                cx.stop_propagation();
-            }))
-            .capture_action(cx.listener(|this, _: &input::Down, _, cx| {
-                this.step(1, cx);
-                cx.stop_propagation();
-            }))
-            .capture_action(cx.listener(|this, _: &input::Submit, _, cx| {
-                this.pick(this.highlighted, cx);
-                cx.stop_propagation();
-            }))
-            .child(
-                div()
-                    .id("model-providers")
-                    .role(Role::TabList)
-                    .aria_label("Providers")
-                    .w(px(44.))
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .overflow_y_scroll()
-                    .items_center()
-                    .gap_1()
-                    .p(px(6.))
-                    .border_r_1()
-                    .border_color(content(0.07))
-                    .child(self.tab(ModelTab::Favorites, cx))
-                    .children(
-                        Kind::ALL
-                            .into_iter()
-                            .filter(|kind| {
-                                if self.remote_project.is_some() {
-                                    *kind == self.provider
-                                        || self
-                                            .remote_providers
-                                            .as_ref()
-                                            .is_some_and(|providers| providers.contains(kind))
-                                } else {
-                                    *kind == self.provider
-                                        || (!self.hidden.iter().any(|id| id == kind.id())
-                                            && !self.missing.contains(kind))
-                                }
-                            })
-                            .map(|kind| self.tab(ModelTab::Harness(kind), cx)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px_3()
-                            .py(px(10.))
-                            .border_b_1()
-                            .border_color(content(0.07))
-                            .text_color(content(1.))
-                            .child(icon("search", 14.).text_color(content(0.5)))
-                            .child(div().flex_1().min_w_0().child(self.search.clone())),
-                    )
-                    .child(
-                        div()
-                            .id("model-list")
-                            .role(Role::ListBox)
-                            .aria_label("Models")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .p_1()
-                            .flex()
-                            .flex_col()
-                            .when_some(empty, |d, text| {
-                                d.child(
-                                    div()
-                                        .px_2()
-                                        .py_3()
-                                        .text_size(px(12.))
-                                        .text_color(content(0.5))
-                                        .child(text),
-                                )
-                            })
-                            .children(rows)
-                            .when(loading, |d| {
-                                d.child(
-                                    div()
-                                        .px_2()
-                                        .py_2()
-                                        .text_size(px(12.))
-                                        .text_color(content(0.5))
-                                        .child("Loading models…"),
-                                )
-                            })
-                            .when_some(error, |d, error| {
-                                d.child(
-                                    div()
-                                        .px_2()
-                                        .py_2()
-                                        .text_size(px(12.))
-                                        .text_color(content(0.5))
-                                        .child(error)
-                                        .child(
-                                            div()
-                                                .id("retry-models")
-                                                .role(Role::Button)
-                                                .aria_label("Retry model discovery")
-                                                .py_2()
-                                                .child("Retry")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(kind) = kind {
-                                                        this.discover(kind, cx);
-                                                        cx.notify();
-                                                    }
-                                                })),
-                                        ),
-                                )
-                            }),
-                    ),
-            )
-            .into_any_element()
+        self.navigable(
+            div()
+                .id("model-flyout")
+                .role(Role::Dialog)
+                .aria_label("Models")
+                .size_full()
+                .min_h_0()
+                .flex(),
+            cx,
+        )
+        .child(
+            div()
+                .id("model-providers")
+                .role(Role::TabList)
+                .aria_label("Providers")
+                .w(px(44.))
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .overflow_y_scroll()
+                .items_center()
+                .gap_1()
+                .p(px(6.))
+                .border_r_1()
+                .border_color(content(0.07))
+                .child(self.tab(ModelTab::Favorites, cx))
+                .children(
+                    Kind::ALL
+                        .into_iter()
+                        .filter(|kind| {
+                            if self.remote_project.is_some() {
+                                *kind == self.provider
+                                    || self
+                                        .remote_providers
+                                        .as_ref()
+                                        .is_some_and(|providers| providers.contains(kind))
+                            } else {
+                                *kind == self.provider
+                                    || (!self.hidden.iter().any(|id| id == kind.id())
+                                        && !self.missing.contains(kind))
+                            }
+                        })
+                        .map(|kind| self.tab(ModelTab::Harness(kind), cx)),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py(px(10.))
+                        .border_b_1()
+                        .border_color(content(0.07))
+                        .text_color(content(1.))
+                        .child(icon("search", 14.).text_color(content(0.5)))
+                        .child(div().flex_1().min_w_0().child(self.search.clone())),
+                )
+                .child(
+                    div()
+                        .id("model-list")
+                        .role(Role::ListBox)
+                        .aria_label("Models")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p_1()
+                        .flex()
+                        .flex_col()
+                        .when_some(empty, |d, text| {
+                            d.child(
+                                div()
+                                    .px_2()
+                                    .py_3()
+                                    .text_size(px(12.))
+                                    .text_color(content(0.5))
+                                    .child(text),
+                            )
+                        })
+                        .children(rows)
+                        .when(loading, |d| {
+                            d.child(
+                                div()
+                                    .px_2()
+                                    .py_2()
+                                    .text_size(px(12.))
+                                    .text_color(content(0.5))
+                                    .child("Loading models…"),
+                            )
+                        })
+                        .when_some(error, |d, error| {
+                            d.child(
+                                div()
+                                    .px_2()
+                                    .py_2()
+                                    .text_size(px(12.))
+                                    .text_color(content(0.5))
+                                    .child(error)
+                                    .child(
+                                        div()
+                                            .id("retry-models")
+                                            .role(Role::Button)
+                                            .aria_label("Retry model discovery")
+                                            .py_2()
+                                            .child("Retry")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(kind) = kind {
+                                                    this.discover(kind, cx);
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    ),
+                            )
+                        }),
+                ),
+        )
+        .into_any_element()
     }
 }
 impl ModelList {
@@ -1225,10 +1303,10 @@ impl ModelList {
             .into_iter()
             .enumerate()
             .map(|(ix, entry)| {
-                let highlighted = self.highlighted == ix;
-                let current = entry.kind == self.provider && entry.id == self.current;
-                let starred = self.favorite(entry.kind, entry.id.as_deref(), cx);
-                let (star_kind, star_id) = (entry.kind, entry.id.clone());
+                let state = self.row_state(ix, &entry, cx);
+                let (highlighted, current, starred) =
+                    (state.highlighted, state.current, state.starred);
+                let (star_kind, star_id) = state.favorite_target;
                 div()
                     .id(("quick-model", ix))
                     .group("quick-model-row")
@@ -1305,122 +1383,100 @@ impl ModelList {
                     .map(ModelTab::Harness),
             )
             .collect();
-        div()
-            .id("quick-model-selector")
-            .role(Role::Group)
-            .aria_label("Model selector")
-            .w_full()
-            .flex()
-            .flex_col()
-            .capture_action(cx.listener(|this, _: &input::Up, _, cx| {
-                this.step(-1, cx);
-                cx.stop_propagation();
-            }))
-            .capture_action(cx.listener(|this, _: &input::Down, _, cx| {
-                this.step(1, cx);
-                cx.stop_propagation();
-            }))
-            .capture_action(cx.listener(|this, _: &input::Submit, _, cx| {
-                this.pick(this.highlighted, cx);
-                cx.stop_propagation();
-            }))
-            .child(
-                div()
-                    .id("quick-model-providers")
-                    .role(Role::TabList)
-                    .aria_label("Providers")
-                    .h(px(44.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .border_b_1()
-                    .border_color(content(0.08))
-                    .children(tabs.into_iter().map(|tab| {
-                        let selected = self.tab == tab;
-                        let id: SharedString = match tab {
-                            ModelTab::Favorites => "quick-tab-favorites".into(),
-                            ModelTab::Harness(kind) => format!("quick-tab-{}", kind.id()).into(),
-                        };
-                        let label = match tab {
-                            ModelTab::Favorites => "Favorites",
-                            ModelTab::Harness(kind) => kind.label(),
-                        };
+        self.navigable(
+            div()
+                .id("quick-model-selector")
+                .role(Role::Group)
+                .aria_label("Model selector")
+                .w_full()
+                .flex()
+                .flex_col(),
+            cx,
+        )
+        .child(
+            div()
+                .id("quick-model-providers")
+                .role(Role::TabList)
+                .aria_label("Providers")
+                .h(px(44.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .border_b_1()
+                .border_color(content(0.08))
+                .children(tabs.into_iter().map(|tab| {
+                    let selected = self.tab == tab;
+                    let id: SharedString = match tab {
+                        ModelTab::Favorites => "quick-tab-favorites".into(),
+                        ModelTab::Harness(kind) => format!("quick-tab-{}", kind.id()).into(),
+                    };
+                    div()
+                        .id(id.clone())
+                        .role(Role::Tab)
+                        .aria_label(tab.label())
+                        .aria_selected(selected)
+                        .group(id.clone())
+                        .cursor_pointer()
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(32.))
+                        .rounded(px(8.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(selected, |d| d.bg(content(0.1)))
+                        .when(!selected, |d| {
+                            d.opacity(0.4).hover(|s| s.opacity(1.).bg(content(0.06)))
+                        })
+                        .child(tab.glyph(selected, 16., content(1.), None))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_tab(tab, false, window, cx)
+                        }))
+                })),
+        )
+        .child(
+            div()
+                .h(px(40.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_4()
+                .border_b_1()
+                .border_color(content(0.08))
+                .text_size(px(13.))
+                .text_color(content(1.))
+                .child(icon("search", 14.).text_color(content(0.4)))
+                .child(div().flex_1().min_w_0().child(self.search.clone())),
+        )
+        .child(
+            div()
+                .id("quick-model-list")
+                .role(Role::ListBox)
+                .aria_label("Models")
+                .h(px(240.))
+                .flex_shrink_0()
+                .overflow_y_scroll()
+                .p_2()
+                .flex()
+                .flex_col()
+                .when_some(empty, |d, text| {
+                    d.child(
                         div()
-                            .id(id.clone())
-                            .role(Role::Tab)
-                            .aria_label(label)
-                            .aria_selected(selected)
-                            .group(id.clone())
-                            .cursor_pointer()
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(32.))
-                            .rounded(px(8.))
+                            .px_2()
+                            .py_6()
                             .flex()
-                            .items_center()
                             .justify_center()
-                            .when(selected, |d| d.bg(content(0.1)))
-                            .when(!selected, |d| {
-                                d.opacity(0.4).hover(|s| s.opacity(1.).bg(content(0.06)))
-                            })
-                            .child(match tab {
-                                ModelTab::Favorites => {
-                                    icon(if selected { "star-filled" } else { "star" }, 16.)
-                                        .text_color(content(1.))
-                                        .into_any_element()
-                                }
-                                ModelTab::Harness(kind) => {
-                                    provider_icon(kind.id(), 16.).into_any_element()
-                                }
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_tab(tab, window, cx)
-                            }))
-                    })),
-            )
-            .child(
-                div()
-                    .h(px(40.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_4()
-                    .border_b_1()
-                    .border_color(content(0.08))
-                    .text_size(px(13.))
-                    .text_color(content(1.))
-                    .child(icon("search", 14.).text_color(content(0.4)))
-                    .child(div().flex_1().min_w_0().child(self.search.clone())),
-            )
-            .child(
-                div()
-                    .id("quick-model-list")
-                    .role(Role::ListBox)
-                    .aria_label("Models")
-                    .h(px(240.))
-                    .flex_shrink_0()
-                    .overflow_y_scroll()
-                    .p_2()
-                    .flex()
-                    .flex_col()
-                    .when_some(empty, |d, text| {
-                        d.child(
-                            div()
-                                .px_2()
-                                .py_6()
-                                .flex()
-                                .justify_center()
-                                .text_size(px(12.))
-                                .text_color(content(0.45))
-                                .child(text),
-                        )
-                    })
-                    .children(rows),
-            )
-            .into_any_element()
+                            .text_size(px(12.))
+                            .text_color(content(0.45))
+                            .child(text),
+                    )
+                })
+                .children(rows),
+        )
+        .into_any_element()
     }
 }
 
@@ -1510,7 +1566,7 @@ impl ProjectPicker {
         self
     }
     fn matching_monos(&self, cx: &gpui::App) -> Vec<&PickerMono> {
-        let query = self.search.read(cx).content.trim().to_lowercase();
+        let query = self.search.read(cx).text().trim().to_lowercase();
         self.monos
             .iter()
             .filter(|mono| mono.name.to_lowercase().contains(&query))
@@ -1522,7 +1578,7 @@ impl ProjectPicker {
             .map_or_else(|| project_name(path), |a| a.label(path))
     }
     fn matches(&self, cx: &gpui::App) -> Vec<String> {
-        let query = self.search.read(cx).content.to_lowercase();
+        let query = self.search.read(cx).text().trim().to_lowercase();
         self.projects
             .iter()
             .filter(|path| {
@@ -1850,5 +1906,31 @@ impl Render for ProjectPicker {
                         )
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod project_picker_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn a_trailing_space_in_the_query_still_matches_projects(cx: &mut gpui::TestAppContext) {
+        let picker = cx.update(|cx| {
+            cx.new(|cx| {
+                ProjectPicker::new(
+                    &["/work/monocode".into(), "/work/other".into()],
+                    "/work/other",
+                    cx,
+                )
+            })
+        });
+        picker.update(cx, |picker, cx| {
+            picker
+                .search
+                .update(cx, |search, cx| search.set_text("mono ".into(), cx));
+        });
+        picker.read_with(cx, |picker, cx| {
+            assert_eq!(picker.matches(cx), ["/work/monocode".to_owned()]);
+        });
     }
 }

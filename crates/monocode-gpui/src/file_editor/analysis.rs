@@ -25,12 +25,30 @@ pub(crate) struct Token {
 pub(crate) struct Diagnostic {
     pub from: usize,
     pub to: usize,
-    pub severity: String,
+    pub severity: Severity,
     pub message: String,
+}
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Severity {
+    Error,
+    Warning,
+    Info,
+    Hint,
+    #[serde(other)]
+    Other,
+}
+/// How a line range differs from the git baseline.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ChangeKind {
+    Add,
+    Del,
+    Mod,
 }
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct Change {
-    pub kind: String,
+    pub kind: ChangeKind,
     pub from: usize,
     pub to: usize,
     pub deleted: usize,
@@ -337,11 +355,11 @@ impl Diagnostic {
         self.from..self.to
     }
     pub fn priority(&self) -> u8 {
-        match self.severity.as_str() {
-            "error" => 3,
-            "warning" => 2,
-            "info" => 1,
-            _ => 0,
+        match self.severity {
+            Severity::Error => 3,
+            Severity::Warning => 2,
+            Severity::Info => 1,
+            Severity::Hint | Severity::Other => 0,
         }
     }
 }
@@ -435,10 +453,27 @@ mod tests {
         let source = "const emoji = '🙂';\nconst x = ;\n";
         let result = analyze("a.js", source, Some("const emoji = '🙂';\nconst x = 1;\n")).unwrap();
         assert_eq!(result.changes.len(), 1);
-        assert_eq!(result.changes[0].kind, "mod");
+        assert_eq!(result.changes[0].kind, ChangeKind::Mod);
         assert_eq!(result.changes[0].from, source.find("const x").unwrap());
         assert!(result.diagnostics[0].from >= source.find("const x").unwrap());
         assert!(source.is_char_boundary(result.diagnostics[0].to));
+    }
+    #[test]
+    fn severities_and_change_kinds_parse_into_their_variants() {
+        let diagnostics: Vec<Diagnostic> = serde_json::from_str(
+            r#"[{"from":0,"to":1,"severity":"error","message":""},
+                {"from":0,"to":1,"severity":"hint","message":""},
+                {"from":0,"to":1,"severity":"lint","message":""}]"#,
+        )
+        .unwrap();
+        let severities: Vec<_> = diagnostics.iter().map(|d| d.severity).collect();
+        assert_eq!(
+            severities,
+            [Severity::Error, Severity::Hint, Severity::Other]
+        );
+        assert!(diagnostics[0].priority() > diagnostics[1].priority());
+        let kinds: Vec<ChangeKind> = serde_json::from_str(r#"["add","del","mod"]"#).unwrap();
+        assert_eq!(kinds, [ChangeKind::Add, ChangeKind::Del, ChangeKind::Mod]);
     }
 }
 

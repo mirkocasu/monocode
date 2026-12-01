@@ -223,7 +223,7 @@ impl AppearanceControls {
         let name = cx.new(|cx| {
             let mut field = Input::field("Project name", "Project name", content(0.35), cx);
             field.set_text(appearance.label(&project), cx);
-            field.select_range(0..field.content.len(), cx);
+            field.select_range(0..field.text().len(), cx);
             field
         });
         let custom_color = cx.new(|cx| {
@@ -233,7 +233,7 @@ impl AppearanceControls {
         });
         let events = vec![
             cx.subscribe(&name, |this, _, _: &input::Changed, cx| {
-                this.appearance.name = this.name.read(cx).content.to_string();
+                this.appearance.name = this.name.read(cx).text().to_string();
                 this.save(cx);
             }),
             cx.subscribe(&name, |_, _, _: &input::Submitted, cx| {
@@ -243,7 +243,7 @@ impl AppearanceControls {
                 let text = this
                     .custom_color
                     .read(cx)
-                    .content
+                    .text()
                     .trim()
                     .trim_start_matches('#')
                     .to_owned();
@@ -460,7 +460,7 @@ impl Render for AppearanceControls {
                                         format!("#{:06x}", this.appearance.color(&this.project));
                                     this.custom_color.update(cx, |input, cx| {
                                         input.set_text(color, cx);
-                                        input.select_range(0..input.content.len(), cx);
+                                        input.select_range(0..input.text().len(), cx);
                                     });
                                     window.focus(&this.custom_color.focus_handle(cx), cx);
                                 }

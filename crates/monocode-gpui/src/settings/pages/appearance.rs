@@ -455,7 +455,7 @@ impl SettingsView {
                                         .unwrap_or_else(|| "#4da3f5".into());
                                     this.accent_custom.update(cx, |i, cx| {
                                         i.set_text(text, cx);
-                                        i.select_range(0..i.content.len(), cx);
+                                        i.select_range(0..i.text().len(), cx);
                                     });
                                     window.focus(&this.accent_custom.focus_handle(cx), cx);
                                 }

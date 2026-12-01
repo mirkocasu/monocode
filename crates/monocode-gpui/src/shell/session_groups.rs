@@ -923,7 +923,7 @@ impl Shell {
         let Some(renaming) = self.renaming.take() else {
             return;
         };
-        let name = renaming.input.read(cx).content.trim().to_string();
+        let name = renaming.input.read(cx).text().trim().to_string();
         if commit && !name.is_empty() {
             match renaming.target {
                 RenameTarget::Session(id) => {
@@ -1697,7 +1697,7 @@ impl Shell {
         };
         let id = dialog.id;
         let item = if keep {
-            match parse_github_work_item(dialog.input.read(cx).content.trim()) {
+            match parse_github_work_item(dialog.input.read(cx).text().trim()) {
                 Some(item) => Some(item),
                 None => {
                     dialog.error = Some("Enter a valid GitHub issue or pull request URL.".into());

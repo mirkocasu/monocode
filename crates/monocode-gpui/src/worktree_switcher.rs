@@ -224,7 +224,7 @@ impl WorktreeSwitcher {
         self.search.focus_handle(cx)
     }
     fn query(&self, cx: &gpui::App) -> String {
-        self.search.read(cx).content.trim().to_owned()
+        self.search.read(cx).text().trim().to_owned()
     }
     /// Any new name can become a worktree, even one that also matches a
     /// path or a fixed label; a branch that already has one cannot.

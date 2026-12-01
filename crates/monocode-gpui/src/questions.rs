@@ -2,8 +2,9 @@
 //! pages, laid over the composer it temporarily replaces.
 use crate::{input, theme::*};
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Context, Entity, EntityId, EventEmitter, FocusHandle,
-    Focusable, Hsla, MouseButton, Role, Subscription, Window, canvas, div, prelude::*, px,
+    Animation, AnimationExt, AnyElement, App, Context, ElementId, Entity, EntityId, EventEmitter,
+    FocusHandle, Focusable, Hsla, MouseButton, Role, Subscription, Window, canvas, div, prelude::*,
+    px,
 };
 use monocode_core::agent::Question;
 use std::time::{Duration, Instant};
@@ -14,6 +15,21 @@ const FADE: Duration = Duration::from_millis(200);
 const SLIDE: Duration = Duration::from_millis(260);
 const SLIDE_DISTANCE: f32 = 28.;
 const RADIUS: f32 = 12.;
+/// The header shows "Optional" until this long before the deadline, then a
+/// countdown that changes every second.
+const COUNTDOWN_MS: u64 = 60_000;
+
+fn option_id(question: usize, option: usize) -> ElementId {
+    ElementId::NamedInteger(format!("question-option-{question}").into(), option as u64)
+}
+
+/// How long the countdown can sleep before its label next changes.
+fn next_tick(deadline: u64, now: u64) -> Duration {
+    match deadline.saturating_sub(now) {
+        remaining if remaining > COUNTDOWN_MS => Duration::from_millis(remaining - COUNTDOWN_MS),
+        _ => Duration::from_secs(1),
+    }
+}
 
 pub(crate) struct Answered {
     pub id: String,
@@ -69,7 +85,7 @@ impl QuestionCard {
                 cx.subscribe(field, move |this, field, _: &input::Changed, cx| {
                     this.keep_open(cx);
                     // A typed answer replaces a single choice rather than joining it.
-                    if !this.request.items[ix].multiple && !field.read(cx).content.trim().is_empty()
+                    if !this.request.items[ix].multiple && !field.read(cx).text().trim().is_empty()
                     {
                         this.selected[ix].clear();
                     }
@@ -85,10 +101,11 @@ impl QuestionCard {
             })
         }));
         let selected = vec![Vec::new(); request.items.len()];
-        let clock = request.auto_resolve_at.map(|_| {
+        let clock = request.auto_resolve_at.map(|deadline| {
             cx.spawn(async move |this, cx| {
                 loop {
-                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    let wait = next_tick(deadline, monocode_core::time::now_ms());
+                    cx.background_executor().timer(wait).await;
                     if !this
                         .update(cx, |this, cx| {
                             cx.notify();
@@ -161,7 +178,7 @@ impl QuestionCard {
             .enumerate()
             .map(|(ix, item)| {
                 let mut answers = self.selected[ix].clone();
-                let text = self.fields[ix].read(cx).content.trim();
+                let text = self.fields[ix].read(cx).text().trim();
                 if item.allow_custom && !text.is_empty() {
                     if !item.multiple {
                         answers.clear();
@@ -175,7 +192,7 @@ impl QuestionCard {
     fn answered(&self, ix: usize, cx: &App) -> bool {
         !self.selected[ix].is_empty()
             || (self.request.items[ix].allow_custom
-                && !self.fields[ix].read(cx).content.trim().is_empty())
+                && !self.fields[ix].read(cx).text().trim().is_empty())
     }
     fn go(&mut self, step: usize, cx: &mut Context<Self>) {
         if step == self.step || step >= self.request.items.len() {
@@ -293,7 +310,7 @@ impl QuestionCard {
                 })
                 .child(
                     div()
-                        .id(("question-option", ix * 1024 + oi))
+                        .id(option_id(ix, oi))
                         .debug_selector(move || format!("question-option-{ix}-{oi}"))
                         .role(if multiple {
                             Role::CheckBox
@@ -409,7 +426,7 @@ impl QuestionCard {
         let step = self.step;
         let countdown = self.request.auto_resolve_at.map(|deadline| {
             let remaining = deadline.saturating_sub(monocode_core::time::now_ms());
-            if remaining > 60_000 {
+            if remaining > COUNTDOWN_MS {
                 "Optional".to_owned()
             } else {
                 format!("Continues in {}s", remaining.div_ceil(1000))
@@ -804,6 +821,23 @@ impl Overlay {
 mod tests {
     use super::*;
     use gpui::{TestAppContext, VisualTestContext};
+
+    #[test]
+    fn the_countdown_sleeps_through_the_optional_stretch() {
+        let second = Duration::from_secs(1);
+        assert_eq!(next_tick(600_000, 0), Duration::from_millis(540_000));
+        assert_eq!(next_tick(61_000, 0), second);
+        assert_eq!(next_tick(60_000, 0), second);
+        assert_eq!(next_tick(30_000, 0), second);
+        assert_eq!(next_tick(0, 5_000), second, "past the deadline");
+    }
+
+    #[test]
+    fn option_ids_stay_distinct_across_questions_however_many_options_there_are() {
+        assert_ne!(option_id(0, 1024), option_id(1, 0));
+        assert_ne!(option_id(0, 3), option_id(1, 3));
+        assert_eq!(option_id(2, 5), option_id(2, 5));
+    }
     use monocode_core::agent::{QuestionItem, QuestionOption};
     use std::{cell::RefCell, rc::Rc};
 

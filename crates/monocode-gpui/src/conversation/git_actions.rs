@@ -867,7 +867,7 @@ mod tests {
                     .update(cx, |input, cx| input.set_text("/commit".into(), cx));
                 view.send(cx);
                 assert!(view.follow_ups.state.messages.is_empty(), "never queued");
-                assert_eq!(view.input.read(cx).content, "/commit", "draft kept");
+                assert_eq!(view.input.read(cx).text(), "/commit", "draft kept");
 
                 // Works without the pill: the agent finds its own changes.
                 view.busy = false;
@@ -876,7 +876,7 @@ mod tests {
                     .update(cx, |input, cx| input.set_text("/Commit ".into(), cx));
                 view.send(cx);
                 assert!(view.busy);
-                assert!(view.input.read(cx).content.is_empty());
+                assert!(view.input.read(cx).text().is_empty());
                 let rows = view.transcript.read(cx).source_rows();
                 assert_eq!(
                     rows.iter()

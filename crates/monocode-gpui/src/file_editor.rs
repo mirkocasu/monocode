@@ -381,19 +381,19 @@ impl FileEditor {
         self.preview = false;
         self.input.update(cx, |input, cx| {
             let mut start = 0;
-            for _ in 1..line.min(input.content.len() + 1) {
-                if let Some(n) = input.content[start..].find('\n') {
+            for _ in 1..line.min(input.text().len() + 1) {
+                if let Some(n) = input.text()[start..].find('\n') {
                     start += n + 1;
                 } else {
-                    start = input.content.len();
+                    start = input.text().len();
                     break;
                 }
             }
-            let end = input.content[start..]
+            let end = input.text()[start..]
                 .find('\n')
-                .map_or(input.content.len(), |n| start + n);
+                .map_or(input.text().len(), |n| start + n);
             let at = start
-                + input.content[start..end]
+                + input.text()[start..end]
                     .char_indices()
                     .nth(column.saturating_sub(1))
                     .map_or(end - start, |(at, _)| at);
@@ -596,7 +596,7 @@ impl FileEditor {
     fn edited(&mut self, cx: &mut Context<Self>) {
         self.selection.dismiss();
         let Some(doc) = self.document() else { return };
-        let dirty = self.input.read(cx).content.as_ref() != doc.text;
+        let dirty = self.input.read(cx).text().as_ref() != doc.text;
         self.set_dirty(dirty, cx);
         self.schedule_analysis(cx);
         self.schedule_autosave(cx);
@@ -651,7 +651,7 @@ impl FileEditor {
         {
             self.analysis_passes += 1;
         }
-        let text = self.input.read(cx).content.clone();
+        let text = self.input.read(cx).text().clone();
         let original = self.git_original.clone();
         let path = self.path.clone();
         let syntax = self.syntax.clone();
@@ -695,7 +695,7 @@ impl FileEditor {
             let _ = this.update(cx, |this, cx| {
                 this.analysis = None;
                 if let Some(result) = result
-                    && this.input.read(cx).content == text
+                    && *this.input.read(cx).text() == text
                     && this.git_original == original
                 {
                     match result {
@@ -751,7 +751,7 @@ impl FileEditor {
         if self.document().is_none() || self.saving || self.input.read(cx).is_composing() {
             return;
         }
-        let source = self.input.read(cx).content.clone();
+        let source = self.input.read(cx).text().clone();
         let at = self.input.read(cx).selection_range().end;
         let path = self.path.clone();
         self.formatting = Some(cx.spawn(async move |this, cx| {
@@ -761,7 +761,7 @@ impl FileEditor {
                 .spawn(async move { crate::file_editor::analysis::format(&path, &text, at) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.input.read(cx).content == source
+                if *this.input.read(cx).text() == source
                     && !this.input.read(cx).is_composing()
                     && let Ok(Some(result)) = result
                     && result.formatted != source.as_ref()
@@ -777,7 +777,7 @@ impl FileEditor {
         if self.saving || self.input.read(cx).is_composing() || self.document().is_none() {
             return;
         }
-        let source = self.input.read(cx).content.clone();
+        let source = self.input.read(cx).text().clone();
         let at = self.input.read(cx).selection_range().end;
         let path = self.path.clone();
         let format = cx
@@ -793,7 +793,7 @@ impl FileEditor {
                     .spawn(async move { crate::file_editor::analysis::format(&path, &text, at) })
                     .await;
                 let _ = this.update(cx, |this, cx| {
-                    if this.input.read(cx).content == source
+                    if *this.input.read(cx).text() == source
                         && !this.input.read(cx).is_composing()
                         && let Ok(Some(result)) = result
                         && result.formatted != source.as_ref()
@@ -823,7 +823,7 @@ impl FileEditor {
                 Some((
                     PathBuf::from(&this.path),
                     doc,
-                    this.input.read(cx).content.to_string(),
+                    this.input.read(cx).text().to_string(),
                 ))
             }) else {
                 return;
@@ -898,7 +898,7 @@ impl FileEditor {
     }
     fn update_preview(&mut self, cx: &mut Context<Self>) {
         if self.preview && self.is_svg() {
-            let bytes = self.input.read(cx).content.as_bytes().to_vec();
+            let bytes = self.input.read(cx).text().as_bytes().to_vec();
             let renderer = cx.svg_renderer();
             let work = cx.background_executor().spawn(async move {
                 Image::from_bytes(ImageFormat::Svg, bytes)
@@ -917,7 +917,7 @@ impl FileEditor {
             }));
         }
         if self.preview && self.is_markdown() {
-            let text = self.input.read(cx).content.clone();
+            let text = self.input.read(cx).text().clone();
             if self.markdown.is_none() || self.markdown_source != text {
                 self.markdown_source = text.clone();
                 let base = PathBuf::from(&self.path)
@@ -951,10 +951,10 @@ impl FileEditor {
         if !self.search_open {
             self.search_open = true;
             let input = self.input.read(cx);
-            let selected = input.content[input.selection_range()].to_owned();
+            let selected = input.text()[input.selection_range()].to_owned();
             if !selected.is_empty() && !selected.contains('\n') {
                 self.search.update(cx, |i, cx| i.set_text(selected, cx));
-            } else if !self.search.read(cx).content.is_empty() {
+            } else if !self.search.read(cx).text().is_empty() {
                 // Closing Find dropped the matches of the query still in it.
                 self.find_matches(cx);
             }
@@ -967,9 +967,9 @@ impl FileEditor {
         {
             self.searches += 1;
         }
-        let source = self.input.read(cx).content.clone();
-        let query = self.search.read(cx).content.clone();
-        let replacement = self.replacement.read(cx).content.clone();
+        let source = self.input.read(cx).text().clone();
+        let query = self.search.read(cx).text().clone();
+        let replacement = self.replacement.read(cx).text().clone();
         let (case, word, regex) = (self.match_case, self.whole_word, self.regex);
         let previous = self
             .matches
@@ -993,7 +993,7 @@ impl FileEditor {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.input.read(cx).content != source {
+                if *this.input.read(cx).text() != source {
                     return;
                 }
                 (this.matches, this.search_problem) = search::outcome(result);
@@ -1029,7 +1029,7 @@ impl FileEditor {
         if self.input.read(cx).is_composing() || self.matches.is_empty() {
             return;
         }
-        let mut text = self.input.read(cx).content.to_string();
+        let mut text = self.input.read(cx).text().to_string();
         let cursor = if all {
             for m in self.matches.iter().rev() {
                 text.replace_range(m.from..m.to, &m.insert);
@@ -1041,7 +1041,7 @@ impl FileEditor {
             m.from + m.insert.len()
         };
         self.input.update(cx, |i, cx| {
-            i.replace_bytes(0..i.content.len(), &text, cursor, cx)
+            i.replace_bytes(0..i.text().len(), &text, cursor, cx)
         });
     }
     fn step_change(&mut self, backwards: bool, cx: &mut Context<Self>) {
@@ -1362,7 +1362,7 @@ mod tests {
                 assert_eq!(input.editor_analysis().changes.len(), 1);
                 assert!(!input.editor_analysis().diagnostics.is_empty());
                 view.input.update(cx, |input, cx| {
-                    input.select_range(0..input.content.len(), cx);
+                    input.select_range(0..input.text().len(), cx);
                     input.replace_text_in_range(None, base, w, cx);
                 });
             })
@@ -1533,7 +1533,7 @@ mod tests {
                 assert!(e.document().is_some());
                 assert!(!e.dirty);
                 assert_eq!(
-                    e.input.read(cx).content.as_ref(),
+                    e.input.read(cx).text().as_ref(),
                     "fn hello() {}\n// hello 🙂\n"
                 );
                 e.open_search(w, cx);
@@ -1578,7 +1578,7 @@ mod tests {
             .update(cx, |e, _, cx| {
                 assert!(e.disk_changed);
                 assert!(e.dirty);
-                assert!(e.input.read(cx).content.contains("draft"));
+                assert!(e.input.read(cx).text().contains("draft"));
                 e.save(cx);
             })
             .unwrap();

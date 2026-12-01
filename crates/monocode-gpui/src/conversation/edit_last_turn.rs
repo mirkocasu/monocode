@@ -130,14 +130,14 @@ impl Conversation {
                     Ok(edit)
                         if this.summary.provider_id == binding
                             && edit.matches(this.transcript.read(cx).source_rows())
-                            && this.input.read(cx).content.is_empty()
+                            && this.input.read(cx).text().is_empty()
                             && this.attachments.is_empty()
                             && !this.busy
                             && !this.input.read(cx).is_composing() =>
                     {
                         this.input
                             .update(cx, |input, cx| input.set_text(edit.prompt.clone(), cx));
-                        this.attachments = edit.attachments.clone();
+                        this.attachments.paths = edit.attachments.clone();
                         this.editing_last_turn.prepared = Some(edit);
                         this.status = "Editing last message — send to replace its turn".into();
                     }
@@ -184,7 +184,7 @@ impl Conversation {
         let Some(edit) = self.editing_last_turn.prepared.clone() else {
             return false;
         };
-        if self.input.read(cx).content.is_empty() && self.attachments.is_empty() {
+        if self.input.read(cx).text().is_empty() && self.attachments.is_empty() {
             // Clearing the recalled prompt cancels the edit without touching
             // either provider or history. The next new prompt sends normally.
             self.editing_last_turn.prepared = None;
@@ -193,7 +193,7 @@ impl Conversation {
             cx.notify();
             return true;
         }
-        let text = self.input.read(cx).content.trim();
+        let text = self.input.read(cx).text().trim();
         if text.eq_ignore_ascii_case("/compact")
             || text.eq_ignore_ascii_case("/mcp")
             || ["btw", "draft", "add-to-folder"]
@@ -256,8 +256,8 @@ impl Conversation {
             model: self.model.clone(),
             settings,
         };
-        let prompt = self.input.read(cx).content.to_string();
-        let attachments = self.attachments.clone();
+        let prompt = self.input.read(cx).text().to_string();
+        let attachments = self.attachments.paths.clone();
         let checked_attachments = attachments.clone();
         self.editing_last_turn.active = true;
         // Keep the visible draft in place until confirmation, including on a
@@ -300,7 +300,7 @@ impl Conversation {
                         this.transcript.update(cx,|view,cx| view.replace_history(edit.rows[..edit.start].to_vec(),cx));
                         this.summary.has_messages = edit.start > 0;
                         this.context = None;
-                        if this.input.read(cx).content.as_str() == prompt && this.attachments == attachments {
+                        if this.input.read(cx).text().as_str() == prompt && this.attachments.paths == attachments {
                             // Normal submit still owns mode commands, attachments,
                             // account checks, durable acceptance and failure recovery.
                             this.send(cx);
@@ -406,15 +406,15 @@ mod tests {
             chat.loaded = true;
             chat.input
                 .update(cx, |input, cx| input.set_text("New draft".into(), cx));
-            chat.attachments.push("/tmp/new.png".into());
+            chat.attachments.paths.push("/tmp/new.png".into());
             chat.follow_ups.state.draft = Some(monocode_core::follow_up::Message {
                 id: "saved".into(),
                 text: "Existing draft".into(),
                 ..Default::default()
             });
             chat.preserve_interrupted_edit("Edited prompt".into(), Vec::new(), 0, cx);
-            assert_eq!(chat.input.read(cx).content, "New draft");
-            assert_eq!(chat.attachments, vec![PathBuf::from("/tmp/new.png")]);
+            assert_eq!(chat.input.read(cx).text(), "New draft");
+            assert_eq!(chat.attachments.paths, vec![PathBuf::from("/tmp/new.png")]);
             assert_eq!(
                 chat.follow_ups.state.draft.as_ref().unwrap().text,
                 "Existing draft"
@@ -448,10 +448,10 @@ mod tests {
                 .update(cx, |input, cx| input.set_text("/compact".into(), cx));
             assert!(chat.submit_edited(cx));
             assert!(chat.editing_last_turn.pending());
-            assert_eq!(chat.input.read(cx).content, "/compact");
+            assert_eq!(chat.input.read(cx).text(), "/compact");
             assert!(chat.cancel_edit_last_turn(cx));
             assert!(!chat.editing_last_turn.pending());
-            assert_eq!(chat.input.read(cx).content, "/compact");
+            assert_eq!(chat.input.read(cx).text(), "/compact");
             assert_eq!(
                 locked(&chat.store)
                     .unwrap()
@@ -491,7 +491,7 @@ mod tests {
             });
             assert!(chat.submit_edited(cx));
             assert!(chat.editing_last_turn.blocked);
-            assert_eq!(chat.input.read(cx).content, "Unsent edited prompt");
+            assert_eq!(chat.input.read(cx).text(), "Unsent edited prompt");
             assert!(!chat.cancel_edit_last_turn(cx));
         });
     }

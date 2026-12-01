@@ -132,7 +132,7 @@ pub(super) fn bind_session_search(
     cx: &mut Context<Shell>,
 ) -> Subscription {
     cx.subscribe(search, |this, input, _: &input::Changed, cx| {
-        let query = input.read(cx).content.trim().to_lowercase();
+        let query = input.read(cx).text().trim().to_lowercase();
         if this.query == query {
             return;
         }
@@ -608,7 +608,7 @@ impl Shell {
                     .child(self.classic_session_search.clone())
                     .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                         if event.keystroke.key == "escape" {
-                            if !this.classic_session_search.read(cx).content.is_empty() {
+                            if !this.classic_session_search.read(cx).text().is_empty() {
                                 this.classic_session_search
                                     .update(cx, |input, cx| input.set_text(String::new(), cx));
                             }

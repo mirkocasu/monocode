@@ -1,0 +1,232 @@
+//! Files a composer sends with its prompt, shared by the session composer and
+//! the quick composer: dropped, chosen and pasted files are checked off the UI
+//! thread, and pasted images are written there too.
+use crate::transcript::attachments::{Origin, Photo};
+use gpui::{AppContext, ClipboardItem, Context, Entity, Image};
+use monocode_core::composer::{MAX_ATTACHMENTS, MAX_EMBED_BYTES, image_mime, validate_attachments};
+use std::{collections::HashMap, path::PathBuf};
+
+/// Reaches a view's [`Attachments`] again when a background read finishes.
+pub(crate) type Field<V> = fn(&mut V) -> &mut Attachments;
+
+#[derive(Default)]
+pub(crate) struct Attachments {
+    pub paths: Vec<PathBuf>,
+    /// Files dropped while a read runs; they wait for it rather than being
+    /// lost, as rapid successive drops would otherwise be.
+    pending: Vec<PathBuf>,
+    pub reading: bool,
+    pub error: Option<String>,
+    photos: HashMap<PathBuf, Entity<Photo>>,
+}
+impl Attachments {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+    pub(crate) fn take(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.paths)
+    }
+    pub(crate) fn remove(&mut self, ix: usize) -> Option<PathBuf> {
+        (ix < self.paths.len()).then(|| self.paths.remove(ix))
+    }
+    /// Adds `paths` once they and the files already attached pass the
+    /// attachment limits.
+    pub(crate) fn add<V: 'static>(
+        &mut self,
+        paths: Vec<PathBuf>,
+        field: Field<V>,
+        cx: &mut Context<V>,
+    ) {
+        for path in paths {
+            if !self.paths.contains(&path) && !self.pending.contains(&path) {
+                self.pending.push(path);
+            }
+        }
+        if self.reading || self.pending.is_empty() {
+            return;
+        }
+        let incoming = std::mem::take(&mut self.pending);
+        let mut all = self.paths.clone();
+        all.extend(incoming.iter().cloned());
+        self.reading = true;
+        let work = cx
+            .background_executor()
+            .spawn(async move { validate_attachments(&all).map(|_| incoming) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| field(this).finish(result, field, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+    /// Attaches the clipboard's files, or else its images written into the
+    /// folder `dir` names. Returns whether the clipboard held either.
+    pub(crate) fn paste<V: 'static>(
+        &mut self,
+        clipboard: ClipboardItem,
+        dir: impl FnOnce() -> Result<PathBuf, String> + Send + 'static,
+        field: Field<V>,
+        cx: &mut Context<V>,
+    ) -> bool {
+        let mut paths = Vec::new();
+        let mut images = Vec::new();
+        for entry in clipboard.entries() {
+            match entry {
+                gpui::ClipboardEntry::ExternalPaths(p) => paths.extend(p.paths().iter().cloned()),
+                gpui::ClipboardEntry::Image(image) => images.push(image.clone()),
+                _ => {}
+            }
+        }
+        if !paths.is_empty() {
+            self.add(paths, field, cx);
+            return true;
+        }
+        if images.is_empty() {
+            return false;
+        }
+        if !self.reading {
+            self.write_images(images, dir, field, cx);
+        }
+        true
+    }
+    fn write_images<V: 'static>(
+        &mut self,
+        images: Vec<Image>,
+        dir: impl FnOnce() -> Result<PathBuf, String> + Send + 'static,
+        field: Field<V>,
+        cx: &mut Context<V>,
+    ) {
+        self.reading = true;
+        let mut all = self.paths.clone();
+        let existing = all.len();
+        let work = cx.background_executor().spawn(async move {
+            if all.len() + images.len() > MAX_ATTACHMENTS
+                || images.iter().map(|i| i.bytes().len() as u64).sum::<u64>() > MAX_EMBED_BYTES
+            {
+                return Err(format!(
+                    "Attach up to {MAX_ATTACHMENTS} files totalling {} MB.",
+                    MAX_EMBED_BYTES / (1024 * 1024)
+                ));
+            }
+            let root = dir()?;
+            std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+            for image in images {
+                let path = root.join(format!(
+                    "pasted-{}.{}",
+                    monocode_core::util::ids::new_id(),
+                    image.format().extension()
+                ));
+                std::fs::write(&path, image.bytes()).map_err(|e| e.to_string())?;
+                all.push(path);
+            }
+            validate_attachments(&all)?;
+            Ok(all.split_off(existing))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| field(this).finish(result, field, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+    fn finish<V: 'static>(
+        &mut self,
+        result: Result<Vec<PathBuf>, String>,
+        field: Field<V>,
+        cx: &mut Context<V>,
+    ) {
+        self.reading = false;
+        match result {
+            Ok(paths) => {
+                // Keep removals made while the background read ran.
+                for path in paths {
+                    if !self.paths.contains(&path) {
+                        self.paths.push(path);
+                    }
+                }
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error),
+        }
+        let pending = std::mem::take(&mut self.pending);
+        self.add(pending, field, cx);
+        cx.notify();
+    }
+    /// The thumbnail of each attached image. Removed chips release theirs.
+    pub(crate) fn photos<V: 'static>(
+        &mut self,
+        cx: &mut Context<V>,
+    ) -> &HashMap<PathBuf, Entity<Photo>> {
+        let paths = &self.paths;
+        self.photos.retain(|path, _| paths.contains(path));
+        for path in &self.paths {
+            if let Some(mime) = image_mime(path)
+                && !self.photos.contains_key(path)
+            {
+                let origin = Origin::Path(path.clone());
+                let photo = cx.new(|cx| Photo::new(origin, mime.into(), false, cx));
+                self.photos.insert(path.clone(), photo);
+            }
+        }
+        &self.photos
+    }
+    #[cfg(test)]
+    pub(crate) fn photo_count(&self) -> usize {
+        self.photos.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    struct Composer {
+        attachments: Attachments,
+    }
+    fn field(composer: &mut Composer) -> &mut Attachments {
+        &mut composer.attachments
+    }
+
+    #[gpui::test]
+    fn drops_during_a_read_wait_for_it_and_a_bad_file_reports_an_error(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!(
+            "monocode-attachments-{}",
+            monocode_core::util::ids::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let [a, b] = ["a.txt", "b.txt"].map(|name| dir.join(name));
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        let composer = cx.new(|_| Composer {
+            attachments: Attachments::default(),
+        });
+        composer.update(cx, |c, cx| {
+            c.attachments.add(vec![a.clone()], field, cx);
+            assert!(c.attachments.reading);
+            c.attachments.add(vec![b.clone(), a.clone()], field, cx);
+            assert!(c.attachments.is_empty());
+        });
+        cx.run_until_parked();
+        composer.read_with(cx, |c, _| {
+            assert_eq!(c.attachments.paths, [a.clone(), b.clone()]);
+            assert!(!c.attachments.reading);
+            assert!(c.attachments.error.is_none());
+        });
+        composer.update(cx, |c, cx| {
+            c.attachments.add(vec![dir.join("missing.txt")], field, cx)
+        });
+        cx.run_until_parked();
+        composer.read_with(cx, |c, _| {
+            assert_eq!(c.attachments.paths.len(), 2);
+            assert!(
+                c.attachments
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .contains("missing.txt")
+            );
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

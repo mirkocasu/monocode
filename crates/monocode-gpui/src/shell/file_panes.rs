@@ -201,7 +201,7 @@ mod tests {
                     "the original live Mono conversation is retained"
                 );
                 assert_eq!(
-                    restored.read(cx).input.read(cx).content.as_ref(),
+                    restored.read(cx).input.read(cx).text().as_ref(),
                     "Keep my Mono draft"
                 );
                 assert!(restored.read(cx).input.focus_handle(cx).is_focused(w));
@@ -557,7 +557,7 @@ mod tests {
                 assert_eq!(shell.workspace.active, Some(session));
                 assert_eq!(shell.sessions[&session], chat);
                 assert_eq!(
-                    chat.read(cx).input.read(cx).content.as_ref(),
+                    chat.read(cx).input.read(cx).text().as_ref(),
                     "Keep this draft"
                 );
                 assert_eq!(shell.reviews[&file], review);

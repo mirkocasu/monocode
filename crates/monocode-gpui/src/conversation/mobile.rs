@@ -112,8 +112,8 @@ impl Conversation {
             );
             return;
         }
-        let composer_busy = self.attaching
-            || !self.input.read(cx).content.is_empty()
+        let composer_busy = self.attachments.reading
+            || !self.input.read(cx).text().is_empty()
             || !self.attachments.is_empty();
         if self.busy
             || self.stopping
@@ -123,9 +123,9 @@ impl Conversation {
             || self.settings.pending_provider_switch.is_some()
             || (!self.follow_ups.state.messages.is_empty() && !self.follow_ups.state.paused)
         {
-            let composer = std::mem::replace(&mut self.attachments, attachments);
+            let composer = std::mem::replace(&mut self.attachments.paths, attachments);
             self.enqueue_follow_up(prompt, None, cx);
-            self.attachments = composer;
+            self.attachments.paths = composer;
             if !self.busy {
                 self.pump_follow_ups(cx);
             }
@@ -133,7 +133,7 @@ impl Conversation {
             cx.notify();
             return;
         }
-        self.attachments = attachments;
+        self.attachments.paths = attachments;
         self.input.update(cx, |i, cx| i.set_text(prompt, cx));
         self.send(cx);
         cx.emit(SessionChanged);

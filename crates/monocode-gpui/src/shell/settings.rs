@@ -421,7 +421,7 @@ impl Shell {
                     }
                     Err(error) => {
                         let prompt = window.prompt(
-                            gpui::PromptLevel::Critical,
+                            gpui::PromptLevel::Warning,
                             "Cannot use this image",
                             Some(&error),
                             &["OK"],
@@ -579,7 +579,7 @@ impl Shell {
     }
     fn delete_from_settings(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let prompt = window.prompt(
-            gpui::PromptLevel::Warning,
+            gpui::PromptLevel::Critical,
             "Delete this conversation permanently?",
             Some("Its messages and saved settings will be removed."),
             &["Delete", "Cancel"],

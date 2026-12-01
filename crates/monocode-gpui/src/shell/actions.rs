@@ -255,7 +255,12 @@ impl Shell {
             .and_then(|id| self.project_actions().iter().find(|a| a.id == *id))
             .cloned();
         let name = cx.new(|cx| input::Input::field("Action name", "Test", content(0.3), cx));
-        let command = cx.new(input::Input::action_command);
+        let command = cx.new(|cx| {
+            input::Input::textarea(cx)
+                .label("Command")
+                .placeholder("bun test")
+                .rows(60., 120.)
+        });
         if let Some(action) = &existing {
             name.update(cx, |i, cx| i.set_text(action.name.clone(), cx));
             command.update(cx, |i, cx| i.set_text(action.command.clone(), cx));
@@ -308,8 +313,8 @@ impl Shell {
         let Some(dialog) = &mut self.action_dialog else {
             return;
         };
-        let name = dialog.name.read(cx).content.trim().to_owned();
-        let command = dialog.command.read(cx).content.trim().to_owned();
+        let name = dialog.name.read(cx).text().trim().to_owned();
+        let command = dialog.command.read(cx).text().trim().to_owned();
         if name.is_empty() || command.is_empty() {
             dialog.error = Some("Give the action a name and a command.".into());
             cx.notify();

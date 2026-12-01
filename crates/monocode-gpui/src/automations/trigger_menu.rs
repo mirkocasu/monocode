@@ -48,7 +48,7 @@ impl TriggerMenu {
         cx: &App,
     ) -> Vec<MenuItem> {
         let header = search.read(cx);
-        let query = header.input.read(cx).content.to_lowercase();
+        let query = header.input.read(cx).text().to_lowercase();
         let mut items = vec![MenuItem::Custom(
             search.clone().into(),
             header.input.read(cx).focus_handle(cx),

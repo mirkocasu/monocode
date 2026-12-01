@@ -986,7 +986,7 @@ impl Menu {
         let focus = cx.focus_handle();
         let active = items
             .iter()
-            .position(|item| matches!(item, MenuItem::Action(_)));
+            .position(|item| matches!(item, MenuItem::Action(action) if !action.disabled));
         Self {
             label: label.into(),
             rows: items.iter().map(|_| AnchorSlot::default()).collect(),
@@ -1179,17 +1179,25 @@ impl Menu {
         }
     }
     fn step(&mut self, direction: isize, cx: &mut Context<Self>) {
-        let count = self.submenu_items().len();
-        if count > 0 {
-            let next = match self.sub_active {
-                None if direction > 0 => 0,
-                None => count - 1,
-                Some(at) => (at as isize + direction).rem_euclid(count as isize) as usize,
-            };
-            self.sub_active = Some(next);
+        let sub = self.submenu_items();
+        if !sub.is_empty() {
+            let enabled: Vec<_> = (0..sub.len()).filter(|ix| !sub[*ix].disabled).collect();
+            let next = match self
+                .sub_active
+                .and_then(|at| enabled.iter().position(|ix| *ix == at))
+            {
+                None if direction > 0 => enabled.first(),
+                None => enabled.last(),
+                Some(at) => enabled
+                    .get((at as isize + direction).rem_euclid(enabled.len() as isize) as usize),
+            }
+            .copied();
+            if next.is_some() {
+                self.sub_active = next;
+            }
         } else {
             let ids: Vec<_> = (0..self.items.len())
-                .filter(|ix| self.action(*ix).is_some())
+                .filter(|ix| self.action(*ix).is_some_and(|a| !a.disabled))
                 .collect();
             if ids.is_empty() {
                 return;
@@ -1811,6 +1819,62 @@ mod tests {
             assert_eq!(entrance_offset(side, 0.), from);
             assert_eq!(entrance_offset(side, 1.), Point::default());
         }
+    }
+
+    #[gpui::test]
+    fn keyboard_steps_skip_disabled_menu_rows(cx: &mut gpui::TestAppContext) {
+        let action = |id: &'static str, disabled: bool| {
+            MenuItem::Action(Box::new(MenuAction::new(id, id).disabled(disabled)))
+        };
+        let menu = cx.update(|cx| {
+            cx.new(|cx| {
+                Menu::embedded(
+                    "Test",
+                    vec![
+                        action("off", true),
+                        action("a", false),
+                        action("dead", true),
+                        action("b", false),
+                    ],
+                    cx,
+                )
+            })
+        });
+        let active = |cx: &mut gpui::TestAppContext| menu.read_with(cx, |menu, _| menu.active);
+        assert_eq!(active(cx), Some(1), "the first row that can be picked");
+        for expected in [3, 1, 3] {
+            menu.update(cx, |menu, cx| menu.step(1, cx));
+            assert_eq!(active(cx), Some(expected));
+        }
+        menu.update(cx, |menu, cx| menu.step(-1, cx));
+        assert_eq!(active(cx), Some(1));
+
+        let submenu = cx.update(|cx| {
+            cx.new(|cx| {
+                let mut menu = Menu::embedded(
+                    "Test",
+                    vec![MenuItem::Action(Box::new(
+                        MenuAction::new("parent", "Parent").submenu(vec![
+                            MenuAction::new("x", "x").disabled(true),
+                            MenuAction::new("y", "y"),
+                            MenuAction::new("z", "z").disabled(true),
+                            MenuAction::new("w", "w"),
+                        ]),
+                    ))],
+                    cx,
+                );
+                menu.submenu = Some(0);
+                menu
+            })
+        });
+        let sub_active =
+            |cx: &mut gpui::TestAppContext| submenu.read_with(cx, |menu, _| menu.sub_active);
+        for expected in [1, 3, 1] {
+            submenu.update(cx, |menu, cx| menu.step(1, cx));
+            assert_eq!(sub_active(cx), Some(expected));
+        }
+        submenu.update(cx, |menu, cx| menu.step(-1, cx));
+        assert_eq!(sub_active(cx), Some(3));
     }
 
     struct MotionHost {

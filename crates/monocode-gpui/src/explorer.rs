@@ -521,7 +521,7 @@ impl Explorer {
         }
     }
     fn issue(&self, cx: &App) -> Option<files::NameIssue> {
-        let value = self.name_input.read(cx).content.to_string();
+        let value = self.name_input.read(cx).text().to_string();
         let siblings = match self.naming.as_ref()? {
             NameMode::Create { parent, .. } => self.siblings(parent, None),
             NameMode::Rename { path, .. } => self.siblings(&parent_of(path), Some(basename(path))),
@@ -618,7 +618,7 @@ impl Explorer {
     /// NameRow and its NameIssueView.
     fn push_name(&self, depth: usize, is_dir: bool, lines: &mut Vec<Line>, cx: &App) {
         lines.push(Line::Name { depth, is_dir });
-        let value = self.name_input.read(cx).content.to_string();
+        let value = self.name_input.read(cx).text().to_string();
         let issue = self.issue(cx);
         let show = self.name_error.is_some()
             || issue.as_ref().is_some_and(|i| {
@@ -784,7 +784,7 @@ impl Explorer {
             self.rebuild(cx);
             return;
         }
-        let raw = self.name_input.read(cx).content.to_string();
+        let raw = self.name_input.read(cx).text().to_string();
         let name = files::well_formed_file_name(&raw);
         match mode {
             NameMode::Rename { path, is_dir } => {
@@ -1347,7 +1347,7 @@ impl Explorer {
                 )
                 .into_any_element(),
             Line::Name { depth, is_dir } => {
-                let leaf = files::leaf_name(&self.name_input.read(cx).content);
+                let leaf = files::leaf_name(self.name_input.read(cx).text());
                 div()
                     .key_context("ExplorerName")
                     .on_action(cx.listener(|this, _: &CancelName, window, cx| {

@@ -71,7 +71,7 @@ impl ColorPicker {
             field
         });
         let change = cx.subscribe(&hex, |this, field, _: &input::Changed, cx| {
-            let text = field.read(cx).content.trim();
+            let text = field.read(cx).text().trim();
             if text.len() == 7
                 && text.starts_with('#')
                 && let Ok(color) = u32::from_str_radix(&text[1..], 16)
@@ -95,7 +95,7 @@ impl ColorPicker {
         let text = format!("#{color:06x}");
         // The enclosing editor mirrors Picked back into this picker. Rewriting
         // an unchanged hex field emits Changed again and never settles.
-        if self.hex.read(cx).content.as_ref() == text {
+        if self.hex.read(cx).text().as_ref() == text {
             return;
         }
         self.hex.update(cx, |field, cx| field.set_text(text, cx));
@@ -350,7 +350,7 @@ mod tests {
         picker.update(cx, |picker, cx| picker.set_color(0x459cf7, cx));
         assert_eq!(picks.get(), 1);
         picker.update(cx, |picker, cx| {
-            assert_eq!(picker.hex.read(cx).content.as_ref(), "#459cf7");
+            assert_eq!(picker.hex.read(cx).text().as_ref(), "#459cf7");
             picker.set_color(0x459cf7, cx);
         });
         assert_eq!(picks.get(), 1);

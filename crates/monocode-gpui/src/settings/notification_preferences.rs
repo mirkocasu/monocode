@@ -1016,7 +1016,7 @@ impl SettingsView {
                                                 &format!(
                                                     "{} {}",
                                                     custom.date,
-                                                    custom.input.read(cx).content.trim()
+                                                    custom.input.read(cx).text().trim()
                                                 ),
                                                 "%Y-%m-%d %H:%M",
                                             )

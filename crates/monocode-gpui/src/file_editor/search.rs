@@ -27,7 +27,7 @@ impl FileEditor {
     pub(super) fn search_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let count = if let Some(problem) = self.search_problem {
             problem.label().into()
-        } else if self.search.read(cx).content.is_empty() {
+        } else if self.search.read(cx).text().is_empty() {
             String::new()
         } else if self.matches.is_empty() {
             "No results".into()
@@ -40,7 +40,7 @@ impl FileEditor {
             )
         };
         let bad = self.search_problem.is_some()
-            || (!self.search.read(cx).content.is_empty() && self.matches.is_empty());
+            || (!self.search.read(cx).text().is_empty() && self.matches.is_empty());
         let query = div()
             .h(px(26.))
             .min_w_0()

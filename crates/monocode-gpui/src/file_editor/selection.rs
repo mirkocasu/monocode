@@ -132,7 +132,7 @@ impl FileEditor {
             .strip_prefix(&self.cwd)
             .unwrap_or_else(|_| Path::new(&self.path))
             .to_string_lossy();
-        let Some(reference) = reference_for_selection(&path, &input.content, range.clone()) else {
+        let Some(reference) = reference_for_selection(&path, input.text(), range.clone()) else {
             return;
         };
         self.selection.target = Some(Target {

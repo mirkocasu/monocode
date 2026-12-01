@@ -9,7 +9,7 @@ impl Conversation {
     /// Returns true when this input belongs to a local command, including failures.
     /// A rejected command keeps its draft and attachments intact.
     pub(super) fn handle_local_command(&mut self, cx: &mut Context<Self>) -> bool {
-        let text = self.input.read(cx).content.trim().to_owned();
+        let text = self.input.read(cx).text().trim().to_owned();
         if text.eq_ignore_ascii_case("/mcp") {
             if self.input.read(cx).is_composing() {
                 return true;
@@ -67,7 +67,7 @@ impl Conversation {
             return;
         }
         let request = self.completion.read(cx).prepare_prompt(request);
-        let attachments = std::mem::take(&mut self.attachments);
+        let attachments = std::mem::take(&mut self.attachments.paths);
         let mut message = self.message(text.to_owned(), attachments, None, cx);
         message.prepared_prompt = Some(monocode_core::visual_bridge::requested_prompt(&request));
         self.input.update(cx, |input, cx| {
@@ -167,7 +167,7 @@ impl Conversation {
             view.run_tool_outside_turn(&compact_tool.id);
             view.patch(compact_start, vec![compact_row.clone()], cx);
         });
-        let compact_draft = self.input.read(cx).content.clone();
+        let compact_draft = self.input.read(cx).text().clone();
         let clear_command = compact_draft.trim().eq_ignore_ascii_case("/compact");
         let store = self.store.clone();
         let session = self.summary.id;
@@ -252,7 +252,7 @@ impl Conversation {
                 }
                 this.status = match result {
                     Ok(()) => {
-                        if clear_command && this.input.read(cx).content == compact_draft {
+                        if clear_command && *this.input.read(cx).text() == compact_draft {
                             this.input.update(cx, |input, cx| {
                                 input.take(cx);
                             });
@@ -311,23 +311,23 @@ mod tests {
                     assert!(!view.handle_local_command(cx));
                 }
                 view.busy = true;
-                view.attachments = vec![PathBuf::from("/tmp/visual-context.txt")];
+                view.attachments.paths = vec![PathBuf::from("/tmp/visual-context.txt")];
                 view.input
                     .update(cx, |input, cx| input.set_text("/visualize".into(), cx));
                 view.send(cx);
                 assert!(view.follow_ups.state.messages.is_empty());
-                assert_eq!(view.input.read(cx).content, "/visualize");
-                assert_eq!(view.attachments.len(), 1);
+                assert_eq!(view.input.read(cx).text(), "/visualize");
+                assert_eq!(view.attachments.paths.len(), 1);
                 assert!(view.status.contains("Wait for the current turn"));
 
                 view.busy = false;
-                view.attachments.clear();
+                view.attachments.paths.clear();
                 view.input.update(cx, |input, cx| {
                     input.set_text("/Visualize Compare the two approaches".into(), cx)
                 });
                 view.send(cx);
                 assert!(view.busy);
-                assert!(view.input.read(cx).content.is_empty());
+                assert!(view.input.read(cx).text().is_empty());
                 let rows = view.transcript.read(cx).source_rows();
                 assert_eq!(
                     rows.iter()

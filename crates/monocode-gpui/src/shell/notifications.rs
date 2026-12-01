@@ -1298,7 +1298,7 @@ impl Shell {
                             let input = view.read(cx).input.clone();
                             if !input.read(cx).is_composing() {
                                 input.update(cx, |input, cx| {
-                                    let draft = input.content.to_string();
+                                    let draft = input.text().to_string();
                                     let separator = if draft.is_empty() || draft.ends_with("\n\n") {
                                         ""
                                     } else if draft.ends_with('\n') {
@@ -1334,7 +1334,7 @@ impl Shell {
                 cx.spawn(async move |this, cx| {
                     let prompt = this.update_in(cx, |_, window, cx| {
                         window.prompt(
-                            gpui::PromptLevel::Warning,
+                            gpui::PromptLevel::Critical,
                             "Delete this conversation permanently?",
                             Some("Its messages and saved settings will be removed."),
                             &["Delete", "Cancel"],

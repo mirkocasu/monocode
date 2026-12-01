@@ -331,7 +331,7 @@ impl Shell {
                     .and_then(|v| v.settings.model.clone())
                     .or_else(|| self.session_details.get(id).and_then(|m| m.model.clone()));
                 let has_draft = live
-                    .is_some_and(|v| v.has_saved_draft() || !v.input.read(cx).content.is_empty())
+                    .is_some_and(|v| v.has_saved_draft() || !v.input.read(cx).text().is_empty())
                     || self.draft_sessions.contains(id);
                 Some(json!({
                     "id": id,

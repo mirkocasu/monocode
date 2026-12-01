@@ -787,9 +787,15 @@ fn input_chat(cx: &mut TestAppContext, text: &str) -> gpui::WindowHandle<SubmitC
             },
             |_, cx| {
                 cx.new(|cx| {
-                    let input = cx.new(crate::input::Input::new);
+                    let input = cx.new(|cx| {
+                        crate::input::Input::new(cx)
+                            .rows(crate::input::LINE_HEIGHT, crate::input::MAX_HEIGHT)
+                    });
                     input.update(cx, |input, cx| {
-                        input.mono_composer("MonoCat", cx);
+                        input.set_label("Message MonoCat");
+                        input.set_placeholder("Message MonoCat", cx);
+                        input.set_font_size(13.);
+                        input.set_rows(crate::input::LINE_HEIGHT, 144., cx);
                         input.set_text(text.to_owned(), cx);
                     });
                     let transcript = cx.new(|cx| {

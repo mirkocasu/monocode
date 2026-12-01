@@ -159,13 +159,19 @@ impl Btw {
         target: Target,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(input::Input::side_question);
+        // `rows={1}`: the side composer has no workspace bar under it.
+        let input = cx.new(|cx| {
+            input::Input::new(cx)
+                .label("By-the-way question")
+                .placeholder("Ask a side question…")
+                .rows(input::LINE_HEIGHT, input::MAX_HEIGHT)
+        });
         let submit = cx.subscribe(&input, |this, _, _: &input::Submitted, cx| {
             this.submit(cx);
         });
         let changed = cx.observe(&input, |this, input, cx| {
             if let Some(thread) = this.active_mut() {
-                thread.draft = input.read(cx).content.to_string();
+                thread.draft = input.read(cx).text().to_string();
             }
         });
         let transcript = cx.new(|_| {
@@ -247,7 +253,7 @@ impl Btw {
                     Err(error) => this.error = Some(error),
                 }
                 if let Some(text) = this.pending_submit.take()
-                    && this.input.read(cx).content == text
+                    && *this.input.read(cx).text() == text
                 {
                     this.submit(cx);
                 }
@@ -467,7 +473,7 @@ impl Btw {
                 }
                 self.parent_input.update(cx, |input, cx| {
                     input.set_text(
-                        monocode_core::composer::append_selection_quote(&input.content, text),
+                        monocode_core::composer::append_selection_quote(input.text(), text),
                         cx,
                     )
                 });
@@ -645,7 +651,7 @@ impl Btw {
         {
             return false;
         }
-        let text = self.input.read(cx).content.trim().to_owned();
+        let text = self.input.read(cx).text().trim().to_owned();
         if text.is_empty() {
             return false;
         }
@@ -1395,8 +1401,7 @@ impl Btw {
     /// The side composer: the session composer's box with only its model
     /// picker and send button (Composer `compact` and `hideTopBar`).
     fn composer_box(&self, running: bool, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
-        let can_submit =
-            !self.loading && !running && !self.input.read(cx).content.trim().is_empty();
+        let can_submit = !self.loading && !running && !self.input.read(cx).text().trim().is_empty();
         let (provider, model) = self
             .active()
             .map(|thread| {
@@ -1886,7 +1891,10 @@ impl Conversation {
         })
     }
     pub(super) fn open_btw(&mut self, text: String, draft: bool, cx: &mut Context<Self>) -> bool {
-        if self.attaching || !self.attachments.is_empty() || self.input.read(cx).is_composing() {
+        if self.attachments.reading
+            || !self.attachments.is_empty()
+            || self.input.read(cx).is_composing()
+        {
             return false;
         }
         self.attach_account(cx);
@@ -1929,7 +1937,7 @@ impl Conversation {
         true
     }
     pub(super) fn open_typed_btw(&mut self, cx: &mut Context<Self>) {
-        let Some(question) = typed_question(&self.input.read(cx).content).map(str::to_owned) else {
+        let Some(question) = typed_question(self.input.read(cx).text()).map(str::to_owned) else {
             return;
         };
         if self.input.read(cx).is_composing()
@@ -1973,7 +1981,8 @@ mod tests {
     }
     fn sheet(session: i64, store: &Database, cx: &mut TestAppContext) -> Entity<Btw> {
         let btw = cx.new(|cx| {
-            let parent = cx.new(input::Input::session_composer);
+            let parent =
+                cx.new(|cx| input::Input::new(cx).rows(input::LINE_HEIGHT, input::MAX_HEIGHT));
             Btw::new(
                 session,
                 store.clone(),

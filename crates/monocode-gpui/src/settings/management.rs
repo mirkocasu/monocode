@@ -70,7 +70,15 @@ impl SettingsView {
                 input.set_text(monocode_core::skills::slug_name(&self.skill_query), cx);
             });
         }
-        let body=cx.new(|cx|Input::multiline_field("JSON configuration", "{\"mcpServers\":{\"my-server\":{\"command\":\"npx\",\"args\":[\"-y\",\"example-mcp\"]}}}",cx));
+        let body = cx.new(|cx| {
+            Input::textarea(cx)
+                .label("JSON configuration")
+                .placeholder(
+                    "{\"mcpServers\":{\"my-server\":{\"command\":\"npx\",\"args\":[\"-y\",\"example-mcp\"]}}}",
+                )
+                .font_size(12.)
+                .rows(124., 124.)
+        });
         let subscriptions = vec![
             cx.subscribe(&name, |_, _, _: &input::Changed, cx| cx.notify()),
             cx.subscribe(&body, |_, _, _: &input::Changed, cx| cx.notify()),
@@ -139,7 +147,7 @@ impl SettingsView {
         let Some(editor) = &mut self.management else {
             return;
         };
-        let draft = editor.name.read(cx).content.trim().to_owned();
+        let draft = editor.name.read(cx).text().trim().to_owned();
         editor.busy = true;
         editor.error = None;
         let generation = self.management_generation;
@@ -158,7 +166,7 @@ impl SettingsView {
                         Ok(inspection) => {
                             editor.inspection = Some(inspection);
                             if save {
-                                let value = editor.name.read(cx).content.trim().to_owned();
+                                let value = editor.name.read(cx).text().trim().to_owned();
                                 this.update(cx, |p| {
                                     if value.is_empty() {
                                         p.binary_paths.remove(kind.id());
@@ -215,8 +223,8 @@ impl SettingsView {
             self.inspect_cli(kind, true, cx);
             return;
         }
-        let name = editor.name.read(cx).content.trim().to_owned();
-        let body = editor.body.read(cx).content.to_string();
+        let name = editor.name.read(cx).text().trim().to_owned();
+        let body = editor.body.read(cx).text().to_string();
         let cwd = self.selected_project.clone();
         let accounts = crate::accounts::mcp_accounts(cx, &cwd);
         let target = editor.target.clone();
@@ -495,7 +503,7 @@ impl SettingsView {
                     },
                 ));
                 if existing {
-                    let selected = name.read(cx).content.to_string();
+                    let selected = name.read(cx).text().to_string();
                     rows.push(
                         self.select(
                             "worktree-branch",

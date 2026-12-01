@@ -16,7 +16,7 @@ impl SettingsView {
         let busy = e.busy;
         let scope = e.scope.clone();
         let error = e.error.clone();
-        let raw = name.read(cx).content.to_string();
+        let raw = name.read(cx).text().to_string();
         let valid =
             monocode_core::skills::is_valid_skill_name(&monocode_core::skills::slug_name(&raw));
         let project = !self.selected_project.is_empty() && self.selected_project != "~";

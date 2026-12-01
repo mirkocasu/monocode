@@ -55,7 +55,7 @@ fn image_lightbox_opens_from_composer_and_sent_images_and_restores_focus(cx: &mu
     window
         .update(visual, |shell, w, cx| {
             assert!(input.focus_handle(cx).is_focused(w));
-            assert_eq!(input.read(cx).content.as_ref(), "Keep this draft");
+            assert_eq!(input.read(cx).text().as_ref(), "Keep this draft");
             assert!(shell.image_lightbox.is_none());
         })
         .unwrap();

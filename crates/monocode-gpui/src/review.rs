@@ -1487,7 +1487,7 @@ impl ReviewPane {
                 let (question, ok) = discard_question(file);
                 let relative = file.relative.clone();
                 let id = id.clone();
-                let Some(ask) = in_window(cx, |window, cx| confirm(question, ok, window, cx))
+                let Some(ask) = in_window(cx, |window, cx| confirm(question, ok, true, window, cx))
                 else {
                     return;
                 };
@@ -2176,11 +2176,11 @@ mod tests {
         let input = pane.read_with(cx, |pane, cx| {
             pane.active_editor().unwrap().read(cx).input.clone()
         });
-        assert!(input.read_with(cx, |input, _| input.content.is_empty()));
+        assert!(input.read_with(cx, |input, _| input.text().is_empty()));
         pane.update(cx, |pane, cx| pane.set_deferred(false, cx));
         cx.run_until_parked();
         assert_eq!(
-            input.read_with(cx, |input, _| input.content.to_string()),
+            input.read_with(cx, |input, _| input.text().to_string()),
             "edit1\n"
         );
     }
@@ -2382,7 +2382,7 @@ mod tests {
             .update(cx, |pane, _, cx| {
                 assert!(pane.sources[0].editor_mode);
                 assert_eq!(pane.active_editor().unwrap(), editor);
-                assert!(editor.read(cx).input.read(cx).content.contains("draft"));
+                assert!(editor.read(cx).input.read(cx).text().contains("draft"));
                 pane.open(
                     ReviewTab::Changes {
                         cwd,

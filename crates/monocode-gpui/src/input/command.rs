@@ -104,17 +104,6 @@ impl CommandLayout {
 }
 
 impl Input {
-    /// The compact composer in BtwSheet; Enter sends and Shift+Enter adds a line.
-    pub(crate) fn side_question(cx: &mut Context<Self>) -> Self {
-        let mut input = Self::new(cx);
-        input.label = "By-the-way question".into();
-        input.placeholder = "Ask a side question…".into();
-        // `rows={1}`: the side composer has no workspace bar under it.
-        input.min_height = 22.;
-        input.height = 22.;
-        input
-    }
-
     pub(crate) fn enable_inline_commands(&mut self, cx: &mut Context<Self>) {
         self.inline_commands = true;
         cx.notify();

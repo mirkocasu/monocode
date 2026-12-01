@@ -836,7 +836,7 @@ impl DiffView {
         let path = self.files[file].path.clone();
         let anchor = self.action_slots.get(&row).cloned().unwrap_or_default();
         let input = cx.new(|cx| {
-            let mut input = Input::commit_message(cx);
+            let mut input = Input::textarea(cx).label("Commit message");
             input.set_placeholder("Leave a comment…", cx);
             input
         });
@@ -863,11 +863,8 @@ impl DiffView {
         let Some(comment) = &self.comment else {
             return;
         };
-        let text = diff::format_comment(
-            &comment.path,
-            &comment.line,
-            &comment.input.read(cx).content,
-        );
+        let text =
+            diff::format_comment(&comment.path, &comment.line, comment.input.read(cx).text());
         if text.is_empty() {
             return;
         }
@@ -1534,7 +1531,7 @@ impl Render for DiffView {
         let sticky = self.sticky_header(cx);
         let comment = self.comment.as_ref().map(|c| {
             let location = diff::comment_location(&c.path, &c.line);
-            let can_add = !c.input.read(cx).content.trim().is_empty();
+            let can_add = !c.input.read(cx).text().trim().is_empty();
             popover(
                 "diff-comment",
                 crate::popover::Anchor::Slot(c.anchor.clone()),

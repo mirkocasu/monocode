@@ -93,7 +93,7 @@ impl History {
         });
         let subscriptions = vec![
             cx.subscribe(&search, |this, search, _: &input::Changed, cx| {
-                this.query = search.read(cx).content.to_string();
+                this.query = search.read(cx).text().to_string();
                 this.filter();
                 cx.notify();
             }),
