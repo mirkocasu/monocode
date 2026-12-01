@@ -155,7 +155,7 @@ impl Conversation {
                 "manual-compaction-{}-{generation}",
                 monocode_core::time::now_ms()
             ),
-            "contextCompaction",
+            monocode_core::tool::COMPACTION,
         );
         let mut compact_row = Row {
             role: RowRole::Tool,

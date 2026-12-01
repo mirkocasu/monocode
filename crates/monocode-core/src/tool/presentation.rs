@@ -366,7 +366,7 @@ pub fn visual_tool(name: &str) -> Option<VisualStep> {
         .or_else(|| name.rsplit_once(':'))
         .or_else(|| name.rsplit_once('.'))
         .unwrap_or(("", name));
-    if !server.is_empty() && !server.contains("monocode_visual") {
+    if !server.is_empty() && !server.contains(crate::visual_bridge::SERVER_NAME) {
         return None;
     }
     match tool {
@@ -383,7 +383,9 @@ pub fn app_tool(name: &str) -> bool {
     name.rsplit_once("__")
         .or_else(|| name.rsplit_once(':'))
         .or_else(|| name.rsplit_once('.'))
-        .is_some_and(|(server, tool)| server.contains("monocode_app") && tool == "app")
+        .is_some_and(|(server, tool)| {
+            server.contains(crate::mono::bridge::MCP_SERVER) && tool == "app"
+        })
 }
 
 /// The action of a Mono's app CLI call in a shell command:
@@ -401,32 +403,17 @@ pub fn app_cli_action(command: &str) -> Option<&str> {
 /// A caption for an app action: what it is doing while running, what it did
 /// once done, and what to.
 fn app_activity(action: &str, running: bool) -> (&'static str, &'static str) {
-    let (doing, done, target) = match action {
-        "memory.add" | "memory.replace" | "memory.remove" => ("Remembering", "Remembered", "that"),
-        "memory.read" | "memory.search" => ("Checking", "Checked", "memory"),
-        "sessions.start" => ("Starting", "Started", "a session"),
-        "sessions.send" | "sessions.draft" => ("Messaging", "Messaged", "a session"),
-        "sessions.list" | "sessions.read" => ("Checking", "Checked", "sessions"),
-        "sessions.stop" | "sessions.archive" | "sessions.delete" => {
-            ("Updating", "Updated", "a session")
-        }
-        "artifacts.write" => ("Writing", "Wrote", "a document"),
-        "artifacts.list" | "artifacts.read" => ("Reading", "Read", "documents"),
-        "notes.write" => ("Writing", "Wrote", "a note"),
-        "notes.list" | "notes.read" => ("Reading", "Read", "notes"),
-        "habits.list" => ("Checking", "Checked", "habits"),
-        "habits.run" => ("Running", "Ran", "a habit"),
-        a if a.starts_with("habits.") => ("Updating", "Updated", "habits"),
-        "soul.update" => ("Updating", "Updated", "instructions"),
-        "soul.read" => ("Checking", "Checked", "instructions"),
-        "models.list" => ("Checking", "Checked", "models"),
-        "chat.card" => ("Preparing", "Prepared", "a card"),
-        a if a.starts_with("worktrees.") || a.starts_with("folders.") => {
-            ("Organizing", "Organized", "the project")
-        }
-        _ => ("Using", "Used", "the app"),
-    };
-    (if running { doing } else { done }, target)
+    let caption = crate::mono::api::Action::parse(action)
+        .map(|action| action.spec().caption)
+        .unwrap_or(crate::mono::api::Caption {
+            doing: "Using",
+            done: "Used",
+            target: "the app",
+        });
+    (
+        if running { caption.doing } else { caption.done },
+        caption.target,
+    )
 }
 
 fn location(value: &Value) -> Option<&Value> {
@@ -847,6 +834,17 @@ mod tests {
         let mut call = ToolCall::new("one", name);
         call.input = input.to_string();
         call
+    }
+
+    #[test]
+    fn every_app_action_has_its_own_caption() {
+        for spec in &crate::mono::api::ACTIONS {
+            let (running, target) = app_activity(spec.name, true);
+            let (done, _) = app_activity(spec.name, false);
+            assert_ne!((running, target), ("Using", "the app"), "{}", spec.name);
+            assert_ne!(running, done, "{}", spec.name);
+        }
+        assert_eq!(app_activity("nothing.here", false), ("Used", "the app"));
     }
 
     #[test]

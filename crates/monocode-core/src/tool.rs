@@ -9,6 +9,8 @@ pub use presentation::{
 
 /// The app's own step while a conversation carries over from another model.
 pub const HANDOFF: &str = "providerHandoff";
+/// The tool name of a context compaction, as Codex names its item.
+pub const COMPACTION: &str = "contextCompaction";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -194,7 +196,7 @@ impl ToolCall {
         }
     }
     pub fn is_compaction(&self) -> bool {
-        self.name == "contextCompaction"
+        self.name == COMPACTION
     }
     pub fn is_handoff(&self) -> bool {
         self.name == HANDOFF

@@ -5,6 +5,7 @@
 
 mod accounts;
 mod activity;
+mod app_calls;
 mod app_log;
 mod app_menu;
 #[cfg(target_os = "macos")]

@@ -238,8 +238,7 @@ pub(crate) struct Monos {
     card_refresh: HashMap<String, u64>,
     session_filters: filters::Filters,
     session_filter_anchor: AnchorSlot,
-    app_results: HashMap<(i64, String), (String, Result<serde_json::Value, String>)>,
-    app_pending: HashSet<(i64, String)>,
+    ledger: monocode_core::app_access::ledger::Ledger,
 }
 impl EventEmitter<Changed> for Monos {}
 impl EventEmitter<TabOpened> for Monos {}
@@ -472,8 +471,10 @@ impl Monos {
             card_refresh: HashMap::new(),
             session_filters,
             session_filter_anchor: AnchorSlot::default(),
-            app_results: HashMap::new(),
-            app_pending: HashSet::new(),
+            ledger: monocode_core::app_access::ledger::Ledger::new(
+                1024,
+                monocode_core::store::keys::app_receipt,
+            ),
         };
         if let Some(rx) = rx {
             this._bridge_task = Some(cx.spawn(async move |this, cx| {

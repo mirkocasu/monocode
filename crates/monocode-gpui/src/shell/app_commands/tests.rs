@@ -442,7 +442,7 @@ fn operator_retries_use_durable_receipts_and_reject_changed_input(cx: &mut TestA
     let (window, _, caller) = setup(cx);
     let child = launch(window, caller, "repeat", json!({}), cx);
     window
-        .update(cx, |shell, _, _| shell.app_results.clear())
+        .update(cx, |shell, _, _| shell.app_ledger.forget_cached())
         .unwrap();
     let retry = launch(window, caller, "repeat", json!({}), cx);
     assert_eq!(retry, child);

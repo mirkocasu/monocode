@@ -384,3 +384,90 @@ fn launch_identity_and_unsent_prompt_survive_reopen_without_duplicate_sessions()
             .unwrap();
     }
 }
+
+mod starting {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn start<'a>(
+        input: &'a Value,
+        project: &'a str,
+        caller: i64,
+        request: &'a str,
+        link_caller: bool,
+    ) -> Start<'a> {
+        Start {
+            input,
+            prompt: "Review the diff",
+            project,
+            kind: Kind::Codex,
+            source_provider: "codex",
+            settings: Settings::default(),
+            caller,
+            request,
+            fingerprint: "fingerprint",
+            link_caller,
+        }
+    }
+
+    fn store() -> (Mutex<Store>, i64) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let caller = store.create("codex", "/project").unwrap().id;
+        (Mutex::new(store), caller)
+    }
+
+    #[test]
+    fn a_title_over_the_limit_is_refused_before_a_session_exists() {
+        let (store, caller) = store();
+        let input = json!({"prompt":"x","title":"t".repeat(161)});
+        let error = start_session(&store, start(&input, "/project", caller, "r1", false))
+            .err()
+            .unwrap();
+        assert!(error.contains("title"), "{error}");
+        assert_eq!(store.lock().unwrap().sessions().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_checkout_deletes_the_session_it_created() {
+        let (store, caller) = store();
+        let project = tempfile::tempdir().unwrap();
+        let project = project.path().to_str().unwrap();
+        let input = json!({"prompt":"x","workspaceMode":"worktree"});
+        assert!(
+            start_session(&store, start(&input, project, caller, "r2", true)).is_err(),
+            "a folder that is not a git repository has no worktree to create"
+        );
+        assert_eq!(store.lock().unwrap().sessions().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_retried_request_finds_the_session_it_started() {
+        let (store, caller) = store();
+        let input = json!({"prompt":"x","title":"Review"});
+        let first = start_session(&store, start(&input, "/project", caller, "r3", true)).unwrap();
+        assert!(first.fresh);
+        assert_eq!(first.summary.title, "Review");
+        assert!(first.summary.has_messages);
+        let again = start_session(&store, start(&input, "/project", caller, "r3", true)).unwrap();
+        assert!(!again.fresh);
+        assert_eq!(again.summary.id, first.summary.id);
+        assert_eq!(store.lock().unwrap().sessions().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn the_operator_prompt_and_validator_offer_the_same_actions() {
+    let prompt = operator_instructions("monocode");
+    for spec in &crate::mono::api::ACTIONS {
+        assert_eq!(
+            prompt.contains(&format!("{} ", spec.name))
+                || prompt.contains(&format!("/ {}", spec.name)),
+            spec.operator,
+            "{}",
+            spec.name
+        );
+        let validated = validate_operator(spec.name, &json!({}));
+        assert_eq!(validated.is_ok(), spec.operator, "{}", spec.name);
+    }
+    assert!(prompt.contains("monocode app ACTION"));
+}

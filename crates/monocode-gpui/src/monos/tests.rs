@@ -1357,7 +1357,7 @@ fn durable_app_receipts_survive_cache_eviction_and_invalid_receipts_do_not_repea
         .try_recv()
         .unwrap()
         .unwrap();
-    s.manager.update(cx, |m, _| m.app_results.clear());
+    s.manager.update(cx, |m, _| m.ledger.forget_cached());
     let retry = call(&s, "durable-habit", "habits.add", input, cx)
         .try_recv()
         .unwrap()
@@ -2629,4 +2629,76 @@ fn habits_and_documents_search_like_sessions(cx: &mut TestAppContext) {
     search(visual, Field::DocumentSearch, "release");
     assert!(visual.debug_bounds("mono-document-plan").is_none());
     assert!(visual.debug_bounds("mono-document-summary").is_some());
+}
+
+#[gpui::test]
+fn a_rejected_session_start_leaves_no_session_behind(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let before = locked(&s.store).unwrap().sessions().unwrap().len();
+    let too_long = "t".repeat(161);
+    let error = call(
+        &s,
+        "long-title",
+        "sessions.start",
+        json!({"project":s.project,"prompt":"Review","title":too_long,"draft":true}),
+        cx,
+    )
+    .try_recv()
+    .unwrap()
+    .unwrap_err();
+    assert!(error.contains("title"), "{error}");
+    let error = call(
+        &s,
+        "no-worktree",
+        "sessions.start",
+        json!({"project":s.project,"prompt":"Review","workspaceMode":"worktree","draft":true}),
+        cx,
+    )
+    .try_recv()
+    .unwrap()
+    .unwrap_err();
+    assert!(!error.is_empty());
+    assert_eq!(
+        locked(&s.store).unwrap().sessions().unwrap().len(),
+        before,
+        "a failed start must not leave an empty session in the sidebar"
+    );
+    assert!(
+        s.manager
+            .read_with(cx, |m, _| m.roster.get(&s.id).unwrap().launches.is_empty())
+    );
+}
+
+#[gpui::test]
+fn read_only_calls_leave_no_receipt_and_documents_list_without_bodies(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    call(
+        &s,
+        "write",
+        "artifacts.write",
+        json!({"id":"plan","title":"Plan","body":"A long body","summary":"Short"}),
+        cx,
+    )
+    .try_recv()
+    .unwrap()
+    .unwrap();
+    let listed = call(&s, "list", "artifacts.list", json!({}), cx)
+        .try_recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(listed[0]["title"], "Plan");
+    assert_eq!(listed[0]["summary"], "Short");
+    assert!(listed[0].get("body").is_none(), "{listed}");
+    let read = call(&s, "read", "artifacts.read", json!({"id":"plan"}), cx)
+        .try_recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(read["body"], "A long body");
+    let store = locked(&s.store).unwrap();
+    for request in ["list", "read"] {
+        let key = monocode_core::store::keys::app_receipt(s.session, request);
+        assert!(store.setting(&key).unwrap().is_none(), "{request}");
+    }
+    let key = monocode_core::store::keys::app_receipt(s.session, "write");
+    assert!(store.setting(&key).unwrap().is_some());
 }
