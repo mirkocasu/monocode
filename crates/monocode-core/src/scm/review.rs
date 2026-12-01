@@ -349,9 +349,28 @@ fn worktree_side(abs: &Path) -> Side {
         let binary = std::fs::File::open(abs)
             .and_then(|file| file.take(8000).read_to_end(&mut start))
             .is_ok_and(|_| start.contains(&0));
+        counted(start.len());
         return Side::TooLarge { binary };
     }
-    Side::Bytes(std::fs::read(abs).unwrap_or_default())
+    let bytes = std::fs::read(abs).unwrap_or_default();
+    counted(bytes.len());
+    Side::Bytes(bytes)
+}
+
+#[cfg(test)]
+thread_local! {
+    static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn counted(_bytes: usize) {
+    #[cfg(test)]
+    READ.with(|read| read.set(read.get() + _bytes));
+}
+
+/// Bytes this thread's diffs have read from files and blobs.
+#[cfg(test)]
+pub(super) fn read() -> usize {
+    READ.with(std::cell::Cell::get)
 }
 
 #[cfg(unix)]
@@ -396,6 +415,9 @@ fn git_blob(root: &Path, spec: &str) -> Side {
         .stdout(Keep::Head(MAX_TEXT_FILE_BYTES as usize))
         .stderr(Keep::Nothing)
         .output();
+    if let Ok(output) = &output {
+        counted(output.stdout.len());
+    }
     match output {
         Ok(output) if output.truncated => Side::TooLarge {
             binary: output.stdout.contains(&0),
