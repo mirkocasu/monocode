@@ -68,66 +68,71 @@ impl Conversation {
         }
         let client = self.remote_state.client.clone();
         let work = cx.background_executor().spawn(async move {
-            let (mut remote, mut settings) = {
-                let store = locked(&store)?;
-                (
-                    store
-                        .remote_session(id)?
-                        .ok_or("Remote session no longer exists")?,
-                    store.agent_settings(id)?.unwrap_or_default(),
-                )
+            let fetch = || {
+                let (mut remote, mut settings) = {
+                    let store = locked(&store)?;
+                    (
+                        store
+                            .remote_session(id)?
+                            .ok_or("Remote session no longer exists")?,
+                        store.agent_settings(id)?.unwrap_or_default(),
+                    )
+                };
+                let client = client.ok_or("Remote connections are unavailable")?;
+                let machine = remote.machine(&client)?;
+                let descriptor = if initial {
+                    Some(client.request(&machine.id, "environment.describe", json!({}))?)
+                } else {
+                    None
+                };
+                let held_revision = known.as_ref().map(|s| s["revision"].clone());
+                if let Some(session) = remote.session_id.as_deref() {
+                    client.sync_session(&machine.id, session, &mut known)?;
+                }
+                if let Some(snapshot) = known.as_ref() {
+                    let store = locked(&store)?;
+                    let summary = store.register_remote_summary(&remote.project, snapshot)?;
+                    remote = store
+                        .remote_session(summary.id)?
+                        .ok_or("Remote session identity is missing")?;
+                    settings = store.agent_settings(summary.id)?.unwrap_or_default();
+                }
+                let changed =
+                    initial || held_revision.as_ref() != known.as_ref().map(|s| &s["revision"]);
+                let history = if changed {
+                    let (history, turns) = known
+                        .as_ref()
+                        .map(|snapshot| {
+                            monocode_core::store::Store::project_remote_snapshot(
+                                snapshot,
+                                &remote.project.environment_id,
+                                remote.session_id.as_deref(),
+                            )
+                        })
+                        .transpose()?
+                        .unwrap_or_default();
+                    Some((
+                        crate::transcript::PreparedHistory::new(history.rows, false),
+                        turns,
+                    ))
+                } else {
+                    None
+                };
+                Ok::<_, String>((remote, settings, history, descriptor))
             };
-            let client = client.ok_or("Remote connections are unavailable")?;
-            let machine = remote.machine(&client)?;
-            let descriptor = if initial {
-                Some(client.request(&machine.id, "environment.describe", json!({}))?)
-            } else {
-                None
-            };
-            let held_revision = known.as_ref().map(|s| s["revision"].clone());
-            if let Some(session) = remote.session_id.as_deref() {
-                client.sync_session(&machine.id, session, &mut known)?;
-            }
-            let snapshot = known;
-            if let Some(snapshot) = snapshot.as_ref() {
-                let store = locked(&store)?;
-                let summary = store.register_remote_summary(&remote.project, snapshot)?;
-                remote = store
-                    .remote_session(summary.id)?
-                    .ok_or("Remote session identity is missing")?;
-                settings = store.agent_settings(summary.id)?.unwrap_or_default();
-            }
-            let changed =
-                initial || held_revision.as_ref() != snapshot.as_ref().map(|s| &s["revision"]);
-            let history = if changed {
-                let (history, turns) = snapshot
-                    .as_ref()
-                    .map(|snapshot| {
-                        monocode_core::store::Store::project_remote_snapshot(
-                            snapshot,
-                            &remote.project.environment_id,
-                            remote.session_id.as_deref(),
-                        )
-                    })
-                    .transpose()?
-                    .unwrap_or_default();
-                Some((
-                    crate::transcript::PreparedHistory::new(history.rows, false),
-                    turns,
-                ))
-            } else {
-                None
-            };
-            Ok::<_, String>((remote, settings, snapshot, history, descriptor))
+            let fetched = fetch();
+            // A failed refresh hands back what was held, so the next one asks
+            // the host for a delta rather than the whole session again.
+            (fetched, known)
         });
         cx.spawn(async move |this, cx| {
-            let result = work.await;
+            let (result, snapshot) = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.remote_state.refreshing = false;
                 this.loading = false;
                 let mut changed = false;
                 match result {
-                    Ok((remote, settings, snapshot, history, descriptor)) => {
+                    Ok((remote, settings, history, descriptor)) => {
                         changed |= initial
                             || history.is_some()
                             || descriptor.is_some()
@@ -224,6 +229,9 @@ impl Conversation {
                         }
                     }
                     Err(error) => {
+                        if !this.history_unloaded {
+                            this.remote_state.snapshot = snapshot;
+                        }
                         this.remote_connection_error(&error, cx);
                         changed = true;
                     }

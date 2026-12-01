@@ -143,6 +143,8 @@ struct HostFixture {
     idle_after: Arc<std::sync::atomic::AtomicUsize>,
     /// From this sync on (0: never) the host reports a title it chose itself.
     rename_at: Arc<std::sync::atomic::AtomicUsize>,
+    /// While set, the host refuses every sync.
+    refusing: Arc<AtomicBool>,
 }
 impl HostFixture {
     fn new(running: bool, saved_draft: bool) -> Self {
@@ -172,6 +174,8 @@ impl HostFixture {
         let idles = idle_after.clone();
         let rename_at = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let renames = rename_at.clone();
+        let refusing = Arc::new(AtomicBool::new(false));
+        let refuses = refusing.clone();
         let server = std::thread::spawn(move || {
             let mut snapshot = snapshot;
             let mut syncs = 0;
@@ -229,7 +233,13 @@ impl HostFixture {
                     }
                     _ => json!({}),
                 };
-                let body = json!({"result": result}).to_string();
+                let body =
+                    if request["method"] == "sessions.sync" && refuses.load(Ordering::Relaxed) {
+                        json!({"error": "The host is busy"})
+                    } else {
+                        json!({"result": result})
+                    }
+                    .to_string();
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
             }
         });
@@ -253,6 +263,7 @@ impl HostFixture {
             directory,
             idle_after,
             rename_at,
+            refusing,
         }
     }
     fn conversation(&self, cx: &mut TestAppContext) -> Entity<Conversation> {
@@ -447,6 +458,27 @@ fn a_poll_keeps_a_message_the_user_is_reading_and_an_edit_the_host_has_not_echoe
         );
         assert!(view.summary.pinned, "the host has not echoed the pin yet");
     });
+}
+
+#[gpui::test]
+fn a_failed_poll_keeps_the_held_session_so_the_next_asks_only_for_changes(cx: &mut TestAppContext) {
+    let host = HostFixture::new(false, false);
+    let view = host.conversation(cx);
+    host.wait(&view, cx, true);
+    host.refusing.store(true, Ordering::Relaxed);
+    host.poll(&view, cx);
+    cx.update(|cx| assert!(!view.read(cx).remote_state.online));
+    host.refusing.store(false, Ordering::Relaxed);
+    host.poll(&view, cx);
+    let asked = host
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .rfind(|r| r["method"] == "sessions.sync")
+        .map(|r| r["params"]["revision"].clone());
+    assert_eq!(asked, Some(json!(1)), "the held revision, not a fresh copy");
+    cx.update(|cx| assert!(view.read(cx).remote_state.online));
 }
 
 #[gpui::test]
