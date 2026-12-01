@@ -564,6 +564,50 @@ mod tests {
         cx.update(|_, cx| assert!(!crate::pulse::running(cx)));
     }
 
+    struct Target {
+        focus: gpui::FocusHandle,
+        clicks: Rc<Cell<usize>>,
+        keys: Rc<Cell<usize>>,
+        renders: usize,
+    }
+    impl Render for Target {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            let (clicks, keys) = (self.clicks.clone(), self.keys.clone());
+            div()
+                .id("target")
+                .track_focus(&self.focus)
+                .size_full()
+                .on_mouse_down(gpui::MouseButton::Left, move |_, _, _| {
+                    clicks.set(clicks.get() + 1)
+                })
+                .on_key_down(move |_, _, _| keys.set(keys.get() + 1))
+                .child(spinner(Rate::Smooth))
+        }
+    }
+
+    #[gpui::test]
+    fn input_still_reaches_the_view_after_frames_that_only_ran_live_paint(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let (clicks, keys) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let (target, cx) = cx.add_window_view(|_, cx| Target {
+            focus: cx.focus_handle(),
+            clicks: clicks.clone(),
+            keys: keys.clone(),
+            renders: 0,
+        });
+        cx.update(|window, cx| target.read(cx).focus.clone().focus(window, cx));
+        cx.run_until_parked();
+        let renders = cx.read(|cx| target.read(cx).renders);
+        cx.executor().advance_clock(TICK * 4);
+        cx.run_until_parked();
+        assert_eq!(cx.read(|cx| target.read(cx).renders), renders);
+        cx.simulate_click(point(px(20.), px(20.)), Default::default());
+        cx.simulate_keystrokes("a");
+        assert_eq!((clicks.get(), keys.get()), (1, 1));
+        cx.update(|window, cx| assert!(target.read(cx).focus.is_focused(window)));
+    }
+
     #[gpui::test]
     fn the_working_spinner_and_loader_leave_their_view_alone(cx: &mut TestAppContext) {
         let (fixture, cx) = open(cx, || {

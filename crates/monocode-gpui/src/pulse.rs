@@ -7,9 +7,10 @@
 //! loop drawn by live paint only runs that paint again; any other loop
 //! renders its view again. A lease ends when its view was notified but did
 //! not draw a loop again, so a closed, scrolled-away or hidden spinner stops
-//! costing anything, and the clock parks once no lease is left. While no window is visible the clock
-//! slows every loop down further; a visible window behind another app's keeps
-//! the full pace, since its loops are still on screen.
+//! costing anything, and the clock parks once no lease is left. While no
+//! window is visible the clock slows every loop down further; a visible
+//! window behind another app's keeps the full pace, since its loops are still
+//! on screen.
 use gpui::{App, EntityId, Global, Window};
 use std::{
     collections::HashMap,
