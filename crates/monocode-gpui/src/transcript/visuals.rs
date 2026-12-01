@@ -21,7 +21,20 @@ impl Published {
             self.missing.clear();
         }
     }
-    /// The source was replaced or shifted.
+    /// The rows were renumbered. An id nothing published may be published in
+    /// rows that now sit above.
+    pub(super) fn renumber(&mut self, f: &dyn Fn(usize) -> Option<usize>) {
+        self.found = std::mem::take(&mut self.found)
+            .into_iter()
+            .filter_map(|(id, (at, document))| Some((id, (f(at)?, document))))
+            .collect();
+        self.missing.clear();
+    }
+    #[cfg(test)]
+    pub(super) fn cached(&self, id: &str) -> Option<usize> {
+        self.found.get(id).map(|(at, _)| *at)
+    }
+    /// The source was replaced.
     pub(super) fn clear(&mut self) {
         self.found.clear();
         self.missing.clear();
@@ -42,7 +55,7 @@ pub(crate) fn placements(text: &str, out: &mut HashSet<String>) {
 }
 
 impl TranscriptView {
-    fn visual_view(
+    pub(super) fn visual_view(
         &mut self,
         message: usize,
         document: Arc<VisualDocument>,
@@ -93,11 +106,11 @@ impl TranscriptView {
 
     /// The published visual `id`, by its message's start, from the source:
     /// placed visuals have no row of their own.
-    fn published(&mut self, id: &str) -> Option<(usize, Arc<VisualDocument>)> {
-        if let Some(found) = self.published.found.get(id) {
+    pub(super) fn published(&mut self, id: &str) -> Option<(usize, Arc<VisualDocument>)> {
+        if let Some(found) = self.indexed.published.found.get(id) {
             return Some(found.clone());
         }
-        if self.published.missing.contains(id) {
+        if self.indexed.published.missing.contains(id) {
             return None;
         }
         let mut at = self.source.len();
@@ -123,10 +136,13 @@ impl TranscriptView {
                 continue;
             };
             let found = (at, Arc::new(document));
-            self.published.found.insert(id.to_owned(), found.clone());
+            self.indexed
+                .published
+                .found
+                .insert(id.to_owned(), found.clone());
             return Some(found);
         }
-        self.published.missing.insert(id.to_owned());
+        self.indexed.published.missing.insert(id.to_owned());
         None
     }
 
@@ -213,7 +229,7 @@ mod tests {
         rows.push(row("assistant", "The results are ready.".into()));
         view.update(cx, |view, cx| {
             view.patch(0, rows.clone(), cx);
-            for reveal in view.reveals.values_mut() {
+            for reveal in view.indexed.reveals.values_mut() {
                 reveal.settle();
             }
             view.rebuild(0, cx);
@@ -314,15 +330,23 @@ mod tests {
         let view = cx.new(|_| TranscriptView::new());
         view.update(cx, |view, cx| {
             for key in [1, 7] {
-                view.phase_tiles
+                view.indexed
+                    .phase_tiles
                     .insert(key, cx.new(|_| crate::phase_tile::PhaseTile::new()));
-                view.work_tiles
+                view.indexed
+                    .work_tiles
                     .insert(key, cx.new(|_| crate::phase_tile::PhaseTile::new()));
             }
             let rows = vec![row("user", "a".into()), row("assistant", "b".into())];
             view.replace_history(rows, cx);
-            assert_eq!(view.phase_tiles.keys().copied().collect::<Vec<_>>(), [1]);
-            assert_eq!(view.work_tiles.keys().copied().collect::<Vec<_>>(), [1]);
+            assert_eq!(
+                view.indexed.phase_tiles.keys().copied().collect::<Vec<_>>(),
+                [1]
+            );
+            assert_eq!(
+                view.indexed.work_tiles.keys().copied().collect::<Vec<_>>(),
+                [1]
+            );
         });
     }
 
@@ -360,16 +384,16 @@ mod tests {
                 cx,
             );
             assert!(view.published("plot-9").is_none());
-            assert!(view.published.missing.contains("plot-9"));
+            assert!(view.indexed.published.missing.contains("plot-9"));
             // More prose does not send the placed row back to the source.
             view.patch(2, vec![row("assistant", "More".into())], cx);
-            assert!(view.published.missing.contains("plot-9"));
+            assert!(view.indexed.published.missing.contains("plot-9"));
 
             let mut visual = monocode_core::transcript::Transcript::default();
             visual.begin(RowRole::Visual);
             visual.append(&serde_json::to_string(&document("plot-9")).unwrap());
             view.patch(3, visual.rows, cx);
-            assert!(view.published.missing.is_empty());
+            assert!(view.indexed.published.missing.is_empty());
             assert_eq!(view.published("plot-9").map(|(at, _)| at), Some(3));
         });
     }

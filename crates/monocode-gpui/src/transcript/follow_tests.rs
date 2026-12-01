@@ -79,7 +79,7 @@ fn ordinary_send_keeps_the_previous_anchor_until_its_prompt_arrives(cx: &mut Tes
                 }
                 let before = view.list.logical_scroll_top();
                 view.streaming(true, cx);
-                assert_eq!(view.anchor_turn, Some(2));
+                assert_eq!(view.anchor_turn, Some(PromptAnchor::Prompt(2)));
                 assert_eq!(view.list.is_following_tail(), !reading_history);
                 before
             })
@@ -95,8 +95,11 @@ fn ordinary_send_keeps_the_previous_anchor_until_its_prompt_arrives(cx: &mut Tes
                 assert_eq!(view.follow.offset, 0.);
                 assert!(view.prompt_rise.is_none());
                 view.patch(4, vec![row("user", "New prompt")], cx);
-                assert_eq!(view.anchor_turn, Some(4));
-                assert_eq!(view.prompt_rise.map(|(at, _)| at), Some(4));
+                assert_eq!(view.anchor_turn, Some(PromptAnchor::Prompt(4)));
+                assert_eq!(
+                    view.prompt_rise.map(|(at, _)| at),
+                    Some(PromptAnchor::Prompt(4))
+                );
                 assert!(view.prompt_rise_pending);
                 assert!(view.list.is_following_tail());
                 assert!(view.follow.measured.is_none());
@@ -132,7 +135,7 @@ fn mono_new_turn_keeps_its_pending_message_below_the_previous_answer(cx: &mut Te
             );
             let assert_order = |view: &TranscriptView| {
                 let answer = view.rows.iter().position(|r| {
-                    r.key.0 == 1 && matches!(r.body, Body::Markdown(_))
+                    r.key.at == 1 && matches!(r.body, Body::Markdown(_))
                 }).unwrap();
                 let pending = view.rows.iter().position(|r| matches!(r.body, Body::Pending(0))).unwrap();
                 assert!(pending > answer, "a new turn must stay below the previous final answer, including while delivery starts");
@@ -154,7 +157,7 @@ fn mono_new_turn_keeps_its_pending_message_below_the_previous_answer(cx: &mut Te
             );
             assert!(!view.rows.iter().any(|r| matches!(r.body, Body::Pending(_))),
                 "the optimistic prompt replaces its pending bubble before storage acknowledges it");
-            assert_eq!(view.entrances.get(&2).copied(), entrance,
+            assert_eq!(view.indexed.entrances.get(&2).copied(), entrance,
                 "delivery must keep the pending bubble's animation clock");
             let keys: Vec<_> = view.rows.iter().map(|r| r.key).collect();
             let accepted = view.source[2..].to_vec();
@@ -163,7 +166,7 @@ fn mono_new_turn_keeps_its_pending_message_below_the_previous_answer(cx: &mut Te
             assert_eq!(view.rows.iter().map(|r| r.key).collect::<Vec<_>>(), keys,
                 "storage acceptance must not move or duplicate the prompt");
             assert_eq!(view.mono_activity(), Some((3, "Thinking…".into())));
-            assert_eq!(view.entrances.get(&2).copied(), entrance);
+            assert_eq!(view.indexed.entrances.get(&2).copied(), entrance);
 
             view.set_pending(vec![PendingMessage {
                 id: "follow-up".into(), text: "Another detail".into(), error: None,
@@ -282,7 +285,7 @@ fn mono_steered_bubbles_align_and_stay_together_after_the_answer_and_reload(
                     vec![row("user", "what"), row("assistant", "")],
                     cx,
                 );
-                view.entrances.clear();
+                view.indexed.entrances.clear();
                 view.set_pending(
                     vec![PendingMessage {
                         id: "steer".into(),
@@ -338,7 +341,7 @@ fn mono_steered_bubbles_align_and_stay_together_after_the_answer_and_reload(
                 .iter()
                 .enumerate()
                 .filter(|(_, row)| matches!(row.body, Body::Plain(_)))
-                .map(|(ix, row)| (ix, row.key.0))
+                .map(|(ix, row)| (ix, row.key.at))
                 .collect();
             assert_eq!(
                 users.iter().map(|(_, at)| *at).collect::<Vec<_>>(),
@@ -367,7 +370,7 @@ fn mono_steered_bubbles_align_and_stay_together_after_the_answer_and_reload(
                 !view
                     .rows
                     .iter()
-                    .any(|row| row.key.0 == 1 && matches!(row.body, Body::Markdown(_))),
+                    .any(|row| row.key.at == 1 && matches!(row.body, Body::Markdown(_))),
                 "nothing was said between the user's messages"
             );
         };
@@ -455,7 +458,7 @@ fn a_steer_after_the_mono_spoke_reads_in_order_as_a_new_turn(cx: &mut TestAppCon
             view.rows
                 .iter()
                 .position(|r| {
-                    r.key.0 == key
+                    r.key.at == key
                         && if user {
                             matches!(r.body, Body::Plain(_))
                         } else {
@@ -578,7 +581,7 @@ fn optimistic_prompt_anchors_once_and_worker_acceptance_keeps_its_entrance(
             view.visible = true;
             view.streaming(true, cx);
             view.submit_prompt("New question", &Default::default(), &Default::default(), cx);
-            assert_eq!(view.anchor_turn, Some(2));
+            assert_eq!(view.anchor_turn, Some(PromptAnchor::Prompt(2)));
             assert_eq!(view.introduced_prompt, Some(2));
             assert!(
                 view.rows
@@ -599,7 +602,7 @@ fn optimistic_prompt_anchors_once_and_worker_acceptance_keeps_its_entrance(
                 view.prompt_rise, entrance,
                 "saving must not restart the message animation"
             );
-            assert_eq!(view.anchor_turn, Some(2));
+            assert_eq!(view.anchor_turn, Some(PromptAnchor::Prompt(2)));
         })
         .unwrap();
 }
@@ -952,7 +955,7 @@ fn multiline_sends_keep_sliding_when_the_composer_shrinks_and_delivery_is_immedi
                     for row in &mut delivered.rows {row.sent_at=None;}
                     view.patch(2, delivered.rows, cx);
                     view.set_pending(Vec::new(), cx);
-                    assert_eq!(view.entrances.get(&2), Some(&born),
+                    assert_eq!(view.indexed.entrances.get(&2), Some(&born),
                         "delivery must continue the queued entrance, including split multiline messages");
                 });
                 cx.notify();
@@ -976,7 +979,8 @@ fn multiline_sends_keep_sliding_when_the_composer_shrinks_and_delivery_is_immedi
                         );
                         // Sample the beginning of the retained entrance, independently of scroll easing.
                         view.follow.reset();
-                        view.entrances
+                        view.indexed
+                            .entrances
                             .insert(2, Instant::now() - std::time::Duration::from_millis(10));
                         cx.notify();
                     })
@@ -999,7 +1003,7 @@ fn multiline_sends_keep_sliding_when_the_composer_shrinks_and_delivery_is_immedi
                 .update(cx, |chat, window, cx| {
                     let entering = top(window);
                     chat.transcript.update(cx, |view, cx| {
-                        view.entrances.remove(&2);
+                        view.indexed.entrances.remove(&2);
                         cx.notify();
                     });
                     entering
@@ -1055,7 +1059,7 @@ fn delivery_does_not_restart_settled_bubbles_or_override_reduced_motion(cx: &mut
                 assert!(delivered.rows.len() > 1);
                 view.patch(0, delivered.rows, cx);
                 assert!(
-                    !view.entrances.contains_key(&0),
+                    !view.indexed.entrances.contains_key(&0),
                     "settled and reduced-motion messages stay settled on delivery"
                 );
             });
@@ -1102,7 +1106,7 @@ fn sending_the_next_message_keeps_the_previous_reply_settled(cx: &mut TestAppCon
                 answer.iter().all(|key| !view.motions.contains_key(key)),
                 "delivering the new prompt must not replay the previous answer's entrance"
             );
-            assert!(!view.entrances.contains_key(&1));
+            assert!(!view.indexed.entrances.contains_key(&1));
         })
         .unwrap();
 }
@@ -1114,7 +1118,7 @@ fn mono_name_badge_stays_visible_after_the_live_ticker_finishes(cx: &mut TestApp
         .update(cx, |view, _, cx| {
             view.streaming(true, cx);
             view.patch(0, vec![row("user", "Hello"), row("assistant", "")], cx);
-            view.entrances.clear();
+            view.indexed.entrances.clear();
         })
         .unwrap();
     render(window, cx);
@@ -1128,7 +1132,7 @@ fn mono_name_badge_stays_visible_after_the_live_ticker_finishes(cx: &mut TestApp
             view.patch(1, vec![row("assistant", "Here is the reply")], cx);
             view.streaming(false, cx);
             assert!(
-                view.entrances.contains_key(&1),
+                view.indexed.entrances.contains_key(&1),
                 "the response itself still enters"
             );
         })
@@ -1180,7 +1184,7 @@ fn mono_badge_ticker_tracks_work_at_the_top_of_the_turn(cx: &mut TestAppContext)
                 vec![row("user", "Next message"), row("assistant", "")],
                 cx,
             );
-            view.entrances.clear();
+            view.indexed.entrances.clear();
         })
         .unwrap();
     render(window, cx);
@@ -1237,14 +1241,14 @@ fn mono_badge_ticker_tracks_work_at_the_top_of_the_turn(cx: &mut TestAppContext)
                     vec![row("tool", &serde_json::to_string(&tool).unwrap())],
                     cx,
                 );
-                view.entrances.clear();
+                view.indexed.entrances.clear();
                 assert_eq!(view.mono_activity(), Some((3, label.into())));
             })
             .unwrap();
         render(window, cx);
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         let ticker = visual.debug_bounds("mono-turn-ticker").unwrap();
-        let opening = visual.debug_bounds("mono-prose-3-16").unwrap();
+        let opening = visual.debug_bounds("mono-prose-3-Prose(0)").unwrap();
         assert!(
             ticker.bottom() <= opening.top(),
             "activity stays in the header above the reply"
@@ -1259,7 +1263,7 @@ fn mono_badge_ticker_tracks_work_at_the_top_of_the_turn(cx: &mut TestAppContext)
             assert!(
                 view.rows
                     .iter()
-                    .any(|row| row.key.0 == 5 && matches!(row.body, Body::Markdown(_)))
+                    .any(|row| row.key.at == 5 && matches!(row.body, Body::Markdown(_)))
             );
         })
         .unwrap();
@@ -1420,8 +1424,8 @@ fn mono_reply_divider_paints_a_short_dithered_zigzag(cx: &mut TestAppContext) {
     render(window, cx);
     let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
     let divider = visual.debug_bounds("mono-response-divider").unwrap();
-    let opening = visual.debug_bounds("mono-prose-1-17").unwrap();
-    let reply = visual.debug_bounds("mono-prose-3-16").unwrap();
+    let opening = visual.debug_bounds("mono-prose-1-Prose(1)").unwrap();
+    let reply = visual.debug_bounds("mono-prose-3-Prose(0)").unwrap();
     assert!(divider.top() >= opening.bottom());
     assert!(divider.bottom() <= reply.top());
     window
@@ -1466,7 +1470,7 @@ fn mono_notifications_show_only_the_final_message_live_and_after_reload(cx: &mut
     let visible = |view: &TranscriptView, at: usize| {
         view.rows
             .iter()
-            .any(|row| row.key.0 == at && matches!(row.body, Body::Markdown(_)))
+            .any(|row| row.key.at == at && matches!(row.body, Body::Markdown(_)))
     };
     for history in [false, true] {
         for tools in [false, true] {
@@ -1673,7 +1677,7 @@ fn a_notification_continuing_a_turn_does_not_move_the_chat(cx: &mut TestAppConte
             let reply = view
                 .rows
                 .iter()
-                .position(|row| row.key.0 == 6 && matches!(row.body, Body::Markdown(_)))
+                .position(|row| row.key.at == 6 && matches!(row.body, Body::Markdown(_)))
                 .unwrap();
             assert!(
                 launch < reply,
@@ -1690,7 +1694,7 @@ fn a_notification_continuing_a_turn_does_not_move_the_chat(cx: &mut TestAppConte
                 !view
                     .rows
                     .iter()
-                    .any(|row| row.key.0 == 4 && matches!(row.body, Body::Markdown(_)))
+                    .any(|row| row.key.at == 4 && matches!(row.body, Body::Markdown(_)))
             );
         })
         .unwrap();
@@ -1699,8 +1703,8 @@ fn a_notification_continuing_a_turn_does_not_move_the_chat(cx: &mut TestAppConte
     render(window, cx);
     let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
     let card = visual.debug_bounds("mono-launch-card-776").unwrap();
-    let opening = visual.debug_bounds("mono-prose-2-16").unwrap();
-    let answer = visual.debug_bounds("mono-prose-6-16").unwrap();
+    let opening = visual.debug_bounds("mono-prose-2-Prose(0)").unwrap();
+    let answer = visual.debug_bounds("mono-prose-6-Prose(0)").unwrap();
     let above = card.top() - opening.bottom();
     let below = answer.top() + px(12.) - card.bottom();
     assert_eq!(above, px(12.));
@@ -1798,7 +1802,7 @@ fn measurements_follow_surviving_rows_across_footer_changes_and_window_boundarie
         slack: 0.,
         rows: rows
             .iter()
-            .map(|(key, height)| ((*key, 0), *height))
+            .map(|(key, height)| (RowKey::new(*key, Slot::WorkLine), *height))
             .collect(),
     };
     let old = measure(&[(0, 60.), (1, 28.), (2, 28.)]);
@@ -1886,7 +1890,7 @@ fn a_document_and_final_reply_preserve_position_then_glide_up_without_reversing(
     let before = window
         .update(cx, |view, window, _| {
             view.follow.reset();
-            view.entrances.clear();
+            view.indexed.entrances.clear();
             bubble_top(window)
         })
         .unwrap();
@@ -1918,7 +1922,7 @@ fn a_document_and_final_reply_preserve_position_then_glide_up_without_reversing(
             let reply = "Here is another paragraph about the finished document.\n\n".repeat(100);
             view.patch(3, vec![row("assistant", &reply)], cx);
             view.streaming(false, cx);
-            view.entrances.clear();
+            view.indexed.entrances.clear();
             view.follow.last_frame = None;
         })
         .unwrap();
@@ -2038,7 +2042,7 @@ fn closing_work_above_the_answer_moves_it_one_way(cx: &mut TestAppContext) {
             source.extend((4..8).map(|ix| tool(ix, true)));
             source.push(row("assistant", "Here is the answer."));
             view.patch(0, source, cx);
-            view.work_folds.insert(1, true);
+            view.indexed.work_folds.insert(1, true);
             view.rebuild(0, cx);
             view.streaming(true, cx);
             view.visible = true;
@@ -2050,7 +2054,7 @@ fn closing_work_above_the_answer_moves_it_one_way(cx: &mut TestAppContext) {
         .update(cx, |view, _, cx| {
             assert!(view.list.is_following_tail());
             // The work line's click handler.
-            view.work_folds.insert(1, false);
+            view.indexed.work_folds.insert(1, false);
             view.list.pause_following_tail();
             view.rebuild(1, cx);
             view.rows
@@ -2162,7 +2166,7 @@ fn the_line_being_read_never_moves_back_down_as_work_folds(cx: &mut TestAppConte
     let mut t = 0u64;
     let mut events = script.into_iter().peekable();
     let mut next_at = 0u64;
-    let mut prev: Option<((usize, usize), f32)> = None;
+    let mut prev: Option<(RowKey, f32)> = None;
     while t < 9000 {
         if let Some((delay, _, _)) = events.peek() {
             if t >= next_at + delay {
@@ -2255,7 +2259,7 @@ fn a_line_being_read_that_folds_into_the_work_line_keeps_the_reader_in_its_turn(
     render(window, cx);
     window
         .update(cx, |view, _, _| {
-            let ix = view.rows.iter().position(|r| r.key.0 >= 37).unwrap();
+            let ix = view.rows.iter().position(|r| r.key.at >= 37).unwrap();
             view.list.scroll_to(ListOffset {
                 item_ix: ix,
                 offset_in_item: px(13.),
@@ -2287,13 +2291,13 @@ fn a_line_being_read_that_folds_into_the_work_line_keeps_the_reader_in_its_turn(
             let expected = if view.rows.iter().any(|r| r.key == read) {
                 top.key == read
             } else {
-                matches!(top.body, Body::WorkLine { .. }) && top.key.0 == 34
+                matches!(top.body, Body::WorkLine { .. }) && top.key.at == 34
             };
             assert!(
                 expected,
                 "the reader moved from {read:?} to {:?} {}",
                 top.key,
-                view.source[top.key.0]
+                view.source[top.key.at]
                     .text
                     .chars()
                     .take(20)
@@ -2338,7 +2342,7 @@ fn a_trimmed_final_message_keeps_the_reader_on_its_own_prose_not_its_actions(
             let ix = view
                 .rows
                 .iter()
-                .rposition(|r| r.key.0 == 1 && matches!(r.body, Body::Markdown(_)))
+                .rposition(|r| r.key.at == 1 && matches!(r.body, Body::Markdown(_)))
                 .unwrap();
             view.list.scroll_to(ListOffset {
                 item_ix: ix,
@@ -2365,11 +2369,11 @@ fn a_trimmed_final_message_keeps_the_reader_on_its_own_prose_not_its_actions(
             assert!(
                 view.rows
                     .iter()
-                    .any(|r| r.key.0 == 1 && matches!(r.body, Body::Actions { .. }))
+                    .any(|r| r.key.at == 1 && matches!(r.body, Body::Actions { .. }))
             );
             let top = &view.rows[view.list.logical_scroll_top().item_ix];
             assert!(
-                top.key.0 == 1 && matches!(top.body, Body::Markdown(_)),
+                top.key.at == 1 && matches!(top.body, Body::Markdown(_)),
                 "the reader moved from {read:?} to {:?}",
                 top.key
             );
@@ -2415,7 +2419,7 @@ fn long_user_messages_clamp_to_four_lines_until_shown_in_full(cx: &mut TestAppCo
     let height = |view: &TranscriptView, start: usize| -> (usize, f32) {
         let rows: Vec<_> = (0..view.rows.len())
             .filter(|&ix| {
-                view.rows[ix].key.0 == start && matches!(view.rows[ix].body, Body::Plain(_))
+                view.rows[ix].key.at == start && matches!(view.rows[ix].body, Body::Plain(_))
             })
             .collect();
         let height = rows
@@ -2532,7 +2536,7 @@ fn an_anchored_prompt_stays_put_while_new_prose_folds_the_work_above(cx: &mut Te
         render(window, cx);
         window
             .update(cx, |view, _, _| {
-                let ix = view.rows.iter().position(|r| r.key.0 == 2).unwrap();
+                let ix = view.rows.iter().position(|r| r.key.at == 2).unwrap();
                 let top = view
                     .list
                     .bounds_for_item(ix)
@@ -2589,7 +2593,7 @@ fn replacing_work_near_the_viewport_limit_keeps_the_prompt_anchored(cx: &mut Tes
     let top = window
         .update(cx, |view, _, cx| {
             assert!(view.follow.measured.as_ref().unwrap().footer > BOTTOM_INSET);
-            let ix = view.rows.iter().position(|r| r.key.0 == 2).unwrap();
+            let ix = view.rows.iter().position(|r| r.key.at == 2).unwrap();
             let top = f32::from(view.list.bounds_for_item(ix).unwrap().top());
             view.patch(
                 7,
@@ -2606,7 +2610,7 @@ fn replacing_work_near_the_viewport_limit_keeps_the_prompt_anchored(cx: &mut Tes
         render(window, cx);
         window
             .update(cx, |view, _, _| {
-                let ix = view.rows.iter().position(|r| r.key.0 == 2).unwrap();
+                let ix = view.rows.iter().position(|r| r.key.at == 2).unwrap();
                 let actual = view
                     .list
                     .bounds_for_item(ix)
@@ -2658,7 +2662,7 @@ fn replacing_work_near_the_viewport_limit_keeps_the_prompt_anchored(cx: &mut Tes
     render(window, cx);
     window
         .update(cx, |view, _, _| {
-            let ix = view.rows.iter().position(|r| r.key.0 == 2).unwrap();
+            let ix = view.rows.iter().position(|r| r.key.at == 2).unwrap();
             assert!((f32::from(view.list.bounds_for_item(ix).unwrap().top()) - top).abs() < 0.5);
             assert_eq!(
                 view.follow.offset, 0.,
@@ -2687,10 +2691,10 @@ fn empty_and_unrevealed_replacements_do_not_reopen_previous_work(cx: &mut TestAp
                 cx,
             );
             view.visible = true;
-            assert_eq!(view.fold_targets[&1], Some(4));
+            assert_eq!(view.indexed.fold_targets[&1], Some(4));
             view.patch(5, vec![row("assistant", "")], cx);
             assert_eq!(
-                view.fold_targets[&1],
+                view.indexed.fold_targets[&1],
                 Some(4),
                 "an empty placeholder must keep the current block"
             );
@@ -2702,15 +2706,15 @@ fn empty_and_unrevealed_replacements_do_not_reopen_previous_work(cx: &mut TestAp
             );
             view.patch(5, vec![row("assistant", "The next progress message.")], cx);
             assert_eq!(
-                view.fold_targets[&1],
+                view.indexed.fold_targets[&1],
                 Some(4),
                 "paced text must be visible before it replaces the current block"
             );
-            view.reveals.get_mut(&5).unwrap().settle();
+            view.indexed.reveals.get_mut(&5).unwrap().settle();
             view.rebuild(5, cx);
-            assert_eq!(view.fold_targets[&1], Some(5));
+            assert_eq!(view.indexed.fold_targets[&1], Some(5));
             assert!(
-                !view.rows.iter().any(|r| r.key == (4, 16)),
+                !view.rows.iter().any(|r| r.key == RowKey::prose(4, 0)),
                 "the old prose must leave layout when its replacement appears"
             );
         })
@@ -2741,14 +2745,14 @@ fn a_mono_opening_sentence_already_shown_does_not_enter_again_when_the_run_ends(
                 "the opening sentence is on screen"
             );
             view.patch(3, vec![row("assistant", "Started it.")], cx);
-            view.entrances.clear();
+            view.indexed.entrances.clear();
             view.streaming(false, cx);
             assert!(
-                !view.entrances.contains_key(&1),
+                !view.indexed.entrances.contains_key(&1),
                 "the opening sentence must not flash in again"
             );
             assert!(
-                view.entrances.contains_key(&3),
+                view.indexed.entrances.contains_key(&3),
                 "the reply held back while working still appears"
             );
         })
@@ -2780,7 +2784,7 @@ fn reinstall_after_eviction(
     cx: &mut TestAppContext,
     reading: bool,
     grown: bool,
-) -> ((String, usize, f32), bool, bool) {
+) -> ((String, Slot, f32), bool, bool) {
     cx.update(|cx| cx.set_reduce_motion(true));
     let window = chat_mode(cx, false);
     window
@@ -2795,15 +2799,15 @@ fn reinstall_after_eviction(
         let at = view.list.logical_scroll_top();
         let row = &view.rows[at.item_ix];
         (
-            view.source[row.key.0].text.clone(),
-            row.key.1,
+            view.source[row.key.at].text.clone(),
+            row.key.slot,
             f32::from(at.offset_in_item),
         )
     };
     window
         .update(cx, |view, _, _| {
             if reading {
-                let ix = view.rows.iter().position(|r| r.key.0 == 15).unwrap();
+                let ix = view.rows.iter().position(|r| r.key.at == 15).unwrap();
                 view.list.scroll_to(ListOffset {
                     item_ix: ix,
                     offset_in_item: px(13.),
@@ -3130,7 +3134,7 @@ fn animation_frames_read_the_rows_only_while_some_move(cx: &mut TestAppContext) 
                 ],
                 cx,
             );
-            view.work_folds.insert(1, true);
+            view.indexed.work_folds.insert(1, true);
             view.rebuild(0, cx);
             view.visible = true;
         })
@@ -3162,7 +3166,7 @@ fn animation_frames_read_the_rows_only_while_some_move(cx: &mut TestAppContext) 
             let next = view
                 .rows
                 .iter()
-                .position(|row| row.key.0 == 5)
+                .position(|row| row.key.at == 5)
                 .expect("the next prompt");
             view.list.pause_following_tail();
             view.list.scroll_to(ListOffset {
@@ -3189,7 +3193,7 @@ fn animation_frames_read_the_rows_only_while_some_move(cx: &mut TestAppContext) 
             );
             let top = view.list.logical_scroll_top();
             assert_eq!(top.item_ix, next - steps);
-            assert_eq!(view.rows[top.item_ix].key.0, 5);
+            assert_eq!(view.rows[top.item_ix].key.at, 5);
             assert_eq!(top.offset_in_item, px(3.));
             let indexed = message_starts(view);
             view.index_messages();
@@ -3264,12 +3268,16 @@ fn a_released_history_keeps_no_live_phase_windows(cx: &mut TestAppContext) {
     render(window, cx);
     window
         .update(cx, |view, _, cx| {
-            assert_eq!(view.phase_scrolls.len(), 1, "the live phase has a window");
+            assert_eq!(
+                view.indexed.phase_scrolls.len(),
+                1,
+                "the live phase has a window"
+            );
             view.patch(2, vec![tool(1, true), row("assistant", "Done.")], cx);
             view.streaming(false, cx);
             view.visible(false, cx);
             assert!(view.suspend_history(cx));
-            assert!(view.phase_scrolls.is_empty());
+            assert!(view.indexed.phase_scrolls.is_empty());
         })
         .unwrap();
 }

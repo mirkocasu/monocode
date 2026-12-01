@@ -2,6 +2,7 @@
 //! working set. Font metrics and colors remain owned by GPUI/the current theme.
 use super::*;
 use crate::markdown_model::InlineStyle;
+use crate::transcript::RowKey;
 use gpui::ScrollHandle;
 use std::{collections::HashMap, rc::Rc};
 
@@ -134,11 +135,11 @@ struct Entry {
 }
 #[derive(Default)]
 pub(crate) struct RenderCache {
-    entries: HashMap<(usize, usize), Entry>,
+    entries: HashMap<RowKey, Entry>,
     frame: u64,
     base: Option<String>,
     search: Option<Search>,
-    scrolls: HashMap<(usize, usize), (ScrollHandle, u64)>,
+    scrolls: HashMap<RowKey, (ScrollHandle, u64)>,
 }
 const CACHE_ROWS: usize = crate::memory_policy::MARKDOWN_ROWS;
 const CACHE_BYTES: usize = crate::memory_policy::MARKDOWN_BYTES;
@@ -218,7 +219,7 @@ impl RenderCache {
     /// its message and its first part's ordinal.
     fn scroll(
         &mut self,
-        key: (usize, usize),
+        key: RowKey,
         part: &Part,
         held: Option<&ScrollHandle>,
     ) -> Option<ScrollHandle> {
@@ -230,12 +231,12 @@ impl RenderCache {
         let frame = self.frame;
         let (handle, touched) = self
             .scrolls
-            .entry((key.0, key.1.saturating_sub(chunk)))
+            .entry(key.block_start(chunk))
             .or_insert_with(|| (held.cloned().unwrap_or_default(), frame));
         *touched = frame;
         Some(handle.clone())
     }
-    pub fn get(&mut self, key: (usize, usize), source: &Arc<MarkdownRow>) -> Rc<PreparedRow> {
+    pub fn get(&mut self, key: RowKey, source: &Arc<MarkdownRow>) -> Rc<PreparedRow> {
         if let Some(entry) = self.entries.get_mut(&key)
             && (Arc::ptr_eq(&entry.source, source) || entry.source == *source)
         {
@@ -256,7 +257,7 @@ impl RenderCache {
             if let Some(base) = &self.base {
                 resolve_file_links(&mut row, base);
             }
-            if let Some((matcher, current)) = self.search_for(key.0) {
+            if let Some((matcher, current)) = self.search_for(key.at) {
                 mark_row(&mut row, matcher, current);
             }
             Arc::new(row)
@@ -337,11 +338,11 @@ mod tests {
         let mut cache = RenderCache::default();
         cache.begin_frame(&None, &None);
         let source = row("already here café");
-        let first = cache.get((1, 16), &source);
+        let first = cache.get(RowKey::prose(1, 0), &source);
         assert_eq!(&*first.inline.as_ref().unwrap().text, "already here café");
         cache.begin_frame(&None, &None);
-        assert!(Rc::ptr_eq(&first, &cache.get((1, 16), &source)));
-        let changed = cache.get((1, 16), &row("new text"));
+        assert!(Rc::ptr_eq(&first, &cache.get(RowKey::prose(1, 0), &source)));
+        let changed = cache.get(RowKey::prose(1, 0), &row("new text"));
         assert!(!Rc::ptr_eq(&first, &changed));
         cache.begin_frame(&None, &None);
         cache.begin_frame(&None, &None);
@@ -353,12 +354,12 @@ mod tests {
         let mut cache = RenderCache::default();
         cache.begin_frame(&None, &None);
         for n in 0..500 {
-            cache.get((n, 16), &row(&"many words ".repeat(150)));
+            cache.get(RowKey::prose(n, 0), &row(&"many words ".repeat(150)));
             assert!(cache.entries.len() <= CACHE_ROWS);
             assert!(cache.retained_bytes() <= CACHE_BYTES);
         }
         cache.begin_frame(&None, &Some((2, "café".into())));
-        let prepared = cache.get((2, 16), &row("read café"));
+        let prepared = cache.get(RowKey::prose(2, 0), &row("read café"));
         assert!(
             prepared
                 .inline
@@ -402,20 +403,32 @@ mod tests {
         assert_eq!(parts.len(), 2);
         let mut cache = RenderCache::default();
         cache.begin_frame(&None, &None);
-        let first = cache.get((1, 16), &parts[0]).scroll.clone().unwrap();
-        let second = cache.get((1, 17), &parts[1]).scroll.clone().unwrap();
+        let first = cache
+            .get(RowKey::prose(1, 0), &parts[0])
+            .scroll
+            .clone()
+            .unwrap();
+        let second = cache
+            .get(RowKey::prose(1, 1), &parts[1])
+            .scroll
+            .clone()
+            .unwrap();
         first.set_offset(gpui::point(gpui::px(-40.), gpui::px(0.)));
         assert_eq!(second.offset().x, gpui::px(-40.));
         // Another block has its own, and the shared one outlives a rebuild of
         // the streaming fence.
-        let other = cache.get((9, 16), &parts[0]).scroll.clone().unwrap();
+        let other = cache
+            .get(RowKey::prose(9, 0), &parts[0])
+            .scroll
+            .clone()
+            .unwrap();
         assert_eq!(other.offset().x, gpui::px(0.));
         cache.begin_frame(&None, &None);
         let rebuilt = rows(&Block::CodeBlock {
             language: Some("rust".into()),
             code: code + "more\n",
         });
-        let again = cache.get((1, 16), &Arc::new(rebuilt[0].clone()));
+        let again = cache.get(RowKey::prose(1, 0), &Arc::new(rebuilt[0].clone()));
         assert_eq!(again.scroll.as_ref().unwrap().offset().x, gpui::px(-40.));
     }
 }

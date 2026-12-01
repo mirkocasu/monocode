@@ -11,10 +11,10 @@ impl TranscriptView {
             self.follow = Follow::default();
         }
         if self.anchor_prompts && !self.mono {
-            self.anchor_turn = Some(SAVED_DRAFT_START);
+            self.anchor_turn = Some(PromptAnchor::Draft);
             self.show_jump = false;
             if self.visible && self.chat_layout && !cx.reduce_motion() {
-                self.prompt_rise = Some((SAVED_DRAFT_START, Instant::now()));
+                self.prompt_rise = Some((PromptAnchor::Draft, Instant::now()));
                 self.prompt_rise_pending = true;
             }
         }
@@ -28,8 +28,12 @@ impl TranscriptView {
             return;
         }
         self.saved_draft = draft;
-        if self.saved_draft.is_none() && self.anchor_turn == Some(SAVED_DRAFT_START) {
-            self.anchor_turn = self.source.iter().rposition(|row| row.is_prompt());
+        if self.saved_draft.is_none() && self.anchor_turn == Some(PromptAnchor::Draft) {
+            self.anchor_turn = self
+                .source
+                .iter()
+                .rposition(|row| row.is_prompt())
+                .map(PromptAnchor::Prompt);
             self.prompt_rise = None;
             self.prompt_rise_pending = false;
         }
@@ -55,12 +59,10 @@ impl TranscriptView {
             let index = self
                 .rows
                 .iter()
-                .position(|row| row.key.0 >= self.base + draft.at)
+                .position(|row| row.key.at >= self.base + draft.at)
                 .unwrap_or(self.rows.len());
-            self.rows.insert(
-                index,
-                UiRow::new((SAVED_DRAFT_START, 0), Body::SavedDraft, usize::MAX),
-            );
+            self.rows
+                .insert(index, UiRow::new(RowKey::DRAFT, Body::SavedDraft, None));
         }
     }
     pub(super) fn saved_draft_row(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -68,7 +70,7 @@ impl TranscriptView {
             return div().into_any_element();
         };
         let (mut rise, mut opacity) = (0., 1.);
-        if let Some((SAVED_DRAFT_START, born)) = self.prompt_rise
+        if let Some((PromptAnchor::Draft, born)) = self.prompt_rise
             && !cx.reduce_motion()
         {
             let elapsed = born.elapsed().as_secs_f32();
@@ -303,7 +305,10 @@ mod tests {
                         !view.streaming,
                         "saving a draft must not start a provider turn"
                     );
-                    assert_eq!(view.prompt_rise.map(|(at, _)| at), Some(SAVED_DRAFT_START));
+                    assert_eq!(
+                        view.prompt_rise.map(|(at, _)| at),
+                        Some(PromptAnchor::Draft)
+                    );
                     // Measure the final position independently of animation timing.
                     view.prompt_rise = None;
                 })
@@ -341,9 +346,9 @@ mod tests {
                     assert_anchor(view);
                     view.visible(false, cx);
                     view.visible(true, cx);
-                    assert_eq!(view.anchor_turn, Some(SAVED_DRAFT_START));
+                    assert_eq!(view.anchor_turn, Some(PromptAnchor::Draft));
                     view.set_saved_draft(None, cx);
-                    assert_ne!(view.anchor_turn, Some(SAVED_DRAFT_START));
+                    assert_ne!(view.anchor_turn, Some(PromptAnchor::Draft));
                     assert_eq!(view.source.len(), if history { 2 } else { 0 });
                 })
                 .unwrap();
@@ -426,7 +431,7 @@ mod tests {
                 .iter()
                 .position(|r| matches!(r.body, Body::SavedDraft))
                 .unwrap();
-            let next = view.rows.iter().position(|r| r.key.0 == 2).unwrap();
+            let next = view.rows.iter().position(|r| r.key.at == 2).unwrap();
             assert!(draft < next);
             assert_eq!(
                 view.rows

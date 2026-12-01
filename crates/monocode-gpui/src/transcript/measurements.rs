@@ -18,7 +18,7 @@ pub(super) struct Measurements {
     rows: HashMap<usize, Pixels>,
     /// Bubble widths by message start, with the content they were measured for.
     prompt_widths: HashMap<usize, (u64, Pixels)>,
-    retained: HashMap<(usize, usize), RetainedHeight>,
+    retained: HashMap<RowKey, RetainedHeight>,
     frame: u64,
     /// Advances on every frame that may have resized rows for reasons their
     /// own content doesn't show: anything but animation steps notified the
@@ -120,7 +120,7 @@ impl TranscriptView {
     /// continuation is on screen. Single-row prompts keep their natural layout.
     pub(super) fn split_prompt_width(&mut self, ix: usize, window: &Window) -> Option<Pixels> {
         let row = &self.rows[ix];
-        let message = &self.messages[row.message];
+        let message = row.owner(&self.messages)?;
         if !self.chat_layout || message.role != RowRole::User || (row.first && row.last) {
             return None;
         }
@@ -222,7 +222,7 @@ impl TranscriptView {
             &self.rows[ix],
             &self.messages,
             &self.motions,
-            &self.windowed_phases,
+            &self.indexed.windowed_phases,
         );
         let stable = retention.is_some();
         let epoch = self.measurements.layout_epoch;
@@ -324,14 +324,14 @@ fn is_diagram(row: &UiRow) -> bool {
 fn retention(
     row: &UiRow,
     messages: &[Message],
-    motions: &HashMap<(usize, usize), DisclosureMotion>,
+    motions: &HashMap<RowKey, DisclosureMotion>,
     windowed: &HashSet<usize>,
 ) -> Option<Retention> {
     // Attachments and moving rows resize without a source patch. Drafts and
     // queued messages have no message.
     if motions.contains_key(&row.key)
-        || messages
-            .get(row.message)
+        || row
+            .owner(messages)
             .is_none_or(|message| !message.attachments.is_empty())
     {
         return None;
@@ -469,8 +469,8 @@ impl TranscriptView {
 }
 
 pub(super) fn after_receipt(rows: &[UiRow], messages: &[Message], ix: usize) -> bool {
-    messages
-        .get(rows[ix].message)
+    rows[ix]
+        .owner(messages)
         .is_some_and(|message| message.under_line)
         || (ix > 0 && matches!(rows[ix - 1].body, Body::WorkLine { .. }))
 }
@@ -721,15 +721,15 @@ mod tests {
             ));
             let assistant = transcript.begin(RowRole::Assistant);
             transcript.append("Answer");
-            view.expanded_prompts.insert(0);
-            view.expanded_prompts.insert(prompt);
+            view.indexed.expanded_prompts.insert(0);
+            view.indexed.expanded_prompts.insert(prompt);
             view.patch(0, transcript.rows, cx);
             view.begin_measurements(window, cx);
             let prefix_width = view.split_prompt_width(0, window).unwrap();
             let tail = view
                 .rows
                 .iter()
-                .position(|row| view.messages[row.message].start == prompt && row.last)
+                .position(|row| view.messages[row.message.unwrap()].start == prompt && row.last)
                 .unwrap();
             let width = view.split_prompt_width(tail, window).unwrap();
             let fresh = view.measurements.fresh_prompt_widths;
@@ -773,7 +773,7 @@ mod tests {
     fn prompt_tail(view: &TranscriptView, prompt: usize) -> usize {
         view.rows
             .iter()
-            .position(|row| view.messages[row.message].start == prompt && row.last)
+            .position(|row| view.messages[row.message.unwrap()].start == prompt && row.last)
             .unwrap()
     }
 
@@ -793,7 +793,7 @@ mod tests {
             ));
             let assistant = transcript.begin(RowRole::Assistant);
             transcript.append("Answer");
-            view.expanded_prompts.insert(prompt);
+            view.indexed.expanded_prompts.insert(prompt);
             view.patch(0, transcript.rows, cx);
             view.begin_measurements(window, cx);
             let width = view
@@ -829,7 +829,7 @@ mod tests {
             };
             view.patch(assistant, vec![manifest, row("assistant", "Answer")], cx);
             assert!(
-                !view.messages[view.rows[prompt_tail(view, prompt)].message]
+                !view.messages[view.rows[prompt_tail(view, prompt)].message.unwrap()]
                     .attachments
                     .is_empty()
             );
@@ -867,8 +867,11 @@ mod tests {
             );
             view.begin_measurements(window, cx);
             let asked = view.fence_highlights.asked();
-            let (rendered, phases, works) =
-                (view.rendered, view.phase_tiles.len(), view.work_tiles.len());
+            let (rendered, phases, works) = (
+                view.rendered,
+                view.indexed.phase_tiles.len(),
+                view.indexed.work_tiles.len(),
+            );
             for ix in 0..view.rows.len() {
                 view.measure_row_height(ix, window, cx);
             }
@@ -876,7 +879,10 @@ mod tests {
             assert_eq!(view.rendered, rendered, "nothing was presented");
             assert_eq!(view.fence_highlights.asked(), asked, "no code was colored");
             assert_eq!(
-                (view.phase_tiles.len(), view.work_tiles.len()),
+                (
+                    view.indexed.phase_tiles.len(),
+                    view.indexed.work_tiles.len()
+                ),
                 (phases, works),
                 "no tile outlives the measuring"
             );
@@ -892,7 +898,7 @@ mod tests {
             transcript.append(&format!("A wide prompt line\n{}", "x\n".repeat(24)));
             transcript.begin(RowRole::Assistant);
             transcript.append("Answer");
-            view.expanded_prompts.insert(prompt);
+            view.indexed.expanded_prompts.insert(prompt);
             view.patch(0, transcript.rows, cx);
             view.begin_measurements(window, cx);
             let width = view
@@ -1083,7 +1089,7 @@ mod tests {
                 "the stable prefix must not be laid out again"
             );
             assert!(
-                view.reveals.is_empty(),
+                view.indexed.reveals.is_empty(),
                 "unanimated history must not retain reveal text or word timings"
             );
         });
@@ -1225,8 +1231,8 @@ mod tests {
         let window = chat(cx);
         settled_turn(window, cx);
         probe(window, cx, |view, window, cx| {
-            view.phases.insert(1, true);
-            view.work_folds.insert(1, true);
+            view.indexed.phases.insert(1, true);
+            view.indexed.work_folds.insert(1, true);
             view.rebuild_rows(0, cx);
             view.motions.clear();
             let tools = |view: &TranscriptView| -> Vec<(usize, u64)> {

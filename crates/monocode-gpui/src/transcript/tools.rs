@@ -573,8 +573,8 @@ mod tests {
                 Row { role: RowRole::User, text: "Find model settings".into(), first: true, sent_at: None },
                 Row { role: RowRole::Tool, text: serde_json::to_string(&call).unwrap(), first: true, sent_at: None },
             ], cx);
-            view.work_folds.insert(1, true);
-            view.phases.insert(1, true);
+            view.indexed.work_folds.insert(1, true);
+            view.indexed.phases.insert(1, true);
             view.rebuild(0, cx);
         }).unwrap();
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
@@ -628,8 +628,8 @@ mod tests {
                 Row { role: RowRole::User, text: "Check the build".into(), first: true, sent_at: None },
                 Row { role: RowRole::Tool, text: serde_json::to_string(&call).unwrap(), first: true, sent_at: None },
             ], cx);
-            view.work_folds.insert(1, true);
-            view.phases.insert(1, true);
+            view.indexed.work_folds.insert(1, true);
+            view.indexed.phases.insert(1, true);
             view.rebuild(0, cx);
         }).unwrap();
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
@@ -680,8 +680,8 @@ mod tests {
                 Row { role: "tool".into(), text: serde_json::to_string(&call).unwrap(), first: true, sent_at: None },
                 Row { role: "assistant".into(), text: "Done".into(), first: true, sent_at: None },
             ], cx);
-            view.work_folds.insert(1, true);
-            view.phases.insert(1, true);
+            view.indexed.work_folds.insert(1, true);
+            view.indexed.phases.insert(1, true);
             view.rebuild(0, cx);
         }).unwrap();
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
@@ -839,8 +839,8 @@ mod tests {
                     ],
                     cx,
                 );
-                view.work_folds.insert(1, true);
-                view.phases.insert(1, true);
+                view.indexed.work_folds.insert(1, true);
+                view.indexed.phases.insert(1, true);
                 view.rebuild(0, cx);
             })
             .unwrap();
@@ -857,7 +857,7 @@ mod tests {
         visual.run_until_parked();
         window
             .update(visual, |view, _, _| {
-                assert!(!view.expanded.contains(&1));
+                assert!(!view.indexed.expanded.contains(&1));
                 let calls: Vec<_> = view
                     .rows
                     .iter()
@@ -916,9 +916,9 @@ mod tests {
                     ],
                     cx,
                 );
-                view.work_folds.insert(1, true);
-                view.phases.insert(2, true);
-                view.expanded.insert(6);
+                view.indexed.work_folds.insert(1, true);
+                view.indexed.phases.insert(2, true);
+                view.indexed.expanded.insert(6);
                 view.rebuild(0, cx);
                 let phases: Vec<_> = view
                     .rows
@@ -929,8 +929,8 @@ mod tests {
                     })
                     .collect();
                 assert_eq!(phases, [("Ran 2 commands · Explored the project", 2)]);
-                assert!(!view.rows.iter().any(|row| row.key.0 == 4));
-                let thought: Vec<_> = view.rows.iter().filter(|row| row.key.0 == 6).collect();
+                assert!(!view.rows.iter().any(|row| row.key.at == 4));
+                let thought: Vec<_> = view.rows.iter().filter(|row| row.key.at == 6).collect();
                 assert!(
                     thought
                         .iter()
@@ -979,7 +979,7 @@ mod tests {
                 ],
                 cx,
             );
-            view.phases.insert(1, true);
+            view.indexed.phases.insert(1, true);
             view.rebuild(0, cx);
             assert_eq!(
                 view.rows
@@ -1027,7 +1027,7 @@ mod tests {
         };
         view.update(cx, |view, cx| {
             view.smooth_reveal = false;
-            view.work_folds.insert(1, true);
+            view.indexed.work_folds.insert(1, true);
             view.streaming(true, cx);
             view.patch(
                 0,
@@ -1048,7 +1048,7 @@ mod tests {
             assert_eq!(header(view), Some(false), "an answer settles the header");
 
             cx.set_reduce_motion(true);
-            view.work_folds.insert(1, false);
+            view.indexed.work_folds.insert(1, false);
             view.rebuild(1, cx);
             assert_eq!(header(view), None, "collapsed work hides the header too");
         });
@@ -1140,8 +1140,8 @@ mod tests {
                 ],
                 cx,
             );
-            view.work_folds.insert(1, true);
-            view.phases.insert(1, true);
+            view.indexed.work_folds.insert(1, true);
+            view.indexed.phases.insert(1, true);
             view.rebuild(0, cx);
             assert_eq!(shown(view), read.presentation_in(Some("/repo")));
             view.set_file_link_base("/elsewhere".into(), cx);
@@ -1181,8 +1181,8 @@ mod tests {
                     ],
                     cx,
                 );
-                view.work_folds.insert(1, true);
-                view.phases.insert(1, true);
+                view.indexed.work_folds.insert(1, true);
+                view.indexed.phases.insert(1, true);
                 view.rebuild(0, cx);
             })
             .unwrap();

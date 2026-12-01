@@ -404,10 +404,10 @@ impl TranscriptView {
         let phase = self
             .rows
             .iter()
-            .find(|row| row.key.0 == start && row.in_phase())
+            .find(|row| row.key.at == start && row.in_phase())
             .and_then(|row| row.phase_group());
         for (ix, row) in self.rows.iter().enumerate() {
-            if row.key.0 == start
+            if row.key.at == start
                 || matches!(row.body, super::Body::Phase { group, .. } if Some(group) == phase && self.windowed_phase(group))
             {
                 self.list.remeasure_items(ix..ix + 1);
@@ -424,7 +424,7 @@ fn panel_width(view: &TranscriptView, start: usize) -> Pixels {
     let inset = view
         .rows
         .iter()
-        .find(|row| row.key == (start, 2))
+        .find(|row| row.key == super::RowKey::new(start, super::Slot::Tool))
         .map_or(0., |row| {
             (if row.work { rail } else { 0. }) + if row.in_phase() { rail } else { 0. }
         });
@@ -1204,8 +1204,8 @@ mod tests {
                     ],
                     cx,
                 );
-                view.work_folds.insert(1, true);
-                view.phases.insert(1, true);
+                view.indexed.work_folds.insert(1, true);
+                view.indexed.phases.insert(1, true);
                 view.rebuild(0, cx);
                 view.toggle_agent_part("agent:1:agent".into(), true, 1, cx);
             })

@@ -310,7 +310,7 @@ mod tests {
         visual.run_until_parked();
         let (position, outer) = window
             .update(visual, |view, _, _| {
-                let scroll = &view.phase_scrolls[&1];
+                let scroll = &view.indexed.phase_scrolls[&1];
                 assert_eq!(scroll.handle.bounds().size.height, px(280.));
                 assert!(scroll.handle.max_offset().y > px(300.));
                 assert_eq!(scroll.handle.offset().y, -scroll.handle.max_offset().y);
@@ -334,7 +334,7 @@ mod tests {
         visual.run_until_parked();
         let paused = window
             .update(visual, |view, _, _| {
-                let scroll = &view.phase_scrolls[&1];
+                let scroll = &view.indexed.phase_scrolls[&1];
                 assert!(!scroll.following.get());
                 assert_eq!(
                     scroll.handle.offset().y,
@@ -358,7 +358,7 @@ mod tests {
         window
             .update(visual, |view, _, _| {
                 assert_eq!(
-                    view.phase_scrolls[&1].handle.offset().y,
+                    view.indexed.phase_scrolls[&1].handle.offset().y,
                     paused,
                     "new calls must not move a reader who scrolled up"
                 );
@@ -368,21 +368,21 @@ mod tests {
         visual.run_until_parked();
         window
             .update(visual, |view, _, _| {
-                assert!(!view.phase_scrolls[&1].following.get())
+                assert!(!view.indexed.phase_scrolls[&1].following.get())
             })
             .unwrap();
         visual.simulate_event(wheel_event(position, -10000.));
         visual.run_until_parked();
         window
             .update(visual, |view, _, cx| {
-                assert!(view.phase_scrolls[&1].following.get());
+                assert!(view.indexed.phase_scrolls[&1].following.get());
                 view.patch(view.source.len(), vec![tool(25)], cx);
             })
             .unwrap();
         visual.run_until_parked();
         window
             .update(visual, |view, _, _| {
-                let scroll = &view.phase_scrolls[&1];
+                let scroll = &view.indexed.phase_scrolls[&1];
                 assert_eq!(scroll.handle.offset().y, -scroll.handle.max_offset().y);
             })
             .unwrap();
@@ -392,8 +392,11 @@ mod tests {
         visual.run_until_parked();
         window
             .update(visual, |view, _, _| {
-                assert_eq!(view.phase_scrolls[&1].handle.offset().y, px(0.));
-                assert_eq!(view.phase_scrolls[&1].edges.borrow().frame, (0., 32.));
+                assert_eq!(view.indexed.phase_scrolls[&1].handle.offset().y, px(0.));
+                assert_eq!(
+                    view.indexed.phase_scrolls[&1].edges.borrow().frame,
+                    (0., 32.)
+                );
                 assert_eq!(outer_wheels.get(), 0);
             })
             .unwrap();
@@ -404,7 +407,10 @@ mod tests {
         visual.run_until_parked();
         window
             .update(visual, |view, _, cx| {
-                assert_eq!(view.phase_scrolls[&1].handle.bounds().size.height, px(180.));
+                assert_eq!(
+                    view.indexed.phase_scrolls[&1].handle.bounds().size.height,
+                    px(180.)
+                );
                 view.streaming(false, cx);
                 view.toggle_phase(1, true, cx);
             })
@@ -443,7 +449,7 @@ mod tests {
         let position = window
             .update(visual, |view, _, cx| {
                 cx.set_reduce_motion(false);
-                view.phase_scrolls[&1].handle.bounds().center()
+                view.indexed.phase_scrolls[&1].handle.bounds().center()
             })
             .unwrap();
         visual.simulate_event(wheel_event(position, 80.));
@@ -453,7 +459,7 @@ mod tests {
         visual.run_until_parked();
         let (passes, start) = window
             .update(visual, |view, _, _| {
-                let edges = view.phase_scrolls[&1].edges.borrow();
+                let edges = view.indexed.phase_scrolls[&1].edges.borrow();
                 assert!(edges.changed.is_some(), "the bottom fade starts easing in");
                 (view.render_passes, edges.frame)
             })
@@ -471,7 +477,7 @@ mod tests {
         }
         window
             .update(visual, |view, _, _| {
-                let frame = view.phase_scrolls[&1].edges.borrow().frame;
+                let frame = view.indexed.phase_scrolls[&1].edges.borrow().frame;
                 assert_ne!(frame, start);
                 assert_eq!(frame, (24., 32.));
                 assert!(frames > 0);
@@ -501,7 +507,7 @@ mod tests {
         visual.run_until_parked();
         window
             .update(visual, |view, _, cx| {
-                let scroll = &view.phase_scrolls[&1];
+                let scroll = &view.indexed.phase_scrolls[&1];
                 assert_eq!(scroll.handle.max_offset().y, px(0.));
                 assert_eq!(scroll.edges.borrow().frame, (0., 0.));
                 view.patch(3, (2..24).map(tool).collect(), cx);

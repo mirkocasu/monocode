@@ -10,7 +10,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Position {
-    row: (usize, usize),
+    row: RowKey,
     byte: usize,
 }
 #[derive(Clone, Copy)]
@@ -33,10 +33,10 @@ struct State {
     quote: bool,
     drag: Option<Drag>,
     menu: Option<Point<Pixels>>,
-    layouts: HashMap<((usize, usize), usize, usize), Fragment>,
+    layouts: HashMap<(RowKey, usize, usize), Fragment>,
 }
 struct Fragment {
-    row: (usize, usize),
+    row: RowKey,
     response: usize,
     offset: usize,
     text: SharedString,
@@ -49,7 +49,7 @@ pub(super) struct Selection(Rc<RefCell<State>>);
 pub(crate) struct TextSelection {
     state: Selection,
     view: WeakEntity<TranscriptView>,
-    row: (usize, usize),
+    row: RowKey,
     response: usize,
     offset: usize,
     quote: bool,
@@ -83,13 +83,7 @@ impl Selection {
     pub(super) fn begin_frame(&self) {
         self.0.borrow_mut().layouts.clear();
     }
-    fn range(
-        &self,
-        row: (usize, usize),
-        response: usize,
-        offset: usize,
-        len: usize,
-    ) -> Range<usize> {
+    fn range(&self, row: RowKey, response: usize, offset: usize, len: usize) -> Range<usize> {
         let s = self.0.borrow();
         let (Some(a), Some(b)) = (s.anchor, s.head) else {
             return 0..0;
@@ -374,7 +368,7 @@ impl TranscriptView {
     }
     pub(super) fn text_selection(
         &self,
-        row: (usize, usize),
+        row: RowKey,
         response: usize,
         quote: bool,
         cx: &Context<Self>,
@@ -503,7 +497,9 @@ impl TranscriptView {
         for row in self.rows.iter().filter(|row| {
             row.key >= a.row
                 && row.key <= b.row
-                && self.messages[row.message].start == state.response
+                && row
+                    .owner(&self.messages)
+                    .is_some_and(|message| message.start == state.response)
         }) {
             let text = match &row.body {
                 Body::Markdown(md) => crate::markdown::selection_text(md),
@@ -611,7 +607,7 @@ impl TranscriptView {
                 d.child(
                     button("selection-note", "Add to notes", "response-note").on_click(
                         cx.listener(move |this, _, _, cx| {
-                            if this.note_pending.insert(turn) {
+                            if this.indexed.note_pending.insert(turn) {
                                 cx.emit(ResponseRequest::SaveNote {
                                     turn,
                                     text: note.clone(),
@@ -623,7 +619,7 @@ impl TranscriptView {
                     ),
                 )
             })
-            .when_some(self.note_error.get(&turn), |d, error| {
+            .when_some(self.indexed.note_error.get(&turn), |d, error| {
                 d.child(
                     div()
                         .id("selection-note-error")
@@ -657,9 +653,9 @@ impl TranscriptView {
 #[cfg(test)]
 impl TranscriptView {
     /// Select `bytes` of row `row`, with the menu open, as a finished drag does.
-    pub(super) fn select_for_test(&mut self, row: (usize, usize), bytes: Range<usize>) {
+    pub(super) fn select_for_test(&mut self, row: RowKey, bytes: Range<usize>) {
         let mut state = self.selection.0.borrow_mut();
-        state.response = row.0;
+        state.response = row.at;
         state.anchor = Some(Position {
             row,
             byte: bytes.start,
@@ -702,18 +698,18 @@ mod tests {
             let mut state = selection.0.borrow_mut();
             state.response = 5;
             state.anchor = Some(Position {
-                row: (5, 2),
+                row: RowKey::prose(5, 2),
                 byte: 8,
             });
             state.head = Some(Position {
-                row: (5, 0),
+                row: RowKey::prose(5, 0),
                 byte: 3,
             });
         }
-        assert_eq!(selection.range((5, 0), 5, 0, 10), 3..10);
-        assert_eq!(selection.range((5, 1), 5, 0, 20), 0..20);
-        assert_eq!(selection.range((5, 2), 5, 4, 20), 0..4);
-        assert_eq!(selection.range((5, 1), 6, 0, 20), 0..0);
+        assert_eq!(selection.range(RowKey::prose(5, 0), 5, 0, 10), 3..10);
+        assert_eq!(selection.range(RowKey::prose(5, 1), 5, 0, 20), 0..20);
+        assert_eq!(selection.range(RowKey::prose(5, 2), 5, 4, 20), 0..4);
+        assert_eq!(selection.range(RowKey::prose(5, 1), 6, 0, 20), 0..0);
     }
     #[test]
     fn unicode_anchors_do_not_split_composed_graphemes() {

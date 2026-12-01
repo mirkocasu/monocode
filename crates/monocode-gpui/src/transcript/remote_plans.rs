@@ -123,7 +123,7 @@ mod tests {
             });
             let cards:Vec<_>=view.read(cx).rows.iter().filter(|row|matches!(row.body,Body::RemotePlan(_))).collect();
             assert_eq!(cards.len(),1);
-            assert_eq!(cards[0].key.0,1);
+            assert_eq!(cards[0].key.at,1);
             assert_eq!(view.read(cx).source_rows()[2].text,"Ready for review");
         });
     }

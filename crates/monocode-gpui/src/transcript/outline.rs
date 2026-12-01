@@ -75,6 +75,24 @@ impl Outline {
             })
             .clone()
     }
+    /// Follows the source rows to their new numbers; `None` drops a prompt.
+    pub(super) fn renumber(&mut self, f: &dyn Fn(usize) -> Option<usize>) {
+        self.prompts = std::mem::take(&mut self.prompts)
+            .into_iter()
+            .filter_map(f)
+            .collect();
+        self.active = self.active.and_then(f);
+        self.hovered = self.hovered.and_then(f);
+        super::indexed::map(&mut self.anchors, f);
+        super::indexed::map(&mut self.tweens, f);
+        super::indexed::map(&mut self.labels, f);
+    }
+    /// `count` older rows now sit above the prompts renumbered by
+    /// `renumber`.
+    pub(super) fn prepended(&mut self, source: &[monocode_core::transcript::Row], count: usize) {
+        let older = (0..count).filter(|&ix| source[ix].first && source[ix].role == RowRole::User);
+        self.prompts.splice(0..0, older);
+    }
     /// Patches only replace or extend the source from `start`.
     pub(super) fn patched(&mut self, source: &[monocode_core::transcript::Row], start: usize) {
         self.prompts.retain(|&ix| ix < start);

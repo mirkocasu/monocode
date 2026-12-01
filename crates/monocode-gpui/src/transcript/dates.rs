@@ -214,7 +214,7 @@ mod tests {
                 .rows
                 .iter()
                 .filter(|r| matches!(r.body, Body::WorkLine { .. }))
-                .map(|r| (view.messages[r.message].start, r.first))
+                .map(|r| (view.messages[r.message.unwrap()].start, r.first))
                 .collect();
             assert_eq!(headers, [(1, true), (2, true), (4, true), (5, true)]);
         });

@@ -2,6 +2,7 @@
 //! where it sits, not by its code, so a fence that streams in keeps one slot
 //! while its code grows: its old colours stay on screen until newer ones are
 //! ready, and a result that is out of date never pushes settled fences out.
+use super::RowKey;
 use crate::{markdown::Fence, syntax::HighlightedDocument};
 use gpui::SharedString;
 use std::{
@@ -10,7 +11,7 @@ use std::{
 };
 
 /// A fence's row key, less the chunk it is shown in.
-pub(super) type FenceId = (usize, usize);
+pub(super) type FenceId = RowKey;
 
 const MAX_ENTRIES: usize = crate::memory_policy::FENCE_ITEMS;
 const MAX_BYTES: usize = crate::memory_policy::FENCE_BYTES;
@@ -137,7 +138,7 @@ impl FenceHighlights {
 
     /// Follows the rows to their new numbers; `None` drops a row's fences.
     pub(super) fn shift(&mut self, f: &dyn Fn(usize) -> Option<usize>) {
-        let id = |(row, part): FenceId| Some((f(row)?, part));
+        let id = |fence: FenceId| fence.renumbered(f);
         let mut dropped = 0;
         self.ready = std::mem::take(&mut self.ready)
             .into_iter()
@@ -194,7 +195,7 @@ mod tests {
 
     #[test]
     fn a_growing_fence_is_highlighted_once_per_burst_of_deltas() {
-        let id = (1, 16);
+        let id = RowKey::prose(1, 0);
         let mut highlights = FenceHighlights::default();
         highlights.want(id, &fence("fn a() {}\n"));
         let first = highlights.start().unwrap();
@@ -221,13 +222,13 @@ mod tests {
     fn results_of_a_growing_fence_do_not_evict_settled_fences() {
         let mut highlights = FenceHighlights::default();
         let settled: Vec<_> = (0..MAX_ENTRIES - 1)
-            .map(|n| ((0, 16 + n), fence(&format!("let n = {n};\n"))))
+            .map(|n| (RowKey::prose(0, n), fence(&format!("let n = {n};\n"))))
             .collect();
         for (id, fence) in &settled {
             highlights.want(*id, fence);
             run(&mut highlights);
         }
-        let growing = (9, 16);
+        let growing = RowKey::prose(9, 0);
         for tail in 0..40 {
             highlights.want(
                 growing,
@@ -242,7 +243,7 @@ mod tests {
 
     #[test]
     fn a_result_for_code_that_was_replaced_is_dropped() {
-        let id = (2, 16);
+        let id = RowKey::prose(2, 0);
         let mut highlights = FenceHighlights::default();
         highlights.want(id, &fence("let a = 1;\n"));
         let job = highlights.start().unwrap();
@@ -258,18 +259,18 @@ mod tests {
     fn fences_keep_their_colours_when_older_rows_are_put_above_them() {
         let mut highlights = FenceHighlights::default();
         let settled = fence("let a = 1;\n");
-        highlights.want((5, 16), &settled);
+        highlights.want(RowKey::prose(5, 0), &settled);
         run(&mut highlights);
         let streaming = fence("let b = 2;\n");
-        highlights.want((5, 17), &streaming);
+        highlights.want(RowKey::prose(5, 1), &streaming);
         let job = highlights.start().unwrap();
-        highlights.want((6, 16), &fence("let c = 3;\n"));
+        highlights.want(RowKey::prose(6, 0), &fence("let c = 3;\n"));
 
         highlights.shift(&|row| Some(row + 3));
         highlights.finish(highlighted(&job));
-        assert!(highlights.get((8, 16), &settled).is_some());
-        assert!(highlights.get((8, 17), &streaming).is_some());
-        assert!(highlights.get((5, 16), &settled).is_none());
+        assert!(highlights.get(RowKey::prose(8, 0), &settled).is_some());
+        assert!(highlights.get(RowKey::prose(8, 1), &streaming).is_some());
+        assert!(highlights.get(RowKey::prose(5, 0), &settled).is_none());
         let job = highlights.start().unwrap();
         assert_eq!(job.code.as_ref(), "let c = 3;\n", "the queue moved too");
 
@@ -281,7 +282,7 @@ mod tests {
 
     #[test]
     fn colours_of_another_language_are_not_borrowed() {
-        let id = (7, 16);
+        let id = RowKey::prose(7, 0);
         let mut highlights = FenceHighlights::default();
         highlights.want(id, &fence("x = 1\n"));
         run(&mut highlights);
@@ -301,14 +302,14 @@ mod tests {
     fn the_queue_is_bounded_and_oversized_fences_keep_no_colours() {
         let mut highlights = FenceHighlights::default();
         for n in 0..MAX_QUEUED + 4 {
-            highlights.want((3, n), &fence(&format!("let n = {n};\n")));
+            highlights.want(RowKey::prose(3, n), &fence(&format!("let n = {n};\n")));
         }
         assert_eq!(highlights.queue.len(), MAX_QUEUED);
         let big = fence(&"let a = 1;\n".repeat(60_000));
         let mut highlights = FenceHighlights::default();
-        highlights.want((4, 16), &big);
+        highlights.want(RowKey::prose(4, 0), &big);
         run(&mut highlights);
         assert_eq!(highlights.bytes(), 0);
-        assert!(highlights.get((4, 16), &big).is_none());
+        assert!(highlights.get(RowKey::prose(4, 0), &big).is_none());
     }
 }
