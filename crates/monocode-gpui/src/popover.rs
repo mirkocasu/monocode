@@ -245,7 +245,7 @@ fn entrance(elapsed: f32, reduced: bool) -> f32 {
     if reduced {
         1.
     } else {
-        crate::reveal::bezier((elapsed / MENU_IN).clamp(0., 1.), 0.16, 1., 0.3, 1.)
+        crate::motion::bezier((elapsed / MENU_IN).clamp(0., 1.), 0.16, 1., 0.3, 1.)
     }
 }
 fn entrance_offset(side: Side, progress: f32) -> Point<Pixels> {

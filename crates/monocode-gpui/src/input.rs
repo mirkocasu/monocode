@@ -1023,7 +1023,7 @@ impl Input {
             self.autoscroll = Some(cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor()
-                        .timer(std::time::Duration::from_millis(16))
+                        .timer(crate::motion::FRAME_60)
                         .await;
                     if !this
                         .update(cx, |input, cx| input.autoscroll_step(cx))

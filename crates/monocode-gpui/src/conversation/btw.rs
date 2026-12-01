@@ -1,7 +1,10 @@
 //! BtwSheet.tsx's isolated side threads. Their transcript and cancellation never
 //! share the parent provider session, turn queue, or main transcript rows.
 use super::*;
-use crate::transcript::burst::{self as fx, Bubble, Halo};
+use crate::motion::{
+    burst::{self as fx, Bubble, Halo},
+    lerp,
+};
 use crate::ui::{icon, provider_icon};
 use gpui::{
     AnyElement, App, Bounds, Corners, Hsla, Pixels, Point, Render, Window, point, rgb, size,
@@ -1052,9 +1055,6 @@ fn invert(ease: fx::Ease, value: f32) -> f32 {
         }
     }
     (low + high) * 0.5
-}
-fn lerp(from: f32, to: f32, t: f32) -> f32 {
-    from + (to - from) * t
 }
 fn lerp_rect(from: Bounds<Pixels>, to: Bounds<Pixels>, t: f32) -> Bounds<Pixels> {
     let at = |a: Pixels, b: Pixels| px(lerp(f32::from(a), f32::from(b), t));

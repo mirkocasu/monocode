@@ -6,19 +6,13 @@ use std::hash::Hash;
 use std::time::{Duration, Instant};
 
 /// `--motion-tab-close-duration`.
-pub(crate) const DURATION: Duration = Duration::from_millis(200);
+pub(crate) const DURATION: Duration = super::MOTION;
 /// The strips' 2px gap, which a collapsed slot gives back (`-0.125rem`).
 pub(crate) const GAP: f32 = 2.;
 
-/// `--motion-tab-ease-out`, cubic-bezier(1/3, 2/3, 2/3, 1): quadratic ease-out.
-fn ease(t: f32) -> f32 {
-    let t = t.clamp(0., 1.);
-    1. - (1. - t) * (1. - t)
-}
-
 /// How far a motion that began at `start` has eased, 0 to 1.
 pub(crate) fn progress(start: Instant, now: Instant) -> f32 {
-    ease(now.duration_since(start).as_secs_f32() / DURATION.as_secs_f32())
+    super::quad_out(now.duration_since(start).as_secs_f32() / DURATION.as_secs_f32())
 }
 
 /// A slot in the strip, in display order.
@@ -118,8 +112,9 @@ impl<K: Clone + Eq + Hash, G: Clone> TabMotion<K, G> {
             self.live = keys;
         }
         self.ghosts = tabs.into_iter().collect();
-        let progress =
-            |start: Instant| ease(now.duration_since(start).as_secs_f32() / DURATION.as_secs_f32());
+        let progress = |start: Instant| {
+            super::quad_out(now.duration_since(start).as_secs_f32() / DURATION.as_secs_f32())
+        };
         self.opening.retain(|_, start| progress(*start) < 1.);
         self.closing.retain(|_, (_, start)| progress(*start) < 1.);
         self.order

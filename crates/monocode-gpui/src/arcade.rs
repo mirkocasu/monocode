@@ -108,8 +108,7 @@ impl Arcade {
     }
     fn tick(&mut self, reduced: bool) {
         let now = Instant::now();
-        if now.duration_since(self.last) < Duration::from_millis(33) && !self.frame.cells.is_empty()
-        {
+        if now.duration_since(self.last) < crate::motion::FRAME_30 && !self.frame.cells.is_empty() {
             return;
         }
         if !self.playing && now.duration_since(self.switched) > Duration::from_secs(16) {

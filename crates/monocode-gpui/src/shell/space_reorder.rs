@@ -116,7 +116,7 @@ impl Shell {
         }
         let drag = self.space_reorder.drag.as_mut().unwrap();
         drag.pointer = event.position.x;
-        if !drag.active && (drag.pointer - drag.origin).abs() < px(5.) {
+        if !drag.active && (drag.pointer - drag.origin).abs() < crate::motion::reorder::THRESHOLD {
             return;
         }
         if !drag.active {

@@ -10,7 +10,7 @@ use gpui::{
 use std::{hash::BuildHasher, time::Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     Operator,
     Plan,
     Orchestrator,
@@ -18,22 +18,6 @@ pub(super) enum Kind {
 }
 
 impl Kind {
-    pub(super) fn from_prompt(
-        prompt: &str,
-        settings: &monocode_core::agent::Settings,
-    ) -> Option<Self> {
-        if monocode_core::composer::consume_command(prompt, "visualize").is_some() {
-            Some(Self::Visualize)
-        } else if settings.orchestrator {
-            Some(Self::Orchestrator)
-        } else if settings.plan {
-            Some(Self::Plan)
-        } else if settings.operator {
-            Some(Self::Operator)
-        } else {
-            None
-        }
-    }
     /// Each component's CELEBRATE_MS.
     fn duration_ms(self) -> f32 {
         match self {
@@ -45,8 +29,8 @@ impl Kind {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Burst {
-    pub(super) prompt: usize,
+pub(crate) struct Burst {
+    pub(crate) prompt: usize,
     kind: Kind,
     born: Instant,
     /// Every frame rebuilds the same random layout from this.
@@ -54,7 +38,7 @@ pub(super) struct Burst {
 }
 
 impl Burst {
-    pub(super) fn new(prompt: usize, kind: Kind) -> Self {
+    pub(crate) fn new(prompt: usize, kind: Kind) -> Self {
         Self {
             prompt,
             kind,
@@ -63,16 +47,16 @@ impl Burst {
         }
     }
 
-    pub(super) fn active(&self, now: Instant) -> bool {
+    pub(crate) fn active(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.born).as_secs_f32() * 1000. < self.kind.duration_ms()
     }
 
     /// The dither washes the bubble's surface, keeping the message ink on top.
-    pub(super) fn behind_text(&self) -> bool {
+    pub(crate) fn behind_text(&self) -> bool {
         self.kind == Kind::Visualize
     }
 
-    pub(super) fn paint(
+    pub(crate) fn paint(
         &self,
         bounds: Bounds<Pixels>,
         corners: Corners<Pixels>,
@@ -290,7 +274,7 @@ const RISE: Ease = (0.3, 0.6, 0.4, 1.);
 pub(crate) const SHEEN: Ease = (0.4, 0., 0.2, 1.);
 
 pub(crate) fn ease(p: f32, (x1, y1, x2, y2): Ease) -> f32 {
-    crate::reveal::bezier(p, x1, y1, x2, y2)
+    crate::motion::bezier(p, x1, y1, x2, y2)
 }
 
 /// An `animation-fill-mode: both` animation's linear progress at `t` ms.
@@ -655,7 +639,7 @@ const STEP_RISE_MS: f32 = 1650.;
 const CHECK: [(f32, f32); 3] = [(3.2, 6.3), (5.1, 8.2), (8.8, 4.2)];
 
 /// Roomy bubbles get more steps; a one-word prompt still gets a short plan.
-pub(super) fn plan_step_count(width: f32) -> usize {
+pub(crate) fn plan_step_count(width: f32) -> usize {
     ((width / 64.).floor() as usize).clamp(2, 6)
 }
 
@@ -798,21 +782,21 @@ const CHILD_DRAW_MS: f32 = 220.;
 const INSET: f32 = 8.;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Node {
-    pub(super) x: f32,
-    pub(super) y: f32,
+pub(crate) struct Node {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
     /// Where its edge starts: the hub, or the node it branched from.
-    pub(super) from: (f32, f32),
+    pub(crate) from: (f32, f32),
     /// When its edge starts drawing.
-    pub(super) delay: f32,
-    pub(super) draw: f32,
-    pub(super) child: bool,
+    pub(crate) delay: f32,
+    pub(crate) draw: f32,
+    pub(crate) child: bool,
 }
 
 /// A lead at the bottom center fans work out to a few agents across the
 /// bubble, and a couple of them hand off again. Everything stays inside the
 /// bubble so its clipping never cuts a node in half.
-pub(super) fn make_constellation(
+pub(crate) fn make_constellation(
     width: f32,
     height: f32,
     mut random: impl FnMut() -> f32,

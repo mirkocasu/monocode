@@ -56,9 +56,12 @@ mod worktrees;
 use crate::{
     conversation::{Conversation, SessionChanged, Transfer},
     input,
+    motion::{
+        reorder::{Reorder, Shifts},
+        slide::PaneSlide,
+    },
     notes::Notes,
     pane_layout::{Edge, LayoutLeaf, Rect, SplitDir},
-    pane_motion::PaneSlide,
     pickers::{ProjectPicked, ProjectPicker},
     popover::{
         Align, Anchor, Flyout, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, Side,
@@ -150,7 +153,7 @@ actions!(
 
 /// Spaces shown at once by the project spaces bar.
 const VISIBLE_SPACES: usize = 5;
-const SPACES_NUDGE: std::time::Duration = std::time::Duration::from_millis(200);
+const SPACES_NUDGE: std::time::Duration = crate::motion::MOTION;
 
 #[derive(Clone, Copy, Debug)]
 enum ChromeKind {
@@ -171,7 +174,9 @@ impl Render for Chrome {
             .update(cx, |shell, cx| match kind {
                 ChromeKind::Sidebar => {
                     let sidebar = shell.sidebar(cx);
-                    if shell.spaces_nudging() || shell.classic_tabs.animating() {
+                    if shell.spaces_nudging(crate::motion::now(cx))
+                        || shell.classic_tabs.animating(crate::motion::now(cx))
+                    {
                         window.request_animation_frame();
                     }
                     sidebar
@@ -179,7 +184,7 @@ impl Render for Chrome {
                 ChromeKind::Tabs => shell.tabs(window, cx),
                 ChromeKind::Projects => {
                     let rail = shell.project_rail(cx);
-                    if shell.project_rail_animating() {
+                    if shell.project_rail_animating(crate::motion::now(cx)) {
                         window.request_animation_frame();
                     }
                     rail
@@ -385,13 +390,7 @@ const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
 };
 
 struct TabDrag {
-    id: TitleTab,
-    from: usize,
-    to: usize,
-    origin: Pixels,
-    offset: Pixels,
-    active: bool,
-    bounds: Vec<Bounds<Pixels>>,
+    reorder: Reorder<TitleTab>,
     /// Pulled far enough below the strip to drop on a pane.
     armed: bool,
 }
@@ -500,25 +499,6 @@ struct PaneTick {
 const PANE_TICK_DURATION: f32 = 0.24;
 /// The tab tiles' deck shuffle on the same focus change.
 const TILE_SHUFFLE_DURATION: f32 = 0.34;
-/// useAnimatedReorder: `--motion-reorder-duration` with `--motion-ease-out`.
-const REORDER_DURATION: f32 = 0.16;
-/// A tab easing from one horizontal offset to another.
-#[derive(Clone, Copy)]
-struct TabShift {
-    from: f32,
-    to: f32,
-    start: std::time::Instant,
-}
-impl TabShift {
-    fn at(&self, now: std::time::Instant) -> (f32, bool) {
-        let t = now.saturating_duration_since(self.start).as_secs_f32() / REORDER_DURATION;
-        if t >= 1. {
-            return (self.to, true);
-        }
-        let eased = crate::reveal::bezier(t, 0.22, 1., 0.36, 1.);
-        (self.from + (self.to - self.from) * eased, false)
-    }
-}
 /// Below this a chat column stops being comfortable to read.
 const MIN_CHAT_WIDTH: f32 = 420.;
 /// A sideways tab drag sags; only a deliberate pull below the strip
@@ -663,7 +643,7 @@ pub(crate) struct Shell {
     pin_deck: pinned_tabs::PinDeck,
     pin_card_hover: Option<TitleTab>,
     /// Tab animations: opening and closing title tabs, with each tab's last label.
-    title_tab_motion: crate::tab_motion::TabMotion<TitleTab, ()>,
+    title_tab_motion: crate::motion::tab_strip::TabMotion<TitleTab, ()>,
     /// Tab animations: the selected tab before the last switch, the one now
     /// selected and when it changed, so one eases down as the other widens.
     title_tab_selection: (Option<TitleTab>, Option<TitleTab>, std::time::Instant),
@@ -703,12 +683,12 @@ pub(crate) struct Shell {
     tab_drag: Option<TabDrag>,
     /// Tabs sliding between slots: neighbours making room for a drag and,
     /// after a drop, every tab gliding from where it was drawn into place.
-    tab_shifts: HashMap<TitleTab, TabShift>,
+    tab_shifts: Shifts<TitleTab>,
     pane_ticks: HashMap<i64, PaneTick>,
     skip_tab_click: bool,
     spaces_start: usize,
     /// The spaces bar's short nudge after a chevron pages it.
-    spaces_nudge: Option<(f32, std::time::Instant)>,
+    spaces_nudge: Option<(f32, crate::motion::Tween)>,
     /// The space under the pointer, whose name and shortcuts show above it.
     hovered_space: Option<String>,
     space_anchor: AnchorSlot,
@@ -752,13 +732,13 @@ pub(crate) struct Shell {
     dock_resize: Option<(f32, f32)>,
     dock_hover: Option<usize>,
     /// Tab animations for the dock's terminals, with each tab's last title.
-    dock_tab_motion: crate::tab_motion::TabMotion<gpui::EntityId, SharedString>,
+    dock_tab_motion: crate::motion::tab_strip::TabMotion<gpui::EntityId, SharedString>,
     dock_drag: Option<terminal_dock::DockTabDrag>,
     /// The right panel's drawn width this frame, 0 while it is hidden.
     right_drawn: f32,
     /// Classic: the corner tab opening out and the one folding away.
     corner_reveal: Option<crate::project_tabs::TabReveal>,
-    dock_shifts: HashMap<gpui::EntityId, TabShift>,
+    dock_shifts: Shifts<gpui::EntityId>,
     dock_skip_click: bool,
     dock_tab_scroll: ScrollHandle,
     move_terminal_anchor: AnchorSlot,
@@ -1083,7 +1063,7 @@ impl Shell {
             sidebar_hidden_sessions: sidebar_metadata.sidebar_hidden,
             worktree_returns: HashMap::new(),
             tab_drag: None,
-            tab_shifts: HashMap::new(),
+            tab_shifts: Shifts::default(),
             pane_ticks: HashMap::new(),
             skip_tab_click: false,
             spaces_start: 0,
@@ -1124,7 +1104,7 @@ impl Shell {
             dock_drag: None,
             right_drawn: 0.,
             corner_reveal: None,
-            dock_shifts: HashMap::new(),
+            dock_shifts: Shifts::default(),
             dock_skip_click: false,
             dock_tab_scroll: ScrollHandle::new(),
             move_terminal_anchor: AnchorSlot::default(),
@@ -1727,10 +1707,9 @@ impl Shell {
             monos.update(cx, |monos, cx| monos.pause_changes(cx));
         }
         let previous = self.right_slide.take();
-        self.right_slide = (!cx.reduce_motion()).then(|| match previous {
-            Some(slide) => slide.retarget(to, std::time::Instant::now()),
-            None => PaneSlide::new(if open { 0. } else { full }, to, full),
-        });
+        let now = crate::motion::now(cx);
+        self.right_slide = (!cx.reduce_motion())
+            .then(|| PaneSlide::toward(previous, if open { 0. } else { full }, to, full, now));
         self.sync_right_panel(cx);
         if open
             && !self.mono_active(cx)
@@ -2224,7 +2203,7 @@ impl Shell {
         });
         let motion = match self.pane_motion.as_ref().filter(|m| m.tab == tab) {
             Some(motion) => {
-                let (t, done) = motion.slide.at(std::time::Instant::now());
+                let (t, done) = motion.slide.at(crate::motion::now(cx));
                 if done {
                     self.pane_motion = None;
                     None
@@ -2466,7 +2445,7 @@ impl Shell {
         }
         let in_split = split.is_some();
         let chat = self.sessions.get(&id).cloned();
-        let now = std::time::Instant::now();
+        let now = crate::motion::now(cx);
         let sliding = self
             .review_slide
             .as_ref()
@@ -2836,12 +2815,14 @@ impl Shell {
             return;
         }
         let to = if open { 1. } else { 0. };
+        let previous = self
+            .dock_slide
+            .take()
+            .filter(|(p, _)| *p == project)
+            .map(|(_, slide)| slide);
         self.dock_slide = Some((
             project.clone(),
-            match self.dock_slide.take() {
-                Some((p, slide)) if p == project => slide.retarget(to, std::time::Instant::now()),
-                _ => PaneSlide::new(1. - to, to, size),
-            },
+            PaneSlide::toward(previous, 1. - to, to, size, crate::motion::now(cx)),
         ));
     }
     /// Terminal: New (cmd-`): another terminal in the project's dock, which
@@ -3093,7 +3074,7 @@ impl Shell {
         };
         let progress = match self.dock_slide.as_ref().filter(|(p, _)| *p == project) {
             Some((_, slide)) => {
-                let (t, done) = slide.at(std::time::Instant::now());
+                let (t, done) = slide.at(crate::motion::now(cx));
                 if done {
                     self.dock_slide = None;
                     None
@@ -4103,10 +4084,13 @@ impl Shell {
         self.sidebar_slide = if cx.reduce_motion() {
             None
         } else {
-            Some(match self.sidebar_slide.take() {
-                Some(slide) => slide.retarget(to, std::time::Instant::now()),
-                None => PaneSlide::new(1. - to, to, self.workspace.sidebar_width),
-            })
+            Some(PaneSlide::toward(
+                self.sidebar_slide.take(),
+                1. - to,
+                to,
+                self.workspace.sidebar_width,
+                crate::motion::now(cx),
+            ))
         };
         self.resize = None;
         self.drop_peek();
@@ -4889,8 +4873,11 @@ impl Shell {
                             let previous = panel.read(cx).tab(cx);
                             let changes = crate::right_panel::RightTab::Changes;
                             if previous != changes {
-                                this.corner_reveal =
-                                    Some(crate::project_tabs::TabReveal::new(changes, previous));
+                                this.corner_reveal = Some(crate::project_tabs::TabReveal::new(
+                                    changes,
+                                    previous,
+                                    crate::motion::now(cx),
+                                ));
                             }
                             panel.update(cx, |panel, cx| panel.select(changes, cx));
                             this.set_right_panel_open(true, window, cx);
@@ -6622,11 +6609,8 @@ impl Shell {
 
     /// True while the spaces bar is sliding; an expired nudge is dropped here,
     /// so a sidebar that no longer draws the bar cannot keep asking for frames.
-    fn spaces_nudging(&mut self) -> bool {
-        if self
-            .spaces_nudge
-            .is_some_and(|(_, start)| start.elapsed() >= SPACES_NUDGE)
-        {
+    fn spaces_nudging(&mut self, now: std::time::Instant) -> bool {
+        if self.spaces_nudge.is_some_and(|(_, nudge)| nudge.done(now)) {
             self.spaces_nudge = None;
         }
         self.spaces_nudge.is_some()
@@ -6660,15 +6644,11 @@ impl Shell {
             .collect::<Vec<_>>()
             .join(" / ");
         // A short slide in from the side the new spaces come from.
-        let (nudge_x, nudge_opacity) = match self.spaces_nudge.filter(|_| self.spaces_nudging()) {
-            Some((direction, start)) => {
-                let eased = crate::reveal::bezier(
-                    start.elapsed().as_secs_f32() / SPACES_NUDGE.as_secs_f32(),
-                    0.32,
-                    0.72,
-                    0.,
-                    1.,
-                );
+        let now = crate::motion::now(cx);
+        let (nudge_x, nudge_opacity) = match self.spaces_nudge.filter(|_| self.spaces_nudging(now))
+        {
+            Some((direction, nudge)) => {
+                let eased = nudge.at(now).0;
                 (direction * 12. * (1. - eased), 0.4 + 0.6 * eased)
             }
             None => (0., 1.),
@@ -6821,8 +6801,20 @@ impl Shell {
     }
 
     fn nudge_spaces(&mut self, direction: f32, cx: &mut Context<Self>) {
+        fn nudge_curve(t: f32) -> f32 {
+            crate::motion::bezier(t, 0.32, 0.72, 0., 1.)
+        }
         if !cx.reduce_motion() {
-            self.spaces_nudge = Some((direction, std::time::Instant::now()));
+            self.spaces_nudge = Some((
+                direction,
+                crate::motion::Tween::eased(
+                    0.,
+                    1.,
+                    crate::motion::now(cx),
+                    SPACES_NUDGE,
+                    nudge_curve,
+                ),
+            ));
         }
         self.invalidate_chrome(cx);
     }
@@ -7045,12 +7037,12 @@ impl Shell {
         tab: i64,
         copy: &TabCopy,
         animate: bool,
+        now: std::time::Instant,
     ) -> ((Option<usize>, f32, f32), f32) {
         let Some(shown) = copy.panes.get(copy.focus).map(|p| p.key) else {
             self.pane_ticks.remove(&tab);
             return ((None, 0., 1.), 1.);
         };
-        let now = std::time::Instant::now();
         let position = |key: (i64, bool)| copy.panes.iter().position(|p| p.key == key);
         let tick = self.pane_ticks.entry(tab).or_insert(PaneTick {
             shown,
@@ -7080,10 +7072,7 @@ impl Shell {
             tick.from = None;
             return ((None, 0., 1.), 1.);
         }
-        (
-            (from, tick.dir, crate::reveal::bezier(t, 0.22, 1., 0.36, 1.)),
-            shuffle,
-        )
+        ((from, tick.dir, crate::motion::ease_out(t)), shuffle)
     }
     /// The focused pane's mark on a frosted tile, with the tab's other panes
     /// tucked behind it.
@@ -7263,39 +7252,39 @@ impl Shell {
         let bounds: Vec<_> = (0..tabs.len())
             .filter_map(|ix| self.tab_scroll.bounds_for_item(ix))
             .collect();
-        if bounds.len() != tabs.len() {
+        let Some(reorder) = Reorder::start(tabs, bounds, from, event.position.x) else {
             return;
-        }
+        };
         self.tab_drag = Some(TabDrag {
-            id,
-            from,
-            to: from,
-            origin: event.position.x,
-            offset: px(0.),
-            active: false,
-            bounds,
+            reorder,
             armed: false,
         });
         self.tabs_frame.update(cx, |_, cx| cx.notify());
     }
     fn move_tab_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some(drag) = self.tab_drag.as_mut() else {
+        if self.tab_drag.is_none() {
             return;
-        };
+        }
         // A press whose release never reached the shell (the title bar can
-        // swallow it) must not wake up on the next drag elsewhere.
-        if event.pressed_button != Some(MouseButton::Left) {
+        // swallow it) must not wake up on the next drag elsewhere. A strip
+        // that gained or lost a tab since the press no longer matches the
+        // slots the drag measured.
+        if event.pressed_button != Some(MouseButton::Left)
+            || !self
+                .tab_drag
+                .as_ref()
+                .is_some_and(|drag| drag.reorder.matches(&self.strip_tabs(cx)))
+        {
             self.tab_drag = None;
             self.cancel_pane_drag(cx);
             self.tabs_frame.update(cx, |_, cx| cx.notify());
             return;
         }
-        let delta = event.position.x - drag.origin;
+        let drag = self.tab_drag.as_mut().expect("checked above");
         let pulled = event.position.y.as_f32() - TITLE_BAR_HEIGHT;
-        if delta.abs() < px(4.) && !drag.active && pulled < 4. {
+        if drag.reorder.moved(event.position.x, pulled >= 4.).is_none() {
             return;
         }
-        drag.active = true;
         self.skip_tab_click = true;
         // Once armed it stays armed until the pointer is back over the tabs.
         if pulled <= 0. {
@@ -7306,28 +7295,9 @@ impl Shell {
         if drag.armed {
             // Pulled out of the strip: the tab settles back into its slot
             // and the strip holds still while the drag targets a pane.
-            drag.offset = px(0.);
-            drag.to = drag.from;
-        } else {
-            let start = drag.bounds[drag.from].left();
-            drag.offset = delta.clamp(
-                drag.bounds[0].left() - start,
-                drag.bounds.last().unwrap().left() - start,
-            );
-            drag.to = drag
-                .bounds
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| {
-                    (a.left() - start - drag.offset)
-                        .abs()
-                        .partial_cmp(&(b.left() - start - drag.offset).abs())
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .map(|(ix, _)| ix)
-                .unwrap_or(drag.from);
+            drag.reorder.rest();
         }
-        let (id, armed) = (drag.id.clone(), drag.armed);
+        let (id, armed) = (drag.reorder.key().clone(), drag.armed);
         // The active tab has no other pane to land on, but its title still
         // follows the pointer.
         let own = self.active_title_tab(cx).as_ref() == Some(&id);
@@ -7356,58 +7326,36 @@ impl Shell {
     }
     fn finish_tab_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(drag) = self.tab_drag.take() {
+            let id = drag.reorder.key().clone();
             let onto_pane = self.pane_drag.as_ref().is_some_and(|d| {
                 d.over.is_some()
                     && match d.source {
-                        DragSource::Tab(tab) => drag.id.session() == Some(tab),
-                        DragSource::MonoTab => matches!(drag.id, TitleTab::Mono { .. }),
+                        DragSource::Tab(tab) => id.session() == Some(tab),
+                        DragSource::MonoTab => matches!(id, TitleTab::Mono { .. }),
                         _ => false,
                     }
             });
             if onto_pane {
                 self.skip_tab_click = true;
-                if matches!(drag.id, TitleTab::Mono { .. }) {
-                    self.drop_mono_tab(drag.id, window, cx);
+                if matches!(id, TitleTab::Mono { .. }) {
+                    self.drop_mono_tab(id, window, cx);
                 } else {
                     self.finish_pane_drag(window, cx);
                 }
-            } else if drag.active {
+            } else if drag.reorder.active {
                 self.cancel_pane_drag(cx);
-                // Each tab glides from where it is drawn into its new slot.
-                let now = std::time::Instant::now();
-                let visible = self.strip_tabs(cx);
-                let drawn: Vec<(TitleTab, f32)> = visible
-                    .iter()
-                    .enumerate()
-                    .map(|(ix, id)| {
-                        let shift = self.tab_shifts.get(id).map_or(0., |s| s.at(now).0);
-                        (
-                            id.clone(),
-                            drag.bounds.get(ix).map_or(0., |b| b.left().as_f32()) + shift,
-                        )
-                    })
-                    .collect();
-                self.reorder_title_tab(&drag.id, drag.to, cx);
-                self.tab_shifts.clear();
-                if !cx.reduce_motion() {
-                    for (ix, id) in self.strip_tabs(cx).iter().enumerate() {
-                        let (Some((_, left)), Some(slot)) =
-                            (drawn.iter().find(|(t, _)| t == id), drag.bounds.get(ix))
-                        else {
-                            continue;
-                        };
-                        let from = left - slot.left().as_f32();
-                        if from.abs() > 0.5 {
-                            self.tab_shifts.insert(
-                                id.clone(),
-                                TabShift {
-                                    from,
-                                    to: 0.,
-                                    start: now,
-                                },
-                            );
-                        }
-                    }
+                // The strip may have changed since the press; its slots then
+                // mean nothing, and the tabs stay where they are.
+                if drag.reorder.matches(&self.strip_tabs(cx)) {
+                    self.reorder_title_tab(&id, drag.reorder.to, cx);
+                    // Each tab glides from where it is drawn into its new slot.
+                    let now = crate::motion::now(cx);
+                    let settling =
+                        drag.reorder
+                            .settling(&self.tab_shifts, &self.strip_tabs(cx), now);
+                    self.tab_shifts.settle(settling, cx.reduce_motion(), now);
+                } else {
+                    self.tab_shifts.clear();
                 }
                 self.skip_tab_click = true;
                 self.persist(cx);
@@ -7415,66 +7363,10 @@ impl Shell {
             self.tabs_frame.update(cx, |_, cx| cx.notify());
         }
     }
-    /// Where tab `id` is drawn now, easing toward `target`.
-    fn eased_shift(
-        &mut self,
-        id: TitleTab,
-        target: f32,
-        follow: bool,
-        reduced: bool,
-    ) -> (f32, bool) {
-        let now = std::time::Instant::now();
-        // The dragged tab rides the pointer; it eases only into a slot.
-        if follow || reduced {
-            self.tab_shifts.remove(&id);
-            if follow {
-                self.tab_shifts.insert(
-                    id.clone(),
-                    TabShift {
-                        from: target,
-                        to: target,
-                        start: now - std::time::Duration::from_secs(1),
-                    },
-                );
-            }
-            return (target, false);
-        }
-        let current = self.tab_shifts.get(&id).map(|s| s.at(now));
-        if current.is_none_or(|_| self.tab_shifts[&id].to != target) {
-            let from = current.map_or(0., |(value, _)| value);
-            if from == target {
-                self.tab_shifts.remove(&id);
-                return (target, false);
-            }
-            self.tab_shifts.insert(
-                id.clone(),
-                TabShift {
-                    from,
-                    to: target,
-                    start: now,
-                },
-            );
-        }
-        let (value, done) = self.tab_shifts[&id].at(now);
-        if done && target == 0. {
-            self.tab_shifts.remove(&id);
-        }
-        (value, !done)
-    }
     fn tab_shift(&self, ix: usize) -> Pixels {
-        let Some(d) = self.tab_drag.as_ref().filter(|d| d.active) else {
-            return px(0.);
-        };
-        if ix == d.from {
-            return d.offset;
-        }
-        if d.from < d.to && ix > d.from && ix <= d.to {
-            return d.bounds[ix - 1].left() - d.bounds[ix].left();
-        }
-        if d.from > d.to && ix >= d.to && ix < d.from {
-            return d.bounds[ix + 1].left() - d.bounds[ix].left();
-        }
-        px(0.)
+        self.tab_drag
+            .as_ref()
+            .map_or(px(0.), |d| d.reorder.shift(ix))
     }
     /// The tab strip's width: between the navigation and TitleBar.tsx's right
     /// panel toggle, `pl-1.5 pr-3` clear of the edge.
@@ -7503,20 +7395,20 @@ impl Shell {
         let count = tabs.len();
         let insert = self.pane_drag.as_ref().and_then(|d| d.insert);
         let reduced = cx.reduce_motion();
-        let pane_motion = !reduced && !self.tab_drag.as_ref().is_some_and(|d| d.active);
+        let pane_motion = !reduced && !self.tab_drag.as_ref().is_some_and(|d| d.reorder.active);
         let animate = self.workspace.preferences.tab_animations && pane_motion;
         let (slots, opening) = self.title_tab_motion.sync(
             tabs.iter().map(|tab| (tab.clone(), ())).collect(),
             animate,
-            std::time::Instant::now(),
+            crate::motion::now(cx),
         );
         // Pinned tabs leave the strip for the deck at its left edge; as it
         // fans out it takes more of the strip and the tabs give way.
         let closing: HashSet<TitleTab> = slots
             .iter()
             .filter_map(|s| match s {
-                crate::tab_motion::Slot::Closing { key, .. } => Some(key.clone()),
-                crate::tab_motion::Slot::Live { .. } => None,
+                crate::motion::tab_strip::Slot::Closing { key, .. } => Some(key.clone()),
+                crate::motion::tab_strip::Slot::Live { .. } => None,
             })
             .collect();
         let (dock, dock_width) = self
@@ -7529,8 +7421,8 @@ impl Shell {
         let share: f32 = slots
             .iter()
             .map(|s| match s {
-                crate::tab_motion::Slot::Live { open, .. }
-                | crate::tab_motion::Slot::Closing { open, .. } => *open,
+                crate::motion::tab_strip::Slot::Live { open, .. }
+                | crate::motion::tab_strip::Slot::Closing { open, .. } => *open,
             })
             .sum();
         let avail = viewport - STRIP_PAD - STRIP_NEW_TAB - share * 2.;
@@ -7541,13 +7433,13 @@ impl Shell {
         };
         // The selected tab keeps a wider share; the others split the rest.
         let selected = self.active_title_tab(cx);
-        let now = std::time::Instant::now();
+        let now = crate::motion::now(cx);
         let selection_changed = self.title_tab_selection.1 != selected;
         if selection_changed {
             let previous = self.title_tab_selection.1.take();
             self.title_tab_selection = (previous.filter(|_| animate), selected.clone(), now);
         }
-        let switch = crate::tab_motion::progress(self.title_tab_selection.2, now);
+        let switch = crate::motion::tab_strip::progress(self.title_tab_selection.2, now);
         if switch >= 1. {
             self.title_tab_selection.0 = None;
         }
@@ -7567,8 +7459,8 @@ impl Shell {
         let held: f32 = slots
             .iter()
             .map(|s| match s {
-                crate::tab_motion::Slot::Live { key, open } => weight(key) * open,
-                crate::tab_motion::Slot::Closing { .. } => 0.,
+                crate::motion::tab_strip::Slot::Live { key, open } => weight(key) * open,
+                crate::motion::tab_strip::Slot::Closing { .. } => 0.,
             })
             .sum();
         // The selected tab shrinks with the rest down to a floor, then holds
@@ -7590,14 +7482,14 @@ impl Shell {
         let slot_size = |tab: &TitleTab, open: f32| {
             (
                 snap(base_width(tab) * open),
-                snap(crate::tab_motion::GAP * (1. - open)),
+                snap(crate::motion::tab_strip::GAP * (1. - open)),
             )
         };
         let used: f32 = slots
             .iter()
             .map(|s| match s {
-                crate::tab_motion::Slot::Live { key, open }
-                | crate::tab_motion::Slot::Closing { key, open, .. } => {
+                crate::motion::tab_strip::Slot::Live { key, open }
+                | crate::motion::tab_strip::Slot::Closing { key, open, .. } => {
                     if *open >= 1. {
                         base_width(key) + 2.
                     } else {
@@ -7616,7 +7508,7 @@ impl Shell {
             let settled: Vec<&TitleTab> = slots
                 .iter()
                 .filter_map(|s| match s {
-                    crate::tab_motion::Slot::Live { key, open } if *open >= 1. => Some(key),
+                    crate::motion::tab_strip::Slot::Live { key, open } if *open >= 1. => Some(key),
                     _ => None,
                 })
                 .collect();
@@ -7634,8 +7526,8 @@ impl Shell {
         let dragged = self
             .tab_drag
             .as_ref()
-            .filter(|d| d.active && !d.armed)
-            .map(|d| d.id.clone());
+            .filter(|d| d.reorder.active && !d.armed)
+            .map(|d| d.reorder.key().clone());
         let mut moving = false;
         let shifts: Vec<Pixels> = tabs
             .clone()
@@ -7643,8 +7535,13 @@ impl Shell {
             .enumerate()
             .map(|(ix, id)| {
                 let target = self.tab_shift(ix).as_f32();
-                let (value, active) =
-                    self.eased_shift(id.clone(), target, dragged.as_ref() == Some(&id), reduced);
+                let (value, active) = self.tab_shifts.ease(
+                    id.clone(),
+                    target,
+                    dragged.as_ref() == Some(&id),
+                    reduced,
+                    now,
+                );
                 moving |= active;
                 px(value)
             })
@@ -7667,6 +7564,7 @@ impl Shell {
                     id,
                     &copy,
                     pane_motion && !selection_changed && selected == Some(TitleTab::Session(id)),
+                    now,
                 );
                 moving |= tick.0.0.is_some();
                 copies.insert(id, (copy, tick));
@@ -7692,10 +7590,9 @@ impl Shell {
                 // Keep its ink stable until that press is released, even if
                 // hover hitboxes are being replaced during that redraw.
                 let hovered = self.tab_hover == Some(id)
-                    || self
-                        .tab_drag
-                        .as_ref()
-                        .is_some_and(|drag| drag.id == TitleTab::Session(id) && !drag.active);
+                    || self.tab_drag.as_ref().is_some_and(|drag| {
+                        *drag.reorder.key() == TitleTab::Session(id) && !drag.reorder.active
+                    });
                 // A collapsed tab drops its close button, so a click anywhere
                 // on it selects it; selected, it is wide enough to show it again.
                 let close = self.tab_can_close(id, cx)
@@ -7703,7 +7600,7 @@ impl Shell {
                 let dragging = self
                     .tab_drag
                     .as_ref()
-                    .is_some_and(|d| d.id == TitleTab::Session(id) && d.active);
+                    .is_some_and(|d| *d.reorder.key() == TitleTab::Session(id) && d.reorder.active);
                 // Any chat in the tab with a saved draft dashes its plate, as
                 // the sidebar card does.
                 let draft = self
@@ -7960,7 +7857,7 @@ impl Shell {
         let elements: Vec<AnyElement> = slots
             .into_iter()
             .filter_map(|s| match s {
-                crate::tab_motion::Slot::Live { key, open } => {
+                crate::motion::tab_strip::Slot::Live { key, open } => {
                     let element = live.remove(&key)?;
                     Some(if open >= 1. {
                         element
@@ -7974,7 +7871,7 @@ impl Shell {
                             .into_any_element()
                     })
                 }
-                crate::tab_motion::Slot::Closing { key, open, .. } => {
+                crate::motion::tab_strip::Slot::Closing { key, open, .. } => {
                     let w = tab_width(&key);
                     // A closed conversation stays loaded, so its copy still reads.
                     let headline = key
@@ -8282,7 +8179,7 @@ impl Shell {
         self.sync_settings(cx);
         self.sidebar_fraction = match &self.sidebar_slide {
             Some(slide) => {
-                let (fraction, done) = slide.at(std::time::Instant::now());
+                let (fraction, done) = slide.at(crate::motion::now(cx));
                 if done {
                     self.sidebar_slide = None;
                 } else {
@@ -8378,7 +8275,7 @@ impl Shell {
         let full = self.right_panel_width();
         let right_width = match &self.right_slide {
             Some(slide) => {
-                let (width, done) = slide.at(std::time::Instant::now());
+                let (width, done) = slide.at(crate::motion::now(cx));
                 if done {
                     self.right_slide = None;
                     self.sync_right_panel(cx);
@@ -10529,9 +10426,10 @@ mod tests {
                 }
             })
             .unwrap();
-        // Tab motion runs on the wall clock, as the window's frames do.
         let settle = |cx: &mut gpui::VisualTestContext| {
-            std::thread::sleep(crate::tab_motion::DURATION + std::time::Duration::from_millis(20));
+            cx.executor().advance_clock(
+                crate::motion::tab_strip::DURATION + std::time::Duration::from_millis(20),
+            );
             window
                 .update(cx, |shell, _, cx| {
                     shell.tabs_frame.update(cx, |_, cx| cx.notify())
@@ -10605,7 +10503,7 @@ mod tests {
             .unwrap();
         let mut seen = Vec::new();
         for _ in 0..16 {
-            std::thread::sleep(std::time::Duration::from_millis(16));
+            cx.executor().advance_clock(crate::motion::FRAME_60);
             window
                 .update(cx, |shell, _, cx| {
                     shell.tabs_frame.update(cx, |_, cx| cx.notify())
@@ -10626,7 +10524,7 @@ mod tests {
             .unwrap();
         let mut closing = Vec::new();
         for _ in 0..16 {
-            std::thread::sleep(std::time::Duration::from_millis(16));
+            cx.executor().advance_clock(crate::motion::FRAME_60);
             window
                 .update(cx, |shell, _, cx| {
                     shell.tabs_frame.update(cx, |_, cx| cx.notify())
@@ -11390,7 +11288,7 @@ mod tests {
                     .sidebar_slide
                     .as_ref()
                     .unwrap()
-                    .at(std::time::Instant::now())
+                    .at(crate::motion::now(cx))
                     .0;
                 shell.toggle_sidebar(w, cx);
                 assert!(shell.workspace.sidebar_visible);
@@ -11398,7 +11296,7 @@ mod tests {
                     .sidebar_slide
                     .as_ref()
                     .unwrap()
-                    .at(std::time::Instant::now())
+                    .at(crate::motion::now(cx))
                     .0;
                 assert!((after - before).abs() < 0.01);
             })
@@ -11472,7 +11370,7 @@ mod tests {
                     );
                     assert!(slots.iter().all(|slot| matches!(
                         slot,
-                        crate::tab_motion::Slot::Live { open, .. } if *open == 1.
+                        crate::motion::tab_strip::Slot::Live { open, .. } if *open == 1.
                     )));
                     assert_eq!(
                         shell.title_tab_selection.1,
@@ -11931,7 +11829,12 @@ mod tests {
                 shell.workspace.classic_layout = true;
                 shell.spaces_nudge = Some((
                     1.,
-                    std::time::Instant::now() - std::time::Duration::from_secs(1),
+                    crate::motion::Tween::new(
+                        0.,
+                        1.,
+                        crate::motion::now(cx) - std::time::Duration::from_secs(1),
+                        SPACES_NUDGE,
+                    ),
                 ));
                 shell.invalidate_chrome(cx);
             })
@@ -12558,7 +12461,10 @@ mod tests {
             .update(cx, |shell, _, _| {
                 let drag = shell.tab_drag.as_ref().unwrap();
                 assert!(drag.armed);
-                assert_eq!((drag.offset, drag.to), (px(0.), drag.from));
+                assert_eq!(
+                    (drag.reorder.offset, drag.reorder.to),
+                    (px(0.), drag.reorder.from)
+                );
                 assert!(shell.pane_drag.is_some());
             })
             .unwrap();
@@ -13020,10 +12926,10 @@ mod tests {
         window
             .update(cx, |shell, _, _| {
                 // The neighbour makes room by easing toward the vacated slot.
-                let shift = shell.tab_shifts[&TitleTab::Session(b)];
+                let shift = *shell.tab_shifts.get(&TitleTab::Session(b)).unwrap();
                 assert_eq!(shift.to, -slot);
-                assert!(shift.at(shift.start).0 == 0.);
-                let (later, _) = shift.at(shift.start + std::time::Duration::from_millis(80));
+                assert!(shift.at(shift.start()).0 == 0.);
+                let (later, _) = shift.at(shift.start() + std::time::Duration::from_millis(80));
                 assert!(later < 0. && later > -slot);
             })
             .unwrap();
@@ -13037,11 +12943,63 @@ mod tests {
                 assert_eq!(shell.workspace.tabs, [b, a]);
                 // Released short of its slot, the tab glides the rest of
                 // the way rather than snapping there.
-                let shift = shell.tab_shifts[&TitleTab::Session(a)];
+                let shift = *shell.tab_shifts.get(&TitleTab::Session(a)).unwrap();
                 assert!((shift.from - (-slot * 0.2)).abs() < 2., "{}", shift.from);
                 assert_eq!(shift.to, 0.);
-                let end = shift.start + std::time::Duration::from_millis(200);
+                let end = shift.start() + std::time::Duration::from_millis(200);
                 assert_eq!(shift.at(end), (0., true));
+            })
+            .unwrap();
+    }
+    #[gpui::test]
+    fn a_tab_opening_mid_drag_cancels_the_reorder_instead_of_dropping_off_by_one(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{Modifiers, point};
+        let (window, a, b) = same_project_window(cx);
+        let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let first = cx
+            .debug_bounds(Box::leak(format!("title-tab-{a}").into_boxed_str()))
+            .unwrap();
+        let second = cx
+            .debug_bounds(Box::leak(format!("title-tab-{b}").into_boxed_str()))
+            .unwrap();
+        let slot = (second.left() - first.left()).as_f32();
+        let grab = first.center();
+        cx.simulate_mouse_down(grab, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(
+            grab + point(px(slot), px(0.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        window
+            .update(cx, |shell, _, _| {
+                let drag = shell.tab_drag.as_ref().expect("the press started a drag");
+                assert_eq!((drag.reorder.from, drag.reorder.to), (0, 1));
+                assert_eq!(shell.workspace.tabs, [a, b]);
+            })
+            .unwrap();
+        // An automation, transfer or phone adds a tab while the pointer is down.
+        window
+            .update(cx, |shell, _, cx| shell.create(Kind::Codex, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let tabs = window
+            .update(cx, |shell, _, _| shell.workspace.tabs.clone())
+            .unwrap();
+        assert_eq!(tabs.len(), 3);
+        assert_eq!(tabs[..2], [a, b]);
+        cx.simulate_mouse_up(
+            grab + point(px(slot), px(0.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        window
+            .update(cx, |shell, _, _| {
+                assert!(shell.tab_drag.is_none());
+                assert_eq!(shell.workspace.tabs, tabs, "the order stays as it was");
+                assert!(shell.tab_shifts.get(&TitleTab::Session(a)).is_none());
             })
             .unwrap();
     }

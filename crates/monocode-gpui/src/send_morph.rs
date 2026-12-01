@@ -88,7 +88,7 @@ pub(crate) struct Frame {
 
 fn ease(start: Instant, length: Duration, now: Instant) -> f32 {
     let t = now.saturating_duration_since(start).as_secs_f32() / length.as_secs_f32();
-    crate::reveal::bezier(t.clamp(0., 1.), 0.22, 1., 0.36, 1.)
+    crate::motion::ease_out(t.clamp(0., 1.))
 }
 
 /// The pill's width for `label`, measured in the window's font.

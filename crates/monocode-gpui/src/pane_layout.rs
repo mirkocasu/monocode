@@ -53,10 +53,10 @@ impl Rect {
     };
     pub fn lerp(self, to: Rect, t: f32) -> Rect {
         Rect {
-            x: self.x + (to.x - self.x) * t,
-            y: self.y + (to.y - self.y) * t,
-            w: self.w + (to.w - self.w) * t,
-            h: self.h + (to.h - self.h) * t,
+            x: crate::motion::lerp(self.x, to.x, t),
+            y: crate::motion::lerp(self.y, to.y, t),
+            w: crate::motion::lerp(self.w, to.w, t),
+            h: crate::motion::lerp(self.h, to.h, t),
         }
     }
     fn child(self, dir: SplitDir, offset: f32, size: f32) -> Rect {

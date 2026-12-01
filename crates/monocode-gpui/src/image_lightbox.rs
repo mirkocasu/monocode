@@ -1,4 +1,5 @@
 //! Native port of `src/shared/ui/ImageLightbox.tsx`.
+use crate::motion::zoom;
 use crate::theme::{black, white};
 use crate::ui::icon;
 use gpui::{
@@ -35,10 +36,8 @@ pub(crate) fn bind(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("escape", Close, Some("ImageLightbox"))]);
 }
 
-const MIN_SCALE: f32 = 1.;
-const MAX_SCALE: f32 = 8.;
+const MIN_SCALE: f32 = zoom::LIGHTBOX.min;
 const DOUBLE_CLICK_SCALE: f32 = 2.5;
-const KEY_ZOOM_STEP: f32 = 1.25;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct View {
@@ -73,7 +72,7 @@ impl View {
         viewport: Size<Pixels>,
         image: Size<Pixels>,
     ) -> Self {
-        let scale = scale.clamp(MIN_SCALE, MAX_SCALE);
+        let scale = zoom::LIGHTBOX.clamp(scale);
         let dx = pointer.x.as_f32() - viewport.width.as_f32() / 2.;
         let dy = pointer.y.as_f32() - viewport.height.as_f32() / 2.;
         let ratio = scale / self.scale;
@@ -172,7 +171,7 @@ impl ImageLightbox {
         let Some((from, born)) = self.transition else {
             return self.view;
         };
-        let t = crate::reveal::bezier(
+        let t = crate::motion::bezier(
             (born.elapsed().as_secs_f32() / 0.06).min(1.),
             0.,
             0.,
@@ -275,9 +274,11 @@ impl Render for ImageLightbox {
             .h(self.viewport.height)
             .overflow_hidden()
             .on_action(cx.listener(|this, _: &Close, window, cx| this.close(window, cx)))
-            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom_key(KEY_ZOOM_STEP, cx)))
             .on_action(
-                cx.listener(|this, _: &ZoomOut, _, cx| this.zoom_key(1. / KEY_ZOOM_STEP, cx)),
+                cx.listener(|this, _: &ZoomIn, _, cx| this.zoom_key(zoom::LIGHTBOX.step, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ZoomOut, _, cx| this.zoom_key(1. / zoom::LIGHTBOX.step, cx)),
             )
             .on_action(cx.listener(|this, _: &ResetZoom, _, cx| {
                 this.set_view(View::IDENTITY, cx);
@@ -344,9 +345,8 @@ impl Render for ImageLightbox {
             .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
                 let delta = event.delta.pixel_delta(px(16.));
                 if event.modifiers.control || event.modifiers.platform {
-                    // GPUI's wheel deltas have the opposite sign to DOM wheel deltas.
                     this.zoom_at(
-                        this.view.scale * (delta.y.as_f32() * 0.01).exp(),
+                        this.view.scale * zoom::wheel_factor(delta.y.as_f32()),
                         event.position,
                         cx,
                     );
@@ -685,7 +685,7 @@ mod tests {
         visual.simulate_keystrokes("alt-z");
         window
             .update(visual, |view, _, _| {
-                assert_eq!(view.view.scale, KEY_ZOOM_STEP)
+                assert_eq!(view.view.scale, zoom::LIGHTBOX.step)
             })
             .unwrap();
     }

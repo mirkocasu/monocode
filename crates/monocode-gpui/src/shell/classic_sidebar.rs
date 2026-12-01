@@ -1,6 +1,7 @@
 //! Sidebar.tsx's original workspace sidebar: working copy, tabs, and search.
 //! Project navigation lives in ProjectRail, independently of these panes.
 use super::*;
+use crate::motion::reorder::{Reorder, Shifts};
 use crate::right_panel::RightTab;
 use crate::ui::{icon, icon_button};
 use crate::worktree_switcher::{Event, TabSession, WorktreeSwitcher};
@@ -78,39 +79,24 @@ impl ClassicSidebarTab {
 #[derive(Default)]
 pub(super) struct WorkspaceTabs {
     bounds: [AnchorSlot; 3],
-    drag: Option<WorkspaceTabDrag>,
-    shifts: HashMap<ClassicSidebarTab, TabShift>,
+    drag: Option<Reorder<ClassicSidebarTab>>,
+    shifts: Shifts<ClassicSidebarTab>,
     skip_click: bool,
 }
 
-struct WorkspaceTabDrag {
-    tab: ClassicSidebarTab,
-    order: Vec<ClassicSidebarTab>,
-    bounds: Vec<Bounds<Pixels>>,
-    from: usize,
-    to: usize,
-    origin: Pixels,
-    offset: Pixels,
-    active: bool,
-}
-
 impl WorkspaceTabs {
-    pub(super) fn animating(&self) -> bool {
-        self.shifts.values().any(|shift| {
-            shift.from != shift.to && shift.start.elapsed().as_secs_f32() < REORDER_DURATION
-        })
+    pub(super) fn animating(&self, now: std::time::Instant) -> bool {
+        self.shifts.moving(now)
     }
 
-    fn offset(&self, tab: ClassicSidebarTab) -> f32 {
+    fn offset(&self, tab: ClassicSidebarTab, now: std::time::Instant) -> f32 {
         if let Some(drag) = &self.drag
             && drag.active
-            && drag.tab == tab
+            && *drag.key() == tab
         {
             return drag.offset.as_f32();
         }
-        self.shifts
-            .get(&tab)
-            .map_or(0., |shift| shift.at(std::time::Instant::now()).0)
+        self.shifts.at(&tab, now)
     }
 }
 
@@ -473,6 +459,7 @@ impl Shell {
         // Three equal tabs share the strip after px-2 and its two 1pt gaps;
         // each button has a further 8pt of horizontal padding per side.
         let changes_width = ((self.workspace.sidebar_width - 18.) / 3. - 16.).max(0.);
+        let now = crate::motion::now(cx);
         let reordering = self
             .classic_tabs
             .drag
@@ -496,12 +483,12 @@ impl Shell {
                     .into_iter()
                     .map(|tab| {
                         let active = self.classic_sidebar_tab == tab;
-                        let offset = self.classic_tabs.offset(tab);
+                        let offset = self.classic_tabs.offset(tab, now);
                         let dragging = self
                             .classic_tabs
                             .drag
                             .as_ref()
-                            .is_some_and(|drag| drag.active && drag.tab == tab);
+                            .is_some_and(|drag| drag.active && *drag.key() == tab);
                         div()
                             .relative()
                             .flex_1()
@@ -636,16 +623,7 @@ impl Shell {
             .unwrap_or(0);
         self.classic_tabs.skip_click = false;
         self.classic_tabs.shifts.clear();
-        self.classic_tabs.drag = Some(WorkspaceTabDrag {
-            tab,
-            order,
-            bounds,
-            from,
-            to: from,
-            origin: event.position.x,
-            offset: px(0.),
-            active: false,
-        });
+        self.classic_tabs.drag = Reorder::start(order, bounds, from, event.position.x);
     }
 
     pub(super) fn move_classic_sidebar_tab(
@@ -660,52 +638,26 @@ impl Shell {
         let Some(drag) = &mut self.classic_tabs.drag else {
             return;
         };
-        let offset = event.position.x - drag.origin;
-        if !drag.active && offset.abs() < px(5.) {
+        let Some(retarget) = drag.moved(event.position.x, false) else {
             return;
-        }
-        drag.active = true;
-        let base = drag.bounds[drag.from].left();
-        let slots: Vec<_> = drag
-            .bounds
-            .iter()
-            .map(|bounds| bounds.left() - base)
-            .collect();
-        drag.offset = offset.max(slots[0]).min(*slots.last().unwrap());
-        let to = slots
-            .iter()
-            .enumerate()
-            .map(|(ix, slot)| (ix, (slot.as_f32() - drag.offset.as_f32()).abs()))
-            .min_by(|(_, a), (_, b)| a.total_cmp(b))
-            .map_or(drag.from, |(ix, _)| ix);
-        if drag.to != to {
-            drag.to = to;
-            let mut preview = drag.order.clone();
+        };
+        if retarget {
+            let mut preview = drag.keys().to_vec();
             let moved = preview.remove(drag.from);
-            preview.insert(to, moved);
-            let now = std::time::Instant::now();
-            for (original, tab) in drag.order.iter().enumerate() {
-                if *tab == drag.tab {
+            preview.insert(drag.to, moved);
+            let now = crate::motion::now(cx);
+            for (original, tab) in drag.keys().iter().enumerate() {
+                if original == drag.from {
                     continue;
                 }
                 let to = preview
                     .iter()
                     .position(|candidate| candidate == tab)
                     .unwrap();
-                let target = (drag.bounds[to].left() - drag.bounds[original].left()).as_f32();
-                let from = self
-                    .classic_tabs
+                let target = (drag.bounds()[to].left() - drag.bounds()[original].left()).as_f32();
+                self.classic_tabs
                     .shifts
-                    .get(tab)
-                    .map_or(0., |shift| shift.at(now).0);
-                self.classic_tabs.shifts.insert(
-                    *tab,
-                    TabShift {
-                        from: if cx.reduce_motion() { target } else { from },
-                        to: target,
-                        start: now,
-                    },
-                );
+                    .retarget(*tab, target, cx.reduce_motion(), now);
             }
         }
         self.sidebar_frame.update(cx, |_, cx| cx.notify());
@@ -718,38 +670,15 @@ impl Shell {
         if !drag.active {
             return;
         }
-        let mut reordered = drag.order.clone();
+        let mut reordered = drag.keys().to_vec();
         let tab = reordered.remove(drag.from);
         reordered.insert(drag.to, tab);
-        let now = std::time::Instant::now();
-        for (previous, tab) in drag.order.iter().enumerate() {
-            let destination = reordered
-                .iter()
-                .position(|candidate| candidate == tab)
-                .unwrap();
-            let old_offset = if *tab == drag.tab {
-                drag.offset.as_f32()
-            } else {
-                self.classic_tabs
-                    .shifts
-                    .get(tab)
-                    .map_or(0., |shift| shift.at(now).0)
-            };
-            let from = (drag.bounds[previous].left() - drag.bounds[destination].left()).as_f32()
-                + old_offset;
-            self.classic_tabs.shifts.insert(
-                *tab,
-                TabShift {
-                    from,
-                    to: 0.,
-                    start: now,
-                },
-            );
-        }
+        let now = crate::motion::now(cx);
+        let settling = drag.settling(&self.classic_tabs.shifts, &reordered, now);
+        self.classic_tabs
+            .shifts
+            .settle(settling, cx.reduce_motion(), now);
         self.classic_tabs.skip_click = true;
-        if cx.reduce_motion() {
-            self.classic_tabs.shifts.clear();
-        }
         self.workspace.classic_sidebar_tab_order = reordered
             .into_iter()
             .map(|tab| tab.id().to_owned())
@@ -764,29 +693,12 @@ impl Shell {
             return false;
         };
         if drag.active {
-            let now = std::time::Instant::now();
-            for tab in drag.order {
-                let from = if tab == drag.tab {
-                    drag.offset.as_f32()
-                } else {
-                    self.classic_tabs
-                        .shifts
-                        .get(&tab)
-                        .map_or(0., |shift| shift.at(now).0)
-                };
-                self.classic_tabs.shifts.insert(
-                    tab,
-                    TabShift {
-                        from,
-                        to: 0.,
-                        start: now,
-                    },
-                );
-            }
+            let now = crate::motion::now(cx);
+            let settling = drag.settling(&self.classic_tabs.shifts, drag.keys(), now);
+            self.classic_tabs
+                .shifts
+                .settle(settling, cx.reduce_motion(), now);
             self.classic_tabs.skip_click = true;
-            if cx.reduce_motion() {
-                self.classic_tabs.shifts.clear();
-            }
             self.sidebar_frame.update(cx, |_, cx| cx.notify());
         }
         true

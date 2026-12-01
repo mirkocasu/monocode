@@ -3,6 +3,7 @@
 //! workspace.
 use super::file_actions;
 use super::*;
+use crate::motion::zoom;
 use crate::popover::{Anchor, Menu, MenuAction, MenuEvent, menu_popover};
 use crate::ui::{AnchorSlot, Feedback};
 use gpui::{
@@ -390,7 +391,7 @@ impl MediaPreview {
         let old_scale = self.scale();
         let old_offset = self.scroll.offset();
         let previous = self.zoom;
-        self.zoom = value.map(|v| v.clamp(0.1, 16.));
+        self.zoom = value.map(|v| zoom::IMAGE.clamp(v));
         if let Some(bounds) = self.bounds.get() {
             let pointer = anchor.unwrap_or(bounds.center());
             let position = |scale: f32| {
@@ -463,8 +464,8 @@ impl MediaPreview {
             return;
         }
         match e.keystroke.key.as_str() {
-            "+" | "=" => self.zoom_at(Some(self.scale() * 1.5), self.pointer, cx),
-            "-" => self.zoom_at(Some(self.scale() / 1.5), self.pointer, cx),
+            "+" | "=" => self.zoom_at(Some(zoom::IMAGE.zoom_in(self.scale())), self.pointer, cx),
+            "-" => self.zoom_at(Some(zoom::IMAGE.zoom_out(self.scale())), self.pointer, cx),
             "0" => self.zoom_at(None, None, cx),
             _ => return,
         }
@@ -475,13 +476,13 @@ impl MediaPreview {
             let delta = e.delta.pixel_delta(px(16.)).y.as_f32();
             if self.is_pdf() {
                 self.pdf_zoom_at(
-                    Some(self.pdf_scale() * (-delta * 0.01).exp()),
+                    Some(self.pdf_scale() * zoom::wheel_factor(delta)),
                     Some(e.position),
                     cx,
                 );
             } else {
                 self.zoom_at(
-                    Some(self.scale() * (-delta * 0.01).exp()),
+                    Some(self.scale() * zoom::wheel_factor(delta)),
                     Some(e.position),
                     cx,
                 );
@@ -903,6 +904,56 @@ mod tests {
             .unwrap();
         assert_eq!(file_size(1024), "1.0 KB");
         assert_eq!(file_size(24 * 1024), "24 KB");
+    }
+    #[gpui::test]
+    fn the_wheel_zooms_an_image_the_way_the_lightbox_does(cx: &mut TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(400.), px(300.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|cx| {
+                        MediaPreview::image(
+                            "/tmp/image.png".into(),
+                            png(include_bytes!("../../assets/monocode.png"), 800, 400, 1024),
+                            cx,
+                        )
+                    })
+                },
+            )
+            .unwrap()
+        });
+        cx.run_until_parked();
+        let wheel = |lines: f32| ScrollWheelEvent {
+            position: point(px(200.), px(150.)),
+            delta: gpui::ScrollDelta::Lines(point(0., lines)),
+            modifiers: gpui::Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            touch_phase: gpui::TouchPhase::Moved,
+        };
+        window
+            .update(cx, |m, window, cx| {
+                let fitted = m.scale();
+                m.wheel(&wheel(1.), window, cx);
+                assert!((m.scale() - fitted * zoom::wheel_factor(16.)).abs() < 1e-4);
+                assert!(m.scale() > fitted, "scrolling up zooms in");
+                m.wheel(&wheel(-1.), window, cx);
+                assert!(
+                    (m.scale() - fitted).abs() < 1e-4,
+                    "scrolling down zooms out"
+                );
+                m.zoom_at(Some(2.), None, cx);
+                m.zoom_at(Some(zoom::IMAGE.zoom_in(m.scale())), None, cx);
+                assert_eq!(m.zoom, Some(3.), "a key press steps by half again");
+            })
+            .unwrap();
     }
     #[gpui::test]
     fn a_rewritten_image_keeps_the_readers_zoom_and_fits_without_another_frame(

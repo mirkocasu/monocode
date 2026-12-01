@@ -202,12 +202,13 @@ impl Shell {
                 if !cx.reduce_motion() {
                     let ratio = review.read(cx).state.ratio;
                     let distance = self.split_width() * ratio;
-                    let slide = match self.review_slide.take() {
-                        Some((sid, slide, _)) if sid == id => {
-                            slide.retarget(ratio, std::time::Instant::now())
-                        }
-                        _ => PaneSlide::new(0., ratio, distance),
-                    };
+                    let previous = self
+                        .review_slide
+                        .take()
+                        .filter(|(sid, _, _)| *sid == id)
+                        .map(|(_, slide, _)| slide);
+                    let slide =
+                        PaneSlide::toward(previous, 0., ratio, distance, crate::motion::now(cx));
                     self.review_slide = Some((id, slide, review.clone()));
                 }
                 review
@@ -270,10 +271,12 @@ impl Shell {
             .detach();
         } else if !cx.reduce_motion() && self.workspace.active == Some(id) {
             let distance = self.split_width() * ratio;
-            let slide = match self.review_slide.take() {
-                Some((sid, slide, _)) if sid == id => slide.retarget(0., std::time::Instant::now()),
-                _ => PaneSlide::new(ratio, 0., distance),
-            };
+            let previous = self
+                .review_slide
+                .take()
+                .filter(|(sid, _, _)| *sid == id)
+                .map(|(_, slide, _)| slide);
+            let slide = PaneSlide::toward(previous, ratio, 0., distance, crate::motion::now(cx));
             self.review_slide = Some((id, slide, review));
         }
         self.fit_sidebar(cx);

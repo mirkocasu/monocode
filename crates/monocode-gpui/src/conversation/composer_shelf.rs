@@ -1,7 +1,7 @@
 //! Queued messages, tool approvals and the session's changes share the
 //! ledge above the composer.
 //! Entrances grow upward from its edge without scaling the clipped contents.
-use crate::{pane_motion::PaneSlide, reveal::Disclosure, theme::content};
+use crate::{motion::slide::PaneSlide, reveal::Disclosure, theme::content};
 use gpui::{AnyElement, Div, IntoElement, Pixels, Stateful, Window, div, prelude::*, px};
 use std::{
     cell::RefCell,

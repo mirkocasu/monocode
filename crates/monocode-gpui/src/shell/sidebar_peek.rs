@@ -3,7 +3,7 @@
 // window's left edge or on the sidebar toggle, and puts itself away once the
 // pointer leaves it.
 use super::Shell;
-use crate::{reveal::bezier, theme::*};
+use crate::{motion::bezier, theme::*};
 use gpui::{
     AnyElement, BoxShadow, Context, DispatchPhase, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     Pixels, Point, Window, canvas, div, prelude::*, px, rgba,
