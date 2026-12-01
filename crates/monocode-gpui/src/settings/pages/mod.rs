@@ -33,6 +33,7 @@ impl SettingsView {
                 self.watch_mobile(cx);
                 self.watch_connections(cx);
             }
+            Section::Providers => self.watch_providers(cx),
             Section::Mcp => self.mcp_health(cx),
             // The background may have moved since the page last showed.
             Section::Appearance => drop(self.chat_background_file.take()),
@@ -44,6 +45,9 @@ impl SettingsView {
         if self.section == Section::Connections {
             self.leave_mobile(cx);
             self.pause_connections(cx);
+        }
+        if self.section == Section::Providers {
+            self.providers_poll = None;
         }
     }
     pub(super) fn page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {

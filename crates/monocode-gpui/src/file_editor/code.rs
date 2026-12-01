@@ -325,6 +325,10 @@ impl Input {
             }
         }
     }
+    #[cfg(test)]
+    pub(crate) fn editor_diff(&self) -> Option<(bool, bool)> {
+        self.code.as_ref().map(|code| (code.diff, code.can_stage))
+    }
     pub(crate) fn set_editor_path(&mut self, path: String) {
         if let Some(code) = &mut self.code {
             code.path = path;

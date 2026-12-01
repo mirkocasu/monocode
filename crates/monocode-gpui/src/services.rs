@@ -142,8 +142,8 @@ mod tests {
         let store: Database = Arc::new(Mutex::new(Store::open(Path::new(":memory:")).unwrap()));
         crate::workspace::RESTORES.with(|count| count.set(0));
         let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |_, cx| {
-                cx.new(|cx| Shell::new(store, Vec::new(), "/work/project".into(), None, cx))
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| Shell::new(store, Vec::new(), "/work/project".into(), None, window, cx))
             })
             .unwrap()
         });

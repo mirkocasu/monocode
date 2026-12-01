@@ -143,6 +143,8 @@ impl Writes {
 pub(crate) struct Monos {
     #[cfg(all(target_os = "macos", not(test)))]
     status: Option<status::Status>,
+    #[cfg(test)]
+    pub(crate) status_syncs: usize,
     parent_window: Option<gpui::AnyWindowHandle>,
     owner: WeakEntity<Shell>,
     store: Database,
@@ -278,6 +280,10 @@ impl Monos {
         self.sync_status(cx);
     }
     fn sync_status(&mut self, _cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.status_syncs += 1;
+        }
         #[cfg(all(target_os = "macos", not(test)))]
         {
             if !self.prefs.mono_menu_bar_icon {
@@ -393,6 +399,8 @@ impl Monos {
         let mut this = Self {
             #[cfg(all(target_os = "macos", not(test)))]
             status: None,
+            #[cfg(test)]
+            status_syncs: 0,
             parent_window: None,
             owner,
             store,
@@ -525,9 +533,13 @@ impl Monos {
         cx: &mut Context<Self>,
     ) {
         let was = self.prefs.monos;
+        let icon = self.prefs.mono_menu_bar_icon;
         self.prefs = prefs;
         if was && !self.prefs.monos {
             self.active = None;
+        }
+        if icon != self.prefs.mono_menu_bar_icon {
+            self.sync_status(cx);
         }
         cx.notify();
     }
@@ -699,6 +711,7 @@ impl Monos {
     }
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.sync_status(cx);
+        self.refresh_changes_summary(cx);
         cx.emit(Changed);
         cx.notify();
     }
@@ -1130,10 +1143,11 @@ impl Monos {
         if let Some(completion) = completion {
             cx.emit(completion);
         }
-        if self.active.as_deref() == Some(id)
-            && let Some(mono) = self.roster.get_mut(id)
-        {
-            mono.seen_rows = row_count;
+        if self.active.as_deref() == Some(id) {
+            if let Some(mono) = self.roster.get_mut(id) {
+                mono.seen_rows = row_count;
+            }
+            self.refresh_changes_summary(cx);
         }
         if finished {
             if let Some(mut sent) = self.inflight.remove(id) {
@@ -1176,6 +1190,7 @@ impl Monos {
         }
         self.active = Some(id.into());
         self.ensure_chat(id, cx);
+        self.refresh_changes_summary(cx);
         self.reload_files(id, cx);
         cx.emit(TabOpened(id.into()));
         self.focus_active(window, cx);
@@ -1670,7 +1685,6 @@ impl gpui::Render for Monos {
         let Some(mono) = self.current().cloned() else {
             return div().into_any_element();
         };
-        self.ensure_changes_summary(&mono, cx);
         let bg = self
             .backgrounds
             .entry(mono.id.clone())

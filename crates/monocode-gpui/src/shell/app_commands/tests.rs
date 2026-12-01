@@ -568,8 +568,8 @@ fn operator_creates_selects_and_validates_real_worktrees(cx: &mut TestAppContext
     let caller = locked(&store).unwrap().create("codex", &project).unwrap();
     let id = caller.id;
     let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |_, cx| {
-            cx.new(|cx| Shell::new(store, vec![caller], project.clone(), None, cx))
+        cx.open_window(Default::default(), |window, cx| {
+            cx.new(|cx| Shell::new(store, vec![caller], project.clone(), None, window, cx))
         })
         .unwrap()
     });

@@ -453,7 +453,7 @@ impl ReviewPane {
                 } else {
                     FileEditor::new(path.clone(), self.git.clone(), cx)
                 };
-                editor.show_diff = show_diff;
+                editor.set_show_diff(show_diff, cx);
                 editor
             }))
         } else {
@@ -592,6 +592,7 @@ impl ReviewPane {
         self.close_prompted = false;
         self.pending_close = Some((ix, false));
         if !self.closing_editors(cx).is_empty() {
+            self.ask_to_close(cx);
             cx.notify();
             return;
         }
@@ -639,6 +640,7 @@ impl ReviewPane {
         self.close_prompted = false;
         self.pending_close = Some((keep, true));
         if !self.closing_editors(cx).is_empty() {
+            self.ask_to_close(cx);
             cx.notify();
             return;
         }
@@ -688,6 +690,16 @@ impl ReviewPane {
                 self.remove_tab(ix, cx);
             }
         }
+    }
+    /// Asks about the unsaved edits of the tabs being closed once the
+    /// update that started the close is over, in the app's one window.
+    fn ask_to_close(&self, cx: &mut Context<Self>) {
+        let pane = cx.weak_entity();
+        cx.defer(move |cx| {
+            in_window(cx, |window, cx| {
+                let _ = pane.update(cx, |pane, cx| pane.prompt_close(window, cx));
+            });
+        });
     }
     fn prompt_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending_close.is_none() || self.close_prompted {
@@ -1833,7 +1845,6 @@ impl Render for ReviewPane {
         {
             window.focus(&self.focus, cx);
         }
-        self.prompt_close(window, cx);
         // PaneTree's reveal: the files fade in once the pane has arrived.
         if cx.reduce_motion() {
             self.revealed = None;
@@ -2303,7 +2314,7 @@ mod tests {
             .update(cx, |pane, w, cx| {
                 assert!(pane.sources[0].editor_mode);
                 let editor = pane.active_editor().unwrap();
-                assert!(editor.read(cx).show_diff);
+                assert!(editor.read(cx).showing_diff());
                 editor
                     .read(cx)
                     .input
@@ -2456,6 +2467,45 @@ mod tests {
             before.origin,
             "no closing copy pushes the retargeted tab aside"
         );
+    }
+
+    #[gpui::test]
+    fn closing_a_tab_with_unsaved_edits_asks_without_a_frame(cx: &mut gpui::TestAppContext) {
+        cx.skip_drawing();
+        cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
+        let dir =
+            std::env::temp_dir().join(format!("monocode-close-prompt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("draft.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let window = pane_window(cwd.clone(), cx);
+        window
+            .update(cx, |pane, _, cx| {
+                pane.open(
+                    ReviewTab::File {
+                        cwd: cwd.clone(),
+                        path: file.to_string_lossy().into_owned(),
+                    },
+                    cx,
+                );
+                pane.active_editor()
+                    .unwrap()
+                    .update(cx, |e, _| e.dirty = true);
+                pane.close_tab(0, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.pending_prompt().map(|(message, _)| message).as_deref(),
+            Some("Save changes to draft.rs?")
+        );
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        window
+            .update(cx, |pane, _, _| assert!(pane.pending_close.is_none()))
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[gpui::test]

@@ -521,8 +521,8 @@ mod tests {
             })
             .unwrap();
         let restored = visual.update(|_, cx| {
-            cx.open_window(Default::default(), |_, cx| {
-                cx.new(|cx| Shell::new(store, summaries, project, saved, cx))
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| Shell::new(store, summaries, project, saved, window, cx))
             })
             .unwrap()
         });

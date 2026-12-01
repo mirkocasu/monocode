@@ -86,8 +86,17 @@ fn saved_desktop_mono_opens_in_actual_manager_without_replacing_its_conversation
     let store = Arc::new(Mutex::new(db));
     let database = store.clone();
     let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |_, cx| {
-            cx.new(|cx| Shell::new(database, summaries, "/saved-project".into(), None, cx))
+        cx.open_window(Default::default(), |window, cx| {
+            cx.new(|cx| {
+                Shell::new(
+                    database,
+                    summaries,
+                    "/saved-project".into(),
+                    None,
+                    window,
+                    cx,
+                )
+            })
         })
         .unwrap()
     });
@@ -327,8 +336,8 @@ fn setup(cx: &mut TestAppContext) -> Setup {
     let db = store.clone();
     let cwd = project.clone();
     let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |_, cx| {
-            cx.new(|cx| Shell::new(db, Vec::new(), cwd, None, cx))
+        cx.open_window(Default::default(), |window, cx| {
+            cx.new(|cx| Shell::new(db, Vec::new(), cwd, None, window, cx))
         })
         .unwrap()
     });
@@ -618,6 +627,47 @@ fn an_unchanged_changes_summary_announces_nothing(cx: &mut TestAppContext) {
     });
     reload(cx);
     assert_eq!(*events.lock().unwrap(), 0);
+}
+
+#[gpui::test]
+fn the_changes_summary_reloads_on_session_events_not_frames(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.run_until_parked();
+    let loads = |cx: &mut TestAppContext| {
+        s.manager
+            .read_with(cx, |m, _| m.project_changes.summary_loads)
+    };
+    s.manager.update(cx, |m, _| m.project_changes.expire());
+    let expired = loads(cx);
+    for _ in 0..4 {
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+    }
+    assert_eq!(loads(cx), expired, "drawing the Mono reloads nothing");
+    s.manager.update(cx, |m, cx| {
+        let id = s.id.clone();
+        m.chat_changed(&id, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(loads(cx), expired + 1, "its session changing does");
+}
+
+#[gpui::test]
+fn a_changes_summary_overtaken_while_loading_loads_again(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.run_until_parked();
+    let loads = |cx: &mut TestAppContext| {
+        s.manager
+            .read_with(cx, |m, _| m.project_changes.summary_loads)
+    };
+    s.manager.update(cx, |m, cx| {
+        m.project_changes.expire();
+        m.refresh_changes_summary(cx);
+        m.project_changes.supersede();
+    });
+    let started = loads(cx);
+    cx.run_until_parked();
+    assert_eq!(loads(cx), started + 1, "the stale result is loaded again");
 }
 
 fn notifications(s: &Setup, cx: &mut TestAppContext) -> (Arc<Mutex<usize>>, gpui::Subscription) {

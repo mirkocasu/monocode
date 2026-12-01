@@ -535,6 +535,7 @@ fn main() {
                             workspace,
                             sidebar_metadata,
                             services,
+                            window,
                             cx,
                         )
                     });

@@ -879,6 +879,9 @@ pub(crate) struct TranscriptView {
     outline: outline::Outline,
     pub(crate) list: ListState,
     pub(crate) rendered: usize,
+    /// A row is being built only to be measured, which must leave nothing
+    /// behind: no highlight work, no retained tile or scroll state.
+    measuring: bool,
     pub(crate) render_passes: usize,
     #[cfg(test)]
     rebuild_passes: usize,
@@ -2659,6 +2662,7 @@ impl TranscriptView {
                 list
             },
             rendered: 0,
+            measuring: false,
             render_passes: 0,
             #[cfg(test)]
             rebuild_passes: 0,
@@ -4494,8 +4498,10 @@ impl TranscriptView {
         let row_key = self.rows[ix].key;
         let chunk = lines.start / markdown::PART_LINES;
         let fence_id = (row_key.0, row_key.1.saturating_sub(chunk));
-        self.fence_highlights.want(fence_id, &fence);
-        self.pump_highlights(cx);
+        if !self.measuring {
+            self.fence_highlights.want(fence_id, &fence);
+            self.pump_highlights(cx);
+        }
         let first = lines.start == 0;
         let last = lines.end == fence.lines.len();
         let code = fence.code.clone();
@@ -4636,7 +4642,9 @@ impl TranscriptView {
             .into_any_element()
     }
     fn row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        self.rendered += 1;
+        if !self.measuring {
+            self.rendered += 1;
+        }
         if let Some(group) = self.rows[ix].phase_group()
             && self.windowed_phase(group)
         {
@@ -4700,6 +4708,25 @@ impl TranscriptView {
         }
         self.row_body(ix, true, window, cx)
     }
+    /// The mark tile of a phase or work header.
+    /// A row measured without being shown gets one that is dropped again.
+    fn tile(
+        tiles: &mut HashMap<usize, Entity<crate::phase_tile::PhaseTile>>,
+        measuring: bool,
+        key: usize,
+        cx: &mut Context<Self>,
+    ) -> Entity<crate::phase_tile::PhaseTile> {
+        if measuring {
+            return tiles
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| cx.new(|_| crate::phase_tile::PhaseTile::new()));
+        }
+        tiles
+            .entry(key)
+            .or_insert_with(|| cx.new(|_| crate::phase_tile::PhaseTile::new()))
+            .clone()
+    }
     fn windowed_phase(&self, group: usize) -> bool {
         self.windowed_phases.contains(&group)
     }
@@ -4733,9 +4760,15 @@ impl TranscriptView {
         for i in indices {
             steps = steps.child(self.row_body(i, true, window, cx));
         }
+        let mut unshown = live_phase::LiveScroll::default();
+        let scroll = if self.measuring {
+            &mut unshown
+        } else {
+            self.phase_scrolls.entry(group).or_default()
+        };
         let body = live_phase::live_phase(
             steps.into_any_element(),
-            self.phase_scrolls.entry(group).or_default(),
+            scroll,
             live_phase::max_height(window),
             active && open && self.visible,
             cx,
@@ -4958,11 +4991,7 @@ impl TranscriptView {
                     .unwrap_or(self.provider.as_str())
                     .to_owned()
                     .into();
-                let work_tile = self
-                    .work_tiles
-                    .entry(turn)
-                    .or_insert_with(|| cx.new(|_| crate::phase_tile::PhaseTile::new()))
-                    .clone();
+                let work_tile = Self::tile(&mut self.work_tiles, self.measuring, turn, cx);
                 // Only a fold that opens shows the chevron; a header that just
                 // labels unfolded work keeps the logo.
                 work_tile.update(cx, |tile, cx| {
@@ -5053,11 +5082,7 @@ impl TranscriptView {
                     .values()
                     .find(|m| m.group == Some(group))
                     .map_or(if open { 1. } else { 0. }, |m| m.rotation(self.frame_now));
-                let phase_tile = self
-                    .phase_tiles
-                    .entry(group)
-                    .or_insert_with(|| cx.new(|_| crate::phase_tile::PhaseTile::new()))
-                    .clone();
+                let phase_tile = Self::tile(&mut self.phase_tiles, self.measuring, group, cx);
                 let spinning = active && !cx.reduce_motion();
                 // A running phase keeps its spinner unless pointed at.
                 phase_tile.update(cx, |tile, cx| {

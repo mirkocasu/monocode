@@ -326,6 +326,7 @@ impl Changes {
             commit_anchor: AnchorSlot::default(),
             _subscriptions: subscriptions,
         };
+        this.set_amend(None, cx);
         this.rebuild(cx);
         this
     }
@@ -354,6 +355,20 @@ impl Changes {
     fn index(&self, cx: &App) -> Option<DiffIndex> {
         self.git.read(cx).index.clone()
     }
+    fn set_amend(
+        &mut self,
+        amend: Option<(Option<String>, Option<String>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let placeholder = if amend.is_some() {
+            format!("Amend message ({MOD}↩ to amend)")
+        } else {
+            format!("Message ({MOD}↩ to commit)")
+        };
+        self.amend = amend;
+        self.message
+            .update(cx, |m, cx| m.set_placeholder(placeholder, cx));
+    }
     fn index_changed(&mut self, cx: &mut Context<Self>) {
         let git = self.git.read(cx);
         let project = git.project().to_owned();
@@ -361,7 +376,7 @@ impl Changes {
             // Checkouts don't share drafts or in-flight generation.
             self.cwd = project;
             self.cancel_generate();
-            self.amend = None;
+            self.set_amend(None, cx);
             self.pr = None;
             self.pr_branch = None;
             self.selected = None;
@@ -373,7 +388,7 @@ impl Changes {
             && (index.as_ref().map(|i| &i.branch) != Some(branch)
                 || index.as_ref().map(|i| &i.head) != Some(head))
         {
-            self.amend = None;
+            self.set_amend(None, cx);
             self.message
                 .update(cx, |m, cx| m.set_text(String::new(), cx));
         }
@@ -741,10 +756,13 @@ impl Changes {
                         this.message.update(cx, |m, cx| m.set_text(head, cx));
                     }
                     let index = this.index(cx);
-                    this.amend = Some((
-                        index.as_ref().and_then(|i| i.branch.clone()),
-                        index.and_then(|i| i.head),
-                    ));
+                    this.set_amend(
+                        Some((
+                            index.as_ref().and_then(|i| i.branch.clone()),
+                            index.and_then(|i| i.head),
+                        )),
+                        cx,
+                    );
                     cx.notify();
                 }
                 Err(error) => fail(error, window, cx),
@@ -826,7 +844,7 @@ impl Changes {
                 Ok(())
             },
             move |this, window, cx| {
-                this.amend = None;
+                this.set_amend(None, cx);
                 this.message
                     .update(cx, |m, cx| m.set_text(String::new(), cx));
                 if let Some(harness) = pr {
@@ -1104,13 +1122,6 @@ impl Changes {
             .menu
             .as_ref()
             .is_some_and(|m| m.kind == MenuKind::Commit);
-        let placeholder = if amend {
-            format!("Amend message ({MOD}↩ to amend)")
-        } else {
-            format!("Message ({MOD}↩ to commit)")
-        };
-        self.message
-            .update(cx, |m, cx| m.set_placeholder(placeholder, cx));
         // `bg-content` buttons with `text-background-base`, 40% when unavailable.
         let solid: Hsla = content(1.);
         let face = if can_commit { solid } else { content(0.4) };
@@ -2293,6 +2304,29 @@ mod tests {
             })
             .unwrap();
     }
+    #[gpui::test]
+    fn the_commit_placeholder_follows_amend_without_a_frame(cx: &mut gpui::TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                let git = cx.new(|cx| ProjectGit::new("~".into(), cx));
+                cx.new(|cx| Changes::new(git, window, cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |changes, _, cx| {
+                let placeholder = |changes: &Changes, cx: &gpui::App| {
+                    changes.message.read(cx).placeholder_text().to_string()
+                };
+                assert!(placeholder(changes, cx).starts_with("Message"));
+                changes.set_amend(Some((None, None)), cx);
+                assert!(placeholder(changes, cx).starts_with("Amend message"));
+                changes.set_amend(None, cx);
+                assert!(placeholder(changes, cx).starts_with("Message"));
+            })
+            .unwrap();
+    }
+
     fn f(relative: &str, status: &str) -> ChangedFile {
         ChangedFile {
             path: format!("/r/{relative}"),

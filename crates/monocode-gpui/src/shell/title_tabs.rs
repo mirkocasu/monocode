@@ -670,8 +670,17 @@ mod tests {
             })
             .unwrap();
         let restored = cx.update(|cx| {
-            cx.open_window(Default::default(), |_, cx| {
-                cx.new(|cx| Shell::new(store, summaries, "/work/monocode".into(), Some(saved), cx))
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| {
+                    Shell::new(
+                        store,
+                        summaries,
+                        "/work/monocode".into(),
+                        Some(saved),
+                        window,
+                        cx,
+                    )
+                })
             })
             .unwrap()
         });

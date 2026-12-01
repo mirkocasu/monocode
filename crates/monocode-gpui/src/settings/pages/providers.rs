@@ -9,18 +9,47 @@ use crate::{
 };
 use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};
 use monocode_core::provider::Kind;
+/// Usage is refetched when it is older than its cache allows, which is
+/// 5 minutes at the soonest.
+const USAGE_RECHECK: std::time::Duration = std::time::Duration::from_secs(300);
+
 impl SettingsView {
-    pub(super) fn providers_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let p = &self.prefs;
-        let accounts = if let Some(center) = crate::accounts::get(cx) {
+    /// The account rows show emails and usage as the preferences ask.
+    pub(in crate::settings) fn sync_account_display(&mut self, cx: &mut Context<Self>) {
+        let (mask, remaining) = (self.prefs.mask_emails, self.prefs.show_remaining_usage);
+        if let Some(center) = crate::accounts::get(cx) {
+            center.update(cx, |center, _| {
+                center.mask_emails = mask;
+                center.show_remaining = remaining;
+            });
+        }
+    }
+    /// Loads each provider's accounts and usage as the page opens, and again
+    /// when the cache may have expired while it stays open.
+    pub(in crate::settings) fn watch_providers(&mut self, cx: &mut Context<Self>) {
+        self.load_accounts(cx);
+        self.providers_poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(USAGE_RECHECK).await;
+                if this.update(cx, |this, cx| this.load_accounts(cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+    fn load_accounts(&mut self, cx: &mut Context<Self>) {
+        if let Some(center) = crate::accounts::get(cx) {
             center.update(cx, |center, cx| {
-                center.mask_emails = p.mask_emails;
-                center.show_remaining = p.show_remaining_usage;
                 for kind in monocode_core::accounts::providers() {
                     center.load_provider(kind, false, cx);
                 }
-                center.settings_rows(cx)
-            })
+            });
+        }
+    }
+    pub(super) fn providers_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let p = &self.prefs;
+        let accounts = if let Some(center) = crate::accounts::get(cx) {
+            center.update(cx, |center, cx| center.settings_rows(cx))
         } else {
             vec![note("Provider accounts load with the workspace.")]
         };
