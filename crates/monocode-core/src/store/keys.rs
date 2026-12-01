@@ -10,6 +10,8 @@ pub const EDIT_RECOVERY: &str = "edit-recovery:";
 pub const MONO_CONTEXT: &str = "mono-context:";
 /// A body a Mono wrote; one row per Mono and document, kept out of the roster.
 pub const MONO_DOCUMENT: &str = "mono-document:";
+/// Counts the writes that changed a Mono session's cards, launches or visuals.
+pub const WORK_STAMP: &str = "mono-work-stamp:";
 pub const APP_RECEIPT: &str = "mono-app-receipt:";
 pub const OPERATOR_RECEIPT: &str = "operator-app-receipt:";
 pub const APP_LAUNCH: &str = "operator-app-launch:";
@@ -18,7 +20,7 @@ pub const VISUAL_DISCOVERY: &str = "visual-discovery:";
 pub const CONTRIBUTIONS_SCANNED: &str = "contributions-scanned:";
 
 /// Each is `<prefix><session>` alone, or `<prefix><session>:<rest>`.
-pub(super) const OWNED: [&str; 13] = [
+pub(super) const OWNED: [&str; 14] = [
     AGENT,
     FOLLOW_UP,
     REMOTE_AGENT,
@@ -32,6 +34,7 @@ pub(super) const OWNED: [&str; 13] = [
     SIDE_QUESTIONS,
     VISUAL_DISCOVERY,
     CONTRIBUTIONS_SCANNED,
+    WORK_STAMP,
 ];
 
 pub fn agent(session: i64) -> String {
@@ -51,6 +54,10 @@ pub fn orchestration(session: i64) -> String {
 }
 pub fn edit_recovery(session: i64) -> String {
     format!("{EDIT_RECOVERY}{session}")
+}
+/// `<count>:<fingerprint of the work blocks last written>`.
+pub fn work_stamp(session: i64) -> String {
+    format!("{WORK_STAMP}{session}")
 }
 pub fn mono_context(session: i64) -> String {
     format!("{MONO_CONTEXT}{session}")

@@ -980,6 +980,7 @@ impl Store {
                     ("is_draft", json!(draft)),
                 ],
             )?;
+            self.stamp_work(id, blocks)?;
             self.shared
                 .pending
                 .borrow_mut()

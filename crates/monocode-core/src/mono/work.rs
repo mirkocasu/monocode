@@ -179,6 +179,34 @@ pub(crate) fn candidates_query(source: &str) -> String {
     )
 }
 
+/// Whether [`candidates_query`] would keep `block`. It may say yes where the
+/// query says no, never the reverse: a Mono's work is stamped from these.
+pub(crate) fn is_candidate(block: &Value) -> bool {
+    if block["artifactCards"].is_array() || block["monoSpawnedSessions"].is_array() {
+        return true;
+    }
+    match block["role"].as_str() {
+        Some("visual") => true,
+        Some("tool") => {
+            matches!(
+                block["tool"]["status"].as_str(),
+                Some("completed" | "success")
+            ) && [
+                &block["tool"]["preview"]["title"],
+                &block["tool"]["title"],
+                &block["text"],
+            ]
+            .iter()
+            .filter_map(|v| v.as_str())
+            .any(|title| {
+                let title = title.to_ascii_lowercase();
+                title.contains("monocode") && title.contains("sessions.")
+            })
+        }
+        _ => false,
+    }
+}
+
 /// One receipt list per source block. Listings supply details for accepted sends
 /// but never create launch cards by themselves (monoSpawnedSessions.ts).
 pub(crate) fn block_launches(blocks: &[Value]) -> Vec<Vec<Value>> {
@@ -423,6 +451,12 @@ mod tests {
             .map(|v| serde_json::from_str(&v.unwrap()).unwrap())
             .collect();
         assert_eq!(kept.len(), accepted.len());
+        for block in &accepted {
+            assert!(is_candidate(block), "{block}");
+        }
+        for block in &rejected {
+            assert!(!is_candidate(block), "{block}");
+        }
         let launches = block_launches(&kept);
         assert_eq!(launches[0][0]["sessionId"], "app-child");
         assert_eq!(action(&kept[1]).as_deref(), Some("sessions.send"));
