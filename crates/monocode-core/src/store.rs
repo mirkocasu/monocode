@@ -9,6 +9,7 @@ mod remote;
 mod remote_legacy;
 pub use remote::{Registered, RemoteProject, RemoteSession, RemoteUpload, HOST_OWNED};
 pub(crate) use shared::handle as desktop_session_handle;
+mod session_edits;
 mod session_metadata;
 mod sessions;
 pub use session_metadata::{MobileSessionMetadata, SessionSidebarMetadata};
@@ -80,8 +81,8 @@ pub struct Reminder {
 }
 
 /// The checkpoint recordings of a deleted session. Forgetting them runs Git
-/// and waits for any turn that is capturing its own, so the store's lock must
-/// be released first.
+/// and waits for any turn that is capturing in the same repository, so the
+/// store's lock must be released first.
 #[must_use = "forget the recordings after releasing the store"]
 pub struct Recordings(Vec<String>);
 
@@ -92,12 +93,11 @@ impl Recordings {
         }
     }
     pub(crate) fn forget_in(self, checkpoints: &crate::checkpoint::Store) {
-        let _ = checkpoints.exclusive(|checkpoints| {
-            for name in &self.0 {
-                let _ = checkpoints.forget(name);
+        for name in &self.0 {
+            if let Err(error) = checkpoints.forget(name) {
+                eprintln!("Could not forget the checkpoints of session {name}: {error}");
             }
-            Ok(())
-        });
+        }
     }
 }
 
@@ -450,6 +450,7 @@ mod tests {
                     text: "Keep my conversation".into(),
                     first: true,
                     sent_at: None,
+                    action: None,
                 }],
             )
             .unwrap();
@@ -518,6 +519,7 @@ mod tests {
             text: "Keep this conversation".into(),
             first: true,
             sent_at: None,
+            action: None,
         }];
         store.write_rows(session.id, 0, &rows).unwrap();
         store.provider_id(session.id, "resume-this-thread").unwrap();

@@ -188,6 +188,7 @@ mod tests {
             text,
             first: true,
             sent_at: None,
+            action: None,
         }
     }
 

@@ -184,12 +184,14 @@ mod tests {
                             text: "Commit it".into(),
                             first: true,
                             sent_at: None,
+                            action: None,
                         },
                         crate::transcript::Row {
                             role: Role::Tool,
                             text: serde_json::to_string(&tool).unwrap(),
                             first: true,
                             sent_at: None,
+                            action: None,
                         },
                     ],
                 )

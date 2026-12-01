@@ -204,6 +204,7 @@ pub(super) fn key(request: &Request) -> String {
         mono_message_id: _,
         mono_sent_at: _,
         internal_message: _,
+        action: _,
         attachments: _,
     } = &request.turn;
     // Claude takes the Mono's instructions as a launch argument, so a warm

@@ -239,6 +239,7 @@ impl TranscriptView {
         let mut source = page.rows;
         source.append(&mut Arc::unwrap_or_clone(std::mem::take(&mut self.source)));
         self.source = Arc::new(source);
+        self.work.shifted(k);
         self.published.clear();
         for (turn, info) in page.turns {
             self.turns.entry(turn).or_insert(info);
@@ -443,6 +444,7 @@ impl TranscriptView {
             following: self.list.is_following_tail(),
         });
         self.source = Default::default();
+        self.work.changed(0);
         self.response_prose = HashMap::new();
         self.published.clear();
         self.source_bytes = 0;
@@ -499,6 +501,7 @@ impl TranscriptView {
         self.drop_older_history();
         // Reopening also handles a source that became empty in another window.
         self.source = Default::default();
+        self.work.changed(0);
         self.response_prose.clear();
         self.published.clear();
         self.source_bytes = 0;
@@ -545,8 +548,8 @@ mod tests {
 
     fn long_mono(turns: usize) -> Vec<Row> {
         (0..turns).flat_map(|turn| [
-            Row { role: RowRole::User, text: format!("Question {turn}"), first: true, sent_at: Some(turn as u64) },
-            Row { role: RowRole::Assistant, text: format!("Answer **{turn}**.\n\nA second paragraph with [a link](https://example.com)."), first: true, sent_at: None },
+            Row { role: RowRole::User, text: format!("Question {turn}"), first: true, sent_at: Some(turn as u64), action: None },
+            Row { role: RowRole::Assistant, text: format!("Answer **{turn}**.\n\nA second paragraph with [a link](https://example.com)."), first: true, sent_at: None, action: None },
         ]).collect()
     }
 
@@ -807,6 +810,7 @@ mod tests {
                 text,
                 first: true,
                 sent_at: None,
+                action: None,
             })
             .collect()
     }
@@ -841,12 +845,14 @@ mod tests {
                         text: "One more".into(),
                         first: true,
                         sent_at: None,
+                        action: None,
                     },
                     Row {
                         role: "assistant".into(),
                         text: "Sure.".into(),
                         first: true,
                         sent_at: None,
+                        action: None,
                     },
                 ],
                 cx,
@@ -961,12 +967,14 @@ mod tests {
                 text: "Find the needle".into(),
                 first: true,
                 sent_at: Some(7),
+                action: None,
             },
             Row {
                 role: RowRole::Assistant,
                 text: "needle answer\n\nsecond paragraph".into(),
                 first: true,
                 sent_at: Some(8),
+                action: None,
             },
         ]
     }

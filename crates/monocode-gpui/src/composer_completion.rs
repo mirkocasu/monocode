@@ -3,9 +3,9 @@
 use crate::ui::AnchorSlot;
 use crate::ui::icon;
 use crate::{
-    conversation::git_actions::GitAction,
     input,
     popover::{Anchor, Side, popover},
+    session_work::GitAction,
     theme::*,
 };
 use gpui::{

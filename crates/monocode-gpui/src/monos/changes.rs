@@ -283,7 +283,7 @@ impl Monos {
                         aliases.push(persisted);
                     }
                     store
-                        .exclusive(|s| s.status_readonly_aliases(&aliases, &work_source.cwd))?
+                        .status_readonly_aliases(&aliases, &work_source.cwd)?
                         .files
                 }
                 _ => Vec::new(),

@@ -338,7 +338,7 @@ fn entries(files: &[ChangedFile], staged: Option<bool>) -> Vec<(String, bool, &C
 type Listed = (Vec<ChangedFile>, Option<HashMap<String, FileDiffVersion>>);
 fn session_files(cwd: &str, session: i64) -> Result<Listed, String> {
     let store = monocode_core::checkpoint::store().ok_or("Session changes are unavailable")?;
-    let status = store.exclusive(|s| s.status(&session.to_string(), cwd))?;
+    let status = store.status(&session.to_string(), cwd)?;
     Ok((
         status
             .files
@@ -358,7 +358,7 @@ fn session_files(cwd: &str, session: i64) -> Result<Listed, String> {
 }
 fn session_file_diff(cwd: &str, session: i64, relative: &str) -> Result<FileDiff, String> {
     let store = monocode_core::checkpoint::store().ok_or("Session changes are unavailable")?;
-    store.exclusive(|s| s.file_diff(&session.to_string(), cwd, relative))
+    store.file_diff(&session.to_string(), cwd, relative)
 }
 
 impl ReviewPane {

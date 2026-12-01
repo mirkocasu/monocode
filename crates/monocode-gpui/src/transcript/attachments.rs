@@ -550,6 +550,7 @@ mod tests {
             text,
             first: true,
             sent_at: None,
+            action: None,
         }
     }
 
@@ -572,6 +573,7 @@ mod tests {
                 text: "Look at this".into(),
                 first: true,
                 sent_at: None,
+                action: None,
             };
             view.patch(0, vec![prompt, manifest_row(manifest)], cx);
         });

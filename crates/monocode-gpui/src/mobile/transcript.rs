@@ -926,6 +926,7 @@ mod tests {
             text: text.into(),
             first: true,
             sent_at: None,
+            action: None,
         }
     }
     fn sent(role: &str, text: &str, at: u64) -> Row {

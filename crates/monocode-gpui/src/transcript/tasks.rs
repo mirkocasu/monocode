@@ -1177,6 +1177,7 @@ mod tests {
                     text,
                     first: true,
                     sent_at: None,
+                    action: None,
                 };
                 let step = |id: &str, kind: &str, text: &str| AgentStep {
                     id: id.into(),
@@ -1333,6 +1334,7 @@ mod tests {
                         text: serde_json::to_string(&call).unwrap(),
                         first: true,
                         sent_at: None,
+                        action: None,
                     }],
                     cx,
                 );

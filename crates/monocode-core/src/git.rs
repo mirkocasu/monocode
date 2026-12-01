@@ -2,7 +2,6 @@
 //! these operations never force a checkout, stash, or discard changes.
 pub mod naming;
 mod remote;
-pub mod report;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 

@@ -162,6 +162,7 @@ impl Conversation {
             text: serde_json::to_string(&compact_tool).unwrap(),
             first: true,
             sent_at: Some(monocode_core::time::now_ms()),
+            action: None,
         };
         self.transcript.update(cx, |view, cx| {
             view.run_tool_outside_turn(&compact_tool.id);

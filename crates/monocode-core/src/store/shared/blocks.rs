@@ -290,6 +290,7 @@ fn project_content(block: &Value) -> Result<Vec<Row>, String> {
         .as_u64()
         .or(block["startedAt"].as_u64())
         .or(block["monoHabit"]["at"].as_u64());
+    t.rows[0].action = block["monocodeAction"].as_str().map(str::to_owned);
     Ok(t.rows)
 }
 fn metadata_row(role: Role, value: &Value) -> Row {
@@ -298,6 +299,7 @@ fn metadata_row(role: Role, value: &Value) -> Row {
         text: value.to_string(),
         first: true,
         sent_at: None,
+        action: None,
     }
 }
 fn project_block(block: &Value) -> Result<Vec<Row>, String> {
@@ -540,6 +542,9 @@ fn update(old: Option<&Value>, rows: &[Row]) -> Result<Value, String> {
         if let Some(at) = rows[0].sent_at {
             block["sentAt"] = json!(at);
         }
+        if let Some(action) = &rows[0].action {
+            block["monocodeAction"] = json!(action);
+        }
     }
     Ok(block)
 }
@@ -700,6 +705,7 @@ mod panel_tests {
             text: serde_json::to_string(call).unwrap(),
             first: true,
             sent_at: Some(123),
+            action: None,
         }
     }
     #[test]
@@ -827,6 +833,7 @@ mod agent_tests {
             text: serde_json::to_string(&call).unwrap(),
             first: true,
             sent_at: None,
+            action: None,
         };
         let saved = merge(&[], 0, &[row]).unwrap();
         assert_eq!(saved[0]["tool"]["status"], "failed");
@@ -892,6 +899,20 @@ mod card_tests {
         assert_eq!(native[0]["role"], "user");
         assert_eq!(native[0]["internal"], true);
         assert_eq!(project(&native).unwrap(), rows);
+    }
+    #[test]
+    fn the_action_that_sent_a_message_survives_saving_and_reloading() {
+        let mut prompt = Transcript::default();
+        prompt.begin_prompt(Role::User, Some(5), "Commit your changes");
+        prompt.rows[0].action = Some("commit".into());
+        prompt.begin_prompt(Role::User, Some(6), "Commit your changes");
+        let saved = merge(&[], 0, &prompt.rows).unwrap();
+        assert_eq!(saved[0]["monocodeAction"], "commit");
+        assert!(saved[1].get("monocodeAction").is_none());
+        let reloaded = project(&saved).unwrap();
+        assert_eq!(reloaded, prompt.rows);
+        assert_eq!(reloaded[0].action.as_deref(), Some("commit"));
+        assert_eq!(reloaded[1].action, None, "typed text is never an action");
     }
     #[test]
     fn new_native_cards_keep_their_identity_and_reload_as_cards() {
@@ -985,6 +1006,7 @@ mod tool_presentation_tests {
             text: serde_json::to_string(&call).unwrap(),
             first: true,
             sent_at: None,
+            action: None,
         };
         let saved = merge(&[source], 0, &[row]).unwrap();
         assert_eq!(saved[0]["tool"]["nativeInput"], raw);

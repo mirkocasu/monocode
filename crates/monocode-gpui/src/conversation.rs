@@ -198,6 +198,9 @@ pub(crate) struct Conversation {
     git_action_anchor: AnchorSlot,
     /// Files this session's edit tools changed, across its whole history.
     session_edits: Vec<String>,
+    session_edits_seen: std::collections::HashSet<String>,
+    /// The hash of the session's latest commit, from any turn.
+    latest_commit: Option<String>,
     /// Where `session_edits` stand in Git: uncommitted ones show the pill.
     session_git: monocode_core::git::SessionChanges,
     /// The session's latest action commit is on no remote yet: the pill offers Push.
@@ -778,6 +781,8 @@ impl Conversation {
             workspace_anchor: AnchorSlot::default(),
             git_action_anchor: AnchorSlot::default(),
             session_edits: Vec::new(),
+            session_edits_seen: Default::default(),
+            latest_commit: None,
             session_git: Default::default(),
             session_unpushed: false,
             session_edits_generation: 0,
@@ -856,7 +861,7 @@ impl Conversation {
                         let edits = if mono {
                             Vec::new()
                         } else {
-                            git_actions::restored_session_edits(&s, id, &history.rows)?
+                            s.restored_session_edits(id, &history.rows)?
                         };
                         Ok((history, edits))
                     })
@@ -1593,13 +1598,7 @@ impl Conversation {
         }
         self.collect_session_edits(cx);
         let cwd = self.execution_cwd().to_owned();
-        self.review.update(cx, |review, cx| {
-            if review.session().1 == cwd {
-                review.refresh(cx);
-            } else {
-                review.set_cwd(cwd, cx);
-            }
-        });
+        self.review.update(cx, |review, cx| review.follow(cwd, cx));
     }
     fn refresh_git(&mut self, cx: &mut Context<Self>) {
         self.sync_review(cx);
@@ -3920,12 +3919,14 @@ mod menu_tests {
                                 text: "Review the footer".into(),
                                 first: true,
                                 sent_at: None,
+                                action: None,
                             },
                             monocode_core::transcript::Row {
                                 role: RowRole::Assistant,
                                 text: "The footer is ready.".into(),
                                 first: true,
                                 sent_at: None,
+                                action: None,
                             },
                         ],
                         cx,

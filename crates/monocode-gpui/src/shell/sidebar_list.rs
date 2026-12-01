@@ -1315,6 +1315,7 @@ mod tests {
                                     text: "Keep going".into(),
                                     first: true,
                                     sent_at: Some(monocode_core::time::now_ms()),
+                                    action: None,
                                 }],
                                 cx,
                             )

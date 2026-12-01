@@ -728,6 +728,8 @@ pub(crate) struct TranscriptView {
     placed: HashSet<String>,
     /// Placed visuals by id: their message's start and document.
     published: visuals::Published,
+    /// Which source rows changed since the session's edits and commits were read.
+    work: crate::session_work::WorkEvidence,
     history_position: Option<history::HistoryPosition>,
     history_start: usize,
     history_loading: bool,
@@ -973,6 +975,10 @@ impl TranscriptView {
     pub(crate) fn source_rows(&self) -> &[Row] {
         &self.source[self.base..]
     }
+    /// The edits and commits in the rows that changed since the last read.
+    pub(crate) fn read_work(&mut self) -> crate::session_work::WorkRead {
+        self.work.read(&self.source, self.base)
+    }
     /// Every loaded row, older pages included, numbered as this view's turns
     /// and response actions are.
     pub(crate) fn history_rows(&self) -> &[Row] {
@@ -999,6 +1005,7 @@ impl TranscriptView {
                 text,
                 first: true,
                 sent_at: None,
+                action: None,
             }],
             cx,
         );
@@ -2545,6 +2552,7 @@ impl TranscriptView {
             visual_entrances: HashMap::new(),
             placed: HashSet::new(),
             published: Default::default(),
+            work: Default::default(),
             history_position: None,
             history_start: 0,
             history_loading: false,
@@ -2947,7 +2955,7 @@ impl TranscriptView {
         cx: &mut Context<Self>,
     ) {
         let mut submitted = monocode_core::transcript::Transcript::default();
-        submitted.begin_prompt(turn.prompt_role(), turn.prompt_sent_at(), prompt);
+        turn.begin_prompt(&mut submitted, prompt);
         submitted.list_files(&turn.attachments);
         submitted.begin(RowRole::Assistant);
         if !turn.internal_message && !self.mono && self.visible && !cx.reduce_motion() {
@@ -2996,6 +3004,7 @@ impl TranscriptView {
             self.placed.clear();
         }
         self.published.patched(start, patches_visual);
+        self.work.changed(start);
         let placed = self.placed.len();
         for row in &self.source[start..] {
             if row.role == RowRole::Assistant {
@@ -5383,7 +5392,10 @@ impl TranscriptView {
                         // A commit pill's message leads with that action's icon.
                         let action_icon = (user && first && last)
                             .then(|| {
-                                crate::conversation::git_actions::GitAction::message_icon(&text)
+                                self.source
+                                    .get(message_start)
+                                    .and_then(crate::session_work::GitAction::of_row)
+                                    .map(crate::session_work::GitAction::icon)
                             })
                             .flatten();
                         d.when_some(action_icon, |d, path| {
@@ -6120,6 +6132,7 @@ mod mono_status_tests {
             text: text.into(),
             first: true,
             sent_at: None,
+            action: None,
         }
     }
     fn tool(name: &str, input: serde_json::Value) -> Row {
@@ -6203,6 +6216,7 @@ mod scroll_tests {
             text: text.into(),
             first: true,
             sent_at: None,
+            action: None,
         }
     }
     fn settle(view: &mut TranscriptView, cx: &mut Context<TranscriptView>) {
