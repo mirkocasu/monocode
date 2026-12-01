@@ -94,36 +94,23 @@ pub(crate) struct Formatted {
 fn utf16(source: &str, at: usize) -> usize {
     source[..at].encode_utf16().count()
 }
-/// Maps the UTF-16 offsets the script counts in to byte offsets. It walks
-/// forward from its last answer, so offsets given in order cost one pass over
-/// the text, and one given out of order starts over. An offset inside a
-/// surrogate pair maps to the start of its character.
-struct Utf16Bytes<'a> {
-    source: &'a str,
-    units: usize,
-    at: usize,
-}
-impl<'a> Utf16Bytes<'a> {
-    fn new(source: &'a str) -> Self {
-        Self {
-            source,
-            units: 0,
-            at: 0,
+/// Rewrites the UTF-16 offsets the script counts in as byte offsets, in one
+/// pass over the text whatever order they come in (nested folds and
+/// overlapping ranges go back and forth). An offset inside a surrogate pair
+/// maps to the start of its character, one past the end to the end.
+fn to_bytes<'o>(source: &str, offsets: impl IntoIterator<Item = &'o mut usize>) {
+    let mut offsets: Vec<&mut usize> = offsets.into_iter().collect();
+    offsets.sort_unstable_by_key(|offset| **offset);
+    let (mut units, mut at) = (0, 0);
+    let mut chars = source.chars().peekable();
+    for offset in offsets {
+        while let Some(ch) = chars.next_if(|ch| units + ch.len_utf16() <= *offset) {
+            #[cfg(test)]
+            offset_tests::STEPS.set(offset_tests::STEPS.get() + 1);
+            units += ch.len_utf16();
+            at += ch.len_utf8();
         }
-    }
-    fn byte(&mut self, offset: usize) -> usize {
-        if offset < self.units {
-            (self.units, self.at) = (0, 0);
-        }
-        for ch in self.source[self.at..].chars() {
-            let next = self.units + ch.len_utf16();
-            if next > offset {
-                break;
-            }
-            self.units = next;
-            self.at += ch.len_utf8();
-        }
-        self.at
+        *offset = at;
     }
 }
 pub(crate) fn complete(
@@ -140,11 +127,14 @@ pub(crate) fn complete(
             .finish()
     })?;
     let mut options: Vec<Completion> = serde_json::from_str(&json).map_err(|e| e.to_string())?;
-    let mut offsets = Utf16Bytes::new(source);
+    to_bytes(
+        source,
+        options
+            .iter_mut()
+            .flat_map(|option| [&mut option.from, &mut option.to]),
+    );
     for option in &mut options {
-        option.from = offsets.byte(option.from);
-        option.to = offsets.byte(option.to);
-        option.cursor = Utf16Bytes::new(&option.insert).byte(option.cursor);
+        to_bytes(&option.insert, [&mut option.cursor]);
     }
     Ok(options)
 }
@@ -163,11 +153,13 @@ pub(crate) fn search(
         function.call((job_source, query, replacement, case, word, regex))
     })?;
     let mut result: SearchResult = serde_json::from_str(&json).map_err(|e| e.to_string())?;
-    let mut offsets = Utf16Bytes::new(source);
-    for m in &mut result.matches {
-        m.from = offsets.byte(m.from);
-        m.to = offsets.byte(m.to);
-    }
+    to_bytes(
+        source,
+        result
+            .matches
+            .iter_mut()
+            .flat_map(|m| [&mut m.from, &mut m.to]),
+    );
     Ok(result)
 }
 pub(crate) fn chunk_action(
@@ -211,7 +203,7 @@ fn transform(
     })?;
     let mut result: Option<Formatted> = serde_json::from_str(&json).map_err(|e| e.to_string())?;
     if let Some(result) = &mut result {
-        result.cursor = Utf16Bytes::new(&result.formatted).byte(result.cursor);
+        to_bytes(&result.formatted, [&mut result.cursor]);
     }
     Ok(result)
 }
@@ -370,28 +362,29 @@ pub(crate) fn analyze(
     })?;
     let mut analysis: Analysis = serde_json::from_str(&json).map_err(|e| e.to_string())?;
     // CodeMirror offsets are UTF-16, while native selection/IME uses UTF-8.
-    let mut offsets = Utf16Bytes::new(source);
-    for diagnostic in &mut analysis.diagnostics {
-        diagnostic.from = offsets.byte(diagnostic.from);
-        diagnostic.to = offsets.byte(diagnostic.to);
-    }
     for change in &mut analysis.changes {
-        change.from = offsets.byte(change.from);
-        change.to = offsets.byte(change.to);
-        let mut original = Utf16Bytes::new(&change.original);
-        for token in &mut change.tokens {
-            token.from = original.byte(token.from);
-            token.to = original.byte(token.to);
-        }
+        to_bytes(
+            &change.original,
+            change
+                .tokens
+                .iter_mut()
+                .flat_map(|t| [&mut t.from, &mut t.to]),
+        );
     }
-    for token in &mut analysis.tokens {
-        token.from = offsets.byte(token.from);
-        token.to = offsets.byte(token.to);
-    }
-    for fold in &mut analysis.folds {
-        fold.from = offsets.byte(fold.from);
-        fold.to = offsets.byte(fold.to);
-    }
+    let Analysis {
+        diagnostics,
+        changes,
+        tokens,
+        folds,
+    } = &mut analysis;
+    to_bytes(
+        source,
+        (diagnostics.iter_mut().map(|d| [&mut d.from, &mut d.to]))
+            .chain(changes.iter_mut().map(|c| [&mut c.from, &mut c.to]))
+            .chain(tokens.iter_mut().map(|t| [&mut t.from, &mut t.to]))
+            .chain(folds.iter_mut().map(|f| [&mut f.from, &mut f.to]))
+            .flatten(),
+    );
     Ok(analysis)
 }
 
@@ -706,6 +699,11 @@ mod edit_tests {
 mod offset_tests {
     use super::*;
 
+    thread_local! {
+        /// Characters `to_bytes` has stepped over on this thread.
+        pub(super) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     /// One byte offset per UTF-16 unit, the table the walk replaces.
     fn table(source: &str) -> Vec<usize> {
         let mut offsets = Vec::new();
@@ -720,29 +718,48 @@ mod offset_tests {
     fn offsets_map_like_the_full_table_in_any_order() {
         let source = "a🙂é\n中🙂🙂z";
         let table = table(source);
-        let units = table.len() + 3;
-        let mut walk = Utf16Bytes::new(source);
         let expected = |offset: usize| table[offset.min(table.len() - 1)];
-        for offset in (0..units).chain((0..units).rev()) {
-            assert_eq!(walk.byte(offset), expected(offset), "offset {offset}");
-        }
-        let mut walk = Utf16Bytes::new(source);
-        for offset in [5, 2, 9, 0, 7, 7, 3, units] {
-            assert_eq!(walk.byte(offset), expected(offset), "offset {offset}");
-        }
-        assert_eq!(Utf16Bytes::new("").byte(4), 0);
+        let units = table.len() + 3;
+        let mut offsets: Vec<usize> = (0..units)
+            .chain((0..units).rev())
+            .chain([5, 2, 9, 0, 7, 7, 3, units])
+            .collect();
+        let wanted: Vec<usize> = offsets.iter().map(|&o| expected(o)).collect();
+        to_bytes(source, offsets.iter_mut());
+        assert_eq!(offsets, wanted);
+        let mut past = 4;
+        to_bytes("", [&mut past]);
+        assert_eq!(past, 0);
     }
 
     #[test]
-    fn a_walk_over_sorted_offsets_goes_forward_once() {
-        let source = "x🙂".repeat(1000);
-        let mut walk = Utf16Bytes::new(&source);
-        let mut seen = 0;
-        for offset in (0..3000).step_by(7) {
-            walk.byte(offset);
-            assert!(walk.units >= seen, "a sorted walk never starts over");
-            seen = walk.units;
-        }
+    fn nested_folds_in_a_large_file_map_in_one_pass() {
+        // Each fold opens before the previous one closes, the order that sent
+        // a walk back to the start of the text for every fold.
+        let source = "{🙂\n".repeat(20_000) + &"}\n".repeat(20_000);
+        let table = table(&source);
+        let units = table.len() - 1;
+        let mut folds: Vec<Fold> = (0..20_000)
+            .map(|line| Fold {
+                from: line * 4 + 1,
+                to: units - line * 2 - 2,
+            })
+            .collect();
+        let wanted: Vec<(usize, usize)> =
+            folds.iter().map(|f| (table[f.from], table[f.to])).collect();
+        STEPS.set(0);
+        to_bytes(
+            &source,
+            folds.iter_mut().flat_map(|f| [&mut f.from, &mut f.to]),
+        );
+        assert!(
+            STEPS.get() <= source.chars().count(),
+            "one pass over the text"
+        );
+        let got: Vec<(usize, usize)> = folds.iter().map(|f| (f.from, f.to)).collect();
+        assert_eq!(got, wanted);
+        assert_eq!(&source[got[0].0..got[0].1], &source[1..source.len() - 2]);
+        assert_eq!(&source[got[19_999].0..got[19_999].1], "🙂\n");
     }
 
     #[test]
