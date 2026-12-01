@@ -6,7 +6,6 @@ use monocode_core::{
     provider::Kind,
     store::{Session, SessionPreviewData},
 };
-use std::path::Path;
 
 pub(super) fn render(
     summary: &Session,
@@ -17,17 +16,7 @@ pub(super) fn render(
     let name = cached_model_name(Kind::from_id(&summary.provider), model);
     let worktree = data.and_then(|data| data.worktree_cwd.as_deref());
     let cwd = worktree.unwrap_or(&summary.cwd);
-    let directory = std::env::var_os("HOME")
-        .and_then(|home| {
-            Path::new(cwd).strip_prefix(home).ok().map(|path| {
-                if path.as_os_str().is_empty() {
-                    "~".to_owned()
-                } else {
-                    format!("~/{}", path.display())
-                }
-            })
-        })
-        .unwrap_or_else(|| cwd.to_owned());
+    let directory = monocode_core::util::paths::tilde(cwd);
     div()
         .px_3()
         .py_2p5()

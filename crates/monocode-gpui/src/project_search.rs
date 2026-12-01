@@ -210,12 +210,7 @@ impl ProjectSearch {
                 let index = *by_path.entry(source.path.clone()).or_insert_with(|| {
                     let index = groups.len();
                     groups.push(Group {
-                        name: source
-                            .relative
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or(&source.relative)
-                            .to_owned(),
+                        name: monocode_core::util::paths::basename(&source.relative),
                         relative: source.relative.clone(),
                         matches: Vec::new(),
                     });
@@ -466,7 +461,7 @@ impl Render for ProjectSearch {
                     cx.propagate();
                 }
             }))
-            .on_action(cx.listener(|this, _: &crate::shell::DismissMenu, _, cx| {
+            .on_action(cx.listener(|this, _: &crate::ui::DismissMenu, _, cx| {
                 if !this.is_composing(cx) {
                     cx.emit(SearchEvent::Close);
                 }

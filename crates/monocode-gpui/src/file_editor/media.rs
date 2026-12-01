@@ -4,7 +4,7 @@
 use super::file_actions;
 use super::*;
 use crate::popover::{Anchor, Menu, MenuAction, MenuEvent, menu_popover};
-use crate::ui::AnchorSlot;
+use crate::ui::{AnchorSlot, Feedback};
 use gpui::{
     Bounds, ClipboardEntry, ClipboardItem, ExternalPaths, ImageSource, MouseButton, Point,
     RenderImage, ScrollHandle, ScrollWheelEvent, canvas, point, size,
@@ -134,6 +134,7 @@ pub(super) struct MediaPreview {
     format: String,
     modified: Option<std::time::SystemTime>,
     zoom: Option<f32>,
+    copied: Feedback<()>,
     bounds: AnchorSlot,
     scroll: ScrollHandle,
     pointer: Option<Point<gpui::Pixels>>,
@@ -151,7 +152,6 @@ enum Kind {
         decoded: Option<Arc<RenderImage>>,
         /// Bumped per image so a slow decode cannot replace a newer one.
         decode: u64,
-        copied: bool,
         menu: Option<(Point<gpui::Pixels>, Entity<Menu>, Subscription)>,
         /// The checkerboard behind the image, at the scale it was drawn for.
         checker: Option<(f32, Arc<RenderImage>)>,
@@ -203,6 +203,7 @@ impl MediaPreview {
             format,
             modified: None,
             zoom: None,
+            copied: Feedback::default(),
             bounds: Default::default(),
             scroll: Default::default(),
             pointer: None,
@@ -217,7 +218,6 @@ impl MediaPreview {
             image: file.image.clone(),
             decoded: None,
             decode: 0,
-            copied: false,
             menu: None,
             checker: None,
         };
@@ -426,23 +426,11 @@ impl MediaPreview {
                 vec![PathBuf::from(&self.path)].into(),
             ))],
         });
-        if let Kind::Image { copied, menu, .. } = &mut self.kind {
+        if let Kind::Image { menu, .. } = &mut self.kind {
             *menu = None;
-            *copied = true;
         }
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(1500))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if let Kind::Image { copied, .. } = &mut this.kind {
-                    *copied = false;
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+        self.copied
+            .flash((), Duration::from_millis(1500), |this| &mut this.copied, cx);
     }
     fn image_menu(&mut self, at: Point<gpui::Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let menu = cx.new(|cx| {
@@ -708,7 +696,7 @@ impl gpui::Render for MediaPreview {
                 .into_any_element(),
         };
         let (is_image, copied, menu) = match &self.kind {
-            Kind::Image { copied, menu, .. } => (true, *copied, menu.as_ref()),
+            Kind::Image { menu, .. } => (true, self.copied.is_shown(&()), menu.as_ref()),
             _ => (false, false, None),
         };
         let duration = match &self.kind {

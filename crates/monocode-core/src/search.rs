@@ -118,13 +118,6 @@ pub fn recency(updated: u64) -> i64 {
     (24. * (1. - (crate::time::now_ms().saturating_sub(updated).min(week) as f64 / week as f64)))
         .round() as i64
 }
-pub fn project_name(path: &str) -> String {
-    path.trim_end_matches(['/', '\\'])
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(path)
-        .to_owned()
-}
 /// Port of shared/lib/fuzzy.ts. Positions are native UTF-8 byte ranges.
 pub fn fuzzy(query: &str, text: &str) -> Option<(i64, Vec<Range<usize>>)> {
     let chars: Vec<_> = text
@@ -176,7 +169,7 @@ pub fn titles(rows: &[Session], query: &str) -> Vec<Hit> {
                 id: format!("conversation:{}", s.id),
                 target: Target::Conversation(s.id),
                 title: title.into(),
-                meta: project_name(&s.cwd),
+                meta: crate::util::paths::basename(&s.cwd),
                 provider: s.provider.clone(),
                 highlights,
                 score: score + recency(s.updated_at),
@@ -189,7 +182,7 @@ pub fn projects(paths: &[String], query: &str) -> Vec<Hit> {
     paths
         .iter()
         .filter_map(|path| {
-            let title = project_name(path);
+            let title = crate::util::paths::basename(path);
             let (score, highlights) = if let Some((s, h)) = fuzzy(query, &title) {
                 (s + 80, h)
             } else {

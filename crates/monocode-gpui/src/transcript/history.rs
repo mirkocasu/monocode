@@ -273,7 +273,8 @@ impl TranscriptView {
         map(&mut self.prepared_parsers, f);
         map(&mut self.entrances, f);
         map(&mut self.reactions, f);
-        map(&mut self.note_feedback, f);
+        map(&mut self.note_error, f);
+        self.note_saved.rekey(|turn| f(*turn));
         map(&mut self.phases, f);
         map(&mut self.phase_scrolls, f);
         map(&mut self.work_folds, f);
@@ -302,14 +303,14 @@ impl TranscriptView {
         pair(&mut self.history_search, f);
         self.history_jump = self.history_jump.and_then(f);
         pair(&mut self.search_match, f);
-        pair(&mut self.copied_response, f);
+        self.copied_response.rekey(|turn| f(*turn));
         pair(&mut self.hovered_action, f);
         pair(&mut self.target_action, f);
         pair(&mut self.prompt_rise, f);
-        self.copied = match self.copied {
-            Some(Copied::Prompt(at)) => f(at).map(Copied::Prompt),
-            fence => fence,
-        };
+        self.copied.rekey(|copied| match *copied {
+            Copied::Prompt(at) => f(at).map(Copied::Prompt),
+            Copied::Fence((at, part)) => Some(Copied::Fence((f(at)?, part))),
+        });
         self.phase_toggle = self.phase_toggle.and_then(f);
         self.anchor_turn = self.anchor_turn.and_then(row);
         self.introduced_prompt = self.introduced_prompt.and_then(f);
@@ -903,20 +904,31 @@ mod tests {
     }
 
     #[gpui::test]
-    fn renumbering_rows_moves_a_copied_message_but_not_a_copied_code_block(
+    fn renumbering_rows_moves_the_copied_message_and_code_block_with_their_rows(
         cx: &mut TestAppContext,
     ) {
         let view = cx.new(|_| TranscriptView::new());
-        view.update(cx, |view, _| {
-            view.copied = Some(Copied::Prompt(4));
+        view.update(cx, |view, cx| {
+            view.copied.flash(
+                Copied::Prompt(4),
+                PROMPT_COPIED,
+                |view| &mut view.copied,
+                cx,
+            );
             view.shift_rows(&|row| Some(row + 20));
-            assert!(view.copied == Some(Copied::Prompt(24)));
-            // A fence is known by its content, whatever rows come before it.
-            view.copied = Some(Copied::Fence(4));
+            assert!(view.copied.is_shown(&Copied::Prompt(24)));
+            assert!(!view.copied.is_shown(&Copied::Prompt(4)));
+            view.copied.flash(
+                Copied::Fence((24, 1)),
+                CODE_COPIED,
+                |view| &mut view.copied,
+                cx,
+            );
             view.shift_rows(&|row| Some(row + 20));
-            assert!(view.copied == Some(Copied::Fence(4)));
+            assert!(view.copied.is_shown(&Copied::Fence((44, 1))));
             view.shift_rows(&|row| row.checked_sub(1_000));
-            assert!(view.copied == Some(Copied::Fence(4)));
+            assert!(!view.copied.is_shown(&Copied::Fence((44, 1))));
+            assert!(!view.copied.is_shown(&Copied::Prompt(44)));
         });
     }
 

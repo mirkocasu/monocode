@@ -5,6 +5,20 @@ use crate::ui::icon;
 use gpui::{AnyElement, Context, Div, Role, div, prelude::*, px, rgb};
 use monocode_core::tool::{CommandStep, ToolAction, ToolCall, ToolState};
 
+/// A step's file path as a button: it lights up on hover and opens the file
+/// without toggling the step it sits in.
+fn file_link<E: StatefulInteractiveElement + Styled>(element: E, path: String) -> E {
+    element
+        .role(Role::Button)
+        .aria_label(format!("Open {path}"))
+        .cursor_pointer()
+        .hover(|style| style.text_color(rgb(crate::ui::LINK_HOVER)))
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            window.dispatch_action(Box::new(crate::file_editor::OpenPath(path.clone())), cx);
+        })
+}
+
 /// Shell plumbing that says nothing about what a chained command was for.
 fn is_noise(step: &CommandStep) -> bool {
     step.action == ToolAction::Run
@@ -256,7 +270,7 @@ impl TranscriptView {
             // React's activity rows are always bare: no status glyph, only
             // a failure stays marked. Monocode's own tools carry its logo.
             .when(visual && !tiled, |d| {
-                d.child(crate::activity::glyph("monocode", 14., None))
+                d.child(crate::ui::tool_glyph("monocode", 14., None))
             })
             .when(shown.action != ToolAction::Run, |d| {
                 d.child(
@@ -335,19 +349,7 @@ impl TranscriptView {
                                 },
                             )
                         })
-                        .when_some(target_path, |d, path| {
-                            d.role(Role::Button)
-                                .aria_label(format!("Open {path}"))
-                                .cursor_pointer()
-                                .hover(|style| style.text_color(rgb(0x7dd3fc)))
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    window.dispatch_action(
-                                        Box::new(crate::file_editor::OpenPath(path.clone())),
-                                        cx,
-                                    );
-                                })
-                        })
+                        .when_some(target_path, file_link)
                         .when(!is_search && !chain, |d| {
                             d.child(div().min_w_0().truncate().child(shown.target))
                         })
@@ -404,21 +406,7 @@ impl TranscriptView {
                                                 )
                                             })
                                             .child(div().min_w_0().truncate().child(label.clone()))
-                                            .when_some(path, |d, path| {
-                                                d.role(Role::Button)
-                                                    .aria_label(format!("Open {path}"))
-                                                    .cursor_pointer()
-                                                    .hover(|style| style.text_color(rgb(0x7dd3fc)))
-                                                    .on_click(move |_, window, cx| {
-                                                        cx.stop_propagation();
-                                                        window.dispatch_action(
-                                                            Box::new(crate::file_editor::OpenPath(
-                                                                path.clone(),
-                                                            )),
-                                                            cx,
-                                                        );
-                                                    })
-                                            })
+                                            .when_some(path, file_link)
                                     },
                                 ))
                                 .when(hidden > 0, |d| {
@@ -534,21 +522,7 @@ impl TranscriptView {
                                             .text_color(content(0.6))
                                             .child(command),
                                     )
-                                    .when_some(path, |d, path| {
-                                        d.role(Role::Button)
-                                            .aria_label(format!("Open {path}"))
-                                            .cursor_pointer()
-                                            .hover(|style| style.text_color(rgb(0x7dd3fc)))
-                                            .on_click(move |_, window, cx| {
-                                                cx.stop_propagation();
-                                                window.dispatch_action(
-                                                    Box::new(crate::file_editor::OpenPath(
-                                                        path.clone(),
-                                                    )),
-                                                    cx,
-                                                );
-                                            })
-                                    })
+                                    .when_some(path, file_link)
                             },
                         )),
                 )

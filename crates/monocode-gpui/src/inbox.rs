@@ -5,9 +5,8 @@ mod diff;
 mod document;
 mod ui;
 pub(crate) use avatar::image as avatar_image;
-pub(crate) use ui::relative_time;
 
-use crate::ui::AnchorSlot;
+use crate::ui::{AnchorSlot, Feedback};
 use crate::{
     diff_view::{DiffEvent, DiffView},
     input::{self, Input},
@@ -85,8 +84,8 @@ pub(crate) struct Inbox {
     summary_rows: std::cell::RefCell<ui::SummaryRows>,
     focus_comment: bool,
     selected: Option<String>,
-    /// The address last copied and the press that copied it, until the tick fades.
-    copied_link: Option<(String, u64)>,
+    /// The address whose copy button shows its tick.
+    copied_link: Feedback<String>,
     details: Option<Details>,
     thread: Option<Thread>,
     document: Option<Entity<document::InboxDocument>>,
@@ -218,19 +217,12 @@ impl Inbox {
             return;
         }
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
-        let press = self.copied_link.as_ref().map_or(0, |(_, press)| press + 1);
-        self.copied_link = Some((url, press));
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(2)).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.copied_link.as_ref().is_some_and(|(_, p)| *p == press) {
-                    this.copied_link = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.copied_link.flash(
+            url,
+            Duration::from_secs(2),
+            |this| &mut this.copied_link,
+            cx,
+        );
     }
     pub(crate) fn new(
         store: Database,
@@ -361,7 +353,7 @@ impl Inbox {
             summary_rows: Default::default(),
             focus_comment: false,
             selected: None,
-            copied_link: None,
+            copied_link: Feedback::single(),
             details: None,
             thread: None,
             document: None,

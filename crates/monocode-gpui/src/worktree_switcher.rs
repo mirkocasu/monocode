@@ -16,7 +16,7 @@ use monocode_core::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -76,7 +76,7 @@ fn rows(cwd: &str, state: Option<&Snapshot>, query: &str) -> Vec<Row> {
                 branch: t.branch.clone(),
                 all: false,
                 label: crate::git_cache::worktree_label(t),
-                detail: pretty_path(&t.path),
+                detail: monocode_core::util::paths::tilde(&t.path),
             }),
     );
     let needle = query.trim().to_lowercase();
@@ -86,14 +86,6 @@ fn rows(cwd: &str, state: Option<&Snapshot>, query: &str) -> Vec<Row> {
             .contains(&needle)
     });
     rows
-}
-fn pretty_path(path: &str) -> String {
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
-        && let Ok(rest) = Path::new(path).strip_prefix(home)
-    {
-        return format!("~/{}", rest.display());
-    }
-    path.into()
 }
 #[derive(Default)]
 struct Tabs {

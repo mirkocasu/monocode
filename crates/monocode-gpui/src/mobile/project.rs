@@ -54,20 +54,13 @@ pub(crate) fn worktrees(cwd: &Path) -> Result<Value, String> {
         .into_iter()
         .filter(|tree| !tree.main && !tree.missing)
         .map(|tree| {
-            let name = tree.branch.unwrap_or_else(|| project_name(&tree.path));
+            let name = tree
+                .branch
+                .unwrap_or_else(|| monocode_core::util::paths::basename(&tree.path));
             json!({ "path": tree.path, "name": name })
         })
         .collect();
     Ok(json!({ "worktrees": worktrees }))
-}
-
-fn project_name(path: &str) -> String {
-    path.trim_end_matches(['/', '\\'])
-        .rsplit(['/', '\\'])
-        .next()
-        .filter(|name| !name.is_empty())
-        .unwrap_or(path)
-        .to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -187,7 +180,7 @@ fn openable_hint(root: &Path, href: &str) -> String {
     if let Some(rest) = value.strip_prefix("file://") {
         value = rest.to_string();
     }
-    value = strip_location(&value).to_string();
+    value = crate::file_editor::split_location(&value).0.to_string();
     let base = root.to_string_lossy().replace('\\', "/");
     let base = base.trim_end_matches('/');
     if !base.is_empty()
@@ -199,27 +192,6 @@ fn openable_hint(root: &Path, href: &str) -> String {
         .trim_start_matches("./")
         .trim_start_matches('/')
         .to_string()
-}
-
-/// `path` without a trailing `:12`, `:12:3`, `#L12` or `#L12-L20`.
-fn strip_location(path: &str) -> &str {
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if let Some((head, tail)) = path.rsplit_once("#L") {
-        let tail = tail
-            .split_once("-L")
-            .map_or(tail, |(a, b)| if digits(b) { a } else { "x" });
-        if digits(tail) {
-            return head;
-        }
-    }
-    let mut out = path;
-    for _ in 0..2 {
-        match out.rsplit_once(':') {
-            Some((head, tail)) if digits(tail) && !head.is_empty() => out = head,
-            _ => break,
-        }
-    }
-    out
 }
 
 fn pick_openable(files: &[ProjectFile], hint: &str) -> Option<String> {
@@ -1063,9 +1035,10 @@ mod tests {
 
     #[test]
     fn locations_are_stripped_from_references() {
-        assert_eq!(strip_location("src/app.ts:12"), "src/app.ts");
-        assert_eq!(strip_location("src/app.ts:12:3"), "src/app.ts");
-        assert_eq!(strip_location("src/app.ts#L4-L9"), "src/app.ts");
-        assert_eq!(strip_location("src/app.ts"), "src/app.ts");
+        let strip = |path| crate::file_editor::split_location(path).0;
+        assert_eq!(strip("src/app.ts:12"), "src/app.ts");
+        assert_eq!(strip("src/app.ts:12:3"), "src/app.ts");
+        assert_eq!(strip("src/app.ts#L4-L9"), "src/app.ts");
+        assert_eq!(strip("src/app.ts"), "src/app.ts");
     }
 }

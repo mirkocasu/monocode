@@ -588,7 +588,7 @@ impl Shell {
                         session_id: r.session_id,
                         due_at: r.due_at,
                         title: summary.title.clone(),
-                        project: project_name(&summary.cwd),
+                        project: basename(&summary.cwd),
                         time_label: local_reminder_label(r.due_at),
                     })
             })

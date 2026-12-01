@@ -46,6 +46,19 @@ pub(crate) fn icon(path: &'static str, side: f32) -> Svg {
         .flex_shrink_0()
 }
 
+/// A work icon by name, in `ink` when given. `monocode` is the app's own logo,
+/// for its tools, and keeps its colours.
+pub(crate) fn tool_glyph(name: &'static str, side: f32, ink: Option<gpui::Hsla>) -> gpui::Div {
+    let frame = div().size(px(side)).flex_shrink_0();
+    if name == "monocode" {
+        return frame.child(img("monocode.png").size(px(side)));
+    }
+    let icon = icon(name, side);
+    frame.child(match ink {
+        Some(ink) => icon.text_color(ink),
+        None => icon,
+    })
+}
 pub(crate) fn provider_icon(provider: &str, side: f32) -> Div {
     let (path, monochrome, scale) = match provider {
         "claude" => ("claude.svg", false, 1.),

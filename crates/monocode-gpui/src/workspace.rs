@@ -1203,13 +1203,6 @@ impl VisitHistory {
         }
     }
 }
-pub(crate) fn project_name(path: &str) -> String {
-    std::path::Path::new(path)
-        .file_name()
-        .filter(|n| !n.is_empty())
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.into())
-}
 
 #[cfg(test)]
 mod tests {

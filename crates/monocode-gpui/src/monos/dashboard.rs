@@ -13,7 +13,7 @@ use crate::visuals::{
 use chrono::{DateTime, Datelike, Duration as Days, Local, NaiveDate};
 use gpui::{Bounds, Div, FontWeight, Hsla, canvas, point, size};
 use monocode_core::contributions::{self, Contribution, Kind};
-use monocode_core::time::{now_ms, relative};
+use monocode_core::time::{local_day, now_ms, relative};
 use monocode_core::transcript::{Role as RowRole, message_text, tool_call};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -221,10 +221,6 @@ pub(super) fn streak(days: &[Day]) -> usize {
         tail.next();
     }
     tail.take_while(|d| d.count() > 0).count()
-}
-
-pub(super) fn local_day(ms: u64) -> Option<NaiveDate> {
-    DateTime::from_timestamp_millis(ms as i64).map(|t| t.with_timezone(&Local).date_naive())
 }
 
 /// Dithered tone per level: a quarter of the cells up to every cell.

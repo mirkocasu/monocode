@@ -30,7 +30,7 @@ pub(crate) use visuals::placements;
 use crate::markdown_model::MarkdownParser;
 use crate::popover::{Anchor, Side, popover};
 use crate::syntax::{HighlightRequest, HighlightedDocument};
-use crate::ui::AnchorSlot;
+use crate::ui::{AnchorSlot, Feedback};
 use crate::ui::{icon, icon_button};
 use crate::{conversation::ResponseRequest, response_actions};
 use crate::{
@@ -113,15 +113,7 @@ fn work_title(model: Option<&str>, elapsed_ms: Option<u64>, live: bool) -> Strin
     let Some(ms) = elapsed_ms else {
         return if live { format!("{title}…") } else { title };
     };
-    let seconds = ms.saturating_add(500).saturating_div(1000).max(1);
-    let duration = if seconds < 60 {
-        format!("{seconds}s")
-    } else if seconds % 60 == 0 {
-        format!("{}m", seconds / 60)
-    } else {
-        format!("{}m {}s", seconds / 60, seconds % 60)
-    };
-    format!("{title} for {duration}")
+    format!("{title} for {}", monocode_core::time::elapsed(ms))
 }
 
 struct Message {
@@ -147,10 +139,10 @@ struct RenderedBlock {
     words: usize,
 }
 /// The copy button showing "Copied".
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Copied {
-    /// A code fence, by its content key.
-    Fence(u64),
+    /// A code fence, by its row.
+    Fence((usize, usize)),
     /// A sent message, by its source start.
     Prompt(usize),
 }
@@ -267,6 +259,11 @@ fn prompt_bubble_radius(height: Pixels, whole: bool) -> f32 {
 const PROMPT_DISCLOSURE_MIN: Pixels = px(72.);
 /// `.turn-actions-hover`'s 120ms opacity transition, in seconds.
 const HOVER_FADE: f32 = 0.12;
+/// How long a copy or save button keeps showing its confirmation.
+const RESPONSE_COPIED: std::time::Duration = std::time::Duration::from_secs(2);
+const PROMPT_COPIED: std::time::Duration = std::time::Duration::from_secs(2);
+const CODE_COPIED: std::time::Duration = std::time::Duration::from_millis(1500);
+const NOTE_SAVED: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// useBottomChatMotion's follow: the list keeps its real position at the end
 /// while the painted chat eases into it, so a sent message or a streamed reply
@@ -792,7 +789,7 @@ pub(crate) struct TranscriptView {
     history_generation: u64,
     highlight_order: VecDeque<(u64, usize)>,
     highlight_bytes: usize,
-    copied: Option<Copied>,
+    copied: Feedback<Copied>,
     /// Each settled reply's prose by turn, with the end of the rows it reads.
     response_prose: HashMap<usize, (usize, SharedString)>,
     #[cfg(test)]
@@ -800,9 +797,10 @@ pub(crate) struct TranscriptView {
     /// Full passes over the rows made by animation frames.
     #[cfg(test)]
     row_scans: usize,
-    copied_response: Option<(usize, Instant)>,
+    copied_response: Feedback<usize>,
     note_pending: HashSet<usize>,
-    note_feedback: HashMap<usize, Result<(), String>>,
+    note_saved: Feedback<usize>,
+    note_error: HashMap<usize, String>,
     action_anchors: HashMap<(usize, &'static str), AnchorSlot>,
     hovered_action: Option<(usize, &'static str)>,
     /// Each work phase's tile, its own view so a hover redraws only it.
@@ -845,7 +843,7 @@ pub(crate) struct TranscriptView {
     introduced_prompt: Option<usize>,
     show_jump: bool,
     commit_files: git_turns::CommitFiles,
-    copied_commit: Option<(String, Instant)>,
+    copied_commit: Feedback<String>,
     /// The conversation's git action pill holds the column's left end, so the
     /// jump button moves from the center to the right end.
     jump_beside_pill: bool,
@@ -1082,23 +1080,20 @@ impl TranscriptView {
         cx: &mut Context<Self>,
     ) {
         self.note_pending.remove(&turn);
-        let success = result.is_ok();
-        self.note_feedback.insert(turn, result);
-        if success && self.selection_turn() == Some(turn) {
-            self.selection.clear();
-        }
-        cx.notify();
-        if success {
-            cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(2))
-                    .await;
-                let _ = this.update(cx, |this, cx| {
-                    this.note_feedback.remove(&turn);
-                    cx.notify();
-                });
-            })
-            .detach();
+        match result {
+            Ok(()) => {
+                self.note_error.remove(&turn);
+                if self.selection_turn() == Some(turn) {
+                    self.selection.clear();
+                }
+                self.note_saved
+                    .flash(turn, NOTE_SAVED, |this| &mut this.note_saved, cx);
+            }
+            Err(error) => {
+                self.note_saved.clear(&turn);
+                self.note_error.insert(turn, error);
+                cx.notify();
+            }
         }
     }
     /// TurnDuration with `revealOnHover`: copy, save as note and activity in
@@ -1110,8 +1105,8 @@ impl TranscriptView {
         before_user: bool,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let copied = self.copied_response.is_some_and(|(id, _)| id == turn);
-        let saved = self.note_feedback.get(&turn).is_some_and(|r| r.is_ok());
+        let copied = self.copied_response.is_shown(&turn);
+        let saved = self.note_saved.is_shown(&turn);
         let pending = self.note_pending.contains(&turn);
         let opacity = match self.hovered_turn {
             Some((hovered, since)) if hovered == turn => {
@@ -1150,21 +1145,12 @@ impl TranscriptView {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
-                        let born = Instant::now();
-                        this.copied_response = Some((turn, born));
-                        cx.notify();
-                        cx.spawn(async move |this, cx| {
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_secs(2))
-                                .await;
-                            let _ = this.update(cx, |this, cx| {
-                                if this.copied_response == Some((turn, born)) {
-                                    this.copied_response = None;
-                                    cx.notify();
-                                }
-                            });
-                        })
-                        .detach();
+                        this.copied_response.flash(
+                            turn,
+                            RESPONSE_COPIED,
+                            |this| &mut this.copied_response,
+                            cx,
+                        );
                     })),
                 )
                 .child(
@@ -1184,7 +1170,8 @@ impl TranscriptView {
                     .when(pending, |d| d.opacity(0.4))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.note_pending.insert(turn) {
-                            this.note_feedback.remove(&turn);
+                            this.note_saved.clear(&turn);
+                            this.note_error.remove(&turn);
                             cx.emit(ResponseRequest::SaveNote {
                                 turn,
                                 text: output.to_string(),
@@ -1392,6 +1379,15 @@ impl TranscriptView {
                 .into_any_element(),
         )
     }
+    fn copy_prompt(&mut self, start: usize, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied.flash(
+            Copied::Prompt(start),
+            PROMPT_COPIED,
+            |this| &mut this.copied,
+            cx,
+        );
+    }
     /// The sent message's actions, under its bubble while it is hovered.
     fn prompt_actions(&mut self, start: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
         let end = (start + 1..self.source.len())
@@ -1401,7 +1397,7 @@ impl TranscriptView {
             .iter()
             .map(|r| r.text.as_str())
             .collect();
-        let copied = self.copied == Some(Copied::Prompt(start));
+        let copied = self.copied.is_shown(&Copied::Prompt(start));
         let sent_at = self.source[start].sent_at;
         let base = self.base;
         let stamp_anchor = self
@@ -1435,11 +1431,9 @@ impl TranscriptView {
                     if copied { "check" } else { "response-copy" },
                     false,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                    this.copied = Some(Copied::Prompt(start));
-                    cx.notify();
-                })),
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.copy_prompt(start, text.clone(), cx)),
+                ),
             )
             .when(
                 !self.mono
@@ -2245,8 +2239,8 @@ impl TranscriptView {
         if self.mono {
             return self.mono_actions(turn, output, before_user, cx);
         }
-        let copied = self.copied_response.is_some_and(|(id, _)| id == turn);
-        let saved = self.note_feedback.get(&turn).is_some_and(|r| r.is_ok());
+        let copied = self.copied_response.is_shown(&turn);
+        let saved = self.note_saved.is_shown(&turn);
         let pending = self.note_pending.contains(&turn);
         let info = self.turns.get(&turn).cloned().unwrap_or_default();
         let metrics = info.metrics.filter(|m| m.reported());
@@ -2284,21 +2278,12 @@ impl TranscriptView {
                 }))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
-                    let born = Instant::now();
-                    this.copied_response = Some((turn, born));
-                    cx.notify();
-                    cx.spawn(async move |this, cx| {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_secs(2))
-                            .await;
-                        let _ = this.update(cx, |this, cx| {
-                            if this.copied_response == Some((turn, born)) {
-                                this.copied_response = None;
-                                cx.notify();
-                            }
-                        });
-                    })
-                    .detach();
+                    this.copied_response.flash(
+                        turn,
+                        RESPONSE_COPIED,
+                        |this| &mut this.copied_response,
+                        cx,
+                    );
                 })),
             );
             let anchor = self
@@ -2327,7 +2312,8 @@ impl TranscriptView {
                 }))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.note_pending.insert(turn) {
-                        this.note_feedback.remove(&turn);
+                        this.note_saved.clear(&turn);
+                        this.note_error.remove(&turn);
                         cx.emit(ResponseRequest::SaveNote {
                             turn,
                             text: output.to_string(),
@@ -2429,7 +2415,7 @@ impl TranscriptView {
                         .child(monocode_core::time::local_clock(time)),
                 )
             });
-        if let Some(Err(error)) = self.note_feedback.get(&turn) {
+        if let Some(error) = self.note_error.get(&turn) {
             row = row.child(
                 div()
                     .id(("note-save-error", turn))
@@ -2580,15 +2566,16 @@ impl TranscriptView {
             history_generation: 0,
             highlight_order: VecDeque::new(),
             highlight_bytes: 0,
-            copied: None,
+            copied: Feedback::single(),
             response_prose: HashMap::new(),
             #[cfg(test)]
             prose_passes: 0,
             #[cfg(test)]
             row_scans: 0,
-            copied_response: None,
+            copied_response: Feedback::single(),
             note_pending: HashSet::new(),
-            note_feedback: HashMap::new(),
+            note_saved: Feedback::default(),
+            note_error: HashMap::new(),
             action_anchors: HashMap::new(),
             hovered_action: None,
             phase_tiles: HashMap::new(),
@@ -2625,7 +2612,7 @@ impl TranscriptView {
             introduced_prompt: None,
             show_jump: false,
             commit_files: HashMap::new(),
-            copied_commit: None,
+            copied_commit: Feedback::single(),
             jump_beside_pill: false,
             jump_anchor: Default::default(),
             scroll_bound: false,
@@ -4528,7 +4515,8 @@ impl TranscriptView {
         let last = lines.end == fence.lines.len();
         let key = fence.key;
         let code = fence.code.clone();
-        let copied = self.copied == Some(Copied::Fence(key));
+        let row_key = self.rows[ix].key;
+        let copied = self.copied.is_shown(&Copied::Fence(row_key));
         let file_link = fence.path.as_ref().map(|raw| {
             markdown::file_target(
                 raw,
@@ -4536,7 +4524,6 @@ impl TranscriptView {
                 Some(fence.start_line),
             )
         });
-        let row_key = self.rows[ix].key;
         let message = &self.messages[self.rows[ix].message];
         let (message_start, assistant) = (message.start, message.role == RowRole::Assistant);
         let selection = self
@@ -4599,7 +4586,7 @@ impl TranscriptView {
                                     let menu_path = path.clone();
                                     d.role(Role::Link)
                                         .cursor_pointer()
-                                        .hover(|s| s.text_color(rgb(0x7dd3fc)))
+                                        .hover(|s| s.text_color(rgb(crate::ui::LINK_HOVER)))
                                         .on_click(move |event, window, cx| {
                                             if event.click_count() == 1 {
                                                 window.dispatch_action(
@@ -4631,6 +4618,7 @@ impl TranscriptView {
                                 if copied { "Copied" } else { "Copy code" },
                                 if copied { "check" } else { "copy" },
                             )
+                            .debug_selector(move || format!("copy-code-{ix}"))
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
@@ -4639,20 +4627,12 @@ impl TranscriptView {
                                             .unwrap_or(&code)
                                             .to_owned(),
                                     ));
-                                    this.copied = Some(Copied::Fence(key));
-                                    cx.notify();
-                                    cx.spawn(async move |this, cx| {
-                                        cx.background_executor()
-                                            .timer(std::time::Duration::from_millis(1500))
-                                            .await;
-                                        let _ = this.update(cx, |this, cx| {
-                                            if this.copied == Some(Copied::Fence(key)) {
-                                                this.copied = None;
-                                                cx.notify();
-                                            }
-                                        });
-                                    })
-                                    .detach();
+                                    this.copied.flash(
+                                        Copied::Fence(row_key),
+                                        CODE_COPIED,
+                                        |this| &mut this.copied,
+                                        cx,
+                                    );
                                 },
                             )),
                         ),
@@ -7804,5 +7784,135 @@ mod scroll_tests {
             x(visual, "code-line-24") - second,
             x(visual, "code-line-0") - first
         );
+    }
+    #[gpui::test]
+    fn copying_one_of_two_identical_code_blocks_marks_only_that_block(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(800.), px(800.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| TranscriptView::new()),
+            )
+            .unwrap()
+        });
+        let block = "```rust\nlet same = 1;\n```";
+        window
+            .update(cx, |view, _, cx| {
+                view.patch(
+                    0,
+                    vec![
+                        row("user", "Show"),
+                        row("assistant", &format!("{block}\n\nand again\n\n{block}")),
+                    ],
+                    cx,
+                );
+                settle(view, cx);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        display_frames(visual);
+        let buttons: Vec<_> = (0..window.read_with(visual, |view, _| view.rows.len()).unwrap())
+            .filter_map(|ix| {
+                let selector: &'static str = Box::leak(format!("copy-code-{ix}").into_boxed_str());
+                Some((ix, visual.debug_bounds(selector)?))
+            })
+            .collect();
+        assert_eq!(buttons.len(), 2, "both blocks have a copy button");
+        visual.simulate_click(buttons[0].1.center(), gpui::Modifiers::none());
+        let shown = |visual: &mut gpui::VisualTestContext| {
+            window
+                .read_with(visual, |view, _| {
+                    view.rows
+                        .iter()
+                        .filter(|row| view.copied.is_shown(&Copied::Fence(row.key)))
+                        .count()
+                })
+                .unwrap()
+        };
+        assert_eq!(shown(visual), 1);
+        visual.executor().advance_clock(CODE_COPIED);
+        visual.run_until_parked();
+        assert_eq!(shown(visual), 0, "the confirmation ends by itself");
+    }
+
+    #[gpui::test]
+    fn a_copied_prompt_stops_saying_copied_after_a_moment(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |view, cx| view.copy_prompt(0, "Show".into(), cx));
+        view.read_with(cx, |view, _| {
+            assert!(view.copied.is_shown(&Copied::Prompt(0)))
+        });
+        cx.executor().advance_clock(PROMPT_COPIED);
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(!view.copied.is_shown(&Copied::Prompt(0)));
+        });
+    }
+
+    #[gpui::test]
+    fn copying_another_message_takes_the_copied_mark_from_the_first(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |view, cx| {
+            view.copied.flash(
+                Copied::Fence((1, 0)),
+                CODE_COPIED,
+                |view| &mut view.copied,
+                cx,
+            );
+            view.copy_prompt(0, "Show".into(), cx);
+            view.copy_prompt(4, "Again".into(), cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(!view.copied.is_shown(&Copied::Fence((1, 0))));
+            assert!(!view.copied.is_shown(&Copied::Prompt(0)));
+            assert!(view.copied.is_shown(&Copied::Prompt(4)));
+        });
+    }
+
+    #[gpui::test]
+    fn saving_a_note_again_keeps_the_second_saved_mark_for_its_full_time(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |view, cx| view.note_result(3, Ok(()), cx));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(1500));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| view.note_result(3, Ok(()), cx));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(1000));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(view.note_saved.is_shown(&3)));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(1100));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(!view.note_saved.is_shown(&3)));
+    }
+
+    #[gpui::test]
+    fn a_failed_note_stays_visible_until_the_next_save(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |view, cx| {
+            view.note_result(3, Err("disk full".into()), cx)
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(10));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.note_error.get(&3).map(String::as_str),
+                Some("disk full")
+            );
+            assert!(!view.note_saved.is_shown(&3));
+        });
+        view.update(cx, |view, cx| view.note_result(3, Ok(()), cx));
+        view.read_with(cx, |view, _| {
+            assert!(view.note_saved.is_shown(&3));
+            assert!(view.note_error.is_empty());
+        });
     }
 }

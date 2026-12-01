@@ -7,7 +7,7 @@ use crate::{
     popover::{Anchor, MenuAction, MenuItem, MenuStyle},
     terminal::Terminal,
     theme::*,
-    workspace::{DockSide, TerminalDock, project_name},
+    workspace::{DockSide, TerminalDock},
 };
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, EntityId, MouseButton, MouseDownEvent,
@@ -192,7 +192,7 @@ impl Shell {
                 (!process.is_empty()).then(|| Running {
                     ix,
                     process: process.to_owned(),
-                    label: project_name(&t.cwd),
+                    label: monocode_core::util::paths::basename(&t.cwd),
                 })
             })
             .collect()
@@ -1239,7 +1239,7 @@ mod tests {
                     t.title = "vite".into();
                 });
                 shell.close_other_terminals(0, window, cx);
-                project_name(&busy.read(cx).cwd)
+                monocode_core::util::paths::basename(&busy.read(cx).cwd)
             })
             .unwrap();
         assert_ne!(folder, "vite");

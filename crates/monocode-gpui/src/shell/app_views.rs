@@ -446,7 +446,7 @@ impl Shell {
         let store = self.store.clone();
         let settings = monocode_core::agent::Settings {
             model: choice.model,
-            effort: crate::conversation::preferred_effort(kind.id(), cx),
+            effort: crate::pickers::preferred_effort(kind.id(), cx),
             access: self
                 .workspace
                 .preferences
@@ -515,7 +515,7 @@ impl Shell {
         let kind = choice.kind;
         let settings = monocode_core::agent::Settings {
             model: choice.model,
-            effort: crate::conversation::preferred_effort(kind.id(), cx),
+            effort: crate::pickers::preferred_effort(kind.id(), cx),
             access: self
                 .workspace
                 .preferences

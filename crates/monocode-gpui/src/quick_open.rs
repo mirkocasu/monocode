@@ -253,7 +253,7 @@ impl Render for QuickOpen {
                 this.pick(this.active, cx);
                 cx.stop_propagation();
             }))
-            .on_action(cx.listener(|_, _: &crate::shell::DismissMenu, _, cx| {
+            .on_action(cx.listener(|_, _: &crate::ui::DismissMenu, _, cx| {
                 cx.emit(Picked::Dismiss);
                 cx.stop_propagation();
             }))

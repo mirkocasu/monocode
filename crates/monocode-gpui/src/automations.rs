@@ -236,9 +236,10 @@ impl Automations {
         cx.notify();
     }
     fn project_label(&self, path: &str) -> String {
-        self.appearances
-            .get(path)
-            .map_or_else(|| project_name(path), |appearance| appearance.label(path))
+        self.appearances.get(path).map_or_else(
+            || monocode_core::util::paths::basename(path),
+            |appearance| appearance.label(path),
+        )
     }
     fn project_mark(&self, path: &str, side: f32) -> AnyElement {
         crate::project_settings::project_icon(
@@ -950,12 +951,6 @@ impl Automations {
     }
 }
 
-fn project_name(path: &str) -> String {
-    std::path::Path::new(path)
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| path.into())
-}
 fn button(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,

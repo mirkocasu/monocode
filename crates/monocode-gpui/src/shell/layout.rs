@@ -493,7 +493,7 @@ impl Shell {
                         .absolute()
                         .top_0()
                         .right(px(
-                            super::client_controls_width(window) - self.window_controls
+                            crate::ui::client_controls_width(window) - self.window_controls
                         ))
                         .h(px(TITLE_BAR_HEIGHT))
                         .children(corner),

@@ -306,6 +306,41 @@ fn operator_children_are_visible_durable_and_do_not_navigate_by_default(cx: &mut
 }
 
 #[gpui::test]
+fn sessions_of_the_same_project_are_found_whatever_their_path_spelling(cx: &mut TestAppContext) {
+    let (window, _, caller) = setup(cx);
+    let right = launch(window, caller, "right", json!({"placement":"right"}), cx);
+    window
+        .update(cx, |shell, _, cx| {
+            shell.sessions[&right].update(cx, |view, _| view.summary.cwd.push('/'));
+        })
+        .unwrap();
+    let listed = call(window, caller, "list", "sessions.list", json!({}), cx).unwrap();
+    assert!(
+        listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|session| session["sessionId"] == json!(right)),
+        "{listed}"
+    );
+    let down = launch(
+        window,
+        caller,
+        "down",
+        json!({"placement":"down","besideSessionId":right}),
+        cx,
+    );
+    window
+        .update(cx, |shell, _, _| {
+            let layout = shell
+                .workspace
+                .layout(shell.workspace.tab_of(caller).unwrap());
+            assert!(layout.contains(right) && layout.contains(down));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
 fn operator_launches_can_build_nested_splits(cx: &mut TestAppContext) {
     let (window, _, caller) = setup(cx);
     let right = launch(window, caller, "right", json!({"placement":"right"}), cx);

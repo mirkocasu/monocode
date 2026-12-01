@@ -2,6 +2,7 @@
 //! Like a messaging app, a badge marks each new day; times stay on messages.
 use super::*;
 use chrono::{DateTime, Datelike, Local, NaiveDate};
+use monocode_core::time::local_day;
 use monocode_core::transcript::Role as RowRole;
 
 pub(super) fn full_stamp(at: u64) -> String {
@@ -10,11 +11,6 @@ pub(super) fn full_stamp(at: u64) -> String {
         .and_then(DateTime::from_timestamp_millis)
         .map(|date| date.with_timezone(&Local).format("%c").to_string())
         .unwrap_or_default()
-}
-
-fn local_day(at: u64) -> Option<NaiveDate> {
-    DateTime::from_timestamp_millis(i64::try_from(at).ok()?)
-        .map(|date| date.with_timezone(&Local).date_naive())
 }
 
 pub(crate) fn opens_stretch(at: Option<u64>, previous: Option<u64>) -> bool {

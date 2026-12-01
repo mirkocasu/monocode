@@ -1034,7 +1034,7 @@ impl Monos {
             // into an 8px inset, keeping the tab icons aligned with actions.
             .pl(px(8.))
             // The window's top-right corner: clear of client-drawn controls.
-            .pr(px(12. + crate::shell::corner_controls_width(window)))
+            .pr(px(12. + crate::ui::corner_controls_width(window)))
             .border_b_1()
             .border_color(content(0.07))
             .flex()
@@ -1144,7 +1144,7 @@ impl Monos {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| this.select_overview(tab, cx)))
             }))
-            .child(crate::shell::titlebar_drag_area().flex_1().min_w_0())
+            .child(crate::ui::titlebar_drag_area().flex_1().min_w_0())
             .when(self.overview_tab == OverviewTab::Habits, |d| {
                 d.child(
                     icon_button("mono-new-habit", "New habit", "plus")
@@ -1267,7 +1267,7 @@ impl Monos {
                     let title = state.map(|s| s.title.clone()).unwrap_or(launch.title.clone());
                     let cwd = state.map(|s| &s.cwd).unwrap_or(&launch.cwd);
                     let project = mono.projects.iter().find(|p| monocode_core::files::path_key(p) == monocode_core::files::path_key(cwd)).unwrap_or(cwd);
-                    let project = std::path::Path::new(project).file_name().map_or(project.clone(), |n| n.to_string_lossy().to_string());
+                    let project = monocode_core::util::paths::basename(project);
                     let branch = state.and_then(|s| s.branch.clone());
                     sub_agent_card(SubAgent {
                         id,

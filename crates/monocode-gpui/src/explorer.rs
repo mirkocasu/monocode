@@ -3,7 +3,7 @@
 //! dropped files and VS Code-style keyboard navigation. Directory reads and
 //! every file operation run off the UI thread.
 use crate::ui::icon;
-use crate::ui::{MOD, SHIFT, basename};
+use crate::ui::{MOD, SHIFT};
 use crate::{
     file_icons::file_type_icon,
     git_status::{GitChanged, ProjectGit, checkout},
@@ -20,6 +20,7 @@ use gpui::{
     Subscription, Window, actions, div, list, prelude::*, px, rgb,
 };
 use monocode_core::files::{self, DirEntry, NameIssueKind, Severity};
+use monocode_core::util::paths::basename;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
@@ -513,7 +514,7 @@ impl Explorer {
         let value = self.name_input.read(cx).text().to_string();
         let siblings = match self.naming.as_ref()? {
             NameMode::Create { parent, .. } => self.siblings(parent, None),
-            NameMode::Rename { path, .. } => self.siblings(&parent_of(path), Some(basename(path))),
+            NameMode::Rename { path, .. } => self.siblings(&parent_of(path), Some(&basename(path))),
         };
         files::validate_file_name(&value, &siblings)
     }
@@ -714,7 +715,7 @@ impl Explorer {
         }
         self.menu = None;
         let is_dir = self.is_dir_at(&path);
-        let name = basename(&path).to_owned();
+        let name = basename(&path);
         self.selected = Some(path.clone());
         self.begin_name(NameMode::Rename { path, is_dir }, name.clone(), window, cx);
         // Files select their stem, folders the whole name.
@@ -910,7 +911,7 @@ impl Explorer {
             return;
         }
         let is_dir = self.is_dir_at(&path);
-        let label = basename(&path).to_owned();
+        let label = basename(&path);
         let answer = window.prompt(
             PromptLevel::Warning,
             &if is_dir {

@@ -581,7 +581,7 @@ impl SearchView {
             id: format!("conversation:{}", s.id),
             target: Target::Conversation(s.id),
             title: monocode_core::session_title::display_title(&s.title, &s.provider).into(),
-            meta: search::project_name(&s.cwd),
+            meta: monocode_core::util::paths::basename(&s.cwd),
             provider: s.provider.clone(),
             highlights: vec![],
             score: 0,
@@ -609,7 +609,7 @@ impl SearchView {
         hits.extend(self.projects.iter().take(projects).map(|path| Hit {
             id: format!("project:{path}"),
             target: Target::Project(path.clone()),
-            title: search::project_name(path),
+            title: monocode_core::util::paths::basename(path),
             meta: path.clone(),
             provider: String::new(),
             highlights: vec![],
@@ -656,7 +656,7 @@ impl SearchView {
                 .text_color(content(if panel { 0.6 } else { 0.55 }))
                 .into_any_element(),
             Target::File { path, .. } => crate::file_icons::file_type_icon(
-                &search::project_name(path),
+                &monocode_core::util::paths::basename(path),
                 false,
                 false,
                 if panel { 15. } else { 16. },
@@ -802,7 +802,7 @@ impl SearchView {
             .map(|(ix, hit)| self.row(ix, hit, cx))
             .collect();
         let header = if self.original_header.is_some() {
-            crate::shell::titlebar_drag_area()
+            crate::ui::titlebar_drag_area()
         } else {
             div()
         };
@@ -832,7 +832,7 @@ impl SearchView {
                 this.pick(this.active, cx);
                 cx.stop_propagation();
             }))
-            .on_action(cx.listener(|this, _: &crate::shell::DismissMenu, _, cx| {
+            .on_action(cx.listener(|this, _: &crate::ui::DismissMenu, _, cx| {
                 if !this.input.read(cx).is_composing() {
                     cx.emit(Event::Close);
                 }
@@ -849,7 +849,7 @@ impl SearchView {
                     .pl(px(self.original_header.unwrap_or(12.)))
                     .pr(px(12.
                         + if self.original_header.is_some() {
-                            crate::shell::client_controls_width(window)
+                            crate::ui::client_controls_width(window)
                         } else {
                             0.
                         }))
@@ -1012,7 +1012,7 @@ impl SearchView {
                     cx.stop_propagation();
                 }
             }))
-            .on_action(cx.listener(|this, _: &crate::shell::DismissMenu, _, cx| {
+            .on_action(cx.listener(|this, _: &crate::ui::DismissMenu, _, cx| {
                 if !this.input.read(cx).is_composing() {
                     cx.emit(Event::Close);
                 }

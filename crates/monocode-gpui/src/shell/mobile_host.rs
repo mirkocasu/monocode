@@ -388,7 +388,7 @@ impl Shell {
         let model = choice
             .model
             .and_then(|model| monocode_core::store::native_model(&model, choice.kind.id()));
-        (choice.kind, model, crate::conversation::default_access(cx))
+        (choice.kind, model, crate::pickers::default_access(cx))
     }
 
     fn mobile_catalog_sessions(&self, paths: &[String], cx: &App) -> Vec<CatalogEntry> {
@@ -1541,7 +1541,7 @@ impl Shell {
             Ok(prepared) => prepared,
             Err(error) => return finish(self, request, Err(error)),
         };
-        let effort = crate::conversation::preferred_effort(kind.id(), cx);
+        let effort = crate::pickers::preferred_effort(kind.id(), cx);
         let mut chosen_settings = model_settings(&params);
         let stage = self.stage_mobile_attachments(&params, cx);
         let store = self.store.clone();
@@ -1883,7 +1883,7 @@ impl Shell {
                 .map(|cwd| {
                     let (kind, model, access) = self.mobile_defaults(&cwd, cx);
                     let mut settings = HashMap::new();
-                    if let Some(effort) = crate::conversation::preferred_effort(kind.id(), cx) {
+                    if let Some(effort) = crate::pickers::preferred_effort(kind.id(), cx) {
                         settings.insert("effort".into(), effort);
                     }
                     (cwd, kind, model, settings, access, None)

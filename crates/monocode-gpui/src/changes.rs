@@ -3,8 +3,8 @@
 //! and unstaged files as a list or a tree. Every Git call runs off-thread,
 //! one mutation at a time per checkout.
 use crate::ui::AnchorSlot;
+use crate::ui::MOD;
 use crate::ui::icon;
-use crate::ui::{MOD, basename};
 use crate::{
     file_icons::file_type_icon,
     git_status::{ProjectGit, checkout},
@@ -17,6 +17,7 @@ use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FontWeight, Hsla, PromptLevel, Role,
     SharedString, Subscription, Task, Window, div, prelude::*, px, rgb, uniform_list,
 };
+use monocode_core::util::paths::basename;
 use monocode_core::{
     agent::{AccessMode, Settings},
     provider::{self, Event, Kind, Request},
@@ -138,7 +139,7 @@ fn locale_key(s: &str) -> (String, String) {
 fn sort_dir(dir: &mut ChangeDir, files: &[ChangedFile]) -> Option<String> {
     dir.dirs.sort_by_key(|d| locale_key(&d.name));
     dir.files
-        .sort_by_key(|&ix| locale_key(basename(&files[ix].relative)));
+        .sort_by_key(|&ix| locale_key(&basename(&files[ix].relative)));
     let mut status: Option<String> = None;
     let mut mixed = false;
     let mut merge = |next: Option<String>| match (next, &status) {
@@ -1686,7 +1687,7 @@ impl Changes {
                     .selected
                     .as_ref()
                     .is_some_and(|(rel, k)| rel == &file.relative && *k == kind);
-                let name = basename(&file.relative).to_owned();
+                let name = basename(&file.relative);
                 let dir = if depth.is_some() {
                     ""
                 } else {

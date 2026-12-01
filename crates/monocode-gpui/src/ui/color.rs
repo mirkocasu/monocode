@@ -7,6 +7,8 @@ pub(crate) const DANGER: u32 = 0xf87171;
 pub(crate) const WARNING: u32 = 0xfbbf24;
 pub(crate) const SUCCESS: u32 = 0x34d399;
 pub(crate) const INFO: u32 = 0x00bcff;
+/// Tailwind sky-300, the hover colour of a file link.
+pub(crate) const LINK_HOVER: u32 = 0x7dd3fc;
 /// Tailwind teal-400, the check on a finished session.
 pub(crate) const DONE: u32 = 0x2dd4bf;
 /// The working spinner's slate, peach and pink, top row to bottom, which also

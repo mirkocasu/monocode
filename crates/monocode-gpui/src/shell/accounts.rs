@@ -79,7 +79,9 @@ impl Shell {
             return;
         };
         let current = view.read(cx);
-        if current.summary.provider != kind.id() || current.summary.cwd != project {
+        if current.summary.provider != kind.id()
+            || !super::app_commands::same_project(&current.summary.cwd, project)
+        {
             return;
         }
         // The footer can be used while a restored/evicted conversation is

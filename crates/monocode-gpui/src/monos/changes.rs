@@ -520,10 +520,7 @@ impl Monos {
             .map(|(ix, checkout)| {
                 MenuAction::new(
                     format!("checkout:{ix}"),
-                    Path::new(&checkout.root).file_name().map_or_else(
-                        || checkout.root.clone(),
-                        |n| n.to_string_lossy().into_owned(),
-                    ),
+                    monocode_core::util::paths::basename(&checkout.root),
                 )
                 .description(checkout.root.clone())
                 .checked(selected == Some(&checkout.root))

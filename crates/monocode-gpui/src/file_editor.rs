@@ -79,28 +79,30 @@ pub(crate) struct OpenPath(pub String);
 
 const RELEASE_HIDDEN: Duration = Duration::from_secs(60);
 
-/// File links may include a one-based line and column (`:12:4` or `#L12`).
-pub(crate) fn file_location(raw: &str, cwd: &str) -> (String, Option<(usize, usize)>) {
-    let mut path = raw.strip_prefix("file://").unwrap_or(raw).to_owned();
-    let mut location = None;
-    if let Some((file, line)) = path.rsplit_once("#L")
+/// A file link split from its one-based line and column (`:12:4` or `#L12`).
+pub(crate) fn split_location(link: &str) -> (&str, Option<(usize, usize)>) {
+    if let Some((file, line)) = link.rsplit_once("#L")
         && let Ok(line) = line.split('-').next().unwrap_or("").parse::<usize>()
     {
-        location = Some((line.max(1), 1));
-        path = file.into();
-    } else if let Some((prefix, number)) = path.rsplit_once(':')
+        return (file, Some((line.max(1), 1)));
+    }
+    if let Some((prefix, number)) = link.rsplit_once(':')
         && let Ok(last) = number.parse::<usize>()
     {
         if let Some((file, line)) = prefix.rsplit_once(':')
             && let Ok(line) = line.parse::<usize>()
         {
-            location = Some((line.max(1), last.max(1)));
-            path = file.into();
-        } else {
-            location = Some((last.max(1), 1));
-            path = prefix.into();
+            return (file, Some((line.max(1), last.max(1))));
         }
+        return (prefix, Some((last.max(1), 1)));
     }
+    (link, None)
+}
+
+/// File links may include a one-based line and column (`:12:4` or `#L12`).
+pub(crate) fn file_location(raw: &str, cwd: &str) -> (String, Option<(usize, usize)>) {
+    let (file, location) = split_location(raw.strip_prefix("file://").unwrap_or(raw));
+    let mut path = file.to_owned();
     if raw.starts_with("file://") {
         let bytes = path.as_bytes();
         let mut decoded = Vec::new();

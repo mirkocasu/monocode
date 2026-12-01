@@ -47,11 +47,10 @@ mod terminal_panes;
 use crate::tab_tile::{provider_glyph, title_tab_plate};
 use crate::ui::AnchorSlot;
 use crate::ui::MOD;
+use crate::ui::{DismissMenu, client_controls_width, corner_controls_width, titlebar_drag_area};
 use crate::ui::{icon, icon_button, icon_button_enabled, provider_icon};
 use terminal_panes::terminal_drag_ghost;
 mod title_tabs;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-mod window_chrome;
 mod worktrees;
 
 use crate::{
@@ -73,15 +72,15 @@ use crate::{
     terminal::{Terminal, TerminalEvent},
     theme::*,
     usage_footer::UsageFooter,
-    workspace::{DockSide, TitleTab, VisitHistory, Workspace, project_name},
+    workspace::{DockSide, TitleTab, VisitHistory, Workspace},
 };
 use gpui::{
     AnyElement, App, Bounds, BoxShadow, ClipboardItem, Context, CursorStyle, DispatchPhase, Entity,
     FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PathPromptOptions, Pixels, Point, Role, ScrollHandle, SharedString,
-    StyleRefinement, Subscription, Window, WindowControlArea, actions, canvas, div, prelude::*, px,
-    rgb, rgba,
+    StyleRefinement, Subscription, Window, actions, canvas, div, prelude::*, px, rgb, rgba,
 };
+use monocode_core::util::paths::basename;
 use monocode_core::{provider::Kind, store::Session};
 use session_groups::local_reminder_label;
 use std::{
@@ -103,7 +102,6 @@ actions!(
         ArchiveSession,
         VisitBack,
         VisitForward,
-        DismissMenu,
         NextTab,
         PreviousTab,
         ToggleSidebar,
@@ -280,74 +278,6 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", FocusNext, context),
         KeyBinding::new("shift-tab", FocusPrevious, context),
     ]);
-}
-
-/// Windows has no caption of its own (`appears_transparent`), so the app
-/// draws the window controls. Test windows keep the captionless geometry
-/// that Linux tests get from server decorations.
-#[cfg(target_os = "windows")]
-const WINDOWS_CONTROLS: bool = cfg!(not(test));
-
-pub(crate) fn client_controls_width(window: &Window) -> f32 {
-    #[cfg(target_os = "linux")]
-    if !window.is_fullscreen()
-        && matches!(
-            window.window_decorations(),
-            gpui::Decorations::Client { .. }
-        )
-    {
-        return window_chrome::CONTROLS_WIDTH;
-    }
-    #[cfg(target_os = "windows")]
-    if WINDOWS_CONTROLS && !window.is_fullscreen() {
-        return window_chrome::CONTROLS_WIDTH;
-    }
-    let _ = window;
-    0.
-}
-
-/// Client-drawn window controls that hold the corner's right end, inside the
-/// bar: Windows only. Client-decorated Linux shifts the whole bar left of its
-/// controls instead (`titlebar_controls_space`).
-pub(crate) fn corner_controls_width(window: &Window) -> f32 {
-    if cfg!(target_os = "windows") {
-        client_controls_width(window)
-    } else {
-        0.
-    }
-}
-
-/// macOS must receive button clicks as app content. Only blank titlebar
-/// regions initiate native dragging or the system double-click action.
-/// Client-decorated Linux windows also need explicit native drag requests.
-/// Windows hit-tests the drag area as the caption, which drags, snaps and
-/// maximizes on double-click natively.
-pub(crate) fn titlebar_drag_area() -> gpui::Div {
-    let bounds = AnchorSlot::default();
-    div()
-        .relative()
-        .h_full()
-        .child(bounds.probe())
-        .window_control_area(WindowControlArea::Drag)
-        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-            if (cfg!(target_os = "macos")
-                || (cfg!(target_os = "linux")
-                    && matches!(
-                        window.window_decorations(),
-                        gpui::Decorations::Client { .. }
-                    )))
-                && bounds.get().is_some_and(|b| b.contains(&event.position))
-            {
-                // Check the measured spacer as well as GPUI's cached hit test:
-                // native gestures must never start over a neighboring control.
-                cx.stop_propagation();
-                if event.click_count == 2 {
-                    window.titlebar_double_click();
-                } else if event.click_count == 1 {
-                    window.start_window_move();
-                }
-            }
-        })
 }
 
 /// tabKeys.ts's `adjacentItemId`: the next or previous item, wrapping; from
@@ -3016,7 +2946,7 @@ impl Shell {
         };
         let (process, label) = {
             let t = terminal.read(cx);
-            (t.foreground.clone(), project_name(&t.cwd))
+            (t.foreground.clone(), basename(&t.cwd))
         };
         // The panel's last terminal stays: closing it hides the panel, and
         // stops whatever it was running.
@@ -5569,7 +5499,7 @@ impl Shell {
                         .into(),
                 ]);
                 (
-                    format!("Project actions for {}", project_name(path)).into(),
+                    format!("Project actions for {}", basename(path)).into(),
                     items,
                     260.,
                     MenuStyle::Group,
@@ -5949,11 +5879,7 @@ impl Shell {
                         .then(|| git.index.as_ref().and_then(|index| index.branch.clone()))
                         .flatten()
                 });
-            let directory = std::path::Path::new(cwd)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(cwd);
-            let workspace_label = branch.clone().unwrap_or_else(|| directory.to_owned());
+            let workspace_label = branch.clone().unwrap_or_else(|| basename(cwd));
             (model, branch, workspace_label)
         };
         let pinned = session.summary.pinned;
@@ -9014,16 +8940,16 @@ impl Shell {
                 // `resize_handles` stays empty on Windows: GPUI reports server
                 // decorations and the native frame does the resizing.
                 #[cfg(target_os = "windows")]
-                let caption = WINDOWS_CONTROLS;
+                let caption = crate::ui::WINDOWS_CONTROLS;
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
                 let root = root
                     .when(caption && !self.fullscreen, |root| {
-                        root.child(window_chrome::controls(
+                        root.child(crate::ui::window_chrome::controls(
                             window,
                             cx.listener(|this, _, window, cx| this.request_quit(window, cx)),
                         ))
                     })
-                    .children(window_chrome::resize_handles(window));
+                    .children(crate::ui::window_chrome::resize_handles(window));
                 root
             })
     }
@@ -12961,10 +12887,7 @@ mod tests {
             bind_keys(cx);
             cx.set_reduce_motion(true);
             cx.set_global(crate::settings::Preferences::default());
-            crate::conversation::remember_access(
-                monocode_core::agent::AccessMode::from_id("auto"),
-                cx,
-            );
+            crate::pickers::remember_access(monocode_core::agent::AccessMode::from_id("auto"), cx);
         });
         window
             .update(cx, |shell, w, cx| {

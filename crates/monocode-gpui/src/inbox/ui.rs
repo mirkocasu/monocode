@@ -85,46 +85,11 @@ fn icon_action_with(
 fn action_icon(name: &'static str, ink: Hsla) -> gpui::Svg {
     icon(name, 14.).text_color(ink)
 }
-pub(crate) fn relative_time(iso: &str) -> String {
-    if model::timestamp_ms(iso) == 0 {
-        return String::new();
-    }
-    let mut value =
-        (((model::timestamp_ms(iso) - chrono::Utc::now().timestamp_millis()) as f64 / 1000.) + 0.5)
-            .floor();
-    let mut unit = "second";
-    for (step, name) in [
-        (60., "second"),
-        (60., "minute"),
-        (24., "hour"),
-        (7., "day"),
-        (4.34524, "week"),
-        (12., "month"),
-        (f64::INFINITY, "year"),
-    ] {
-        unit = name;
-        if value.abs() < step {
-            break;
-        }
-        value = ((value / step) + 0.5).floor();
-    }
-    let amount = value as i64;
-    match (unit, amount) {
-        ("second", 0) => "now".into(),
-        ("day", -1) => "yesterday".into(),
-        ("day", 1) => "tomorrow".into(),
-        ("week" | "month" | "year", -1) => format!("last {unit}"),
-        ("week" | "month" | "year", 1) => format!("next {unit}"),
-        _ => {
-            let count = amount.unsigned_abs();
-            let label = format!("{count} {unit}{}", if count == 1 { "" } else { "s" });
-            if amount > 0 {
-                format!("in {label}")
-            } else {
-                format!("{label} ago")
-            }
-        }
-    }
+fn relative_time(iso: &str) -> String {
+    monocode_core::time::relative_phrase(
+        model::timestamp_ms(iso),
+        chrono::Utc::now().timestamp_millis(),
+    )
 }
 fn review_label(state: &str) -> String {
     match state.trim().to_uppercase().as_str() {
@@ -302,12 +267,6 @@ fn toggle(list: &mut Vec<String>, key: String) {
         list.push(key);
     }
 }
-fn project_name(path: &std::path::Path) -> String {
-    path.file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned()
-}
 
 fn label_badge(label: &model::Label, compact: bool) -> Div {
     let color = crate::theme::parse_hex(&label.color);
@@ -338,7 +297,7 @@ enum CommentStyle {
 impl Inbox {
     fn project_label(&self, path: &str) -> String {
         self.appearances.get(path).map_or_else(
-            || project_name(std::path::Path::new(path)),
+            || monocode_core::util::paths::basename(path),
             |appearance| appearance.label(path),
         )
     }
@@ -1068,11 +1027,7 @@ impl Inbox {
     /// Copy link, which turns into a green tick reading "Copied link" for a
     /// moment once the address is on the clipboard.
     fn copy_link_button(&self, item: &Item, cx: &mut Context<Self>) -> AnyElement {
-        let copied = self
-            .copied_link
-            .as_ref()
-            .filter(|(url, _)| *url == item.url)
-            .map(|(_, press)| *press);
+        let copied = self.copied_link.press(&item.url);
         let url = item.url.clone();
         let on_click = cx.listener(move |this, _, _, cx| this.copy_link(url.clone(), cx));
         let button = match copied {

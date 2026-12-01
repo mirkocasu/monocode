@@ -31,7 +31,8 @@ use crate::{
     git_picker::{GitPicker, Mode as GitMode, Picked as GitPicked},
     input,
     pickers::{
-        ModelList, ModelPicked, cached_model_name, model_display_name, model_name, remember_model,
+        ModelList, ModelPicked, cached_model_name, default_access, effort_name, model_display_name,
+        model_name, preferred_effort, remember_access, remember_model,
     },
     popover::{
         Align, Anchor, Flyout, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, Side,
@@ -447,17 +448,7 @@ impl Conversation {
             .map(|entry| model_display_name(kind, &entry.id, &entry.name))
             .unwrap_or_else(|| model_name(kind, model));
         let cwd = self.execution_cwd();
-        let directory = std::env::var_os("HOME")
-            .and_then(|home| {
-                Path::new(cwd).strip_prefix(home).ok().map(|path| {
-                    if path.as_os_str().is_empty() {
-                        "~".to_owned()
-                    } else {
-                        format!("~/{}", path.display())
-                    }
-                })
-            })
-            .unwrap_or_else(|| cwd.to_owned());
+        let directory = monocode_core::util::paths::tilde(cwd);
         let linked =
             self.settings.worktree_cwd.is_some() || self.git.as_ref().is_some_and(|git| git.linked);
         let detail = |label: &'static str, value: String| {
@@ -3405,48 +3396,12 @@ fn perf_prompt(cx: &mut Context<Conversation>) {
     .detach();
 }
 
-/// The access mode the last composer pick left as the default for new chats.
-pub(crate) fn default_access(cx: &gpui::App) -> AccessMode {
-    cx.try_global::<crate::settings::Preferences>()
-        .and_then(|prefs| prefs.default_access.as_deref())
-        .map(AccessMode::from_id)
-        .unwrap_or_default()
-}
-pub(crate) fn remember_access(mode: AccessMode, cx: &mut gpui::App) {
-    if cx.has_global::<crate::settings::Preferences>() {
-        cx.update_global::<crate::settings::Preferences, _>(|prefs, _| {
-            prefs.default_access = Some(mode.id().into());
-        });
-    }
-}
 fn is_effort_key(key: &str) -> bool {
     matches!(
         key,
         "effort" | "reasoning" | "reasoningEffort" | "reasoning_effort"
     )
 }
-pub(crate) fn preferred_effort(provider: &str, cx: &gpui::App) -> Option<String> {
-    cx.try_global::<crate::settings::Preferences>()
-        .and_then(|prefs| prefs.provider_efforts.get(provider).cloned())
-}
-pub(crate) fn effort_name(value: &str) -> String {
-    match value {
-        "default" => "Default",
-        "none" => "None",
-        "minimal" => "Minimal",
-        "low" => "Low",
-        "medium" => "Medium",
-        "high" => "High",
-        "xhigh" => "Extra High",
-        "max" => "Max",
-        "ultra" => "Ultra",
-        "ultracode" => "Ultracode",
-        "ultrathink" => "Ultrathink",
-        other => other,
-    }
-    .into()
-}
-
 fn model_control_toggle(control: &catalog::ModelControl) -> bool {
     control.choices.len() == 2
         && control.choices.iter().any(|(value, _)| value == "true")
@@ -3793,20 +3748,18 @@ impl Render for Conversation {
         self.retire_empty_canvases(true, true, window, cx);
         self.attachment_drop_target("session-chat", cx)
             .relative()
-            .capture_action(
-                cx.listener(|this, _: &crate::shell::DismissMenu, window, cx| {
-                    if this.close_remote_plan(cx) {
-                        cx.stop_propagation();
-                        return;
-                    }
-                    // BtwSheet: Esc anywhere in this pane folds an open sheet away.
-                    if let Some(btw) = this.btw.clone()
-                        && btw.update(cx, |btw, cx| btw.dismiss(window, cx))
-                    {
-                        cx.stop_propagation();
-                    }
-                }),
-            )
+            .capture_action(cx.listener(|this, _: &crate::ui::DismissMenu, window, cx| {
+                if this.close_remote_plan(cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                // BtwSheet: Esc anywhere in this pane folds an open sheet away.
+                if let Some(btw) = this.btw.clone()
+                    && btw.update(cx, |btw, cx| btw.dismiss(window, cx))
+                {
+                    cx.stop_propagation();
+                }
+            }))
             .flex()
             .flex_col()
             .size_full()
