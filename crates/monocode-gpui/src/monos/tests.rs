@@ -933,6 +933,45 @@ fn an_idle_tick_writes_no_habits_and_draws_no_frame(cx: &mut TestAppContext) {
     assert_eq!(*frames.lock().unwrap(), 0);
 }
 
+#[gpui::test]
+fn only_the_first_pass_records_runs_a_restart_interrupted(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let now = monocode_core::time::now_ms();
+    let claimed = |id: &str| {
+        let mut habit = Habit::new(
+            "Claimed".into(),
+            "Elsewhere".into(),
+            habits::Schedule::default(),
+            now,
+        )
+        .unwrap();
+        habit.id = id.into();
+        habit.running_since = Some(now - 60_000);
+        habit
+    };
+    habits::update(&s.root, &s.id, |all| {
+        all.push(claimed("left-over"));
+        Ok(())
+    })
+    .unwrap();
+    s.manager.update(cx, |m, cx| m.tick(cx));
+    cx.run_until_parked();
+    let saved = habits::load(&s.root, &s.id).unwrap();
+    assert_eq!(saved[0].running_since, None);
+    assert_eq!(saved[0].last_outcome, Some(habits::Outcome::Interrupted));
+    // The desktop app sharing habits.json claims a habit while this app runs.
+    habits::update(&s.root, &s.id, |all| {
+        all.push(claimed("desktop-run"));
+        Ok(())
+    })
+    .unwrap();
+    s.manager.update(cx, |m, cx| m.tick(cx));
+    cx.run_until_parked();
+    let saved = habits::load(&s.root, &s.id).unwrap();
+    assert_eq!(saved[1].running_since, Some(now - 60_000));
+    assert!(saved[1].runs.is_empty());
+}
+
 fn call(
     s: &Setup,
     request: &str,

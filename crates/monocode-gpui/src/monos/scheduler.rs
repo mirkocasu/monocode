@@ -21,14 +21,15 @@ struct Pass {
     changed: bool,
     claimed: Option<Habit>,
 }
-/// Records the runs a restart interrupted, moves habits missed beyond the
-/// grace period to their next slot, and claims the first due habit.
-fn schedule_pass(all: &mut [Habit], now: u64) -> Result<Pass, String> {
+/// Records the runs a restart interrupted (on the first pass after launch,
+/// when `recover` is set), moves habits missed beyond the grace period to
+/// their next slot, and claims the first due habit.
+fn schedule_pass(all: &mut [Habit], now: u64, recover: bool) -> Result<Pass, String> {
     let mut changed = false;
     for h in all.iter_mut() {
         // A process restart cannot resume an old provider turn.
         // Record the interruption instead of leaving it claimed forever.
-        if let Some(start) = h.running_since {
+        if let Some(start) = h.running_since.filter(|_| recover) {
             h.finish(Run {
                 at: start,
                 duration_ms: now.saturating_sub(start),
@@ -61,11 +62,20 @@ fn schedule_pass(all: &mut [Habit], now: u64) -> Result<Pass, String> {
 }
 /// Claims `id`'s first due habit, writing habits.json only when the pass
 /// changes it.
-fn claim_habit(root: &std::path::Path, id: &str, now: u64) -> Result<Option<Habit>, String> {
-    if !schedule_pass(&mut habits::load(root, id)?, now)?.changed {
+fn claim_habit(
+    root: &std::path::Path,
+    id: &str,
+    now: u64,
+    recover: bool,
+) -> Result<Option<Habit>, String> {
+    if !schedule_pass(&mut habits::load(root, id)?, now, recover)?.changed {
         return Ok(None);
     }
-    habits::update(root, id, |all| Ok(schedule_pass(all, now)?.claimed))
+    habits::update(
+        root,
+        id,
+        |all| Ok(schedule_pass(all, now, recover)?.claimed),
+    )
 }
 /// How a habit or heartbeat run reaches outside the app. Tests swap these so
 /// a run neither probes a provider's model catalog nor starts a provider turn.
@@ -375,7 +385,10 @@ impl Monos {
     pub(super) fn habit_running_since(&self, habit: &Habit) -> Option<u64> {
         self.running
             .values()
-            .find(|r| r.habit == habit.id && self.active.as_deref() == Some(r.mono.as_str()))
+            .find(|r| {
+                r.habit.as_ref() == Some(&habit.id)
+                    && self.active.as_deref() == Some(r.mono.as_str())
+            })
             .map(|r| r.launched)
             .or(habit.running_since)
     }
@@ -1529,9 +1542,10 @@ impl Monos {
         let ids: Vec<_> = self.roster.monos.iter().map(|m| m.id.clone()).collect();
         let beats = self.heartbeat_candidates(cx);
         let store = self.store.clone();
+        let recover = !self.habits_recovered;
         let work = cx.background_executor().spawn(async move {
             for id in ids {
-                let claimed = claim_habit(&root, &id, now)?;
+                let claimed = claim_habit(&root, &id, now, recover)?;
                 if let Some(h) = claimed {
                     return Ok::<_, String>(Some((id, Claimed::Habit(Box::new(h)))));
                 }
@@ -1547,6 +1561,9 @@ impl Monos {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.scheduling = false;
+                // A claim returns before the later Monos were recovered.
+                this.habits_recovered |=
+                    recover && matches!(result, Ok(None | Some((_, Claimed::Heartbeat(_)))));
                 match result {
                     Ok(Some((id, Claimed::Habit(habit)))) => this.start_habit(&id, *habit, cx),
                     Ok(Some((id, Claimed::Heartbeat(text)))) => this.start_heartbeat(&id, text, cx),
@@ -1565,29 +1582,23 @@ impl Monos {
             "[Scheduled habit: {}]\n{}\n\nDo this scheduled work independently. Return a concise report; if nothing requires attention, reply exactly NOTHING_TO_REPORT. Any session you start belongs to this habit. Do not change the habit unless asked.",
             habit.name, habit.instructions
         );
-        self.start_run(id, habit.id, habit.name, text, false, cx);
+        self.start_run(id, Some(habit.id), habit.name, text, cx);
     }
     pub(super) fn start_heartbeat(&mut self, id: &str, text: String, cx: &mut Context<Self>) {
-        self.start_run(
-            id,
-            heartbeat::RUN_ID.into(),
-            "Heartbeat".into(),
-            text,
-            true,
-            cx,
-        );
+        self.start_run(id, None, "Heartbeat".into(), text, cx);
     }
     /// Habits and heartbeats run alike: a hidden side session that reports
-    /// back into the Mono's chat only when it has something to say.
+    /// back into the Mono's chat only when it has something to say. A run
+    /// with no habit is a heartbeat.
     fn start_run(
         &mut self,
         id: &str,
-        run_id: String,
+        habit: Option<String>,
         name: String,
         text: String,
-        triage: bool,
         cx: &mut Context<Self>,
     ) {
+        let triage = habit.is_none();
         let Some(mono) = self.roster.get(id).cloned() else {
             return;
         };
@@ -1607,7 +1618,7 @@ impl Monos {
         let hooks = self.run_hooks;
         let store = self.store.clone();
         let target = id.to_string();
-        let habit_id = (!triage).then(|| run_id.clone());
+        let habit_id = habit.clone();
         let work = cx.background_executor().spawn(async move {
             let db = locked(&store)?;
             let (provider, mut inherited) = match (live, mono.session_id) {
@@ -1681,7 +1692,7 @@ impl Monos {
                             session,
                             RunningHabit {
                                 mono: target.clone(),
-                                habit: run_id,
+                                habit,
                                 view: view.clone(),
                                 started: now_ms(),
                                 launched: now_ms(),
@@ -1799,8 +1810,10 @@ impl Monos {
             report: stored,
             error,
         };
-        let beat = habit == heartbeat::RUN_ID;
-        if beat {
+        let beat = habit.is_none();
+        if let Some(habit) = habit {
+            self.finish_habit(id, habit, move |h| h.finish(result.clone()), cx);
+        } else {
             let remembered = report.clone();
             let quiet = ok && report.is_none();
             self.file_work(
@@ -1820,8 +1833,6 @@ impl Monos {
             if ok && report.is_none() && run.cards.is_empty() {
                 self.discard_quiet_heartbeat(&run.mono, session, cx);
             }
-        } else {
-            self.finish_habit(id, habit, move |h| h.finish(result.clone()), cx);
         }
         if let Some(report) = report {
             if let Some(m) = self.roster.get_mut(&run.mono) {

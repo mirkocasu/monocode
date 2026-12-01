@@ -14,8 +14,6 @@ use std::path::Path;
 
 pub const DEFAULT_MINUTES: u32 = 30;
 pub const INTERVALS: [u32; 4] = [15, 30, 60, 120];
-/// Running habits use the same runner; this id never names a stored habit.
-pub const RUN_ID: &str = "heartbeat";
 /// A session is worth raising once it has been left alone this long.
 pub const IDLE_MS: u64 = 60 * 60 * 1000;
 /// Older sessions, notes and inbox items are history, not follow-ups.
