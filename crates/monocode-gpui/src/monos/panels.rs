@@ -218,6 +218,7 @@ pub(super) fn outlined<E: Styled + InteractiveElement>(element: E) -> E {
         .bg(content(0.025))
         .hover(|s| s.bg(content(0.05)).border_color(content(0.14)))
 }
+#[derive(Clone, Copy)]
 enum AgentState {
     Working,
     NeedsInput,
@@ -231,6 +232,38 @@ struct SubAgent<'a> {
     /// The live session's model label, when it is loaded.
     model: Option<SharedString>,
     model_id: Option<&'a str>,
+    place: String,
+    branch: bool,
+    state: AgentState,
+}
+/// The Mono's launches and documents, which grow without bound: rows of one
+/// height, of which only those near the viewport are built.
+fn row_list(
+    id: &'static str,
+    count: usize,
+    rows: impl Fn(std::ops::Range<usize>, &mut Window, &mut App) -> Vec<AnyElement> + 'static,
+) -> AnyElement {
+    gpui::uniform_list(id, count, move |range, window, cx| {
+        rows(range, window, cx)
+            .into_iter()
+            // The gap between cards, under each card: rows keep one height.
+            .map(|row| div().w_full().pb_1p5().flex().flex_col().child(row))
+            .collect()
+    })
+    .flex_1()
+    .min_h_0()
+    .px_2()
+    .pt_2()
+    .pb(px(2.))
+    .into_any_element()
+}
+/// What a launch's card shows, read once per render of the list.
+struct LaunchRow {
+    id: i64,
+    title: String,
+    harness: String,
+    model: Option<SharedString>,
+    model_id: Option<String>,
     place: String,
     branch: bool,
     state: AgentState,
@@ -1259,39 +1292,90 @@ impl Monos {
                 .on_click(cx.listener(|this, _, window, cx| this.filter_menu(window, cx))),
         );
         let no_matches = launches.is_empty() && !mono.launches.is_empty();
-        div().size_full().flex().flex_col()
-            .when(!mono.launches.is_empty(),|d|d.child(search_bar))
-            .child(div().id("mono-session-list").debug_selector(|| "mono-session-list".into()).flex_1().min_h_0().overflow_y_scroll().p_2().flex().flex_col().gap_1p5()
-                .when(mono.launches.is_empty(),|d|d.child(empty_state("message-multiple",&format!("Ask {} to hand work to a sub-agent on one of your projects, like a bug fix or a review, and it shows up here.",mono.label()))))
-                .when(no_matches,|d|d.child(empty_state("search-01",if query.trim().is_empty(){"No sub-agents match these filters."}else{"No sub-agents match this search."})))
-                .children(launches.into_iter().map(|launch|{
-                    let id = launch.session_id;
-                    let state = views.get(&id);
-                    let title = state.map(|s| s.title.clone()).unwrap_or(launch.title.clone());
-                    let cwd = state.map(|s| &s.cwd).unwrap_or(&launch.cwd);
-                    let project = mono.projects.iter().find(|p| monocode_core::files::path_key(p) == monocode_core::files::path_key(cwd)).unwrap_or(cwd);
-                    let project = monocode_core::util::paths::basename(project);
-                    let branch = state.and_then(|s| s.branch.clone());
-                    sub_agent_card(SubAgent {
-                        id,
-                        title,
-                        harness: &launch.harness,
-                        model: state.map(|s| s.model.clone()).filter(|m| !m.is_empty()),
-                        model_id: launch.model.as_deref(),
-                        place: match &branch { Some(b) => format!("{project} · {b}"), None => project },
-                        branch: branch.is_some(),
-                        state: match state {
-                            Some(s) if s.needs_input => AgentState::NeedsInput,
-                            Some(s) if s.busy => AgentState::Working,
-                            Some(s) => AgentState::Idle(s.updated_at),
-                            None => AgentState::Unavailable,
-                        },
+        let rows: Vec<LaunchRow> = launches
+            .into_iter()
+            .map(|launch| {
+                let id = launch.session_id;
+                let state = views.get(&id);
+                let cwd = state.map(|s| &s.cwd).unwrap_or(&launch.cwd);
+                let project = mono
+                    .projects
+                    .iter()
+                    .find(|p| {
+                        monocode_core::files::path_key(p) == monocode_core::files::path_key(cwd)
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.route = Some(Route::Session(id));
-                        cx.notify();
-                    }))
-}))).into_any_element()
+                    .unwrap_or(cwd);
+                let project = monocode_core::util::paths::basename(project);
+                let branch = state.and_then(|s| s.branch.clone());
+                LaunchRow {
+                    id,
+                    title: state.map(|s| s.title.clone()).unwrap_or(launch.title),
+                    harness: launch.harness,
+                    model: state.map(|s| s.model.clone()).filter(|m| !m.is_empty()),
+                    model_id: launch.model,
+                    place: match &branch {
+                        Some(b) => format!("{project} · {b}"),
+                        None => project,
+                    },
+                    branch: branch.is_some(),
+                    state: match state {
+                        Some(s) if s.needs_input => AgentState::NeedsInput,
+                        Some(s) if s.busy => AgentState::Working,
+                        Some(s) => AgentState::Idle(s.updated_at),
+                        None => AgentState::Unavailable,
+                    },
+                }
+            })
+            .collect();
+        let list = if rows.is_empty() {
+            div()
+                .id("mono-session-list")
+                .debug_selector(|| "mono-session-list".into())
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_2()
+                .flex()
+                .flex_col()
+                .when(mono.launches.is_empty(), |d| d.child(empty_state("message-multiple", &format!("Ask {} to hand work to a sub-agent on one of your projects, like a bug fix or a review, and it shows up here.", mono.label()))))
+                .when(no_matches, |d| d.child(empty_state("search-01", if query.trim().is_empty() { "No sub-agents match these filters." } else { "No sub-agents match this search." })))
+                .into_any_element()
+        } else {
+            row_list(
+                "mono-session-list",
+                rows.len(),
+                cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                    rows[range]
+                        .iter()
+                        .map(|row| {
+                            let id = row.id;
+                            sub_agent_card(SubAgent {
+                                id,
+                                title: row.title.clone(),
+                                harness: &row.harness,
+                                model: row.model.clone(),
+                                model_id: row.model_id.as_deref(),
+                                place: row.place.clone(),
+                                branch: row.branch,
+                                state: row.state,
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.route = Some(Route::Session(id));
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                        })
+                        .collect()
+                }),
+            )
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .when(!mono.launches.is_empty(), |d| d.child(search_bar))
+            .child(list)
+            .into_any_element()
     }
     fn document_list(&mut self, mono: &Mono, cx: &mut Context<Self>) -> AnyElement {
         let filter = self.field(
@@ -1301,100 +1385,121 @@ impl Monos {
             cx,
         );
         let query = filter.read(cx).text().to_string();
-        let documents: Vec<_> = mono
+        let documents: Vec<(String, String, String, String)> = mono
             .documents
             .iter()
             .rev()
             .filter(|d| matches_query(&query, &format!("{} {}", d.title, d.summary)))
+            .map(|d| {
+                (
+                    d.id.clone(),
+                    d.title.clone(),
+                    d.summary.clone(),
+                    d.kind.clone(),
+                )
+            })
             .collect();
-        let list = div()
-            .id("mono-document-list")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p_2()
-            .flex()
-            .flex_col()
-            .gap_1p5()
-            .when(mono.documents.is_empty(), |d| {
-                d.child(empty_state(
-                    "file",
-                    &format!(
-                        "Ask {} to write something up, like a plan or a summary, and it shows up here.",
-                        mono.label()
-                    ),
-                ))
-            })
-            .when(documents.is_empty() && !mono.documents.is_empty(), |d| {
-                d.child(empty_state("search-01", "No documents match this search."))
-            })
-            .children(documents.into_iter().map(|document| {
-                // MonoOverview's DocumentRow: laid out like a habit.
-                let id = document.id.clone();
-                let visual = matches!(document.kind.as_str(), "html" | "visual");
-                let label = if visual { "Visual" } else { "Document" };
-                outlined(div().id(SharedString::from(format!("mono-document-{id}"))))
-                    .debug_selector({
-                        let id = id.clone();
-                        move || format!("mono-document-{id}")
-                    })
-                    .role(Role::Button)
-                    .aria_label(format!("Open {} {}", label.to_lowercase(), document.title))
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_2p5()
-                    .flex_shrink_0()
-                    .px(px(10.))
-                    .py_2()
-                    .child(
-                        div()
-                            .size(px(28.))
-                            .flex_shrink_0()
-                            .rounded_md()
-                            .bg(content(0.06))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                icon(if visual { "chart-square" } else { "file" }, 14.)
-                                .text_color(content(0.6)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .line_height(px(20.))
-                                    .text_color(content(0.85))
-                                    .child(document.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(11.))
-                                    .line_height(px(16.))
-                                    .text_color(content(0.4))
-                                    .child(if document.summary.trim().is_empty() {
-                                        label.to_string()
-                                    } else {
-                                        document.summary.clone()
-                                    }),
-                            ),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_document(&id, cx);
-                        this.route = Some(Route::Document(id.clone()));
-                        cx.notify();
-                    }))
-            }));
+        let list = if documents.is_empty() {
+            div()
+                .id("mono-document-list")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_2()
+                .flex()
+                .flex_col()
+                .when(mono.documents.is_empty(), |d| {
+                    d.child(empty_state(
+                        "file",
+                        &format!(
+                            "Ask {} to write something up, like a plan or a summary, and it shows up here.",
+                            mono.label()
+                        ),
+                    ))
+                })
+                .when(!mono.documents.is_empty(), |d| {
+                    d.child(empty_state("search-01", "No documents match this search."))
+                })
+                .into_any_element()
+        } else {
+            row_list(
+                "mono-document-list",
+                documents.len(),
+                cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                    documents[range]
+                        .iter()
+                        .map(|(id, title, summary, kind)| {
+                            // MonoOverview's DocumentRow: laid out like a habit.
+                            let id = id.clone();
+                            let visual = matches!(kind.as_str(), "html" | "visual");
+                            let label = if visual { "Visual" } else { "Document" };
+                            outlined(div().id(SharedString::from(format!("mono-document-{id}"))))
+                                .debug_selector({
+                                    let id = id.clone();
+                                    move || format!("mono-document-{id}")
+                                })
+                                .role(Role::Button)
+                                .aria_label(format!("Open {} {}", label.to_lowercase(), title))
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_2p5()
+                                .flex_shrink_0()
+                                .px(px(10.))
+                                .py_2()
+                                .child(
+                                    div()
+                                        .size(px(28.))
+                                        .flex_shrink_0()
+                                        .rounded_md()
+                                        .bg(content(0.06))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            icon(if visual { "chart-square" } else { "file" }, 14.)
+                                                .text_color(content(0.6)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(12.))
+                                                .line_height(px(20.))
+                                                .text_color(content(0.85))
+                                                .child(title.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(11.))
+                                                .line_height(px(16.))
+                                                .text_color(content(0.4))
+                                                .child(if summary.trim().is_empty() {
+                                                    label.to_string()
+                                                } else {
+                                                    summary.clone()
+                                                }),
+                                        ),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_document(&id, cx);
+                                    this.route = Some(Route::Document(id.clone()));
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        })
+                        .collect()
+                }),
+            )
+        };
         div()
             .size_full()
             .flex()
