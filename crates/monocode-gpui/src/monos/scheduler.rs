@@ -1,5 +1,6 @@
 use super::panels::{button, empty_note, empty_state, matches_query, search_bar, section_title};
 use super::*;
+use crate::markdown::{self, MarkdownRow};
 use crate::ui::icon;
 use monocode_core::mono::habits::{Outcome, Run, Schedule};
 use monocode_core::mono::heartbeat;
@@ -209,7 +210,7 @@ pub(super) struct HabitUi {
     revision: u64,
     error: Option<String>,
     /// The runs shown open, with their reports parsed once.
-    pub(super) expanded: HashMap<(String, u64), Vec<crate::markdown::MarkdownRow>>,
+    pub(super) expanded: HashMap<(String, u64), Vec<MarkdownRow>>,
 }
 
 fn when(at: u64, now: u64) -> String {
@@ -857,19 +858,21 @@ impl Monos {
                 .text_size(px(12.))
                 .line_height(px(20.));
             if run.report.is_some() {
-                let rows = self.habit_ui.expanded.get(&key).into_iter().flatten();
-                for (ix, row) in rows.enumerate() {
-                    body = body.child(div().w_full().min_w_0().flex_shrink_0().child(
-                        crate::markdown::body(
-                            row,
-                            format!("habit-report-{}-{}-{ix}", h.id, run.at).into(),
-                            crate::markdown::Tone::Normal,
-                            None,
-                            None,
-                            None,
-                        ),
-                    ));
-                }
+                body = body.children(
+                    self.habit_ui
+                        .expanded
+                        .get(&key)
+                        .into_iter()
+                        .flatten()
+                        .enumerate()
+                        .map(|(ix, row)| {
+                            markdown::document_row(
+                                row,
+                                format!("habit-report-{}-{}-{ix}", h.id, run.at).into(),
+                                None,
+                            )
+                        }),
+                );
             } else if let Some(error) = &run.error {
                 body = body.child(
                     div()
@@ -881,11 +884,7 @@ impl Monos {
         }
         card.into_any_element()
     }
-    fn report_rows(
-        &self,
-        (habit, at): &(String, u64),
-        project: &str,
-    ) -> Vec<crate::markdown::MarkdownRow> {
+    fn report_rows(&self, (habit, at): &(String, u64), project: &str) -> Vec<MarkdownRow> {
         let Some(report) = self
             .habits
             .iter()
@@ -895,15 +894,11 @@ impl Monos {
         else {
             return Vec::new();
         };
-        crate::markdown_model::parse_full(report)
-            .blocks
-            .iter()
-            .flat_map(|b| crate::markdown::rows(&b.block))
-            .map(|mut row| {
-                crate::markdown::resolve_file_links(&mut row, project);
-                row
-            })
-            .collect()
+        let mut rows = markdown::document_rows(report, Some(project), false);
+        if let Some(first) = rows.first_mut() {
+            first.gap = 0.;
+        }
+        rows
     }
     fn new_habit_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let fresh = !self.fields.contains_key(&Field::Habit(HabitField::Name));

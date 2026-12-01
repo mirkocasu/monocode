@@ -1,12 +1,10 @@
 //! Notes use shared Markdown rendering with their desktop image asset paths.
 use crate::{
-    markdown::{self, MarkdownRow, Part, Tone},
-    markdown_model,
+    markdown::{self, MarkdownRow, Segment},
     runtime::{Database, locked},
     theme::*,
 };
-use gpui::{AnyElement, Context, ImageSource, Render, Role, Window, div, prelude::*, px};
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use gpui::{Context, ImageSource, Render, Role, Window, div, prelude::*, px};
 use std::path::Path;
 
 enum Row {
@@ -19,62 +17,40 @@ pub(super) struct Preview {
 }
 impl Preview {
     pub(super) fn new(text: &str, cwd: &str, store: &Database) -> Self {
-        let mut spans = Vec::new();
-        let mut open = None;
-        for (event, range) in Parser::new_ext(text, Options::all()).into_offset_iter() {
-            match event {
-                Event::Start(Tag::Image { dest_url, .. }) => {
-                    open = Some((range.start, dest_url.to_string(), String::new()))
-                }
-                Event::Text(value) if open.is_some() => open.as_mut().unwrap().2.push_str(&value),
-                Event::End(TagEnd::Image) => {
-                    if let Some((start, url, alt)) = open.take() {
-                        spans.push((start..range.end, url, alt));
-                    }
-                }
-                _ => {}
-            }
-        }
         let mut rows = Vec::new();
-        let mut at = 0;
-        for (span, url, alt) in spans {
-            if span.start < at || span.end > text.len() {
-                continue;
+        for segment in markdown::segments(text) {
+            match segment {
+                Segment::Markdown(text) => rows.extend(
+                    markdown::document_rows(text, Some(cwd), true)
+                        .into_iter()
+                        .map(Row::Markdown),
+                ),
+                Segment::Image { url, alt } => {
+                    let source = if url.starts_with("/note-assets/") {
+                        locked(store)
+                            .and_then(|store| store.note_image_path(&url))
+                            .map(ImageSource::from)
+                    } else if url.starts_with("https://")
+                        || url.starts_with("http://")
+                        || url.starts_with("data:image/")
+                    {
+                        Ok(ImageSource::from(url))
+                    } else {
+                        let path = Path::new(&url);
+                        Ok(ImageSource::from(if path.is_absolute() {
+                            path.to_path_buf()
+                        } else {
+                            Path::new(cwd).join(path)
+                        }))
+                    };
+                    rows.push(match source {
+                        Ok(source) => Row::Image { source, alt },
+                        Err(error) => Row::Missing(error),
+                    });
+                }
             }
-            append_markdown(&mut rows, &text[at..span.start], cwd);
-            let source = if url.starts_with("/note-assets/") {
-                locked(store)
-                    .and_then(|store| store.note_image_path(&url))
-                    .map(ImageSource::from)
-            } else if url.starts_with("https://")
-                || url.starts_with("http://")
-                || url.starts_with("data:image/")
-            {
-                Ok(ImageSource::from(url))
-            } else {
-                let path = Path::new(&url);
-                Ok(ImageSource::from(if path.is_absolute() {
-                    path.to_path_buf()
-                } else {
-                    Path::new(cwd).join(path)
-                }))
-            };
-            rows.push(match source {
-                Ok(source) => Row::Image { source, alt },
-                Err(error) => Row::Missing(error),
-            });
-            at = span.end;
         }
-        append_markdown(&mut rows, &text[at..], cwd);
         Self { rows }
-    }
-}
-fn append_markdown(rows: &mut Vec<Row>, text: &str, cwd: &str) {
-    for block in &markdown_model::parse_full_hard_breaks(text).blocks {
-        for mut row in markdown::rows(&block.block) {
-            markdown::resolve_file_links(&mut row, cwd);
-            rows.push(Row::Markdown(row));
-        }
     }
 }
 impl Render for Preview {
@@ -117,44 +93,47 @@ impl Render for Preview {
                         .child(error.clone())
                         .into_any_element(),
                     Row::Markdown(row) => {
-                        let id: gpui::SharedString = format!("note-markdown-{ix}").into();
-                        let body: AnyElement = match &row.part {
-                            Part::Code { fence, lines } => div()
-                                .id(id.clone())
-                                .overflow_x_scroll()
-                                .rounded_lg()
-                                .border_1()
-                                .border_color(content(0.1))
-                                .bg(content(0.03))
-                                .py_2()
-                                .child(markdown::code_lines(fence, lines.clone(), None, None, None))
-                                .into_any_element(),
-                            _ => markdown::body(row, id, Tone::Normal, None, None, None),
-                        };
-                        div()
-                            .pt(px(row.gap))
-                            .flex()
-                            .min_w_0()
-                            .gap_2()
-                            .pl(px(row.indent as f32 * 16.))
-                            .when(row.quote > 0, |d| {
-                                d.border_l_2().border_color(content(0.15)).pl_3()
-                            })
-                            .when_some(row.marker.clone(), |d, marker| {
-                                d.child(
-                                    div()
-                                        .w_4()
-                                        .flex_shrink_0()
-                                        .text_color(content(0.7))
-                                        .text_size(px(14.))
-                                        .line_height(px(24.))
-                                        .child(marker),
-                                )
-                            })
-                            .child(div().flex_1().min_w_0().child(body))
-                            .into_any_element()
+                        markdown::document_row(row, format!("note-markdown-{ix}").into(), None)
                     }
                 }
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use markdown::Part;
+
+    fn preview(text: &str) -> Preview {
+        let store = monocode_core::store::Store::open(Path::new(":memory:")).unwrap();
+        Preview::new(
+            text,
+            "/project",
+            &std::sync::Arc::new(std::sync::Mutex::new(store)),
+        )
+    }
+
+    #[test]
+    fn a_long_fence_is_one_box_and_an_image_splits_the_text_around_it() {
+        let code: String = (0..60).map(|ix| format!("line {ix}\n")).collect();
+        let preview = preview(&format!(
+            "```rust\n{code}```\n\n![chart](https://example.com/a.png)\n\nafter"
+        ));
+        let codes: Vec<_> = preview
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Markdown(row) => match &row.part {
+                    Part::Code { lines, .. } => Some(lines.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(codes.len(), 1);
+        assert_eq!((codes[0].start, codes[0].end), (0, 60));
+        assert!(matches!(preview.rows[1], Row::Image { .. }));
+        assert_eq!(preview.rows.len(), 3);
     }
 }

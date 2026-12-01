@@ -680,7 +680,7 @@ impl TranscriptView {
 struct Pieces {
     text: SharedString,
     highlights: Vec<(Range<usize>, HighlightStyle)>,
-    selection: Option<crate::transcript::selection::TextSelection>,
+    selection: Option<crate::markdown::Selection>,
 }
 impl Pieces {
     /// `range` of the chunk, selectable and search-highlighted in place.

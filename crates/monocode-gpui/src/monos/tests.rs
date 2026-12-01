@@ -2387,6 +2387,49 @@ fn an_open_run_report_is_parsed_once_and_dropped_when_closed(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn an_open_run_report_draws_its_code_blocks(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let mut h = Habit::new(
+        "Report".into(),
+        "Report on the project.".into(),
+        habits::Schedule::default(),
+        monocode_core::time::now_ms(),
+    )
+    .unwrap();
+    h.id = "code-report".into();
+    let at = monocode_core::time::now_ms() - 60_000;
+    h.runs.push(habits::Run {
+        at,
+        duration_ms: 1_000,
+        outcome: habits::Outcome::Posted,
+        report: Some("Run this:\n\n```sh\ncargo test\n```\n\n- one\n- two".into()),
+        error: None,
+    });
+    s.window
+        .update(cx, |_, _, cx| {
+            s.manager.update(cx, |m, cx| {
+                m.settings = None;
+                m.overview_tab = OverviewTab::Habits;
+                m.habits = vec![h.clone()];
+                m.route = Some(Route::Habit(h.id.clone()));
+                cx.notify();
+            });
+        })
+        .unwrap();
+    let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
+    visual.run_until_parked();
+    let row_id: &'static str = format!("mono-habit-history-{}-{at}", h.id).leak();
+    let row = visual.debug_bounds(row_id).unwrap();
+    visual.simulate_click(row.center(), Default::default());
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("code-line-0").is_some(),
+        "a fenced block in a report is drawn"
+    );
+}
+
+#[gpui::test]
 fn new_habit_click_transfers_composer_focus_after_the_animated_page_mounts(
     cx: &mut TestAppContext,
 ) {

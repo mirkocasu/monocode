@@ -171,6 +171,23 @@ fn unit(text: &str, byte: usize, granularity: Granularity) -> Range<usize> {
         }
     }
 }
+impl crate::markdown::SelectionHost for TextSelection {
+    fn with_text(&self, text: SharedString) -> crate::markdown::Selection {
+        crate::markdown::Selection::new(self.clone().with_text(text))
+    }
+    fn with_cursor(&self, cursor: gpui::CursorStyle) -> crate::markdown::Selection {
+        crate::markdown::Selection::new(self.clone().with_cursor(cursor))
+    }
+    fn offset(&self, offset: usize) -> crate::markdown::Selection {
+        crate::markdown::Selection::new(TextSelection::offset(self, offset))
+    }
+    fn has_selection(&self) -> bool {
+        TextSelection::has_selection(self)
+    }
+    fn wrap(&self, text: SharedString, layout: TextLayout, child: AnyElement) -> AnyElement {
+        TextSelection::wrap(self, text, layout, child)
+    }
+}
 impl TextSelection {
     pub(crate) fn with_text(mut self, text: SharedString) -> Self {
         self.row_text = Some(text);
@@ -372,16 +389,18 @@ impl TranscriptView {
         response: usize,
         quote: bool,
         cx: &Context<Self>,
-    ) -> Option<TextSelection> {
-        (!self.document).then(|| TextSelection {
-            state: self.selection.clone(),
-            view: cx.weak_entity(),
-            row,
-            response,
-            offset: 0,
-            quote,
-            row_text: None,
-            cursor: gpui::CursorStyle::IBeam,
+    ) -> Option<crate::markdown::Selection> {
+        (!self.document).then(|| {
+            crate::markdown::Selection::new(TextSelection {
+                state: self.selection.clone(),
+                view: cx.weak_entity(),
+                row,
+                response,
+                offset: 0,
+                quote,
+                row_text: None,
+                cursor: gpui::CursorStyle::IBeam,
+            })
         })
     }
     pub(super) fn move_selection(

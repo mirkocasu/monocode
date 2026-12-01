@@ -2,9 +2,8 @@
 //! working set. Font metrics and colors remain owned by GPUI/the current theme.
 use super::*;
 use crate::markdown_model::InlineStyle;
-use crate::transcript::RowKey;
 use gpui::ScrollHandle;
-use std::{collections::HashMap, rc::Rc};
+use std::{collections::HashMap, hash::Hash, rc::Rc};
 
 #[cfg(test)]
 thread_local! {
@@ -133,13 +132,31 @@ struct Entry {
     frame: u64,
     bytes: usize,
 }
-#[derive(Default)]
-pub(crate) struct RenderCache {
-    entries: HashMap<RowKey, Entry>,
+/// How a host names its rows to the cache.
+pub(crate) trait CacheKey: Copy + Eq + Hash {
+    /// The source message the row belongs to, which a search match names.
+    fn message(self) -> usize;
+    /// The key of the row that opens the block `chunk` parts above this one.
+    fn block_start(self, chunk: usize) -> Self;
+}
+
+pub(crate) struct RenderCache<K> {
+    entries: HashMap<K, Entry>,
     frame: u64,
     base: Option<String>,
     search: Option<Search>,
-    scrolls: HashMap<RowKey, (ScrollHandle, u64)>,
+    scrolls: HashMap<K, (ScrollHandle, u64)>,
+}
+impl<K> Default for RenderCache<K> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            frame: 0,
+            base: None,
+            search: None,
+            scrolls: HashMap::new(),
+        }
+    }
 }
 const CACHE_ROWS: usize = crate::memory_policy::MARKDOWN_ROWS;
 const CACHE_BYTES: usize = crate::memory_policy::MARKDOWN_BYTES;
@@ -182,7 +199,7 @@ fn inline_bytes(inline: &PreparedInline) -> usize {
         + inline.fonts.capacity() * std::mem::size_of::<(Range<usize>, SharedString)>()
         + inline.links.capacity() * std::mem::size_of::<Range<usize>>()
 }
-impl RenderCache {
+impl<K: CacheKey> RenderCache<K> {
     pub fn retained_bytes(&self) -> usize {
         self.entries.values().map(|entry| entry.bytes).sum()
     }
@@ -217,12 +234,7 @@ impl RenderCache {
     }
     /// The parts of one block are consecutive rows, so the block is named by
     /// its message and its first part's ordinal.
-    fn scroll(
-        &mut self,
-        key: RowKey,
-        part: &Part,
-        held: Option<&ScrollHandle>,
-    ) -> Option<ScrollHandle> {
+    fn scroll(&mut self, key: K, part: &Part, held: Option<&ScrollHandle>) -> Option<ScrollHandle> {
         let chunk = match part {
             Part::Code { lines, .. } => lines.start / PART_LINES,
             Part::Table { chunk, .. } => *chunk,
@@ -236,7 +248,7 @@ impl RenderCache {
         *touched = frame;
         Some(handle.clone())
     }
-    pub fn get(&mut self, key: RowKey, source: &Arc<MarkdownRow>) -> Rc<PreparedRow> {
+    pub fn get(&mut self, key: K, source: &Arc<MarkdownRow>) -> Rc<PreparedRow> {
         if let Some(entry) = self.entries.get_mut(&key)
             && (Arc::ptr_eq(&entry.source, source) || entry.source == *source)
         {
@@ -257,7 +269,7 @@ impl RenderCache {
             if let Some(base) = &self.base {
                 resolve_file_links(&mut row, base);
             }
-            if let Some((matcher, current)) = self.search_for(key.at) {
+            if let Some((matcher, current)) = self.search_for(key.message()) {
                 mark_row(&mut row, matcher, current);
             }
             Arc::new(row)
@@ -321,6 +333,25 @@ impl RenderCache {
 mod tests {
     use super::*;
 
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    struct RowKey {
+        at: usize,
+        part: usize,
+    }
+    impl RowKey {
+        fn prose(at: usize, part: usize) -> Self {
+            Self { at, part }
+        }
+    }
+    impl CacheKey for RowKey {
+        fn message(self) -> usize {
+            self.at
+        }
+        fn block_start(self, chunk: usize) -> Self {
+            Self::prose(self.at, self.part.saturating_sub(chunk))
+        }
+    }
+
     fn row(text: &str) -> Arc<MarkdownRow> {
         Arc::new(
             rows(&Block::Paragraph {
@@ -333,9 +364,18 @@ mod tests {
         )
     }
 
+    fn first_row(text: &str) -> MarkdownRow {
+        crate::markdown_model::parse_full(text)
+            .blocks
+            .iter()
+            .flat_map(|block| rows(&block.block))
+            .next()
+            .unwrap()
+    }
+
     #[test]
     fn prepared_text_is_reused_then_released_and_content_changes_invalidate_it() {
-        let mut cache = RenderCache::default();
+        let mut cache = RenderCache::<RowKey>::default();
         cache.begin_frame(&None, &None);
         let source = row("already here café");
         let first = cache.get(RowKey::prose(1, 0), &source);
@@ -351,7 +391,7 @@ mod tests {
 
     #[test]
     fn prepared_cache_respects_memory_and_row_limits_and_resolves_new_searches() {
-        let mut cache = RenderCache::default();
+        let mut cache = RenderCache::<RowKey>::default();
         cache.begin_frame(&None, &None);
         for n in 0..500 {
             cache.get(RowKey::prose(n, 0), &row(&"many words ".repeat(150)));
@@ -373,7 +413,7 @@ mod tests {
 
     #[test]
     fn the_search_query_is_compiled_once_and_again_only_when_it_changes() {
-        let mut cache = RenderCache::default();
+        let mut cache = RenderCache::<RowKey>::default();
         let search = Some((3, "needle".to_owned()));
         cache.begin_frame(&None, &search);
         let first: *const LiteralMatcher = cache.search_for(3).unwrap().0;
@@ -401,7 +441,7 @@ mod tests {
         .map(Arc::new)
         .collect();
         assert_eq!(parts.len(), 2);
-        let mut cache = RenderCache::default();
+        let mut cache = RenderCache::<RowKey>::default();
         cache.begin_frame(&None, &None);
         let first = cache
             .get(RowKey::prose(1, 0), &parts[0])
@@ -430,5 +470,36 @@ mod tests {
         });
         let again = cache.get(RowKey::prose(1, 0), &Arc::new(rebuilt[0].clone()));
         assert_eq!(again.scroll.as_ref().unwrap().offset().x, gpui::px(-40.));
+    }
+
+    #[test]
+    fn cached_table_parts_prepare_their_cells_once() {
+        let row = Arc::new(first_row("| a | **b** |\n|---|---|\n| c | d |\n"));
+        let mut cache = RenderCache::<RowKey>::default();
+        cache.begin_frame(&None, &None);
+        let prepared = cache.get(RowKey::prose(1, 0), &row);
+        let Part::Table { cells, .. } = &prepared.row.part else {
+            panic!("a table part")
+        };
+        for (row, prepared_row) in cells.iter().zip(&prepared.cells) {
+            for (cell, prepared_cell) in row.iter().zip(prepared_row) {
+                assert!(prepared.selection[prepared_cell.offset..].starts_with(&runs_text(cell)));
+            }
+        }
+        let count = || PREPARED.with(std::cell::Cell::get);
+        let before = count();
+        for _ in 0..3 {
+            let _ = body(
+                &prepared.row,
+                "t".into(),
+                Tone::Normal,
+                None,
+                None,
+                Some(&prepared),
+            );
+        }
+        assert_eq!(count(), before, "rendering reuses the prepared cells");
+        let _ = body(&row, "t".into(), Tone::Normal, None, None, None);
+        assert_eq!(count(), before + 4, "an uncached table prepares each cell");
     }
 }

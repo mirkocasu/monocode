@@ -11,7 +11,6 @@ mod keys;
 pub(crate) use history::{HistoryPager, PreparedHistory};
 use keys::PromptAnchor;
 pub(crate) use keys::{RowKey, Slot};
-pub(crate) use links::existing_or_located;
 mod links;
 mod live_phase;
 mod mascot;
@@ -791,7 +790,7 @@ pub(crate) struct TranscriptView {
     measurements: measurements::Measurements,
     /// The last content stamp given to a row.
     row_stamp: u64,
-    markdown_cache: markdown::RenderCache,
+    markdown_cache: markdown::RenderCache<RowKey>,
     messages: Vec<Message>,
     rows: Vec<UiRow>,
     streaming: bool,
@@ -2980,10 +2979,15 @@ impl TranscriptView {
         self.indexed.published.patched(start, patches_visual);
         self.work.changed(start);
         let placed = self.placed.len();
-        for row in &self.source[start..] {
-            if row.role == RowRole::Assistant {
-                visuals::placements(&row.text, &mut self.placed);
+        let mut at = (0..=start.min(self.source.len().saturating_sub(1)))
+            .rev()
+            .find(|&ix| self.source[ix].first)
+            .unwrap_or(0);
+        while at < self.source.len() {
+            if self.source[at].role == RowRole::Assistant {
+                visuals::placements(&message_text(&self.source, at), &mut self.placed);
             }
+            at = message_end(&self.source, at);
         }
         let placed = self.placed.len() != placed;
         if known == 0 && self.mono && !self.streaming {
@@ -5284,35 +5288,23 @@ impl TranscriptView {
                     )
                     .into_any_element()
                 };
-                div()
-                    .when(self.mono, |d| {
-                        let key = row.key;
-                        d.debug_selector(move || format!("mono-prose-{key}"))
-                    })
-                    .w_full()
-                    .flex()
-                    .pt(px(if first_prose {
+                markdown::frame(
+                    md,
+                    markdown::Frame::Chat,
+                    if first_prose {
                         if after_receipt || row.work { 4. } else { 12. }
                     } else if row.work {
                         md.gap.min(12.)
                     } else {
                         md.gap
-                    }))
-                    .pl(px(md.indent.saturating_sub(1) as f32 * 24.))
-                    .when(md.quote > 0, |d| {
-                        d.ml(px(4.)).pl_4().border_l_4().border_color(content(0.2))
-                    })
-                    .when(md.indent > 0, |d| {
-                        d.child(
-                            div()
-                                .w(px(24.))
-                                .flex_shrink_0()
-                                .text_color(content(0.78))
-                                .child(md.marker.clone().unwrap_or_default()),
-                        )
-                    })
-                    .child(body)
-                    .into_any_element()
+                    },
+                    body,
+                )
+                .when(self.mono, |d| {
+                    let key = row.key;
+                    d.debug_selector(move || format!("mono-prose-{key}"))
+                })
+                .into_any_element()
             }
             Body::Plain(text)
                 if user

@@ -2,8 +2,7 @@
 //! is a separate backend concern; a successful installer records the marker.
 use crate::ui::icon;
 use crate::{
-    markdown::{self, MarkdownRow, Tone},
-    markdown_model,
+    markdown::{self, MarkdownRow},
     theme::*,
 };
 use gpui::{Context, EventEmitter, FontWeight, Render, Role, Window, div, img, prelude::*, px};
@@ -246,14 +245,17 @@ pub(crate) struct WhatsNew {
     rows: Vec<MarkdownRow>,
 }
 impl EventEmitter<WhatsNewEvent> for WhatsNew {}
+fn release_rows(text: &str) -> Vec<MarkdownRow> {
+    let mut rows = markdown::document_rows(text, None, false);
+    if let Some(first) = rows.first_mut() {
+        first.gap = 0.;
+    }
+    rows
+}
 impl WhatsNew {
     pub(crate) fn set_release_notes(&mut self, body: &str, cx: &mut Context<Self>) {
         if !body.trim().is_empty() {
-            self.rows = markdown_model::parse_full(body)
-                .blocks
-                .iter()
-                .flat_map(|b| markdown::rows(&b.block))
-                .collect();
+            self.rows = release_rows(body);
             cx.notify();
         }
     }
@@ -261,13 +263,7 @@ impl WhatsNew {
         let notes = release_notes(&version);
         let date = notes.as_ref().and_then(|n| n.date.clone());
         let rows = notes
-            .map(|notes| {
-                markdown_model::parse_full(&notes.markdown)
-                    .blocks
-                    .iter()
-                    .flat_map(|b| markdown::rows(&b.block))
-                    .collect()
-            })
+            .map(|notes| release_rows(&notes.markdown))
             .unwrap_or_default();
         Self {
             version,
@@ -302,18 +298,7 @@ impl Render for WhatsNew {
                     .child("Release notes for this version are not available in this build."),
             );
         }
-        for (ix, row) in self.rows.iter().enumerate() {
-            body = body.child(div().pt(px(if ix == 0 { 0. } else { row.gap })).child(
-                markdown::body(
-                    row,
-                    format!("whats-new-row-{ix}").into(),
-                    Tone::Normal,
-                    None,
-                    None,
-                    None,
-                ),
-            ));
-        }
+        body = body.child(markdown::document_column(&self.rows, "whats-new-row"));
         div()
             .id("whats-new-dialog")
             .role(Role::Dialog)
