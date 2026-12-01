@@ -5,7 +5,7 @@ use super::*;
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Stage {
+pub(super) enum Stage {
     #[default]
     Initialize,
     Authenticate,
@@ -170,7 +170,7 @@ impl Protocol {
                 .background_poll
                 .is_none_or(|poll| Instant::now() >= poll)
         {
-            self.acp.background_poll = Some(Instant::now() + Duration::from_millis(500));
+            self.acp.background_poll = Some(Instant::now() + deadlines::ACP_BACKGROUND_POLL);
             let mut events = self.acp_background(stdin)?;
             events.append(&mut self.acp.notices);
             return Ok(events);
@@ -195,38 +195,9 @@ impl Protocol {
         self.acp.stage = stage;
         self.acp.pending_method = method;
         self.acp.pending_params = params.clone();
-        let seconds = if self.probe {
-            match (self.request.kind, stage) {
-                (Kind::Devin, Stage::ThoughtProbe) => Some(5),
-                (Kind::Cursor | Kind::Grok | Kind::Antigravity, _) => Some(12),
-                (Kind::Hermes, _) => Some(20),
-                (Kind::Devin, _) => Some(30),
-                _ => None,
-            }
-        } else {
-            match (self.request.kind, stage) {
-                (Kind::Cursor, _) => None,
-                (Kind::Grok | Kind::Fx | Kind::Antigravity, Stage::Initialize) => Some(12),
-                (Kind::Hermes | Kind::Devin, Stage::Initialize) => Some(20),
-                (Kind::Grok, Stage::Authenticate) => Some(15),
-                (Kind::Devin, Stage::Authenticate) => {
-                    Some(if params["_meta"]["api_key"].is_string() {
-                        20
-                    } else {
-                        300
-                    })
-                }
-                (Kind::Devin, Stage::New) if self.probe => Some(30),
-                (_, Stage::New | Stage::Load | Stage::Resume) => Some(45),
-                (Kind::Grok | Kind::Fx | Kind::Antigravity, Stage::Configure) => Some(15),
-                (Kind::Hermes | Kind::Devin, Stage::Configure) => Some(20),
-                (_, Stage::Prompt) => Some(30 * 60),
-                (Kind::Devin, Stage::ThoughtProbe) => Some(5),
-                (Kind::Devin, Stage::DeleteProbe) => Some(30),
-                _ => None,
-            }
-        };
-        self.acp.deadline = seconds.map(|seconds| Instant::now() + Duration::from_secs(seconds));
+        let api_key = params["_meta"]["api_key"].is_string();
+        self.acp.deadline = deadlines::acp_request(self.request.kind, stage, self.probe, api_key)
+            .map(|after| Instant::now() + after);
         write_json(
             stdin,
             json!({"jsonrpc":"2.0","id":self.acp.sequence,"method":method,"params":params}),
@@ -374,7 +345,6 @@ impl Protocol {
             }
             // Cursor's Tauri adapter enforces planning in request_permission;
             // it does not require or change the server's session mode.
-            Kind::Cursor => "",
             _ => "",
         };
         let modes = setup["modes"]["availableModes"].as_array();

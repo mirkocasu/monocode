@@ -23,11 +23,14 @@ pub use commands::{
     NativeCommand, NativeSubcommand,
 };
 mod attachments;
+mod codex;
 mod compaction;
+mod deadlines;
 pub(crate) mod devin;
 mod discovery;
 mod follow_up;
 mod kind;
+mod launch;
 mod lifecycle;
 mod limits;
 mod opencode;
@@ -384,12 +387,7 @@ impl Protocol {
     }
     fn frame(&mut self, v: Value, stdin: &mut impl Write) -> Result<Vec<Event>, String> {
         if self.request.kind == Kind::Codex {
-            // Codex requests its clock before thread/start may have replied.
-            if v["method"] == "currentTime/read" && v.get("id").is_some() {
-                write_json(
-                    stdin,
-                    json!({"id":v["id"],"result":{"currentTimeAt":crate::time::now_ms()/1000}}),
-                )?;
+            if codex::answer_clock(&v, stdin)? {
                 return Ok(Vec::new());
             }
             let turn = v["params"]["turnId"]
@@ -535,7 +533,7 @@ impl Protocol {
                 match v["id"].as_u64() {
                     Some(1) if v.get("result").is_some() => {
                         if !self.initialized {
-                            write_json(stdin, json!({"method":"initialized"}))?;
+                            write_json(stdin, codex::initialized())?;
                             self.initialized = true;
                         }
                         let (policy, sandbox, sandbox_policy, reviewer) = self.codex_access();
@@ -1435,10 +1433,7 @@ fn run_operation(
             );
         }
     }
-    let mut command = Command::new(&request.binary);
-    crate::util::env::apply_gui_env(&mut command);
-    command.envs(&request.settings.environment);
-    request.settings.account.apply(request.kind, &mut command)?;
+    let mut command = launch::command(&request)?;
     match request.kind {
         Kind::Codex => {
             command.arg("app-server");
@@ -1596,16 +1591,9 @@ fn run_operation(
         kind if kind.is_pi() => pi::configure(&mut command, &request, probe || command_probe),
         _ => acp::configure(&mut command, &request)?,
     }
-    command
-        .current_dir(if request.kind == Kind::Antigravity {
-            request.binary.parent().unwrap_or(&request.cwd)
-        } else {
-            &request.cwd
-        })
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    process::isolate(&mut command);
+    if request.kind == Kind::Antigravity {
+        command.current_dir(request.binary.parent().unwrap_or(&request.cwd));
+    }
     if cancel.load(Ordering::Relaxed) {
         return Err("Stopped".into());
     }
@@ -1666,7 +1654,7 @@ fn run_operation(
         } else if protocol.request.kind == Kind::Codex {
             write_json(
                 &mut stdin,
-                json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"monocode_native","title":"MonoCode Native","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}}),
+                json!({"id":1,"method":"initialize","params":codex::initialize_params()}),
             )?;
         } else {
             write_json(
@@ -1714,7 +1702,7 @@ fn run_operation(
                 stop_confirmed = true;
                 return Err("Stopped".into());
             }
-            if protocol.request.settings.text_only && started.elapsed() >= Duration::from_secs(45) {
+            if protocol.request.settings.text_only && started.elapsed() >= deadlines::TEXT_ONLY {
                 return Err("Background text request timed out".into());
             }
             match rx.recv_timeout(TICK) {
@@ -1854,19 +1842,12 @@ fn run_operation(
                 }
                 return Ok(protocol.catalog_result.take());
             }
-            if command_probe && started.elapsed() > Duration::from_secs(45) {
+            if command_probe && started.elapsed() > deadlines::COMMAND_DISCOVERY {
                 return Err("Command discovery timed out".into());
             }
-            let discovery_timeout = match protocol.request.kind {
-                Kind::Cursor | Kind::Grok => Some(15),
-                Kind::Hermes => Some(30),
-                Kind::Pi | Kind::Omp => Some(45),
-                Kind::Antigravity => None,
-                _ => Some(60),
-            };
             if probe
-                && discovery_timeout
-                    .is_some_and(|seconds| started.elapsed() > Duration::from_secs(seconds))
+                && deadlines::model_discovery(protocol.request.kind)
+                    .is_some_and(|limit| started.elapsed() > limit)
             {
                 return Err("Model discovery timed out".into());
             }

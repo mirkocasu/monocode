@@ -59,28 +59,20 @@ pub fn rewind_last_turn(
     // Remove the previous warm process before reverting its underlying session.
     // It must not later resume with a pre-revert in-memory context.
     parked::forget(&parked::Binding::request(&request));
-    let mut command = Command::new(&request.binary);
-    crate::util::env::apply_gui_env(&mut command);
-    command.envs(&request.settings.environment);
-    request.settings.account.apply(request.kind, &mut command)?;
+    let mut command = launch::command(&request)?;
     if request.kind == Kind::Codex {
         command.arg("app-server");
     } else {
         pi::configure(&mut command, &request, false);
     }
-    command
-        .current_dir(&request.cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    process::isolate(&mut command);
     let mut wire = parked::Wire::spawn(&mut command, &request)?;
     let mut rpc = Rpc {
         wire: &mut wire,
         serial: 100,
-        pi: request.kind.is_pi(),
+        kind: request.kind,
+        deadline: deadlines::rewind_request,
     };
-    if rpc.pi {
+    if request.kind.is_pi() {
         let state = rpc.call("get_state", json!({}))?;
         if pi_binding(&state).as_deref() != Some(session) {
             return Err("Pi resumed a different session; history was preserved".into());
@@ -97,8 +89,8 @@ pub fn rewind_last_turn(
         let state = rpc.call("get_state", json!({}))?;
         return pi_binding(&state).ok_or_else(|| "Pi did not expose the forked session".into());
     }
-    rpc.call("initialize", json!({"clientInfo":{"name":"monocode_native","title":"MonoCode Native","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}))?;
-    write_json(&mut rpc.wire.stdin, json!({"method":"initialized"}))?;
+    rpc.call("initialize", codex::initialize_params())?;
+    write_json(&mut rpc.wire.stdin, codex::initialized())?;
     let resumed = rpc.call(
         "thread/resume",
         json!({"threadId":session,"cwd":request.cwd}),
@@ -165,18 +157,20 @@ fn pi_binding(state: &Value) -> Option<String> {
 struct Rpc<'a> {
     wire: &'a mut parked::Wire,
     serial: u64,
-    pi: bool,
+    kind: Kind,
+    deadline: fn(Kind, &str) -> Duration,
 }
 impl Rpc<'_> {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, RewindError> {
         let mutating = method == "thread/revert";
+        let pi = self.kind.is_pi();
         self.serial += 1;
-        let id = if self.pi {
+        let id = if pi {
             json!(format!("native-edit-{}", self.serial))
         } else {
             json!(self.serial)
         };
-        let message = if self.pi {
+        let message = if pi {
             let mut message = params;
             message["id"] = id.clone();
             message["type"] = method.into();
@@ -186,42 +180,30 @@ impl Rpc<'_> {
         };
         write_json(&mut self.wire.stdin, message)
             .map_err(|error| transport_error(error, mutating))?;
-        let started = Instant::now();
+        let deadline = Instant::now() + (self.deadline)(self.kind, method);
         loop {
-            let timeout = self
-                .pi
-                .then(|| Duration::from_secs(if method == "get_state" { 45 } else { 15 }));
-            if timeout.is_some_and(|timeout| started.elapsed() > timeout) {
+            let Some(wait) = deadline.checked_duration_since(Instant::now()) else {
                 return Err(transport_error(
                     format!("Provider did not confirm {method}; local history was preserved"),
                     mutating,
                 ));
-            }
-            match self.wire.rx.recv_timeout(TICK) {
+            };
+            match self.wire.rx.recv_timeout(wait) {
                 Ok(Ok(line)) => {
                     let Ok(value) = serde_json::from_slice::<Value>(&line) else {
                         continue;
                     };
-                    if !self.pi
-                        && value["method"] == "currentTime/read"
-                        && value.get("id").is_some()
-                    {
-                        write_json(
-                            &mut self.wire.stdin,
-                            json!({"id":value["id"],"result":{"currentTimeAt":crate::time::now_ms()/1000}}),
-                        )?;
+                    if !pi && codex::answer_clock(&value, &mut self.wire.stdin)? {
                         continue;
                     }
                     if value["id"] != id {
                         continue;
                     }
-                    if let Some(error) = value
-                        .get("error")
-                        .filter(|error| !self.pi && !error.is_null())
+                    if let Some(error) = value.get("error").filter(|error| !pi && !error.is_null())
                     {
                         return Err(codex_error(error, "Provider rejected rewind").into());
                     }
-                    if self.pi {
+                    if pi {
                         if value["type"] != "response" {
                             continue;
                         }
@@ -269,6 +251,43 @@ mod tests {
                 matches!(kind, Kind::Codex | Kind::Pi | Kind::Omp | Kind::OpenCode)
             );
         }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_revert_without_a_reply_gives_up_and_may_have_changed_history() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("codex");
+        std::fs::write(&binary, "#!/bin/sh\nwhile read line; do :; done\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let request = Request {
+            owner: None,
+            kind: Kind::Codex,
+            binary,
+            cwd: dir.path().into(),
+            prompt: String::new(),
+            provider_id: Some("thread".into()),
+            model: None,
+            settings: Default::default(),
+        };
+        let (done, result) = mpsc::channel();
+        thread::spawn(move || {
+            let mut wire =
+                parked::Wire::spawn(&mut launch::command(&request).unwrap(), &request).unwrap();
+            let mut rpc = Rpc {
+                wire: &mut wire,
+                serial: 0,
+                kind: Kind::Codex,
+                deadline: |_, _| Duration::from_millis(200),
+            };
+            let _ = done.send(rpc.call("thread/revert", json!({"threadId":"thread"})));
+        });
+        let error = result
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the revert never gave up")
+            .unwrap_err();
+        assert!(error.provider_may_have_changed);
+        assert!(error.message.contains("did not confirm thread/revert"));
     }
     #[test]
     fn pi_fork_uses_the_last_valid_user_entry_and_rejects_missing_entries() {

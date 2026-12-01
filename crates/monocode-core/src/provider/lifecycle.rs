@@ -79,9 +79,7 @@ impl Protocol {
         } else if self.request.kind.is_pi() {
             events.extend(self.pi_tick(stdin)?);
         } else if self.request.kind == Kind::Claude {
-            // The desktop adapter proceeds after eight seconds even when older
-            // CLIs never acknowledge the initialize control request.
-            if !self.claude_prompt_sent && started.elapsed() >= Duration::from_secs(8) {
+            if !self.claude_prompt_sent && started.elapsed() >= deadlines::CLAUDE_INITIALIZE {
                 self.claude_prompt(stdin)?;
             }
             self.sync_background(&mut events);

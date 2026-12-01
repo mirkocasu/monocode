@@ -150,12 +150,8 @@ impl Protocol {
         }
     }
     pub(super) fn expire_steering(&mut self) -> Vec<Event> {
-        // These are acknowledgement deadlines, not turn deadlines. Codex's
-        // JSON-RPC steer request deliberately waits without a response timer.
-        let timeout = match self.request.kind {
-            Kind::Pi | Kind::Omp => Duration::from_secs(15),
-            Kind::Hermes => Duration::from_secs(20),
-            _ => return Vec::new(),
+        let Some(timeout) = deadlines::steer_acknowledgement(self.request.kind) else {
+            return Vec::new();
         };
         let expired: Vec<_> = self
             .steering

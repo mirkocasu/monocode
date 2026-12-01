@@ -46,26 +46,14 @@ pub(super) fn forget_session(provider_id: &str, account_id: &str, cwd: &Path) {
         cwd,
     ));
 }
-fn command(request: &Request) -> Result<Command, String> {
-    let mut command = Command::new(&request.binary);
-    crate::util::env::apply_gui_env(&mut command);
-    command.envs(&request.settings.environment);
-    request.settings.account.apply(request.kind, &mut command)?;
-    command
-        .current_dir(&request.cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    process::isolate(&mut command);
-    Ok(command)
-}
 fn exec(request: &Request, args: &[&str], cancel: &AtomicBool) -> Result<String, String> {
-    let mut child = command(request)?
-        .args(args)
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let _registration = process::register(child.id(), request.owner);
-    let _account = crate::accounts::track(child.id(), request.kind, &request.settings.account);
+    let mut command = launch::command(request)?;
+    command.stdin(Stdio::null()).args(args);
+    let launch::Spawned {
+        mut child,
+        registration: _registration,
+        account: _account,
+    } = launch::spawn(&mut command, request)?;
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let output = Arc::new(Mutex::new(String::new()));
@@ -99,7 +87,7 @@ fn exec(request: &Request, args: &[&str], cancel: &AtomicBool) -> Result<String,
             Err(error) => break Err(error.to_string()),
             _ => {}
         }
-        if started.elapsed() >= Duration::from_secs(30) {
+        if started.elapsed() >= deadlines::OPENCODE_STARTUP {
             break Err(format!("OpenCode {} timed out", args.join(" ")));
         }
         thread::sleep(TICK);
@@ -190,12 +178,15 @@ fn connect(
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     drop(listener);
-    let mut child = command(request)?
-        .args(["serve", "--hostname=127.0.0.1", &format!("--port={port}")])
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let registration = process::register(child.id(), request.owner);
-    let account = crate::accounts::track(child.id(), request.kind, &request.settings.account);
+    let mut command = launch::command(request)?;
+    command
+        .stdin(Stdio::null())
+        .args(["serve", "--hostname=127.0.0.1", &format!("--port={port}")]);
+    let launch::Spawned {
+        mut child,
+        registration,
+        account,
+    } = launch::spawn(&mut command, request)?;
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let (send, receive) = mpsc::channel();
@@ -242,7 +233,7 @@ fn connect(
             }
             _ => {}
         }
-        if started.elapsed() >= Duration::from_secs(30) {
+        if started.elapsed() >= deadlines::OPENCODE_STARTUP {
             return Err("OpenCode server startup timed out".into());
         }
     }
@@ -393,13 +384,13 @@ pub(super) fn run(
             if crate::visual_bridge::configured(&request.settings.environment) {
                 emit(Vec::new())?;
             }
-            if !connected && started.elapsed() >= Duration::from_secs(30) {
+            if !connected && started.elapsed() >= deadlines::OPENCODE_STARTUP {
                 return Err("OpenCode event stream startup timed out".into());
             }
-            if compact && started.elapsed() >= Duration::from_secs(30 * 60) {
+            if compact && started.elapsed() >= deadlines::OPENCODE_COMPACTION {
                 return Err("OpenCode compaction timed out".into());
             }
-            if request.settings.text_only && started.elapsed() >= Duration::from_secs(45) {
+            if request.settings.text_only && started.elapsed() >= deadlines::TEXT_ONLY {
                 return Err("Background text request timed out".into());
             }
         }

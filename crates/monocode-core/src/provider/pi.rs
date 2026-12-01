@@ -67,7 +67,6 @@ impl Protocol {
         &mut self,
         id: &'static str,
         mut request: Value,
-        seconds: u64,
         stdin: &mut impl Write,
     ) -> Result<(), String> {
         let wire = if self.pi.generation <= 1 {
@@ -81,9 +80,10 @@ impl Protocol {
         if id == "native-prompt" {
             self.pi.prompt_id = wire;
         }
-        self.pi
-            .deadlines
-            .insert(id, Instant::now() + Duration::from_secs(seconds));
+        self.pi.deadlines.insert(
+            id,
+            Instant::now() + deadlines::pi_request(self.request.kind, id),
+        );
         write_json(stdin, request)
     }
     pub(super) fn pi_cancel(&mut self, stdin: &mut impl Write) -> Result<(), String> {
@@ -105,7 +105,7 @@ impl Protocol {
                 stdin,
             )?;
         }
-        self.pi_send("native-abort", json!({"type":"abort"}), 5, stdin)
+        self.pi_send("native-abort", json!({"type":"abort"}), stdin)
     }
     pub(super) fn pi_tick(&mut self, stdin: &mut impl Write) -> Result<Vec<Event>, String> {
         if self.probe && self.request.kind == Kind::Pi {
@@ -129,7 +129,6 @@ impl Protocol {
                 self.pi_send(
                     "native-models",
                     json!({"type":"get_available_models"}),
-                    45,
                     stdin,
                 )?;
             }
@@ -196,7 +195,7 @@ impl Protocol {
         };
         if self.command_probe {
             self.pi_send(
-                "native-commands", json!({"type":if self.request.kind == Kind::Omp { "get_available_commands" } else { "get_commands" }}), 15, stdin,
+                "native-commands", json!({"type":if self.request.kind == Kind::Omp { "get_available_commands" } else { "get_commands" }}), stdin,
             )
         } else if self.probe {
             self.pi.catalog_started = Some(Instant::now());
@@ -204,11 +203,10 @@ impl Protocol {
             self.pi_send(
                 "native-models",
                 json!({"type":"get_available_models"}),
-                45,
                 stdin,
             )
         } else {
-            self.pi_send("native-state", json!({"type":"get_state"}), 45, stdin)
+            self.pi_send("native-state", json!({"type":"get_state"}), stdin)
         }
     }
     fn pi_catalog_finish(&mut self) {
@@ -220,11 +218,11 @@ impl Protocol {
     }
     fn pi_prompt(&mut self, stdin: &mut impl Write) -> Result<(), String> {
         if self.compact {
-            return self.pi_send("native-compact", json!({"type":"compact"}), 30 * 60, stdin);
+            return self.pi_send("native-compact", json!({"type":"compact"}), stdin);
         }
         self.pi_send(
             "native-prompt", json!({"type":"prompt","message":self.request.prompt,"images":self.request.pi_images()?}),
-            if self.request.kind == Kind::Omp {30 * 60} else {15}, stdin,
+            stdin,
         )
     }
     fn pi_fast(&mut self, stdin: &mut impl Write) -> Result<(), String> {
@@ -232,7 +230,6 @@ impl Protocol {
             self.pi_send(
                 "native-fast",
                 json!({"type":"set_fast_mode","enabled":self.request.settings.fast}),
-                15,
                 stdin,
             )
         } else {
@@ -251,7 +248,6 @@ impl Protocol {
             self.pi_send(
                 "native-thinking",
                 json!({"type":"set_thinking_level","level":level}),
-                15,
                 stdin,
             )
         } else {
@@ -262,12 +258,7 @@ impl Protocol {
         self.pi.finishing = true;
         // A provider may finish before its prompt acknowledgement arrives.
         self.pi.deadlines.remove("native-prompt");
-        self.pi_send(
-            "native-stats",
-            json!({"type":"get_session_stats"}),
-            4,
-            stdin,
-        )
+        self.pi_send("native-stats", json!({"type":"get_session_stats"}), stdin)
     }
     pub(super) fn pi_frame(
         &mut self,
@@ -365,7 +356,7 @@ impl Protocol {
                 "native-state" => {
                     if !self.compact && !self.request.settings.text_only {
                         self.pi_send(
-                            "native-commands", json!({"type":if self.request.kind == Kind::Omp {"get_available_commands"} else {"get_commands"}}), 15, stdin,
+                            "native-commands", json!({"type":if self.request.kind == Kind::Omp {"get_available_commands"} else {"get_commands"}}), stdin,
                         )?;
                     }
                     if let Some(id) = v["data"]["sessionId"]
@@ -398,7 +389,6 @@ impl Protocol {
                         self.pi_send(
                             "native-model",
                             json!({"type":"set_model","provider":provider,"modelId":id}),
-                            15,
                             stdin,
                         )?;
                     } else {
