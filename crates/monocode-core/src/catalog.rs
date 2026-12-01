@@ -30,57 +30,29 @@ pub struct RemoteCatalog {
 }
 
 pub fn remote_catalog_blocking(cwd: &str) -> Result<RemoteCatalog, String> {
-    let remote = crate::util::paths::parse_remote_path(cwd).ok_or("Invalid remote project")?;
     let connections = crate::remote::default_connections()?;
+    remote_catalog_with(&connections, cwd)
+}
+
+fn remote_catalog_with(
+    connections: &crate::remote::Connections,
+    cwd: &str,
+) -> Result<RemoteCatalog, String> {
+    let remote = crate::util::paths::parse_remote_path(cwd).ok_or("Invalid remote project")?;
     let machine = connections.machine_for_environment(&remote.environment_id)?;
-    let descriptor = connections.request(&machine.id, "environment.describe", json!({"supportedProviders":Kind::ALL.into_iter().map(|kind|kind.id()).collect::<Vec<_>>()}))?;
+    let descriptor = connections.descriptor(&machine.id)?;
     let providers: Vec<Kind> = descriptor["providers"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|value| value.as_str().and_then(Kind::parse))
         .collect();
-    let projects = connections.request(&machine.id, "projects.list", json!({}))?;
-    let projects = projects
-        .as_array()
-        .ok_or("Invalid remote projects response")?;
-    let mut project = projects.iter().find(|project| {
-        project["cwd"].as_str().is_some_and(|path| {
-            crate::util::paths::path_key(path) == crate::util::paths::path_key(&remote.host_path)
-        })
-    });
-    if project.is_none() {
-        for candidate in projects {
-            let listed = connections.request(
-                &machine.id,
-                "git.worktrees",
-                json!({"projectId":candidate["id"]}),
-            );
-            if listed
-                .ok()
-                .as_ref()
-                .and_then(|value| value["worktrees"].as_array())
-                .is_some_and(|trees| {
-                    trees.iter().any(|tree| {
-                        tree["missing"] != true
-                            && tree["path"].as_str().is_some_and(|path| {
-                                crate::util::paths::path_key(path)
-                                    == crate::util::paths::path_key(&remote.host_path)
-                            })
-                    })
-                })
-            {
-                project = Some(candidate);
-                break;
-            }
-        }
-    }
-    let project = project.ok_or("Remote project is unavailable")?;
-    let response = connections.request(
-        &machine.id,
-        "models.list",
-        json!({"projectId":project["id"]}),
-    )?;
+    let project = connections
+        .project_id(&machine.id, &remote.host_path)?
+        .ok_or("Remote project is unavailable")?;
+    let response = connections
+        .request(&machine.id, "models.list", json!({"projectId":project}))
+        .inspect_err(|_| connections.forget_project(&machine.id, &remote.host_path))?;
     remote_catalog_response(&response, providers)
 }
 
@@ -1113,6 +1085,41 @@ mod tests {
         };
         assert_eq!(defaults(Kind::Codex), ["codex:c"]);
         assert_eq!(defaults(Kind::Claude), ["claude:b"]);
+    }
+
+    #[test]
+    fn a_remote_catalog_refresh_asks_the_host_only_for_its_models() {
+        use crate::remote::test_host::host_fixture;
+        let reply = json!({"result":{"models":{"codex":[{"id":"gpt-fixture","name":"Fixture"}]},"errors":{}}});
+        let (url, requests, server) = host_fixture(vec![
+            json!({"result":{"protocolVersion":1,"environmentId":"env","name":"Server"}}),
+            json!({"result":{"protocolVersion":1,"environmentId":"env","providers":["codex"]}}),
+            json!({"result":[{"id":"p1","cwd":"/home/code"}]}),
+            reply.clone(),
+            reply,
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let connections = crate::remote::Connections::new(dir.path());
+        connections.connect("".into(), url, "a".repeat(43)).unwrap();
+        for _ in 0..2 {
+            let catalog = remote_catalog_with(&connections, "remote://env/home/code").unwrap();
+            assert_eq!(catalog.models[&Kind::Codex][0].id, "gpt-fixture");
+        }
+        server.join().unwrap();
+        let methods: Vec<_> = requests
+            .iter()
+            .map(|request| request.payload["method"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                "environment.describe",
+                "environment.describe",
+                "projects.list",
+                "models.list",
+                "models.list"
+            ]
+        );
     }
 
     #[test]

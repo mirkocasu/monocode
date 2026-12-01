@@ -85,8 +85,7 @@ pub(crate) fn configure_saved(store: Database, id: i64) -> Result<(), String> {
     };
     let client = monocode_core::remote::default_connections()?;
     let machine = binding.machine(&client)?;
-    let snapshot =
-        client.load_session(&machine.id, binding.session_id.as_deref().unwrap(), None)?;
+    let snapshot = client.load_session(&machine.id, binding.session_id.as_deref().unwrap())?;
     if snapshot["status"] == "running" {
         return Ok(());
     }
@@ -264,7 +263,7 @@ fn prepare_for_session(
             if source.environment != environment {
                 return Err("Attachment belongs to another machine".into());
             }
-            let snapshot = client.load_session(machine, &source.session, None)?;
+            let snapshot = client.load_session(machine, &source.session)?;
             let file = snapshot["session"]["blocks"]
                 .as_array()
                 .into_iter()
@@ -640,11 +639,12 @@ pub(crate) fn run_with_client(
             if tx.is_closed() {
                 return Ok(());
             }
-            let snapshot = client.load_session(&machine.id, &id, known.as_ref())?;
+            client.sync_session(&machine.id, &id, &mut known)?;
+            let snapshot = known.as_ref().ok_or("Invalid session snapshot")?;
             let revision = snapshot["revision"].as_u64();
             let running = snapshot["status"] == "running";
-            let current_approvals = approvals(&snapshot);
-            let current_question = question(&snapshot);
+            let current_approvals = approvals(snapshot);
+            let current_question = question(snapshot);
             let mut next = if running {
                 update("Working…", None)
             } else {
@@ -672,7 +672,7 @@ pub(crate) fn run_with_client(
                 .as_str()
                 .map(str::to_owned);
             next.model = snapshot["session"]["model"].as_str().map(str::to_owned);
-            (next.context, next.metrics) = accounting(&snapshot);
+            (next.context, next.metrics) = accounting(snapshot);
             let current_ids: HashSet<_> = current_approvals.iter().map(|a| a.id.clone()).collect();
             next.approvals_resolved = seen_approvals.difference(&current_ids).cloned().collect();
             next.approvals = current_approvals
@@ -761,7 +761,6 @@ pub(crate) fn run_with_client(
                 journal(&store, &binding)?;
                 dispatch_outbox(&client, &machine.id, &store, &mut binding)?;
             }
-            known = Some(snapshot);
             for _ in 0..15 {
                 if tx.is_closed() {
                     return Ok(());

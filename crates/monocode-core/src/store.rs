@@ -258,7 +258,7 @@ impl Store {
             };
             let client = crate::remote::default_connections()?;
             let machine = remote.machine(&client)?;
-            let mut snapshot = client.load_session(&machine.id, id, None)?;
+            let mut snapshot = client.load_session(&machine.id, id)?;
             crate::remote::attachments::qualify_snapshot(
                 &mut snapshot,
                 &remote.project.environment_id,

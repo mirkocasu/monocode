@@ -67,7 +67,7 @@ impl Conversation {
         self.loading = initial;
         let store = self.store.clone();
         let id = self.summary.id;
-        let known = self.remote_state.snapshot.clone();
+        let mut known = self.remote_state.snapshot.take();
         if self.remote_state.client.is_none() {
             self.remote_state.client = monocode_core::remote::default_connections().ok();
         }
@@ -89,11 +89,11 @@ impl Conversation {
             } else {
                 None
             };
-            let snapshot = remote
-                .session_id
-                .as_deref()
-                .map(|session| client.load_session(&machine.id, session, known.as_ref()))
-                .transpose()?;
+            let held_revision = known.as_ref().map(|s| s["revision"].clone());
+            if let Some(session) = remote.session_id.as_deref() {
+                client.sync_session(&machine.id, session, &mut known)?;
+            }
+            let snapshot = known;
             if let Some(snapshot) = snapshot.as_ref() {
                 let store = locked(&store)?;
                 let summary = store.register_remote_summary(&remote.project, snapshot)?;
@@ -102,9 +102,8 @@ impl Conversation {
                     .ok_or("Remote session identity is missing")?;
                 settings = store.agent_settings(summary.id)?.unwrap_or_default();
             }
-            let changed = initial
-                || known.as_ref().map(|s| &s["revision"])
-                    != snapshot.as_ref().map(|s| &s["revision"]);
+            let changed =
+                initial || held_revision.as_ref() != snapshot.as_ref().map(|s| &s["revision"]);
             let history = if changed {
                 let qualified = snapshot.as_ref().map(|snapshot| {
                     let mut snapshot = snapshot.clone();

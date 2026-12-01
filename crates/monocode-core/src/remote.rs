@@ -3,8 +3,11 @@
 pub mod attachments;
 pub mod commands;
 pub mod protocol;
+mod resolved;
 mod ssh;
 pub mod ssh_askpass;
+#[cfg(test)]
+pub(crate) mod test_host;
 
 use ssh::{Job, Tunnel, Tunnels};
 pub use ssh::{JobView, Prompt, SshTarget};
@@ -19,8 +22,19 @@ use serde_json::{json, Value};
 pub struct Connections {
     data_dir: PathBuf,
     store: Mutex<()>,
+    /// The machine records as last read, while the file still has the same
+    /// stamp: every request needs one, and another process may rewrite the file.
+    machines: Mutex<Option<Cached>>,
     tunnels: Tunnels,
     jobs: Mutex<HashMap<String, Arc<Job>>>,
+    /// One agent, so requests to a host reuse its connection.
+    agent: ureq::Agent,
+    resolved: Mutex<resolved::Resolved>,
+}
+
+struct Cached {
+    stamp: Option<(std::time::SystemTime, u64)>,
+    machines: Arc<Vec<StoredMachine>>,
 }
 
 impl Connections {
@@ -29,9 +43,57 @@ impl Connections {
         Self {
             data_dir: data_dir.as_ref().to_owned(),
             store: Mutex::new(()),
+            machines: Mutex::new(None),
             tunnels: Tunnels::default(),
             jobs: Mutex::new(HashMap::new()),
+            agent: ureq::AgentBuilder::new()
+                .redirects(0)
+                .timeout_connect(std::time::Duration::from_secs(5))
+                .timeout(std::time::Duration::from_secs(30))
+                .build(),
+            resolved: Mutex::default(),
         }
+    }
+
+    /// The saved machines, read again only when the file has changed.
+    fn machines(&self) -> Result<Arc<Vec<StoredMachine>>, String> {
+        let _guard = self
+            .store
+            .lock()
+            .map_err(|_| "Connection store is locked")?;
+        let path = self.store_path();
+        let stamp = std::fs::metadata(&path)
+            .ok()
+            .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
+        let mut cache = self
+            .machines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = cache.as_ref().filter(|cached| cached.stamp == stamp) {
+            return Ok(cached.machines.clone());
+        }
+        let machines = Arc::new(read(&path)?);
+        *cache = Some(Cached {
+            stamp,
+            machines: machines.clone(),
+        });
+        Ok(machines)
+    }
+
+    fn forget_resolved(&self, machine: &str) {
+        self.resolved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget_machine(machine);
+    }
+
+    /// Writes the machines, under the store lock the caller holds.
+    fn save(&self, machines: &[StoredMachine]) -> Result<(), String> {
+        *self
+            .machines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        write(&self.store_path(), machines)
     }
 
     fn store_path(&self) -> PathBuf {
@@ -39,9 +101,10 @@ impl Connections {
     }
 
     pub fn machine_for_environment(&self, environment_id: &str) -> Result<Machine, String> {
-        self.list()?
-            .into_iter()
+        self.machines()?
+            .iter()
             .find(|machine| machine.environment_id == environment_id)
+            .map(StoredMachine::public)
             .ok_or_else(|| "Machine is no longer connected".into())
     }
 
@@ -174,17 +237,13 @@ fn write(path: &Path, machines: &[StoredMachine]) -> Result<(), String> {
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 
 fn rpc(
+    agent: &ureq::Agent,
     endpoint: &str,
     token: &str,
     environment_id: Option<&str>,
     method: &str,
     params: Value,
 ) -> Result<Value, String> {
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout_connect(std::time::Duration::from_secs(5))
-        .timeout(std::time::Duration::from_secs(30))
-        .build();
     let payload = json!({ "version": 1, "environmentId": environment_id, "method": method, "params": params });
     let response = agent
         .post(&format!("{endpoint}/rpc"))
@@ -227,8 +286,14 @@ fn rpc(
 }
 
 /// Asks a host to describe itself, refusing one that speaks another protocol.
-fn describe(endpoint: &str, token: &str, environment_id: Option<&str>) -> Result<Value, String> {
+fn describe(
+    agent: &ureq::Agent,
+    endpoint: &str,
+    token: &str,
+    environment_id: Option<&str>,
+) -> Result<Value, String> {
     let descriptor = rpc(
+        agent,
         endpoint,
         token,
         environment_id,
@@ -289,14 +354,7 @@ fn connection_refused(error: &ureq::Transport) -> bool {
 
 impl Connections {
     pub fn list(&self) -> Result<Vec<Machine>, String> {
-        let _guard = self
-            .store
-            .lock()
-            .map_err(|_| "Connection store is locked")?;
-        Ok(read(&self.store_path())?
-            .iter()
-            .map(StoredMachine::public)
-            .collect())
+        Ok(self.machines()?.iter().map(StoredMachine::public).collect())
     }
 
     pub fn connect(&self, name: String, url: String, token: String) -> Result<Machine, String> {
@@ -305,7 +363,7 @@ impl Connections {
         if !valid_token(&token) {
             return Err("Enter the device token issued by monocode-host pair".into());
         }
-        let descriptor = describe(&endpoint, &token, None)?;
+        let descriptor = describe(&self.agent, &endpoint, &token, None)?;
         let environment_id = descriptor
             .get("environmentId")
             .and_then(Value::as_str)
@@ -341,7 +399,8 @@ impl Connections {
         };
         machines.retain(|m| m.id != id);
         machines.push(machine.clone());
-        write(&path, &machines)?;
+        self.save(&machines)?;
+        self.forget_resolved(&id);
         Ok(machine.public())
     }
 
@@ -353,7 +412,8 @@ impl Connections {
         let path = self.store_path();
         let mut machines = read(&path)?;
         machines.retain(|m| m.id != machine_id);
-        write(&path, &machines)?;
+        self.save(&machines)?;
+        self.forget_resolved(machine_id);
         self.tunnels.remove(machine_id);
         Ok(())
     }
@@ -375,16 +435,12 @@ impl Connections {
         if !commands::method_supported(method) {
             return Err("Unsupported remote operation".into());
         }
-        let machine = {
-            let _guard = self
-                .store
-                .lock()
-                .map_err(|_| "Connection store is locked")?;
-            read(&self.store_path())?
-                .into_iter()
-                .find(|m| m.id == machine_id)
-                .ok_or("Machine is no longer connected")?
-        };
+        let machine = self
+            .machines()?
+            .iter()
+            .find(|m| m.id == machine_id)
+            .cloned()
+            .ok_or("Machine is no longer connected")?;
         let tunnel_lease = if let Some(target) = &machine.ssh {
             Some(self.tunnels.endpoint(&machine.id, target)?)
         } else {
@@ -395,6 +451,7 @@ impl Connections {
             .map(|lease| lease.endpoint.as_str())
             .unwrap_or(&machine.endpoint);
         let response = rpc(
+            &self.agent,
             endpoint,
             &machine.token,
             Some(&machine.environment_id),
@@ -516,6 +573,7 @@ impl Connections {
                 job.message("Opening the secure connection…");
                 let tunnel = Tunnel::start(&target, Some(&job), Some(&askpass))?;
                 let descriptor = describe(
+                    &state.agent,
                     &format!("http://127.0.0.1:{}", tunnel.port),
                     &machine.token,
                     Some(&machine.environment_id),
@@ -569,7 +627,8 @@ impl Connections {
                 }
                 machines.retain(|m| m.id != machine.id);
                 machines.push(machine.clone());
-                write(&path, &machines)?;
+                state.save(&machines)?;
+                state.forget_resolved(&machine.id);
                 state.tunnels.insert(machine.id.clone(), tunnel);
                 Ok(machine.public())
             });
@@ -601,16 +660,12 @@ impl Connections {
         machine_id: &str,
         upgrade: bool,
     ) -> Result<String, String> {
-        let machine = {
-            let _guard = self
-                .store
-                .lock()
-                .map_err(|_| "Connection store is locked")?;
-            read(&self.store_path())?
-                .into_iter()
-                .find(|m| m.id == machine_id)
-                .ok_or("Machine is no longer connected")?
-        };
+        let machine = self
+            .machines()?
+            .iter()
+            .find(|m| m.id == machine_id)
+            .cloned()
+            .ok_or("Machine is no longer connected")?;
         let target = machine
             .ssh
             .clone()
@@ -635,58 +690,7 @@ impl Connections {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-    struct ReceivedRequest {
-        headers: String,
-        payload: Value,
-    }
-
-    fn host_fixture(
-        responses: Vec<Value>,
-    ) -> (
-        String,
-        std::sync::mpsc::Receiver<ReceivedRequest>,
-        std::thread::JoinHandle<()>,
-    ) {
-        use std::io::{BufRead, BufReader};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let server = std::thread::spawn(move || {
-            for response in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                stream
-                    .set_read_timeout(Some(std::time::Duration::from_secs(3)))
-                    .unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut headers = String::new();
-                let mut length = 0;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line == "\r\n" {
-                        break;
-                    }
-                    if let Some((key, value)) = line.split_once(':') {
-                        if key.eq_ignore_ascii_case("content-length") {
-                            length = value.trim().parse().unwrap();
-                        }
-                    }
-                    headers.push_str(&line);
-                }
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
-                let _ = sender.send(ReceivedRequest {
-                    headers,
-                    payload: serde_json::from_slice(&body).unwrap(),
-                });
-                let body = response.to_string();
-                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
-            }
-        });
-        (endpoint, receiver, server)
-    }
-
+    use test_host::host_fixture;
     #[test]
     fn existing_store_remains_compatible_and_credentials_are_private() {
         let dir = tempfile::tempdir().unwrap();
@@ -709,6 +713,48 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[test]
+    fn machine_records_are_read_again_only_when_the_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-machines.json");
+        std::fs::write(&path, r#"[{"id":"old","name":"server","endpoint":"https://host.example","environmentId":"env","token":"private"}]"#).unwrap();
+        let connections = Connections::new(dir.path());
+        let first = connections.machines().unwrap();
+        assert!(Arc::ptr_eq(&first, &connections.machines().unwrap()));
+        assert_eq!(
+            connections.machine_for_environment("env").unwrap().id,
+            "old"
+        );
+        assert!(Arc::ptr_eq(&first, &connections.machines().unwrap()));
+        std::fs::write(&path, "[]").unwrap();
+        let changed = connections.machines().unwrap();
+        assert!(!Arc::ptr_eq(&first, &changed));
+        assert!(changed.is_empty());
+        connections
+            .connect("".into(), "http://127.0.0.1:9".into(), "a".repeat(43))
+            .unwrap_err();
+        assert!(Arc::ptr_eq(&changed, &connections.machines().unwrap()));
+    }
+
+    #[test]
+    fn requests_to_one_host_share_a_connection() {
+        let (url, connections, server) = test_host::keep_alive_host(vec![
+            json!({ "result": { "protocolVersion": 1, "environmentId": "env", "name": "Server" }}),
+            json!({ "result": { "projects": [] } }),
+            json!({ "result": { "projects": [] } }),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let client = Connections::new(dir.path());
+        let machine = client.connect("".into(), url, "a".repeat(43)).unwrap();
+        for _ in 0..2 {
+            client
+                .request(&machine.id, "projects.list", json!({}))
+                .unwrap();
+        }
+        server.join().unwrap();
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]
