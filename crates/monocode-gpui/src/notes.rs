@@ -421,6 +421,7 @@ impl Notes {
         self.project_open = false;
         self.selected = id;
         self.dirty = false;
+        self.error = None;
         let note = self
             .notes
             .iter()
@@ -1322,6 +1323,7 @@ mod tests {
             .update(cx, |notes, _, cx| {
                 assert!(notes.selected.is_some());
                 assert!(!notes.dirty && notes.debounce.is_none());
+                notes.error = Some("Source conversation no longer exists.".into());
                 let other = notes.notes[1].id.clone();
                 notes.select(other, cx);
             })
@@ -1332,6 +1334,10 @@ mod tests {
                 assert!(
                     !notes.dirty && notes.debounce.is_none(),
                     "a load is not an edit, so it schedules no save"
+                );
+                assert!(
+                    notes.error.is_none(),
+                    "another note starts without the old error"
                 );
             })
             .unwrap();

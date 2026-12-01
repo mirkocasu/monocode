@@ -220,9 +220,10 @@ impl Automations {
         self.error = Some(error);
         self.refresh_failed = false;
     }
-    pub(crate) fn set_database(&mut self, database: Database, cx: &mut Context<Self>) {
+    /// The folders load with the next [`Self::set_context`], which every
+    /// open sends.
+    pub(crate) fn set_database(&mut self, database: Database) {
         self.database = Some(database);
-        self.load_folders(cx);
     }
     pub(crate) fn set_appearances(
         &mut self,
@@ -250,12 +251,9 @@ impl Automations {
         projects: Vec<String>,
         cx: &mut Context<Self>,
     ) {
-        let moved = self.cwd != cwd;
         self.cwd = cwd;
         self.projects = projects;
-        if moved {
-            self.load_folders(cx);
-        }
+        self.load_folders(cx);
         cx.notify();
     }
     /// Runs `proceed` right away, or after the user agrees to drop the open
@@ -382,7 +380,13 @@ impl Automations {
                     .unwrap_or(&this.cwd)
                     == expected
                 {
-                    this.folders = result.map(|g| g.folders).unwrap_or_default();
+                    match result {
+                        Ok(groups) => this.folders = groups.folders,
+                        Err(error) => {
+                            this.folders.clear();
+                            this.report(format!("Session folders could not be read: {error}"));
+                        }
+                    }
                     cx.notify();
                 }
             });
@@ -1291,6 +1295,58 @@ mod tests {
         });
         cx.run_until_parked();
         (window, saved)
+    }
+
+    #[gpui::test]
+    fn each_open_reads_the_folders_and_says_when_it_cannot(cx: &mut TestAppContext) {
+        let (window, _) = open(cx);
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let database: Database = Arc::new(Mutex::new(store));
+        let reopen = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |view, _, cx| {
+                    view.set_context("/work/app".into(), vec![], cx)
+                })
+                .unwrap();
+            cx.run_until_parked();
+        };
+        window
+            .update(cx, |view, _, _| view.set_database(database.clone()))
+            .unwrap();
+        reopen(cx);
+        window
+            .update(cx, |view, _, _| assert!(view.folders.is_empty()))
+            .unwrap();
+
+        // A folder made in the sidebar while Automations was closed.
+        let mut groups = monocode_core::session_groups::Groups::default();
+        groups.create_folder(&[1], "folder".into());
+        locked(&database)
+            .unwrap()
+            .save_groups("/work/app", &groups)
+            .unwrap();
+        reopen(cx);
+        window
+            .update(cx, |view, _, _| assert_eq!(view.folders.len(), 1))
+            .unwrap();
+
+        let poisoned = database.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("leave the store lock poisoned");
+        })
+        .join();
+        reopen(cx);
+        window
+            .update(cx, |view, _, _| {
+                assert!(view.folders.is_empty());
+                assert!(
+                    view.error
+                        .as_deref()
+                        .is_some_and(|error| error.starts_with("Session folders could not be read"))
+                );
+            })
+            .unwrap();
     }
 
     #[gpui::test]

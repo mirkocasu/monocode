@@ -142,17 +142,16 @@ pub(crate) struct Inbox {
 /// answer stay, so a temporary outage never empties it.
 fn merge(previous: &Snapshot, mut fresh: Snapshot) -> Snapshot {
     // `gh auth status` fails offline as well, so a GitHub that was connected
-    // a moment ago and is not now is an outage, not a sign-out. Signing out
+    // a moment ago, with gh still installed, is in an outage rather than
+    // signed out, and stays connected until it answers again. Signing out
     // from the connection dialog updates the connection first.
-    if previous
-        .connections
-        .get("github")
-        .is_some_and(|s| s.connected)
+    if let Some(status) = previous.connections.get("github").filter(|s| s.connected)
         && fresh
             .connections
             .get("github")
-            .is_some_and(|s| !s.connected)
+            .is_some_and(|s| !s.connected && s.installed)
     {
+        fresh.connections.insert("github".into(), status.clone());
         fresh
             .errors
             .entry("github".into())
@@ -1183,20 +1182,35 @@ mod tests {
 
     #[test]
     fn an_offline_github_keeps_its_rows_and_the_source() {
-        let mut previous = connected(&["github", "linear"]);
-        previous.items = vec![item("github", 1, "2026-01-02T00:00:00Z")];
-        let mut fresh = connected(&["linear"]);
-        fresh.connections.insert("github".into(), Status::default());
-        fresh.items = vec![item("linear", 2, "2026-01-03T00:00:00Z")];
-
-        let merged = merge(&previous, fresh);
-        assert!(merged.errors.contains_key("github"));
-        assert_eq!(
-            merged.items.iter().map(|i| i.number).collect::<Vec<_>>(),
-            [2, 1],
-            "the last GitHub rows stay, newest first"
-        );
-        assert_eq!(fallback_source(&merged, "github"), None);
+        let offline = || {
+            let mut fresh = connected(&["linear"]);
+            fresh.connections.insert(
+                "github".into(),
+                Status {
+                    installed: true,
+                    ..Default::default()
+                },
+            );
+            fresh.items = vec![item("linear", 2, "2026-01-03T00:00:00Z")];
+            fresh
+        };
+        let mut merged = connected(&["github", "linear"]);
+        merged.items = vec![item("github", 1, "2026-01-02T00:00:00Z")];
+        // The outage outlasts several polls.
+        for _ in 0..3 {
+            merged = merge(&merged, offline());
+            assert!(merged.errors.contains_key("github"));
+            assert!(
+                merged.connections["github"].connected,
+                "it stays in the source bar"
+            );
+            assert_eq!(
+                merged.items.iter().map(|i| i.number).collect::<Vec<_>>(),
+                [2, 1],
+                "the last GitHub rows stay, newest first"
+            );
+            assert_eq!(fallback_source(&merged, "github"), None);
+        }
     }
 
     #[test]
@@ -1206,6 +1220,16 @@ mod tests {
         let merged = merge(&connected(&["linear"]), fresh);
         assert!(merged.errors.is_empty());
         assert_eq!(fallback_source(&merged, "github"), Some("linear"));
+
+        let mut fresh = connected(&["linear"]);
+        fresh.connections.insert("github".into(), Status::default());
+        let mut previous = connected(&["github", "linear"]);
+        previous.items = vec![item("github", 1, "2026-01-02T00:00:00Z")];
+        let merged = merge(&previous, fresh);
+        assert!(
+            merged.errors.is_empty() && merged.items.is_empty(),
+            "without gh installed it is gone, not offline"
+        );
     }
 
     #[test]

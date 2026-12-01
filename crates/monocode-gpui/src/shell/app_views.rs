@@ -387,7 +387,7 @@ impl Shell {
             let cwd = self.workspace.project.clone();
             let projects = self.workspace.projects.clone();
             let view = cx.new(|cx| automations::Automations::new(service, cwd, projects, cx));
-            view.update(cx, |view, cx| view.set_database(self.store.clone(), cx));
+            view.update(cx, |view, _| view.set_database(self.store.clone()));
             self.app_view_events.push(cx.subscribe_in(
                 &view,
                 window,
