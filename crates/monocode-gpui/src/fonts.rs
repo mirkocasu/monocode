@@ -196,6 +196,7 @@ mod tests {
         assert!(font.fallbacks.is_none());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn system_font_resolves_medium_to_its_own_face() {
         use gpui::{FontRun, FontWeight, PlatformTextSystem, font, px};

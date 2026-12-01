@@ -25,6 +25,9 @@ use std::{
 pub(crate) const ATLAS_MAX_SIDE: u32 = 16384;
 /// A failed load is shown for this long, then tried again by the next draw.
 const ERROR_TTL: Duration = Duration::from_secs(10);
+/// Images asked for this recently stay, even past the budget: they are most
+/// likely on screen, and evicting one only makes its view load it again.
+const KEEP_RECENT: Duration = Duration::from_secs(2);
 
 struct Caches {
     thumbnails: Entity<BoundedImages>,
@@ -83,6 +86,8 @@ type Loaded = Result<Arc<RenderImage>, ImageCacheError>;
 enum Entry {
     Loading {
         views: HashSet<EntityId>,
+        /// Whether a trim took this image before, so its view asked again.
+        reload: bool,
         _task: Task<()>,
     },
     Ready {
@@ -95,8 +100,9 @@ enum Entry {
     },
 }
 impl Entry {
-    fn expired_error(&self) -> bool {
-        matches!(self, Entry::Ready { result: Err(_), loaded, .. } if loaded.elapsed() >= ERROR_TTL)
+    fn expired_error(&self, now: Instant) -> bool {
+        matches!(self, Entry::Ready { result: Err(_), loaded, .. }
+            if now.saturating_duration_since(*loaded) >= ERROR_TTL)
     }
 }
 
@@ -106,6 +112,11 @@ pub(crate) struct BoundedImages {
     bytes: usize,
     entries: HashMap<u64, Entry>,
     trimming: bool,
+    /// A trim once the newest loads are no longer recent, so a burst does not
+    /// stay over the budget until the next load.
+    follow_up: Option<Task<()>>,
+    /// Keys a trim evicted since the last follow-up.
+    evicted: HashSet<u64>,
     this: WeakEntity<Self>,
 }
 
@@ -117,6 +128,8 @@ impl BoundedImages {
             bytes: 0,
             entries: HashMap::new(),
             trimming: false,
+            follow_up: None,
+            evicted: HashSet::new(),
             this: cx.weak_entity(),
         })
     }
@@ -134,8 +147,9 @@ impl BoundedImages {
     where
         F: Future<Output = Loaded> + Send + 'static,
     {
+        let now = cx.background_executor().now();
         match self.entries.get_mut(&key) {
-            Some(entry) if entry.expired_error() => {
+            Some(entry) if entry.expired_error(now) => {
                 self.entries.remove(&key);
             }
             Some(Entry::Ready {
@@ -144,7 +158,7 @@ impl BoundedImages {
                 views,
                 ..
             }) => {
-                *used = Instant::now();
+                *used = now;
                 views.insert(view);
                 return Some(result.clone());
             }
@@ -168,6 +182,7 @@ impl BoundedImages {
             key,
             Entry::Loading {
                 views: HashSet::from([view]),
+                reload: self.evicted.remove(&key),
                 _task: task,
             },
         );
@@ -175,12 +190,12 @@ impl BoundedImages {
     }
 
     fn finish(&mut self, key: u64, result: Loaded, cx: &mut Context<Self>) {
-        let Some(Entry::Loading { views, .. }) = self.entries.remove(&key) else {
+        let Some(Entry::Loading { views, reload, .. }) = self.entries.remove(&key) else {
             return;
         };
         let bytes = result.as_deref().map_or(0, decoded_bytes);
         self.bytes += bytes;
-        let now = Instant::now();
+        let now = cx.background_executor().now();
         self.entries.insert(
             key,
             Entry::Ready {
@@ -191,18 +206,34 @@ impl BoundedImages {
                 views: views.clone(),
             },
         );
-        self.entries.retain(|_, entry| !entry.expired_error());
+        self.entries.retain(|_, entry| !entry.expired_error(now));
         let app: &mut App = cx;
         for view in views {
             app.notify(view);
         }
-        if self.bytes > self.budget && !self.trimming {
+        if self.bytes <= self.budget {
+            return;
+        }
+        if !self.trimming {
             self.trimming = true;
             // Evict after this frame, never while a window is mid-draw.
             let this = self.this.clone();
             cx.defer(move |cx| {
                 let _ = this.update(cx, |this, cx| this.trim_to(this.budget, cx));
             });
+        }
+        // A view that only asks again for an image a trim took must not start
+        // another round: when more is on screen than the budget holds, the
+        // trims would keep evicting and reloading what is shown.
+        if !reload && self.follow_up.is_none() {
+            self.follow_up = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(2 * KEEP_RECENT).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.follow_up = None;
+                    this.evicted.clear();
+                    this.trim_to(this.budget, cx);
+                });
+            }));
         }
     }
 
@@ -212,10 +243,12 @@ impl BoundedImages {
     }
 
     /// Evict the least recently drawn images until at most `target` bytes are
-    /// left, but never the newest. Each view that drew an evicted image is
-    /// notified, so it paints again instead of replaying the dropped sprite.
+    /// left, but none asked for within [`KEEP_RECENT`]. Each view that drew an
+    /// evicted image is notified, so it paints again instead of replaying the
+    /// dropped sprite.
     fn trim_to(&mut self, target: usize, cx: &mut Context<Self>) {
         self.trimming = false;
+        let now = cx.background_executor().now();
         let mut by_use: Vec<(Instant, u64)> = self
             .entries
             .iter()
@@ -224,12 +257,11 @@ impl BoundedImages {
                     result: Ok(_),
                     used,
                     ..
-                } => Some((*used, key)),
+                } if now.saturating_duration_since(*used) >= KEEP_RECENT => Some((*used, key)),
                 _ => None,
             })
             .collect();
         by_use.sort_unstable();
-        by_use.pop();
         let mut affected = HashSet::new();
         for (_, key) in by_use {
             if self.bytes <= target {
@@ -244,6 +276,7 @@ impl BoundedImages {
             {
                 self.bytes -= bytes;
                 cx.drop_image(image, None);
+                self.evicted.insert(key);
                 affected.extend(views);
             }
         }
@@ -435,6 +468,7 @@ mod tests {
             assert!(
                 request(&cache, key, view, || Ok(solid(64, 64)), cx).is_some_and(|r| r.is_ok())
             );
+            cx.executor().advance_clock(KEEP_RECENT);
         }
         assert!(request(&cache, 2, view, || Ok(solid(64, 64)), cx).is_none());
         cx.run_until_parked();
@@ -446,7 +480,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_burst_of_loads_is_trimmed_at_once_not_after_a_wait(cx: &mut TestAppContext) {
+    fn a_burst_of_loads_is_trimmed_once_it_is_no_longer_recent(cx: &mut TestAppContext) {
         let image = 32 * 32 * 4;
         let cache = cache(4096, 2 * image, cx);
         let view = view_id(cx);
@@ -454,10 +488,51 @@ mod tests {
             request(&cache, key, view, || Ok(solid(32, 32)), cx);
         }
         cx.run_until_parked();
+        // Nothing else loads, and nobody draws the burst again.
+        cx.executor().advance_clock(2 * KEEP_RECENT);
+        cx.run_until_parked();
         cache.update(cx, |cache, _| {
             assert!(cache.bytes <= 2 * image, "{} bytes kept", cache.bytes);
             assert!(!cache.entries.is_empty());
         });
+    }
+
+    #[gpui::test]
+    fn images_shown_past_the_budget_are_not_reloaded_over_and_over(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Probe;
+        let image = 32 * 32 * 4;
+        let cache = cache(4096, 2 * image, cx);
+        let shown = cx.update(|cx| cx.new(|_| Probe));
+        let notified = Rc::new(Cell::new(true));
+        cx.update(|cx| {
+            let notified = notified.clone();
+            cx.observe(&shown, move |_, _| notified.set(true)).detach()
+        });
+        let loads = Arc::new(AtomicUsize::new(0));
+        // A cached view: it asks for its four images only when told to paint.
+        for _ in 0..20 {
+            if notified.replace(false) {
+                for key in 0..4 {
+                    let loads = loads.clone();
+                    request(
+                        &cache,
+                        key,
+                        shown.entity_id(),
+                        move || {
+                            loads.fetch_add(1, Ordering::Relaxed);
+                            Ok(solid(32, 32))
+                        },
+                        cx,
+                    );
+                }
+            }
+            cx.run_until_parked();
+            cx.executor().advance_clock(2 * KEEP_RECENT);
+            cx.run_until_parked();
+        }
+        let loads = loads.load(Ordering::Relaxed);
+        assert!(loads <= 8, "{loads} loads for four images");
     }
 
     #[gpui::test]
@@ -480,6 +555,7 @@ mod tests {
         let first = drew.entity_id();
         request(&cache, 1, first, || Ok(solid(32, 32)), cx);
         cx.run_until_parked();
+        cx.executor().advance_clock(KEEP_RECENT);
         let before = seen[0].get();
         request(&cache, 2, other.entity_id(), || Ok(solid(32, 32)), cx);
         cx.run_until_parked();

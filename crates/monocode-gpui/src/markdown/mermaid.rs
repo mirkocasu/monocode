@@ -103,12 +103,13 @@ fn remember(key: PreviewKey, result: PreviewResult, cx: &mut App) {
     crate::image_memory::release(evicted, cx);
 }
 
-/// Pixels per diagram unit: the display's own scale, but no more than what the
-/// preview's tallest box or the side limit can show.
+/// Pixels per diagram unit: at least two, since a small diagram is stretched to
+/// the pane's width and the window can move to a sharper display, but no more
+/// than what the preview's tallest box or the side limit can show.
 fn raster_scale(width: f32, height: f32, device_scale: f32) -> f32 {
-    device_scale
-        .max(1.)
-        .min((MAX_PREVIEW_HEIGHT - 2. * PREVIEW_PADDING) * device_scale.max(1.) / height)
+    let scale = device_scale.max(2.);
+    scale
+        .min((MAX_PREVIEW_HEIGHT - 2. * PREVIEW_PADDING) * scale / height)
         .min(MAX_IMAGE_SIDE / width.max(height))
 }
 
@@ -956,9 +957,10 @@ mod tests {
 
     #[test]
     fn rasterising_never_asks_for_more_than_the_display_or_the_preview_can_show() {
-        // A retina display gets two pixels per unit, a plain one gets one.
+        // Two pixels per unit on any display, as many as a sharper one has.
         assert_eq!(raster_scale(400., 200., 2.), 2.);
-        assert_eq!(raster_scale(400., 200., 1.), 1.);
+        assert_eq!(raster_scale(400., 200., 1.), 2.);
+        assert_eq!(raster_scale(400., 200., 3.), 3.);
         // A tall diagram is shown at most 608pt high, so no more pixels than that.
         let tall = raster_scale(300., 2000., 2.);
         assert!(2000. * tall <= (MAX_PREVIEW_HEIGHT - 2. * PREVIEW_PADDING) * 2. + 0.01);

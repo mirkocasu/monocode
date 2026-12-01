@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 const CHECK: Duration = Duration::from_secs(5);
 /// How long every window has to be in the background first.
 const BACKGROUND_AFTER: Duration = Duration::from_secs(10);
+/// An inactive window can stay in view while agents keep drawing in it; clear
+/// again no sooner than this.
+const AGAIN_AFTER: Duration = Duration::from_secs(300);
 /// Texture bytes, over every window, past which unused sprites are evicted.
 const ATLAS_BUDGET: u64 = 192 << 20;
 /// Frames a sprite may sit unused before it can be evicted, tried from the
@@ -26,25 +29,35 @@ enum Step {
 #[derive(Default)]
 struct Governor {
     inactive_since: Option<Instant>,
-    cleared_at: Option<u64>,
+    /// When the last clear of this background stretch ran.
+    cleared: Option<Instant>,
+    /// Frames drawn when the last clear ran.
+    cleared_frames: Option<u64>,
 }
 impl Governor {
     fn step(&mut self, now: Instant, active: bool, usage: AtlasUsage) -> Step {
         if active {
             self.inactive_since = None;
-            return if usage.bytes > ATLAS_BUDGET {
-                Step::Evict
-            } else {
-                Step::Wait
-            };
+            self.cleared = None;
+        } else {
+            let since = *self.inactive_since.get_or_insert(now);
+            // Nothing drawn since the last clear: there is nothing new to drop.
+            let due = now.duration_since(since) >= BACKGROUND_AFTER
+                && self.cleared_frames != Some(usage.frames)
+                && self
+                    .cleared
+                    .is_none_or(|at| now.duration_since(at) >= AGAIN_AFTER);
+            if due {
+                self.cleared = Some(now);
+                self.cleared_frames = Some(usage.frames);
+                return Step::Clear;
+            }
         }
-        let since = *self.inactive_since.get_or_insert(now);
-        // Nothing drawn since the last clear: there is nothing new to drop.
-        if now.duration_since(since) >= BACKGROUND_AFTER && self.cleared_at != Some(usage.frames) {
-            self.cleared_at = Some(usage.frames);
-            return Step::Clear;
+        if usage.bytes > ATLAS_BUDGET {
+            Step::Evict
+        } else {
+            Step::Wait
         }
-        Step::Wait
     }
 }
 
@@ -127,6 +140,22 @@ mod tests {
         assert_eq!(governor.step(later(410), true, usage(900, 1)), Step::Wait);
         assert_eq!(governor.step(later(420), false, usage(900, 1)), Step::Wait);
         assert_eq!(governor.step(later(430), false, usage(900, 1)), Step::Clear);
+    }
+
+    #[test]
+    fn a_window_drawing_in_the_background_is_cleared_once_per_interval() {
+        let mut governor = Governor::default();
+        let start = Instant::now();
+        let mut clears = 0;
+        for tick in 0..=(AGAIN_AFTER.as_secs() / 5) {
+            let at = start + Duration::from_secs(tick * 5);
+            if governor.step(at, false, usage(tick * 300, 1)) == Step::Clear {
+                clears += 1;
+            }
+        }
+        assert_eq!(clears, 1);
+        let at = start + AGAIN_AFTER + BACKGROUND_AFTER;
+        assert_eq!(governor.step(at, false, usage(1 << 20, 1)), Step::Clear);
     }
 
     fn pixel() -> Arc<RenderImage> {
