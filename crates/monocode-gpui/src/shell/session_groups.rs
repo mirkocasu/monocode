@@ -1163,6 +1163,10 @@ impl Shell {
         )
     }
 
+    /// A search opens every group, folded or not.
+    pub(super) fn group_expanded(&self, collapsed: bool) -> bool {
+        !collapsed || !self.query.is_empty()
+    }
     /// A virtualized group renders its header separately from its member cards.
     pub(super) fn sidebar_group_header(&self, entry: &Entry, cx: &mut Context<Self>) -> AnyElement {
         let folders = self.project_groups();
@@ -1214,7 +1218,7 @@ impl Shell {
             ),
             Entry::Pinned { .. } | Entry::Session(_) => return div().into_any(),
         };
-        let expanded = !collapsed;
+        let expanded = self.group_expanded(collapsed);
         let folder_id = key.strip_prefix("folder:").map(str::to_string);
         folder_id
             .as_ref()

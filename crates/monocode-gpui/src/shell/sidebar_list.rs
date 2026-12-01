@@ -396,7 +396,7 @@ impl Shell {
                 ),
             };
             rows.push(Row::Group(entry.clone()));
-            let expanded = !collapsed || !self.query.is_empty();
+            let expanded = self.group_expanded(collapsed);
             if expanded {
                 let kind = session_groups::GroupKind::of(entry).expect("a group entry");
                 rows.extend(
