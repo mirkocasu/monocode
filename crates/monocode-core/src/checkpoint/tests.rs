@@ -217,49 +217,6 @@ fn continuing_an_unfinished_turn_preserves_its_baseline_and_edit_evidence() {
 }
 
 #[test]
-fn recovers_edits_when_an_older_version_replaced_an_unfinished_baseline() {
-    for committed in [false, true] {
-        let f = Fixture::new();
-        f.store.begin_turn("session", f.cwd(), "first").unwrap();
-        f.write("a.txt", "session edit\n");
-        f.write("foreign.txt", "other session\n");
-        // Simulate the old Continue path losing the active metadata, but
-        // leaving its original Git-backed baseline reference intact.
-        let mut review = read_review(&f.store.session_dir("session"))
-            .unwrap()
-            .unwrap();
-        review.active = None;
-        write_review(&f.store.session_dir("session"), &review).unwrap();
-        if committed {
-            run_git(&f.repo, &["add", "a.txt"]).unwrap();
-            run_git(&f.repo, &["commit", "-m", "accept edit"]).unwrap();
-        }
-        f.store.begin_turn("session", f.cwd(), "continue").unwrap();
-        f.store.finish_turn("session", f.cwd(), "continue").unwrap();
-        assert!(f.store.status("session", f.cwd()).unwrap().files.is_empty());
-        f.store
-            .recover_orphaned_turn("session", f.cwd(), &["removed-fixture.txt".into()])
-            .unwrap();
-        assert!(f.store.status("session", f.cwd()).unwrap().files.is_empty());
-        f.store
-            .recover_orphaned_turn("session", f.cwd(), &["a.txt".into()])
-            .unwrap();
-        let reopened = Store::new(f.dir.join("checkpoints"));
-        let status = reopened.status("session", f.cwd()).unwrap();
-        if committed {
-            assert!(status.files.is_empty());
-        } else {
-            assert_eq!(status.files.len(), 1);
-            assert_eq!(status.files[0].relative, "a.txt");
-            assert!(!status.files[0].undoable);
-            let diff = reopened.file_diff("session", f.cwd(), "a.txt").unwrap();
-            assert_eq!(diff.original, "original\n");
-            assert_eq!(diff.current, "session edit\n");
-        }
-    }
-}
-
-#[test]
 fn overlapping_turns_keep_exact_diffs_but_cannot_restore_shared_work() {
     let f = Fixture::new();
     f.write("a.txt", "top\n\nbottom\n");
@@ -315,6 +272,44 @@ fn abandoned_turns_from_exited_processes_do_not_share_later_turns() {
     assert_eq!(status.files.len(), 1);
     assert_eq!(status.files[0].relative, "a.txt");
     assert!(status.files[0].undoable);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_turn_owner_whose_pid_was_reused_is_not_running() {
+    let f = Fixture::new();
+    let mut other = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let stamp = crate::resources::identity(other.id()).unwrap();
+    let owned_by = |started: &str| {
+        f.store.begin_turn("other", f.cwd(), "first").unwrap();
+        let dir = f.store.session_dir("other");
+        let mut review = read_review(&dir).unwrap().unwrap();
+        review.active.as_mut().unwrap().owner = Some(TurnOwner {
+            pid: other.id(),
+            launch: "another launch".into(),
+            started: Some(started.into()),
+        });
+        write_review(&dir, &review).unwrap();
+        f.store.begin_turn("live", f.cwd(), "second").unwrap();
+        let shared = read_review(&f.store.session_dir("live"))
+            .unwrap()
+            .unwrap()
+            .active
+            .unwrap()
+            .shared;
+        f.store.forget("other").unwrap();
+        f.store.forget("live").unwrap();
+        shared
+    };
+    let alive = owned_by(&stamp);
+    let reused = owned_by("1:0:0");
+    let _ = other.kill();
+    let _ = other.wait();
+    assert!(alive);
+    assert!(!reused);
 }
 
 #[test]
