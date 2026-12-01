@@ -7,7 +7,6 @@
 //! Everything here blocks: callers run it on a background executor. Deduping
 //! and timing out Git actions is the caller's job, as is telling the Changes
 //! panel that Git changed after an action.
-#![allow(dead_code)]
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -779,13 +778,19 @@ fn highlight_in_background(path: &str, text: String) -> Option<String> {
 }
 
 /// A background highlight's palette and the lines finished from `from` on.
-pub(crate) fn file_highlight(job: &str, from: usize) -> Value {
-    let jobs = jobs();
-    let Some(job) = jobs.jobs.get(job) else {
+/// A job that has handed over its last line is dropped with the reply.
+pub(crate) fn file_highlight(id: &str, from: usize) -> Value {
+    let mut jobs = jobs();
+    let Some(job) = jobs.jobs.get(id) else {
         return json!({ "palette": [], "lines": [], "done": true });
     };
     let lines: Vec<Value> = job.lines.iter().skip(from).map(runs_json).collect();
-    json!({ "palette": job.palette, "lines": lines, "done": job.done })
+    let reply = json!({ "palette": job.palette, "lines": lines, "done": job.done });
+    if job.done {
+        jobs.jobs.remove(id);
+        jobs.order.retain(|queued| queued != id);
+    }
+    reply
 }
 
 #[cfg(test)]
@@ -1040,6 +1045,20 @@ mod tests {
         assert_eq!(first, "fn main() { let s = \"x\"; }");
         assert_eq!(file_highlight(&job, lines.len())["lines"], json!([]));
         assert_eq!(file_highlight("missing", 0)["done"], true);
+    }
+
+    #[test]
+    fn a_finished_highlight_is_dropped_once_the_phone_has_read_it() {
+        let text = "fn main() { let s = \"x\"; }\n".repeat(8_000);
+        let job = highlight_in_background("big.rs", text).unwrap();
+        let started = std::time::Instant::now();
+        while !jobs().jobs.get(&job).is_some_and(|j| j.done) && started.elapsed().as_secs() < 60 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(jobs().jobs.contains_key(&job), "kept until it is read");
+        assert_eq!(file_highlight(&job, 0)["done"], true);
+        assert!(!jobs().jobs.contains_key(&job));
+        assert!(!jobs().order.contains(&job));
     }
 
     #[test]
