@@ -7,9 +7,11 @@
 //!
 //! A periodic job registers a cadence and a [`Rule`] naming the visibility it
 //! runs in. One loop sleeps until the next job that may run is due and parks
-//! when there is none, so a hidden app has no timers ticking. A visibility
-//! change runs every job that may run in the new state once at once, so a job
-//! sees the new state without waiting for its cadence. A job that has nothing
+//! when there is none, so a hidden app has no timers ticking. When the app is
+//! shown or hidden, every job that may run in the new state runs once at
+//! once, so a job sees the new state without waiting for its cadence; a focus
+//! change alone runs only the jobs it lets run again, since focus moves
+//! often and the other jobs run the same either way. A job that has nothing
 //! to do returns [`Next::Idle`] and sleeps until it is woken.
 use gpui::{App, Context, Global, Subscription, Window};
 use std::{
@@ -82,7 +84,7 @@ pub(crate) enum Next {
     /// After its cadence.
     Every,
     After(Duration),
-    /// Not until [`wake`] or a visibility change.
+    /// Not until [`wake`], or until the app is shown or hidden.
     Idle,
     /// Never again.
     Done,
@@ -152,9 +154,10 @@ impl Queue {
         if self.seen == Some(visibility) {
             return;
         }
-        if self.seen.is_some() {
+        if let Some(seen) = self.seen {
+            let shown = seen.is_visible() != visibility.is_visible();
             for slot in self.entries.iter_mut().filter(|s| !s.running) {
-                if slot.rule.allows(visibility) {
+                if slot.rule.allows(visibility) && (shown || !slot.rule.allows(seen)) {
                     slot.due = Some(now);
                 }
             }
@@ -243,10 +246,12 @@ pub(crate) fn every<T: 'static>(
     mut job: impl FnMut(&mut T, Tick, &mut Context<T>) -> Next + 'static,
 ) -> JobId {
     let view = cx.weak_entity();
-    every_app(cx, period, rule, move |cx, tick| {
+    let id = every_app(cx, period, rule, move |cx, tick| {
         view.update(cx, |view, cx| job(view, tick, cx))
             .unwrap_or(Next::Done)
-    })
+    });
+    cx.on_release(move |_, cx| cancel(id, cx)).detach();
+    id
 }
 
 /// Runs the job as soon as its rule allows, whatever its deadline was.
@@ -473,6 +478,27 @@ mod tests {
     }
 
     #[test]
+    fn a_focus_change_runs_only_the_jobs_it_lets_run_again() {
+        let t0 = start_of_time();
+        let mut queue = Queue::default();
+        queue.observe(Visibility::Active, t0);
+        queue.add(SECOND * 60, Rule::Always, t0);
+        queue.add(SECOND * 60, Rule::Visible, t0);
+        let active = queue.add(SECOND * 60, Rule::Active, t0);
+        let unfocused = t0 + SECOND;
+        queue.observe(Visibility::Inactive, unfocused);
+        assert!(
+            queue.take_due(unfocused).is_empty(),
+            "losing focus leaves the shown app's jobs on their cadence"
+        );
+        let focused = t0 + SECOND * 2;
+        queue.observe(Visibility::Active, focused);
+        let ran: Vec<_> = queue.take_due(focused).into_iter().map(|d| d.0).collect();
+        assert_eq!(ran, vec![active]);
+        assert_eq!(queue.next_wake(), Some(t0 + SECOND * 60));
+    }
+
+    #[test]
     fn time_spent_parked_is_not_lateness() {
         let t0 = start_of_time();
         let mut queue = Queue::default();
@@ -665,6 +691,29 @@ mod tests {
         assert!(
             cx.update(|cx| cx.global::<Scheduler>().queue.entries.is_empty()),
             "the job leaves the queue once its view is gone"
+        );
+    }
+
+    #[gpui::test]
+    fn an_idle_job_of_a_dropped_view_is_not_kept(cx: &mut TestAppContext) {
+        let view = cx.new(|cx| {
+            every(cx, SECOND, Rule::Always, |_: &mut Probe, _, _| Next::Idle);
+            Probe {
+                runs: Rc::default(),
+                _watch: Vec::new(),
+            }
+        });
+        cx.executor().advance_clock(SECOND);
+        cx.run_until_parked();
+        drop(view);
+        // Released handles are let go of when the app next updates.
+        cx.update(|_| {});
+        assert!(
+            cx.update(|cx| {
+                let scheduler = cx.global::<Scheduler>();
+                scheduler.queue.entries.is_empty() && scheduler.jobs.is_empty()
+            }),
+            "nothing would ever run it again to find its view gone"
         );
     }
 }
