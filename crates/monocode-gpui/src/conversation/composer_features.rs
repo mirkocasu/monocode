@@ -173,13 +173,13 @@ impl Conversation {
             .add(paths, |this: &mut Self| &mut this.attachments, cx);
     }
     pub(super) fn attachment_chips(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let photos = self.attachments.photos(cx).clone();
         if self.attachments.is_empty()
             && self.attachments.error.is_none()
             && !self.attachments.reading
         {
             return None;
         }
-        let photos = self.attachments.photos(cx).clone();
         Some(
             div()
                 .debug_selector(|| "composer-attachments".into())

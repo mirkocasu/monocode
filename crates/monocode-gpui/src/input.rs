@@ -1311,6 +1311,18 @@ impl Input {
             limit.saturating_sub(self.content.len() - range.len()),
         );
         self.map_code_folds(&range, text.len());
+        // A rewrite of the whole buffer (format, replace) usually changes a
+        // few rows; the rest keep their colours and measured heights.
+        let changed = self
+            .code
+            .is_some()
+            .then(|| Edit::between(&self.content[range.clone()], text))
+            .flatten()
+            .map(|edit| Edit {
+                start: range.start + edit.start,
+                old_end: range.start + edit.old_end,
+                new_end: range.start + edit.new_end,
+            });
         let mut content = String::with_capacity(self.content.len() - range.len() + text.len());
         content.push_str(&self.content[..range.start]);
         content.push_str(text);
@@ -1318,11 +1330,7 @@ impl Input {
         self.content = content.into();
         self.revision += 1;
         let end = range.start + text.len();
-        self.code_changed((!range.is_empty() || !text.is_empty()).then_some(Edit {
-            start: range.start,
-            old_end: range.end,
-            new_end: end,
-        }));
+        self.code_changed(changed);
         match caret {
             Caret::End => {
                 self.selection = end..end;

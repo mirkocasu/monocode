@@ -814,9 +814,12 @@ impl Input {
         true
     }
     /// Moves folds past an edit and drops those it cut; `apply_edit`
-    /// re-indexes them once the line starts follow.
+    /// re-indexes them once the line starts follow. A dropped fold's row was
+    /// measured folded, outside the edited rows, so every row is measured
+    /// again.
     pub(super) fn map_code_folds(&mut self, range: &Range<usize>, inserted: usize) {
         if let Some(code) = &mut self.code {
+            let before = code.folded.len();
             code.folded.retain_mut(|f| {
                 if range.end <= f.from {
                     f.from = f.from + inserted - range.len();
@@ -826,6 +829,9 @@ impl Input {
                     range.start >= f.to
                 }
             });
+            if code.folded.len() != before {
+                code.folds_changed();
+            }
         }
     }
     pub(super) fn clear_folds(&mut self) {
@@ -2656,6 +2662,79 @@ mod feature_tests {
                 let code = i.code.as_ref().unwrap();
                 assert_eq!(code.offsets, offsets);
                 assert_eq!(code.tops, tops);
+            })
+            .unwrap();
+    }
+    #[gpui::test]
+    fn a_whole_buffer_rewrite_keeps_the_colours_and_heights_of_rows_it_left_alone(
+        cx: &mut TestAppContext,
+    ) {
+        let window = editor(cx);
+        let source = "const a = 1;\nconst b = 2;\nconst c = 3;\n";
+        window
+            .update(cx, |i, _, cx| {
+                i.set_text(source.into(), cx);
+                i.set_editor_analysis(
+                    crate::file_editor::analysis::analyze("a.js", source, None).unwrap(),
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        window
+            .update(cx, |i, _, cx| {
+                let first_row = source.find('\n').unwrap();
+                let kept = |i: &Input| {
+                    i.editor_analysis()
+                        .tokens
+                        .iter()
+                        .filter(|t| t.to <= first_row)
+                        .count()
+                };
+                let before = kept(i);
+                assert!(before > 0);
+                let formatted = source.replace("3;", "4;");
+                i.replace_bytes(0..source.len(), &formatted, 0, cx);
+                assert_eq!(kept(i), before, "untouched rows keep their colours");
+                let code = i.code.as_ref().unwrap();
+                assert_eq!(code.heights.iter().filter(|h| h.is_none()).count(), 1);
+            })
+            .unwrap();
+    }
+    #[gpui::test]
+    fn an_edit_inside_a_fold_lays_its_row_out_unfolded(cx: &mut TestAppContext) {
+        let note = "x".repeat(80);
+        let source = format!("function hello() {{ // {note}\n  return 1;\n}}\n");
+        let window = editor(cx);
+        window
+            .update(cx, |i, _, cx| {
+                i.set_text(source.clone(), cx);
+                i.set_editor_analysis(
+                    crate::file_editor::analysis::analyze("a.js", &source, None).unwrap(),
+                    cx,
+                );
+                i.toggle_fold_row(0, cx);
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        let edited = source.replace("return 1", "return 2");
+        window
+            .update(cx, |i, _, cx| {
+                assert!(i.code.as_ref().unwrap().hidden(1));
+                i.replace_bytes(0..source.len(), &edited, 0, cx);
+                assert!(i.code.as_ref().unwrap().folded.is_empty());
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        let tops = window
+            .update(cx, |i, _, _| i.code.as_ref().unwrap().tops.clone())
+            .unwrap();
+        let fresh = editor(cx);
+        fresh.update(cx, |i, _, cx| i.set_text(edited, cx)).unwrap();
+        cx.refresh().unwrap();
+        fresh
+            .update(cx, |i, _, _| {
+                assert_eq!(i.code.as_ref().unwrap().tops, tops)
             })
             .unwrap();
     }

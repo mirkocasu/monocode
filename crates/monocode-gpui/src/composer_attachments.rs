@@ -170,6 +170,10 @@ impl Attachments {
         }
         &self.photos
     }
+    #[cfg(test)]
+    pub(crate) fn photo_count(&self) -> usize {
+        self.photos.len()
+    }
 }
 
 #[cfg(test)]

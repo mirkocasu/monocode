@@ -4265,6 +4265,21 @@ mod menu_tests {
             .unwrap();
     }
 
+    #[gpui::test]
+    fn removing_the_last_attachment_releases_its_thumbnail(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        window
+            .update(cx, |c, _, cx| {
+                c.attachments.paths = vec![std::path::PathBuf::from("/work/shot.png")];
+                assert!(c.attachment_chips(cx).is_some());
+                assert_eq!(c.attachments.photo_count(), 1);
+                c.attachments.remove(0);
+                assert!(c.attachment_chips(cx).is_none());
+                assert_eq!(c.attachments.photo_count(), 0);
+            })
+            .unwrap();
+    }
+
     fn conversation(cx: &mut TestAppContext) -> WindowHandle<Conversation> {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let summary = store.create("claude", "/work/monocode").unwrap();
