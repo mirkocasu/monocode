@@ -7,6 +7,7 @@ mod changes_shelf;
 mod commands;
 pub(crate) mod composer_features;
 mod composer_shelf;
+mod composer_toolbar;
 mod edit_last_turn;
 mod follow_up;
 pub(crate) mod git_actions;
@@ -14,6 +15,7 @@ mod history;
 mod mobile;
 mod mono;
 mod notifications;
+mod readiness;
 mod remote;
 pub(crate) mod remote_plans;
 mod response_menu;
@@ -122,6 +124,7 @@ struct OpenMenu {
     menu: Entity<Menu>,
     _events: Vec<Subscription>,
 }
+use readiness::Blocker;
 use response_menu::ResponseMenu;
 pub(crate) struct SessionChanged;
 pub(crate) struct ChooseFolder(pub(crate) AnchorSlot);
@@ -245,7 +248,80 @@ pub(crate) struct Conversation {
     response_events: Option<Subscription>,
     response_menu: Option<ResponseMenu>,
     response_request: Option<(usize, monocode_core::response::TransferKind, Instant)>,
+    /// The armed handoff's brief, while it is still being read.
+    handoff_brief: Option<HandoffBrief>,
 }
+const WAITING_FOR_APPROVAL: &str = "Waiting for approval";
+const WAITING_FOR_ANSWER: &str = "Waiting for your answer";
+
+/// The switch armed away from the provider and account a turn runs on.
+fn outgoing_switch<'a>(
+    settings: &'a mut Settings,
+    provider: &str,
+    account: &str,
+) -> Option<&'a mut monocode_core::agent::ProviderSwitch> {
+    settings
+        .pending_provider_switch
+        .as_mut()
+        .filter(|pending| pending.from == provider && pending.account.id == account)
+}
+
+/// A handoff brief read once from the rows it was armed with, by whichever
+/// thread asks first.
+#[derive(Clone)]
+struct HandoffBrief(
+    Arc<(
+        Vec<monocode_core::transcript::Row>,
+        std::sync::OnceLock<String>,
+    )>,
+);
+impl HandoffBrief {
+    fn new(rows: Vec<monocode_core::transcript::Row>) -> Self {
+        Self(Arc::new((rows, std::sync::OnceLock::new())))
+    }
+    fn text(&self) -> &str {
+        let (rows, text) = &*self.0;
+        text.get_or_init(|| monocode_core::response::handoff(rows))
+    }
+    fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// Saves a response as a note in the background and reports the outcome on
+/// the turn's note button.
+fn save_note(
+    store: &Database,
+    transcript: &Entity<TranscriptView>,
+    turn: usize,
+    title: String,
+    body: &str,
+    (source_session, source_cwd): (i64, String),
+    cx: &mut gpui::App,
+) {
+    let note = monocode_core::response::Note {
+        id: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64,
+        title,
+        body: body.to_owned(),
+        tags: Vec::new(),
+        source_session,
+        source_cwd,
+    };
+    let store = store.clone();
+    let work = cx
+        .background_executor()
+        .spawn(async move { locked(&store)?.save_note(&note) });
+    let transcript = transcript.downgrade();
+    cx.spawn(async move |cx| {
+        let result = work.await;
+        let _ = transcript.update(cx, |view, cx| view.note_result(turn, result, cx));
+    })
+    .detach();
+}
+
 impl Drop for Conversation {
     fn drop(&mut self) {
         if let Some(cancel) = self.worktree_name_cancel.take() {
@@ -339,6 +415,32 @@ impl Conversation {
     pub(crate) fn needs_approval(&self) -> bool {
         !self.approvals.is_empty() || !self.questions.is_empty()
     }
+    /// What the status line says while a turn waits on the user.
+    fn waiting_status(&self) -> Option<&'static str> {
+        if !self.approvals.is_empty() {
+            Some(WAITING_FOR_APPROVAL)
+        } else if !self.questions.is_empty() {
+            Some(WAITING_FOR_ANSWER)
+        } else {
+            None
+        }
+    }
+    fn turn_status(&self) -> &'static str {
+        self.waiting_status().unwrap_or("Working…")
+    }
+    /// Drops the question cards `gone` picks; the one on screen fades out.
+    fn dismiss_questions(
+        &mut self,
+        gone: impl Fn(&Entity<crate::questions::QuestionCard>, &gpui::App) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((front, _)) = self.questions.front()
+            && gone(front, cx)
+        {
+            self.question_overlay.release(front.clone(), cx);
+        }
+        self.questions.retain(|(card, _)| !gone(card, cx));
+    }
     pub(crate) fn responding(&self) -> bool {
         self.busy && !self.stopping
     }
@@ -355,11 +457,7 @@ impl Conversation {
             .find(|entry| Some(entry.id.as_str()) == model)
             .map(|entry| model_display_name(kind, &entry.id, &entry.name))
             .unwrap_or_else(|| model_name(kind, model));
-        let cwd = self
-            .settings
-            .worktree_cwd
-            .as_deref()
-            .unwrap_or(&self.summary.cwd);
+        let cwd = self.execution_cwd();
         let directory = std::env::var_os("HOME")
             .and_then(|home| {
                 Path::new(cwd).strip_prefix(home).ok().map(|path| {
@@ -493,13 +591,15 @@ impl Conversation {
             |this, _, event: &crate::composer_completion::ModePicked, cx| {
                 if event.0 == "add-to-folder" {
                     this.request_folder(cx);
-                } else {
-                    this.enable_mode(event.0, cx);
+                } else if let Some(mode) = input::Command::from_name(event.0) {
+                    this.enable_mode(mode, cx);
                 }
             },
         );
         let command_removal = cx.subscribe(&input, |this, _, event: &input::CommandRemoved, cx| {
-            this.clear_mode(event.0, cx)
+            if let Some(mode) = input::Command::from_name(event.0) {
+                this.clear_mode(mode, cx);
+            }
         });
         let draft_observation = cx.observe(&input, |this, input, cx| {
             let content = input.read(cx).content.clone();
@@ -697,6 +797,7 @@ impl Conversation {
             response_events: None,
             response_menu: None,
             response_request: None,
+            handoff_brief: None,
             summary,
             remote_state: remote::State::default(),
             remote_plans: remote_plans::State::default(),
@@ -959,44 +1060,25 @@ impl Conversation {
         }
         self.completion
             .update(cx, |completion, cx| completion.dismiss(cx));
-        let mode = if self.settings.orchestrator {
-            Some("orchestrator")
-        } else if self.settings.plan {
-            Some("plan")
-        } else if self.settings.operator {
-            Some("operator")
-        } else {
-            None
-        };
+        let mode = self.turn_mode();
         if self.settings.pending_provider_switch.is_some() && self.busy {
             // Picking a provider only arms the change. Sending is what stops
             // the outgoing provider and commits the handoff.
             self.stop(cx);
         }
         if self.sends_as_follow_up() {
-            self.enqueue_follow_up_inverted(prompt, mode.map(str::to_owned), invert, cx);
+            self.enqueue_follow_up_inverted(prompt, mode, invert, cx);
             if self.stopping || self.settings.pending_provider_switch.is_some() {
                 // A fresh Send continues the conversation, while older queued
                 // messages remain paused after Stop.
-                if let Some(id) = self
-                    .follow_ups
-                    .state
-                    .messages
-                    .last()
-                    .map(|message| message.id.clone())
-                {
-                    self.follow_ups.continuations.push_back(id);
-                    if self.follow_ups.requested.is_none() {
-                        self.follow_ups.requested = self.follow_ups.continuations.front().cloned();
-                    }
-                }
+                self.continue_with_last_follow_up();
             }
             if mode.is_some() {
                 self.clear_submitted_mode(cx);
             }
             return;
         }
-        self.planning_orchestration = self.settings.orchestrator;
+        self.planning_orchestration = mode == Some(input::Command::Orchestrator);
         self.orchestration_plan = None;
         self.orchestration_error = None;
         self.launch_prompt(prompt, cx);
@@ -1026,9 +1108,8 @@ impl Conversation {
         {
             return None;
         }
-        let mode = self.settings.orchestrator || self.settings.plan || self.settings.operator;
         Some(
-            if self.busy && !mode && self.steers_follow_up(alternate, cx) {
+            if self.busy && self.turn_mode().is_none() && self.steers_follow_up(alternate, cx) {
                 ("Steer", "queue-steer")
             } else {
                 ("Queue", "queue-list")
@@ -1037,28 +1118,8 @@ impl Conversation {
     }
     fn launch_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
         if self.stopping {
-            let mode = if self.settings.orchestrator {
-                Some("orchestrator")
-            } else if self.settings.plan {
-                Some("plan")
-            } else if self.settings.operator {
-                Some("operator")
-            } else {
-                None
-            };
-            self.enqueue_follow_up(prompt, mode.map(str::to_owned), cx);
-            if let Some(id) = self
-                .follow_ups
-                .state
-                .messages
-                .last()
-                .map(|message| message.id.clone())
-            {
-                self.follow_ups.continuations.push_back(id);
-                if self.follow_ups.requested.is_none() {
-                    self.follow_ups.requested = self.follow_ups.continuations.front().cloned();
-                }
-            }
+            self.enqueue_follow_up(prompt, self.turn_mode(), cx);
+            self.continue_with_last_follow_up();
             return;
         }
         if !self.history_ready() {
@@ -1121,6 +1182,7 @@ impl Conversation {
             || self.settings.orchestrator
             || self.settings.access == AccessMode::ReadOnly;
         let mut settings = self.settings.clone();
+        let handoff_brief = self.handoff_brief.take();
         if let Some(model) = self.model_info() {
             for control in &model.controls {
                 settings
@@ -1205,6 +1267,12 @@ impl Conversation {
             .flatten();
         cx.background_executor()
             .spawn(async move {
+                if let Some(brief) = handoff_brief
+                    && let Some(handoff) = &mut settings.handoff
+                    && handoff.brief.is_empty()
+                {
+                    handoff.brief = brief.text().to_owned();
+                }
                 if let Some(client) = remote_client {
                     crate::runtime::remote::run_with_client(
                         client, summary, prompt, settings, control_rx, store, cancel, tx,
@@ -1277,10 +1345,11 @@ impl Conversation {
                                 .update(cx, |view, _| view.record_provider_turn(id));
                         }
                         if let Some(id) = update.provider_id {
-                            if let Some(pending) = this.settings.pending_provider_switch.as_mut()
-                                && pending.from == source_provider
-                                && pending.account.id == source_account
-                            {
+                            if let Some(pending) = outgoing_switch(
+                                &mut this.settings,
+                                &source_provider,
+                                &source_account,
+                            ) {
                                 pending.provider_id = Some(id);
                             } else if source_selected {
                                 this.summary.provider_id = Some(id);
@@ -1292,10 +1361,11 @@ impl Conversation {
                             this.save_settings(cx);
                         }
                         if let Some(model) = update.config_model {
-                            if let Some(pending) = this.settings.pending_provider_switch.as_mut()
-                                && pending.from == source_provider
-                                && pending.account.id == source_account
-                            {
+                            if let Some(pending) = outgoing_switch(
+                                &mut this.settings,
+                                &source_provider,
+                                &source_account,
+                            ) {
                                 pending.model = Some(model);
                             } else if source_selected {
                                 this.model = Some(model.clone());
@@ -1303,10 +1373,11 @@ impl Conversation {
                             }
                         }
                         if let Some(settings) = update.config_settings {
-                            if let Some(pending) = this.settings.pending_provider_switch.as_mut()
-                                && pending.from == source_provider
-                                && pending.account.id == source_account
-                            {
+                            if let Some(pending) = outgoing_switch(
+                                &mut this.settings,
+                                &source_provider,
+                                &source_account,
+                            ) {
                                 pending.model_settings.extend(settings);
                             } else if source_selected {
                                 this.settings.model_settings.extend(settings);
@@ -1382,7 +1453,7 @@ impl Conversation {
                             this.approvals.retain(|approval| approval.id != id);
                         }
                         for id in update.questions_resolved {
-                            this.questions.retain(|(card, _)| card.read(cx).id() != id);
+                            this.dismiss_questions(|card, cx| card.read(cx).id() == id, cx);
                         }
                         for request in update.questions.into_iter().filter(|_| !stopping) {
                             let card =
@@ -1419,14 +1490,7 @@ impl Conversation {
                                     if let Some((card, _)) = this.questions.pop_front() {
                                         this.question_overlay.release(card, cx);
                                     }
-                                    this.status = if !this.approvals.is_empty() {
-                                        "Waiting for approval"
-                                    } else if !this.questions.is_empty() {
-                                        "Waiting for your answer"
-                                    } else {
-                                        "Working…"
-                                    }
-                                    .into();
+                                    this.status = this.turn_status().into();
                                     if before != this.needs_approval() {
                                         cx.emit(SessionChanged);
                                     }
@@ -1447,12 +1511,10 @@ impl Conversation {
                                 },
                             );
                             this.questions.push_back((card, vec![events, keep_open]));
-                            this.status = "Waiting for your answer".into();
+                            this.status = WAITING_FOR_ANSWER.into();
                         }
-                        if !finished && !this.approvals.is_empty() {
-                            this.status = "Waiting for approval".into();
-                        } else if !finished && !this.questions.is_empty() {
-                            this.status = "Waiting for your answer".into();
+                        if !finished && let Some(waiting) = this.waiting_status() {
+                            this.status = waiting.into();
                         }
                         if finished {
                             if this.is_remote() {
@@ -1499,7 +1561,7 @@ impl Conversation {
                                 this.save_follow_ups(cx);
                             }
                             this.approvals.clear();
-                            this.questions.clear();
+                            this.dismiss_questions(|_, _| true, cx);
                             this.controls = None;
                             this.transcript.update(cx, |v, cx| v.streaming(false, cx));
                             let model_id = turn_model_id.clone();
@@ -1645,37 +1707,21 @@ impl Conversation {
                 text,
                 selection,
             } => {
-                let turn = *turn;
-                let note = monocode_core::response::Note {
-                    id: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_nanos() as u64,
-                    title: {
-                        let title = self.display_title();
-                        if *selection || title.trim().is_empty() || title == "New session" {
-                            monocode_core::notes::title(text)
-                        } else {
-                            title
-                        }
-                    },
-                    body: text.clone(),
-                    tags: Vec::new(),
-                    source_session: self.summary.id,
-                    source_cwd: self.summary.cwd.clone(),
+                let title = self.display_title();
+                let title = if *selection || title.trim().is_empty() || self.untitled() {
+                    monocode_core::notes::title(text)
+                } else {
+                    title
                 };
-                let store = self.store.clone();
-                let work = cx
-                    .background_executor()
-                    .spawn(async move { locked(&store)?.save_note(&note) });
-                cx.spawn(async move |this, cx| {
-                    let result = work.await;
-                    let _ = this.update(cx, |this, cx| {
-                        this.transcript
-                            .update(cx, |view, cx| view.note_result(turn, result, cx))
-                    });
-                })
-                .detach();
+                save_note(
+                    &self.store,
+                    &self.transcript,
+                    *turn,
+                    title,
+                    text,
+                    (self.summary.id, self.summary.cwd.clone()),
+                    cx,
+                );
             }
             ResponseRequest::Target { turn, kind, anchor } => {
                 if self
@@ -2095,11 +2141,12 @@ impl Conversation {
                 "thinking" => {
                     self.settings.thinking = Some(!self.settings.thinking.unwrap_or(false))
                 }
-                "plan" | "operator" | "orchestrator" | "draft" => {
-                    self.toggle_mode(id, cx);
+                _ => {
+                    if let Some(mode) = input::Command::from_name(id) {
+                        self.toggle_mode(mode, cx);
+                    }
                     return;
                 }
-                _ => return,
             }
         }
         self.save_settings(cx);
@@ -2216,7 +2263,7 @@ impl Conversation {
         })
     }
     /// The pill's label, which drops the catalog names' "Claude " prefix.
-    fn model_label(&self) -> SharedString {
+    pub(crate) fn model_label(&self) -> SharedString {
         let name = self
             .model_info()
             .map(|m| model_display_name(Kind::from_id(&self.summary.provider), &m.id, &m.name))
@@ -2281,6 +2328,7 @@ impl Conversation {
                 self.summary.provider_id = pending.provider_id;
                 self.settings.pending_provider_switch = None;
                 self.settings.handoff = None;
+                self.handoff_brief = None;
             } else {
                 let has_history = self.busy
                     || self
@@ -2291,32 +2339,14 @@ impl Conversation {
                         .any(|row| row.is_prompt());
                 if has_history && self.settings.pending_provider_switch.is_none() {
                     self.settings.pending_provider_switch =
-                        Some(monocode_core::agent::ProviderSwitch {
-                            from: self.summary.provider.clone(),
-                            model_label: self.model_label().to_string(),
-                            cwd: self.execution_cwd().to_owned(),
-                            model: self.model.clone(),
-                            model_settings: self.settings.model_settings.clone(),
-                            effort: self.settings.effort.clone(),
-                            fast: self.settings.fast,
-                            service_tier: self.settings.service_tier.clone(),
-                            thinking: self.settings.thinking,
-                            skip_outgoing_recap: self.settings.usage_limit.is_some(),
-                            account: self.settings.account.clone(),
-                            provider_id: self.summary.provider_id.clone(),
-                        });
+                        Some(self.provider_switch(self.settings.usage_limit.is_some()));
                 }
                 self.settings.account = crate::accounts::get(cx)
                     .map(|center| center.read(cx).selected(picked.0, &self.summary.cwd))
                     .unwrap_or_default();
                 self.summary.provider_id = None;
                 if let Some(pending) = &self.settings.pending_provider_switch {
-                    self.settings.handoff = Some(monocode_core::agent::Handoff {
-                        from: pending.from.clone(),
-                        brief: monocode_core::response::handoff(
-                            self.transcript.read(cx).source_rows(),
-                        ),
-                    });
+                    self.arm_handoff(pending.from.clone(), cx);
                 }
             }
             self.summary.provider = picked.0.id().into();
@@ -2325,7 +2355,7 @@ impl Conversation {
             });
             self.catalog.clear();
             if !self.summary.has_messages {
-                self.summary.title = format!("New {} session", picked.0.label());
+                self.summary.title = title::placeholder(picked.0);
             }
         }
         self.model = picked.1.clone();
@@ -2355,6 +2385,62 @@ impl Conversation {
         self.save_settings(cx);
         cx.emit(SessionChanged);
         true
+    }
+    /// What the outgoing provider was running, for the turn that hands off.
+    pub(super) fn provider_switch(
+        &self,
+        skip_outgoing_recap: bool,
+    ) -> monocode_core::agent::ProviderSwitch {
+        monocode_core::agent::ProviderSwitch {
+            from: self.summary.provider.clone(),
+            model_label: self.model_label().to_string(),
+            cwd: self.execution_cwd().to_owned(),
+            model: self.model.clone(),
+            model_settings: self.settings.model_settings.clone(),
+            effort: self.settings.effort.clone(),
+            fast: self.settings.fast,
+            service_tier: self.settings.service_tier.clone(),
+            thinking: self.settings.thinking,
+            skip_outgoing_recap,
+            account: self.settings.account.clone(),
+            provider_id: self.summary.provider_id.clone(),
+        }
+    }
+    /// Arms the handoff away from `from`. Its brief is read from the
+    /// transcript off the main thread; a turn launched before it lands waits
+    /// for it on its own thread.
+    pub(super) fn arm_handoff(&mut self, from: String, cx: &mut Context<Self>) {
+        let brief = HandoffBrief::new(self.transcript.read(cx).source_rows().to_vec());
+        self.settings.handoff = Some(monocode_core::agent::Handoff {
+            from: from.clone(),
+            brief: String::new(),
+        });
+        self.handoff_brief = Some(brief.clone());
+        let work = cx.background_executor().spawn({
+            let brief = brief.clone();
+            async move { brief.text().to_owned() }
+        });
+        cx.spawn(async move |this, cx| {
+            let text = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if !this
+                    .handoff_brief
+                    .as_ref()
+                    .is_some_and(|pending| pending.is(&brief))
+                {
+                    return;
+                }
+                this.handoff_brief = None;
+                if let Some(handoff) = &mut this.settings.handoff
+                    && handoff.from == from
+                    && handoff.brief.is_empty()
+                {
+                    handoff.brief = text;
+                    this.save_settings(cx);
+                }
+            });
+        })
+        .detach();
     }
     fn menu_is(&self, kind: ComposerMenu) -> bool {
         self.menu.as_ref().is_some_and(|open| open.kind == kind)
@@ -2561,12 +2647,10 @@ impl Conversation {
                     ]
                     .into_iter()
                     .map(|action| {
-                        let checked = match action.id.as_ref() {
-                            "plan" => self.settings.plan,
-                            "draft" => self.draft_active(cx),
-                            "operator" => self.settings.operator,
-                            "orchestrator" => self.settings.orchestrator,
-                            _ => false,
+                        let checked = match input::Command::from_name(&action.id) {
+                            Some(input::Command::Draft) => self.draft_active(cx),
+                            Some(mode) => self.turn_mode() == Some(mode),
+                            None => false,
                         };
                         action.checked(checked).into()
                     }),
@@ -2742,7 +2826,7 @@ impl Conversation {
         self.follow_ups.ready = false;
         self.clear_background();
         self.approvals.clear();
-        self.questions.clear();
+        self.dismiss_questions(|_, _| true, cx);
         self.controls = None;
         self.status = "Ready".into();
         self.transcript
@@ -2779,42 +2863,16 @@ impl Conversation {
     }
     fn composer(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let radius = COMPOSER_RADIUS;
-        let command = if self.follow_ups.draft_selected {
-            Some(input::Command::Draft)
-        } else if self.settings.orchestrator {
-            Some(input::Command::Orchestrator)
-        } else if self.settings.plan {
-            Some(input::Command::Plan)
-        } else if self.settings.operator {
-            Some(input::Command::Operator)
-        } else {
-            None
-        };
+        let command = self.mode();
         self.input
             .update(cx, |input, cx| input.selected_command(command, cx));
         let runner = self.composer_runner(cx);
-        let beside = cx
-            .try_global::<crate::settings::Preferences>()
-            .is_some_and(|p| p.model_controls == "beside");
-        let trigger_effort = (!beside).then(|| self.trigger_effort_label()).flatten();
-        let trigger_fast = self.trigger_fast(beside);
-        let controls = if beside {
-            self.model_controls(cx)
-        } else {
-            Vec::new()
-        };
+        let pills = self.model_and_access_pills("composer-model", "composer-access", cx);
         let input = self.input.read(cx);
         let has_value = input.has_message_text() || !self.attachments.is_empty();
         self.completion.update(cx, |completion, cx| {
-            completion.set_cwd(
-                self.settings
-                    .worktree_cwd
-                    .as_deref()
-                    .unwrap_or(&self.summary.cwd),
-                cx,
-            )
+            completion.set_cwd(self.execution_cwd(), cx)
         });
-        let kind = Kind::from_id(&self.summary.provider);
         let menu: Vec<_> = self
             .menu
             .as_ref()
@@ -2866,6 +2924,7 @@ impl Conversation {
                                 .child(icon("close", 12.))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.settings.handoff = None;
+                                    this.handoff_brief = None;
                                     this.save_settings(cx);
                                     cx.notify();
                                 })),
@@ -2959,95 +3018,7 @@ impl Conversation {
                                             }),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        tool_pill("composer-model", "Model")
-                                            .min_w_0()
-                                            .max_w(px(220.))
-                                            .flex_shrink(1.)
-                                            .aria_label(format!(
-                                                "{}, {}{}",
-                                                kind.label(),
-                                                self.model_label(),
-                                                trigger_effort
-                                                    .as_ref()
-                                                    .map(|effort| format!(", effort {effort}"))
-                                                    .unwrap_or_default()
-                                            ))
-                                            .child(self.model_anchor.probe())
-                                            .aria_expanded(self.menu_is(ComposerMenu::Model) || self.menu_is(ComposerMenu::Recent) || self.mono_ui.models.is_some())
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.toggle_menu(ComposerMenu::Model, window, cx)
-                                            }))
-                                            .on_mouse_down(
-                                                MouseButton::Right,
-                                                cx.listener(|this, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.open_recent_models(window, cx)
-                                                }),
-                                            )
-                                            .child(provider_icon(&self.summary.provider, 16.))
-                                            .child(pill_label(self.model_label()))
-                                            .when_some(trigger_effort, |d, effort| {
-                                                d.child(
-                                                    div()
-                                                        .debug_selector(|| "composer-model-effort".into())
-                                                        .flex_shrink_0()
-                                                        .text_size(px(11.))
-                                                        .text_color(content(0.5))
-                                                        .child(effort),
-                                                )
-                                            })
-                                            .when(trigger_fast, |d| {
-                                                d.child(fast_bolt())
-                                            })
-                                            .child(icon("chevron-down", 12.)),
-                                    )
-                                    .children(controls)
-                                    .child(
-                                        tool_pill("composer-access", "Access")
-                                            .aria_label(format!(
-                                                "Access, {}",
-                                                self.settings.access.label()
-                                            ))
-                                            .aria_expanded(self.menu_is(ComposerMenu::Access))
-                                            .child(self.access_anchor.probe())
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.toggle_menu(ComposerMenu::Access, window, cx)
-                                            }))
-                                            .child(
-                                                icon(
-                                                    match self.settings.access {
-                                                        AccessMode::FullAccess => "shield-alert",
-                                                        AccessMode::AutoAcceptEdits => {
-                                                            "pencil-edit"
-                                                        }
-                                                        AccessMode::Auto => "sparkles",
-                                                        _ => "square-lock",
-                                                    },
-                                                    14.,
-                                                )
-                                                .text_color(
-                                                    if self.settings.access
-                                                        == AccessMode::FullAccess
-                                                    {
-                                                        tint(AMBER_400, 0.9)
-                                                    } else {
-                                                        content(1.)
-                                                    },
-                                                ),
-                                            )
-                                            .child(pill_label(self.settings.access.label()))
-                                            .child(icon("chevron-down", 12.)),
-                                    ),
-                            )
+                            .child(pills)
                             .child(self.action(has_value, window, cx)),
                     )
                     .children(self.attachment_drop_overlay(12.)),
@@ -3122,18 +3093,7 @@ impl Conversation {
         } else {
             self.branch.clone()
         };
-        let ratio = self.context.and_then(|usage| usage.ratio());
-        let show_context = ratio.is_some() || draft;
-        let headline = ratio
-            .map(|r| format!("{:.0}% context used", r * 100.))
-            .unwrap_or_else(|| "No context used yet".into());
-        let detail = self.context.map(|usage| {
-            format!(
-                "{} / {} tokens",
-                monocode_core::context::format_tokens(usage.used),
-                monocode_core::context::format_tokens(usage.window.unwrap_or(0))
-            )
-        });
+        let show_context = self.context.and_then(|usage| usage.ratio()).is_some() || draft;
         div()
             .min_w_0()
             .flex()
@@ -3212,53 +3172,7 @@ impl Conversation {
                         },
                     )
                     .when(show_context, |d| {
-                        d.child(
-                            div()
-                                .id("context-meter")
-                                .role(Role::Image)
-                                .aria_label(format!(
-                                    "{headline}{}",
-                                    detail
-                                        .as_ref()
-                                        .map(|s| format!(", {s}"))
-                                        .unwrap_or_default()
-                                ))
-                                .child(self.context_anchor.probe())
-                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                    this.context_hovered = *hovered;
-                                    cx.notify();
-                                }))
-                                .child(crate::context_meter::ring(ratio.unwrap_or(0.)))
-                                .when(self.context_hovered, |d| {
-                                    d.child(
-                                        popover(
-                                            "context-tooltip",
-                                            Anchor::Slot(self.context_anchor.clone()),
-                                        )
-                                        .side(Side::Top)
-                                        .align(Align::End)
-                                        .max_width(240.)
-                                        .padding(10.)
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .text_size(px(12.))
-                                                .line_height(px(16.))
-                                                .text_color(content(1.))
-                                                .child(headline)
-                                                .when_some(detail, |d, detail| {
-                                                    d.child(
-                                                        div()
-                                                            .text_size(px(11.))
-                                                            .text_color(content(0.5))
-                                                            .child(detail),
-                                                    )
-                                                }),
-                                        ),
-                                    )
-                                }),
-                        )
+                        d.child(self.context_meter("context-meter", "context-tooltip", cx))
                     }),
             )
     }
@@ -4567,15 +4481,15 @@ mod menu_tests {
             .update(cx, |c, _, cx| {
                 c.input
                     .update(cx, |i, cx| i.set_text("Review this".into(), cx));
-                c.toggle_mode("plan", cx);
+                c.toggle_mode(input::Command::Plan, cx);
                 assert_eq!(c.input.read(cx).content, "/plan Review this");
-                c.toggle_mode("operator", cx);
+                c.toggle_mode(input::Command::Operator, cx);
                 assert_eq!(c.input.read(cx).content, "/operator Review this");
-                c.toggle_mode("orchestrator", cx);
+                c.toggle_mode(input::Command::Orchestrator, cx);
                 assert_eq!(c.input.read(cx).content, "/orchestrator Review this");
-                c.toggle_mode("orchestrator", cx);
+                c.toggle_mode(input::Command::Orchestrator, cx);
                 assert_eq!(c.input.read(cx).content, "Review this");
-                c.toggle_mode("plan", cx);
+                c.toggle_mode(input::Command::Plan, cx);
             })
             .unwrap();
         cx.run_until_parked();
@@ -4592,7 +4506,7 @@ mod menu_tests {
             .update(cx, |c, _, cx| {
                 assert!(!c.settings.plan);
                 assert_eq!(c.input.read(cx).content, "/operator New draft");
-                c.enable_mode("operator", cx);
+                c.enable_mode(input::Command::Operator, cx);
                 c.input.update(cx, |i, cx| i.select_range(1..1, cx));
             })
             .unwrap();
@@ -4610,7 +4524,11 @@ mod menu_tests {
     fn submitted_modes_clear_for_a_started_turn_and_stay_cleared_after_completion(
         cx: &mut TestAppContext,
     ) {
-        for mode in ["operator", "orchestrator", "plan"] {
+        for mode in [
+            input::Command::Operator,
+            input::Command::Orchestrator,
+            input::Command::Plan,
+        ] {
             let window = conversation(cx);
             window
                 .update(cx, |view, _, cx| {

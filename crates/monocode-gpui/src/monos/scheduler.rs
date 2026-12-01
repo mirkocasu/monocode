@@ -1493,7 +1493,7 @@ impl Monos {
             if let Some(run) = self.running.get_mut(&id) {
                 run.failure = Some("Habit timed out while waiting for work or an answer".into());
                 run.mailbox.clear();
-                run.view.update(cx, |v, cx| v.mono_stop(cx));
+                run.view.update(cx, |v, cx| v.stop_if_busy(cx));
             }
             let children = self
                 .roster

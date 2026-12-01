@@ -302,3 +302,247 @@ fn stopping_before_the_worker_runs_keeps_the_optimistic_message(cx: &mut TestApp
             .unwrap();
     }
 }
+
+fn question() -> monocode_core::agent::Question {
+    monocode_core::agent::Question {
+        id: "q".into(),
+        title: "A question".into(),
+        auto_resolve_at: None,
+        items: vec![monocode_core::agent::QuestionItem {
+            id: "one".into(),
+            prompt: "Choose one".into(),
+            multiple: false,
+            allow_custom: false,
+            options: vec![monocode_core::agent::QuestionOption {
+                id: "a".into(),
+                label: "First".into(),
+                description: String::new(),
+            }],
+        }],
+    }
+}
+
+#[gpui::test]
+fn composer_modes_exclude_each_other(cx: &mut TestAppContext) {
+    use input::Command::{Draft, Operator, Orchestrator, Plan};
+    let window = conversation(cx);
+    window
+        .update(cx, |view, _, cx| {
+            for mode in [Draft, Plan, Operator, Orchestrator] {
+                view.toggle_mode(mode, cx);
+                assert_eq!(view.mode(), Some(mode));
+                assert_eq!(view.turn_mode(), (mode != Draft).then_some(mode));
+                assert_eq!(view.follow_ups.draft_selected, mode == Draft);
+                assert_eq!(
+                    (
+                        view.settings.plan,
+                        view.settings.operator,
+                        view.settings.orchestrator
+                    ),
+                    (mode == Plan, mode == Operator, mode == Orchestrator)
+                );
+                assert_eq!(
+                    view.input.read(cx).content.as_ref(),
+                    format!("/{} ", mode.name())
+                );
+            }
+            view.toggle_mode(Orchestrator, cx);
+            assert_eq!(view.mode(), None);
+            assert!(view.input.read(cx).content.is_empty());
+
+            view.enable_mode(Plan, cx);
+            view.enable_mode(Plan, cx);
+            assert_eq!(view.mode(), Some(Plan), "enabling twice keeps it on");
+            view.clear_mode(Operator, cx);
+            assert_eq!(view.mode(), Some(Plan), "another mode's removal is ignored");
+            view.clear_mode(Plan, cx);
+            assert_eq!(view.mode(), None);
+
+            // Stored settings can carry several flags; one mode comes out.
+            view.settings.operator = true;
+            view.settings.plan = true;
+            assert_eq!(view.turn_mode(), Some(Plan));
+            view.settings.orchestrator = true;
+            assert_eq!(view.turn_mode(), Some(Orchestrator));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_queued_message_runs_in_its_own_mode_and_leaves_the_composers(cx: &mut TestAppContext) {
+    use input::Command::{Operator, Plan};
+    let window = conversation(cx);
+    window
+        .update(cx, |view, _, cx| {
+            view.toggle_mode(Plan, cx);
+            let message = view.message("Queued".into(), Vec::new(), Some(Operator), cx);
+            assert_eq!(message.mode.as_deref(), Some("operator"));
+            view.launch_message(message, cx);
+            assert!(view.busy);
+            assert!(view.settings.operator_enabled, "the turn ran as Operator");
+            assert!(!view.app_read_only, "and not as the composer's Plan");
+            assert_eq!(view.turn_mode(), Some(Plan));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn completion_follows_the_project_once_the_worktree_is_gone(cx: &mut TestAppContext) {
+    let window = conversation(cx);
+    let cwd = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| view.completion.read(cx).cwd().to_owned())
+            .unwrap()
+    };
+    let project = cwd(cx);
+    window
+        .update(cx, |view, _, cx| {
+            view.settings.worktree_cwd = Some("/missing/removed-worktree".into());
+            cx.notify();
+        })
+        .unwrap();
+    assert_eq!(cwd(cx), "/missing/removed-worktree");
+    window
+        .update(cx, |view, _, cx| {
+            view.settings.worktree_removed = true;
+            cx.notify();
+        })
+        .unwrap();
+    assert_eq!(cwd(cx), project, "where the next turn would run");
+}
+
+#[gpui::test]
+fn questions_leave_through_the_overlays_fade_however_they_end(cx: &mut TestAppContext) {
+    let window = conversation(cx);
+    window
+        .update(cx, |view, _, cx| {
+            let ask = |view: &mut Conversation, cx: &mut Context<Conversation>| {
+                let card = cx.new(|cx| crate::questions::QuestionCard::new(question(), cx));
+                view.questions.push_back((card.clone(), Vec::new()));
+                card.entity_id()
+            };
+            let stopped = ask(view, cx);
+            view.busy = true;
+            view.stop(cx);
+            assert!(view.questions.is_empty());
+            assert_eq!(view.question_overlay.releasing(), Some(stopped));
+
+            let shown = ask(view, cx);
+            let waiting = ask(view, cx);
+            view.dismiss_questions(|card, _| card.entity_id() == waiting, cx);
+            assert_eq!(view.questions.len(), 1);
+            assert_eq!(
+                view.question_overlay.releasing(),
+                Some(stopped),
+                "a card that was never shown has nothing to fade"
+            );
+            view.dismiss_questions(|card, _| card.entity_id() == shown, cx);
+            assert!(view.questions.is_empty());
+            assert_eq!(view.question_overlay.releasing(), Some(shown));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn saving_a_draft_names_only_an_untitled_session(cx: &mut TestAppContext) {
+    let window = conversation(cx);
+    window
+        .update(cx, |view, _, cx| {
+            view.summary.title = title::placeholder(Kind::from_id(&view.summary.provider));
+            assert!(view.untitled());
+            // Whatever shows as "New session" is untitled, and nothing else.
+            view.summary.provider = "codex".into();
+            for (title, untitled) in [
+                ("codex", true),
+                ("Codex", true),
+                ("New Codex session", true),
+                ("New Claude session", false),
+                ("New session", false),
+            ] {
+                view.summary.title = title.into();
+                assert_eq!(view.untitled(), untitled, "{title}");
+                assert_eq!(
+                    view.display_title() == "New session",
+                    untitled || title == "New session"
+                );
+            }
+            view.rename("New parser plan".into(), cx);
+            assert!(!view.untitled());
+            view.input.update(cx, |input, cx| {
+                input.set_text("Rework the lexer".into(), cx)
+            });
+            view.save_message_draft(cx);
+            assert!(view.follow_ups.state.draft.is_some());
+            assert_eq!(view.summary.title, "New parser plan");
+        })
+        .unwrap();
+    let window = conversation(cx);
+    window
+        .update(cx, |view, _, cx| {
+            view.summary.title = title::placeholder(Kind::from_id(&view.summary.provider));
+            view.input.update(cx, |input, cx| {
+                input.set_text("Rework the lexer".into(), cx)
+            });
+            view.save_message_draft(cx);
+            assert_eq!(view.summary.title, "Rework the lexer");
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_provider_pick_reads_the_handoff_brief_off_the_main_thread(cx: &mut TestAppContext) {
+    let window = conversation(cx);
+    let row = |role: RowRole, text: &str| monocode_core::transcript::Row {
+        role,
+        text: text.into(),
+        first: true,
+        sent_at: None,
+    };
+    let rows = vec![
+        row(RowRole::User, "Fix the parser"),
+        row(
+            RowRole::Assistant,
+            "The parser now accepts trailing commas.",
+        ),
+    ];
+    window
+        .update(cx, |view, _, cx| {
+            view.summary.provider = "codex".into();
+            view.transcript
+                .update(cx, |transcript, cx| transcript.patch(0, rows.clone(), cx));
+            assert!(view.apply_model_pick(&ModelPicked(Kind::Claude, None), cx));
+            let handoff = view.settings.handoff.as_ref().unwrap();
+            assert_eq!(handoff.from, "codex");
+            assert!(handoff.brief.is_empty(), "not read inside the click");
+            assert!(view.handoff_brief.is_some());
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |view, _, _| {
+            let brief = &view.settings.handoff.as_ref().unwrap().brief;
+            assert!(!brief.is_empty());
+            assert_eq!(*brief, monocode_core::response::handoff(&rows));
+            assert!(view.handoff_brief.is_none());
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_turn_launched_early_reads_the_same_handoff_brief() {
+    let rows = vec![monocode_core::transcript::Row {
+        role: RowRole::Assistant,
+        text: "The parser now accepts trailing commas.".into(),
+        first: true,
+        sent_at: None,
+    }];
+    let brief = HandoffBrief::new(rows.clone());
+    let launched = brief.clone();
+    let turn = std::thread::spawn(move || launched.text().to_owned());
+    assert_eq!(
+        turn.join().unwrap(),
+        monocode_core::response::handoff(&rows)
+    );
+    assert_eq!(brief.text(), monocode_core::response::handoff(&rows));
+}

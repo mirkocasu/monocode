@@ -206,6 +206,10 @@ impl Completion {
             .inset(px(-1.))
             .child(self.composer_anchor.layout_probe())
     }
+    #[cfg(test)]
+    pub(crate) fn cwd(&self) -> &str {
+        &self.cwd
+    }
     pub(crate) fn set_cwd(&mut self, cwd: &str, cx: &mut Context<Self>) {
         if self.cwd == cwd {
             return;

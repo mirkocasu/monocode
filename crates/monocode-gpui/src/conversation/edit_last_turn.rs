@@ -57,30 +57,34 @@ impl Conversation {
         cx.notify();
     }
     fn can_prepare_edit(&self, cx: &gpui::App) -> bool {
-        self.history_ready()
-            && !self.busy
-            && !self.stopping
-            && !self.editing_last_turn.pending()
-            && self.settings.mono.is_none()
-            && !self.settings.worktree_removed
-            && provider::supports_rewind(Kind::from_id(&self.summary.provider))
-            && !self.account_switching
-            && !self.preparing_worktree
-            && !self.attaching
-            && !self.planning_orchestration
-            && self.orchestration_progress.is_none()
-            && !self.needs_approval()
-            && self.questions.is_empty()
-            && self.controls.is_none()
-            && self.follow_ups.state.messages.is_empty()
-            && self.follow_ups.state.draft.is_none()
-            && self.follow_ups.edit.is_none()
-            && self.follow_ups.sending.is_none()
-            && self.follow_ups.requested.is_none()
-            && self.follow_ups.state.revision == self.follow_ups.persisted
-            && self.input.read(cx).content.is_empty()
-            && !self.input.read(cx).is_composing()
-            && self.attachments.is_empty()
+        provider::supports_rewind(Kind::from_id(&self.summary.provider))
+            && !self.blocked_by(
+                &[
+                    Blocker::HistoryUnloaded,
+                    Blocker::Loading,
+                    Blocker::Busy,
+                    Blocker::Stopping,
+                    Blocker::EditingLastTurn,
+                    Blocker::Mono,
+                    Blocker::WorktreeRemoved,
+                    Blocker::AccountSwitch,
+                    Blocker::PreparingWorktree,
+                    Blocker::Attaching,
+                    Blocker::Orchestrating,
+                    Blocker::NeedsInput,
+                    Blocker::Controls,
+                    Blocker::QueuedMessages,
+                    Blocker::SavedDraft,
+                    Blocker::QueueEdit,
+                    Blocker::QueueSending,
+                    Blocker::QueueRequested,
+                    Blocker::QueueUnsaved,
+                    Blocker::ComposerText,
+                    Blocker::Composing,
+                    Blocker::Attachments,
+                ],
+                cx,
+            )
     }
     pub(super) fn begin_edit_last_turn(
         &mut self,
@@ -204,19 +208,23 @@ impl Conversation {
         if !self.input.read(cx).has_message_text() && self.attachments.is_empty() {
             return true;
         }
-        if self.busy
-            || self.stopping
-            || self.attaching
-            || self.account_switching
-            || self.preparing_worktree
-            || self.settings.worktree_removed
-            || self.input.read(cx).is_composing()
-            || !self.follow_ups.state.messages.is_empty()
-            || self.follow_ups.state.draft.is_some()
-            || self.follow_ups.edit.is_some()
-            || self.follow_ups.sending.is_some()
-            || self.follow_ups.state.revision != self.follow_ups.persisted
-            || !edit.matches(self.transcript.read(cx).source_rows())
+        if self.blocked_by(
+            &[
+                Blocker::Busy,
+                Blocker::Stopping,
+                Blocker::Attaching,
+                Blocker::AccountSwitch,
+                Blocker::PreparingWorktree,
+                Blocker::WorktreeRemoved,
+                Blocker::Composing,
+                Blocker::QueuedMessages,
+                Blocker::SavedDraft,
+                Blocker::QueueEdit,
+                Blocker::QueueSending,
+                Blocker::QueueUnsaved,
+            ],
+            cx,
+        ) || !edit.matches(self.transcript.read(cx).source_rows())
             || self.summary.provider_id.as_deref() != Some(edit.provider_id.as_str())
             || self.summary.provider != edit.provider()
             || self.settings.account.id != edit.account_id

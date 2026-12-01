@@ -36,16 +36,7 @@ impl Conversation {
         // taking any files the user attached while history was restoring.
         let attachments = std::mem::take(&mut self.attachments);
         self.attachments = std::mem::take(&mut self.settings.attachments);
-        let mode = if self.settings.orchestrator {
-            Some("orchestrator")
-        } else if self.settings.plan {
-            Some("plan")
-        } else if self.settings.operator {
-            Some("operator")
-        } else {
-            None
-        };
-        self.enqueue_follow_up(prompt, mode.map(str::to_owned), cx);
+        self.enqueue_follow_up(prompt, self.turn_mode(), cx);
         self.attachments = attachments;
     }
     pub(crate) fn history_loaded(&self) -> bool {
@@ -58,49 +49,29 @@ impl Conversation {
     /// Keep drafts, queued messages and their edits in the live entity, and pin
     /// their history so row positions remain valid during background saves.
     pub(crate) fn unload_history(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.history_loaded()
-            || self.loading
-            || self.busy
-            || self.stopping
-            || self.editing_last_turn.pending()
-            || self
-                .btw
-                .as_ref()
-                .is_some_and(|sheet| sheet.read(cx).is_open() || sheet.read(cx).is_running())
-            || self.status != "Ready"
-            || self.settings.mono.is_some()
-            || self.account_switching
-            || self.preparing_worktree
-            || self.planning_orchestration
-            || self.orchestration_plan.is_some()
-            || self.orchestration_progress.is_some()
-            || self.settings.usage_limit.is_some()
-            || !self.history_actions.is_empty()
-            || self.mono_ui.external.is_some()
-            || self.controls.is_some()
-            || self.needs_approval()
-            || self.attaching
-            || !self.attachments.is_empty()
-            || !self.input.read(cx).content.is_empty()
-            || self.input.read(cx).is_composing()
-            || self.follow_ups.state.revision != self.follow_ups.persisted
-            || !self.follow_ups.state.messages.is_empty()
-            || self.follow_ups.state.draft.is_some()
-            || self.follow_ups.edit.is_some()
-            || self.follow_ups.sending.is_some()
-            || self.follow_ups.requested.is_some()
-            || self.pending_search.is_some()
-            || self.response_request.is_some()
-            || self.response_menu.is_some()
-        {
+        // A remote session and one whose worktree is gone are as settled as
+        // any other; everything else keeps the payload.
+        if Blocker::ALL.iter().any(|blocker| {
+            !matches!(blocker, Blocker::Remote | Blocker::WorktreeRemoved)
+                && self.holds(*blocker, cx)
+        }) {
             return false;
         }
         let suspended = self
             .transcript
             .update(cx, |view, cx| view.suspend_history(cx));
         self.history_unloaded = suspended;
-        if suspended && self.is_remote() {
-            self.release_remote_snapshot();
+        if suspended {
+            // The sheet reads its saved threads again when next opened, and
+            // the empty session's canvas comes back with its first frame.
+            self.btw = None;
+            self._btw_observer = None;
+            self.btw_home.1 = 1.;
+            self.arcade = None;
+            self.ink = None;
+            if self.is_remote() {
+                self.release_remote_snapshot();
+            }
         }
         suspended
     }

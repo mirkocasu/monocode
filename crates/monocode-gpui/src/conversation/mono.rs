@@ -284,12 +284,6 @@ impl Conversation {
     pub(crate) fn branch_name(&self) -> Option<&str> {
         self.branch.as_deref()
     }
-    pub(crate) fn mono_model_label(&self) -> SharedString {
-        self.model_label()
-    }
-    pub(crate) fn mono_stop(&mut self, cx: &mut Context<Self>) {
-        self.stop_if_busy(cx);
-    }
     pub(crate) fn mono_post(
         &mut self,
         role: &str,
@@ -839,22 +833,7 @@ impl Conversation {
     fn mono_composer_box(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let radius = COMPOSER_RADIUS;
         let has_value = self.input.read(cx).has_message_text() || !self.attachments.is_empty();
-        // As the session composer: setting pills only with controls beside
-        // the model, otherwise the effort rides inside the model pill.
-        let beside = cx
-            .try_global::<crate::settings::Preferences>()
-            .is_some_and(|p| p.model_controls == "beside");
-        let trigger_effort = (!beside).then(|| self.trigger_effort_label()).flatten();
-        let trigger_fast = self.trigger_fast(beside);
-        let controls = if beside {
-            self.model_controls(cx)
-        } else {
-            Vec::new()
-        };
-        let models_open = self.menu_is(ComposerMenu::Model)
-            || self.menu_is(ComposerMenu::Recent)
-            || self.mono_ui.models.is_some();
-        let kind = Kind::from_id(&self.summary.provider);
+        let pills = self.model_and_access_pills("mono-model", "mono-access", cx);
         div()
             .id("mono-composer")
             .debug_selector(|| "mono-composer".into())
@@ -896,87 +875,7 @@ impl Conversation {
                     .gap_1()
                     .px_2()
                     .pb(px(10.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                tool_pill("mono-model", "Model")
-                                    .debug_selector(|| "mono-model".into())
-                                    .min_w_0()
-                                    .max_w(px(220.))
-                                    .flex_shrink(1.)
-                                    .aria_label(format!(
-                                        "{}, {}{}",
-                                        kind.label(),
-                                        self.model_label(),
-                                        trigger_effort
-                                            .as_ref()
-                                            .map(|effort| format!(", effort {effort}"))
-                                            .unwrap_or_default()
-                                    ))
-                                    .aria_expanded(models_open)
-                                    .child(self.model_anchor.probe())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.mono_ui.models = None;
-                                        this.toggle_menu(ComposerMenu::Model, window, cx)
-                                    }))
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(|this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.open_recent_models(window, cx)
-                                        }),
-                                    )
-                                    .child(provider_icon(&self.summary.provider, 16.))
-                                    .child(pill_label(self.model_label()))
-                                    .when_some(trigger_effort, |d, effort| {
-                                        d.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_size(px(11.))
-                                                .text_color(content(0.5))
-                                                .child(effort),
-                                        )
-                                    })
-                                    .when(trigger_fast, |d| d.child(fast_bolt()))
-                                    .child(icon("chevron-down", 12.)),
-                            )
-                            .children(controls)
-                            .child(
-                                tool_pill("mono-access", "Access")
-                                    .aria_label(format!("Access, {}", self.settings.access.label()))
-                                    .aria_expanded(self.menu_is(ComposerMenu::Access))
-                                    .child(self.access_anchor.probe())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_menu(ComposerMenu::Access, window, cx)
-                                    }))
-                                    .child(
-                                        icon(
-                                            match self.settings.access {
-                                                AccessMode::FullAccess => "shield-alert",
-                                                AccessMode::AutoAcceptEdits => "pencil-edit",
-                                                AccessMode::Auto => "sparkles",
-                                                _ => "square-lock",
-                                            },
-                                            14.,
-                                        )
-                                        .text_color(
-                                            if self.settings.access == AccessMode::FullAccess {
-                                                tint(AMBER_400, 0.9)
-                                            } else {
-                                                content(1.)
-                                            },
-                                        ),
-                                    )
-                                    .child(pill_label(self.settings.access.label()))
-                                    .child(icon("chevron-down", 12.)),
-                            ),
-                    )
+                    .child(pills)
                     .child(
                         div()
                             .debug_selector(|| "mono-send".into())
@@ -1137,17 +1036,6 @@ impl Conversation {
                 .justify_center()
                 .hover(|s| s.bg(content(0.08)))
         };
-        let ratio = self.context.and_then(|usage| usage.ratio());
-        let headline = ratio
-            .map(|r| format!("{:.0}% context used", r * 100.))
-            .unwrap_or_else(|| "No context used yet".into());
-        let detail = self.context.map(|usage| {
-            format!(
-                "{} / {} tokens",
-                monocode_core::context::format_tokens(usage.used),
-                monocode_core::context::format_tokens(usage.window.unwrap_or(0))
-            )
-        });
         div()
             .min_w_0()
             .flex()
@@ -1220,59 +1108,15 @@ impl Conversation {
                     .child(
                         // A Mono is one long conversation; this is how full its
                         // current thread is. It rotates threads itself.
-                        div()
-                            .id("mono-context-meter")
+                        self.context_meter("mono-context-meter", "mono-context-tooltip", cx)
                             .debug_selector(|| "mono-context-meter".into())
-                            .role(Role::Image)
-                            .aria_label(format!(
-                                "{headline}{}",
-                                detail
-                                    .as_ref()
-                                    .map(|s| format!(", {s}"))
-                                    .unwrap_or_default()
-                            ))
                             .flex_shrink_0()
                             .size(px(26.))
                             .rounded_full()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .hover(|s| s.bg(content(0.08)))
-                            .child(self.context_anchor.probe())
-                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                this.context_hovered = *hovered;
-                                cx.notify();
-                            }))
-                            .child(crate::context_meter::ring(ratio.unwrap_or(0.)))
-                            .when(self.context_hovered, |d| {
-                                d.child(
-                                    popover(
-                                        "mono-context-tooltip",
-                                        Anchor::Slot(self.context_anchor.clone()),
-                                    )
-                                    .side(Side::Top)
-                                    .align(Align::End)
-                                    .max_width(240.)
-                                    .padding(10.)
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .text_size(px(12.))
-                                            .line_height(px(16.))
-                                            .text_color(content(1.))
-                                            .child(headline)
-                                            .when_some(detail, |d, detail| {
-                                                d.child(
-                                                    div()
-                                                        .text_size(px(11.))
-                                                        .text_color(content(0.5))
-                                                        .child(detail),
-                                                )
-                                            }),
-                                    ),
-                                )
-                            }),
+                            .hover(|s| s.bg(content(0.08))),
                     ),
             )
             .into_any_element()

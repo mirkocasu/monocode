@@ -31,7 +31,7 @@ impl Conversation {
         &mut self,
         text: String,
         attachments: Vec<std::path::PathBuf>,
-        mode: Option<String>,
+        mode: Option<input::Command>,
         cx: &gpui::App,
     ) -> Message {
         static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -46,7 +46,7 @@ impl Conversation {
             ),
             text,
             attachments,
-            mode,
+            mode: mode.map(|mode| mode.name().to_owned()),
             ..Default::default()
         }
     }
@@ -95,7 +95,7 @@ impl Conversation {
     pub(super) fn enqueue_follow_up(
         &mut self,
         prompt: String,
-        mode: Option<String>,
+        mode: Option<input::Command>,
         cx: &mut Context<Self>,
     ) {
         self.enqueue_follow_up_inverted(prompt, mode, false, cx);
@@ -116,7 +116,7 @@ impl Conversation {
     pub(super) fn enqueue_follow_up_inverted(
         &mut self,
         prompt: String,
-        mode: Option<String>,
+        mode: Option<input::Command>,
         invert: bool,
         cx: &mut Context<Self>,
     ) {
@@ -133,6 +133,15 @@ impl Conversation {
         );
         self.follow_ups.state.messages.push(message);
         self.save_follow_ups(cx);
+    }
+    /// The message just queued runs next, ahead of the paused queue.
+    pub(super) fn continue_with_last_follow_up(&mut self) {
+        if let Some(message) = self.follow_ups.state.messages.last() {
+            self.follow_ups.continuations.push_back(message.id.clone());
+            if self.follow_ups.requested.is_none() {
+                self.follow_ups.requested = self.follow_ups.continuations.front().cloned();
+            }
+        }
     }
     pub(super) fn save_message_draft(&mut self, cx: &mut Context<Self>) {
         if self.is_remote() {
@@ -162,7 +171,7 @@ impl Conversation {
         let attachments = std::mem::take(&mut self.attachments);
         let mut message = self.message(text, attachments, None, cx);
         message.at = self.transcript.read(cx).source_rows().len();
-        if self.summary.title.starts_with("New ") {
+        if self.untitled() {
             self.summary.title = message
                 .label()
                 .split_whitespace()
@@ -186,10 +195,7 @@ impl Conversation {
             self.composer_motion.capture(self.composer_anchor.get());
         }
         self.summary.has_messages = true;
-        self.follow_ups.draft_selected = false;
-        self.settings.plan = false;
-        self.settings.operator = false;
-        self.settings.orchestrator = false;
+        self.set_mode(None);
         self.save_settings(cx);
         self.follow_ups.state.draft = Some(message.clone());
         self.transcript
@@ -387,15 +393,10 @@ impl Conversation {
     /// The user's next composer selection must not change a message already
     /// queued, and the message must not take the composer's.
     pub(super) fn launch_message(&mut self, message: Message, cx: &mut Context<Self>) {
-        let previous = (
-            self.settings.plan,
-            self.settings.operator,
-            self.settings.orchestrator,
-        );
-        self.settings.plan = message.mode.as_deref() == Some("plan");
-        self.settings.operator = message.mode.as_deref() == Some("operator");
-        self.settings.orchestrator = message.mode.as_deref() == Some("orchestrator");
-        self.planning_orchestration = self.settings.orchestrator;
+        let previous = self.turn_mode();
+        let mode = message.mode.as_deref().and_then(input::Command::from_name);
+        composer_features::set_turn_mode(&mut self.settings, mode);
+        self.planning_orchestration = mode == Some(input::Command::Orchestrator);
         self.orchestration_plan = None;
         self.orchestration_error = None;
         let composer_attachments = std::mem::take(&mut self.attachments);
@@ -406,11 +407,7 @@ impl Conversation {
         self.settings.prepared_prompt = previous_prepared;
         self.attachments = composer_attachments;
         self.settings.attachments.clear();
-        (
-            self.settings.plan,
-            self.settings.operator,
-            self.settings.orchestrator,
-        ) = previous;
+        composer_features::set_turn_mode(&mut self.settings, previous);
     }
     fn resume_queue(&mut self, cx: &mut Context<Self>) {
         if self.stopping {
@@ -714,7 +711,12 @@ mod tests {
     fn submitted_modes_clear_after_queueing_and_do_not_leak_into_the_next_message(
         cx: &mut TestAppContext,
     ) {
-        for mode in ["operator", "orchestrator", "plan"] {
+        for mode in [
+            input::Command::Operator,
+            input::Command::Orchestrator,
+            input::Command::Plan,
+        ] {
+            let name = mode.name();
             let window = conversation(cx);
             cx.run_until_parked();
             window
@@ -730,7 +732,7 @@ mod tests {
                         "an empty submission keeps its mode"
                     );
                     view.input
-                        .update(cx, |i, cx| i.set_text(format!("/{mode} first message"), cx));
+                        .update(cx, |i, cx| i.set_text(format!("/{name} first message"), cx));
                     view.send(cx);
                     assert!(view.input.read(cx).content.is_empty());
                     assert!(
@@ -742,7 +744,7 @@ mod tests {
                         .update(cx, |i, cx| i.set_text("ordinary follow-up".into(), cx));
                     view.send(cx);
                     let messages = &view.follow_ups.state.messages;
-                    assert_eq!(messages[0].mode.as_deref(), Some(mode));
+                    assert_eq!(messages[0].mode.as_deref(), Some(name));
                     assert_eq!(messages[0].text, "first message");
                     assert_eq!(messages[1].mode, None);
                     assert_eq!(messages[1].text, "ordinary follow-up");
@@ -755,7 +757,7 @@ mod tests {
                     let saved = store.agent_settings(view.summary.id).unwrap().unwrap();
                     assert!(!saved.plan && !saved.operator && !saved.orchestrator);
                     let queue = store.follow_ups(view.summary.id).unwrap();
-                    assert_eq!(queue.messages[0].mode.as_deref(), Some(mode));
+                    assert_eq!(queue.messages[0].mode.as_deref(), Some(name));
                     assert_eq!(queue.messages[1].mode, None);
                 })
                 .unwrap();

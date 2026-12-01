@@ -212,7 +212,7 @@ impl Conversation {
             .filter(|input| input.kind != InputKind::Question)
             .map(|input| crate::mobile::transcript::Pending {
                 id: input.request_id,
-                question: input.kind == InputKind::Question,
+                question: false,
                 label: input.label,
             })
             .collect()

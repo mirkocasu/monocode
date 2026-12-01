@@ -235,20 +235,25 @@ impl Conversation {
     /// Idle with nothing queued, so a click starts at once. Keep, Stage and
     /// turns without edits leave the pill available until the work is pushed
     /// or the files are clean.
-    fn git_actions_shown(&self) -> bool {
-        (self.session_git.uncommitted() || self.session_unpushed) && self.git_actions_ready()
+    fn git_actions_shown(&self, cx: &gpui::App) -> bool {
+        (self.session_git.uncommitted() || self.session_unpushed) && self.git_actions_ready(cx)
     }
     /// Everything the pill needs except work to act on: `/stage` and
     /// `/commit` may still ask, and the agent says when it changed nothing.
-    fn git_actions_ready(&self) -> bool {
-        self.history_loaded()
-            && !self.busy
-            && !self.stopping
-            && !self.preparing_worktree
-            && self.follow_ups.state.messages.is_empty()
-            && !self.is_remote()
-            && self.settings.mono.is_none()
-            && !self.settings.worktree_removed
+    fn git_actions_ready(&self, cx: &gpui::App) -> bool {
+        !self.blocked_by(
+            &[
+                Blocker::HistoryUnloaded,
+                Blocker::Busy,
+                Blocker::Stopping,
+                Blocker::PreparingWorktree,
+                Blocker::QueuedMessages,
+                Blocker::Remote,
+                Blocker::Mono,
+                Blocker::WorktreeRemoved,
+            ],
+            cx,
+        )
     }
     pub(super) fn git_action_menu_items(&self, cx: &gpui::App) -> Vec<MenuItem> {
         let offers = self.git_offers(cx);
@@ -282,7 +287,7 @@ impl Conversation {
     /// attachments; the transcript shows the short message, the agent gets
     /// the full prompt.
     pub(crate) fn run_git_action(&mut self, action: GitAction, cx: &mut Context<Self>) {
-        if !self.git_actions_shown() {
+        if !self.git_actions_shown(cx) {
             return;
         }
         self.start_git_action(action, cx);
@@ -303,8 +308,8 @@ impl Conversation {
         if self.input.read(cx).is_composing() {
             return true;
         }
-        if !self.git_actions_ready() {
-            self.status = if self.busy || !self.follow_ups.state.messages.is_empty() {
+        if !self.git_actions_ready(cx) {
+            self.status = if self.blocked_by(&[Blocker::Busy, Blocker::QueuedMessages], cx) {
                 format!(
                     "Wait for the current turn and queued messages before /{}.",
                     action.id()
@@ -336,7 +341,7 @@ impl Conversation {
     /// The split pill: run the current action, or pick another from the
     /// chevron, like the footer's Actions button.
     pub(super) fn git_action_pill(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.git_actions_shown() {
+        if !self.git_actions_shown(cx) {
             return None;
         }
         let offers = self.git_offers(cx);
@@ -588,7 +593,7 @@ mod tests {
         visual.run_until_parked();
         visual.update(|_, cx| {
             assert!(
-                !other.read(cx).git_actions_shown(),
+                !other.read(cx).git_actions_shown(cx),
                 "a session with no edits never inherits the pill"
             )
         });
@@ -817,9 +822,9 @@ mod tests {
                 assert!(!view.busy, "an action no longer offered does nothing");
 
                 view.session_git = Default::default();
-                assert!(!view.git_actions_shown());
+                assert!(!view.git_actions_shown(cx));
                 view.session_unpushed = true;
-                assert!(view.git_actions_shown());
+                assert!(view.git_actions_shown(cx));
                 assert_eq!(view.git_offers(cx), [GitAction::Push]);
                 view.run_git_action(GitAction::Push, cx);
                 assert!(view.busy);
@@ -866,7 +871,7 @@ mod tests {
 
                 // Works without the pill: the agent finds its own changes.
                 view.busy = false;
-                assert!(!view.git_actions_shown());
+                assert!(!view.git_actions_shown(cx));
                 view.input
                     .update(cx, |input, cx| input.set_text("/Commit ".into(), cx));
                 view.send(cx);

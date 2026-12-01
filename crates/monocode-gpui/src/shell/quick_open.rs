@@ -63,9 +63,9 @@ impl Shell {
                             view.update(cx, |v, cx| {
                                 v.toggle_mode(
                                     match command {
-                                        Command::Plan => "plan",
-                                        Command::Operator => "operator",
-                                        _ => "orchestrator",
+                                        Command::Plan => crate::input::Command::Plan,
+                                        Command::Operator => crate::input::Command::Operator,
+                                        _ => crate::input::Command::Orchestrator,
                                     },
                                     cx,
                                 )

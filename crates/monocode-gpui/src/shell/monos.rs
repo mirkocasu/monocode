@@ -72,7 +72,7 @@ impl Shell {
             updated_at: metadata.summary.updated_at,
             needs_input: metadata.needs_approval(),
             branch: live.and_then(|v| v.branch_name()).map(str::to_owned),
-            model: live.map(|v| v.mono_model_label()).unwrap_or_default(),
+            model: live.map(|v| v.model_label()).unwrap_or_default(),
         })
     }
     /// The sessions `mono` launched that this window knows, each once, in

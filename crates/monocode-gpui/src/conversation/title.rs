@@ -2,7 +2,19 @@
 use super::*;
 use monocode_core::session_title::{TextModel, display_title};
 
+/// The title a session is created with and keeps until it is named.
+pub(super) fn placeholder(kind: Kind) -> String {
+    format!("New {} session", kind.label())
+}
+
 impl Conversation {
+    /// Every form `display_title` shows as "New session": older stores named
+    /// a new session after its provider alone.
+    pub(super) fn untitled(&self) -> bool {
+        let kind = Kind::from_id(&self.summary.provider);
+        let title = &self.summary.title;
+        *title == self.summary.provider || title == kind.label() || *title == placeholder(kind)
+    }
     /// The background model picked in Settings, else this session's harness.
     /// Only the session's own provider reuses the session's account.
     pub(super) fn background_text_model(&self, cx: &gpui::App) -> TextModel {
@@ -43,14 +55,7 @@ impl Conversation {
         }
     }
     pub(super) fn generate_title(&mut self, message: &str, cx: &mut Context<Self>) {
-        if self.summary.has_messages
-            || self.settings.mono.is_some()
-            || self.summary.title
-                != format!(
-                    "New {} session",
-                    Kind::from_id(&self.summary.provider).label()
-                )
-        {
+        if self.summary.has_messages || self.settings.mono.is_some() || !self.untitled() {
             return;
         }
         self.cancel_title_generation();
@@ -69,11 +74,7 @@ impl Conversation {
         let cancel = Arc::new(AtomicBool::new(false));
         self.title_cancel = Some(cancel.clone());
         let text = self.background_text_model(cx);
-        let cwd = self
-            .settings
-            .worktree_cwd
-            .clone()
-            .unwrap_or_else(|| self.summary.cwd.clone());
+        let cwd = self.execution_cwd().to_owned();
         let message = message.to_owned();
         let id = self.summary.id;
         let store = self.store.clone();

@@ -27,6 +27,8 @@ const CLOSE_EASE: fx::Ease = (0.4, 0., 0.2, 1.);
 const BURST_MS: f32 = 1900.;
 const MODEL_NOTE: &str = "Answer side questions with another model.";
 const BLOCK_CHARS: usize = 8_000;
+const ANSWER_BYTES: usize = 256 * 1024;
+const TRUNCATED_NOTE: &str = "\n\n*Answer truncated at 256 KB.*";
 
 fn supported(kind: Kind) -> bool {
     !matches!(kind, Kind::Fx | Kind::Hermes | Kind::Antigravity)
@@ -99,6 +101,11 @@ struct Saved {
 enum Stream {
     Text(String),
     Finished(Result<(), String>),
+}
+/// One answer's stream: the thread's size so far and whether it was cut.
+struct Progress {
+    bytes: usize,
+    truncated: bool,
 }
 pub(super) struct Btw {
     session: i64,
@@ -471,37 +478,24 @@ impl Btw {
                 text,
                 selection,
             } => {
-                let turn = *turn;
-                let note = monocode_core::response::Note {
-                    id: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_nanos() as u64,
-                    title: if *selection {
-                        monocode_core::notes::title(text)
-                    } else {
-                        "Side question".into()
-                    },
-                    body: text.clone(),
-                    tags: Vec::new(),
-                    source_session: self.session,
-                    source_cwd: self
-                        .active()
-                        .map(|thread| thread.cwd.clone())
-                        .unwrap_or_else(|| self.target.cwd.clone()),
+                let title = if *selection {
+                    monocode_core::notes::title(text)
+                } else {
+                    "Side question".into()
                 };
-                let store = self.store.clone();
-                let work = cx
-                    .background_executor()
-                    .spawn(async move { locked(&store)?.save_note(&note) });
-                cx.spawn(async move |this, cx| {
-                    let result = work.await;
-                    let _ = this.update(cx, |this, cx| {
-                        this.transcript
-                            .update(cx, |view, cx| view.note_result(turn, result, cx))
-                    });
-                })
-                .detach();
+                let cwd = self
+                    .active()
+                    .map(|thread| thread.cwd.clone())
+                    .unwrap_or_else(|| self.target.cwd.clone());
+                save_note(
+                    &self.store,
+                    &self.transcript,
+                    *turn,
+                    title,
+                    text,
+                    (self.session, cwd),
+                    cx,
+                );
             }
             _ => {}
         }
@@ -571,6 +565,19 @@ impl Btw {
         });
         cx.notify();
     }
+    /// A streamed chunk only grows the answer's tail, so only the rows from
+    /// `start` on are laid out again.
+    fn refresh_from(&mut self, id: &str, start: usize, cx: &mut Context<Self>) {
+        if self.active.as_deref() != Some(id) {
+            return;
+        }
+        if let Some(thread) = self.active() {
+            let rows = thread.rows[start..].to_vec();
+            self.transcript
+                .update(cx, |view, cx| view.patch(start, rows, cx));
+        }
+        cx.notify();
+    }
     fn save(&mut self, cx: &mut Context<Self>) {
         if self.loading {
             return;
@@ -580,20 +587,14 @@ impl Btw {
             .saturating_add(1)
             .max(monocode_core::time::now_ms());
         let revision = self.revision;
-        let value = match serde_json::to_string(&Saved {
+        let saved = Saved {
             revision,
             threads: self.threads.clone(),
-        }) {
-            Ok(value) => value,
-            Err(error) => {
-                self.error = Some(error.to_string());
-                cx.notify();
-                return;
-            }
         };
         let store = self.store.clone();
         let key = format!("btw:{}", self.session);
         let work = cx.background_executor().spawn(async move {
+            let value = serde_json::to_string(&saved).map_err(|error| error.to_string())?;
             let store = locked(&store)?;
             let existing = store
                 .setting(&key)?
@@ -719,58 +720,104 @@ impl Btw {
         }).detach();
         self.save(cx);
         self.refresh(cx);
+        self.stream(id, rx, cx);
+    }
+    /// Applies an answer as it arrives. Chunks that queue up between two
+    /// beats land together, as the main turn's updates do.
+    fn stream(&mut self, id: String, rx: async_channel::Receiver<Stream>, cx: &mut Context<Self>) {
+        let mut progress = Progress {
+            bytes: self
+                .threads
+                .iter()
+                .find(|thread| thread.id == id)
+                .map_or(0, |thread| {
+                    thread.rows.iter().map(|row| row.text.len()).sum()
+                }),
+            truncated: false,
+        };
         cx.spawn(async move |this, cx| {
             while let Ok(event) = rx.recv().await {
-                let finished = matches!(&event, Stream::Finished(_));
-                if this
-                    .update(cx, |this, cx| {
-                        let Some(thread) = this.threads.iter_mut().find(|thread| thread.id == id)
-                        else {
-                            return;
-                        };
+                let (mut text, mut result) = match event {
+                    Stream::Text(text) => (text, None),
+                    Stream::Finished(result) => (String::new(), Some(result)),
+                };
+                if result.is_none() {
+                    crate::pulse::beat(cx).await;
+                    while let Ok(event) = rx.try_recv() {
                         match event {
-                            Stream::Text(text) => {
-                                let size: usize =
-                                    thread.rows.iter().map(|row| row.text.len()).sum();
-                                if size > 256 * 1024 {
-                                    if let Some(cancel) = this.cancel.get(&id) {
-                                        cancel.store(true, Ordering::Relaxed);
-                                    }
-                                    return;
-                                }
-                                let mut transcript = Transcript {
-                                    rows: std::mem::take(&mut thread.rows),
-                                };
-                                transcript.append(&text);
-                                thread.rows = transcript.rows;
-                            }
-                            Stream::Finished(result) => {
-                                this.cancel.remove(&id);
-                                match result {
-                                    Ok(()) => thread.status = "completed".into(),
-                                    Err(error) if error == "Stopped" => {
-                                        thread.status = "stopped".into()
-                                    }
-                                    Err(error) => {
-                                        thread.status = "error".into();
-                                        thread.error = Some(error);
-                                    }
-                                }
-                                this.save(cx);
+                            Stream::Text(more) => text.push_str(&more),
+                            Stream::Finished(finished) => {
+                                result = Some(finished);
+                                break;
                             }
                         }
-                        this.refresh(cx);
+                    }
+                }
+                let finished = result.is_some();
+                if this
+                    .update(cx, |this, cx| {
+                        this.apply_stream(&id, &text, result, &mut progress, cx)
                     })
                     .is_err()
+                    || finished
                 {
-                    break;
-                }
-                if finished {
                     break;
                 }
             }
         })
         .detach();
+    }
+    fn apply_stream(
+        &mut self,
+        id: &str,
+        text: &str,
+        result: Option<Result<(), String>>,
+        progress: &mut Progress,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(thread) = self.threads.iter_mut().find(|thread| thread.id == id) else {
+            return;
+        };
+        let tail = thread.rows.len().saturating_sub(1);
+        let grew = !text.is_empty() && !progress.truncated;
+        if grew {
+            let mut transcript = Transcript {
+                rows: std::mem::take(&mut thread.rows),
+            };
+            if progress.bytes > ANSWER_BYTES {
+                progress.truncated = true;
+                transcript.append(TRUNCATED_NOTE);
+                if let Some(cancel) = self.cancel.get(id) {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            } else {
+                transcript.append(text);
+                progress.bytes += text.len();
+            }
+            thread.rows = transcript.rows;
+        }
+        let Some(result) = result else {
+            if grew {
+                self.refresh_from(id, tail, cx);
+            }
+            return;
+        };
+        self.cancel.remove(id);
+        match result {
+            Ok(()) => thread.status = "completed".into(),
+            // Cutting a long answer stops the provider; the note already says
+            // so, and the user did not stop it.
+            Err(error) if error == "Stopped" && progress.truncated => {
+                thread.status = "completed".into()
+            }
+            Err(error) if error == "Stopped" => thread.status = "stopped".into(),
+            Err(error) => {
+                thread.status = "error".into();
+                thread.error = Some(error);
+            }
+        }
+        self.save(cx);
+        self.refresh(cx);
     }
     fn stop(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = &self.active
@@ -1788,6 +1835,8 @@ fn paint_question_burst(
 
 impl Conversation {
     fn btw_target(&self, cx: &App) -> Option<Target> {
+        #[cfg(test)]
+        tests::TARGETS.with(|count| count.set(count.get() + 1));
         if !self.history_ready()
             || self.settings.mono.is_some()
             || self.settings.worktree_removed
@@ -1880,26 +1929,251 @@ impl Conversation {
         true
     }
     pub(super) fn open_typed_btw(&mut self, cx: &mut Context<Self>) {
+        let Some(question) = typed_question(&self.input.read(cx).content).map(str::to_owned) else {
+            return;
+        };
         if self.input.read(cx).is_composing()
             || !self.attachments.is_empty()
             || self.btw_target(cx).is_none()
         {
             return;
         }
-        let content = self.input.read(cx).content.to_string();
-        let text = content.trim_start();
-        let Some(prefix) = text.get(..4) else {
-            return;
-        };
-        if prefix.eq_ignore_ascii_case("/btw") && text[4..].starts_with(char::is_whitespace) {
-            self.open_btw(text[4..].trim_start().into(), true, cx);
-        }
+        self.open_btw(question, true, cx);
     }
+}
+
+/// The side question typed after `/btw` and a space, as far as it goes.
+fn typed_question(content: &str) -> Option<&str> {
+    let text = content.trim_start();
+    let rest = text.get(4..)?;
+    (text[..4].eq_ignore_ascii_case("/btw") && rest.starts_with(char::is_whitespace))
+        .then(|| rest.trim_start())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    thread_local! {
+        /// How often a conversation worked out its side-question target.
+        pub(super) static TARGETS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    use gpui::TestAppContext;
+    use monocode_core::store::Store;
+    use std::{cell::Cell, rc::Rc, sync::Mutex};
+
+    fn target() -> Target {
+        Target {
+            source_turn: 0,
+            snapshot: "user: main".into(),
+            provider: Kind::Codex,
+            model: None,
+            cwd: "/repo".into(),
+            settings: Settings::default(),
+        }
+    }
+    fn sheet(session: i64, store: &Database, cx: &mut TestAppContext) -> Entity<Btw> {
+        let btw = cx.new(|cx| {
+            let parent = cx.new(input::Input::session_composer);
+            Btw::new(
+                session,
+                store.clone(),
+                parent,
+                AnchorSlot::default(),
+                target(),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        btw
+    }
+    fn new_sheet(cx: &mut TestAppContext) -> Entity<Btw> {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let session = store.create("codex", "/repo").unwrap().id;
+        sheet(session, &Arc::new(Mutex::new(store)), cx)
+    }
+    /// A thread as `run` leaves it, with a test channel in the provider's place.
+    fn ask(btw: &Entity<Btw>, cx: &mut TestAppContext) -> (String, async_channel::Sender<Stream>) {
+        btw.update(cx, |btw, cx| {
+            btw.new_thread(cx);
+            let thread = btw.active_mut().unwrap();
+            let mut transcript = Transcript::default();
+            transcript.begin(RowRole::User);
+            transcript.append("Why?");
+            transcript.begin(RowRole::Assistant);
+            thread.rows = transcript.rows;
+            thread.status = "running".into();
+            let id = thread.id.clone();
+            btw.cancel
+                .insert(id.clone(), Arc::new(AtomicBool::new(false)));
+            let (tx, rx) = async_channel::unbounded();
+            btw.refresh(cx);
+            btw.stream(id.clone(), rx, cx);
+            (id, tx)
+        })
+    }
+    fn answer(thread: &Thread) -> String {
+        thread
+            .rows
+            .iter()
+            .filter(|row| row.role == RowRole::Assistant)
+            .map(|row| row.text.as_str())
+            .collect()
+    }
+
+    #[gpui::test]
+    fn an_answer_cut_at_the_size_limit_says_so_and_is_not_a_stop(cx: &mut TestAppContext) {
+        let btw = new_sheet(cx);
+        let (id, tx) = ask(&btw, cx);
+        let chunk = "x".repeat(64 * 1024);
+        for _ in 0..6 {
+            tx.try_send(Stream::Text(chunk.clone())).unwrap();
+            cx.run_until_parked();
+        }
+        btw.read_with(cx, |btw, _| {
+            assert!(
+                btw.cancel[&id].load(Ordering::Relaxed),
+                "the provider is told to stop"
+            );
+        });
+        tx.try_send(Stream::Finished(Err("Stopped".into())))
+            .unwrap();
+        cx.run_until_parked();
+        btw.read_with(cx, |btw, cx| {
+            let thread = btw.active().unwrap();
+            let answer = answer(thread);
+            assert!(answer.ends_with("*Answer truncated at 256 KB.*"));
+            assert_eq!(answer.matches("truncated").count(), 1);
+            assert!(answer.len() < ANSWER_BYTES + chunk.len() + TRUNCATED_NOTE.len());
+            assert_eq!(thread.status, "completed", "the user did not stop it");
+            assert_eq!(btw.transcript.read(cx).source_rows(), thread.rows);
+        });
+    }
+
+    #[gpui::test]
+    fn a_user_stop_still_ends_the_thread_as_stopped(cx: &mut TestAppContext) {
+        let btw = new_sheet(cx);
+        let (_, tx) = ask(&btw, cx);
+        tx.try_send(Stream::Text("Partial".into())).unwrap();
+        tx.try_send(Stream::Finished(Err("Stopped".into())))
+            .unwrap();
+        cx.run_until_parked();
+        btw.read_with(cx, |btw, _| {
+            let thread = btw.active().unwrap();
+            assert_eq!(answer(thread), "Partial");
+            assert_eq!(thread.status, "stopped");
+        });
+    }
+
+    #[gpui::test]
+    fn queued_answer_chunks_land_in_one_update(cx: &mut TestAppContext) {
+        let btw = new_sheet(cx);
+        let (_, tx) = ask(&btw, cx);
+        cx.run_until_parked();
+        let updates = Rc::new(Cell::new(0));
+        let _observed = cx.update(|cx| {
+            let updates = updates.clone();
+            cx.observe(&btw, move |_, _| updates.set(updates.get() + 1))
+        });
+        let text = "A line of the answer.\n".repeat(400);
+        let mut sent = String::new();
+        for batch in [&text[..text.len() / 2], &text[text.len() / 2..]] {
+            for chunk in batch.as_bytes().chunks(40) {
+                tx.try_send(Stream::Text(String::from_utf8(chunk.to_vec()).unwrap()))
+                    .unwrap();
+            }
+            sent.push_str(batch);
+            let before = updates.get();
+            cx.run_until_parked();
+            assert_eq!(updates.get() - before, 1, "one redraw for the whole batch");
+            btw.read_with(cx, |btw, cx| {
+                let thread = btw.active().unwrap();
+                assert_eq!(answer(thread), sent);
+                assert!(thread.rows.len() > 2, "the answer spans several rows");
+                assert_eq!(
+                    btw.transcript.read(cx).source_rows(),
+                    thread.rows,
+                    "patching from the tail keeps the view whole"
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn only_a_typed_btw_command_works_out_a_side_question_target(cx: &mut TestAppContext) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let session = store.create("codex", "/repo").unwrap();
+        let chat = cx.new(|cx| Conversation::new(session, Arc::new(Mutex::new(store)), cx));
+        chat.update(cx, |chat, _| {
+            chat.loaded = true;
+            chat.status = "Ready".into();
+        });
+        cx.run_until_parked();
+        TARGETS.with(|count| count.set(0));
+        for text in ["Explain the /btw command", "/b", "/btw", "/btwo fish"] {
+            chat.update(cx, |chat, cx| {
+                chat.input
+                    .update(cx, |input, cx| input.set_text(text.into(), cx));
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(TARGETS.with(Cell::get), 0);
+        chat.update(cx, |chat, cx| {
+            chat.input
+                .update(cx, |input, cx| input.set_text("/btw why".into(), cx));
+        });
+        cx.run_until_parked();
+        assert!(TARGETS.with(Cell::get) > 0);
+    }
+
+    #[test]
+    fn typed_side_questions_need_the_command_and_a_space() {
+        assert_eq!(typed_question("  /BTW  why not"), Some("why not"));
+        assert_eq!(typed_question("/btw "), Some(""));
+        for text in ["", "/bt", "/btw", "/btwo fish", "see /btw x", "é/btw x"] {
+            assert_eq!(typed_question(text), None, "{text:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn unloading_history_drops_the_sheet_and_its_threads_come_back(cx: &mut TestAppContext) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let session = store.create("codex", "/repo").unwrap();
+        let id = session.id;
+        let store: Database = Arc::new(Mutex::new(store));
+        let chat = cx.new(|cx| Conversation::new(session, store.clone(), cx));
+        let btw = sheet(id, &store, cx);
+        chat.update(cx, |chat, cx| {
+            chat.loaded = true;
+            chat.status = "Ready".into();
+            chat.transcript.update(cx, |view, cx| {
+                view.visible(false, cx);
+                view.patch(0, vec![row("assistant", "Saved answer", true)], cx);
+            });
+            chat.btw = Some(btw.clone());
+            chat.arcade = Some(cx.new(crate::arcade::Arcade::new));
+            chat.ink = Some(cx.new(crate::ink_field::InkField::new));
+        });
+        let (_, tx) = ask(&btw, cx);
+        tx.try_send(Stream::Text("A side answer".into())).unwrap();
+        tx.try_send(Stream::Finished(Ok(()))).unwrap();
+        cx.run_until_parked();
+        let sheet_was = btw.downgrade();
+        drop(btw);
+        chat.update(cx, |chat, cx| {
+            assert!(chat.unload_history(cx));
+            assert!(chat.btw.is_none() && chat.arcade.is_none() && chat.ink.is_none());
+        });
+        cx.run_until_parked();
+        assert!(sheet_was.upgrade().is_none(), "the threads leave memory");
+
+        let reopened = sheet(id, &store, cx);
+        reopened.read_with(cx, |btw, _| {
+            assert_eq!(btw.threads.len(), 1);
+            assert_eq!(answer(&btw.threads[0]), "A side answer");
+            assert_eq!(btw.threads[0].status, "completed");
+        });
+    }
+
     fn row(role: &str, text: &str, first: bool) -> Row {
         Row {
             role: role.into(),
