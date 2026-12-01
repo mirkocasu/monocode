@@ -3,9 +3,10 @@
 use super::{
     color,
     dither::{
-        Align, CELL, Curve, Grid, Label, Motion, Scale, compact, crosshair, glow, glowing_line,
-        hoverable, inked, marker, pointer, readout, swatch,
+        Align, Curve, Label, Motion, Scale, compact, crosshair, glowing_line, hoverable, marker,
+        pointer, readout, swatch,
     },
+    halftone::{self, CELL, Grid, glow, inked},
 };
 use crate::theme::content;
 use gpui::{
@@ -278,22 +279,22 @@ fn cartesian(
             if let (Some(first), Some(last)) = (area.first().copied(), area.last().copied()) {
                 area.push([last[0], baseline]);
                 area.push([first[0], baseline]);
-                let wash = faint(*color, if super::dither::light() { 0.04 } else { 0.07 });
+                let wash = faint(*color, if halftone::light() { 0.04 } else { 0.07 });
                 super::paint_path(&area, origin, 1., 0., true, wash, window);
             }
         }
+        let tops: Vec<Vec<f32>> = curves.iter().map(|c| c.columns(grid.cols)).collect();
         grid.paint(window, |col, row| {
             let (x, y) = Grid::center(col, row);
             if y > baseline || x > reach {
                 return None;
             }
             // Later series sit in front, as stacked paper would.
-            let (index, curve) = curves
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, c)| x >= c.first_x() && x <= c.last_x() && y >= c.at(x))?;
-            let depth = (y - curve.at(x)) / plot_h.max(1.);
+            let (index, top) = curves.iter().enumerate().rev().find_map(|(i, c)| {
+                let top = tops[i][col as usize];
+                (x >= c.first_x() && x <= c.last_x() && y >= top).then_some((i, top))
+            })?;
+            let depth = (y - top) / plot_h.max(1.);
             let lead = (2. * CELL / plot_h.max(1.)).max(AREA_BANDS[0].0);
             let share = if depth < lead {
                 1.
@@ -466,9 +467,10 @@ pub(super) fn trend(values: Vec<f64>, tint: Hsla, motion: Motion) -> AnyElement 
                 .collect();
             let curve = Curve::new(&points);
             let reach = motion.at(150., 900., window, cx) * width;
+            let tops = curve.columns(grid.cols);
             grid.paint(window, |col, row| {
                 let (x, y) = Grid::center(col, row);
-                let depth = y - curve.at(x);
+                let depth = y - tops[col as usize];
                 if depth < 0. || x > reach {
                     return None;
                 }

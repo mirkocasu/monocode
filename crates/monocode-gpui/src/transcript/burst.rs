@@ -115,7 +115,7 @@ impl Burst {
 /// A diagonal wave of accent ink resolves into Bayer cells, then dissolves.
 /// Its grid and thresholds are the same ones used for inline charts.
 fn paint_visualize(bubble: &Bubble, t: f32, window: &mut Window) {
-    use crate::visuals::dither::{CELL, Grid, inked};
+    use crate::visuals::halftone::{CELL, Grid, inked};
 
     let p = progress(t, 0., 2800.);
     let fade = frames(

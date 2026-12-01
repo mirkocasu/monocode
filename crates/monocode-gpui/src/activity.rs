@@ -109,18 +109,18 @@ impl Element for Shimmer {
     }
 }
 
-/// A work icon by name. `monocode` is the app's own logo, for its tools.
-pub(crate) fn glyph(name: &'static str, side: f32) -> gpui::Div {
+/// A work icon by name, in `ink` when given. `monocode` is the app's own logo,
+/// for its tools, and keeps its colours.
+pub(crate) fn glyph(name: &'static str, side: f32, ink: Option<gpui::Hsla>) -> gpui::Div {
+    let frame = gpui::div().size(gpui::px(side)).flex_shrink_0();
     if name == "monocode" {
-        return gpui::div()
-            .size(gpui::px(side))
-            .flex_shrink_0()
-            .child(gpui::img("monocode.png").size(gpui::px(side)));
+        return frame.child(gpui::img("monocode.png").size(gpui::px(side)));
     }
-    gpui::div()
-        .size(gpui::px(side))
-        .flex_shrink_0()
-        .child(crate::theme::icon(name, side))
+    let icon = crate::theme::icon(name, side);
+    frame.child(match ink {
+        Some(ink) => icon.text_color(ink),
+        None => icon,
+    })
 }
 pub(crate) fn file_icon(path: &str, side: f32) -> AnyElement {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
@@ -301,29 +301,23 @@ pub(crate) fn summary(tools: &[ToolCall], live: bool) -> (String, &'static str) 
 }
 /// CSS .zen-phase-step: left 6px spine, 8px quarter curve, 20px content inset.
 pub(crate) fn rail(last: bool) -> impl IntoElement {
-    rail_branch(last, true)
-}
-pub(crate) fn rail_branch(last: bool, branch: bool) -> impl IntoElement {
-    rail_branch_at(last, branch, 0.)
+    rail_from(6., last, true, 0.)
 }
 /// The same rail for a step whose content sits `offset` lower, as the
 /// sidebar's `.orchestration-tree-step` does with its 2px padding.
 pub(crate) fn rail_branch_at(last: bool, branch: bool, offset: f32) -> impl IntoElement {
     rail_from(6., last, branch, offset)
 }
-/// The rail under a work phase's tile, dropping from the tile's centre.
-pub(crate) fn tile_rail(last: bool) -> impl IntoElement {
-    rail_from(TILE_RAIL_X, last, true, 0.)
-}
 /// Where a 1px line under an activity tile starts so it is centred on the
 /// tile: half a pixel either side of its middle, which lands on whole device
 /// pixels on a 2x screen.
 pub(crate) const TILE_RAIL_X: f32 = crate::tab_tile::ACTIVITY_TILE.w / 2. - 0.5;
-/// [`tile_rail`] for a step that may not branch off it.
+/// The rail under a work phase's tile, dropping from the tile's centre; a
+/// step may not branch off it.
 pub(crate) fn tile_rail_branch(last: bool, branch: bool) -> impl IntoElement {
     rail_from(TILE_RAIL_X, last, branch, 0.)
 }
-/// Children of a [`tile_rail`] start where the group's title does: past the
+/// Children of a [`tile_rail_branch`] start where the group's title does: past the
 /// tile and its gap.
 pub(crate) const TILE_RAIL_INDENT: f32 = crate::tab_tile::ACTIVITY_TILE.w + 8.;
 fn rail_from(left: f32, last: bool, branch: bool, offset: f32) -> impl IntoElement {

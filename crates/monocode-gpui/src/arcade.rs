@@ -6,8 +6,30 @@ use gpui::{
 };
 use serde::Deserialize;
 use std::time::{Duration, Instant};
+
+/// Side of a cell and of the dot drawn in it, in logical pixels.
+const CELL: f32 = 7.;
+const DOT: f32 = 6.;
+
+/// The board's cell grid, which the engine steps on and paint maps indices with.
+#[derive(Clone, Copy, Default)]
+struct Grid {
+    cols: usize,
+    rows: usize,
+}
+impl Grid {
+    fn fit(size: gpui::Size<gpui::Pixels>) -> Self {
+        Self {
+            cols: (size.width.as_f32() / CELL).ceil().clamp(7., 400.) as usize,
+            rows: (size.height.as_f32() / CELL).ceil().clamp(5., 250.) as usize,
+        }
+    }
+}
+
 #[derive(Clone, Default, Deserialize)]
 struct Frame {
+    #[serde(skip)]
+    grid: Grid,
     cells: Vec<(usize, f32)>,
     sprites: Vec<Sprite>,
     pickup: Option<Pickup>,
@@ -92,9 +114,7 @@ impl Arcade {
             self.index = 1 - self.index;
             self.switched = now;
         }
-        let bounds = self.anchor.get().unwrap_or_default();
-        let cols = (bounds.size.width.as_f32() / 7.).ceil().clamp(7., 400.) as usize;
-        let rows = (bounds.size.height.as_f32() / 7.).ceil().clamp(5., 250.) as usize;
+        let grid = Grid::fit(self.anchor.get().unwrap_or_default().size);
         let dt = if reduced && !self.playing {
             0.
         } else {
@@ -106,8 +126,8 @@ impl Arcade {
             let object: rquickjs::Object = cx.globals().get("NativeArcade")?;
             let f: rquickjs::Function = object.get("frame")?;
             f.call::<_, String>((
-                cols,
-                rows,
+                grid.cols,
+                grid.rows,
                 dt,
                 self.playing,
                 self.index,
@@ -116,12 +136,19 @@ impl Arcade {
             ))
         });
         if let Ok(json) = result
-            && let Ok(frame) = serde_json::from_str(&json)
+            && let Ok(mut frame) = serde_json::from_str::<Frame>(&json)
         {
+            frame.grid = grid;
             self.frame = frame;
         }
     }
-    fn release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn take_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.previous = window.focused(cx);
+        self.playing = true;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+    pub(crate) fn release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.playing = false;
         self.switched = Instant::now();
         if let Some(focus) = self.previous.take() {
@@ -140,8 +167,10 @@ impl Render for Arcade {
         self.tick(cx.reduce_motion());
         // The engine steps at most every 33ms, so repaint on the shared 30fps
         // clock. A game in play keeps running under reduced motion.
-        if !crate::pulse::request(crate::pulse::Rate::Smooth, window, cx) && self.playing {
-            window.request_animation_frame();
+        if self.playing {
+            crate::pulse::request_unreduced(crate::pulse::Rate::Smooth, window, cx);
+        } else {
+            crate::pulse::request(crate::pulse::Rate::Smooth, window, cx);
         }
         let frame = self.frame.clone();
         let playing = self.playing;
@@ -187,8 +216,12 @@ impl Render for Arcade {
                 canvas(
                     |_, _, _| {},
                     move |bounds, _, window, _| {
-                        let cols = (bounds.size.width.as_f32() / 7.).ceil().max(7.) as usize;
+                        let cols = frame.grid.cols;
                         let h = bounds.size.height.as_f32();
+                        // The resting dots cover the board as it is now; the
+                        // engine's cells keep the grid it stepped on.
+                        let dot_cols = (bounds.size.width.as_f32() / CELL).ceil().max(7.) as usize;
+                        let dot_rows = (h / CELL).ceil() as usize;
                         let opacity = |y: f32| {
                             if playing {
                                 1.
@@ -196,15 +229,15 @@ impl Render for Arcade {
                                 (1. - ((y / h - 0.65) / 0.35).clamp(0., 1.)).max(0.)
                             }
                         };
-                        for y in 0..(h / 7.).ceil() as usize {
-                            for x in 0..cols {
-                                let a = 0.06 * frame.fade * opacity(y as f32 * 7.);
+                        for y in 0..dot_rows {
+                            for x in 0..dot_cols {
+                                let a = 0.06 * frame.fade * opacity(y as f32 * CELL);
                                 if a > 0.005 {
                                     window.paint_quad(fill(
                                         gpui::Bounds::new(
                                             bounds.origin
-                                                + point(px(x as f32 * 7.), px(y as f32 * 7.)),
-                                            size(px(6.), px(6.)),
+                                                + point(px(x as f32 * CELL), px(y as f32 * CELL)),
+                                            size(px(DOT), px(DOT)),
                                         ),
                                         content(a),
                                     ));
@@ -216,16 +249,16 @@ impl Render for Arcade {
                             let y = index / cols;
                             window.paint_quad(fill(
                                 gpui::Bounds::new(
-                                    bounds.origin + point(px(x as f32 * 7.), px(y as f32 * 7.)),
-                                    size(px(6.), px(6.)),
+                                    bounds.origin + point(px(x as f32 * CELL), px(y as f32 * CELL)),
+                                    size(px(DOT), px(DOT)),
                                 ),
-                                content(alpha * 0.72 * frame.dim * opacity(y as f32 * 7.)),
+                                content(alpha * 0.72 * frame.dim * opacity(y as f32 * CELL)),
                             ));
                         }
                         for sprite in &frame.sprites {
-                            let side = sprite.size * 7. * 0.8;
-                            let x = sprite.cx * 7. + 3.;
-                            let y = sprite.cy * 7. + 3.;
+                            let side = sprite.size * CELL * 0.8;
+                            let x = sprite.cx * CELL + DOT / 2.;
+                            let y = sprite.cy * CELL + DOT / 2.;
                             let alpha = sprite.alpha * frame.dim * opacity(y);
                             if sprite.kind == "pacman" {
                                 let angle = sprite.dy.atan2(sprite.dx);
@@ -279,18 +312,18 @@ impl Render for Arcade {
             root = root.child(
                 div()
                     .absolute()
-                    .left(px(pickup.x * 7.))
-                    .top(px(pickup.y * 7.))
+                    .left(px(pickup.x * CELL))
+                    .top(px(pickup.y * CELL))
                     .opacity(pickup.alpha * 0.7 * self.frame.dim)
-                    .child(provider_icon(&pickup.harness, pickup.cells * 7. - 1.)),
+                    .child(provider_icon(&pickup.harness, pickup.cells * CELL - 1.)),
             );
         }
         if let Some(bubble) = &self.frame.bubble {
             root = root.child(
                 div()
                     .absolute()
-                    .left(px((bubble.x * 7.).max(4.)))
-                    .top(px((bubble.y * 7. - 24.).max(4.)))
+                    .left(px((bubble.x * CELL).max(4.)))
+                    .top(px((bubble.y * CELL - 24.).max(4.)))
                     .text_size(px(9.))
                     .font_family(crate::fonts::mono())
                     .text_color(content(bubble.alpha * 0.9 * self.frame.dim))
@@ -366,12 +399,7 @@ impl Render for Arcade {
                 } else {
                     "[ take control · snake ]"
                 })
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.previous = window.focused(cx);
-                    this.playing = true;
-                    window.focus(&this.focus, cx);
-                    cx.notify();
-                }));
+                .on_click(cx.listener(|this, _, window, cx| this.take_control(window, cx)));
             let games = div()
                 .absolute()
                 .bottom(px(6.))
@@ -418,7 +446,38 @@ impl Render for Arcade {
 
 #[cfg(test)]
 mod tests {
-    use gpui::AppContext;
+    use gpui::{AppContext, Bounds, point, px, size};
+
+    #[gpui::test]
+    fn a_wide_pane_paints_the_grid_the_engine_stepped(cx: &mut gpui::TestAppContext) {
+        let view = cx.new(super::Arcade::new);
+        view.update(cx, |a, _| {
+            a.anchor.set(Some(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(3008.), px(800.)),
+            )));
+            a.tick(false);
+            assert_eq!(a.frame.grid.cols, 400);
+            assert_eq!(a.frame.grid.rows, 115);
+        });
+    }
+
+    #[gpui::test]
+    fn a_game_in_play_keeps_the_shared_clock_under_reduced_motion(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (view, cx) = cx.add_window_view(|_, cx| super::Arcade::new(cx));
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(!crate::pulse::running(cx), "the resting board is still"));
+        view.update_in(cx, |a, window, cx| a.take_control(window, cx));
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(crate::pulse::running(cx)));
+        view.update_in(cx, |a, window, cx| a.release(window, cx));
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(!crate::pulse::running(cx)));
+    }
     #[gpui::test]
     fn original_engines_support_both_games(cx: &mut gpui::TestAppContext) {
         let view = cx.new(super::Arcade::new);

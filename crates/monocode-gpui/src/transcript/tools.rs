@@ -255,7 +255,7 @@ impl TranscriptView {
             // React's activity rows are always bare: no status glyph, only
             // a failure stays marked. Monocode's own tools carry its logo.
             .when(visual && !tiled, |d| {
-                d.child(crate::activity::glyph("monocode", 14.))
+                d.child(crate::activity::glyph("monocode", 14., None))
             })
             .when(shown.action != ToolAction::Run, |d| {
                 d.child(

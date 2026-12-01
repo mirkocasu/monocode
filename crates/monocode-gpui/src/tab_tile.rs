@@ -44,7 +44,7 @@ const PEEK: f32 = 4.;
 /// How much smaller each tile behind is, on each axis.
 const SHRINK: f32 = 2.;
 /// Tiles drawn for one stack; further panes fold into the count.
-pub(crate) const STACK_MAX: usize = 3;
+const STACK_MAX: usize = 3;
 
 /// The left inset that matches a tile's gap above and below in a tab plate.
 pub(crate) fn tab_tile_inset() -> f32 {
@@ -264,13 +264,8 @@ fn neutral_shades(depth: usize) -> (Hsla, Hsla) {
 
 /// One tile at `depth` in a stack (0 is the front); a shuffle passes
 /// depths in between. Each step back is smaller; the front tile alone
-/// carries the lift and the brighter border.
-fn tile(size: &TileSize, depth: f32, face: Face, mark: AnyElement) -> Div {
-    tile_lifted(size, depth, face, mark, 0., 0.)
-}
-
-/// [`tile`] partway off the stack: `lifted` 0 resting to 1 held up high,
-/// turned `tilt` degrees clockwise.
+/// carries the lift and the brighter border. `lifted` is partway off the
+/// stack, 0 resting to 1 held up high, turned `tilt` degrees clockwise.
 fn tile_lifted(
     size: &TileSize,
     depth: f32,
@@ -299,7 +294,7 @@ fn tile_lifted(
 
 /// A single mark on a tile.
 pub(crate) fn mark_tile(size: &TileSize, face: Face, mark: impl IntoElement) -> Div {
-    tile(size, 0., face, mark.into_any_element()).flex_shrink_0()
+    tile_lifted(size, 0., face, mark.into_any_element(), 0., 0.).flex_shrink_0()
 }
 
 /// One pane's tile in a stack, and where it sits before and after a
@@ -417,7 +412,7 @@ pub(crate) fn tile_stack(size: &TileSize, tiles: Vec<StackTile>, t: f32) -> Div 
 }
 
 /// A tab's icon on a neutral tile: app views, Search, Monos, files and diffs.
-pub(crate) fn neutral_tile(mark: impl IntoElement) -> Div {
+fn neutral_tile(mark: impl IntoElement) -> Div {
     mark_tile(&TAB_TILE, Face::Neutral, mark)
 }
 
@@ -488,15 +483,9 @@ pub(crate) fn activity_face(glyph: &'static str) -> (Face, AnyElement, Hsla) {
         "pencil-line" => (fill(0xF6B44B, 0xE08A12), white("pencil-line", 12.), ink),
         "search" => (fill(0x6AAEFF, 0x2F6FE4), white("search", 12.), ink),
         "bot" => (fill(0xA98BF5, 0x7246E0), white("bot", 12.), ink),
-        // The app's own logo keeps its colours.
-        "monocode" => (
-            Face::Neutral,
-            crate::activity::glyph("monocode", 12.).into_any_element(),
-            tile_ink(),
-        ),
         other => (
             Face::Neutral,
-            icon(other, 12.).text_color(tile_ink()).into_any_element(),
+            crate::activity::glyph(other, 12., Some(tile_ink())).into_any_element(),
             tile_ink(),
         ),
     }
@@ -535,7 +524,7 @@ pub(crate) fn push_tile(
 }
 
 /// Between pinned cards once they fan out.
-pub(crate) const FAN_GAP: f32 = 6.;
+const FAN_GAP: f32 = 6.;
 
 /// Where one pinned card sits, `fan` (eased, 0 stacked to 1 spread out)
 /// of the way from the deck to its own slot in a row.

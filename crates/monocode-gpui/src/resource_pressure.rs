@@ -13,6 +13,8 @@ use std::{
 
 const TICK: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_secs(3);
+/// How long a stop request may wait for its work to leave the listing.
+const STOP_GRACE: Duration = Duration::from_secs(15);
 const AMBER: u32 = 0xfbbf24;
 const EMERALD: u32 = 0x10b981;
 const RED: u32 = 0xf87171;
@@ -26,6 +28,23 @@ pub(crate) struct SessionInfo {
 /// Native turns run one provider process each; stopping it is stopping the turn.
 pub(crate) struct StopSession(pub(crate) i64);
 
+enum StopTarget {
+    Session(i64),
+    Tool(String),
+}
+struct Stopping {
+    target: StopTarget,
+    since: Instant,
+}
+impl Stopping {
+    fn is_listed(&self, rows: &[OwnedProcess]) -> bool {
+        rows.iter().any(|row| match &self.target {
+            StopTarget::Session(id) => row.session == *id,
+            StopTarget::Tool(identity) => row.identity == *identity,
+        })
+    }
+}
+
 pub(crate) struct ResourceMonitor {
     pressure: Pressure,
     open: bool,
@@ -34,7 +53,7 @@ pub(crate) struct ResourceMonitor {
     loading: bool,
     error: Option<String>,
     stop_error: Option<String>,
-    stopping: Option<String>,
+    stopping: Option<Stopping>,
     expanded: HashSet<i64>,
     trigger: FocusHandle,
     dialog: FocusHandle,
@@ -198,7 +217,7 @@ impl ResourceMonitor {
                 if this
                     .update(cx, |this, cx| {
                         this.loading = false;
-                        this.stopping = None;
+                        this.settle(&rows, Instant::now());
                         match rows {
                             Ok(rows) => {
                                 this.processes = stable_order(&this.processes, rows);
@@ -216,16 +235,34 @@ impl ResourceMonitor {
             }
         }));
     }
+    /// A stop request ends once its work is gone from a listing, the listing
+    /// fails, or the work has had [`STOP_GRACE`] to leave.
+    fn settle(&mut self, listing: &Result<Vec<OwnedProcess>, String>, now: Instant) {
+        let Some(stopping) = &self.stopping else {
+            return;
+        };
+        let pending = listing.as_ref().is_ok_and(|rows| stopping.is_listed(rows))
+            && now.saturating_duration_since(stopping.since) < STOP_GRACE;
+        if !pending {
+            self.stopping = None;
+        }
+    }
     fn stop_session(&mut self, id: i64, cx: &mut Context<Self>) {
         self.stop_error = None;
-        self.stopping = Some(format!("session:{id}"));
+        self.stopping = Some(Stopping {
+            target: StopTarget::Session(id),
+            since: Instant::now(),
+        });
         cx.emit(StopSession(id));
         self.refresh(cx);
         cx.notify();
     }
     fn stop_tool(&mut self, pid: u32, identity: String, cx: &mut Context<Self>) {
         self.stop_error = None;
-        self.stopping = Some(identity.clone());
+        self.stopping = Some(Stopping {
+            target: StopTarget::Tool(identity.clone()),
+            since: Instant::now(),
+        });
         // A user's stop request must not wait behind the next listing.
         let work = cx
             .background_executor()
@@ -465,7 +502,10 @@ impl ResourceMonitor {
             .unwrap_or_else(|| "Background work".into());
         let memory: u64 = rows.iter().map(|r| r.memory_bytes).sum();
         let expanded = self.expanded.contains(&id);
-        let stopping_session = self.stopping.as_deref() == Some(&format!("session:{id}"));
+        let stopping_session = self
+            .stopping
+            .as_ref()
+            .is_some_and(|s| matches!(s.target, StopTarget::Session(stopping) if stopping == id));
         div()
             .id(("resource-session", id as u64))
             .role(Role::ListItem)
@@ -609,7 +649,9 @@ impl ResourceMonitor {
         let (pid, agent, session) = (process.pid, process.agent, process.session);
         let identity = process.identity.clone();
         let disabled = busy || (agent && !has_session);
-        let stopping = self.stopping.as_deref() == Some(identity.as_str());
+        let stopping = self.stopping.as_ref().is_some_and(
+            |s| matches!(&s.target, StopTarget::Tool(stopping) if *stopping == identity),
+        );
         div()
             .flex()
             .min_w_0()
@@ -815,6 +857,43 @@ mod tests {
         assert_eq!(format_memory(512 * 1024), "<1 MB");
         assert_eq!(format_memory(300 * 1024 * 1024), "300 MB");
         assert_eq!(format_memory(3 * 1024 * 1024 * 1024 / 2), "1.5 GB");
+    }
+
+    #[gpui::test]
+    fn stopping_lasts_until_the_work_leaves_the_listing(cx: &mut gpui::TestAppContext) {
+        let monitor = cx.new(ResourceMonitor::new);
+        let start = Instant::now();
+        monitor.update(cx, |monitor, _| {
+            let listed = Ok(vec![row(1, 7, 0.), row(2, 8, 0.)]);
+            let stop = |target| {
+                Some(Stopping {
+                    target,
+                    since: start,
+                })
+            };
+
+            monitor.stopping = stop(StopTarget::Session(7));
+            monitor.settle(&listed, start + Duration::from_secs(1));
+            assert!(monitor.stopping.is_some(), "the agent is still running");
+            monitor.settle(&Ok(vec![row(2, 8, 0.)]), start + Duration::from_secs(2));
+            assert!(monitor.stopping.is_none());
+
+            monitor.stopping = stop(StopTarget::Tool("2".into()));
+            monitor.settle(&listed, start + Duration::from_secs(1));
+            assert!(monitor.stopping.is_some());
+            monitor.settle(&Err("ps failed".into()), start + Duration::from_secs(2));
+            assert!(
+                monitor.stopping.is_none(),
+                "a failed listing frees the button"
+            );
+
+            monitor.stopping = stop(StopTarget::Tool("2".into()));
+            monitor.settle(&listed, start + STOP_GRACE);
+            assert!(
+                monitor.stopping.is_none(),
+                "work that will not leave times out"
+            );
+        });
     }
 
     #[gpui::test]
