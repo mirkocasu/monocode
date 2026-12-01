@@ -221,7 +221,7 @@ pub fn edit(
             // The entry this change wrote, wherever it landed: a replacement
             // takes the place of the entry it supersedes.
             let old: HashSet<&str> = old.lines().collect();
-            let written = changed.lines().filter(|line| !old.contains(line)).last();
+            let written = changed.lines().rfind(|line| !old.contains(line));
             fit(&changed, written.or(changed.lines().last()), &date())
         } else {
             (changed, Vec::new())

@@ -119,8 +119,33 @@ pub fn linear_set_token(app: PathBuf, token: String) -> Result<LinearStatus, Str
 
 pub fn linear_list_teams(app: PathBuf) -> Result<Vec<LinearTeam>, String> {
     let token = require_token(&app)?;
-    let data = graphql_with_token(&token, TEAMS_QUERY, json!({}))?;
-    parse_linear_teams(&data)
+    fetch_linear_teams(|after| graphql_with_token(&token, TEAMS_QUERY, json!({ "after": after })))
+}
+
+/// Every team, a page at a time: with any team hidden, the visible ones become
+/// the issue filter, so a team missing here would lose its issues.
+fn fetch_linear_teams(
+    mut fetch: impl FnMut(Option<&str>) -> Result<Value, String>,
+) -> Result<Vec<LinearTeam>, String> {
+    let mut teams = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let data = fetch(after.as_deref())?;
+        teams.extend(parse_linear_teams(&data)?);
+        let next = data
+            .pointer("/teams/pageInfo")
+            .filter(|page| page["hasNextPage"] == true)
+            .and_then(|page| page["endCursor"].as_str())
+            .map(str::to_owned);
+        match next {
+            Some(cursor) if after.as_deref() != Some(cursor.as_str()) => after = Some(cursor),
+            Some(_) => return Err("Linear team pagination did not advance".into()),
+            None => break,
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    teams.retain(|team| seen.insert(team.id.clone()));
+    Ok(teams)
 }
 
 pub fn linear_list_issues(
@@ -198,9 +223,10 @@ pub fn linear_issue_comment(
 
 const VIEWER_QUERY: &str = "query { viewer { id } }";
 const TEAMS_QUERY: &str = r#"
-query {
-  teams(first: 50) {
+query InboxTeams($after: String) {
+  teams(first: 50, after: $after) {
     nodes { id key name }
+    pageInfo { hasNextPage endCursor }
   }
 }
 "#;
@@ -278,6 +304,14 @@ fn issue_filter(assigned_to_me: bool, state: &str, team_ids: &[String]) -> Value
         );
     }
     Value::Object(filter)
+}
+
+/// The Authorization header for the stored key, if there is one.
+pub(super) fn authorization(app: &Path) -> Option<String> {
+    read_token(app)
+        .ok()
+        .flatten()
+        .map(|token| linear_authorization(&token))
 }
 
 fn linear_authorization(token: &str) -> String {
@@ -669,6 +703,30 @@ fn delete_token(app: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn teams_are_read_past_the_first_page() {
+        let page = |from: usize, to: usize, next: Option<&str>| {
+            let nodes: Vec<_> = (from..to)
+                .map(|n| json!({"id": format!("t{n}"), "key": format!("T{n}"), "name": "Team"}))
+                .collect();
+            json!({"teams": {"nodes": nodes,
+                "pageInfo": {"hasNextPage": next.is_some(), "endCursor": next}}})
+        };
+        let mut cursors = Vec::new();
+        let teams = fetch_linear_teams(|after| {
+            cursors.push(after.map(str::to_owned));
+            Ok(match after {
+                None => page(0, 50, Some("c50")),
+                Some(_) => page(50, 60, None),
+            })
+        })
+        .unwrap();
+        assert_eq!(teams.len(), 60);
+        assert_eq!(teams[59].id, "t59");
+        assert_eq!(cursors, [None, Some("c50".into())]);
+        assert!(fetch_linear_teams(|_| Ok(page(0, 1, Some("same")))).is_err());
+    }
 
     #[cfg(unix)]
     #[test]

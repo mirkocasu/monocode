@@ -2,7 +2,7 @@
 //! validation, response parsers and credential file formats.
 mod avatar;
 mod media;
-pub use media::png as media_png;
+pub use media::thumbnail as media_thumbnail;
 pub mod azure_devops;
 pub use avatar::png as avatar_png;
 mod github;

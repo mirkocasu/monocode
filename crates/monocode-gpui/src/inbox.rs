@@ -658,6 +658,7 @@ impl Inbox {
                                 document::InboxDocument::new(
                                     details.body.clone(),
                                     this.document_cwd(),
+                                    this.service.data_dir.clone(),
                                     cx,
                                 )
                             }));
@@ -680,6 +681,7 @@ impl Inbox {
                                         document::InboxDocument::new(
                                             comment.body.clone(),
                                             this.document_cwd(),
+                                            this.service.data_dir.clone(),
                                             cx,
                                         )
                                     })
@@ -696,6 +698,7 @@ impl Inbox {
                                             document::InboxDocument::new(
                                                 reply.body.clone(),
                                                 this.document_cwd(),
+                                                this.service.data_dir.clone(),
                                                 cx,
                                             )
                                         })

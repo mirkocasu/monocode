@@ -2944,7 +2944,7 @@ mod tests {
                     id: format!("comment-{ix}"), body: (0..30).map(|line| format!("### Finding {line}\n\nReview **retry handling** in `src/main.rs` before returning.\n\n")).collect(),
                     created_at: format!("2026-10-22T08:{:02}:00Z", ix % 60), ..Default::default()
                 }).collect::<Vec<_>>();
-                view.comments = comments.iter().map(|comment| (comment.clone(), cx.new(|cx| document::InboxDocument::new(comment.body.clone(), PathBuf::from("/repo"), cx)))).collect();
+                view.comments = comments.iter().map(|comment| (comment.clone(), cx.new(|cx| document::InboxDocument::new(comment.body.clone(), PathBuf::from("/repo"), PathBuf::new(), cx)))).collect();
                 view.thread = Some(Thread { comments, ..Default::default() });
                 view.rebuild_activity(); view
             });
@@ -3208,6 +3208,7 @@ mod tests {
                         document::InboxDocument::new(
                             comment.body.clone(),
                             PathBuf::from("/repo"),
+                            PathBuf::new(),
                             cx,
                         )
                     });
