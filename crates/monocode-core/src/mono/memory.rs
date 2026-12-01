@@ -33,10 +33,7 @@ pub fn date() -> String {
     Local::now().format("%Y-%m-%d").to_string()
 }
 pub fn entry(fact: &str, day: &str, until: Option<&str>) -> Result<String, String> {
-    let fact = redact(fact)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let fact = super::recap::one_line(&redact(fact));
     if fact.is_empty() || fact.chars().count() > 1000 {
         return Err("A memory fact must contain 1–1000 characters".into());
     }

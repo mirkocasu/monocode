@@ -8,6 +8,7 @@ pub mod files;
 pub mod habits;
 pub mod heartbeat;
 pub mod memory;
+pub mod recap;
 pub mod work;
 pub(crate) use desktop::codex_home;
 #[cfg(test)]
@@ -16,7 +17,7 @@ mod tests;
 use crate::{
     project_appearance::{Background, COLORS, MASCOTS},
     store::Store,
-    transcript::{Role, Row},
+    transcript::Row,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -435,36 +436,19 @@ pub fn context(
 
 /// A fresh provider session gets a bounded brief; the saved chat stays whole.
 pub fn rotation_brief(rows: &[Row]) -> String {
-    let mut exchanges: Vec<(String, String)> = Vec::new();
-    for row in rows {
-        if row.is_prompt() {
-            if row.first || exchanges.is_empty() {
-                exchanges.push((row.text.clone(), String::new()));
-            } else if let Some(last) = exchanges.last_mut() {
-                last.0.push_str(&row.text);
-            }
-        } else if row.role == Role::Assistant {
-            if let Some(last) = exchanges.last_mut() {
-                if row.first {
-                    last.1 = row.text.clone();
-                } else {
-                    last.1.push_str(&row.text);
-                }
-            }
-        }
-    }
+    let exchanges = recap::exchanges(rows, Row::is_prompt);
     let split = exchanges.len().saturating_sub(2);
     let clip = |text: &str, n: usize| text.chars().take(n).collect::<String>();
     let earlier = exchanges[..split]
         .iter()
         .rev()
         .take(10)
-        .map(|(u, a)| {
+        .map(|e| {
             clip(
                 &format!(
                     "User: {} → {}",
-                    u.split_whitespace().collect::<Vec<_>>().join(" "),
-                    a.split_whitespace().collect::<Vec<_>>().join(" ")
+                    recap::one_line(&e.prompt),
+                    recap::one_line(&e.reply)
                 ),
                 280,
             )
@@ -476,7 +460,13 @@ pub fn rotation_brief(rows: &[Row]) -> String {
         .join("\n");
     let recent = exchanges[split..]
         .iter()
-        .map(|(u, a)| format!("User: {}\nYou: {}", clip(u, 2000), clip(a, 3000)))
+        .map(|e| {
+            format!(
+                "User: {}\nYou: {}",
+                clip(&e.prompt, 2000),
+                clip(&e.reply, 3000)
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n\n");
     format!(

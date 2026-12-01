@@ -3,7 +3,7 @@ fn text(v: &Value, key: &str, max: usize) -> Result<String, String> {
     v.get(key)
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty() && s.chars().count() <= max)
-        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .map(super::recap::one_line)
         .ok_or_else(|| format!("Provide {key} under {max} characters"))
 }
 pub fn parse(v: &Value) -> Result<Value, String> {

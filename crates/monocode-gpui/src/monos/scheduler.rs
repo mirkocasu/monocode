@@ -122,7 +122,8 @@ fn prepare_heartbeat(
         heartbeat::update(root, &mono.id, |s| s.last_run_at = now)?;
         return Ok(None);
     }
-    let (rows, sessions, notes) = {
+    // The store is shared with the UI thread: each read below takes it alone.
+    let (rows, idle, notes) = {
         let db = locked(store)?;
         let chat = mono
             .session_id
@@ -134,17 +135,15 @@ fn prepare_heartbeat(
             return Ok(None);
         }
         let rows = chat
-            .map(|s| db.load(s.id))
+            .map(|s| db.recent_turns(s.id, heartbeat::BRIEF_TURNS))
             .transpose()?
-            .map(|t| t.rows)
             .unwrap_or_default();
         if activity > state.last_run_at {
             heartbeat::update(root, &mono.id, |s| s.quiet_streak = 0)?;
         }
         let all = db.sessions()?;
         let since = state.last_run_at;
-        let mut sessions = Vec::new();
-        for s in heartbeat::idle_sessions(
+        let idle: Vec<_> = heartbeat::idle_sessions(
             &all,
             &mono.projects,
             |id| beat.skip.contains(&id),
@@ -153,19 +152,23 @@ fn prepare_heartbeat(
         )
         .into_iter()
         .take(5)
-        {
-            let (user, agent) = heartbeat::last_exchange(&db.load(s.id)?.rows);
-            sessions.push(heartbeat::SessionLead {
-                id: s.id,
-                title: s.title.clone(),
-                idle_ms: now.saturating_sub(s.updated_at),
-                user,
-                agent,
-            });
-        }
+        .cloned()
+        .collect();
         let notes = heartbeat::changed_notes(&db.list_notes()?, &mono.projects, since, now);
-        (rows, sessions, notes)
+        (rows, idle, notes)
     };
+    let mut sessions = Vec::new();
+    for s in idle {
+        let rows = locked(store)?.recent_turns(s.id, 1)?;
+        let (user, agent) = heartbeat::last_exchange(&rows);
+        sessions.push(heartbeat::SessionLead {
+            id: s.id,
+            title: s.title,
+            idle_ms: now.saturating_sub(s.updated_at),
+            user,
+            agent,
+        });
+    }
     let since = state.last_run_at;
     heartbeat::update(root, &mono.id, |s| s.last_run_at = now)?;
     let inbox = heartbeat::changed_inbox(&inbox(store, mono), &mono.projects, since, now);

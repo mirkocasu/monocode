@@ -1,7 +1,10 @@
 //! Inactivity heartbeats: an app-owned wake-up that lets a Mono look for
 //! useful follow-ups and propose them. The app gathers short headlines of what
 //! changed; the Mono opens details itself only when something looks worth it.
-use super::files;
+use super::{
+    files,
+    recap::{self, clip, tail},
+};
 use crate::{
     store::Session,
     transcript::{Role, Row},
@@ -21,6 +24,8 @@ const MAX_SESSIONS: usize = 5;
 const MAX_NOTES: usize = 3;
 const MAX_INBOX: usize = 5;
 const MAX_RECENT: usize = 5;
+/// Exchanges of the Mono's own chat that [`brief`] reads.
+pub const BRIEF_TURNS: usize = 2;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -118,33 +123,13 @@ pub fn model(
 /// The last two exchanges, shortened: enough to know what the user and the
 /// Mono were in the middle of, without resending the chat.
 pub fn brief(rows: &[Row]) -> String {
-    let mut exchanges: Vec<(String, String)> = Vec::new();
-    for row in rows {
-        if row.role == Role::User {
-            if row.first || exchanges.is_empty() {
-                exchanges.push((row.text.clone(), String::new()));
-            } else if let Some(last) = exchanges.last_mut() {
-                last.0.push_str(&row.text);
-            }
-        } else if row.role == Role::Assistant {
-            if let Some(last) = exchanges.last_mut() {
-                if row.first {
-                    last.1 = row.text.clone();
-                } else {
-                    last.1.push_str(&row.text);
-                }
-            }
-        }
-    }
-    exchanges
+    let exchanges = recap::exchanges(rows, |row| row.role == Role::User);
+    exchanges[exchanges.len().saturating_sub(BRIEF_TURNS)..]
         .iter()
-        .rev()
-        .take(2)
-        .rev()
-        .map(|(user, agent)| {
-            let mut text = format!("User: {}", clip(user, 400));
-            if !agent.trim().is_empty() {
-                text.push_str(&format!("\nYou: {}", clip(agent, 800)));
+        .map(|exchange| {
+            let mut text = format!("User: {}", clip(&exchange.prompt, 400));
+            if !exchange.reply.trim().is_empty() {
+                text.push_str(&format!("\nYou: {}", clip(&exchange.reply, 800)));
             }
             text
         })
@@ -240,28 +225,10 @@ pub fn idle_sessions<'a>(
 /// The final user message and the end of the agent's reply: enough to notice
 /// an unanswered plan or question without loading the conversation.
 pub fn last_exchange(rows: &[Row]) -> (String, String) {
-    let Some(prompt) = rows.iter().rposition(|r| r.role == Role::User && r.first) else {
-        return (String::new(), String::new());
-    };
-    let user = rows[prompt..]
-        .iter()
-        .take_while(|r| r.role == Role::User)
-        .map(|r| r.text.as_str())
-        .collect::<String>();
-    let reply_start = rows[prompt..]
-        .iter()
-        .rposition(|r| r.role == Role::Assistant && r.first)
-        .map(|i| prompt + i);
-    let agent = reply_start
-        .map(|at| {
-            rows[at..]
-                .iter()
-                .take_while(|r| r.role == Role::Assistant)
-                .map(|r| r.text.as_str())
-                .collect::<String>()
-        })
+    let last = recap::exchanges(rows, |row| row.role == Role::User)
+        .pop()
         .unwrap_or_default();
-    (clip(&user, 200), tail(&agent, 300))
+    (clip(&last.prompt, 200), tail(&last.reply, 300))
 }
 
 /// Notes saved from the Mono's projects. Notes with no project are the user's
@@ -452,14 +419,6 @@ fn more(out: &mut String, n: usize) {
     }
 }
 
-fn clip(text: &str, n: usize) -> String {
-    crate::util::text::truncate(&text.split_whitespace().collect::<Vec<_>>().join(" "), n)
-}
-fn tail(text: &str, n: usize) -> String {
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let count = text.chars().count();
-    text.chars().skip(count.saturating_sub(n)).collect()
-}
 fn age(ms: u64) -> String {
     let minutes = ms / 60_000;
     if minutes < 60 {
