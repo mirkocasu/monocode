@@ -196,8 +196,13 @@ impl Protocol {
         self.acp.pending_method = method;
         self.acp.pending_params = params.clone();
         let api_key = params["_meta"]["api_key"].is_string();
-        self.acp.deadline = deadlines::acp_request(self.request.kind, stage, self.probe, api_key)
-            .map(|after| Instant::now() + after);
+        self.acp.deadline = deadlines::acp_request(
+            self.request.kind,
+            stage,
+            self.operation == Operation::Models,
+            api_key,
+        )
+        .map(|after| Instant::now() + after);
         write_json(
             stdin,
             json!({"jsonrpc":"2.0","id":self.acp.sequence,"method":method,"params":params}),
@@ -282,7 +287,7 @@ impl Protocol {
                 json!({"sessionId":self.acp.session,"modeId":mode}),
                 stdin,
             )
-        } else if self.compact && self.request.kind == Kind::Grok {
+        } else if self.operation == Operation::Compact && self.request.kind == Kind::Grok {
             self.acp_send(
                 Stage::Prompt,
                 "_x.ai/compact_conversation",
@@ -604,9 +609,9 @@ impl Protocol {
                     self.question(
                         v["id"].clone(),
                         if self.request.kind == Kind::Cursor {
-                            "cursor"
+                            QuestionReply::Cursor
                         } else {
-                            "grok"
+                            QuestionReply::Grok
                         },
                         v["params"].clone(),
                         &mut events,
@@ -651,10 +656,12 @@ impl Protocol {
                     {
                         permission["_monocodeOneTime"] = true.into();
                     }
-                    self.approvals
-                        .insert(id.clone(), (v["id"].clone(), "acp".into(), permission));
+                    self.approvals.insert(
+                        id.clone(),
+                        (v["id"].clone(), ApprovalReply::Acp, permission),
+                    );
                     let read = matches!(kind, Some("read" | "search"));
-                    let planning = self.probe
+                    let planning = self.operation == Operation::Models
                         || self.request.settings.plan
                         || self.request.settings.access == AccessMode::ReadOnly;
                     let access = self.request.settings.access;
@@ -682,7 +689,9 @@ impl Protocol {
                         self.respond(
                             Control {
                                 id,
-                                decision: if (planning && !read) || self.probe {
+                                decision: if (planning && !read)
+                                    || self.operation == Operation::Models
+                                {
                                     Decision::Deny
                                 } else if self.request.kind == Kind::Fx && !planning {
                                     Decision::Session
@@ -743,7 +752,7 @@ impl Protocol {
         };
         match self.acp.stage {
             Stage::Initialize => {
-                if self.probe && self.request.kind == Kind::Cursor {
+                if self.operation == Operation::Models && self.request.kind == Kind::Cursor {
                     self.acp_send(
                         Stage::ListModels,
                         "cursor/list_available_models",
@@ -781,8 +790,8 @@ impl Protocol {
                             .find(|id| !id.trim().is_empty()).unwrap_or("devin-browser")});
                         if let Some(key) = super::devin::api_key() {
                             params["_meta"] = json!({"api_key":key});
-                        } else if self.probe
-                            || self.command_probe
+                        } else if self.operation == Operation::Models
+                            || self.operation == Operation::Commands
                             || self.request.settings.text_only
                         {
                             return Err("Devin is not logged in. Run devin auth login in a terminal, then retry.".into());
@@ -822,7 +831,7 @@ impl Protocol {
                     .filter(|id| !id.is_empty())
                     .ok_or("Provider returned no session id")?
                     .into();
-                if self.probe {
+                if self.operation == Operation::Models {
                     self.catalog_result = Some(result.clone());
                     if self.request.kind == Kind::Devin {
                         if result["configOptions"].as_array().is_some_and(|options| {
@@ -1064,8 +1073,7 @@ impl Protocol {
             serde_json::to_string_pretty(&reports).unwrap_or_default()
         );
         self.acp.message += 1;
-        self.text_key = None;
-        events.push(Event::BeginAssistant);
+        events.push(self.between_answers(Event::BeginAssistant));
         self.acp_send(
             Stage::Prompt,
             "session/prompt",

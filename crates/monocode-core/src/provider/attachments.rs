@@ -12,7 +12,14 @@ impl Request {
         );
         json!(blocks)
     }
-    pub(super) fn claude_content(&self, prompt: &str) -> Result<Value, String> {
+    /// The user message for Claude Code. Ultrathink is not an effort level
+    /// Claude Code takes; the prompt asks for it.
+    pub(super) fn claude_content(&self) -> Result<Value, String> {
+        let prompt = match self.settings.effort.as_deref() {
+            Some("ultrathink") if self.prompt.is_empty() => "Ultrathink:".into(),
+            Some("ultrathink") => format!("Ultrathink:\n{}", self.prompt),
+            _ => self.prompt.clone(),
+        };
         if !self
             .settings
             .attachments
@@ -67,14 +74,14 @@ mod tests {
             model: None,
             settings: Settings::default(),
         };
-        assert_eq!(request.claude_content("hello").unwrap(), json!("hello"));
+        assert_eq!(request.claude_content().unwrap(), json!("Look at this"));
         request.settings.attachments.push(path.clone());
         assert_eq!(
             request.codex_input()[1],
             json!({"type":"localImage","path":path})
         );
         assert_eq!(
-            request.claude_content("hello").unwrap()[1]["source"]["data"],
+            request.claude_content().unwrap()[1]["source"]["data"],
             "iVBORw=="
         );
         assert_eq!(request.acp_content().unwrap()[1]["mimeType"], "image/png");

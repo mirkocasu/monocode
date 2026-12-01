@@ -63,7 +63,7 @@ pub fn rewind_last_turn(
     if request.kind == Kind::Codex {
         command.arg("app-server");
     } else {
-        pi::configure(&mut command, &request, false);
+        pi::configure(&mut command, &request, Operation::Turn);
     }
     let mut wire = parked::Wire::spawn(&mut command, &request)?;
     let mut rpc = Rpc {

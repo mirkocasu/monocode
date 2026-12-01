@@ -22,9 +22,9 @@ pub(super) struct State {
     catalog_models: HashMap<String, Value>,
 }
 
-pub(super) fn configure(command: &mut Command, request: &Request, probe: bool) {
+pub(super) fn configure(command: &mut Command, request: &Request, operation: Operation) {
     command.args(["--mode", "rpc"]);
-    if probe || request.settings.text_only {
+    if matches!(operation, Operation::Models | Operation::Commands) || request.settings.text_only {
         command.arg("--no-session");
     }
     if request.settings.text_only {
@@ -108,7 +108,7 @@ impl Protocol {
         self.pi_send("native-abort", json!({"type":"abort"}), stdin)
     }
     pub(super) fn pi_tick(&mut self, stdin: &mut impl Write) -> Result<Vec<Event>, String> {
-        if self.probe && self.request.kind == Kind::Pi {
+        if self.operation == Operation::Models && self.request.kind == Kind::Pi {
             if self
                 .pi
                 .catalog_started
@@ -169,7 +169,7 @@ impl Protocol {
         stdin: &mut impl Write,
     ) -> Result<Vec<Event>, String> {
         match id {
-            "native-commands" if !self.command_probe => Ok(Vec::new()),
+            "native-commands" if self.operation != Operation::Commands => Ok(Vec::new()),
             "native-thinking" => {
                 self.pi_fast(stdin)?;
                 Ok(Vec::new())
@@ -193,11 +193,11 @@ impl Protocol {
             generation,
             ..State::default()
         };
-        if self.command_probe {
+        if self.operation == Operation::Commands {
             self.pi_send(
                 "native-commands", json!({"type":if self.request.kind == Kind::Omp { "get_available_commands" } else { "get_commands" }}), stdin,
             )
-        } else if self.probe {
+        } else if self.operation == Operation::Models {
             self.pi.catalog_started = Some(Instant::now());
             self.pi.catalog_changed = self.pi.catalog_started;
             self.pi_send(
@@ -217,7 +217,7 @@ impl Protocol {
         self.done = true;
     }
     fn pi_prompt(&mut self, stdin: &mut impl Write) -> Result<(), String> {
-        if self.compact {
+        if self.operation == Operation::Compact {
             return self.pi_send("native-compact", json!({"type":"compact"}), stdin);
         }
         self.pi_send(
@@ -332,7 +332,7 @@ impl Protocol {
                     }
                 }
                 "native-commands" => {
-                    if self.command_probe {
+                    if self.operation == Operation::Commands {
                         if !v["data"]["commands"].is_array() {
                             return Err(
                                 "Provider command catalog returned no commands array".into()
@@ -354,7 +354,7 @@ impl Protocol {
                     self.done = true;
                 }
                 "native-state" => {
-                    if !self.compact && !self.request.settings.text_only {
+                    if self.operation != Operation::Compact && !self.request.settings.text_only {
                         self.pi_send(
                             "native-commands", json!({"type":if self.request.kind == Kind::Omp {"get_available_commands"} else {"get_commands"}}), stdin,
                         )?;
@@ -422,7 +422,7 @@ impl Protocol {
             }
             return Ok(events);
         }
-        if self.probe {
+        if self.operation == Operation::Models {
             return Ok(events);
         }
         match kind {
@@ -459,12 +459,11 @@ impl Protocol {
                             text = notes.join("\n\n");
                         }
                     }
-                    events.push(Event::Interjection {
+                    events.push(self.between_answers(Event::Interjection {
                         text,
                         custom_type: custom_type.into(),
                         severity,
-                    });
-                    self.text_key = None;
+                    }));
                 }
             }
             "message_start" if v["message"]["role"] == "assistant" => self.pi.message += 1,
@@ -592,7 +591,7 @@ impl Protocol {
                     }
                 } else if method == "confirm" {
                     self.approvals
-                        .insert(id.clone(), (v["id"].clone(), "pi".into(), v.clone()));
+                        .insert(id.clone(), (v["id"].clone(), ApprovalReply::Pi, v.clone()));
                     if self.pi.cancelling {
                         self.respond(
                             Control {
@@ -613,7 +612,13 @@ impl Protocol {
                         can_remember: false,
                     }));
                 } else if matches!(method, "select" | "input" | "editor") {
-                    self.question(v["id"].clone(), "pi", v.clone(), &mut events, stdin)?;
+                    self.question(
+                        v["id"].clone(),
+                        QuestionReply::Pi,
+                        v.clone(),
+                        &mut events,
+                        stdin,
+                    )?;
                     if self.pi.cancelling {
                         self.respond(
                             Control {

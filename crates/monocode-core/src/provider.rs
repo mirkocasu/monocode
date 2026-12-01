@@ -80,6 +80,19 @@ pub struct Request {
     pub owner: Option<i64>,
 }
 
+/// What a provider run is for. Besides a user turn, the transport runs three
+/// one-off jobs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Operation {
+    Turn,
+    /// Summarize the provider's own context, without a user prompt.
+    Compact,
+    /// Read the model catalog from a throwaway session.
+    Models,
+    /// Read Pi's slash commands from a throwaway session.
+    Commands,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Ready,
@@ -268,11 +281,60 @@ fn write_json(out: &mut impl Write, value: Value) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// How a pending approval is answered on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApprovalReply {
+    Claude,
+    Acp,
+    Pi,
+    /// A confirmation form an MCP server asked Codex for.
+    CodexMcp,
+    Codex(CodexApproval),
+}
+
+/// The Codex server request an approval answers, by its method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CodexApproval {
+    Command,
+    FileChange,
+    Permissions,
+    /// `execCommandApproval` from older app-servers.
+    LegacyCommand,
+    /// `applyPatchApproval` from older app-servers.
+    LegacyPatch,
+}
+
+impl CodexApproval {
+    fn from_method(method: &str) -> Self {
+        match method {
+            "execCommandApproval" => Self::LegacyCommand,
+            "applyPatchApproval" => Self::LegacyPatch,
+            method if method.contains("fileChange") => Self::FileChange,
+            method if method.contains("permissions") => Self::Permissions,
+            _ => Self::Command,
+        }
+    }
+    fn changes_files(self) -> bool {
+        matches!(self, Self::FileChange | Self::LegacyPatch)
+    }
+}
+
+/// How a pending question is answered on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuestionReply {
+    Codex,
+    /// Asked by an async Codex agent message; answered with `turn/steer`.
+    CodexAsync,
+    Claude,
+    Cursor,
+    Grok,
+    Pi,
+}
+
 /// State machine is deliberately testable without spawning a provider.
 struct Protocol {
     initialized: bool,
-    compact: bool,
-    command_probe: bool,
+    operation: Operation,
     compact_confirmed: bool,
     active_turn: Option<String>,
     previous_turn: Option<String>,
@@ -294,26 +356,24 @@ struct Protocol {
     /// Streaming tool id and its partial input JSON, by content block index.
     claude_tools: HashMap<u64, (String, String)>,
     text_key: Option<String>,
-    approvals: HashMap<String, (Value, String, Value)>,
+    approvals: HashMap<String, (Value, ApprovalReply, Value)>,
     metrics: TurnMetrics,
     usage_total: u64,
     acp: acp::State,
     pi: pi::State,
-    probe: bool,
     catalog_result: Option<Value>,
-    questions: HashMap<String, (Value, String, Value, crate::agent::Question)>,
+    questions: HashMap<String, (Value, QuestionReply, Value, crate::agent::Question)>,
     question_order: std::collections::VecDeque<String>,
     visible_question: Option<String>,
     async_question_items: std::collections::HashSet<String>,
-    async_answers: HashMap<String, (Value, String, Value, crate::agent::Question)>,
+    async_answers: HashMap<String, (Value, QuestionReply, Value, crate::agent::Question)>,
 }
 impl Protocol {
     fn new(request: Request) -> Self {
         Self {
             request,
             initialized: false,
-            compact: false,
-            command_probe: false,
+            operation: Operation::Turn,
             compact_confirmed: false,
             active_turn: None,
             previous_turn: None,
@@ -338,7 +398,6 @@ impl Protocol {
             usage_total: 0,
             acp: Default::default(),
             pi: Default::default(),
-            probe: false,
             catalog_result: None,
             questions: HashMap::new(),
             question_order: Default::default(),
@@ -365,6 +424,17 @@ impl Protocol {
             self.text_key = Some(key.to_owned());
         }
         events.push(Event::Text(text));
+    }
+    /// Text after this starts a new assistant answer, even when the provider
+    /// keeps the same message id.
+    fn end_answer(&mut self) {
+        self.text_key = None;
+    }
+    /// `event` sits between two answers in the transcript: a delivered
+    /// follow-up, an interjection, a compaction.
+    fn between_answers(&mut self, event: Event) -> Event {
+        self.end_answer();
+        event
     }
     fn frame(&mut self, v: Value, stdin: &mut impl Write) -> Result<Vec<Event>, String> {
         if self.request.kind == Kind::Codex {
@@ -430,7 +500,7 @@ impl Protocol {
             if starts_message && self.claude_result_seen {
                 self.claude_result_seen = false;
                 self.claude_resume_at = None;
-                self.text_key = None;
+                self.end_answer();
             }
         }
         let mut activity_events = Vec::new();
@@ -486,7 +556,7 @@ impl Protocol {
         if self.request.kind == Kind::Codex {
             self.codex_async_questions(&v, &mut events, stdin)?;
         }
-        if self.compact
+        if self.operation == Operation::Compact
             && self.request.kind == Kind::Claude
             && v["type"] == "system"
             && v["subtype"]
@@ -517,7 +587,7 @@ impl Protocol {
                             write_json(stdin, codex::initialized())?;
                             self.initialized = true;
                         }
-                        let (policy, sandbox, sandbox_policy, reviewer) = self.codex_access();
+                        let (policy, sandbox, sandbox_policy, reviewer) = self.codex_access(false);
                         let mut params = json!({"cwd":self.request.cwd,"approvalPolicy":policy,"sandbox":sandbox,"sandboxPolicy":sandbox_policy,"approvalsReviewer":reviewer,
                             "developerInstructions":format!("You are the coding agent in Monocode. Use the available tools to inspect and work in the supplied cwd. Do not ask the user to paste files or git output you can inspect yourself. Respect the selected access policy and request approval when required. {}", if self.request.settings.plan { "This is a planning turn: inspect and propose a plan without changing files." } else { "" })});
                         if let Some(instructions) = crate::visual_bridge::instructions(
@@ -551,13 +621,7 @@ impl Protocol {
                         if let Some(model) = &self.request.model {
                             params["model"] = model.clone().into();
                         }
-                        if let Some(tier) = self
-                            .request
-                            .settings
-                            .service_tier
-                            .as_deref()
-                            .filter(|tier| *tier != "default")
-                        {
+                        if let Some(tier) = self.codex_service_tier() {
                             params["serviceTier"] = tier.into();
                         }
                         let method = if let Some(id) = &self.request.provider_id {
@@ -579,40 +643,27 @@ impl Protocol {
                         if let Some(model) = v["result"]["model"].as_str() {
                             events.push(Event::Model(model.into()));
                         }
-                        if self.compact {
+                        if self.operation == Operation::Compact {
                             write_json(
                                 stdin,
                                 json!({"id":3,"method":"thread/compact/start","params":{"threadId":id}}),
                             )?;
                             return Ok(events);
                         }
-                        let (policy, _, sandbox, reviewer) = self.codex_access();
+                        let (policy, _, sandbox, reviewer) =
+                            self.codex_access(self.request.settings.plan);
                         let mut params = json!({"threadId":id,"input":self.request.codex_input(),
                             "approvalPolicy":policy,"sandboxPolicy":sandbox,"approvalsReviewer":reviewer});
                         if let Some(effort) = &self.request.settings.effort {
                             params["effort"] = effort.clone().into();
                         }
-                        if self.request.settings.fast {
-                            params["serviceTier"] = "fast".into();
-                        }
-                        if let Some(tier) = self
+                        if let Some(tier) = self.codex_service_tier().or(self
                             .request
                             .settings
-                            .service_tier
-                            .as_deref()
-                            .filter(|tier| *tier != "default")
+                            .fast
+                            .then_some("fast"))
                         {
                             params["serviceTier"] = tier.into();
-                        }
-                        if self.request.settings.plan {
-                            params["sandboxPolicy"] = json!({"type":"readOnly"});
-                            if self.request.settings.operator
-                                || self.request.settings.operator_enabled
-                                || self.request.settings.orchestrator
-                            {
-                                params["sandboxPolicy"]["networkAccess"] = true.into();
-                            }
-                            params["approvalPolicy"] = "never".into();
                         }
                         if let Some(model) = self
                             .request
@@ -742,9 +793,13 @@ impl Protocol {
                     "mcpServer/elicitation/request" => {
                         self.codex_elicitation(v["id"].clone(), p.clone(), &mut events, stdin)?
                     }
-                    "item/tool/requestUserInput" => {
-                        self.question(v["id"].clone(), "codex", p.clone(), &mut events, stdin)?
-                    }
+                    "item/tool/requestUserInput" => self.question(
+                        v["id"].clone(),
+                        QuestionReply::Codex,
+                        p.clone(),
+                        &mut events,
+                        stdin,
+                    )?,
                     method
                         if v.get("id").is_some()
                             && (method.ends_with("/requestApproval")
@@ -760,7 +815,7 @@ impl Protocol {
                             .unwrap_or_default();
                         self.approval(
                             v["id"].clone(),
-                            method,
+                            ApprovalReply::Codex(CodexApproval::from_method(method)),
                             p.clone(),
                             detail,
                             stdin,
@@ -923,7 +978,10 @@ impl Protocol {
                         }
                     }
                     "result" if claude_turn_result(&v) => {
-                        if self.compact && !self.compact_confirmed && v["is_error"] != true {
+                        if self.operation == Operation::Compact
+                            && !self.compact_confirmed
+                            && v["is_error"] != true
+                        {
                             return Err("Claude Code did not confirm context compaction".into());
                         }
                         let usage = &v["usage"];
@@ -994,7 +1052,7 @@ impl Protocol {
                             if request["tool_name"] == "AskUserQuestion" {
                                 self.question(
                                     v["request_id"].clone(),
-                                    "claude",
+                                    QuestionReply::Claude,
                                     request.clone(),
                                     &mut events,
                                     stdin,
@@ -1005,7 +1063,7 @@ impl Protocol {
                                 serde_json::to_string_pretty(&request["input"]).unwrap_or_default();
                             self.approval(
                                 v["request_id"].clone(),
-                                "claude",
+                                ApprovalReply::Claude,
                                 request.clone(),
                                 detail,
                                 stdin,
@@ -1029,21 +1087,22 @@ impl Protocol {
     fn approval(
         &mut self,
         wire: Value,
-        kind: &str,
+        reply: ApprovalReply,
         request: Value,
         detail: String,
         stdin: &mut impl Write,
         events: &mut Vec<Event>,
     ) -> Result<(), String> {
         let id = wire.to_string();
-        let title = if kind == "claude" {
-            format!("Allow {}?", request["tool_name"].as_str().unwrap_or("tool"))
-        } else if kind.contains("fileChange") || kind == "applyPatchApproval" {
-            "Allow file changes?".into()
-        } else if kind.contains("permissions") {
-            "Allow additional permissions?".into()
-        } else {
-            "Allow this command?".into()
+        let codex = match reply {
+            ApprovalReply::Codex(codex) => Some(codex),
+            _ => None,
+        };
+        let title = match codex {
+            None => format!("Allow {}?", request["tool_name"].as_str().unwrap_or("tool")),
+            Some(codex) if codex.changes_files() => "Allow file changes?".into(),
+            Some(CodexApproval::Permissions) => "Allow additional permissions?".into(),
+            Some(_) => "Allow this command?".into(),
         };
         let mut detail =
             if let Some(tool) = request["itemId"].as_str().and_then(|id| self.tools.get(id)) {
@@ -1066,8 +1125,7 @@ impl Protocol {
                 .and_then(|p| serde_json::to_string_pretty(p).ok())
                 .unwrap_or_else(|| "The agent is requesting permission to continue.".into());
         }
-        self.approvals
-            .insert(id.clone(), (wire, kind.into(), request));
+        self.approvals.insert(id.clone(), (wire, reply, request));
         if self.request.settings.plan || self.request.settings.access == AccessMode::ReadOnly {
             return self.respond(
                 Control {
@@ -1077,8 +1135,8 @@ impl Protocol {
                 stdin,
             );
         }
-        let file_change = kind.contains("fileChange") || kind == "applyPatchApproval";
-        let permissions = kind.contains("permissions");
+        let file_change = codex.is_some_and(CodexApproval::changes_files);
+        let permissions = codex == Some(CodexApproval::Permissions);
         if self.request.settings.access == AccessMode::FullAccess
             || (self.request.kind == Kind::Codex
                 && self.request.settings.access == AccessMode::AutoAcceptEdits
@@ -1113,11 +1171,11 @@ impl Protocol {
             }
             return Ok(());
         }
-        if let Some((wire, kind, request, mut question)) = self.questions.remove(&control.id) {
+        if let Some((wire, reply, request, mut question)) = self.questions.remove(&control.id) {
             if self.visible_question.as_deref() == Some(control.id.as_str()) {
                 self.visible_question = None;
             }
-            if kind == "codex-async" {
+            if reply == QuestionReply::CodexAsync {
                 if let Decision::Answer(answers) = &control.decision {
                     let text = question
                         .items
@@ -1136,34 +1194,49 @@ impl Protocol {
                             json!({"id":id,"method":"turn/steer","params":{"threadId":request["threadId"],"expectedTurnId":request["turnId"],"input":[{"type":"text","text":text}]}}),
                         )?;
                         self.async_answers
-                            .insert(id, (wire, kind, request, question));
+                            .insert(id, (wire, reply, request, question));
                     }
                 }
                 return Ok(());
             }
-            return questions::respond(stdin, wire, &kind, &request, &question, control.decision);
+            return questions::respond(stdin, wire, reply, &request, &question, control.decision);
         }
-        let Some((wire, kind, request)) = self.approvals.remove(&control.id) else {
+        let Some((wire, reply, request)) = self.approvals.remove(&control.id) else {
             return Ok(());
         };
         let allow = matches!(control.decision, Decision::Allow | Decision::Session);
         let session = matches!(control.decision, Decision::Session);
-        if kind == "acp" {
-            return acp::respond(stdin, wire, &request, control.decision);
-        }
-        if kind == "codex-mcp" {
-            return write_json(
-                stdin,
-                json!({"id":wire,"result":{"action":if allow {"accept"} else {"decline"},"content":if allow {request["nativeContent"].clone()} else {Value::Null},"_meta":null}}),
-            );
-        }
-        if kind == "pi" {
-            return write_json(
-                stdin,
-                json!({"type":"extension_ui_response","id":wire,"confirmed":allow,"cancelled":!allow}),
-            );
-        }
-        if kind == "claude" {
+        let codex = match reply {
+            ApprovalReply::Acp => return acp::respond(stdin, wire, &request, control.decision),
+            ApprovalReply::CodexMcp => {
+                return write_json(
+                    stdin,
+                    json!({"id":wire,"result":{"action":if allow {"accept"} else {"decline"},"content":if allow {request["nativeContent"].clone()} else {Value::Null},"_meta":null}}),
+                );
+            }
+            ApprovalReply::Pi => {
+                return write_json(
+                    stdin,
+                    json!({"type":"extension_ui_response","id":wire,"confirmed":allow,"cancelled":!allow}),
+                );
+            }
+            ApprovalReply::Claude => None,
+            ApprovalReply::Codex(codex) => Some(codex),
+        };
+        if let Some(codex) = codex {
+            let result = match codex {
+                CodexApproval::Permissions => {
+                    json!({"permissions": if allow { request["permissions"].clone() } else { json!({}) }, "scope":if self.request.settings.access == AccessMode::FullAccess { "session" } else { "turn" }})
+                }
+                CodexApproval::LegacyCommand | CodexApproval::LegacyPatch => {
+                    json!({"decision":if !allow { "denied" } else if session { "approved_for_session" } else { "approved" }})
+                }
+                CodexApproval::Command | CodexApproval::FileChange => {
+                    json!({"decision":if !allow { "decline" } else { "accept" }})
+                }
+            };
+            write_json(stdin, json!({"id":wire,"result":result}))
+        } else {
             let mut response = if allow {
                 json!({"behavior":"allow","updatedInput":request["input"]})
             } else {
@@ -1178,15 +1251,6 @@ impl Protocol {
                 stdin,
                 json!({"type":"control_response","response":{"subtype":"success","request_id":wire,"response":response}}),
             )
-        } else {
-            let result = if kind.contains("permissions") {
-                json!({"permissions": if allow { request["permissions"].clone() } else { json!({}) }, "scope":if self.request.settings.access == AccessMode::FullAccess { "session" } else { "turn" }})
-            } else if kind == "execCommandApproval" || kind == "applyPatchApproval" {
-                json!({"decision":if !allow { "denied" } else if session { "approved_for_session" } else { "approved" }})
-            } else {
-                json!({"decision":if !allow { "decline" } else { "accept" }})
-            };
-            write_json(stdin, json!({"id":wire,"result":result}))
         }
     }
     fn codex_tool(&mut self, item: &Value, completed: bool, events: &mut Vec<Event>) {
@@ -1309,7 +1373,7 @@ pub fn run_with_controls(
     controls: Option<mpsc::Receiver<Control>>,
     emit: impl FnMut(Vec<Event>) -> Result<(), String>,
 ) -> Result<(), String> {
-    run_process(request, cancel, controls, false, emit).map(|_| ())
+    run_operation(request, cancel, controls, Operation::Turn, emit).map(|_| ())
 }
 
 /// A bounded, separate conversation for titles and other background text work.
@@ -1349,7 +1413,7 @@ pub(crate) fn catalog_for(kind: Kind, account: crate::accounts::Profile) -> Resu
     let binary = resolve(kind).ok_or_else(|| kind.unavailable_hint())?;
     let cwd =
         crate::util::env::home().unwrap_or(std::env::current_dir().map_err(|e| e.to_string())?);
-    run_process(
+    run_operation(
         Request {
             owner: None,
             kind,
@@ -1366,29 +1430,17 @@ pub(crate) fn catalog_for(kind: Kind, account: crate::accounts::Profile) -> Resu
         },
         Arc::new(AtomicBool::new(false)),
         None,
-        true,
+        Operation::Models,
         |_| Ok(()),
     )?
     .ok_or_else(|| format!("{} returned no model catalog", kind.label()))
-}
-
-fn run_process(
-    request: Request,
-    cancel: Arc<AtomicBool>,
-    controls: Option<mpsc::Receiver<Control>>,
-    probe: bool,
-    emit: impl FnMut(Vec<Event>) -> Result<(), String>,
-) -> Result<Option<Value>, String> {
-    run_operation(request, cancel, controls, probe, false, false, emit)
 }
 
 fn run_operation(
     request: Request,
     cancel: Arc<AtomicBool>,
     controls: Option<mpsc::Receiver<Control>>,
-    probe: bool,
-    compact: bool,
-    command_probe: bool,
+    operation: Operation,
     mut emit: impl FnMut(Vec<Event>) -> Result<(), String>,
 ) -> Result<Option<Value>, String> {
     if cancel.load(Ordering::Relaxed) {
@@ -1396,7 +1448,7 @@ fn run_operation(
     }
     match request.kind.wire() {
         Wire::None => return Err(request.kind.unavailable_hint()),
-        Wire::OpenCode => return opencode::run(request, cancel, controls, probe, compact, emit),
+        Wire::OpenCode => return opencode::run(request, cancel, controls, operation, emit),
         Wire::Codex | Wire::Claude | Wire::Acp | Wire::Pi => {}
     }
     let claude_new_session = (request.kind == Kind::Claude
@@ -1569,7 +1621,7 @@ fn run_operation(
                 command.args(["--model", &model]);
             }
         }
-        kind if kind.is_pi() => pi::configure(&mut command, &request, probe || command_probe),
+        kind if kind.is_pi() => pi::configure(&mut command, &request, operation),
         _ => acp::configure(&mut command, &request)?,
     }
     if request.kind == Kind::Antigravity {
@@ -1578,7 +1630,8 @@ fn run_operation(
     if cancel.load(Ordering::Relaxed) {
         return Err("Stopped".into());
     }
-    let eligible = !probe && !command_probe && !request.settings.text_only;
+    let eligible =
+        matches!(operation, Operation::Turn | Operation::Compact) && !request.settings.text_only;
     let cached = eligible
         .then(|| parked::take(&parked::key(&request)))
         .flatten();
@@ -1610,9 +1663,7 @@ fn run_operation(
     }
     let mut stop_confirmed = false;
     let result = (|| {
-        protocol.probe = probe;
-        protocol.compact = compact;
-        protocol.command_probe = command_probe;
+        protocol.operation = operation;
         if warm {
             if protocol.request.kind.is_acp() {
                 protocol.acp_resume_warm(&mut stdin)?;
@@ -1806,10 +1857,11 @@ fn run_operation(
                 }
                 return Ok(protocol.catalog_result.take());
             }
-            if command_probe && started.elapsed() > deadlines::COMMAND_DISCOVERY {
+            if operation == Operation::Commands && started.elapsed() > deadlines::COMMAND_DISCOVERY
+            {
                 return Err("Command discovery timed out".into());
             }
-            if probe
+            if operation == Operation::Models
                 && deadlines::model_discovery(protocol.request.kind)
                     .is_some_and(|limit| started.elapsed() > limit)
             {
@@ -1910,7 +1962,7 @@ mod tests {
             p.request.settings.operator_enabled = true;
             p.request.settings.plan = plan;
             assert!(!p.request.settings.operator);
-            assert_eq!(p.codex_access().2["networkAccess"], true);
+            assert_eq!(p.codex_access(false).2["networkAccess"], true);
             let mut out = Vec::new();
             p.frame(json!({"id":1,"result":{}}), &mut out).unwrap();
             p.frame(json!({"id":2,"result":{"thread":{"id":"saved"}}}), &mut out)

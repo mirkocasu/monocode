@@ -243,12 +243,12 @@ pub(super) fn run(
     mut request: Request,
     cancel: Arc<AtomicBool>,
     controls: Option<mpsc::Receiver<Control>>,
-    probe: bool,
-    compact: bool,
+    operation: Operation,
     mut emit: impl FnMut(Vec<Event>) -> Result<(), String>,
 ) -> Result<Option<Value>, String> {
     let v2 = generation(&request, &cancel)?;
-    if probe {
+    let compact = operation == Operation::Compact;
+    if operation == Operation::Models {
         return catalog(&request, &cancel, v2).map(Some);
     }
     if cancel.load(Ordering::Relaxed) {
@@ -360,8 +360,8 @@ pub(super) fn run(
                     steering = false;
                     match result {
                         Ok(_) => {
-                            state.protocol.text_key = None;
-                            pending.extend([Event::FollowUp(message)]);
+                            pending
+                                .extend([state.protocol.between_answers(Event::FollowUp(message))]);
                         }
                         Err(error) => pending.extend([Event::FollowUpFailed {
                             id: message.id,

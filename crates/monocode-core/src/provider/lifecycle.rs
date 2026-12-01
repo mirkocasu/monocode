@@ -35,7 +35,7 @@ impl Protocol {
         request["nativeContent"] = content;
         let id = wire.to_string();
         self.approvals
-            .insert(id.clone(), (wire, "codex-mcp".into(), request));
+            .insert(id.clone(), (wire, ApprovalReply::CodexMcp, request));
         events.push(Event::Approval(Approval {
             id,
             title,
@@ -49,19 +49,10 @@ impl Protocol {
         if self.claude_prompt_sent {
             return Ok(());
         }
-        let prompt = if self.request.settings.effort.as_deref() == Some("ultrathink") {
-            if self.request.prompt.is_empty() {
-                "Ultrathink:".into()
-            } else {
-                format!("Ultrathink:\n{}", self.request.prompt)
-            }
-        } else {
-            self.request.prompt.clone()
-        };
         write_json(
             stdin,
             json!({"type":"user","session_id":"","parent_tool_use_id":null,
-                "message":{"role":"user","content":self.request.claude_content(&prompt)?}}),
+                "message":{"role":"user","content":self.request.claude_content()?}}),
         )?;
         self.claude_prompt_sent = true;
         self.follow_up_ready = true;
@@ -166,17 +157,34 @@ impl Protocol {
         }
     }
 
-    pub(super) fn codex_access(&self) -> (Value, &'static str, Value, &'static str) {
-        let (policy, sandbox, mut sandbox_policy, reviewer) =
-            super::access::codex(self.request.settings.access);
-        if (self.request.settings.operator
-            || self.request.settings.operator_enabled
-            || self.request.settings.orchestrator)
+    /// Approval policy, sandbox, sandbox policy and reviewer. A planning turn
+    /// runs read-only and never asks. An operator or orchestrator keeps the
+    /// network to reach the app bridge.
+    pub(super) fn codex_access(
+        &self,
+        planning: bool,
+    ) -> (Value, &'static str, Value, &'static str) {
+        let settings = &self.request.settings;
+        let (mut policy, sandbox, mut sandbox_policy, reviewer) =
+            super::access::codex(settings.access);
+        if planning {
+            policy = "never".into();
+            sandbox_policy = json!({"type":"readOnly"});
+        }
+        if (settings.operator || settings.operator_enabled || settings.orchestrator)
             && sandbox_policy["type"] != "dangerFullAccess"
         {
             sandbox_policy["networkAccess"] = true.into();
         }
         (policy, sandbox, sandbox_policy, reviewer)
+    }
+
+    pub(super) fn codex_service_tier(&self) -> Option<&str> {
+        self.request
+            .settings
+            .service_tier
+            .as_deref()
+            .filter(|tier| *tier != "default")
     }
 }
 

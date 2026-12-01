@@ -60,21 +60,11 @@ impl Protocol {
                 json!({"id":wire,"method":"turn/steer","params":{"threadId":self.request.provider_id,"expectedTurnId":self.active_turn,"input":request.codex_input()}}),
             )?,
             Kind::Claude => {
-                let prompt = if request.settings.effort.as_deref() == Some("ultrathink") {
-                    if request.prompt.is_empty() {
-                        "Ultrathink:".into()
-                    } else {
-                        format!("Ultrathink:\n{}", request.prompt)
-                    }
-                } else {
-                    request.prompt.clone()
-                };
                 write_json(
                     stdin,
-                    json!({"type":"user","session_id":"","parent_tool_use_id":null,"message":{"role":"user","content":request.claude_content(&prompt)?}}),
+                    json!({"type":"user","session_id":"","parent_tool_use_id":null,"message":{"role":"user","content":request.claude_content()?}}),
                 )?;
-                self.text_key = None;
-                return Ok(vec![Event::FollowUp(message)]);
+                return Ok(vec![self.between_answers(Event::FollowUp(message))]);
             }
             Kind::Pi | Kind::Omp => {
                 let mut command = json!({"id":wire,"type":"steer","message":request.prompt.trim()});
@@ -106,8 +96,7 @@ impl Protocol {
                         json!({"jsonrpc":"2.0","method":"_session/steer","params":params}),
                     )?;
                 }
-                self.text_key = None;
-                return Ok(vec![Event::FollowUp(message)]);
+                return Ok(vec![self.between_answers(Event::FollowUp(message))]);
             }
             Kind::Hermes => write_json(
                 stdin,
@@ -145,8 +134,7 @@ impl Protocol {
                 error: error.into(),
             }])
         } else {
-            self.text_key = None;
-            Some(vec![Event::FollowUp(message)])
+            Some(vec![self.between_answers(Event::FollowUp(message))])
         }
     }
     pub(super) fn expire_steering(&mut self) -> Vec<Event> {

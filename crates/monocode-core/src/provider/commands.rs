@@ -153,7 +153,7 @@ pub fn compact(
     }
     request.prompt = "/compact".into();
     request.settings.attachments.clear();
-    run_operation(request, cancel, None, false, true, false, emit).map(|_| ())
+    run_operation(request, cancel, None, Operation::Compact, emit).map(|_| ())
 }
 
 /// Pi-family command discovery is an isolated no-session RPC, matching
@@ -169,7 +169,7 @@ pub fn discover_commands(
     request.prompt.clear();
     request.settings.attachments.clear();
     let mut commands = Vec::new();
-    run_operation(request, cancel, None, false, false, true, |events| {
+    run_operation(request, cancel, None, Operation::Commands, |events| {
         for event in events {
             if let Event::Commands(discovered) = event {
                 commands = discovered;
@@ -277,7 +277,7 @@ mod tests {
                 model: None,
                 settings: Settings::default(),
             });
-            protocol.command_probe = true;
+            protocol.operation = Operation::Commands;
             let mut output = Vec::new();
             protocol.pi_start(&mut output).unwrap();
             let wire = String::from_utf8(output).unwrap();
@@ -306,7 +306,7 @@ mod tests {
                 model: None,
                 settings: Settings::default(),
             });
-            protocol.compact = true;
+            protocol.operation = Operation::Compact;
             let mut output = Vec::new();
             protocol
                 .frame(
@@ -346,7 +346,7 @@ mod tests {
             model: None,
             settings: Settings::default(),
         });
-        protocol.compact = true;
+        protocol.operation = Operation::Compact;
         let mut output = Vec::new();
         protocol
             .frame(
