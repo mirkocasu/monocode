@@ -6,6 +6,7 @@ use crate::{
 use chrono::{Local, TimeZone};
 use gpui::{Context, Entity, EventEmitter, Role, Subscription, Window, div, prelude::*, px};
 use monocode_core::session_groups::{reminder_at, reminder_presets};
+use std::collections::HashMap;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Snapshot {
@@ -45,6 +46,9 @@ pub(crate) struct View {
     error: Option<String>,
     desktop_alerts: bool,
     snooze: Option<Snooze>,
+    /// Each row's Snooze button bounds, kept across renders so an open menu
+    /// follows its row.
+    anchors: HashMap<(i64, u64), AnchorSlot>,
 }
 impl EventEmitter<Action> for View {}
 impl View {
@@ -67,6 +71,11 @@ impl View {
             unchanged = false;
         }
         self.reminders = reminders;
+        self.anchors.retain(|target, _| {
+            self.reminders
+                .iter()
+                .any(|r| (r.session_id, r.due_at) == *target)
+        });
         self.error = error;
         self.desktop_alerts = desktop_alerts;
         // Shell syncs on every render; only a change may redraw.
@@ -77,13 +86,8 @@ impl View {
     pub(crate) fn is_empty(&self) -> bool {
         self.reminders.is_empty() && self.error.is_none()
     }
-    fn snooze(
-        &mut self,
-        target: (i64, u64),
-        anchor: AnchorSlot,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn snooze(&mut self, target: (i64, u64), window: &mut Window, cx: &mut Context<Self>) {
+        let anchor = self.anchors.entry(target).or_default().clone();
         let items = reminder_presets(Local::now().naive_local())
             .into_iter()
             .map(|(id, label, enabled)| {
@@ -123,14 +127,18 @@ impl View {
 impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let max_height = (f32::from(window.viewport_size().height) * 0.5).min(320.);
+        for reminder in &self.reminders {
+            self.anchors
+                .entry((reminder.session_id, reminder.due_at))
+                .or_default();
+        }
         let rows = self
             .reminders
             .iter()
             .enumerate()
             .map(|(ix, reminder)| {
                 let target = (reminder.session_id, reminder.due_at);
-                let anchor = AnchorSlot::default();
-                let trigger = anchor.clone();
+                let anchor = self.anchors[&target].clone();
                 div()
                     .id(("due-reminder", ix))
                     .px_3()
@@ -207,7 +215,7 @@ impl Render for View {
                                     .child("Snooze")
                                     .child(anchor.probe())
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.snooze(target, trigger.clone(), window, cx)
+                                        this.snooze(target, window, cx)
                                     })),
                             )
                             .child(div().flex_1())
@@ -337,5 +345,45 @@ impl Render for View {
                     .as_ref()
                     .map(|s| menu_popover(&s.menu, Anchor::Slot(s.anchor.clone()), cx).gap(4.)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Modifiers, TestAppContext};
+
+    fn reminder(session_id: i64) -> Snapshot {
+        Snapshot {
+            session_id,
+            due_at: 1_000,
+            title: format!("Reminder {session_id}"),
+            project: "project".into(),
+            time_label: "now".into(),
+        }
+    }
+
+    #[gpui::test]
+    fn an_open_snooze_menu_follows_its_row_when_the_list_shifts(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| View::default());
+        view.update(cx, |view, cx| view.sync(vec![reminder(2)], None, true, cx));
+        cx.run_until_parked();
+        let slot = |view: &View, id: i64| view.anchors[&(id, 1_000)].get().expect("painted");
+        let before = view.read_with(cx, |view, _| slot(view, 2));
+        cx.simulate_click(before.center(), Modifiers::none());
+        assert!(view.read_with(cx, |view, _| view.snooze.is_some()));
+
+        view.update(cx, |view, cx| {
+            view.sync(vec![reminder(1), reminder(2)], None, true, cx)
+        });
+        cx.run_until_parked();
+        let (now, menu) = view.read_with(cx, |view, _| {
+            (
+                slot(view, 2),
+                view.snooze.as_ref().unwrap().anchor.get().unwrap(),
+            )
+        });
+        assert!(now.origin.y > before.origin.y, "the row moved down");
+        assert_eq!(menu, now, "the menu is anchored to where the row is now");
     }
 }
