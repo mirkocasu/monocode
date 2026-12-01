@@ -1,89 +1,74 @@
+use super::{window, FetchError, Snapshot};
 use crate::util::env::home;
-use serde::Serialize;
 use serde_json::Value;
 use std::{path::PathBuf, time::Duration};
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
-#[derive(Serialize)]
-pub struct OpencodeGoUsageFetch {
-    pub status: String,
-    pub http_status: Option<u16>,
-    pub body: Option<String>,
-    pub error: Option<String>,
-}
 const OPENCODE_GO_USAGE_URL: &str = "https://opencode.ai/zen/go/v1/usage";
-fn opencode_go_result(
-    status: &str,
-    http_status: Option<u16>,
-    body: Option<String>,
-    error: Option<String>,
-) -> OpencodeGoUsageFetch {
-    OpencodeGoUsageFetch {
-        status: status.into(),
-        http_status,
-        body,
-        error,
-    }
-}
 
-pub(super) fn fetch() -> Result<OpencodeGoUsageFetch, String> {
+pub(super) fn fetch() -> Result<Snapshot, FetchError> {
     let Some(api_key) = read_opencode_go_api_key() else {
-        return Ok(opencode_go_result(
-            "unavailable",
-            None,
-            None,
-            Some("OpenCode Go not connected".into()),
-        ));
+        return Err(FetchError::unavailable("OpenCode Go not connected"));
     };
     let agent = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).build();
     let result = agent
         .get(OPENCODE_GO_USAGE_URL)
         .set("Authorization", &format!("Bearer {api_key}"))
         .call();
-    match result {
-        Ok(response) => {
-            let http_status = response.status();
-            let body = response.into_string().unwrap_or_default();
-            if (200..300).contains(&http_status) {
-                Ok(opencode_go_result(
-                    "ok",
-                    Some(http_status),
-                    Some(body),
-                    None,
-                ))
-            } else {
-                Ok(opencode_go_error(http_status))
-            }
+    let body = match result {
+        Ok(response) if (200..300).contains(&response.status()) => {
+            response.into_string().unwrap_or_default()
         }
+        Ok(response) => return Err(status_error(response.status())),
         Err(ureq::Error::Status(status, response)) => {
             let _ = response.into_string();
-            Ok(opencode_go_error(status))
+            return Err(status_error(status));
         }
-        Err(error) => Ok(opencode_go_result(
-            "error",
-            None,
-            None,
-            Some(format!("OpenCode Go usage request failed: {error}")),
-        )),
+        Err(error) => {
+            return Err(FetchError::failed(format!(
+                "OpenCode Go usage request failed: {error}"
+            )))
+        }
+    };
+    let value: Value = serde_json::from_str(&body)
+        .map_err(|_| FetchError::failed("OpenCode Go response was not JSON"))?;
+    let snapshot = parse(&value);
+    if snapshot.windows.is_empty() {
+        return Err(FetchError::failed(
+            "OpenCode Go usage response was unexpected",
+        ));
     }
+    Ok(snapshot)
 }
 
-fn opencode_go_error(status: u16) -> OpencodeGoUsageFetch {
+fn status_error(status: u16) -> FetchError {
     // 403 means a valid key without a Go subscription — not a failure,
     // so the footer can hide the chip instead of showing an error.
     if status == 403 {
-        return opencode_go_result(
-            "unavailable",
-            Some(status),
-            None,
-            Some("No OpenCode Go subscription".into()),
-        );
+        return FetchError::unavailable("No OpenCode Go subscription");
     }
-    let message = if status == 401 {
+    FetchError::failed(if status == 401 {
         "OpenCode Go sign-in expired".into()
     } else {
         format!("OpenCode Go usage request failed ({status})")
-    };
-    opencode_go_result("error", Some(status), None, Some(message))
+    })
+}
+
+fn parse(value: &Value) -> Snapshot {
+    let value = value.get("usage").unwrap_or(value);
+    Snapshot {
+        windows: [("rolling", 300), ("weekly", 10080), ("monthly", 43200)]
+            .into_iter()
+            .filter_map(|(key, minutes)| {
+                let raw = &value[key];
+                if !matches!(raw["status"].as_str(), Some("ok" | "rate-limited")) {
+                    return None;
+                }
+                window(raw, minutes, &["percent", "usedPercent"])
+            })
+            .collect(),
+        updated_at: crate::time::now_ms() as i64,
+        ..Default::default()
+    }
 }
 
 /// Resolve the OpenCode data directory the same way OpenCode does:
@@ -139,7 +124,7 @@ fn read_opencode_go_api_key() -> Option<String> {
                 })
         })
         .ok()?;
-    extract_opencode_go_api_key(&raw)
+    extract_opencode_go_key(&serde_json::from_str(raw.trim()).ok()?)
 }
 
 /// Explicit `provider.options.apiKey` for the Go provider in opencode
@@ -215,12 +200,18 @@ fn extract_opencode_go_key(value: &Value) -> Option<String> {
     }
 }
 
-pub(crate) fn extract_opencode_go_api_key(raw: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(raw.trim()).ok()?;
-    let key = value.get("opencode-go")?.get("key")?.as_str()?.trim();
-    if key.is_empty() {
-        None
-    } else {
-        Some(key.to_string())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn opencode_go_requires_known_window_statuses() {
+        let snapshot = parse(
+            &json!({"usage":{"rolling":{"status":"ok","percent":15,"resetsAt":"1800000000"},"weekly":{"status":"rate-limited","percent":100},"monthly":{"status":"future","percent":20}}}),
+        );
+        assert_eq!(snapshot.windows.len(), 2);
+        assert_eq!(snapshot.windows[0].resets_at, Some(1_800_000_000_000));
+        assert_eq!(snapshot.windows[1].minutes, 10080);
     }
 }

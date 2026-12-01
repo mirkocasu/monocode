@@ -4,7 +4,7 @@ use std::fmt;
 mod presentation;
 pub mod tasks;
 pub use presentation::{
-    app_activity, app_cli_action, app_tool, visual_tool, CommandStep, ToolPresentation, VisualStep,
+    app_cli_action, app_tool, visual_tool, CommandStep, ToolPresentation, VisualStep,
 };
 
 /// The app's own step while a conversation carries over from another model.
@@ -247,11 +247,6 @@ impl ToolCall {
             serde_json::to_string_pretty(raw).unwrap_or_else(|_| self.input.clone())
         })
     }
-}
-
-/// Strip a recognized shell launcher for display without executing its script.
-pub fn shell_command(command: &str) -> String {
-    presentation::shell_command(command)
 }
 
 /// The native tool a desktop or ACP tool kind stands for.

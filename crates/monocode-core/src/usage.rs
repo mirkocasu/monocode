@@ -7,6 +7,11 @@ mod pi;
 
 use crate::{catalog, provider::Kind, time::duration};
 use serde_json::Value;
+use std::{
+    path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
+    time::SystemTime,
+};
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Window {
@@ -134,7 +139,7 @@ pub fn fetch_for(
 ) -> Result<Snapshot, FetchError> {
     match kind {
         Kind::Devin => return fetch_devin(),
-        Kind::OpenCode => return fetch_opencode(),
+        Kind::OpenCode => return opencode::fetch(),
         Kind::Pi => return fetch_pi(model),
         Kind::Claude => return claude::fetch_for(profile),
         Kind::Codex => {}
@@ -172,9 +177,32 @@ pub fn fetch_for(
     Ok(snapshot)
 }
 
-fn devin_version_blocking() -> Result<String, String> {
+/// The installed Devin CLI's version, asked again only when the binary changes.
+fn devin_version() -> Result<String, FetchError> {
+    static VERSION: Mutex<Option<(PathBuf, Option<SystemTime>, String)>> = Mutex::new(None);
+    let binary = crate::provider::resolve(Kind::Devin)
+        .ok_or_else(|| FetchError::unavailable("Devin CLI not found"))?;
+    cached_version(&VERSION, &binary, devin_version_blocking).map_err(FetchError::unavailable)
+}
+
+fn cached_version(
+    cache: &Mutex<Option<(PathBuf, Option<SystemTime>, String)>>,
+    binary: &Path,
+    probe: impl FnOnce(&Path) -> Result<String, String>,
+) -> Result<String, String> {
+    let modified = std::fs::metadata(binary).and_then(|m| m.modified()).ok();
+    if let Some((path, at, version)) = &*cache.lock().unwrap() {
+        if path == binary && *at == modified && modified.is_some() {
+            return Ok(version.clone());
+        }
+    }
+    let version = probe(binary)?;
+    *cache.lock().unwrap() = Some((binary.to_path_buf(), modified, version.clone()));
+    Ok(version)
+}
+
+fn devin_version_blocking(binary: &Path) -> Result<String, String> {
     use crate::util::run::{Failure, Keep, Run};
-    let binary = crate::provider::resolve(Kind::Devin).ok_or("Devin CLI not found")?;
     let output = Run::gui(binary)
         .arg("--version")
         .stdout(Keep::Head(1024 * 1024))
@@ -193,94 +221,14 @@ fn devin_version_blocking() -> Result<String, String> {
 }
 
 fn fetch_devin() -> Result<Snapshot, FetchError> {
-    let version = devin_version_blocking().map_err(FetchError::unavailable)?;
-    let version = regex::Regex::new(r"\d+(?:\.\d+)+")
-        .unwrap()
-        .find(&version)
+    static VERSION: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\d+(?:\.\d+)+").unwrap());
+    let output = devin_version()?;
+    let version = VERSION
+        .find(&output)
         .ok_or_else(|| FetchError::failed("Devin CLI version unknown"))?
         .as_str();
-    let result =
-        devin::fetch_sync(env!("CARGO_PKG_VERSION"), version).map_err(FetchError::failed)?;
-    let Some(usage) = result.usage else {
-        let message = result
-            .error
-            .unwrap_or_else(|| "Devin usage unavailable".into());
-        return Err(if result.status == "unavailable" {
-            FetchError::unavailable(message)
-        } else {
-            FetchError::failed(message)
-        });
-    };
-    let mut windows = Vec::new();
-    for (remaining, resets_at, minutes) in [
-        (usage.daily_remaining_percent, usage.daily_resets_at, 1440),
-        (
-            usage.weekly_remaining_percent,
-            usage.weekly_resets_at,
-            10080,
-        ),
-    ] {
-        if let Some(remaining) = remaining.filter(|n| n.is_finite()) {
-            windows.push(Window {
-                used_percent: (100. - remaining).clamp(0., 100.),
-                minutes,
-                resets_at,
-            });
-        }
-    }
-    Ok(Snapshot {
-        windows,
-        updated_at: crate::time::now_ms() as i64,
-        extra_usage_balance: usage
-            .extra_usage_balance_micros
-            .map(|n| n as f64 / 1_000_000.),
-        identity: Some(crate::accounts::Identity {
-            name: usage.name,
-            email: usage.email,
-            plan: usage.plan,
-            organization: None,
-        }),
-        ..Default::default()
-    })
-}
-fn fetch_opencode() -> Result<Snapshot, FetchError> {
-    let result = opencode::fetch().map_err(FetchError::failed)?;
-    if result.status != "ok" {
-        let message = result
-            .error
-            .unwrap_or_else(|| "OpenCode Go usage unavailable".into());
-        return Err(if result.status == "unavailable" {
-            FetchError::unavailable(message)
-        } else {
-            FetchError::failed(message)
-        });
-    }
-    let value: Value = serde_json::from_str(result.body.as_deref().unwrap_or(""))
-        .map_err(|_| FetchError::failed("OpenCode Go response was not JSON"))?;
-    let snapshot = parse_opencode(&value);
-    if snapshot.windows.is_empty() {
-        return Err(FetchError::failed(
-            "OpenCode Go usage response was unexpected",
-        ));
-    }
-    Ok(snapshot)
-}
-fn parse_opencode(value: &Value) -> Snapshot {
-    let value = value.get("usage").unwrap_or(value);
-    Snapshot {
-        windows: [("rolling", 300), ("weekly", 10080), ("monthly", 43200)]
-            .into_iter()
-            .filter_map(|(key, minutes)| {
-                let raw = &value[key];
-                if !matches!(raw["status"].as_str(), Some("ok" | "rate-limited")) {
-                    return None;
-                }
-                window(raw, minutes, &["percent", "usedPercent"])
-            })
-            .collect(),
-        updated_at: crate::time::now_ms() as i64,
-        ..Default::default()
-    }
+    devin::fetch(env!("CARGO_PKG_VERSION"), version)
 }
 fn fetch_pi(model: Option<&str>) -> Result<Snapshot, FetchError> {
     let model = model.unwrap_or("").trim_start_matches("pi:");
@@ -293,23 +241,7 @@ fn fetch_pi(model: Option<&str>) -> Result<Snapshot, FetchError> {
             "Subscription usage is unavailable for this Pi model",
         ));
     };
-    match pi::fetch_pi_usage(billing) {
-        pi::PiUsageResult::Ok { windows } => Ok(Snapshot {
-            windows: [windows.session, windows.weekly]
-                .into_iter()
-                .flatten()
-                .map(|w| Window {
-                    used_percent: w.used_percent,
-                    minutes: w.window_minutes,
-                    resets_at: w.resets_at.map(|n| n as i64),
-                })
-                .collect(),
-            updated_at: crate::time::now_ms() as i64,
-            ..Default::default()
-        }),
-        pi::PiUsageResult::Unavailable { message } => Err(FetchError::unavailable(message)),
-        pi::PiUsageResult::Error { message } => Err(FetchError::failed(message)),
-    }
+    pi::fetch(billing)
 }
 pub fn consume_reset(
     profile: &crate::accounts::Profile,
@@ -556,13 +488,22 @@ mod tests {
         assert!(Limit::from_error("Network timeout").is_none());
     }
     #[test]
-    fn opencode_go_requires_known_window_statuses() {
-        let snapshot = parse_opencode(
-            &json!({"usage":{"rolling":{"status":"ok","percent":15,"resetsAt":"1800000000"},"weekly":{"status":"rate-limited","percent":100},"monthly":{"status":"future","percent":20}}}),
-        );
-        assert_eq!(snapshot.windows.len(), 2);
-        assert_eq!(snapshot.windows[0].resets_at, Some(1_800_000_000_000));
-        assert_eq!(snapshot.windows[1].minutes, 10080);
+    fn a_cli_version_is_asked_again_only_when_the_binary_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("devin");
+        std::fs::write(&binary, "1").unwrap();
+        let cache = Mutex::new(None);
+        let probes = std::cell::Cell::new(0);
+        let probe = |_: &Path| {
+            probes.set(probes.get() + 1);
+            Ok(format!("devin {}", probes.get()))
+        };
+        assert_eq!(cached_version(&cache, &binary, probe).unwrap(), "devin 1");
+        assert_eq!(cached_version(&cache, &binary, probe).unwrap(), "devin 1");
+        assert_eq!(probes.get(), 1);
+        let file = std::fs::File::options().write(true).open(&binary).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        assert_eq!(cached_version(&cache, &binary, probe).unwrap(), "devin 2");
     }
 
     #[test]

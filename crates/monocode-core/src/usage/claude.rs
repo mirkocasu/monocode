@@ -2,6 +2,11 @@ use super::{parse_claude, FetchError, Snapshot};
 use serde_json::Value;
 use std::{io::Read, path::PathBuf, time::Duration};
 
+/// Anthropic's subscription usage endpoint for an OAuth sign-in, which Pi's
+/// Claude sign-ins use too.
+pub(super) const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+pub(super) const USAGE_BETA: &str = "oauth-2025-04-20";
+
 pub(super) fn fetch_for(profile: &crate::accounts::Profile) -> Result<Snapshot, FetchError> {
     let config = profile
         .directory(crate::provider::Kind::Claude)
@@ -26,9 +31,9 @@ pub(super) fn fetch_for(profile: &crate::accounts::Profile) -> Result<Snapshot, 
     let response = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(10))
         .build()
-        .get("https://api.anthropic.com/api/oauth/usage")
+        .get(USAGE_URL)
         .set("Authorization", &format!("Bearer {token}"))
-        .set("anthropic-beta", "oauth-2025-04-20")
+        .set("anthropic-beta", USAGE_BETA)
         .set("User-Agent", "claude-code/2.1.0")
         .call()
         .map_err(|error| match error {
