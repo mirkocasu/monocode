@@ -383,7 +383,7 @@ pub(super) fn same_content(a: &UiRow, b: &UiRow) -> bool {
                     live: other_live,
                 },
             ) => {
-                call == other_call
+                (Arc::ptr_eq(call, other_call) || call.same_as(other_call))
                     && group == other_group
                     && tail == other_tail
                     && live == other_live
@@ -395,19 +395,19 @@ pub(super) fn same_content(a: &UiRow, b: &UiRow) -> bool {
                 Body::Phase {
                     title,
                     group,
-                    icon,
+                    kind,
                     active,
                 },
                 Body::Phase {
                     title: other_title,
                     group: other_group,
-                    icon: other_icon,
+                    kind: other_kind,
                     active: other_active,
                 },
             ) => {
                 title == other_title
                     && group == other_group
-                    && icon == other_icon
+                    && kind == other_kind
                     && active == other_active
             }
             (Body::Plain(text), Body::Plain(other)) => text == other,

@@ -16,6 +16,8 @@ mod mono_divider;
 mod outline;
 mod perf_scroll;
 pub(crate) mod phases;
+pub(crate) mod presented;
+pub(crate) use presented::Presented;
 mod provider_switch;
 mod remote_plans;
 pub(crate) mod selection;
@@ -46,7 +48,7 @@ use gpui::{
 };
 use monocode_core::tool::{ToolAction, ToolCall, ToolState, tasks::PanelKind};
 use monocode_core::transcript::{
-    Role as RowRole, Row, decode_tool, message_end, message_text, set_tool_call, tool_call,
+    Role as RowRole, Row, message_end, message_text, set_tool_call, tool_call,
 };
 use monocode_core::user_links::{UserMessageLink, link_in_chunks};
 use std::{
@@ -165,7 +167,7 @@ enum Body {
     /// A commit pill turn's status line, then its card.
     GitAction(Arc<git_turns::GitCard>),
     Tool {
-        call: Arc<ToolCall>,
+        call: Arc<Presented>,
         group: Option<usize>,
         tail: bool,
         /// Its phase is still the live end of the turn.
@@ -174,7 +176,7 @@ enum Body {
     Phase {
         title: String,
         group: usize,
-        icon: &'static str,
+        kind: crate::activity::Kind,
         active: bool,
     },
     WorkLine {
@@ -829,6 +831,7 @@ pub(crate) struct TranscriptView {
     expanded: HashSet<usize>,
     agent_panels: tasks::AgentPanels,
     tool_details: tools::ToolDetails,
+    tool_cache: presented::ToolCache,
     /// The id of a tool the chat runs outside a turn (a manual compaction).
     tool_outside_turn: Option<String>,
     /// User messages opened past their four-line clamp, by start.
@@ -1001,6 +1004,19 @@ impl TranscriptView {
             offset_in_item: px(0.),
         });
         view
+    }
+    /// Tool rows are presented against this folder when they are built, so a
+    /// new one rebuilds them.
+    pub(crate) fn set_file_link_base(&mut self, base: String, cx: &mut Context<Self>) {
+        if self.file_link_base.as_deref() == Some(base.as_str()) {
+            return;
+        }
+        self.file_link_base = Some(base);
+        if self.source.is_empty() {
+            cx.notify();
+        } else {
+            self.rebuild(0, cx);
+        }
     }
     /// liveAgents.ts's toLiveAgent: the last turn's latest tool, as "Read
     /// src/app.rs", when that turn was sent, and how long it ran once done.
@@ -2595,6 +2611,7 @@ impl TranscriptView {
             expanded: HashSet::new(),
             agent_panels: Default::default(),
             tool_details: Default::default(),
+            tool_cache: Default::default(),
             tool_outside_turn: None,
             expanded_prompts: HashSet::new(),
             clamped_prompts: HashSet::new(),
@@ -2925,25 +2942,8 @@ impl TranscriptView {
         cx: &mut Context<Self>,
     ) {
         let mut submitted = monocode_core::transcript::Transcript::default();
-        submitted.begin(if turn.internal_message {
-            RowRole::MonoSystem
-        } else {
-            RowRole::User
-        });
-        submitted.rows[0].sent_at = turn
-            .mono_sent_at
-            .or_else(|| turn.turn_model.as_ref().and_then(|info| info.started_at))
-            .or(submitted.rows[0].sent_at);
-        submitted.append(prompt);
-        if !turn.attachments.is_empty() {
-            submitted.rows.push(Row {
-                role: RowRole::Attachments,
-                text: monocode_core::transcript::attachments::from_paths(&turn.attachments)
-                    .to_string(),
-                first: true,
-                sent_at: None,
-            });
-        }
+        submitted.begin_prompt(turn.prompt_role(), turn.prompt_sent_at(), prompt);
+        submitted.list_files(&turn.attachments);
         submitted.begin(RowRole::Assistant);
         if !turn.internal_message && !self.mono && self.visible && !cx.reduce_motion() {
             self.burst = burst_kind(prompt, settings)
@@ -3240,19 +3240,25 @@ impl TranscriptView {
                 message_ix -= 1;
             }
         }
-        if !self.mono
-            && ((current_turn..current_end).any(|at| {
-                tool_call(&self.source[..current_end], at)
+        let agent_in_turn = !self.mono && {
+            let cwd = self.file_link_base.as_deref();
+            (current_turn..current_end).any(|at| {
+                self.tool_cache
+                    .get(&self.source, at, cwd)
                     .is_some_and(|call| call.panel_kind() == Some(PanelKind::Agent))
-            }) || self.rows.iter().any(|row| {
-                self.messages
-                    .get(row.message)
-                    .is_some_and(|message| message.turn == current_turn)
-                    && matches!(
-                        &row.body,
-                        Body::Tool { call, .. } if call.panel_kind() == Some(PanelKind::Agent)
-                    )
-            }))
+            })
+        };
+        if !self.mono
+            && (agent_in_turn
+                || self.rows.iter().any(|row| {
+                    self.messages
+                        .get(row.message)
+                        .is_some_and(|message| message.turn == current_turn)
+                        && matches!(
+                            &row.body,
+                            Body::Tool { call, .. } if call.panel_kind() == Some(PanelKind::Agent)
+                        )
+                }))
         {
             // Pinned runs sit below the fold's work rather than at their
             // original source offset. Rebuild the whole turn so a suffix
@@ -3282,6 +3288,8 @@ impl TranscriptView {
         } else {
             self.messages[message_ix].start
         };
+        // Tools before the turn only stay while a row shows them.
+        self.tool_cache.keep_from(current_turn.min(source_start));
         let display_start = if message_ix == 0 {
             0
         } else {
@@ -3323,7 +3331,14 @@ impl TranscriptView {
         let activity = if self.mono {
             phases::Phases::default()
         } else {
-            phases::collect(&self.source, source_start, self.streaming)
+            let (source, cache, cwd) = (
+                &self.source,
+                &mut self.tool_cache,
+                self.file_link_base.as_deref(),
+            );
+            phases::collect(source, source_start, self.streaming, |at| {
+                cache.get(source, at, cwd)
+            })
         };
         let mut at = source_start;
         let mut turn = 0;
@@ -3495,8 +3510,11 @@ impl TranscriptView {
                 && phase.is_some_and(|group| group.start == at)
             {
                 let group = phase.unwrap();
-                let (title, icon) = if group.calls.is_empty() {
-                    (if active { "Thinking…" } else { "Thought" }.into(), "minus")
+                let (title, kind) = if group.calls.is_empty() {
+                    (
+                        if active { "Thinking…" } else { "Thought" }.into(),
+                        crate::activity::Kind::Think,
+                    )
                 } else {
                     crate::activity::summary(&group.calls, active)
                 };
@@ -3505,7 +3523,7 @@ impl TranscriptView {
                     Body::Phase {
                         title,
                         group: group.start,
-                        icon,
+                        kind,
                         active,
                     },
                     message,
@@ -3599,12 +3617,14 @@ impl TranscriptView {
                 }
                 // WorkFoldLine puts earlier commentary and work behind its receipt.
             } else if role == RowRole::Tool
-                && let Some(tool) = decode_tool(&text)
+                && let Some(tool) =
+                    self.tool_cache
+                        .get(&self.source, at, self.file_link_base.as_deref())
             {
                 self.rows.push(UiRow::new(
                     (0, 0),
                     Body::Tool {
-                        call: Arc::new(tool),
+                        call: tool,
                         group: phase.filter(|_| grouped).map(|group| group.start),
                         tail: phase.is_none_or(|group| group.last == at),
                         live: active,
@@ -5020,7 +5040,7 @@ impl TranscriptView {
             Body::Phase {
                 title,
                 group,
-                icon: glyph,
+                kind,
                 active,
             } => {
                 let open = self
@@ -5042,7 +5062,7 @@ impl TranscriptView {
                 // A running phase keeps its spinner unless pointed at.
                 phase_tile.update(cx, |tile, cx| {
                     tile.set(
-                        crate::phase_tile::Mark::Work(glyph),
+                        crate::phase_tile::Mark::Work(kind),
                         spinning,
                         open && !active,
                         rotation,
@@ -5129,9 +5149,7 @@ impl TranscriptView {
                                 crate::ui::live::spinner(crate::pulse::Rate::Half),
                             )
                         } else {
-                            let glyph =
-                                crate::activity::summary(std::slice::from_ref(&*call), false).1;
-                            let (face, mark, _) = crate::tab_tile::activity_face(glyph);
+                            let (face, mark, _) = crate::tab_tile::activity_face(call.kind());
                             crate::tab_tile::mark_tile(&tile, face, mark)
                         };
                         d.flex().items_start().gap(px(8.)).child(

@@ -1,9 +1,9 @@
 //! Compact semantic tool captions with clickable file targets.
-use super::{TranscriptView, tasks};
+use super::{Presented, TranscriptView, tasks};
 use crate::theme::*;
 use crate::ui::icon;
 use gpui::{AnyElement, Context, Div, Role, div, prelude::*, px, rgb};
-use monocode_core::tool::{CommandStep, ToolAction, ToolCall, ToolState};
+use monocode_core::tool::{CommandStep, ToolAction, ToolCall, ToolPresentation, ToolState};
 
 /// A step's file path as a button: it lights up on hover and opens the file
 /// without toggling the step it sits in.
@@ -43,6 +43,52 @@ fn command_label(command: &str) -> String {
         }
         _ => program.to_owned(),
     }
+}
+
+/// A chained command's chips, one per distinct step that says something, and
+/// its steps in order, each with the target a click opens.
+type Chip<'a> = (&'a ToolAction, String, Option<String>);
+type Step = (Option<&'static str>, String, Option<String>);
+fn command_parts<'a>(
+    shown: &'a ToolPresentation,
+    link: &dyn Fn(&str, Option<u64>) -> String,
+) -> (Vec<Chip<'a>>, Vec<Step>) {
+    let mut seen = std::collections::HashSet::new();
+    let chips = shown
+        .steps
+        .iter()
+        .filter(|step| !is_noise(step))
+        .filter_map(|step| {
+            let (label, path) = match step.action {
+                ToolAction::Read | ToolAction::List => (
+                    step.target
+                        .rsplit(['/', '\\'])
+                        .find(|part| !part.is_empty())
+                        .unwrap_or(&step.target)
+                        .to_owned(),
+                    step.file_path
+                        .as_deref()
+                        .map(|path| link(path, step.start_line)),
+                ),
+                ToolAction::Find => (step.target.clone(), None),
+                _ => (command_label(&step.command), None),
+            };
+            seen.insert((&step.action, label.clone()))
+                .then_some((&step.action, label, path))
+        })
+        .collect();
+    let steps = shown
+        .steps
+        .iter()
+        .map(|step| {
+            let path = step
+                .file_path
+                .as_deref()
+                .map(|path| link(path, step.start_line));
+            (step.op, step.command.clone(), path)
+        })
+        .collect();
+    (chips, steps)
 }
 
 /// A shared fixed box keeps overflow counts aligned with the pattern pills.
@@ -93,12 +139,65 @@ impl TranscriptView {
         self.tool_outside_turn = Some(id.to_owned());
     }
 
+    /// A compaction or handoff reads as a status line, not as a tool step.
+    fn milestone_line(&self, tool: &Presented, start: usize, identity: &str) -> AnyElement {
+        let running = self.running_live(tool, start);
+        let failed = tool.state == ToolState::Failed;
+        let label = tool.summary().0.to_string();
+        div()
+            .id(gpui::SharedString::from(format!("tool:{identity}")))
+            .debug_selector(move || format!("tool-{start}"))
+            .role(Role::Group)
+            .aria_label(label.clone())
+            .flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .py_1()
+            .line_height(px(20.))
+            .text_color(if failed {
+                rgb(crate::ui::DANGER).into()
+            } else {
+                content(0.55)
+            })
+            .child(if running {
+                div()
+                    .size(px(14.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(crate::ui::live::spinner(crate::pulse::Rate::Half))
+                    .into_any_element()
+            } else {
+                let glyph = match tool.state {
+                    ToolState::Completed => "check",
+                    ToolState::Failed => "close",
+                    _ => "minus",
+                };
+                icon(glyph, 14.)
+                    .text_color(if failed {
+                        rgb(crate::ui::DANGER).into()
+                    } else {
+                        content(0.45)
+                    })
+                    .into_any_element()
+            })
+            .child(div().min_w_0().truncate().child(if running {
+                crate::ui::live::shimmer(label, self.started_at)
+            } else {
+                div().child(label).into_any_element()
+            }))
+            .into_any_element()
+    }
+
     /// `scope` and `width` place a step inside an agent panel. `tiled`: the
     /// row leads with its own tile, so the line drops the inline logo a
     /// Monocode tool would otherwise carry.
     pub(super) fn tool(
         &mut self,
-        tool: &ToolCall,
+        tool: &Presented,
         start: usize,
         scope: Option<&str>,
         width: Option<gpui::Pixels>,
@@ -110,57 +209,9 @@ impl TranscriptView {
         }
         let identity = scope.map_or_else(|| start.to_string(), |scope| format!("{start}:{scope}"));
         if tool.is_milestone() {
-            let running = self.running_live(tool, start);
-            let failed = tool.state == ToolState::Failed;
-            let label = tool.summary().0.to_string();
-            return div()
-                .id(gpui::SharedString::from(format!("tool:{identity}")))
-                .debug_selector(move || format!("tool-{start}"))
-                .role(Role::Group)
-                .aria_label(label.clone())
-                .flex()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .gap_2()
-                .py_1()
-                .line_height(px(20.))
-                .text_color(if failed {
-                    rgb(crate::ui::DANGER).into()
-                } else {
-                    content(0.55)
-                })
-                .child(if running {
-                    div()
-                        .size(px(14.))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(crate::ui::live::spinner(crate::pulse::Rate::Half))
-                        .into_any_element()
-                } else {
-                    let glyph = match tool.state {
-                        ToolState::Completed => "check",
-                        ToolState::Failed => "close",
-                        _ => "minus",
-                    };
-                    icon(glyph, 14.)
-                        .text_color(if failed {
-                            rgb(crate::ui::DANGER).into()
-                        } else {
-                            content(0.45)
-                        })
-                        .into_any_element()
-                })
-                .child(div().min_w_0().truncate().child(if running {
-                    crate::ui::live::shimmer(label, self.started_at)
-                } else {
-                    div().child(label).into_any_element()
-                }))
-                .into_any_element();
+            return self.milestone_line(tool, start, &identity);
         }
-        let shown = tool.presentation_in(self.file_link_base.as_deref());
+        let shown = &tool.presentation;
         let visual = tool.visual_step().is_some();
         let failed = matches!(tool.state, ToolState::Failed | ToolState::Cancelled);
         let is_search = matches!(shown.action, ToolAction::Find | ToolAction::Search)
@@ -204,54 +255,11 @@ impl TranscriptView {
         let error_open = self.tool_details.is_open(start, &tool.id);
         let has_error = failed && !tool.output.trim().is_empty();
         let has_detail = has_error || chain;
-        let chips = if chain {
-            let mut seen = std::collections::HashSet::new();
-            let chips: Vec<_> = shown
-                .steps
-                .iter()
-                .filter(|step| !is_noise(step))
-                .filter_map(|step| {
-                    let (label, path) = match step.action {
-                        ToolAction::Read | ToolAction::List => (
-                            step.target
-                                .rsplit(['/', '\\'])
-                                .find(|part| !part.is_empty())
-                                .unwrap_or(&step.target)
-                                .to_owned(),
-                            step.file_path
-                                .as_deref()
-                                .map(|path| link(path, step.start_line)),
-                        ),
-                        ToolAction::Find => (step.target.clone(), None),
-                        _ => (command_label(&step.command), None),
-                    };
-                    seen.insert((&step.action, label.clone())).then_some((
-                        &step.action,
-                        label,
-                        path,
-                    ))
-                })
-                .collect();
-            chips
+        let (chips, steps) = if chain {
+            command_parts(shown, &link)
         } else {
-            Vec::new()
+            Default::default()
         };
-        let steps = if chain {
-            shown
-                .steps
-                .iter()
-                .map(|step| {
-                    let path = step
-                        .file_path
-                        .as_deref()
-                        .map(|path| link(path, step.start_line));
-                    (step.op, step.command.clone(), path)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let error_detail = tool.output.to_string();
         let summary = div()
             .id(gpui::SharedString::from(format!("tool:{identity}")))
             .debug_selector(move || format!("tool-{start}"))
@@ -348,7 +356,7 @@ impl TranscriptView {
                         })
                         .when_some(target_path, file_link)
                         .when(!is_search && !chain, |d| {
-                            d.child(div().min_w_0().truncate().child(shown.target))
+                            d.child(div().min_w_0().truncate().child(shown.target.clone()))
                         })
                         .when(chain, |d| {
                             let hidden = chips.len().saturating_sub(3);
@@ -533,7 +541,7 @@ impl TranscriptView {
                         .text_size(px(12.))
                         .line_height(px(20.))
                         .text_color(rgb(crate::ui::DANGER))
-                        .child(error_detail),
+                        .child(tool.output.to_string()),
                 )
             })
             .into_any_element()
@@ -1044,5 +1052,152 @@ mod tests {
             view.rebuild(1, cx);
             assert_eq!(header(view), None, "collapsed work hides the header too");
         });
+    }
+
+    #[gpui::test]
+    fn a_patch_reads_only_the_tool_rows_it_changed(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let view = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| TranscriptView::new())
+            })
+            .unwrap()
+        });
+        let row = |role: &str, text: String| Row {
+            role: role.into(),
+            text,
+            first: true,
+            sent_at: None,
+        };
+        let tool = |id: &str, output: &str| {
+            let mut call = ToolCall::new(id, "Bash");
+            call.input = r#"{"command":"ls"}"#.into();
+            call.output = output.into();
+            call.state = ToolState::Running;
+            serde_json::to_string(&call).unwrap()
+        };
+        view.update(cx, |view, _, cx| {
+            view.streaming(true, cx);
+            view.patch(
+                0,
+                vec![
+                    row("user", "List".into()),
+                    row("tool", tool("a", "")),
+                    row("tool", tool("b", "")),
+                    row("assistant", "Looking".into()),
+                ],
+                cx,
+            );
+            let read = view.tool_cache.decoded;
+            assert!(read >= 2, "both tools were read");
+
+            view.patch(3, vec![row("assistant", "Looking at it".into())], cx);
+            assert_eq!(view.tool_cache.decoded, read, "prose does not read a tool");
+
+            view.patch(2, vec![row("tool", tool("b", "Cargo.toml\n"))], cx);
+            assert_eq!(view.tool_cache.decoded, read + 1, "only the changed tool");
+            let source = view.source.clone();
+            let shown = view.tool_cache.get(&source, 2, None).unwrap();
+            assert_eq!(shown.output.as_str(), "Cargo.toml\n");
+            assert_eq!(view.tool_cache.decoded, read + 1);
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_tool_row_follows_the_folder_its_targets_are_shortened_by(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let view = cx.new(|_| TranscriptView::new());
+        let mut read = ToolCall::new("read", "Read");
+        read.input = r#"{"file_path":"/repo/src/lib.rs"}"#.into();
+        read.state = ToolState::Completed;
+        let shown = |view: &TranscriptView| {
+            view.rows
+                .iter()
+                .find_map(|row| match &row.body {
+                    Body::Tool { call, .. } => Some(call.presentation.clone()),
+                    _ => None,
+                })
+                .expect("a tool row")
+        };
+        view.update(cx, |view, cx| {
+            view.file_link_base = Some("/repo".into());
+            view.patch(
+                0,
+                vec![
+                    Row {
+                        role: RowRole::User,
+                        text: "Inspect".into(),
+                        first: true,
+                        sent_at: None,
+                    },
+                    Row {
+                        role: RowRole::Tool,
+                        text: serde_json::to_string(&read).unwrap(),
+                        first: true,
+                        sent_at: None,
+                    },
+                ],
+                cx,
+            );
+            view.work_folds.insert(1, true);
+            view.phases.insert(1, true);
+            view.rebuild(0, cx);
+            assert_eq!(shown(view), read.presentation_in(Some("/repo")));
+            view.set_file_link_base("/elsewhere".into(), cx);
+            assert_eq!(shown(view), read.presentation_in(Some("/elsewhere")));
+            assert_ne!(shown(view), read.presentation_in(Some("/repo")));
+        });
+    }
+
+    #[gpui::test]
+    fn drawing_a_tool_row_again_does_not_read_its_call_again(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| TranscriptView::new())
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |view, _, cx| {
+                let row = |role: &str, text: String| Row {
+                    role: role.into(),
+                    text,
+                    first: true,
+                    sent_at: None,
+                };
+                let mut read = ToolCall::new("read", "Read");
+                read.input = r#"{"file_path":"/repo/src/lib.rs"}"#.into();
+                read.output = "pub fn main() {}\n".repeat(2_000).into();
+                read.state = ToolState::Completed;
+                view.patch(
+                    0,
+                    vec![
+                        row("user", "Inspect".into()),
+                        row("tool", serde_json::to_string(&read).unwrap()),
+                        row("tool", serde_json::to_string(&read).unwrap()),
+                        row("assistant", "Done".into()),
+                    ],
+                    cx,
+                );
+                view.work_folds.insert(1, true);
+                view.phases.insert(1, true);
+                view.rebuild(0, cx);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("tool-1").is_some(), "the tool is drawn");
+        let presented = crate::transcript::presented::PRESENTED.with(|count| count.get());
+        for _ in 0..5 {
+            window.update(visual, |_, _, cx| cx.notify()).unwrap();
+            visual.run_until_parked();
+            assert!(visual.debug_bounds("tool-1").is_some());
+        }
+        assert_eq!(
+            crate::transcript::presented::PRESENTED.with(|count| count.get()),
+            presented
+        );
     }
 }

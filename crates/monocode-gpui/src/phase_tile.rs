@@ -12,7 +12,7 @@ use gpui::{Context, Render, SharedString, Transformation, Window, percentage, pr
 #[derive(Clone, PartialEq)]
 pub(crate) enum Mark {
     /// A kind of work, coloured as [`tab_tile::activity_face`] has it.
-    Work(&'static str),
+    Work(crate::activity::Kind),
     /// The provider that did the work, on its brand colour.
     Provider(SharedString),
 }
@@ -37,7 +37,7 @@ pub(crate) struct PhaseTile {
 impl PhaseTile {
     pub(crate) fn new() -> Self {
         Self {
-            mark: Mark::Work("terminal"),
+            mark: Mark::Work(crate::activity::Kind::Run),
             spinning: false,
             open: false,
             rotation: 0.,
@@ -121,7 +121,7 @@ impl Render for PhaseTile {
             )
         } else {
             match &self.mark {
-                Mark::Work(glyph) => tab_tile::activity_face(glyph),
+                Mark::Work(kind) => tab_tile::activity_face(*kind),
                 Mark::Provider(provider) => (
                     tab_tile::Face::provider(provider),
                     provider_glyph(provider, 12.),

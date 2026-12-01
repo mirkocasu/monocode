@@ -1,8 +1,10 @@
 //! Native task snapshots and delegated runs, driven only by structured metadata.
 use super::{
-    TranscriptView,
+    Presented, TranscriptView,
     live_phase::{LiveScroll, live_phase},
 };
+use crate::activity::Kind;
+use crate::markdown::MarkdownRow;
 use crate::theme::*;
 use crate::ui::icon;
 use crate::{markdown, markdown_model, motion::DisclosureMotion, reveal::Disclosure};
@@ -11,25 +13,26 @@ use gpui::{
     px, rgb,
 };
 use monocode_core::tool::{
-    ToolAction, ToolCall, ToolState,
+    ToolState,
     tasks::{AgentRun, AgentStep, Panel, PanelKind, TaskList, TaskStatus},
 };
 use std::{
     collections::{HashMap, HashSet},
     hash::{Hash, Hasher},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 pub(super) fn render(
     view: &mut TranscriptView,
-    call: &ToolCall,
+    call: &Presented,
     start: usize,
     width: Option<Pixels>,
     cx: &mut Context<TranscriptView>,
 ) -> Option<AnyElement> {
     Some(match call.panel()? {
-        Panel::Tasks(list) => task_list(&list, start),
-        Panel::Agent(run) => agent(view, call, &run, start, width, cx),
+        Panel::Tasks(list) => task_list(list, start),
+        Panel::Agent(run) => agent(view, call, run, start, width, cx),
     })
 }
 fn task_list(list: &TaskList, start: usize) -> AnyElement {
@@ -176,9 +179,29 @@ pub(super) struct AgentPanels {
     returned_at: Option<Instant>,
     /// Settled tool steps' phase kinds, by step: classifying one runs its
     /// presentation, and agent rows group their steps on every frame.
-    kinds: HashMap<u64, (usize, usize)>,
+    kinds: HashMap<u64, (usize, Kind)>,
     /// Prose steps' one-line summaries, by step key and text.
     summaries: HashMap<String, (usize, u64, String)>,
+    /// A tool step read as a call, by the run's call and the step's id.
+    step_tools: HashMap<String, StepTool>,
+    /// How many steps of a closed run were last marked as seen, and the run's
+    /// source row, by run key.
+    observed: HashMap<String, (usize, usize)>,
+    /// Parsed report and note text, by identity.
+    texts: HashMap<String, ParsedText>,
+    #[cfg(test)]
+    regrouped: usize,
+}
+struct StepTool {
+    step: AgentStep,
+    tool: Arc<Presented>,
+    source: usize,
+}
+struct ParsedText {
+    hash: u64,
+    base: Option<String>,
+    rows: Arc<[MarkdownRow]>,
+    source: usize,
 }
 struct StepGroup {
     seen: HashSet<String>,
@@ -227,6 +250,15 @@ impl AgentPanels {
         self.arrivals.retain(|_, arrival| arrival.source < len);
         self.kinds.retain(|_, (source, _)| *source < len);
         self.summaries.retain(|_, (source, _, _)| *source < len);
+        self.step_tools.retain(|_, step| step.source < len);
+        self.texts.retain(|_, text| text.source < len);
+        self.observed.retain(|_, (source, _)| *source < len);
+    }
+    /// Drops what is derived from the rows' text, which a suspended history
+    /// no longer holds; the reader's choices stay.
+    pub(super) fn release_derived(&mut self) {
+        self.step_tools = HashMap::new();
+        self.texts = HashMap::new();
     }
     fn summary(&mut self, key: &str, source: usize, text: &str) -> String {
         let hash = {
@@ -269,9 +301,10 @@ impl AgentPanels {
                 source,
             });
         for step in steps {
-            if !group.seen.insert(step.id.clone()) {
+            if group.seen.contains(&step.id) {
                 continue;
             }
+            group.seen.insert(step.id.clone());
             if !mounted || !animate || returning {
                 continue;
             }
@@ -314,6 +347,35 @@ impl AgentPanels {
 }
 
 impl TranscriptView {
+    /// A tool step of `parent`'s run as a call, read again only when the step
+    /// or the folder its targets are shortened by changed.
+    pub(super) fn step_tool(
+        &mut self,
+        parent: &Presented,
+        step: &AgentStep,
+        source: usize,
+    ) -> Arc<Presented> {
+        let key = format!("{}:{}", parent.id, step.id);
+        let cwd = self.file_link_base.as_deref();
+        if let Some(known) = self.agent_panels.step_tools.get(&key)
+            && known.step == *step
+            && known.tool.shown_against(cwd)
+        {
+            return known.tool.clone();
+        }
+        let mut call = step.to_tool_call();
+        call.id = key.clone();
+        let tool = Arc::new(Presented::new(call, cwd));
+        self.agent_panels.step_tools.insert(
+            key,
+            StepTool {
+                step: step.clone(),
+                tool: tool.clone(),
+                source,
+            },
+        );
+        tool
+    }
     pub(super) fn toggle_agent_part(
         &mut self,
         key: String,
@@ -394,7 +456,7 @@ fn disclosure(
 
 fn agent(
     view: &mut TranscriptView,
-    call: &ToolCall,
+    call: &Presented,
     run: &AgentRun,
     start: usize,
     available_width: Option<Pixels>,
@@ -417,13 +479,27 @@ fn agent(
     let has_detail = !run.steps.is_empty() || report.is_some() || omitted;
     let key = format!("agent:{start}:{}", call.id);
     let open = view.agent_panels.part_open(&key, failed);
-    if !open {
-        // Work arriving behind the row is history when it opens again.
+    // Work arriving behind a closed row is history when it opens again.
+    if !open
+        && view
+            .agent_panels
+            .observed
+            .get(&key)
+            .map(|&(_, steps)| steps)
+            != Some(run.steps.len())
+    {
+        #[cfg(test)]
+        {
+            view.agent_panels.regrouped += 1;
+        }
         for phase in agent_phases(run, &mut view.agent_panels.kinds, start) {
             let phase_key = format!("agent-phase:{start}:{}:{}", call.id, phase.id);
             view.agent_panels
                 .observe_steps(&phase_key, &phase.steps, start, false);
         }
+        view.agent_panels
+            .observed
+            .insert(key.clone(), (start, run.steps.len()));
     }
     let rotation = view.agent_panels.progress(&key, open).2;
     let toggle_key = key.clone();
@@ -567,6 +643,7 @@ fn agent(
                     report,
                     &format!("{}:report", call.id),
                     markdown::Tone::Normal,
+                    start,
                     cx,
                 )
             };
@@ -590,18 +667,18 @@ struct AgentPhase<'a> {
     id: &'a str,
     headline: Option<&'a AgentStep>,
     steps: Vec<&'a AgentStep>,
-    kind: &'static str,
-    counts: [usize; 5],
+    kind: Kind,
+    counts: [usize; 6],
 }
-/// The phase kind a tool step counts toward, as an index into the kinds
-/// `agent_phases` names. A finished step, which no longer changes, keeps its
-/// answer in `kinds`, under the source row `source` of its agent row.
+/// The kind a tool step counts toward. A finished step, which no longer
+/// changes, keeps its answer in `kinds`, under the source row `source` of its
+/// agent row.
 fn step_kind(
-    kinds: &mut HashMap<u64, (usize, usize)>,
+    kinds: &mut HashMap<u64, (usize, Kind)>,
     source: usize,
     run: &AgentRun,
     step: &AgentStep,
-) -> usize {
+) -> Kind {
     let settled = matches!(
         step.state,
         Some(ToolState::Completed | ToolState::Failed | ToolState::Cancelled)
@@ -614,13 +691,7 @@ fn step_kind(
     if settled && let Some((_, kind)) = kinds.get(&key) {
         return *kind;
     }
-    let kind = match step.to_tool_call().summary().0 {
-        action if action.is_edit() => 0,
-        ToolAction::Run => 1,
-        ToolAction::Agent => 2,
-        action if action.is_research() => 3,
-        _ => 4,
-    };
+    let kind = Kind::of_action(&step.to_tool_call().summary().0);
     if settled {
         kinds.insert(key, (source, kind));
     }
@@ -628,7 +699,7 @@ fn step_kind(
 }
 fn agent_phases<'a>(
     run: &'a AgentRun,
-    kinds: &mut HashMap<u64, (usize, usize)>,
+    kinds: &mut HashMap<u64, (usize, Kind)>,
     source: usize,
 ) -> Vec<AgentPhase<'a>> {
     let mut phases: Vec<AgentPhase<'_>> = Vec::new();
@@ -639,42 +710,29 @@ fn agent_phases<'a>(
         let prose = step.kind != "tool" && step.kind != "reasoning";
         let narrating = phases
             .last()
-            .is_some_and(|phase| matches!(phase.kind, "think" | "note"));
+            .is_some_and(|phase| matches!(phase.kind, Kind::Think | Kind::Note));
         if phases.is_empty() || (prose && !narrating) {
             phases.push(AgentPhase {
                 id: &step.id,
                 headline: None,
                 steps: Vec::new(),
-                kind: if prose { "note" } else { "think" },
-                counts: [0; 5],
+                kind: if prose { Kind::Note } else { Kind::Think },
+                counts: [0; 6],
             });
         }
         let current = phases.last_mut().unwrap();
         if prose && current.headline.is_none() {
             current.headline = Some(step);
-            current.kind = "note";
+            current.kind = Kind::Note;
             continue;
         }
         current.steps.push(step);
         if step.kind == "tool" {
-            current.counts[step_kind(kinds, source, run, step)] += 1;
-            let dominant = (0..5)
-                .max_by_key(|&kind| (current.counts[kind], 5 - kind))
-                .unwrap();
-            current.kind = ["edit", "run", "agent", "research", "other"][dominant];
+            current.counts[step_kind(kinds, source, run, step) as usize] += 1;
+            current.kind = Kind::dominant(|kind| current.counts[kind as usize]).unwrap();
         }
     }
     phases
-}
-fn phase_icon(kind: &str) -> &'static str {
-    match kind {
-        "edit" => "pencil-line",
-        "run" => "terminal",
-        "agent" => "bot",
-        "research" => "search",
-        "other" => "wrench",
-        _ => "minus",
-    }
 }
 pub(crate) fn prose_summary(text: &str) -> String {
     markdown::summary(&markdown_model::parse_full(text))
@@ -682,7 +740,7 @@ pub(crate) fn prose_summary(text: &str) -> String {
 
 fn agent_trail(
     view: &mut TranscriptView,
-    parent: &ToolCall,
+    parent: &Presented,
     run: &AgentRun,
     start: usize,
     active: bool,
@@ -709,7 +767,7 @@ fn agent_trail(
             .steps
             .iter()
             .filter(|step| step.kind == "tool")
-            .map(|step| step.to_tool_call())
+            .map(|step| view.step_tool(parent, step, start))
             .collect();
         let failed_agents = calls
             .iter()
@@ -737,9 +795,9 @@ fn agent_trail(
                     }
                 })
         };
-        let glyph = phase_icon(phase.kind);
+        let glyph = phase.kind.step_glyph();
         if phase.headline.is_none() && phase.steps.len() == 1 {
-            let inset = if phase.kind == "think" { 0. } else { 20. };
+            let inset = if phase.kind == Kind::Think { 0. } else { 20. };
             let row = agent_step(
                 view,
                 parent,
@@ -754,7 +812,7 @@ fn agent_trail(
                     .flex()
                     .items_start()
                     .gap_1p5()
-                    .when(phase.kind != "think", |d| {
+                    .when(phase.kind != Kind::Think, |d| {
                         d.child(icon(glyph, 14.).mt(px(7.)).text_color(content(0.45)))
                     })
                     .child(div().flex_1().min_w_0().child(row)),
@@ -795,7 +853,7 @@ fn agent_trail(
                             .relative()
                             .size(px(14.))
                             .flex_shrink_0()
-                            .when(phase.kind != "think", |d| {
+                            .when(phase.kind != Kind::Think, |d| {
                                 d.child(
                                     icon(glyph, 14.).group_hover("agent-phase", |s| s.opacity(0.)),
                                 )
@@ -838,6 +896,7 @@ fn agent_trail(
                     &headline.text,
                     &format!("{}:{}:headline", parent.id, phase.id),
                     markdown::Tone::Normal,
+                    start,
                     cx,
                 );
                 steps = steps.child(
@@ -920,7 +979,7 @@ fn agent_trail(
 
 fn agent_step(
     view: &mut TranscriptView,
-    parent: &ToolCall,
+    parent: &Presented,
     step: &AgentStep,
     start: usize,
     bare: bool,
@@ -929,8 +988,7 @@ fn agent_step(
 ) -> AnyElement {
     let identity = format!("{}:{}", parent.id, step.id);
     if step.kind == "tool" {
-        let mut call = step.to_tool_call();
-        call.id = identity.clone();
+        let call = view.step_tool(parent, step, start);
         return view.tool(&call, start, Some(&identity), Some(width), false, cx);
     }
     let reasoning = step.kind == "reasoning";
@@ -990,6 +1048,7 @@ fn agent_step(
                 } else {
                     markdown::Tone::Normal
                 },
+                start,
                 cx,
             ),
         ));
@@ -1002,24 +1061,50 @@ fn markdown_text(
     text: &str,
     identity: &str,
     tone: markdown::Tone,
+    start: usize,
     cx: &mut Context<TranscriptView>,
 ) -> AnyElement {
-    let tree = markdown_model::parse_full(text);
-    let mut body = div().w_full().min_w_0().flex().flex_col();
-    for (index, mut row) in tree
-        .blocks
-        .iter()
-        .flat_map(|block| markdown::rows(&block.block))
-        .enumerate()
-    {
-        if let Some(base) = &view.file_link_base {
-            markdown::resolve_file_links(&mut row, base);
+    let hash = {
+        let mut hasher = std::hash::DefaultHasher::new();
+        text.hash(&mut hasher);
+        hasher.finish()
+    };
+    let rows = match view.agent_panels.texts.get(identity) {
+        Some(parsed) if parsed.hash == hash && parsed.base == view.file_link_base => {
+            parsed.rows.clone()
         }
+        _ => {
+            let tree = markdown_model::parse_full(text);
+            let rows: Arc<[MarkdownRow]> = tree
+                .blocks
+                .iter()
+                .flat_map(|block| markdown::rows(&block.block))
+                .map(|mut row| {
+                    if let Some(base) = &view.file_link_base {
+                        markdown::resolve_file_links(&mut row, base);
+                    }
+                    row
+                })
+                .collect();
+            view.agent_panels.texts.insert(
+                identity.to_owned(),
+                ParsedText {
+                    hash,
+                    base: view.file_link_base.clone(),
+                    rows: rows.clone(),
+                    source: start,
+                },
+            );
+            rows
+        }
+    };
+    let mut body = div().w_full().min_w_0().flex().flex_col();
+    for (index, row) in rows.iter().enumerate() {
         let rendered = if let markdown::Part::Code { fence, lines } = &row.part {
             view.code(fence.clone(), lines.clone(), fence.key as usize, None, cx)
         } else {
             markdown::body(
-                &row,
+                row,
                 format!("agent-md:{identity}:{index}").into(),
                 tone,
                 None,
@@ -1074,6 +1159,7 @@ impl gpui::Render for AgentBrief {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+    use monocode_core::tool::ToolCall;
     use monocode_core::transcript::Row;
 
     fn agent_view(cx: &mut TestAppContext) -> gpui::WindowHandle<TranscriptView> {
@@ -1159,6 +1245,128 @@ mod tests {
                 assert!(view.agent_panels.summaries.is_empty());
                 assert!(view.agent_panels.parts.is_empty());
                 assert!(view.agent_panels.groups.is_empty());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_suspended_history_lets_go_of_its_presented_calls(cx: &mut TestAppContext) {
+        let window = agent_view(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, cx| {
+                assert!(!view.tool_cache.is_empty());
+                assert!(!view.agent_panels.step_tools.is_empty());
+                view.visible(false, cx);
+                assert!(view.suspend_history(cx));
+                assert!(view.tool_cache.is_empty());
+                assert!(view.agent_panels.step_tools.is_empty());
+                assert!(view.agent_panels.texts.is_empty());
+                assert!(
+                    !view.agent_panels.parts.is_empty(),
+                    "the reader's choices stay"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_closed_run_is_not_grouped_again_until_it_gains_a_step(cx: &mut TestAppContext) {
+        let window = agent_view(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, cx| {
+                view.toggle_agent_part("agent:1:agent".into(), false, 1, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let grouped = window
+            .update(visual, |view, _, cx| {
+                cx.notify();
+                view.agent_panels.regrouped
+            })
+            .unwrap();
+        assert!(grouped >= 1);
+        for _ in 0..3 {
+            window.update(visual, |_, _, cx| cx.notify()).unwrap();
+            visual.run_until_parked();
+        }
+        window
+            .update(visual, |view, _, _| {
+                assert_eq!(view.agent_panels.regrouped, grouped);
+                assert!(
+                    view.agent_panels
+                        .observed
+                        .values()
+                        .all(|&(_, steps)| steps == 2)
+                );
+            })
+            .unwrap();
+
+        window
+            .update(visual, |view, _, cx| {
+                let step = |id: &str, kind: &str, text: &str| AgentStep {
+                    id: id.into(),
+                    kind: kind.into(),
+                    text: text.into(),
+                    state: (kind == "tool").then_some(ToolState::Completed),
+                    ..AgentStep::default()
+                };
+                let run = AgentRun {
+                    name: Some("Scout".into()),
+                    steps: vec![
+                        step("note", "text", "Looking at the **build** scripts"),
+                        step("read", "tool", "Read src/main.rs"),
+                        step("more", "tool", "Read src/lib.rs"),
+                    ],
+                    ..AgentRun::default()
+                };
+                let mut call = ToolCall::new("agent", "Agent");
+                call.state = ToolState::Completed;
+                call.panel = Some(Panel::Agent(run));
+                view.patch(
+                    1,
+                    vec![Row {
+                        role: "tool".into(),
+                        text: serde_json::to_string(&call).unwrap(),
+                        first: true,
+                        sent_at: None,
+                    }],
+                    cx,
+                );
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, _| {
+                assert_eq!(view.agent_panels.regrouped, grouped + 1);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn an_open_run_keeps_its_step_calls_and_parsed_text_between_frames(cx: &mut TestAppContext) {
+        let window = agent_view(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        let (tool, rows) = window
+            .update(visual, |view, _, _| {
+                assert_eq!(view.agent_panels.step_tools.len(), 1);
+                let tool = view.agent_panels.step_tools.values().next().unwrap();
+                (tool.tool.clone(), view.agent_panels.texts.len())
+            })
+            .unwrap();
+        for _ in 0..3 {
+            window.update(visual, |_, _, cx| cx.notify()).unwrap();
+            visual.run_until_parked();
+        }
+        window
+            .update(visual, |view, _, _| {
+                let again = view.agent_panels.step_tools.values().next().unwrap();
+                assert!(Arc::ptr_eq(&tool, &again.tool));
+                assert_eq!(view.agent_panels.texts.len(), rows);
             })
             .unwrap();
     }

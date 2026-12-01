@@ -181,6 +181,43 @@ pub fn tool_calls(rows: &[Row]) -> impl Iterator<Item = (usize, ToolCall)> + '_ 
     (0..rows.len()).filter_map(|at| Some((at, tool_call(rows, at)?)))
 }
 
+/// checkpointEdits.ts's sessionEditPaths: files named by successful edit tools.
+pub fn edited_paths(rows: &[Row]) -> Vec<String> {
+    let mut paths = Vec::new();
+    for (_, tool) in tool_calls(rows) {
+        if tool.state != crate::tool::ToolState::Completed {
+            continue;
+        }
+        let shown = tool.presentation();
+        if shown.action.is_edit() {
+            let input = serde_json::from_str::<serde_json::Value>(&tool.input).unwrap_or_default();
+            let many = input["paths"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|path| path.as_str());
+            let desktop = tool.display.as_ref().unwrap_or(&input["__desktop"]);
+            let desktop_paths = desktop["paths"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|path| path.as_str());
+            for path in shown
+                .file_path
+                .as_deref()
+                .into_iter()
+                .chain(many)
+                .chain(desktop_paths)
+            {
+                if !path.is_empty() && !paths.iter().any(|p| p == path) {
+                    paths.push(path.to_owned());
+                }
+            }
+        }
+    }
+    paths
+}
+
 /// A tool message's text, already joined.
 pub fn decode_tool(text: &str) -> Option<ToolCall> {
     serde_json::from_str(text).ok()
@@ -200,6 +237,30 @@ impl Transcript {
             first: true,
             sent_at: Some(crate::time::now_ms()),
         });
+        ix
+    }
+
+    /// Start a prompt message with its text. Without a `sent_at` it is sent now.
+    pub fn begin_prompt(&mut self, role: Role, sent_at: Option<u64>, prompt: &str) -> usize {
+        let ix = self.begin(role);
+        if sent_at.is_some() {
+            self.rows[ix].sent_at = sent_at;
+        }
+        self.append(prompt);
+        ix
+    }
+
+    /// Start an interjection message: its note as one JSON document.
+    pub fn begin_interjection(&mut self, note: &Interjection) -> usize {
+        let ix = self.begin(Role::Interjection);
+        self.append(&serde_json::to_string(note).expect("a note has only string keys"));
+        ix
+    }
+
+    /// Start a visual message: its document as JSON, chunked like text.
+    pub fn begin_visual(&mut self, document: &crate::visual::VisualDocument) -> usize {
+        let ix = self.begin(Role::Visual);
+        self.append(&serde_json::to_string(document).expect("a document has only strings"));
         ix
     }
 
@@ -271,6 +332,8 @@ pub fn snapshot_remainder<'a>(already: &str, snapshot: &'a str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tool::ToolState;
+    use serde_json::json;
     #[test]
     fn giant_unicode_message_and_newline_flood_are_bounded() {
         let mut transcript = Transcript::default();
@@ -333,6 +396,109 @@ mod tests {
         assert_eq!(tool_call(&t.rows, at), Some(call.clone()));
         assert_eq!(tool_call(&t.rows, whole), Some(call));
     }
+    #[test]
+    fn a_prompt_keeps_its_send_time_or_is_sent_now() {
+        let mut t = Transcript::default();
+        let timed = t.begin_prompt(Role::User, Some(7), &"x".repeat(ROW_BYTES + 1));
+        let now = t.begin_prompt(Role::MonoSystem, None, "hello");
+        assert_eq!(t.rows[timed].sent_at, Some(7));
+        assert!(t.rows[now].sent_at.is_some_and(|at| at > 7));
+        assert_eq!(message_text(&t.rows, timed).len(), ROW_BYTES + 1);
+        assert_eq!(t.rows[now].role, Role::MonoSystem);
+    }
+
+    #[test]
+    fn successful_edits_keep_real_paths_across_the_whole_session() {
+        let row = |name: &str, state, input: serde_json::Value| {
+            let mut tool = ToolCall::new("tool", name);
+            tool.state = state;
+            tool.input = input.to_string();
+            Row {
+                role: Role::Tool,
+                text: serde_json::to_string(&tool).unwrap(),
+                first: true,
+                sent_at: None,
+            }
+        };
+        let rows = vec![
+            row(
+                "Edit",
+                ToolState::Completed,
+                json!({"file_path":"/repo/a.rs", "cwd":"/repo"}),
+            ),
+            row(
+                "Read",
+                ToolState::Completed,
+                json!({"file_path":"/repo/read.rs"}),
+            ),
+            row(
+                "Write",
+                ToolState::Failed,
+                json!({"file_path":"/repo/failed.rs"}),
+            ),
+            row(
+                "Edit",
+                ToolState::Running,
+                json!({"file_path":"/repo/running.rs"}),
+            ),
+            Row {
+                role: Role::User,
+                text: "A plain question".into(),
+                first: true,
+                sent_at: None,
+            },
+            row(
+                "fileChange",
+                ToolState::Completed,
+                json!({"path":"/repo/a.rs", "paths":["/repo/a.rs", "relative.rs"]}),
+            ),
+        ];
+        assert_eq!(edited_paths(&rows), ["/repo/a.rs", "relative.rs"]);
+    }
+
+    #[test]
+    fn claude_notebook_edits_count_as_edited_files() {
+        let mut tool = ToolCall::new("tool", "NotebookEdit");
+        tool.state = ToolState::Completed;
+        tool.input =
+            json!({"notebook_path":"/repo/analysis.ipynb", "new_source":"x = 1"}).to_string();
+        let rows = [Row {
+            role: Role::Tool,
+            text: serde_json::to_string(&tool).unwrap(),
+            first: true,
+            sent_at: None,
+        }];
+        assert_eq!(edited_paths(&rows), ["/repo/analysis.ipynb"]);
+    }
+
+    #[test]
+    fn interjections_and_visuals_are_whole_documents_in_chunked_rows() {
+        let mut t = Transcript::default();
+        let note = Interjection {
+            text: "word ".repeat(1_000),
+            custom_type: "advisor".into(),
+            severity: None,
+        };
+        let at = t.begin_interjection(&note);
+        assert!(t.rows.len() > 1, "a long note spans rows");
+        assert!(t.rows[at].first && t.rows[at].role == Role::Interjection);
+        assert_eq!(
+            serde_json::from_str::<Interjection>(&message_text(&t.rows, at)).unwrap(),
+            note
+        );
+        let document = crate::visual::VisualDocument {
+            id: "totals".into(),
+            title: "Totals".into(),
+            source: "line ".repeat(1_000),
+        };
+        let visual = t.begin_visual(&document);
+        assert_eq!(t.rows[visual].role, Role::Visual);
+        assert_eq!(
+            message_text(&t.rows, visual),
+            serde_json::to_string(&document).unwrap()
+        );
+    }
+
     #[test]
     fn roles_keep_their_saved_spelling() {
         for role in [

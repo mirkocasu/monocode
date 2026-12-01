@@ -14,21 +14,17 @@ const MAX_HINTS: usize = 256;
 /// command's `cd` or a read file, and the agent's and user's own words.
 pub(crate) fn path_hints(rows: &[Row]) -> Vec<PathBuf> {
     let mut hints = Vec::new();
-    let mut end = rows.len();
     for at in (0..rows.len()).rev() {
         if !rows[at].first {
             continue;
         }
-        let message = &rows[at..end];
-        end = at;
-        let text: String = message.iter().map(|row| row.text.as_str()).collect();
         let text = match rows[at].role {
             // The arguments, not the output: a listing names many unrelated folders.
-            RowRole::Tool => match decode_tool(&text) {
-                Some(tool) => tool.input,
+            RowRole::Tool => match tool_call(rows, at) {
+                Some(tool) => tool.input.into(),
                 None => continue,
             },
-            RowRole::Assistant | RowRole::User => text,
+            RowRole::Assistant | RowRole::User => message_text(rows, at),
             _ => continue,
         };
         hints.extend(files::mentioned_paths(&text).into_iter().rev());

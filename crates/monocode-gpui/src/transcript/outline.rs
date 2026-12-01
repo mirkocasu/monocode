@@ -4,7 +4,7 @@ use super::TranscriptView;
 use crate::popover::{Align, Anchor, Side, popover};
 use crate::theme::*;
 use crate::ui::AnchorSlot;
-use gpui::{Context, ListOffset, Role, Task, Window, div, prelude::*, px};
+use gpui::{Context, ListOffset, Role, SharedString, Task, Window, div, prelude::*, px};
 use monocode_core::transcript::Role as RowRole;
 use std::{
     collections::HashMap,
@@ -63,11 +63,22 @@ pub(super) struct Outline {
     opening: Option<Task<()>>,
     anchors: HashMap<usize, AnchorSlot>,
     tweens: HashMap<usize, Tween>,
+    /// Each prompt's label, until a patch reaches it.
+    labels: HashMap<usize, SharedString>,
 }
 impl Outline {
+    fn label(&mut self, source: &[monocode_core::transcript::Row], prompt: usize) -> SharedString {
+        self.labels
+            .entry(prompt)
+            .or_insert_with(|| {
+                prompt_label(&monocode_core::transcript::message_text(source, prompt)).into()
+            })
+            .clone()
+    }
     /// Patches only replace or extend the source from `start`.
     pub(super) fn patched(&mut self, source: &[monocode_core::transcript::Row], start: usize) {
         self.prompts.retain(|&ix| ix < start);
+        self.labels.retain(|&ix, _| ix < start);
         let from = self.prompts.last().map_or(0, |&ix| ix + 1).max(start);
         self.prompts.extend(
             (from..source.len()).filter(|&ix| source[ix].first && source[ix].role == RowRole::User),
@@ -272,7 +283,7 @@ impl TranscriptView {
                     .id(("prompt-bar", prompt))
                     .when(lit, |d| d.debug_selector(|| "prompt-bar-lit".into()))
                     .role(Role::Button)
-                    .aria_label(prompt_label(&self.message_text(prompt)))
+                    .aria_label(self.outline.label(&self.source, prompt))
                     .relative()
                     .flex()
                     .w_full()
@@ -352,13 +363,7 @@ impl TranscriptView {
         )
     }
     fn message_text(&self, start: usize) -> String {
-        let end = (start + 1..self.source.len())
-            .find(|&ix| self.source[ix].first)
-            .unwrap_or(self.source.len());
-        self.source[start..end]
-            .iter()
-            .map(|r| r.text.as_str())
-            .collect()
+        monocode_core::transcript::message_text(&self.source, start).into_owned()
     }
     /// The prompt and the head of its reply, shown while a bar is hovered.
     fn preview(&self, prompt: usize) -> Preview {
@@ -509,6 +514,27 @@ mod tests {
             first,
             sent_at: None,
         }
+    }
+
+    #[test]
+    fn a_prompt_label_is_built_once_until_a_patch_reaches_it() {
+        let mut outline = Outline::default();
+        let mut source = vec![
+            row("user", "fix   the", true),
+            row("user", " bug\nmore", false),
+            row("assistant", "ok", true),
+            row("user", "second", true),
+        ];
+        outline.patched(&source, 0);
+        assert_eq!(outline.label(&source, 0), "fix the bug");
+        assert_eq!(outline.label(&source, 3), "second");
+
+        source[0].text = "changed".into();
+        source[3].text = "later".into();
+        assert_eq!(outline.label(&source, 0), "fix the bug", "kept");
+        outline.patched(&source, 3);
+        assert_eq!(outline.label(&source, 0), "fix the bug", "before the patch");
+        assert_eq!(outline.label(&source, 3), "later");
     }
 
     #[test]

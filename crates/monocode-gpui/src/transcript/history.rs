@@ -374,6 +374,7 @@ impl TranscriptView {
         self.phases.retain(|&start, _| start < len);
         self.agent_panels.retain_sources(len);
         self.tool_details.retain_sources(len);
+        self.tool_cache.retain_sources(len);
         self.work_item_cards.retain_sources(len);
         self.phase_layouts.clear();
         self.phase_scrolls.clear();
@@ -455,6 +456,8 @@ impl TranscriptView {
         self.visual_entrances = HashMap::new();
         self.messages = Vec::new();
         self.rows = Vec::new();
+        self.tool_cache = Default::default();
+        self.agent_panels.release_derived();
         self.reveals = HashMap::new();
         self.markdown_cache = Default::default();
         self.measurements = Default::default();

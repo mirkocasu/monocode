@@ -8,17 +8,21 @@
 //! (the live header still says `waiting`); there are no Mono habits, operator
 //! prompts or background-task labels; and assignment wrappers stay in user
 //! text, as the desktop shows them.
-use crate::transcript::{self as desk, attachments, dates, phases};
+use crate::activity::Kind;
+use crate::transcript::{self as desk, Presented, attachments, dates, phases};
 use monocode_core::{
     agent::TurnInfo,
     tool::{
-        ToolAction, ToolCall, ToolState,
+        ToolCall, ToolState,
         tasks::{Panel, PanelKind, TaskStatus},
     },
     transcript::{Interjection, Role as RowRole, Row, decode_tool, message_end},
 };
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 const MAX_STEPS: usize = 40;
 const MAX_MESSAGES: usize = 200;
@@ -408,26 +412,19 @@ fn tool_label(call: &ToolCall, cwd: &str) -> String {
 }
 
 /// toolCategory, by the action `activity::summary` sorts calls by.
-fn work_kind(call: &ToolCall) -> &'static str {
-    match call.summary().0 {
-        action if action.is_research() => "research",
-        action if action.is_edit() => "edit",
-        ToolAction::Run => "run",
-        ToolAction::Agent => "agent",
-        _ => "other",
-    }
+fn work_kind(call: &ToolCall) -> Kind {
+    Kind::of_action(&call.summary().0)
 }
 
 /// dominantCountedWorkKind: ties go to the kind that changed the most.
-fn dominant_kind(calls: &[ToolCall]) -> &'static str {
-    let mut best = ("think", 0);
-    for kind in ["edit", "run", "agent", "research", "other"] {
-        let count = calls.iter().filter(|call| work_kind(call) == kind).count();
-        if count > best.1 {
-            best = (kind, count);
-        }
-    }
-    best.0
+fn dominant_kind(calls: &[Arc<Presented>]) -> Kind {
+    Kind::dominant(|kind| {
+        calls
+            .iter()
+            .filter(|call| Kind::of_action(&call.summary().0) == kind)
+            .count()
+    })
+    .unwrap_or(Kind::Think)
 }
 
 /// One phase as the desktop groups it (`phases::collect`), titled as its
@@ -470,7 +467,7 @@ fn phase(
     if steps.len() == 1 {
         let title = steps[0]["label"].clone();
         *budget = budget.saturating_sub(1);
-        return json!({"id": id, "kind": kind, "title": title, "steps": []});
+        return json!({"id": id, "kind": kind.name(), "title": title, "steps": []});
     }
     let title = if group.calls.is_empty() {
         if active { "Thinking…" } else { "Thought" }.to_owned()
@@ -480,14 +477,14 @@ fn phase(
     let keep = steps.len().min(*budget);
     *budget -= keep;
     steps.drain(..steps.len() - keep);
-    json!({"id": id, "kind": kind, "title": title, "steps": steps})
+    json!({"id": id, "kind": kind.name(), "title": title, "steps": steps})
 }
 
 /// A standalone call: a delegated run pinned outside the work.
 fn lone_phase(source: &Source, at: usize, call: &ToolCall) -> Value {
     json!({
         "id": format!("p{at}"),
-        "kind": work_kind(call),
+        "kind": work_kind(call).name(),
         "title": tool_label(call, source.cwd),
         "steps": [],
     })
@@ -549,7 +546,9 @@ fn agent_turn(source: &Source, turn: &Turn, live: bool) -> Value {
     let header_at = items.len();
 
     let tail = run.end == rows.len();
-    let activity = phases::collect(&rows[..run.end], run.key, live && tail);
+    let activity = phases::collect(&rows[..run.end], run.key, live && tail, |at| {
+        desk::presented::read(rows, at)
+    });
     let answer = (run.key..run.end)
         .rev()
         .find(|&i| rows[i].role == RowRole::Assistant && rows[i].first);

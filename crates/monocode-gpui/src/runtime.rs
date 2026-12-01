@@ -1,6 +1,8 @@
 use monocode_core::agent::{Control, Landing, Settings, TurnRequest};
 use monocode_core::remote::sessions::RemoteSessions;
-use monocode_core::transcript::{Role as RowRole, set_tool_call, tool_call, tool_calls};
+use monocode_core::transcript::{
+    Role as RowRole, edited_paths, message_text, set_tool_call, tool_call,
+};
 use monocode_core::{
     provider::{self, Event, Kind, Request},
     store::{Session, Store},
@@ -172,21 +174,8 @@ fn run_turn_using(
         persisted.plan = false;
         persisted.operator = false;
         persisted.orchestrator = false;
-        let start = transcript.begin(if launch.internal_message {
-            RowRole::MonoSystem
-        } else {
-            RowRole::User
-        });
-        if let Some(at) = launch.turn_model.as_ref().and_then(|info| info.started_at) {
-            transcript.rows[start].sent_at = Some(at);
-        }
-        if launch.mono.is_some()
-            && let Some(at) = launch.mono_sent_at
-        {
-            transcript.rows[start].sent_at = Some(at);
-        }
+        let start = transcript.begin_prompt(launch.prompt_role(), launch.prompt_sent_at(), &prompt);
         let started_at = transcript.rows[start].sent_at;
-        transcript.append(&prompt);
         transcript.attach_files(&launch.attachments);
         // Show the working receipt while connecting, before the first token.
         transcript.begin(RowRole::Assistant);
@@ -303,8 +292,7 @@ fn run_turn_using(
             } else {
                 monocode_core::tool::ToolState::Completed
             };
-            transcript.rows[transfer_row].text =
-                serde_json::to_string(&transfer).map_err(|e| e.to_string())?;
+            set_tool_call(&mut transcript.rows, transfer_row, &transfer);
             pending.changed(transfer_row);
             settings.handoff = Some(prepared.clone());
             prepared_handoff = Some(prepared.clone());
@@ -402,17 +390,7 @@ fn run_turn_using(
         } else if let Some(handoff) = &settings.handoff {
             monocode_core::response::wrap_handoff_prompt(&handoff.from, &handoff.brief, &prompt)
         } else if provider_id.is_none() && turn_start > 0 {
-            let mut history = String::new();
-            for row in transcript.rows[..turn_start]
-                .iter()
-                .rev()
-                .filter(|r| matches!(r.role, RowRole::User | RowRole::Assistant))
-            {
-                if history.len() + row.text.len() > 32_000 {
-                    break;
-                }
-                history = format!("{}: {}\n\n{history}", row.role, row.text);
-            }
+            let history = conversation_history(&transcript.rows[..turn_start]);
             format!(
                 "Continue this conversation, using the prior messages as context.\n\n{history}\nCurrent user message:\n{prompt}"
             )
@@ -573,11 +551,12 @@ fn run_turn_using(
                             }
                         }
                         Event::FollowUp(message) => {
-                            let at = transcript.begin(RowRole::User);
-                            transcript.rows[at].sent_at =
-                                message.sent_at.or(transcript.rows[at].sent_at);
+                            let at = transcript.begin_prompt(
+                                RowRole::User,
+                                message.sent_at,
+                                &message.text,
+                            );
                             start = start.min(at);
-                            transcript.append(&message.text);
                             transcript.attach_files(&message.attachments);
                             // Paint the working receipt with the accepted steer,
                             // even when the provider has no new output yet.
@@ -735,9 +714,7 @@ fn run_turn_using(
                                 custom_type,
                                 severity,
                             };
-                            let at = transcript.begin(RowRole::Interjection);
-                            transcript
-                                .append(&serde_json::to_string(&note).map_err(|e| e.to_string())?);
+                            let at = transcript.begin_interjection(&note);
                             start = start.min(at);
                             pending.changed(at);
                             boundary = true;
@@ -781,10 +758,7 @@ fn run_turn_using(
                     }
                 }
                 for publication in &publications {
-                    let document =
-                        serde_json::to_string(&publication.document).map_err(|e| e.to_string())?;
-                    let at = transcript.begin(RowRole::Visual);
-                    transcript.append(&document);
+                    let at = transcript.begin_visual(&publication.document);
                     start = start.min(at);
                     pending.changed(at);
                     boundary = true;
@@ -1003,41 +977,25 @@ fn run_turn_using(
     });
 }
 
-/// checkpointEdits.ts's sessionEditPaths: files named by successful edit tools.
-pub(crate) fn edited_paths(rows: &[Row]) -> Vec<String> {
-    let mut paths = Vec::new();
-    for (_, tool) in tool_calls(rows) {
-        if tool.state != monocode_core::tool::ToolState::Completed {
+/// What a provider that lost its own thread is told of the earlier messages:
+/// the newest that fit whole, oldest first, each under its role.
+fn conversation_history(rows: &[Row]) -> String {
+    const LIMIT: usize = 32_000;
+    let mut messages = Vec::new();
+    let mut size = 0;
+    for at in (0..rows.len()).rev() {
+        if !rows[at].first || !matches!(rows[at].role, RowRole::User | RowRole::Assistant) {
             continue;
         }
-        let shown = tool.presentation();
-        if shown.action.is_edit() {
-            let input = serde_json::from_str::<serde_json::Value>(&tool.input).unwrap_or_default();
-            let many = input["paths"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|path| path.as_str());
-            let desktop = tool.display.as_ref().unwrap_or(&input["__desktop"]);
-            let desktop_paths = desktop["paths"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|path| path.as_str());
-            for path in shown
-                .file_path
-                .as_deref()
-                .into_iter()
-                .chain(many)
-                .chain(desktop_paths)
-            {
-                if !path.is_empty() && !paths.iter().any(|p| p == path) {
-                    paths.push(path.to_owned());
-                }
-            }
+        let message = format!("{}: {}\n\n", rows[at].role, message_text(rows, at));
+        if size + message.len() > LIMIT {
+            break;
         }
+        size += message.len();
+        messages.push(message);
     }
-    paths
+    messages.reverse();
+    messages.concat()
 }
 
 fn shlex_quote(text: &str) -> String {
@@ -1051,72 +1009,48 @@ fn shlex_quote(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod edited_paths_tests {
+mod history_tests {
     use super::*;
-    use monocode_core::tool::{ToolCall, ToolState};
-    use serde_json::json;
+    use monocode_core::transcript::Transcript;
 
-    #[test]
-    fn successful_edits_keep_real_paths_across_the_whole_session() {
-        let row = |name: &str, state, input: serde_json::Value| {
-            let mut tool = ToolCall::new("tool", name);
-            tool.state = state;
-            tool.input = input.to_string();
-            Row {
-                role: RowRole::Tool,
-                text: serde_json::to_string(&tool).unwrap(),
-                first: true,
-                sent_at: None,
-            }
-        };
-        let rows = vec![
-            row(
-                "Edit",
-                ToolState::Completed,
-                json!({"file_path":"/repo/a.rs", "cwd":"/repo"}),
-            ),
-            row(
-                "Read",
-                ToolState::Completed,
-                json!({"file_path":"/repo/read.rs"}),
-            ),
-            row(
-                "Write",
-                ToolState::Failed,
-                json!({"file_path":"/repo/failed.rs"}),
-            ),
-            row(
-                "Edit",
-                ToolState::Running,
-                json!({"file_path":"/repo/running.rs"}),
-            ),
-            Row {
-                role: RowRole::User,
-                text: "A plain question".into(),
-                first: true,
-                sent_at: None,
-            },
-            row(
-                "fileChange",
-                ToolState::Completed,
-                json!({"path":"/repo/a.rs", "paths":["/repo/a.rs", "relative.rs"]}),
-            ),
-        ];
-        assert_eq!(edited_paths(&rows), ["/repo/a.rs", "relative.rs"]);
+    fn message(transcript: &mut Transcript, role: RowRole, text: &str) {
+        transcript.begin(role);
+        transcript.append(text);
     }
 
     #[test]
-    fn claude_notebook_edits_count_as_edited_files() {
-        let mut tool = ToolCall::new("tool", "NotebookEdit");
-        tool.state = ToolState::Completed;
-        tool.input =
-            json!({"notebook_path":"/repo/analysis.ipynb", "new_source":"x = 1"}).to_string();
-        let rows = [Row {
-            role: RowRole::Tool,
-            text: serde_json::to_string(&tool).unwrap(),
-            first: true,
-            sent_at: None,
-        }];
-        assert_eq!(edited_paths(&rows), ["/repo/analysis.ipynb"]);
+    fn a_long_answer_is_one_message_in_the_history() {
+        let mut transcript = Transcript::default();
+        message(&mut transcript, RowRole::User, "Explain it");
+        let answer: String = (0..40)
+            .map(|line| format!("line {line} {}\n", "x".repeat(150)))
+            .collect();
+        assert!(answer.len() > 5_000);
+        message(&mut transcript, RowRole::Assistant, &answer);
+        assert!(transcript.rows.len() > 4, "the answer spans several rows");
+        message(
+            &mut transcript,
+            RowRole::Reasoning,
+            "not part of the history",
+        );
+
+        let history = conversation_history(&transcript.rows);
+        assert_eq!(
+            history,
+            format!("user: Explain it\n\nassistant: {answer}\n\n")
+        );
+    }
+
+    #[test]
+    fn the_cap_drops_whole_old_messages_rather_than_cutting_one() {
+        let mut transcript = Transcript::default();
+        message(&mut transcript, RowRole::User, &"old ".repeat(5_000));
+        message(&mut transcript, RowRole::Assistant, &"mid ".repeat(5_000));
+        message(&mut transcript, RowRole::User, "newest");
+        let history = conversation_history(&transcript.rows);
+        assert!(history.starts_with("assistant: mid mid"));
+        assert!(history.ends_with("user: newest\n\n"));
+        assert!(!history.contains("old old"));
+        assert!(history.len() <= 32_000);
     }
 }

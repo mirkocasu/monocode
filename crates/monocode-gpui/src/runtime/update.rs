@@ -62,6 +62,8 @@ impl Update {
     }
 
     /// The rows from `start` on, as the worker held them when it published.
+    /// They must reach back at least to the end of the rows the view already
+    /// holds: the view's `patch` refuses a gap.
     pub(crate) fn rows(start: usize, rows: &[Row], status: impl Into<String>) -> Self {
         Self {
             start,
