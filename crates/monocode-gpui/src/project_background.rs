@@ -91,16 +91,12 @@ async fn prepare_texture(
     #[cfg(target_os = "macos")]
     let mut pixels = background_texture(source, request.key.effect);
     #[cfg(not(target_os = "macos"))]
-    let mut pixels = {
-        let pixels = monocode_core::project_appearance::software_background_texture(
-            &source,
-            request.key.effect,
-            request.key.empty,
-            request.key.preview,
-        );
-        drop(source);
-        pixels
-    };
+    let mut pixels = monocode_core::project_appearance::software_background_texture(
+        source,
+        request.key.effect,
+        request.key.empty,
+        request.key.preview,
+    );
     // Effects run at the artwork's resolution, as React's do; only the
     // finished texture is resampled.
     if let Some((width, height)) = covering_size(pixels.dimensions(), screen) {

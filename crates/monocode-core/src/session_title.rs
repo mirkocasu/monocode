@@ -84,7 +84,7 @@ pub fn supports(kind: Kind) -> bool {
 pub fn prompt(message: &str) -> String {
     format!(
         "{PROMPT}\n\nUser message:\n{}",
-        crate::response::limit(message, 8_000)
+        crate::util::text::limit(message, 8_000)
     )
 }
 pub fn sanitize(raw: &str) -> String {

@@ -35,7 +35,6 @@ pub(super) struct Discovery {
 #[derive(Clone, Debug)]
 pub(super) struct Tree {
     pub tree: git::Worktree,
-    pub locked: bool,
     pub dirty: Option<bool>,
     pub unpushed: usize,
 }
@@ -140,8 +139,7 @@ fn worktrees(cwd: &str) -> ResultTrees {
         Ok(s) => {
             if let Some(main) = s.worktrees.first() {
                 found.main = main.path.clone();
-                found.default_root =
-                    monocode_core::worktree_management::default_root(Path::new(&main.path));
+                found.default_root = git::worktrees_root(Path::new(&main.path));
             }
             found.branches = s.branches;
             found.trees = s
@@ -149,13 +147,12 @@ fn worktrees(cwd: &str) -> ResultTrees {
                 .into_iter()
                 .filter(|t| !t.main)
                 .map(|tree| {
-                    let status =
-                        monocode_core::worktree_management::status_blocking(Path::new(cwd), &tree);
+                    let (dirty, unpushed) =
+                        monocode_core::worktree_management::status_blocking(&tree);
                     Tree {
                         tree,
-                        locked: status.0,
-                        dirty: status.1,
-                        unpushed: status.2,
+                        dirty,
+                        unpushed,
                     }
                 })
                 .collect();

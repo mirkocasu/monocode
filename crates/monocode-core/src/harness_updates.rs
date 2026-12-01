@@ -122,7 +122,7 @@ pub fn run_update(update: &Update) -> Result<String, String> {
     // default account here would start a cold CLI on an account that may not
     // be in use, and that start may refresh (and rotate) its OAuth token.
     if update.harness != Kind::Claude {
-        catalog::models_blocking(update.harness)?;
+        catalog::models_for_blocking(update.harness, &Default::default())?;
     }
     Ok(version)
 }

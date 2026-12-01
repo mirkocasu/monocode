@@ -107,28 +107,35 @@ fn github_work_item(url: &url::Url, display_host: &str) -> Option<GithubWorkItem
     if display_host != "github.com" {
         return None;
     }
-    let parts: Vec<&str> = url.path().split('/').filter(|p| !p.is_empty()).collect();
-    if parts.len() < 4 {
-        return None;
-    }
-    let kind = match parts[2].to_ascii_lowercase().as_str() {
+    github_work_item_path(url.path().trim_start_matches('/'))
+}
+
+/// The one rule for a GitHub issue or pull request path, `owner/repo/pull/12`,
+/// wherever a link names one: a number without leading zeros that JavaScript
+/// can hold, ending at a word boundary, in a repository GitHub could name.
+pub(crate) fn github_work_item_path(path: &str) -> Option<GithubWorkItemLink> {
+    let mut parts = path.splitn(4, '/');
+    let (owner, name, kind, rest) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let kind = match kind.to_ascii_lowercase().as_str() {
         "pull" => "pr",
         "issues" => "issue",
         _ => return None,
     };
-    let digits = parts[3];
-    if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    let digits = &rest[..rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len())];
+    if digits.starts_with('0')
+        || rest[digits.len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        || !is_github_name(owner)
+        || !is_github_name(name)
+    {
         return None;
     }
     // Number.isSafeInteger.
     let number = digits.parse::<u64>().ok().filter(|&n| n < 1 << 53)?;
-    let owner = decode_path_part(parts[0])?;
-    let name = decode_path_part(parts[1])?;
-    let valid =
-        |part: &str| !part.is_empty() && !part.chars().any(|c| c.is_whitespace() || c == '/');
-    if !valid(&owner) || !valid(&name) {
-        return None;
-    }
     Some(GithubWorkItemLink {
         kind,
         repo: format!("{owner}/{name}"),
@@ -136,22 +143,12 @@ fn github_work_item(url: &url::Url, display_host: &str) -> Option<GithubWorkItem
     })
 }
 
-/// decodeURIComponent, which rejects malformed escapes and invalid UTF-8.
-fn decode_path_part(value: &str) -> Option<String> {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = value.get(i + 1..i + 3)?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
+/// An owner or repository name as GitHub allows it.
+pub(crate) fn is_github_name(part: &str) -> bool {
+    !part.is_empty()
+        && part
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
 fn trim_url_punctuation(value: &str) -> &str {

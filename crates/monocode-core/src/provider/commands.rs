@@ -48,13 +48,14 @@ pub fn prepare_prompt(
     text: &str,
     cwd: &str,
     attachments: &[PathBuf],
+    disabled_skills: &[String],
 ) -> Result<String, String> {
     let text = native_prompt(kind, text);
     if matches!(kind, Kind::Omp | Kind::Devin) && text.trim_start().starts_with('/') {
         crate::composer::validate_attachments(attachments)?;
         return Ok(text);
     }
-    crate::composer::prepare_prompt(&text, cwd, attachments)
+    crate::composer::prepare_prompt(&text, cwd, attachments, disabled_skills)
 }
 
 pub(super) fn parse_commands(kind: Kind, rows: &Value) -> Vec<NativeCommand> {
@@ -248,6 +249,7 @@ mod tests {
                 Kind::Omp,
                 "/omp:plan @missing-file",
                 "/missing-project",
+                &[],
                 &[]
             )
             .unwrap(),
@@ -258,6 +260,7 @@ mod tests {
                 Kind::Devin,
                 "/custom @missing-file",
                 "/missing-project",
+                &[],
                 &[]
             )
             .unwrap(),

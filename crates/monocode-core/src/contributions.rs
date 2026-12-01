@@ -75,19 +75,23 @@ static COMMIT_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^\[[^\]\n]* ([0-9a-f]{7,40})\] ").unwrap());
 static GH_PR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:^|[\s;&|(])gh\s+pr\s+(create|merge|review)\b").unwrap());
-static PR_URL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)").unwrap()
-});
 /// How `gh` names a pull request in its confirmations: `owner/repo#123`.
 static PR_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b").unwrap());
 
 /// The pull request a URL or `gh` confirmation in `text` names.
 fn pull_request(text: &str) -> Option<String> {
-    PR_URL
-        .captures(text)
-        .or_else(|| PR_NAME.captures(text))
-        .map(|c| format!("{}#{}", &c[1], &c[2]))
+    text.match_indices("github.com/")
+        .find_map(|(start, host)| {
+            crate::user_links::github_work_item_path(&text[start + host.len()..])
+                .filter(|link| link.kind == "pr")
+                .map(|link| format!("{}#{}", link.repo, link.number))
+        })
+        .or_else(|| {
+            PR_NAME
+                .captures(text)
+                .map(|c| format!("{}#{}", &c[1], &c[2]))
+        })
 }
 
 /// The contributions a finished tool call made. Only successful calls whose

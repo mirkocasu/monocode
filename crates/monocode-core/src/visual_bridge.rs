@@ -857,7 +857,7 @@ mod tests {
                 crate::provider::Kind::Devin,
             ] {
                 assert_eq!(
-                    crate::provider::prepare_prompt(kind, &prompt, cwd, &[]).unwrap(),
+                    crate::provider::prepare_prompt(kind, &prompt, cwd, &[], &[]).unwrap(),
                     prompt,
                     "The local command must not expand a same-named skill or reach a provider as a raw slash command"
                 );

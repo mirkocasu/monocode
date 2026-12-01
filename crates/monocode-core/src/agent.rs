@@ -160,6 +160,9 @@ pub struct Settings {
     pub turn_model: Option<TurnInfo>,
     #[serde(skip)]
     pub disable_claude_hooks: bool,
+    /// The user's disabled skills, never expanded into this turn's prompt.
+    #[serde(skip)]
+    pub disabled_skill_paths: Vec<String>,
     #[serde(skip)]
     pub environment: std::collections::HashMap<String, String>,
     #[serde(skip)]

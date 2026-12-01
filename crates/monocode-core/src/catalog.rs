@@ -12,8 +12,9 @@ pub use model_id::{desktop_model, native_model};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     io::{BufRead, BufReader, Read, Write},
-    sync::{mpsc, Mutex, OnceLock},
+    sync::{mpsc, Arc, Condvar, Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -114,7 +115,7 @@ fn remote_catalog_response(value: &Value, providers: Vec<Kind>) -> Result<Remote
         }
         if let Some(rows) = value["models"][kind.id()].as_array() {
             let mut seen = std::collections::HashSet::new();
-            let entries = rows
+            let mut entries = rows
                 .iter()
                 .filter_map(|row| {
                     let id = row["id"].as_str()?;
@@ -122,7 +123,7 @@ fn remote_catalog_response(value: &Value, providers: Vec<Kind>) -> Result<Remote
                         return None;
                     }
                     let mut model = model(id, row["name"].as_str().unwrap_or(id));
-                    model.default = row["isDefault"] == true || rows.first() == Some(row);
+                    model.default = row["isDefault"] == true;
                     for setting in row["settings"].as_array().into_iter().flatten() {
                         let Some(id) = setting["id"].as_str() else {
                             continue;
@@ -168,7 +169,13 @@ fn remote_catalog_response(value: &Value, providers: Vec<Kind>) -> Result<Remote
                     }
                     Some(model)
                 })
-                .collect();
+                .collect::<Vec<_>>();
+            // The host's default wins; its first model stands in when it names none.
+            if !entries.iter().any(|model| model.default) {
+                if let Some(first) = entries.first_mut() {
+                    first.default = true;
+                }
+            }
             models.insert(*kind, entries);
         }
     }
@@ -202,14 +209,79 @@ pub struct ModelControl {
     pub current: String,
     pub choices: Vec<(String, String)>,
 }
+type Account = (Kind, crate::accounts::Profile);
 #[derive(Default)]
 struct CatalogCache {
-    entries: Vec<(Kind, crate::accounts::Profile, Vec<Model>, Instant)>,
-    generation: std::collections::HashMap<(Kind, crate::accounts::Profile), u64>,
+    entries: Vec<(Kind, crate::accounts::Profile, Arc<[Model]>, Instant)>,
+    /// Every account a probe has started for, so `invalidate_all` reaches
+    /// probes still in flight.
+    generation: HashMap<Account, u64>,
+    in_flight: HashMap<Account, Arc<Probe>>,
+    /// Model names from every cached catalog, first catalog first.
+    names: HashMap<(Kind, String), String>,
 }
-fn cache() -> &'static Mutex<CatalogCache> {
+impl CatalogCache {
+    fn reindex(&mut self) {
+        self.names.clear();
+        for (kind, _, models, _) in &self.entries {
+            for model in models.iter() {
+                self.names
+                    .entry((*kind, model.id.clone()))
+                    .or_insert_with(|| model.name.clone());
+            }
+        }
+    }
+}
+/// One catalog probe that later callers for the same account wait on instead
+/// of starting their own cold CLI.
+#[derive(Default)]
+struct Probe {
+    result: Mutex<Option<Result<Arc<[Model]>, String>>>,
+    done: Condvar,
+}
+impl Probe {
+    fn finish(&self, result: Result<Arc<[Model]>, String>) {
+        let mut slot = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(result);
+            self.done.notify_all();
+        }
+    }
+    fn wait(&self) -> Result<Arc<[Model]>, String> {
+        let mut slot = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(result) = slot.as_ref() {
+                return result.clone();
+            }
+            slot = self.done.wait(slot).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+/// Ends a probe however it ends, so its waiters never hang.
+struct InFlight {
+    account: Account,
+    probe: Arc<Probe>,
+}
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut cache = lock();
+        if cache
+            .in_flight
+            .get(&self.account)
+            .is_some_and(|probe| Arc::ptr_eq(probe, &self.probe))
+        {
+            cache.in_flight.remove(&self.account);
+        }
+        drop(cache);
+        self.probe.finish(Err("Model discovery stopped".into()));
+    }
+}
+fn lock() -> std::sync::MutexGuard<'static, CatalogCache> {
     static CACHE: OnceLock<Mutex<CatalogCache>> = OnceLock::new();
-    CACHE.get_or_init(Default::default)
+    CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 /// Each Claude probe is a cold CLI start that may refresh the account's OAuth
 /// token, so its catalog is kept until a CLI update or sign-in invalidates it.
@@ -222,36 +294,29 @@ fn fresh_for(kind: Kind) -> Duration {
 }
 /// A CLI update changes every account's catalog for that provider.
 pub fn invalidate_all(kind: Kind) {
-    let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
-    // Bump fetches still in flight too, so none stores a pre-update catalog.
-    let accounts: Vec<_> = cache
-        .entries
-        .iter()
-        .map(|(k, profile, ..)| (*k, profile))
-        .chain(cache.generation.keys().map(|(k, profile)| (*k, profile)))
-        .filter(|(k, _)| *k == kind)
-        .map(|(_, profile)| profile.clone())
-        .collect();
-    for account in accounts {
-        *cache.generation.entry((kind, account)).or_default() += 1;
+    let mut cache = lock();
+    for (account, generation) in cache.generation.iter_mut() {
+        if account.0 == kind {
+            *generation += 1;
+        }
     }
+    cache.in_flight.retain(|(k, _), _| *k != kind);
     cache.entries.retain(|(k, ..)| *k != kind);
+    cache.reindex();
 }
 pub fn invalidate(kind: Kind, account: &crate::accounts::Profile) {
-    let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
-    *cache.generation.entry((kind, account.clone())).or_default() += 1;
+    let mut cache = lock();
+    let key = (kind, account.clone());
+    cache.in_flight.remove(&key);
+    *cache.generation.entry(key).or_default() += 1;
     cache
         .entries
         .retain(|(k, p, _, _)| *k != kind || p != account);
+    cache.reindex();
 }
 /// A model's catalog name from any account's cached catalog, without querying.
 pub fn cached_name(kind: Kind, id: &str) -> Option<String> {
-    let cache = cache().lock().unwrap_or_else(|e| e.into_inner());
-    cache
-        .entries
-        .iter()
-        .filter(|(k, ..)| *k == kind)
-        .find_map(|(_, _, rows, _)| rows.iter().find(|m| m.id == id).map(|m| m.name.clone()))
+    lock().names.get(&(kind, id.to_owned())).cloned()
 }
 /// A model's name for display, without querying: a cached catalog's name,
 /// then the desktop's built-in label, then the id itself.
@@ -291,35 +356,68 @@ fn desktop_model_name(id: &str) -> Option<&'static str> {
     })
 }
 /// Account-scoped catalog for immediate display while a refresh runs.
-pub fn cached_models_for(kind: Kind, account: &crate::accounts::Profile) -> Option<Vec<Model>> {
-    cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+pub fn cached_models_for(kind: Kind, account: &crate::accounts::Profile) -> Option<Arc<[Model]>> {
+    lock()
         .entries
         .iter()
         .find(|(k, profile, _, _)| *k == kind && profile == account)
         .map(|(_, _, models, _)| models.clone())
 }
-pub fn models_blocking(kind: Kind) -> Result<Vec<Model>, String> {
-    models_for_blocking(kind, &crate::accounts::Profile::default())
-}
 pub fn models_for_blocking(
     kind: Kind,
     account: &crate::accounts::Profile,
 ) -> Result<Vec<Model>, String> {
-    let cache = cache();
-    let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, _, rows, _)) = guard.entries.iter().find(|(k, profile, _, at)| {
+    cached_probe(kind, account, || probe(kind, account)).map(|models| models.to_vec())
+}
+/// A fresh cached catalog, the result of a probe already running for the
+/// account, or a new probe whose result is cached unless an invalidation
+/// arrived while it ran.
+fn cached_probe(
+    kind: Kind,
+    account: &crate::accounts::Profile,
+    probe: impl FnOnce() -> Result<Vec<Model>, String>,
+) -> Result<Arc<[Model]>, String> {
+    let key = (kind, account.clone());
+    let mut cache = lock();
+    if let Some((_, _, models, _)) = cache.entries.iter().find(|(k, profile, _, at)| {
         *k == kind && profile == account && at.elapsed() < fresh_for(kind)
     }) {
-        return Ok(rows.clone());
+        return Ok(models.clone());
     }
-    let generation = guard
-        .generation
-        .get(&(kind, account.clone()))
-        .copied()
-        .unwrap_or(0);
-    drop(guard);
+    if let Some(running) = cache.in_flight.get(&key).cloned() {
+        drop(cache);
+        return running.wait();
+    }
+    let generation = *cache.generation.entry(key.clone()).or_default();
+    let running = InFlight {
+        account: key.clone(),
+        probe: Arc::default(),
+    };
+    cache.in_flight.insert(key.clone(), running.probe.clone());
+    drop(cache);
+    let result = probe().and_then(|models| {
+        if models.is_empty() {
+            Err(format!("{} returned an empty model catalog", kind.label()))
+        } else {
+            Ok(Arc::<[Model]>::from(models))
+        }
+    });
+    if let Ok(models) = &result {
+        let mut cache = lock();
+        if cache.generation.get(&key) == Some(&generation) {
+            cache
+                .entries
+                .retain(|(k, profile, _, _)| *k != kind || profile != account);
+            cache
+                .entries
+                .push((kind, account.clone(), models.clone(), Instant::now()));
+            cache.reindex();
+        }
+    }
+    running.probe.finish(result.clone());
+    result
+}
+fn probe(kind: Kind, account: &crate::accounts::Profile) -> Result<Vec<Model>, String> {
     let value = match kind.wire() {
         Wire::None => return Err(kind.unavailable_hint()),
         _ if kind == Kind::Fx => cli_json(kind, &["models", "--json"])?,
@@ -418,24 +516,6 @@ pub fn models_for_blocking(
                 }
             }
         }
-    }
-    if models.is_empty() {
-        return Err(format!("{} returned an empty model catalog", kind.label()));
-    }
-    let mut cache = cache.lock().unwrap();
-    if cache
-        .generation
-        .get(&(kind, account.clone()))
-        .copied()
-        .unwrap_or(0)
-        == generation
-    {
-        cache
-            .entries
-            .retain(|(k, profile, _, _)| *k != kind || profile != account);
-        cache
-            .entries
-            .push((kind, account.clone(), models.clone(), Instant::now()));
     }
     Ok(models)
 }
@@ -895,10 +975,10 @@ mod tests {
             id: "catalog-cache-other".into(),
             root: None,
         };
-        cache().lock().unwrap().entries.push((
+        lock().entries.push((
             Kind::Claude,
             account.clone(),
-            vec![model("opus", "Opus test")],
+            vec![model("opus", "Opus test")].into(),
             Instant::now() - Duration::from_secs(301),
         ));
         assert_eq!(
@@ -909,6 +989,130 @@ mod tests {
         assert!(cached_models_for(Kind::Codex, &account).is_none());
         invalidate(Kind::Claude, &account);
         assert!(cached_models_for(Kind::Claude, &account).is_none());
+    }
+
+    fn test_account(id: &str) -> crate::accounts::Profile {
+        crate::accounts::Profile {
+            id: id.into(),
+            root: None,
+        }
+    }
+
+    #[test]
+    fn concurrent_callers_share_one_probe() {
+        let account = test_account("catalog-in-flight-test");
+        let (started, wait_started) = mpsc::channel();
+        let (release, wait_release) = mpsc::channel::<()>();
+        let first = {
+            let account = account.clone();
+            thread::spawn(move || {
+                cached_probe(Kind::Pi, &account, || {
+                    started.send(()).unwrap();
+                    wait_release.recv().unwrap();
+                    Ok(vec![model("pi-model", "Pi model")])
+                })
+            })
+        };
+        wait_started.recv().unwrap();
+        let key = (Kind::Pi, account.clone());
+        let probe = lock().in_flight.get(&key).cloned().unwrap();
+        let second = {
+            let account = account.clone();
+            thread::spawn(move || {
+                cached_probe(Kind::Pi, &account, || {
+                    panic!("a second probe started for the same account")
+                })
+            })
+        };
+        // The map, the running probe and `probe` hold it; the waiter is the fourth.
+        while Arc::strong_count(&probe) < 4 {
+            thread::yield_now();
+        }
+        release.send(()).unwrap();
+        let first = first.join().unwrap().unwrap();
+        let second = second.join().unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!lock().in_flight.contains_key(&key));
+        invalidate(Kind::Pi, &account);
+    }
+
+    #[test]
+    fn a_failed_or_panicking_probe_releases_its_waiters() {
+        let account = test_account("catalog-failed-probe-test");
+        let error = cached_probe(Kind::Hermes, &account, || Ok(Vec::new())).unwrap_err();
+        assert!(error.contains("empty model catalog"), "{error}");
+        let panicked = thread::spawn({
+            let account = account.clone();
+            move || cached_probe(Kind::Hermes, &account, || panic!("probe crashed"))
+        })
+        .join();
+        assert!(panicked.is_err());
+        assert!(!lock()
+            .in_flight
+            .contains_key(&(Kind::Hermes, account.clone())));
+        let models = cached_probe(Kind::Hermes, &account, || Ok(vec![model("h", "H")])).unwrap();
+        assert_eq!(models[0].id, "h");
+        invalidate(Kind::Hermes, &account);
+    }
+
+    #[test]
+    fn an_update_during_a_first_probe_is_not_cached() {
+        let account = test_account("catalog-first-probe-test");
+        let stale = cached_probe(Kind::Grok, &account, || {
+            invalidate_all(Kind::Grok);
+            Ok(vec![model("old", "Before the update")])
+        })
+        .unwrap();
+        assert_eq!(stale[0].id, "old");
+        assert!(cached_models_for(Kind::Grok, &account).is_none());
+        let fresh = cached_probe(Kind::Grok, &account, || {
+            Ok(vec![model("new", "After the update")])
+        })
+        .unwrap();
+        assert_eq!(fresh[0].id, "new");
+        invalidate(Kind::Grok, &account);
+    }
+
+    #[test]
+    fn cached_reads_share_the_catalog_and_name_models_from_an_index() {
+        let account = test_account("catalog-shared-read-test");
+        cached_probe(Kind::OpenCode, &account, || {
+            Ok(vec![model("opencode:shared-read", "Shared read")])
+        })
+        .unwrap();
+        let first = cached_models_for(Kind::OpenCode, &account).unwrap();
+        let second = cached_models_for(Kind::OpenCode, &account).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(lock()
+            .names
+            .contains_key(&(Kind::OpenCode, "opencode:shared-read".into())));
+        assert_eq!(
+            cached_name(Kind::OpenCode, "opencode:shared-read").as_deref(),
+            Some("Shared read")
+        );
+        invalidate(Kind::OpenCode, &account);
+        assert_eq!(cached_name(Kind::OpenCode, "opencode:shared-read"), None);
+    }
+
+    #[test]
+    fn the_remote_hosts_default_model_is_the_only_default() {
+        let catalog = remote_catalog_response(
+            &json!({"models":{
+                "codex":[{"id":"codex:a","name":"A"},{"id":"codex:b","name":"B"},{"id":"codex:c","name":"C","isDefault":true}],
+                "claude":[{"id":"claude:a","name":"A","hidden":true},{"id":"claude:b","name":"B"}]
+            },"errors":{}}),
+            vec![Kind::Codex, Kind::Claude],
+        )
+        .unwrap();
+        let defaults = |kind| {
+            catalog.models[&kind]
+                .iter()
+                .filter(|model| model.default)
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(defaults(Kind::Codex), ["codex:c"]);
+        assert_eq!(defaults(Kind::Claude), ["claude:b"]);
     }
 
     #[test]
@@ -972,7 +1176,7 @@ mod tests {
     }
     #[test]
     fn an_unknown_provider_has_no_catalog_and_names_models_by_id() {
-        let error = models_blocking(Kind::Unknown).unwrap_err();
+        let error = models_for_blocking(Kind::Unknown, &Default::default()).unwrap_err();
         assert!(error.contains("does not know"), "{error}");
         assert_eq!(display_name(Kind::Unknown, "some-model"), "some-model");
         assert_eq!(display_name(Kind::Claude, "claude:opus-4.6"), "Opus 4.6");

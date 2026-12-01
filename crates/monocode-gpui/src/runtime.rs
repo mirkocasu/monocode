@@ -524,21 +524,25 @@ fn run_turn_using(
             });
             checkpoint = Some((cwd.to_owned(), id));
         }
-        let mut prompt = provider::prepare_prompt(kind, &prompt, cwd, &settings.attachments)?;
+        let mut prompt = provider::prepare_prompt(
+            kind,
+            &prompt,
+            cwd,
+            &settings.attachments,
+            &settings.disabled_skill_paths,
+        )?;
         if !raw_native_command && prompt.contains("@note:") {
             let notes = locked(&store)?.notes()?;
             for note in notes {
                 let token = format!("@note:{}", note.id);
-                if prompt
-                    .lines()
-                    .filter(|line| !line.trim_start().starts_with('>'))
-                    .flat_map(str::split_whitespace)
+                if monocode_core::composer::live_text(&prompt)
+                    .split_whitespace()
                     .any(|word| word.trim_end_matches([',', '.', ';']) == token)
                 {
                     prompt = format!(
                         "Referenced note: {}\n<note>\n{}\n</note>\n\n{prompt}",
                         note.title,
-                        monocode_core::response::limit(&note.body, 64_000)
+                        monocode_core::util::text::limit(&note.body, 64_000)
                     );
                 }
             }

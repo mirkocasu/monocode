@@ -56,7 +56,10 @@ impl WorkItems {
         make_room(&mut self.items, &key, now);
         self.items.insert(key, (item, now));
     }
-    fn remember_details(&mut self, key: Key, details: Details, now: Instant) {
+    /// The card shows the body only as a plain-text summary, so the summary
+    /// replaces the body once here instead of on every render.
+    fn remember_details(&mut self, key: Key, mut details: Details, now: Instant) {
+        details.body = plain_text_summary(&details.body);
         make_room(&mut self.details, &key, now);
         self.details.insert(key, (details, now));
     }
@@ -407,7 +410,7 @@ impl TranscriptView {
             .map_or(Load::Loading, |(load, _)| *load);
         let pr = work.kind == "pr";
         let (status_icon, status_label, status_ink) = status(pr, item.as_ref());
-        let summary = plain_text_summary(details.as_ref().map_or("", |d| d.body.as_str()));
+        let summary = details.as_ref().map(|d| d.body.clone()).unwrap_or_default();
         let updated = item
             .as_ref()
             .map(|item| crate::inbox::relative_time(&item.updated_at))
@@ -978,6 +981,26 @@ mod tests {
         // the old state stays readable until the answer arrives.
         assert!(cards.should_load(&key, Some(&known), start + FRESH));
         assert!(known.item(&key).is_some());
+    }
+
+    #[test]
+    fn details_keep_the_summary_the_card_shows() {
+        let mut known = WorkItems::default();
+        let key = key(&work(3));
+        let body = "## Summary\n\nFixes [the bug](https://x.y) in `foo`.";
+        known.remember_details(
+            key.clone(),
+            Details {
+                body: body.into(),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        assert_eq!(known.details(&key).unwrap().body, plain_text_summary(body));
+        assert_eq!(
+            known.details(&key).unwrap().body,
+            "Summary Fixes the bug in foo ."
+        );
     }
 
     #[test]

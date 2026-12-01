@@ -39,12 +39,11 @@ impl Message {
             .prepared_prompt
             .as_deref()
             .and_then(|prepared| prepared.strip_suffix(self.text.as_str()))
-            .filter(|prefix| prefix.starts_with("MCP context:"))
+            .filter(|prefix| prefix.starts_with(crate::composer::MCP_CONTEXT))
             .map(str::to_owned);
         let tokens = |text: &str| {
-            text.lines()
-                .filter(|line| !line.trim_start().starts_with('>'))
-                .flat_map(str::split_whitespace)
+            crate::composer::live_text(text)
+                .split_whitespace()
                 .map(|word| word.trim_matches(|c: char| "()[]{}.!?;,".contains(c)))
                 .filter(|word| word.starts_with("@mcp/"))
                 .map(str::to_owned)
@@ -171,9 +170,10 @@ mod tests {
     use crate::{store::Store, transcript::Transcript};
     #[test]
     fn prepared_context_is_durable_without_changing_the_visible_message() {
+        let servers = ["\"docs\" (codex)".to_owned()];
         let mut message = Message {
             text: "Use @mcp/docs".into(),
-            prepared_prompt: Some("MCP context: Use docs.\n\nUse @mcp/docs".into()),
+            prepared_prompt: Some(crate::composer::with_mcp_context(&servers, "Use @mcp/docs")),
             ..Default::default()
         };
         let restored: Message =
@@ -185,8 +185,11 @@ mod tests {
             "Ask @mcp/docs instead".into(),
         );
         assert_eq!(
-            message.prepared_prompt.as_deref(),
-            Some("MCP context: Use docs.\n\nAsk @mcp/docs instead")
+            message.prepared_prompt,
+            Some(crate::composer::with_mcp_context(
+                &servers,
+                "Ask @mcp/docs instead"
+            ))
         );
         message.replace_text("Ask without a server".into(), "Ask without a server".into());
         assert!(message.prepared_prompt.is_none());

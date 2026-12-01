@@ -6,8 +6,7 @@ use crate::{
     theme::*,
 };
 use gpui::{Context, EventEmitter, FontWeight, Render, Role, Window, div, img, prelude::*, px};
-use monocode_core::store::Store;
-const MARKER: &str = "monocode.installedUpdate";
+use monocode_core::{app_update::INSTALLED_UPDATE_KEY as MARKER, store::Store};
 
 /// Show the marker once, after the expected version is actually running. The
 /// settings abstraction has no delete operation, so an empty value is cleared.

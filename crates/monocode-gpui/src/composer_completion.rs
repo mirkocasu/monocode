@@ -323,15 +323,12 @@ impl Completion {
             .and_then(|store| crate::runtime::locked(store).ok())
             .and_then(|store| store.apply_notes_to_turn(&text).ok())
             .unwrap_or(text);
+        let live = composer::live_text(&text);
         let servers = self
             .selected_mcp
             .iter()
             .filter(|(token, _)| {
-                text.match_indices(token.as_str()).any(|(start, _)| {
-                    let line_start = text[..start].rfind('\n').map_or(0, |index| index + 1);
-                    if text[line_start..start].trim_start().starts_with('>') {
-                        return false;
-                    }
+                live.match_indices(token.as_str()).any(|(start, _)| {
                     let end = start + token.len();
                     let before = text[..start]
                         .chars()
@@ -355,11 +352,7 @@ impl Completion {
         if servers.is_empty() {
             text
         } else {
-            format!(
-                "MCP context: Use the configured server{} {} when relevant to this request.\n\n{text}",
-                if servers.len() == 1 { "" } else { "s" },
-                servers.join(", ")
-            )
+            composer::with_mcp_context(&servers, &text)
         }
     }
     /// The bare file name when no other project file shares it.

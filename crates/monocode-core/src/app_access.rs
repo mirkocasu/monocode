@@ -121,23 +121,58 @@ pub fn model_description(kind: Kind, model: &Model) -> Value {
     json!({"id":model.id,"name":model.name,"settings":model_controls(kind,model).iter().map(|c| json!({"id":c.id,"label":c.name,"defaultValue":c.current,"options":c.choices.iter().map(|(value,label)|json!({"value":value,"label":label})).collect::<Vec<_>>()})).collect::<Vec<_>>()})
 }
 
+/// Cold catalog probes start a whole CLI each, so a few run at a time.
+const PARALLEL_PROBES: usize = 3;
+
 /// Discovery runs on workers, independently of which provider views are open.
 pub fn models_catalog(profiles: Vec<(Kind, crate::accounts::Profile)>) -> Result<Value, String> {
-    let jobs:Vec<_>=profiles.into_iter().map(|(kind,profile)|std::thread::spawn(move|| {
-        let available=crate::provider::resolve(kind).is_some();
-        let result=if available {crate::catalog::models_for_blocking(kind,&profile)}else{Ok(Vec::new())};
-        let (models,error)=match result {Ok(models)=>(models,None),Err(error)=>(Vec::new(),Some(error))};
-        json!({"id":kind.id(),"available":available,"models":models.iter().map(|m|model_description(kind,m)).collect::<Vec<_>>(),"error":error})
-    })).collect();
-    let harnesses = jobs
+    let describe = |(kind, profile): &(Kind, crate::accounts::Profile)| {
+        let available = crate::provider::resolve(*kind).is_some();
+        let result = if available {
+            crate::catalog::models_for_blocking(*kind, profile)
+        } else {
+            Ok(Vec::new())
+        };
+        let (models, error) = match result {
+            Ok(models) => (models, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        json!({"id":kind.id(),"available":available,"models":models.iter().map(|m|model_description(*kind,m)).collect::<Vec<_>>(),"error":error})
+    };
+    let harnesses = in_parallel(&profiles, PARALLEL_PROBES, describe)
         .into_iter()
-        .map(|j| j.join().map_err(|_| "Model discovery failed".to_owned()))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Option<Vec<_>>>()
+        .ok_or("Model discovery failed")?;
     let modes: Vec<_> = AccessMode::ALL
         .into_iter()
         .map(|mode| json!({"id":mode.id(),"label":mode.label(),"description":mode.description()}))
         .collect();
     Ok(json!({"harnesses":harnesses,"runtimeModes":modes}))
+}
+
+/// `work` over `items` on at most `workers` threads, in order. A job that
+/// panicked is None.
+fn in_parallel<T: Sync, R: Send>(
+    items: &[T],
+    workers: usize,
+    work: impl Fn(&T) -> R + Sync,
+) -> Vec<Option<R>> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results = std::sync::Mutex::new((0..items.len()).map(|_| None).collect::<Vec<_>>());
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(items.len()) {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(item) = items.get(index) else {
+                    break;
+                };
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(item))).ok();
+                results.lock().unwrap_or_else(|e| e.into_inner())[index] = result;
+            });
+        }
+    });
+    results.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Account choice is supplied by the caller; transports and credentials are never

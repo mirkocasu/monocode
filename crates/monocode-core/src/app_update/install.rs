@@ -142,7 +142,7 @@ fn extract_app(package: &Path, directory: &Path) -> Result<(), String> {
         let mut entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path().map_err(|e| e.to_string())?.into_owned();
         let mut components = path.components();
-        if components.next() != Some(Component::Normal("Monocode Native.app".as_ref()))
+        if components.next() != Some(Component::Normal(super::BUNDLE.as_ref()))
             || components.any(|c| !matches!(c, Component::Normal(_)))
         {
             return Err("The update archive contains an invalid app path".into());
@@ -182,17 +182,10 @@ fn install_mac(update: &Update, package: &Path, target: &Path) -> Result<Install
         Err(e) => return Err(e.to_string()),
     };
     extract_app(package, stage.path())?;
-    let prepared = stage.path().join("Monocode Native.app");
+    let prepared = stage.path().join(super::BUNDLE);
     let plist =
         fs::read_to_string(prepared.join("Contents/Info.plist")).map_err(|e| e.to_string())?;
-    for expected in [
-        format!("<string>{}</string>", super::APP_ID),
-        format!("<string>{}</string>", update.version),
-    ] {
-        if !plist.contains(&expected) {
-            return Err("The downloaded app has a different identity or version".into());
-        }
-    }
+    check_identity(&plist, &update.version.to_string())?;
     success(
         Command::new("/usr/bin/codesign")
             .args(["--verify", "--deep", "--strict"])
@@ -233,9 +226,18 @@ fn install_mac(update: &Update, package: &Path, target: &Path) -> Result<Install
         }
         result?;
     }
-    Ok(Installed::Relaunch(
-        target.join("Contents/MacOS/monocode-gpui"),
-    ))
+    Ok(Installed::Relaunch(target.join(super::EXECUTABLE)))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn check_identity(plist: &str, version: &str) -> Result<(), String> {
+    if super::plist_string(plist, super::BUNDLE_ID_KEY) == Some(super::APP_ID)
+        && super::plist_string(plist, super::VERSION_KEY) == Some(version)
+    {
+        Ok(())
+    } else {
+        Err("The downloaded app has a different identity or version".into())
+    }
 }
 
 #[cfg(test)]
@@ -283,6 +285,21 @@ mod tests {
         archive(&package, "Monocode Native.app/escape", true);
         assert!(extract_app(&package, &stage).is_err());
         assert!(!temp.path().join("outside").exists());
+    }
+    #[test]
+    fn only_the_bundle_keys_prove_identity_and_version() {
+        let plist = |id: &str, version: &str, other: &str| {
+            format!(
+                "<plist version=\"1.0\"><dict>\n<key>CFBundleIdentifier</key><string>{id}</string>\n<key>CFBundleShortVersionString</key><string>{other}</string>\n<key>MonocodeNativeVersion</key>\n  <string>{version}</string>\n</dict></plist>"
+            )
+        };
+        let app = super::super::APP_ID;
+        assert!(check_identity(&plist(app, "1.2.0-preview.3", "1.2.0"), "1.2.0-preview.3").is_ok());
+        assert!(
+            check_identity(&plist(app, "1.1.0", "1.2.0-preview.3"), "1.2.0-preview.3").is_err()
+        );
+        assert!(check_identity(&plist("other.app", "1.2.0", app), "1.2.0").is_err());
+        assert!(check_identity("<string>1.2.0</string>", "1.2.0").is_err());
     }
     #[test]
     fn failed_swap_restores_the_previous_executable() {

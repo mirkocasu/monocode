@@ -946,7 +946,7 @@ impl Btw {
         // Cached rows show at once; the fresh catalog replaces them.
         let cached = catalog::cached_models_for(provider, &account);
         let items = match cached {
-            Some(models) => self.model_items(Ok(models)),
+            Some(models) => self.model_items(Ok(models.to_vec())),
             None => vec![
                 MenuItem::Note(MODEL_NOTE.into()),
                 MenuItem::Note("Loading models…".into()),
