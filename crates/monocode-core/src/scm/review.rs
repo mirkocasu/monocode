@@ -57,6 +57,22 @@ pub fn review_index(cwd: &Path, previous: Option<&DiffIndex>) -> Result<DiffInde
     })
 }
 
+/// The id of one side of a changed file in the review and in
+/// [`file_diff_versions`]'s map: `staged:<relative>` or `unstaged:<relative>`.
+pub fn diff_id(staged: bool, relative: &str) -> String {
+    format!("{}:{relative}", if staged { "staged" } else { "unstaged" })
+}
+
+/// The side and path an id from [`diff_id`] names.
+pub fn parse_diff_id(id: &str) -> Option<(bool, &str)> {
+    id.strip_prefix("staged:")
+        .map(|relative| (true, relative))
+        .or_else(|| {
+            id.strip_prefix("unstaged:")
+                .map(|relative| (false, relative))
+        })
+}
+
 /// The inputs to one diff, without reading its contents. Index object IDs
 /// invalidate only the affected paths; disk metadata also catches edits that
 /// leave Git's status and line counts unchanged.
@@ -93,11 +109,7 @@ pub fn file_diff_versions(
                 let diff = file_diff(cwd, &file.relative, staged)?;
                 let bytes = serde_json::to_vec(&diff).map_err(|error| error.to_string())?;
                 versions.insert(
-                    format!(
-                        "{}:{}",
-                        if staged { "staged" } else { "unstaged" },
-                        file.relative
-                    ),
+                    diff_id(staged, &file.relative),
                     FileDiffVersion {
                         index: format!("{:x}", Sha256::digest(bytes)),
                         head: snapshot.head.clone(),
@@ -109,12 +121,9 @@ pub fn file_diff_versions(
         return Ok(versions);
     }
     let root = expand_home(cwd);
-    let listing = git(&root)
-        .args(["ls-files", "--stage", "-z", "--", "."])
-        .text()
-        .ok_or_else(|| "Could not read Git index versions".to_string())?;
+    let listing = index_listing(&root, snapshot)?;
     let mut index: HashMap<&str, String> = HashMap::new();
-    for record in listing.split('\0') {
+    for record in listing.iter().flat_map(|part| part.split('\0')) {
         if let Some((version, path)) = record.split_once('\t') {
             let entry = index.entry(path).or_default();
             entry.push_str(version);
@@ -129,7 +138,7 @@ pub fn file_diff_versions(
             .unwrap_or_default();
         if file.staged {
             versions.insert(
-                format!("staged:{}", file.relative),
+                diff_id(true, &file.relative),
                 FileDiffVersion {
                     index: indexed.clone(),
                     head: snapshot.head.clone(),
@@ -153,7 +162,7 @@ pub fn file_diff_versions(
                 Err(error) => return Err(error.to_string()),
             };
             versions.insert(
-                format!("unstaged:{}", file.relative),
+                diff_id(false, &file.relative),
                 FileDiffVersion {
                     index: indexed,
                     head: None,
@@ -163,6 +172,28 @@ pub fn file_diff_versions(
         }
     }
     Ok(versions)
+}
+
+/// Past this many changed files one listing of the whole index costs less
+/// than a pathspec for each.
+pub(super) const MAX_LISTED_PATHS: usize = 1000;
+const PATHS_PER_LISTING: usize = 200;
+
+/// The index entries of the changed files, as `ls-files --stage -z` prints
+/// them: of the whole index only when most of it changed.
+pub(super) fn index_listing(root: &Path, snapshot: &DiffIndex) -> Result<Vec<String>, String> {
+    let read = |paths: &[&str]| {
+        git(root)
+            .args(["ls-files", "--stage", "-z", "--"])
+            .args(paths)
+            .text()
+            .ok_or_else(|| "Could not read Git index versions".to_string())
+    };
+    if snapshot.files.len() > MAX_LISTED_PATHS {
+        return Ok(vec![read(&["."])?]);
+    }
+    let paths: Vec<&str> = snapshot.files.iter().map(|f| f.relative.as_str()).collect();
+    paths.chunks(PATHS_PER_LISTING).map(read).collect()
 }
 
 /// One file's index or HEAD side against its other side. `staged` compares
