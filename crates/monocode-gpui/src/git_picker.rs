@@ -25,7 +25,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let cwd = "/nonexistent/monocode-cached-git-picker";
-        crate::git_cache::remember(
+        crate::git_status::remember(
             cwd,
             &Snapshot {
                 current: Some("main".into()),
@@ -75,7 +75,7 @@ mod tests {
                 );
             });
         }
-        assert!(crate::git_cache::get(cwd).is_some());
+        assert!(crate::git_status::get(cwd).is_some());
     }
 
     #[gpui::test]
@@ -86,7 +86,7 @@ mod tests {
         std::fs::create_dir_all(&real).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let real_path = real.to_string_lossy().into_owned();
-        crate::git_cache::remember(
+        crate::git_status::remember(
             &link.to_string_lossy(),
             &Snapshot {
                 worktrees: vec![
@@ -179,7 +179,7 @@ impl GitPicker {
             this.active = 0;
             cx.notify();
         });
-        let state = crate::git_cache::get(&cwd.to_string_lossy());
+        let state = crate::git_status::get(&cwd.to_string_lossy());
         let worktrees = mode == Mode::Worktree;
         let current = state
             .as_ref()
@@ -187,7 +187,7 @@ impl GitPicker {
             .and_then(|state| current_worktree(&cwd, state));
         let load_cwd = cwd.clone();
         let work = cx.background_executor().spawn(async move {
-            crate::git_cache::load(&load_cwd).map(|state| {
+            crate::git_status::load(&load_cwd).map(|state| {
                 let current = worktrees
                     .then(|| current_worktree(&load_cwd, &state))
                     .flatten();
@@ -244,7 +244,7 @@ impl GitPicker {
             return state
                 .worktrees
                 .iter()
-                .filter(|tree| !self.existing_only || crate::git_cache::is_linked(tree))
+                .filter(|tree| !self.existing_only || crate::git_status::is_linked(tree))
                 .filter(|tree| {
                     format!(
                         "{} {}",
@@ -392,7 +392,7 @@ impl gpui::Render for GitPicker {
                             self.current.as_ref() == Some(&tree.path)
                         };
                         (
-                            crate::git_cache::worktree_label(&tree),
+                            crate::git_status::worktree_label(&tree),
                             Some(if tree.main {
                                 "Project folder".into()
                             } else {

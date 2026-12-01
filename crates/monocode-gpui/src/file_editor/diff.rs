@@ -104,7 +104,9 @@ impl FileEditor {
         } else {
             self.git_line_ending
         };
-        let cwd = PathBuf::from(&self.cwd);
+        let Some(cwd) = self.checkout_root(cx) else {
+            return;
+        };
         let Ok(relative) = PathBuf::from(&self.path)
             .strip_prefix(&cwd)
             .map(|p| p.to_string_lossy().into_owned())
@@ -129,15 +131,26 @@ impl FileEditor {
                 let result = cx
                     .background_executor()
                     .spawn(async move {
-                        monocode_core::scm::stage_contents(&cwd, &relative, text.as_bytes())
+                        crate::git_status::mutate(&cwd, || {
+                            monocode_core::scm::stage_contents(&cwd, &relative, text.as_bytes())
+                        })
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     if let Err(error) = result {
                         this.notice = Some(error);
                     } else {
-                        this.git.update(cx, |git, cx| git.changed(cx));
-                        this.refresh_git(cx);
+                        // The model rereads and says so; the baseline follows.
+                        this.git.update(cx, |git, cx| {
+                            git.changed(
+                                crate::fs_watch::Touched {
+                                    index: true,
+                                    content: true,
+                                    ..Default::default()
+                                },
+                                cx,
+                            )
+                        });
                     }
                     cx.notify();
                 });

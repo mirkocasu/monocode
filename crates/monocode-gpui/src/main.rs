@@ -32,7 +32,7 @@ mod fonts;
 mod frame;
 mod frame_log;
 mod fs_watch;
-mod git_cache;
+mod git_actions;
 mod git_graph;
 mod git_picker;
 mod git_status;

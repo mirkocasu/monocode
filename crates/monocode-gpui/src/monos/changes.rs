@@ -389,7 +389,10 @@ impl Monos {
             let summary_id = mono.id.clone();
             let git_event = cx.subscribe(
                 &git,
-                move |this, _, _: &crate::git_status::GitChanged, cx| {
+                move |this, _, changed: &crate::git_status::GitChanged, cx| {
+                    if !(changed.project || changed.status || changed.refs) {
+                        return;
+                    }
                     if let Some(summary) = this.project_changes.summaries.get_mut(&summary_id) {
                         summary.loaded = None;
                         summary.revision += 1;

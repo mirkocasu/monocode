@@ -107,6 +107,8 @@ pub(crate) struct History {
     cache: HashMap<String, Vec<HistoryCommit>>,
     request: u64,
     loading: bool,
+    /// A read was asked for while one was under way: it runs when that returns.
+    reload: bool,
     error: Option<String>,
     search_open: bool,
     search: Entity<Input>,
@@ -132,7 +134,12 @@ impl History {
                 this.filter();
                 cx.notify();
             }),
-            cx.subscribe(&git, |this, _, _: &GitChanged, cx| this.git_changed(cx)),
+            cx.subscribe(&git, |this, _, changed: &GitChanged, cx| {
+                // The graph shows commits and refs: edits and stages leave it as it is.
+                if changed.project || changed.refs {
+                    this.git_changed(cx)
+                }
+            }),
         ];
         Self {
             git,
@@ -142,6 +149,7 @@ impl History {
             cache: HashMap::new(),
             request: 0,
             loading: false,
+            reload: false,
             error: None,
             search_open: false,
             search,
@@ -184,6 +192,7 @@ impl History {
         self.cwd = root;
         self.request += 1;
         self.loading = false;
+        self.reload = false;
         self.error = None;
         self.search_open = false;
         self.query.clear();
@@ -199,6 +208,10 @@ impl History {
     }
     fn load(&mut self, cx: &mut Context<Self>) {
         if !self.enabled || !self.available() {
+            return;
+        }
+        if self.loading {
+            self.reload = true;
             return;
         }
         self.request += 1;
@@ -231,6 +244,9 @@ impl History {
                         }
                     }
                     Err(error) => this.error = Some(error),
+                }
+                if std::mem::take(&mut this.reload) {
+                    this.load(cx);
                 }
                 cx.notify();
             });
@@ -867,6 +883,89 @@ mod tests {
                 head: ix == 0,
             })
             .collect()
+    }
+
+    #[gpui::test]
+    fn the_graph_rereads_for_refs_and_not_for_edits(cx: &mut gpui::TestAppContext) {
+        let git = cx.new(|cx| ProjectGit::new("/nonexistent-monocode-history".into(), cx));
+        let shared = git.clone();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| History::new(shared, window, cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |history, _, cx| history.set_enabled(true, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let reads = |cx: &mut gpui::TestAppContext| {
+            window.update(cx, |history, _, _| history.request).unwrap()
+        };
+        let before = reads(cx);
+        for changed in [
+            GitChanged {
+                status: true,
+                ..Default::default()
+            },
+            GitChanged {
+                entries: true,
+                ..Default::default()
+            },
+        ] {
+            git.update(cx, |_, cx| cx.emit(changed));
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            reads(cx),
+            before,
+            "a saved or created file leaves the commits as they are"
+        );
+        git.update(cx, |_, cx| {
+            cx.emit(GitChanged {
+                refs: true,
+                ..Default::default()
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(reads(cx), before + 1, "a moved ref reads the graph again");
+    }
+
+    #[gpui::test]
+    fn reads_asked_for_while_one_runs_become_one_more(cx: &mut gpui::TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                let git = cx.new(|cx| ProjectGit::new("/nonexistent-monocode-history".into(), cx));
+                cx.new(|cx| History::new(git, window, cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |history, _, cx| {
+                history.set_enabled(true, cx);
+                let first = history.request;
+                for _ in 0..4 {
+                    history.load(cx);
+                }
+                assert_eq!(
+                    history.request, first,
+                    "the read under way is not restarted"
+                );
+                assert!(history.reload);
+            })
+            .unwrap();
+        let after_first = window.update(cx, |history, _, _| history.request).unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |history, _, _| {
+                assert_eq!(
+                    history.request,
+                    after_first + 1,
+                    "everything asked meanwhile ran once"
+                );
+                assert!(!history.reload && !history.loading);
+            })
+            .unwrap();
     }
 
     #[gpui::test]

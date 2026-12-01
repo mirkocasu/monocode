@@ -261,10 +261,7 @@ pub(crate) fn changes(root: &Path, worktree_echo: Option<&str>) -> Result<Value,
                     .collect();
             }
         }
-        let status = match file.status.as_str() {
-            "added" | "deleted" | "untracked" => file.status.as_str(),
-            _ => "modified",
-        };
+        let status = crate::git_status::FileStatus::parse(&file.status).as_str();
         let mut entry = json!({
             "relative": file.relative,
             "status": status,
@@ -348,7 +345,7 @@ pub(crate) fn git_action(
         .as_str()
         .and_then(Kind::parse)
         .unwrap_or(Kind::Claude);
-    let harness = || crate::changes::pick_text_harness(preferred, chosen.clone());
+    let harness = || crate::git_actions::pick_text_harness(preferred, chosen.clone());
     let paths = params["paths"]
         .as_array()
         .map(|paths| paths.iter().filter_map(Value::as_str).collect::<Vec<_>>())
@@ -356,24 +353,26 @@ pub(crate) fn git_action(
     // The React app recorded pushes and pull requests as inbox self-activity;
     // the native inbox has no such record yet, so that is skipped here.
     match params["action"].as_str().unwrap_or_default() {
-        "stage" => {
-            for path in paths {
-                scm::stage_file(root, path)?;
-            }
-            Ok(json!({}))
+        "stage" => crate::git_status::mutate(root, || {
+            paths
+                .iter()
+                .try_for_each(|path| scm::stage_file(root, path))
+        })
+        .map(|()| json!({})),
+        "unstage" => crate::git_status::mutate(root, || {
+            paths
+                .iter()
+                .try_for_each(|path| scm::unstage_file(root, path))
+        })
+        .map(|()| json!({})),
+        "stageAll" => crate::git_status::mutate(root, || scm::stage_all(root)).map(|()| json!({})),
+        "unstageAll" => {
+            crate::git_status::mutate(root, || scm::unstage_all(root)).map(|()| json!({}))
         }
-        "unstage" => {
-            for path in paths {
-                scm::unstage_file(root, path)?;
-            }
-            Ok(json!({}))
-        }
-        "stageAll" => scm::stage_all(root).map(|()| json!({})),
-        "unstageAll" => scm::unstage_all(root).map(|()| json!({})),
         "generate" => {
             let harness =
                 harness().ok_or("No provider CLI is installed to write a commit message.")?;
-            let message = crate::changes::generate_commit_message(
+            let message = crate::git_actions::generate_commit_message(
                 harness,
                 root.to_path_buf(),
                 Arc::new(AtomicBool::new(false)),
@@ -382,22 +381,21 @@ pub(crate) fn git_action(
         }
         "commit" => {
             let message = params["message"].as_str().unwrap_or_default();
-            scm::commit(root, message, false)?;
             let create_pr = params["createPr"] == true;
-            if params["push"] != true && !create_pr {
-                return Ok(json!({}));
-            }
-            scm::push(root)?;
+            let push = params["push"] == true || create_pr;
+            crate::git_status::mutate(root, || {
+                crate::git_actions::commit_and_push(root, message, false, push)
+            })?;
             if create_pr {
                 Ok(json!({ "url": create_pr_url(root, harness())? }))
             } else {
                 Ok(json!({}))
             }
         }
-        "sync" => scm::sync(root).map(|()| json!({})),
+        "sync" => crate::git_status::mutate(root, || scm::sync(root)).map(|()| json!({})),
         "pr" => {
             if scm::diff_index(root)?.ahead > 0 {
-                scm::push(root)?;
+                crate::git_status::mutate(root, || scm::push(root))?;
             }
             Ok(json!({ "url": create_pr_url(root, harness())? }))
         }
@@ -409,9 +407,9 @@ pub(crate) fn git_action(
 /// commits, when no provider can write them), then `gh pr create`.
 fn create_pr_url(
     root: &Path,
-    harness: Option<crate::changes::TextHarness>,
+    harness: Option<crate::git_actions::TextHarness>,
 ) -> Result<String, String> {
-    crate::changes::create_pr_blocking(harness, root).map(|url| url.trim().to_string())
+    crate::git_actions::create_pr_blocking(harness, root).map(|url| url.trim().to_string())
 }
 
 // ---------------------------------------------------------------------------

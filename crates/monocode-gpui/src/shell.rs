@@ -849,13 +849,7 @@ impl Shell {
         );
         let git_project = workspace.project.clone();
         let git = cx.new(|cx| crate::git_status::ProjectGit::new(git_project, cx));
-        let git_observation = cx.observe(&git, |this, git, cx| {
-            let cwd = git.read(cx).project().to_owned();
-            for view in this.sessions.values() {
-                if view.read(cx).review.read(cx).session().1 == cwd {
-                    view.update(cx, |view, cx| view.refresh_git_actions(cx));
-                }
-            }
+        let git_observation = cx.observe(&git, |this, _, cx| {
             // The title bar's dot and the panel's tab label follow its stats.
             this.sync_project_rail_git_stats(cx);
             if this.workspace.classic_layout {
@@ -866,13 +860,18 @@ impl Shell {
         // A real change, such as a discard from the Changes panel: chats in
         // this checkout reread their recorded changes, which drops reverted
         // files from the changes pill and its card.
-        let git_changes = cx.subscribe(&git, |this, git, _: &crate::git_status::GitChanged, cx| {
-            let cwd = git.read(cx).project().to_owned();
-            for view in this.sessions.values() {
-                let review = view.read(cx).review.clone();
-                review.update(cx, |review, cx| review.git_changed(&cwd, cx));
-            }
-        });
+        let git_changes = cx.subscribe(
+            &git,
+            |this, git, changed: &crate::git_status::GitChanged, cx| {
+                if !(changed.project || changed.status || changed.refs) {
+                    return;
+                }
+                let cwd = git.read(cx).project().to_owned();
+                for view in this.sessions.values() {
+                    view.update(cx, |view, cx| view.git_changed(&cwd, cx));
+                }
+            },
+        );
         let resources = cx.new(ResourceMonitor::new);
         let resource_observation = cx.observe(&resources, |_, _, cx| cx.notify());
         let resource_stops = cx.subscribe(&resources, |this, _, StopSession(id), cx| {
@@ -1264,6 +1263,7 @@ impl Shell {
                 if shown.contains(&id) {
                     v.load(cx);
                 }
+                v.set_shown(shown.contains(&id), cx);
                 v.transcript
                     .update(cx, |t, cx| t.visible(shown.contains(&id), cx))
             });
@@ -1311,7 +1311,7 @@ impl Shell {
                 // A finished turn may have edited files or moved to a worktree.
                 if this.workspace.active == Some(id) {
                     this.sync_git(cx);
-                    this.git.update(cx, |git, cx| git.reload(cx));
+                    this.git.update(cx, |git, cx| git.nudge(cx));
                 }
                 this.sync_search_session(id, cx);
                 this.orchestration_session_changed(id, cx);

@@ -1,18 +1,23 @@
 //! File-system change signals for a checkout, so Git status reads
 //! again when something on disk changed instead of on a fixed timer.
 //!
-//! Every relevant event collapses into one pending signal; build output,
-//! dependency folders and Git's object store never wake a reader.
+//! Every relevant event collapses into one pending signal that remembers
+//! what kind of thing changed; build output, dependency folders, anything
+//! the checkout's `.gitignore` names and Git's object store never wake a
+//! reader. Paths are judged relative to the watched root, so a checkout that
+//! itself lives under a folder named `target` is watched like any other.
 use notify::{
     EventKind, RecursiveMode, Watcher,
     event::{CreateKind, ModifyKind},
 };
 use std::{
+    collections::HashSet,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
 };
 
-/// Folders whose churn never changes what Git status shows.
+/// Folders whose churn never changes what Git status shows, besides what the
+/// checkout's own `.gitignore` names.
 const IGNORED_DIRS: &[&str] = &[
     "node_modules",
     "target",
@@ -26,63 +31,293 @@ const IGNORED_DIRS: &[&str] = &[
 /// Parts of a Git directory that change without changing status.
 const IGNORED_GIT_DIRS: &[&str] = &["objects", "logs", "lfs", "hooks"];
 
-pub(crate) struct Watch {
-    _watcher: Arc<Mutex<notify::RecommendedWatcher>>,
+/// What the events since the last [`Watch::take`] touched.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct Touched {
+    /// Files or folders appeared, vanished or moved, or an ignore file
+    /// changed: directory listings are stale.
+    pub entries: bool,
+    /// A file's contents or metadata changed.
+    pub content: bool,
+    /// Git's index changed: staging, or a commit.
+    pub index: bool,
+    /// HEAD, a branch, a tag or another ref moved.
+    pub refs: bool,
+}
+impl Touched {
+    pub(crate) fn any(self) -> bool {
+        self.entries || self.content || self.index || self.refs
+    }
+    pub(crate) fn merge(&mut self, other: Touched) {
+        self.entries |= other.entries;
+        self.content |= other.content;
+        self.index |= other.index;
+        self.refs |= other.refs;
+    }
+    pub(crate) const EVERYTHING: Touched = Touched {
+        entries: true,
+        content: true,
+        index: true,
+        refs: true,
+    };
 }
 
-/// Watches each existing root. The receiver holds at most one pending signal
-/// however many files changed. None if the platform watcher can't start, so
-/// callers fall back to polling.
+pub(crate) struct Watch {
+    _watcher: Arc<Mutex<notify::RecommendedWatcher>>,
+    touched: Arc<Mutex<Touched>>,
+}
+impl Watch {
+    /// Everything touched since the last call.
+    pub(crate) fn take(&self) -> Touched {
+        std::mem::take(&mut *self.touched.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// Which paths wake a reader. Built from the watched root, so only the
+/// components below it count.
+struct Filter {
+    roots: Vec<PathBuf>,
+    git_dirs: Vec<PathBuf>,
+    ignored: RwLock<Ignored>,
+}
+/// Directory names a `.gitignore` excludes. Only plain names and `/name`
+/// anchors count: anything Git would still list stays watched.
+#[derive(Default)]
+struct Ignored {
+    anywhere: HashSet<String>,
+    top: HashSet<String>,
+}
+impl Ignored {
+    fn parse(text: &str) -> Self {
+        let mut found = Self::default();
+        let mut negated = HashSet::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(name) = line.strip_prefix('!') {
+                negated.insert(name.trim_matches('/').to_owned());
+                continue;
+            }
+            let line = line.strip_prefix("**/").unwrap_or(line);
+            let (anchored, name) = match line.strip_prefix('/') {
+                Some(name) => (true, name),
+                None => (false, line),
+            };
+            let name = name.trim_end_matches('/');
+            if name.is_empty() || name.contains(['/', '*', '?', '[', '\\']) {
+                continue;
+            }
+            if anchored {
+                found.top.insert(name.to_owned());
+            } else {
+                found.anywhere.insert(name.to_owned());
+            }
+        }
+        for name in &negated {
+            found.anywhere.remove(name);
+            found.top.remove(name);
+        }
+        found
+    }
+    fn names(&self, name: &str, top: bool) -> bool {
+        IGNORED_DIRS.contains(&name)
+            || self.anywhere.contains(name)
+            || (top && self.top.contains(name))
+    }
+}
+
+impl Filter {
+    fn new(root: &Path, git_dirs: &[PathBuf]) -> Self {
+        // FSEvents reports the canonical spelling of a path that crosses a
+        // symlink.
+        let both = |path: &Path| {
+            let mut spellings = vec![path.to_path_buf()];
+            if let Ok(real) = path.canonicalize()
+                && real != path
+            {
+                spellings.push(real);
+            }
+            spellings
+        };
+        let filter = Self {
+            roots: both(root),
+            git_dirs: git_dirs.iter().flat_map(|dir| both(dir)).collect(),
+            ignored: RwLock::new(Ignored::default()),
+        };
+        filter.reload_ignored();
+        filter
+    }
+    fn reload_ignored(&self) {
+        let text = self
+            .roots
+            .iter()
+            .find_map(|root| std::fs::read_to_string(root.join(".gitignore")).ok())
+            .unwrap_or_default();
+        *self.ignored.write().unwrap_or_else(|e| e.into_inner()) = Ignored::parse(&text);
+    }
+    /// What an event at `path` touched, or `None` when no reader cares.
+    fn classify(&self, path: &Path, kind: &EventKind) -> Option<Touched> {
+        let name = path.file_name();
+        if name.is_some_and(|name| name == "index.lock" || name == ".DS_Store") {
+            return None;
+        }
+        let names = |path: &Path| -> Vec<String> {
+            path.components()
+                .filter_map(|c| match c {
+                    Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect()
+        };
+        if let Some(inside) = self
+            .git_dirs
+            .iter()
+            .find_map(|dir| path.strip_prefix(dir).ok())
+        {
+            return git_touch(&names(inside));
+        }
+        let Some(inside) = self
+            .roots
+            .iter()
+            .find_map(|root| path.strip_prefix(root).ok())
+        else {
+            // Not under anything watched, such as a path reported through a
+            // spelling that was not predicted: let a reader decide.
+            return Some(Touched {
+                content: true,
+                ..Default::default()
+            });
+        };
+        let parts = names(inside);
+        if let Some(at) = parts.iter().position(|part| part == ".git") {
+            return git_touch(&parts[at + 1..]);
+        }
+        let ignored = self.ignored.read().unwrap_or_else(|e| e.into_inner());
+        if parts
+            .iter()
+            .enumerate()
+            .any(|(depth, part)| ignored.names(part, depth == 0))
+        {
+            return None;
+        }
+        let listing = parts.last().is_some_and(|name| name == ".gitignore")
+            || !matches!(
+                kind,
+                EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_))
+            );
+        Some(Touched {
+            entries: listing,
+            content: !listing,
+            ..Default::default()
+        })
+    }
+    fn watches_directory(&self, path: &Path) -> bool {
+        self.classify(path, &EventKind::Create(CreateKind::Folder))
+            .is_some()
+    }
+}
+/// A change inside a Git directory, named from the directory's top.
+fn git_touch(parts: &[String]) -> Option<Touched> {
+    match parts.first().map(String::as_str) {
+        Some(first) if IGNORED_GIT_DIRS.contains(&first) => None,
+        Some("index") => Some(Touched {
+            index: true,
+            ..Default::default()
+        }),
+        _ => Some(Touched {
+            refs: true,
+            ..Default::default()
+        }),
+    }
+}
+
+/// Watches the checkout and the Git directories that live outside it. The
+/// receiver holds at most one pending signal however many files changed;
+/// [`Watch::take`] says what they were. None if the platform watcher can't
+/// start, so callers fall back to polling.
 ///
 /// inotify has no recursive watch: its backend adds one watch to every
 /// directory below the root, `node_modules` and `target` included, which can
 /// use up the user's watch limit. There each directory is watched on its own
 /// instead, skipping the ones whose events would be dropped anyway.
-pub(crate) fn watch(roots: &[PathBuf]) -> Option<(Watch, async_channel::Receiver<()>)> {
-    watch_with(roots, cfg!(target_os = "linux"))
+pub(crate) fn watch(
+    root: &Path,
+    git_dirs: &[PathBuf],
+) -> Option<(Watch, async_channel::Receiver<()>)> {
+    watch_with(root, git_dirs, cfg!(target_os = "linux"))
 }
 
 fn watch_with(
-    roots: &[PathBuf],
+    root: &Path,
+    git_dirs: &[PathBuf],
     per_directory: bool,
 ) -> Option<(Watch, async_channel::Receiver<()>)> {
     let (tx, rx) = async_channel::bounded(1);
     let (created_tx, created_rx) = std::sync::mpsc::channel::<PathBuf>();
     let signal = tx.clone();
-    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        let relevant = match event {
-            Ok(event) => {
-                // A directory made here or moved in from elsewhere; inotify's
-                // own recursive mode follows both.
-                let arrived = matches!(
-                    event.kind,
-                    EventKind::Create(CreateKind::Folder) | EventKind::Modify(ModifyKind::Name(_))
-                );
-                if per_directory && arrived {
-                    for path in event.paths.iter().filter(|p| relevant(p) && is_real_dir(p)) {
-                        let _ = created_tx.send(path.clone());
+    let filter = Arc::new(Filter::new(root, git_dirs));
+    let touched = Arc::new(Mutex::new(Touched::default()));
+    let mut watcher = {
+        let (filter, touched) = (filter.clone(), touched.clone());
+        notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            let seen = match event {
+                Ok(event) => {
+                    if event.kind.is_access() {
+                        return;
                     }
+                    // A directory made here or moved in from elsewhere;
+                    // inotify's own recursive mode follows both.
+                    let arrived = matches!(
+                        event.kind,
+                        EventKind::Create(CreateKind::Folder)
+                            | EventKind::Modify(ModifyKind::Name(_))
+                    );
+                    if per_directory && arrived {
+                        for path in event
+                            .paths
+                            .iter()
+                            .filter(|p| filter.watches_directory(p) && is_real_dir(p))
+                        {
+                            let _ = created_tx.send(path.clone());
+                        }
+                    }
+                    let mut seen = Touched::default();
+                    for path in &event.paths {
+                        if path.file_name().is_some_and(|name| name == ".gitignore") {
+                            filter.reload_ignored();
+                        }
+                        if let Some(touch) = filter.classify(path, &event.kind) {
+                            seen.merge(touch);
+                        }
+                    }
+                    seen
                 }
-                !event.kind.is_access() && event.paths.iter().any(|p| relevant(p))
+                // A dropped or overflowed event stream: read again to be safe.
+                Err(_) => Touched::EVERYTHING,
+            };
+            if seen.any() {
+                touched
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .merge(seen);
+                let _ = signal.try_send(());
             }
-            // A dropped or overflowed event stream: read again to be safe.
-            Err(_) => true,
-        };
-        if relevant {
-            let _ = signal.try_send(());
-        }
-    })
-    .ok()?;
+        })
+        .ok()?
+    };
     let mut watching = false;
-    for root in roots.iter().filter(|root| root.exists()) {
+    let roots = std::iter::once(root.to_path_buf()).chain(git_dirs.iter().cloned());
+    for root in roots.filter(|root| root.exists()) {
         if per_directory {
-            for directory in watched_dirs(root) {
+            for directory in watched_dirs(&root, &filter) {
                 watching |= watcher
                     .watch(&directory, RecursiveMode::NonRecursive)
                     .is_ok();
             }
         } else {
-            watching |= watcher.watch(root, RecursiveMode::Recursive).is_ok();
+            watching |= watcher.watch(&root, RecursiveMode::Recursive).is_ok();
         }
     }
     if !watching {
@@ -102,7 +337,7 @@ fn watch_with(
                     };
                     let mut watcher = watcher.lock().unwrap_or_else(|e| e.into_inner());
                     let mut added = false;
-                    for directory in watched_dirs(&created) {
+                    for directory in watched_dirs(&created, &filter) {
                         added |= watcher
                             .watch(&directory, RecursiveMode::NonRecursive)
                             .is_ok();
@@ -117,7 +352,13 @@ fn watch_with(
             return None;
         }
     }
-    Some((Watch { _watcher: watcher }, rx))
+    Some((
+        Watch {
+            _watcher: watcher,
+            touched,
+        },
+        rx,
+    ))
 }
 
 fn is_real_dir(path: &Path) -> bool {
@@ -126,14 +367,16 @@ fn is_real_dir(path: &Path) -> bool {
 
 /// `root` and every directory below it that readers care about, without
 /// following symlinks.
-fn watched_dirs(root: &Path) -> Vec<PathBuf> {
+fn watched_dirs(root: &Path, filter: &Filter) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
         if let Ok(entries) = std::fs::read_dir(&directory) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if entry.file_type().is_ok_and(|kind| kind.is_dir()) && relevant(&path) {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    && filter.watches_directory(&path)
+                {
                     pending.push(path);
                 }
             }
@@ -143,59 +386,128 @@ fn watched_dirs(root: &Path) -> Vec<PathBuf> {
     found
 }
 
-fn relevant(path: &Path) -> bool {
-    if path
-        .file_name()
-        .is_some_and(|name| name == "index.lock" || name == ".DS_Store")
-    {
-        return false;
-    }
-    let mut in_git = false;
-    for component in path.components() {
-        let Component::Normal(name) = component else {
-            continue;
-        };
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if in_git && IGNORED_GIT_DIRS.contains(&name) {
-            return false;
-        }
-        if IGNORED_DIRS.contains(&name) {
-            return false;
-        }
-        // A main checkout's `.git`, or a common dir such as `repo.git`.
-        in_git = name == ".git" || name.ends_with(".git");
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{relevant, watch_with, watched_dirs};
-    use std::path::Path;
+    use super::{Filter, Touched, watch, watch_with, watched_dirs};
+    use notify::{
+        EventKind,
+        event::{CreateKind, DataChange, ModifyKind},
+    };
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
+
+    fn edit() -> EventKind {
+        EventKind::Modify(ModifyKind::Data(DataChange::Content))
+    }
+    fn created() -> EventKind {
+        EventKind::Create(CreateKind::File)
+    }
+    fn touch(filter: &Filter, path: &str, kind: EventKind) -> Option<Touched> {
+        filter.classify(Path::new(path), &kind)
+    }
 
     #[test]
     fn source_index_and_refs_wake_readers_but_build_output_does_not() {
-        assert!(relevant(Path::new("/repo/src/main.rs")));
-        assert!(relevant(Path::new("/repo/.git/index")));
-        assert!(relevant(Path::new("/repo/.git/HEAD")));
-        assert!(relevant(Path::new("/repo/.git/refs/heads/main")));
-        assert!(!relevant(Path::new("/repo/.git/objects/ab/cdef")));
-        assert!(!relevant(Path::new("/repo/.git/index.lock")));
-        assert!(!relevant(Path::new("/repo/target/debug/app")));
-        assert!(!relevant(Path::new("/repo/web/node_modules/x/index.js")));
+        let filter = Filter::new(Path::new("/repo"), &[]);
+        assert!(touch(&filter, "/repo/src/main.rs", edit()).is_some());
+        assert!(touch(&filter, "/repo/.git/index", edit()).is_some());
+        assert!(touch(&filter, "/repo/.git/HEAD", edit()).is_some());
+        assert!(touch(&filter, "/repo/.git/refs/heads/main", edit()).is_some());
+        assert!(touch(&filter, "/repo/.git/objects/ab/cdef", edit()).is_none());
+        assert!(touch(&filter, "/repo/.git/index.lock", edit()).is_none());
+        assert!(touch(&filter, "/repo/target/debug/app", edit()).is_none());
+        assert!(touch(&filter, "/repo/web/node_modules/x/index.js", edit()).is_none());
+    }
+
+    #[test]
+    fn a_checkout_under_a_folder_named_like_build_output_is_still_watched() {
+        for root in [
+            "/work/target/app",
+            "/home/me/.cache/app",
+            "/work/node_modules/app",
+            "/work/app.git",
+            "/work/DerivedData/app",
+        ] {
+            let filter = Filter::new(Path::new(root), &[]);
+            let file = format!("{root}/src/main.rs");
+            assert!(
+                touch(&filter, &file, edit()).is_some(),
+                "{root} must wake readers"
+            );
+            let index = format!("{root}/.git/index");
+            assert_eq!(
+                touch(&filter, &index, edit()),
+                Some(Touched {
+                    index: true,
+                    ..Default::default()
+                })
+            );
+            let ignored = format!("{root}/target/debug/app");
+            assert!(touch(&filter, &ignored, edit()).is_none());
+            let objects = format!("{root}/.git/objects/ab/cdef");
+            assert!(touch(&filter, &objects, edit()).is_none());
+        }
+    }
+
+    #[test]
+    fn a_git_directory_outside_the_checkout_reports_refs_and_index() {
+        let filter = Filter::new(
+            Path::new("/work/feature"),
+            &[PathBuf::from("/repo/.git/worktrees/feature")],
+        );
+        let refs = touch(&filter, "/repo/.git/worktrees/feature/HEAD", edit()).unwrap();
+        assert!(refs.refs && !refs.index);
+        let index = touch(&filter, "/repo/.git/worktrees/feature/index", edit()).unwrap();
+        assert!(index.index && !index.refs);
+        assert!(touch(&filter, "/repo/.git/worktrees/feature/logs/HEAD", edit()).is_none());
+    }
+
+    #[test]
+    fn events_say_what_kind_of_change_they_were() {
+        let filter = Filter::new(Path::new("/repo"), &[]);
+        let content = touch(&filter, "/repo/a.rs", edit()).unwrap();
+        assert!(content.content && !content.entries);
+        let listing = touch(&filter, "/repo/b.rs", created()).unwrap();
+        assert!(listing.entries && !listing.content);
+        let ignore_file = touch(&filter, "/repo/.gitignore", edit()).unwrap();
+        assert!(ignore_file.entries, "an ignore file changes what lists");
+        let refs = touch(&filter, "/repo/.git/refs/heads/x", edit()).unwrap();
+        assert!(refs.refs && !refs.content);
+    }
+
+    #[test]
+    fn the_checkouts_gitignore_decides_what_stays_quiet() {
+        let dir = std::env::temp_dir().join(format!("monocode-fs-ignore-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(".gitignore"),
+            "# build\ndist/\n/out\n*.log\nkeep/deep\n!vendor\nvendor\n",
+        )
+        .unwrap();
+        let root = dir.to_string_lossy().into_owned();
+        let filter = Filter::new(&dir, &[]);
+        assert!(touch(&filter, &format!("{root}/dist/app.js"), edit()).is_none());
+        assert!(touch(&filter, &format!("{root}/web/dist/app.js"), edit()).is_none());
+        assert!(touch(&filter, &format!("{root}/out/app"), edit()).is_none());
+        assert!(
+            touch(&filter, &format!("{root}/web/out/app"), edit()).is_some(),
+            "an anchored name matches only at the top"
+        );
+        assert!(
+            touch(&filter, &format!("{root}/vendor/x.rs"), edit()).is_some(),
+            "a negated name stays watched"
+        );
+        assert!(touch(&filter, &format!("{root}/src/lib.rs"), edit()).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn an_edit_signals_once_and_build_output_stays_quiet() {
-        use std::time::Duration;
         let root = std::env::temp_dir().join(format!("monocode-fs-watch-{}", std::process::id()));
         std::fs::create_dir_all(root.join("target")).unwrap();
         // Canonical, as FSEvents reports /private/var for /var.
         let root = root.canonicalize().unwrap();
-        let (_watch, changes) = super::watch(std::slice::from_ref(&root)).unwrap();
+        let (_watch, changes) = watch(&root, &[]).unwrap();
         // FSEvents starts delivering shortly after the stream opens.
         std::thread::sleep(Duration::from_millis(300));
         while changes.try_recv().is_ok() {}
@@ -219,7 +531,29 @@ mod tests {
             1,
             "a burst of edits leaves one pending signal"
         );
+        assert!(_watch.take().any());
+        assert!(!_watch.take().any(), "taking clears what was touched");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_project_under_a_target_folder_is_watched() {
+        let base = std::env::temp_dir().join(format!("monocode-fs-under-{}", std::process::id()));
+        let root = base.join("target/app");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let (watch, changes) = watch(&root, &[]).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        while changes.try_recv().is_ok() {}
+
+        std::fs::write(root.join("main.rs"), "fn main() {}").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while changes.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!changes.is_empty(), "an edit under target/ must signal");
+        assert!(watch.take().any());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
@@ -236,7 +570,8 @@ mod tests {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
         let root = root.canonicalize().unwrap();
-        let mut found: Vec<String> = watched_dirs(&root)
+        let filter = Filter::new(&root, &[]);
+        let mut found: Vec<String> = watched_dirs(&root, &filter)
             .iter()
             .map(|dir| {
                 dir.strip_prefix(&root)
@@ -267,7 +602,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("monocode-fs-each-{}", std::process::id()));
         std::fs::create_dir_all(root.join("target")).unwrap();
         let root = root.canonicalize().unwrap();
-        let (_watch, changes) = watch_with(std::slice::from_ref(&root), true).unwrap();
+        let (_watch, changes) = watch_with(&root, &[], true).unwrap();
         std::thread::sleep(Duration::from_millis(300));
         while changes.try_recv().is_ok() {}
 

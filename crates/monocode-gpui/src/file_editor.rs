@@ -1,7 +1,7 @@
 //! Native FileEditor/FilePane previews. Disk work and syntax parsing stay off
 //! the UI thread; drafts, selections and scrolling belong to each live tab.
 use crate::{
-    git_status::{GitChanged, ProjectGit},
+    git_status::{GitChanged, ProjectGit, checkout},
     input::{self, Input},
     schedule,
     theme::*,
@@ -14,7 +14,13 @@ use gpui::{
     Subscription, Task, Window, actions, div, img, prelude::*, px, rgb,
 };
 use monocode_core::files::document::{self, Document, FileStat, LineEnding, TextDocument};
-use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::Cell,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 
 pub(crate) mod analysis;
 mod chrome;
@@ -151,11 +157,18 @@ enum Body {
 pub(crate) struct FileEditor {
     pub path: String,
     git: Entity<ProjectGit>,
-    cwd: String,
+    /// The checkout this editor opened in, for when the shared model has
+    /// moved on to one that doesn't hold the file.
+    opened_in: String,
     git_original: Option<String>,
     git_staged: bool,
     git_line_ending: LineEnding,
     git_task: Option<Task<()>>,
+    /// One baseline read at a time: a request made meanwhile reads again
+    /// when it returns.
+    git_reread: bool,
+    #[cfg(test)]
+    git_reads: usize,
     /// The analysis pass in flight; edits made meanwhile ask for one more.
     analysis: Option<Task<()>>,
     analysis_again: bool,
@@ -277,8 +290,8 @@ impl FileEditor {
             cx.subscribe(&replacement, |this, _, _: &input::Submitted, cx| {
                 this.replace_matches(false, cx)
             }),
-            cx.subscribe(&git, |this, _, _: &GitChanged, cx| {
-                if this.visible {
+            cx.subscribe(&git, |this, _, changed: &GitChanged, cx| {
+                if this.visible && (changed.status || changed.project) {
                     this.refresh_git(cx);
                 }
             }),
@@ -313,12 +326,15 @@ impl FileEditor {
         input.update(cx, |input, _| input.set_editor_diff(false, true));
         Self {
             path,
-            cwd: git.read(cx).project().to_owned(),
+            opened_in: git.read(cx).project().to_owned(),
             git,
             git_original: None,
             git_staged: false,
             git_line_ending: LineEnding::Lf,
             git_task: None,
+            git_reread: false,
+            #[cfg(test)]
+            git_reads: 0,
             analysis: None,
             analysis_again: false,
             #[cfg(test)]
@@ -634,21 +650,61 @@ impl FileEditor {
         }
         cx.notify();
     }
+    /// The checkout the file belongs to: the shared model's while the file
+    /// is inside it, else the one this editor opened in.
+    pub(super) fn checkout_root(&self, cx: &App) -> Option<PathBuf> {
+        let path = Path::new(&self.path);
+        [self.git.read(cx).project(), self.opened_in.as_str()]
+            .into_iter()
+            .filter(|root| checkout(root).is_some())
+            .map(Path::new)
+            .filter(|root| path.strip_prefix(root).is_ok())
+            .max_by_key(|root| root.as_os_str().len())
+            .map(Path::to_path_buf)
+    }
     fn refresh_git(&mut self, cx: &mut Context<Self>) {
-        let cwd = PathBuf::from(&self.cwd);
+        let Some(cwd) = self.checkout_root(cx) else {
+            return;
+        };
         let Ok(relative) = PathBuf::from(&self.path)
             .strip_prefix(&cwd)
             .map(|p| p.to_string_lossy().into_owned())
         else {
             return;
         };
+        if self.git_task.is_some() {
+            self.git_reread = true;
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.git_reads += 1;
+        }
+        // Whether only the index differs from HEAD is already known to the
+        // shared model, which keeps it fresh.
+        let known = {
+            let git = self.git.read(cx);
+            (Path::new(git.project()) == cwd)
+                .then(|| git.index.clone())
+                .flatten()
+                .map(|index| {
+                    index
+                        .files
+                        .iter()
+                        .find(|f| f.relative == relative)
+                        .is_some_and(|f| f.staged && !f.unstaged)
+                })
+        };
         let work = cx.background_executor().spawn(async move {
-            let files = monocode_core::scm::diff_files(&cwd).ok()?;
-            let staged = files
-                .files
-                .iter()
-                .find(|f| f.relative == relative)
-                .is_some_and(|f| f.staged && !f.unstaged);
+            let staged = match known {
+                Some(staged) => staged,
+                None => monocode_core::scm::diff_files(&cwd)
+                    .ok()?
+                    .files
+                    .iter()
+                    .find(|f| f.relative == relative)
+                    .is_some_and(|f| f.staged && !f.unstaged),
+            };
             let diff = monocode_core::scm::file_diff(&cwd, &relative, staged).ok()?;
             (!diff.binary && !diff.too_large).then(|| (LineEnding::split(&diff.original), staged))
         });
@@ -664,6 +720,10 @@ impl FileEditor {
                 if this.git_original != original {
                     this.git_original = original;
                     this.schedule_analysis(cx);
+                }
+                this.git_task = None;
+                if std::mem::take(&mut this.git_reread) {
+                    this.refresh_git(cx);
                 }
             });
         }));
@@ -872,7 +932,15 @@ impl FileEditor {
                         }
                         this.disk_changed = false;
                         this.edited(cx);
-                        this.git.update(cx, |git, cx| git.changed(cx));
+                        this.git.update(cx, |git, cx| {
+                            git.changed(
+                                crate::fs_watch::Touched {
+                                    content: true,
+                                    ..Default::default()
+                                },
+                                cx,
+                            )
+                        });
                         cx.emit(FileEvent::Saved);
                     }
                     Err(error) => {
@@ -1407,13 +1475,21 @@ mod tests {
         git(&["commit", "-m", "base"]);
         let changed = "const value = ;\n";
         std::fs::write(&path, changed).unwrap();
+        let project = cx.new(|cx| ProjectGit::new(root.to_string_lossy().into_owned(), cx));
         let window = cx.update(|cx| {
+            let project = project.clone();
             cx.open_window(Default::default(), |_, cx| {
-                let project = cx.new(|cx| ProjectGit::new(root.to_string_lossy().into_owned(), cx));
                 cx.new(|cx| FileEditor::new(path.to_string_lossy().into_owned(), project, cx))
             })
             .unwrap()
         });
+        // Nothing watches the checkout here: the shared model is told to read
+        // after each change made outside the editor.
+        let reread = |cx: &mut TestAppContext| {
+            project.update(cx, |project, cx| project.reload(cx));
+            cx.run_until_parked();
+        };
+        reread(cx);
         window
             .update(cx, |view, _, cx| view.set_visible(true, cx))
             .unwrap();
@@ -1444,6 +1520,7 @@ mod tests {
             })
             .unwrap();
         git(&["add", "."]);
+        reread(cx);
         window
             .update(cx, |view, _, cx| view.refresh_git(cx))
             .unwrap();
@@ -1458,6 +1535,7 @@ mod tests {
             })
             .unwrap();
         std::fs::write(&path, "const value = 2;\n").unwrap();
+        reread(cx);
         window
             .update(cx, |view, _, cx| view.refresh_git(cx))
             .unwrap();
@@ -1473,6 +1551,113 @@ mod tests {
             })
             .unwrap();
         std::fs::remove_dir_all(root).unwrap();
+    }
+    fn temp_repo(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            let result = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+        };
+        git(&["init"]);
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "base"]);
+        std::fs::write(root.join("a.txt"), "two\n").unwrap();
+        root
+    }
+
+    #[gpui::test]
+    fn the_baseline_reads_what_is_staged_from_the_shared_index(cx: &mut TestAppContext) {
+        let root = temp_repo("monocode-editor-index");
+        let project = cx.new(|cx| ProjectGit::new(root.to_string_lossy().into_owned(), cx));
+        cx.run_until_parked();
+        // The checkout says the file is unstaged. The model is the only
+        // authority the editor asks, so what it says is what is shown.
+        project.update(cx, |project, _| {
+            let mut index = (**project.index.as_ref().unwrap()).clone();
+            index.files[0].staged = true;
+            index.files[0].unstaged = false;
+            project.index = Some(std::sync::Arc::new(index));
+        });
+        let view = cx.new(|cx| {
+            FileEditor::new(
+                root.join("a.txt").to_string_lossy().into_owned(),
+                project,
+                cx,
+            )
+        });
+        view.update(cx, |view, cx| view.set_visible(true, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.git_staged, "staged-only comes from the model's index");
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn baseline_reads_do_not_pile_up(cx: &mut TestAppContext) {
+        let root = temp_repo("monocode-editor-pileup");
+        let project = cx.new(|cx| ProjectGit::new(root.to_string_lossy().into_owned(), cx));
+        cx.run_until_parked();
+        let view = cx.new(|cx| {
+            FileEditor::new(
+                root.join("a.txt").to_string_lossy().into_owned(),
+                project,
+                cx,
+            )
+        });
+        view.update(cx, |view, cx| view.set_visible(true, cx));
+        cx.run_until_parked();
+        let before = view.read_with(cx, |view, _| view.git_reads);
+        view.update(cx, |view, cx| {
+            for _ in 0..5 {
+                view.refresh_git(cx);
+            }
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.git_reads - before,
+                2,
+                "one read under way and one more for everything asked meanwhile"
+            );
+            assert!(view.git_task.is_none() && !view.git_reread);
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn the_editor_follows_the_shared_checkout_while_it_holds_the_file(cx: &mut TestAppContext) {
+        let git = cx.new(|cx| ProjectGit::new("/work/app".into(), cx));
+        let view =
+            cx.new(|cx| FileEditor::new_deferred("/work/app/sub/a.rs".into(), git.clone(), cx));
+        let root = |cx: &mut TestAppContext| view.read_with(cx, |view, cx| view.checkout_root(cx));
+        assert_eq!(root(cx), Some(PathBuf::from("/work/app")));
+        git.update(cx, |git, cx| git.set_project("/work/app/sub".into(), cx));
+        assert_eq!(
+            root(cx),
+            Some(PathBuf::from("/work/app/sub")),
+            "the references follow the root the breadcrumb shows"
+        );
+        git.update(cx, |git, cx| git.set_project("/elsewhere".into(), cx));
+        assert_eq!(
+            root(cx),
+            Some(PathBuf::from("/work/app")),
+            "a model that moved away leaves the file in the checkout it opened in"
+        );
     }
     #[test]
     fn file_links_resolve_relative_paths_and_line_locations() {

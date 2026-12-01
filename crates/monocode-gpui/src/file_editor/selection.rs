@@ -130,8 +130,9 @@ impl FileEditor {
         let Some(anchor) = input.selection_anchor() else {
             return;
         };
+        let root = self.checkout_root(cx);
         let path = Path::new(&self.path)
-            .strip_prefix(&self.cwd)
+            .strip_prefix(root.as_deref().unwrap_or(Path::new("")))
             .unwrap_or_else(|_| Path::new(&self.path))
             .to_string_lossy();
         let Some(reference) = reference_for_selection(&path, input.text(), range.clone()) else {

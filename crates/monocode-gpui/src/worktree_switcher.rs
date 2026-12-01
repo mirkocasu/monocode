@@ -70,12 +70,12 @@ fn rows(cwd: &str, state: Option<&Snapshot>, query: &str) -> Vec<Row> {
         state
             .into_iter()
             .flat_map(|s| &s.worktrees)
-            .filter(|t| crate::git_cache::is_linked(t))
+            .filter(|t| crate::git_status::is_linked(t))
             .map(|t| Row {
                 path: t.path.clone(),
                 branch: t.branch.clone(),
                 all: false,
-                label: crate::git_cache::worktree_label(t),
+                label: crate::git_status::worktree_label(t),
                 detail: monocode_core::util::paths::tilde(&t.path),
             }),
     );
@@ -151,12 +151,12 @@ impl WorktreeSwitcher {
             this.error = None;
             cx.notify();
         });
-        let state = crate::git_cache::get(&cwd);
+        let state = crate::git_status::get(&cwd);
         let tabs = tab_stats(&sessions, None, &cwd);
         let folder = cwd.clone();
         let work = cx
             .background_executor()
-            .spawn(async move { crate::git_cache::load(Path::new(&folder)) });
+            .spawn(async move { crate::git_status::load(Path::new(&folder)) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -625,7 +625,7 @@ mod tests {
     ) {
         let cwd = "/nonexistent/monocode-cached-worktree-menu";
         let feature = format!("{cwd}-feature");
-        crate::git_cache::remember(
+        crate::git_status::remember(
             cwd,
             &Snapshot {
                 worktrees: vec![
