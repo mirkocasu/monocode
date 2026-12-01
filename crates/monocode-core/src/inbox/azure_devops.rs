@@ -424,6 +424,7 @@ fn azure_devops_mr_diff_for(
     let mut deletions = 0_i64;
     let mut truncated = response.truncated;
     let mut hunked = 0_usize;
+    let mut failure = None;
     for (index, change) in changes.iter().enumerate() {
         if hunked >= MAX_DIFF_HUNK_FILES {
             truncated = true;
@@ -454,11 +455,16 @@ fn azure_devops_mr_diff_for(
             Ok(FileDiff::Skipped { too_large }) => {
                 truncated = truncated || too_large;
             }
-            Err(_) => {
-                // A single unreadable file must not fail the whole diff; the
-                // file stays listed without hunks.
+            // A single unreadable file must not fail the whole diff; the file
+            // stays listed without hunks and the diff says it is incomplete.
+            Err(error) => {
+                failure.get_or_insert(error);
+                truncated = true;
             }
         }
+    }
+    if let Some(error) = failure.filter(|_| hunked == 0) {
+        return Err(error);
     }
     Ok(AzureDevOpsMrDiff {
         additions,

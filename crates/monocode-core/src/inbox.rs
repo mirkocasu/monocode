@@ -459,6 +459,8 @@ impl ViewState {
             jira.join(",")
         )
     }
+    /// A saved state that cannot be read is replaced, like a missing one, by
+    /// the desktop app's preferences: it holds only view choices.
     pub fn load(store: &Store) -> Self {
         if let Some(state) = store
             .setting("native-inbox-state")

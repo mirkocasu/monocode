@@ -136,24 +136,29 @@ impl Shell {
             } else {
                 Vec::new()
             };
-            runs.extend(service.claim_due(monocode_core::time::now_ms() as i64)?);
+            let (due, failure) = service.claim_due(monocode_core::time::now_ms() as i64)?;
+            runs.extend(due);
             let has_events = service.list()?.iter().any(|automation| {
                 automation.enabled
                     && automation.triggers.as_ref().is_some_and(|triggers| {
                         triggers.iter().any(|trigger| trigger.kind != "time")
                     })
             });
-            Ok::<_, String>((runs, has_events))
+            Ok::<_, String>((runs, has_events, failure))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.automation_state.polling = false;
                 match result {
-                    Ok((runs, has_events)) => {
+                    Ok((runs, has_events, failure)) => {
                         this.automation_state.recovered = true;
                         for run in runs {
                             this.launch_automation(run, false, cx);
+                        }
+                        if let Some(error) = failure {
+                            this.error = Some(format!("Could not evaluate automations: {error}"));
+                            cx.notify();
                         }
                         if has_events {
                             this.ensure_background_inbox(window, cx);

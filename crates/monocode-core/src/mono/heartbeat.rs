@@ -35,6 +35,8 @@ pub struct State {
     /// Model runs in a row that found nothing; the interval backs off.
     pub quiet_streak: u32,
 }
+/// The state is a cursor and a list of recent proposals: one that cannot be
+/// read starts over, as on a first launch, rather than stopping heartbeats.
 pub fn load(root: &Path, id: &str) -> Result<State, String> {
     let file = files::read(root, id, None, "heartbeat.json")?;
     Ok(file

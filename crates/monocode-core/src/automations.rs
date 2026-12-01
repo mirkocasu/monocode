@@ -724,9 +724,7 @@ impl Service {
             enabled: automation.enabled,
             next_run_at: automation.next_run_at,
             last_run_at: previous.as_ref().and_then(|value| value.last_run_at),
-            last_run_status: previous
-                .as_ref()
-                .and_then(|value| value.last_run_status),
+            last_run_status: previous.as_ref().and_then(|value| value.last_run_status),
             last_run_error: previous
                 .as_ref()
                 .and_then(|value| value.last_run_error.clone()),
@@ -1239,8 +1237,14 @@ impl Service {
     }
     /// Atomically claims each due occurrence, including skipped occurrences outside
     /// the grace period. Bounded work prevents an offline period monopolizing UI polling.
-    pub fn claim_due(&mut self, now: i64) -> Result<Vec<DueAutomationRun>, String> {
+    /// A claim that fails leaves its occurrence due for the next poll; the runs
+    /// already claimed come back with the first failure.
+    pub fn claim_due(
+        &mut self,
+        now: i64,
+    ) -> Result<(Vec<DueAutomationRun>, Option<String>), String> {
         let mut due = Vec::new();
+        let mut failure = None;
         for mut automation in self.list()? {
             if !automation.enabled || !has_time_trigger(&automation) {
                 continue;
@@ -1260,10 +1264,11 @@ impl Service {
                     now,
                 ) {
                     Ok(Some(claim)) => claim,
-                    // A failed transaction leaves this occurrence due for the
-                    // next poll. Preserve already committed claims so callers
-                    // can dispatch them instead of stranding pending runs.
-                    Ok(None) | Err(_) => break,
+                    Ok(None) => break,
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                        break;
+                    }
                 };
                 automation = claim.automation.clone();
                 if claim.run.status == RunStatus::Pending {
@@ -1271,7 +1276,7 @@ impl Service {
                 }
             }
         }
-        Ok(due)
+        Ok((due, failure))
     }
 }
 
@@ -1655,7 +1660,8 @@ mod tests {
             failing.id
         )).unwrap();
 
-        let claimed = service.claim_due(now).unwrap();
+        let (claimed, failure) = service.claim_due(now).unwrap();
+        assert!(failure.unwrap().contains("temporary write failure"));
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].automation.id, healthy.id);
         assert_eq!(claimed[0].run.status, RunStatus::Pending);
@@ -1672,7 +1678,8 @@ mod tests {
             .conn
             .execute_batch("DROP TRIGGER reject_one_automation_run;")
             .unwrap();
-        let retried = service.claim_due(now).unwrap();
+        let (retried, failure) = service.claim_due(now).unwrap();
+        assert_eq!(failure, None);
         assert_eq!(retried.len(), 1);
         assert_eq!(retried[0].automation.id, failing.id);
         assert_eq!(service.runs(&healthy.id).unwrap().len(), 1);

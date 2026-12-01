@@ -161,11 +161,17 @@ fn read_optional(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
-fn read_index(root: &Path) -> AgentIndex {
-    std::fs::read_to_string(root.join(INDEX_FILE))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+/// The desktop app's index of Mono folders. One that cannot be read is an
+/// error: reading it as empty would start a Mono over in a new folder while
+/// its memory sits in the old one.
+fn read_index(root: &Path) -> Result<AgentIndex, String> {
+    let path = root.join(INDEX_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| format!("Cannot read the Mono index {}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AgentIndex::default()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
 }
 
 fn valid_id(id: &str) -> bool {
@@ -198,7 +204,7 @@ fn agent_dir(root: &Path, mono: &str, legacy_project: Option<&str>) -> Result<Pa
 /// the index so no other Mono can take it too.
 fn adopt_legacy_folder(root: &Path, dir: &Path, project: &str) -> Result<(), String> {
     let _guard = INDEX_LOCK.lock().map_err(|e| e.to_string())?;
-    let mut index = read_index(root);
+    let mut index = read_index(root)?;
     let Some(position) = index
         .agents
         .iter()
@@ -320,6 +326,17 @@ mod tests {
         // Another Mono naming the same project starts fresh.
         let other = load(&root, "mono-b", Some("/code/app")).unwrap();
         assert_eq!(other.memory, "");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_index_is_reported_instead_of_starting_over() {
+        let root = temp_root();
+        std::fs::create_dir_all(root.join("old-id")).unwrap();
+        std::fs::write(root.join(INDEX_FILE), "{not json").unwrap();
+        let error = load(&root, "mono-a", Some("/code/app")).unwrap_err();
+        assert!(error.contains("Mono index"), "{error}");
+        assert!(!root.join("mono-a").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
