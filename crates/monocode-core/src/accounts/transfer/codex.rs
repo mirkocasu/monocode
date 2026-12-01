@@ -1,6 +1,4 @@
-use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-#[derive(Serialize, Deserialize)]
 pub(crate) struct AgentEdge {
     parent: String,
     child: String,
@@ -76,10 +74,18 @@ pub(crate) fn state_db(home: &Path) -> Result<Option<PathBuf>, String> {
         .map(|(_, path)| path))
 }
 
-pub(crate) fn closed_agent_edges(home: &Path, thread_id: &str) -> Result<Vec<AgentEdge>, String> {
+/// The threads `thread_id` spawned, directly or through its agents, and the
+/// spawn edges of those that are no longer open.
+#[derive(Default)]
+pub(crate) struct SpawnedAgents {
+    pub descendants: Vec<String>,
+    pub closed: Vec<AgentEdge>,
+}
+
+pub(crate) fn spawned_agents(home: &Path, thread_id: &str) -> Result<SpawnedAgents, String> {
     validate_thread_id(thread_id)?;
     let Some(path) = state_db(home)? else {
-        return Ok(Vec::new());
+        return Ok(SpawnedAgents::default());
     };
     let db =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -88,20 +94,33 @@ pub(crate) fn closed_agent_edges(home: &Path, thread_id: &str) -> Result<Vec<Age
         .map_err(|e| e.to_string())?;
     let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_spawn_edges')", [], |row| row.get(0)).map_err(|e| e.to_string())?;
     if !exists {
-        return Ok(Vec::new());
+        return Ok(SpawnedAgents::default());
     }
-    let mut statement = db.prepare("WITH RECURSIVE subtree(child) AS (SELECT child_thread_id FROM thread_spawn_edges WHERE parent_thread_id = ?1 UNION SELECT edge.child_thread_id FROM thread_spawn_edges edge JOIN subtree ON edge.parent_thread_id = subtree.child) SELECT parent_thread_id, child_thread_id, status FROM thread_spawn_edges WHERE child_thread_id IN subtree AND status <> 'open'").map_err(|e| e.to_string())?;
+    let mut statement = db.prepare("WITH RECURSIVE subtree(child) AS (SELECT child_thread_id FROM thread_spawn_edges WHERE parent_thread_id = ?1 UNION SELECT edge.child_thread_id FROM thread_spawn_edges edge JOIN subtree ON edge.parent_thread_id = subtree.child) SELECT parent_thread_id, child_thread_id, status FROM thread_spawn_edges WHERE child_thread_id IN subtree").map_err(|e| e.to_string())?;
     let rows = statement
         .query_map([thread_id], |row| {
-            Ok(AgentEdge {
-                parent: row.get(0)?,
-                child: row.get(1)?,
-                status: row.get(2)?,
-            })
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
         })
         .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())
+    let mut agents = SpawnedAgents::default();
+    for row in rows {
+        let (parent, child, status) = row.map_err(|e| e.to_string())?;
+        if validate_thread_id(&child).is_ok() {
+            agents.descendants.push(child.clone());
+        }
+        if let Some(status) = status.filter(|status| status != "open") {
+            agents.closed.push(AgentEdge {
+                parent,
+                child,
+                status,
+            });
+        }
+    }
+    Ok(agents)
 }
 
 pub(crate) fn apply_agent_edges(path: &Path, edges: Vec<AgentEdge>) -> Result<(), String> {
@@ -124,22 +143,6 @@ pub(crate) fn rollout_matches(path: &Path, id: &str) -> bool {
         let name = name.to_string_lossy();
         name.ends_with(&format!("-{id}.jsonl")) || name.ends_with(&format!("-{id}.jsonl.zst"))
     })
-}
-
-pub(crate) fn find_thread(dir: &Path, id: &str) -> Result<Option<PathBuf>, String> {
-    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let kind = entry.file_type().map_err(|e| e.to_string())?;
-        if kind.is_file() && rollout_matches(&entry.path(), id) {
-            return Ok(Some(entry.path()));
-        }
-        if kind.is_dir() {
-            if let Some(path) = find_thread(&entry.path(), id)? {
-                return Ok(Some(path));
-            }
-        }
-    }
-    Ok(None)
 }
 
 pub(crate) fn history_base(path: &Path) -> Result<Option<String>, String> {

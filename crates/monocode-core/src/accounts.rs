@@ -92,9 +92,7 @@ impl Profile {
         let (var, dir) = match kind {
             Kind::Codex => ("CODEX_HOME", ".codex"),
             Kind::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
-            _ => {
-                return Err("Native transcript transfer is not supported for this provider".into())
-            }
+            _ => return Err(format!("{} has no account home folder", kind.label())),
         };
         std::env::var_os(var)
             .filter(|v| !v.is_empty())
@@ -109,6 +107,25 @@ impl Profile {
         let Some(dir) = self.directory(kind)? else {
             return Ok(());
         };
+        // The account's folder replaces the CLI's own, and credentials in the
+        // environment would sign it in as someone else.
+        let (homes, credentials): (&[&str], &[&str]) = match kind {
+            Kind::Claude => (
+                &["CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR"],
+                &[
+                    "ANTHROPIC_API_KEY",
+                    "ANTHROPIC_AUTH_TOKEN",
+                    "CLAUDE_CODE_OAUTH_TOKEN",
+                ],
+            ),
+            Kind::Codex => (
+                &["CODEX_HOME"],
+                &["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"],
+            ),
+            _ => {
+                return Err("Provider account profiles are not supported for this provider".into())
+            }
+        };
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("Could not create the account directory: {e}"))?;
         #[cfg(unix)]
@@ -117,23 +134,11 @@ impl Profile {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
                 .map_err(|e| e.to_string())?;
         }
-        match kind {
-            Kind::Claude => {
-                command
-                    .env("CLAUDE_CONFIG_DIR", &dir)
-                    .env("CLAUDE_SECURESTORAGE_CONFIG_DIR", &dir)
-                    .env_remove("ANTHROPIC_API_KEY")
-                    .env_remove("ANTHROPIC_AUTH_TOKEN")
-                    .env_remove("CLAUDE_CODE_OAUTH_TOKEN");
-            }
-            Kind::Codex => {
-                command
-                    .env("CODEX_HOME", &dir)
-                    .env_remove("OPENAI_API_KEY")
-                    .env_remove("CODEX_API_KEY")
-                    .env_remove("CODEX_ACCESS_TOKEN");
-            }
-            _ => unreachable!(),
+        for var in homes {
+            command.env(var, &dir);
+        }
+        for var in credentials {
+            command.env_remove(var);
         }
         Ok(())
     }
