@@ -83,6 +83,7 @@ mod send_morph;
 mod services;
 mod session_mark;
 mod session_review;
+mod session_work;
 mod settings;
 mod shell;
 mod sound;
@@ -669,6 +670,7 @@ mod native_tests {
                             text: "Changed streaming tail".into(),
                             first: true,
                             sent_at: None,
+                            action: None,
                         }],
                         cx,
                     );

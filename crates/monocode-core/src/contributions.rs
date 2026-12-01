@@ -94,6 +94,18 @@ fn pull_request(text: &str) -> Option<String> {
         })
 }
 
+/// What a saved tool call must mention for `found` to possibly find a
+/// contribution in it: `git ... commit`, `gh pr ...` and GitHub's own tools,
+/// whose names are lowercased before they are compared. A backfill uses these
+/// to skip history without parsing it, so everything `found` detects must
+/// stay covered.
+pub const MENTIONS: [&str; 6] = ["commit", "gh pr", "github", "GitHub", "Github", "GITHUB"];
+
+/// Whether a saved tool call's text mentions one of `MENTIONS`.
+pub fn may_contribute(text: &str) -> bool {
+    MENTIONS.iter().any(|needle| text.contains(needle))
+}
+
 /// The contributions a finished tool call made. Only successful calls whose
 /// output confirms the work count: a commit's summary line, or `gh` naming
 /// the pull request it acted on.
@@ -371,6 +383,50 @@ mod tests {
         assert!(run("git commit --amend --no-edit", "[main 9e8d7c6] Fix")[0].amend);
         assert!(run("git commit -m x", "nothing to commit, working tree clean").is_empty());
         assert!(run("git status", "[main 3f2a91c] Fix login").is_empty());
+    }
+
+    #[test]
+    fn everything_found_is_covered_by_the_backfill_prefilter() {
+        let commit = "[main 3f2a91c] Fix login";
+        let pr = "https://github.com/acme/app/pull/42\n";
+        let mut calls = Vec::new();
+        for (command, output) in [
+            ("git commit -m x", commit),
+            ("git -c core.hooksPath=x commit -m x", commit),
+            ("git -C repo commit -m x", commit),
+            ("cd repo && git -ccore.hooksPath=x commit -m x", commit),
+            ("gh pr create --fill", pr),
+            ("gh pr merge 42", "merged pull request acme/app#42"),
+            (
+                "gh pr review 42 --approve",
+                "Approved pull request acme/app#42",
+            ),
+        ] {
+            let mut tool = ToolCall::new("call-1", "Bash");
+            tool.input = serde_json::json!({ "command": command }).to_string();
+            tool.output = output.into();
+            tool.state = ToolState::Completed;
+            calls.push(tool);
+        }
+        for name in [
+            "mcp__github__add_review_to_pr",
+            "mcp__GitHub__create_pull_request",
+            "mcp__codex_apps__github_add_review_to_pr",
+            "github_merge_pull_request",
+        ] {
+            let mut tool = ToolCall::new("call-2", name);
+            tool.input = serde_json::json!({"owner":"acme","repo":"app","pull_number":7,"pr_number":7,"repo_full_name":"acme/app"}).to_string();
+            tool.state = ToolState::Completed;
+            calls.push(tool);
+        }
+        for tool in calls {
+            assert!(!found(&tool).is_empty(), "{}: nothing found", tool.input);
+            let saved = serde_json::to_string(&tool).unwrap();
+            assert!(may_contribute(&saved), "{saved}");
+        }
+        assert!(!may_contribute(
+            r#"{"name":"Bash","input":"{\"command\":\"ls\"}"}"#
+        ));
     }
 
     #[test]

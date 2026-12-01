@@ -293,6 +293,7 @@ mod tests {
                 text: text.into(),
                 first: true,
                 sent_at: None,
+                action: None,
             };
             view.patch(0, vec![row("user", "Look"), row("assistant", "Done")], cx);
             assert!(view.hint_rows_for(&existing.to_string_lossy()).is_empty());

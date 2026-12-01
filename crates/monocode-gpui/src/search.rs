@@ -1204,6 +1204,7 @@ mod tests {
                     text: "saved needle message".into(),
                     first: true,
                     sent_at: None,
+                    action: None,
                 }],
             )
             .unwrap();

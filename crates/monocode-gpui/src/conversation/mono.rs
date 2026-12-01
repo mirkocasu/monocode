@@ -273,6 +273,7 @@ impl Conversation {
             text: value.to_string(),
             first: true,
             sent_at: self.transcript.read(cx).source_rows()[index].sent_at,
+            action: None,
         };
         locked(&self.store)?.write_rows(self.summary.id, index, std::slice::from_ref(&row))?;
         self.transcript

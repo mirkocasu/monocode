@@ -922,3 +922,232 @@ fn a_folder_without_git_records_nothing_whatever_the_language() {
         .unwrap()
         .is_none());
 }
+
+fn refs_of(f: &Fixture, session: &str) -> Vec<String> {
+    let listing = run_git(
+        &f.repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            &format!("refs/monocode/checkpoints/{session}/"),
+        ],
+    )
+    .unwrap();
+    String::from_utf8(listing)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn repositories_checkpoint_in_parallel_but_one_repository_takes_turns() {
+    let a = Fixture::new();
+    let b = Fixture::new();
+    let store = Store::new(a.dir.join("shared-checkpoints"));
+    let waits = |cwd: String, session: &'static str| {
+        let store = store.clone();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            store.begin_turn(session, &cwd, "first").unwrap();
+            done.send(()).unwrap();
+        });
+        finished
+    };
+    let nested = a.repo.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    store
+        .exclusive(a.cwd(), || {
+            let other_repository = waits(b.cwd().to_owned(), "other");
+            other_repository
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("a capture in another repository waits for this one");
+            let same_repository = waits(nested.to_str().unwrap().to_owned(), "same");
+            assert!(
+                same_repository
+                    .recv_timeout(std::time::Duration::from_millis(300))
+                    .is_err(),
+                "a folder of the locked repository must wait"
+            );
+            Ok(same_repository)
+        })
+        .unwrap()
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the waiting capture runs once the lock is released");
+}
+
+#[test]
+fn the_private_index_starts_from_the_checkouts_index_with_its_stat_data() {
+    let f = Fixture::new();
+    let stat_sizes = |index: &PrivateIndex| {
+        let listing = index.run(&["ls-files", "--debug"]).unwrap();
+        String::from_utf8(listing)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("size: "))
+            .filter_map(|line| line.split_whitespace().next()?.parse::<u64>().ok())
+            .collect::<Vec<_>>()
+    };
+    let fresh = PrivateIndex::new(&f.repo);
+    fresh.run(&["read-tree", "HEAD"]).unwrap();
+    assert!(stat_sizes(&fresh).iter().all(|size| *size == 0));
+
+    let seeded = PrivateIndex::new(&f.repo);
+    assert!(seeded.seed());
+    let sizes = stat_sizes(&seeded);
+    assert_eq!(sizes.len(), 2);
+    assert!(sizes.iter().all(|size| *size > 0), "{sizes:?}");
+}
+
+#[test]
+fn a_seeded_snapshot_still_sees_edits_to_files_git_was_told_to_ignore() {
+    let f = Fixture::new();
+    run_git(&f.repo, &["update-index", "--assume-unchanged", "a.txt"]).unwrap();
+    assert!(!PrivateIndex::new(&f.repo).seed());
+    f.store.begin_turn("session", f.cwd(), "first").unwrap();
+    f.write("a.txt", "edited behind the flag\n");
+    f.write("new.txt", "created\n");
+    f.store.finish_turn("session", f.cwd(), "first").unwrap();
+    let status = f.store.status("session", f.cwd()).unwrap();
+    assert_eq!(
+        status
+            .files
+            .iter()
+            .map(|file| file.relative.as_str())
+            .collect::<Vec<_>>(),
+        ["a.txt", "new.txt"]
+    );
+}
+
+#[test]
+fn a_snapshot_from_the_seeded_index_matches_the_working_tree_and_leaves_the_index_alone() {
+    let f = Fixture::new();
+    f.write("staged.txt", "staged only\n");
+    run_git(&f.repo, &["add", "staged.txt"]).unwrap();
+    let index = std::fs::read(f.repo.join(".git/index")).unwrap();
+    f.store.begin_turn("session", f.cwd(), "first").unwrap();
+    std::fs::remove_file(f.repo.join("staged.txt")).unwrap();
+    f.write("a.txt", "changed\n");
+    f.store.finish_turn("session", f.cwd(), "first").unwrap();
+    let status = f.store.status("session", f.cwd()).unwrap();
+    assert_eq!(
+        status
+            .files
+            .iter()
+            .map(|file| (file.relative.as_str(), file.status.as_str()))
+            .collect::<Vec<_>>(),
+        [("a.txt", "modified"), ("staged.txt", "deleted")]
+    );
+    assert_eq!(std::fs::read(f.repo.join(".git/index")).unwrap(), index);
+}
+
+#[test]
+fn only_the_newest_turns_keep_their_refs_and_the_review_still_works() {
+    let f = Fixture::new();
+    for turn in 0..(KEPT_TURNS + 1) {
+        let id = format!("turn{turn}");
+        f.store.begin_turn("session", f.cwd(), &id).unwrap();
+        f.write("a.txt", &format!("edit {turn}\n"));
+        f.store.finish_turn("session", f.cwd(), &id).unwrap();
+        // Commit dates have one-second resolution; keep turns apart.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+    }
+    let refs = refs_of(&f, "session");
+    assert_eq!(refs.len(), KEPT_TURNS * 2, "{refs:?}");
+    let last = format!("turn{KEPT_TURNS}");
+    assert!(refs.iter().any(|name| name.contains(&last)));
+    assert!(refs.iter().all(|name| !name.contains("/turn0/")));
+    let status = f.store.status("session", f.cwd()).unwrap();
+    assert_eq!(status.files.len(), 1);
+    assert!(status.files[0].undoable);
+    f.store.undo("session", f.cwd(), None).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("a.txt")).unwrap(),
+        "original\n"
+    );
+}
+
+#[test]
+fn a_failed_forget_keeps_the_recordings_for_a_retry() {
+    let f = Fixture::new();
+    f.store.begin_turn("session", f.cwd(), "first").unwrap();
+    f.write("a.txt", "changed\n");
+    f.store.finish_turn("session", f.cwd(), "first").unwrap();
+    let hidden = f.dir.join("hidden-git");
+    std::fs::rename(f.repo.join(".git"), &hidden).unwrap();
+    assert!(f.store.forget("session").is_err());
+    assert!(f.store.session_dir("session").exists());
+    std::fs::rename(&hidden, f.repo.join(".git")).unwrap();
+    f.store.forget("session").unwrap();
+    assert!(!f.store.session_dir("session").exists());
+    assert!(refs_of(&f, "session").is_empty());
+}
+
+#[test]
+fn one_hash_run_covers_many_files_and_one_unreadable_file_spares_the_rest() {
+    let f = Fixture::new();
+    let names: Vec<String> = (0..HASH_BATCH + 10).map(|n| format!("f{n}.txt")).collect();
+    for name in &names {
+        f.write(name, &format!("content of {name}\n"));
+    }
+    let change = |relative: &str| Change {
+        relative: relative.into(),
+        before: None,
+        after: None,
+        status: "added".into(),
+        additions: 0,
+        deletions: 0,
+    };
+    let changes: Vec<_> = names.iter().map(|name| change(name)).collect();
+    let hashes = Hashes::of(&f.repo, changes.iter());
+    for name in &names {
+        let expected = run_git(&f.repo, &["hash-object", "--", name]).unwrap();
+        assert_eq!(
+            hashes.oid(name),
+            Some(String::from_utf8(expected).unwrap().trim())
+        );
+    }
+    assert_eq!(hashes.oid("missing.txt"), None);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = f.repo.join(&names[3]);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&locked).is_err() {
+            let hashes = Hashes::of(&f.repo, changes.iter());
+            assert_eq!(hashes.oid(&names[3]), None);
+            assert!(hashes.oid(&names[4]).is_some());
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+}
+
+#[test]
+fn sessions_with_unchanged_reviews_are_not_parsed_again_when_looking_for_running_turns() {
+    let f = Fixture::new();
+    f.store.begin_turn("other", f.cwd(), "first").unwrap();
+    let root = std::fs::canonicalize(&f.repo).unwrap();
+    let review = f.store.session_dir("other").join("turn-review.json");
+    let backdate = |at: SystemTime| {
+        std::fs::File::options()
+            .write(true)
+            .open(&review)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    };
+    let old = SystemTime::now() - std::time::Duration::from_secs(60);
+    backdate(old);
+    let dirs = f.store.active_turns(&root, "session").unwrap();
+    assert_eq!(dirs, [f.store.session_dir("other")]);
+
+    // Same size and time, unreadable content: only a cache can still answer.
+    let length = std::fs::metadata(&review).unwrap().len() as usize;
+    std::fs::write(&review, vec![b'x'; length]).unwrap();
+    backdate(old);
+    assert_eq!(f.store.active_turns(&root, "session").unwrap(), dirs);
+
+    backdate(old + std::time::Duration::from_secs(1));
+    assert!(f.store.active_turns(&root, "session").is_err());
+}

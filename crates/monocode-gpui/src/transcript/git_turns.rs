@@ -2,15 +2,15 @@
 //! line follows its Git steps; once it settles, a card read from the commands
 //! it ran leads its Markdown reply.
 use super::*;
-use crate::conversation::git_actions::GitAction;
+use crate::session_work::{GitAction, report_of, runs};
 use crate::ui::icon;
 use crate::ui::{format_integer, tabular};
 use gpui::{AnyElement, Div};
-use monocode_core::git::{
-    CommitFile,
-    report::{self, Report, Run, Step},
+use monocode_core::git::CommitFile;
+use monocode_core::transcript::{
+    Role as RowRole,
+    git_report::{self as report, Report, Step},
 };
-use monocode_core::transcript::{Role as RowRole, tool_calls};
 
 /// The card shows this many files before a "more" line.
 const FILES: usize = 4;
@@ -31,49 +31,6 @@ impl GitCard {
 
 /// Commit-loaded file lists, by hash; `None` while one loads.
 pub(super) type CommitFiles = HashMap<String, Option<Arc<Vec<CommitFile>>>>;
-
-/// The shell commands of `rows`' tool calls, with output and success.
-fn runs(rows: &[Row]) -> Vec<(String, String, bool)> {
-    tool_calls(rows)
-        .filter_map(|(_, tool)| {
-            let shown = tool.presentation();
-            if shown.action != ToolAction::Run && shown.command.is_none() {
-                return None;
-            }
-            let command = shown.command.unwrap_or(shown.target);
-            Some((
-                command,
-                tool.output.into_string(),
-                tool.state == ToolState::Completed,
-            ))
-        })
-        .collect()
-}
-
-fn report_of(runs: &[(String, String, bool)]) -> Report {
-    let runs: Vec<_> = runs
-        .iter()
-        .map(|(command, output, ok)| Run {
-            command,
-            output,
-            ok: *ok,
-        })
-        .collect();
-    report::report(&runs)
-}
-
-/// The hash of the session's most recent commit, from any turn.
-pub(crate) fn latest_commit(rows: &[Row]) -> Option<String> {
-    rows.iter()
-        .rev()
-        .filter(|row| row.role == RowRole::Tool && row.text.contains("commit"))
-        .find_map(|row| {
-            report_of(&runs(std::slice::from_ref(row)))
-                .commits
-                .pop()
-                .map(|commit| commit.hash)
-        })
-}
 
 fn live_label(action: GitAction, step: Step) -> &'static str {
     match step {
@@ -131,12 +88,13 @@ impl TranscriptView {
         if self.mono || turn == 0 {
             return None;
         }
-        let prompt: String = self.source[prompt_start(&self.source, turn)..turn]
+        let mut prompts = self.source[prompt_start(&self.source, turn)..turn]
             .iter()
-            .filter(|row| row.role == RowRole::User)
-            .map(|row| row.text.as_str())
-            .collect();
-        let action = GitAction::from_message(&prompt)?;
+            .filter(|row| row.role == RowRole::User && row.first);
+        let action = prompts
+            .next()
+            .and_then(GitAction::of_row)
+            .filter(|_| prompts.next().is_none())?;
         let runs = runs(&self.source[turn..turn_end]);
         if self.streaming && turn_end == self.source.len() {
             let step = runs
@@ -681,6 +639,14 @@ mod tests {
             text,
             first: true,
             sent_at: None,
+            action: None,
+        }
+    }
+
+    fn pill(action: GitAction) -> Row {
+        Row {
+            action: Some(action.id().into()),
+            ..row("user", action.message().into())
         }
     }
 
@@ -718,7 +684,7 @@ mod tests {
                 view.patch(
                     0,
                     vec![
-                        row("user", "Commit and push your changes".into()),
+                        pill(GitAction::CommitPush),
                         row(
                             "tool",
                             bash("git status --short", " M a.rs\n", ToolState::Completed),
@@ -826,17 +792,108 @@ mod tests {
                             ),
                         ),
                         row("assistant", "Done".into()),
-                        row("user", "Commit your changes".into()),
+                        pill(GitAction::Commit),
                         row("assistant", "I changed nothing in this session.".into()),
                     ],
                     cx,
                 );
                 assert!(cards(view).is_empty());
-                assert_eq!(
-                    latest_commit(view.source_rows()).as_deref(),
-                    Some("abc1234"),
-                    "any turn's commit can still be pushed"
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_transcript_reports_only_the_rows_a_patch_changed(cx: &mut TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| TranscriptView::new())
+            })
+            .unwrap()
+        });
+        let edit = |path: &str| {
+            let mut call = ToolCall::new(path, "Edit");
+            call.input = serde_json::json!({ "file_path": path }).to_string();
+            call.state = ToolState::Completed;
+            row("tool", serde_json::to_string(&call).unwrap())
+        };
+        window
+            .update(cx, |view, _, cx| {
+                view.patch(0, vec![row("user", "Edit".into()), edit("/p/a.rs")], cx);
+                let first = view.read_work();
+                assert_eq!(first.paths, ["/p/a.rs"]);
+                assert_eq!(first.commit, Some(None));
+                assert_eq!(view.read_work(), Default::default(), "nothing changed");
+
+                view.patch(
+                    2,
+                    vec![
+                        edit("/p/b.rs"),
+                        row(
+                            "tool",
+                            bash(
+                                "git commit -m x",
+                                "[main abc1234] x\n 1 file changed\n",
+                                ToolState::Completed,
+                            ),
+                        ),
+                    ],
+                    cx,
                 );
+                let next = view.read_work();
+                assert_eq!(next.paths, ["/p/b.rs"], "the first turn is not read again");
+                assert_eq!(next.commit, Some(Some("abc1234".into())));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_typed_message_equal_to_a_pill_label_is_not_a_pill_turn(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| TranscriptView::new())
+            })
+            .unwrap()
+        });
+        let commit = "git commit -m x";
+        let rows = |first: Row| {
+            vec![
+                first,
+                row(
+                    "tool",
+                    bash(
+                        commit,
+                        "[main abc1234] x\n 1 file changed\n",
+                        ToolState::Completed,
+                    ),
+                ),
+                row("assistant", "Committed `abc1234`.".into()),
+            ]
+        };
+        window
+            .update(cx, |view, _, cx| {
+                view.patch(0, rows(row("user", GitAction::Commit.message().into())), cx);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, cx| {
+                assert!(cards(view).is_empty(), "no card for typed text");
+                assert!(
+                    view.rows.iter().any(|row| matches!(
+                        row.body,
+                        Body::Tool { .. } | Body::Phase { .. } | Body::WorkLine { .. }
+                    )),
+                    "its work stays"
+                );
+                view.patch(0, rows(pill(GitAction::Commit)), cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, _| {
+                assert_eq!(cards(view).len(), 1, "the same turn from the pill");
             })
             .unwrap();
     }

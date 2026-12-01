@@ -191,12 +191,14 @@ mod tests {
                         text: "Finish the integration".into(),
                         first: true,
                         sent_at: None,
+                        action: None,
                     },
                     Row {
                         role: RowRole::Assistant,
                         text: "The integration is partly implemented".into(),
                         first: true,
                         sent_at: None,
+                        action: None,
                     },
                 ];
                 if limited {
@@ -207,6 +209,7 @@ mod tests {
                         text: "rate_limit".into(),
                         first: true,
                         sent_at: None,
+                        action: None,
                     });
                 }
                 {

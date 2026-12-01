@@ -397,6 +397,7 @@ mod tests {
             text: text.into(),
             first: true,
             sent_at: None,
+            action: None,
         };
         view.update(cx, |view, cx| {
             view.patch(

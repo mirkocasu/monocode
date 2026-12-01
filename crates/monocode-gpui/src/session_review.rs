@@ -41,6 +41,10 @@ pub(crate) struct SessionReview {
     undo_locked: bool,
     generation: u64,
     store: Option<&'static Store>,
+    /// A reread is running.
+    loading: bool,
+    /// Git or the checkout changed while it ran, so its result is stale.
+    reread: bool,
     _load: Option<Task<()>>,
     /// Undo or Keep, which a reread or a new turn must not cancel: only its
     /// completion clears `acting`.
@@ -61,6 +65,8 @@ impl SessionReview {
             undo_locked: false,
             generation: 0,
             store: monocode_core::checkpoint::store(),
+            loading: false,
+            reread: false,
             _load: None,
             _action: None,
         }
@@ -71,13 +77,31 @@ impl SessionReview {
     fn valid(&self) -> bool {
         checkout(&self.cwd).is_some()
     }
-    /// The checkout the session works in; a worktree replaces the project.
-    pub(crate) fn set_cwd(&mut self, cwd: String, cx: &mut Context<Self>) {
-        if self.cwd != cwd {
+    /// The card follows the checkout the session works in (a worktree
+    /// replaces the project) and rereads it.
+    pub(crate) fn follow(&mut self, cwd: String, cx: &mut Context<Self>) {
+        if self.cwd == cwd {
+            self.refresh(cx);
+        } else {
             self.cwd = cwd;
+            self.restart();
             self.publish(Ok(CheckpointStatus::default()), cx);
             self.refresh(cx);
         }
+    }
+    /// Git changed in `project`: a session working there rereads its record,
+    /// which drops files that were committed or reverted.
+    pub(crate) fn git_changed(&mut self, project: &str, cx: &mut Context<Self>) {
+        if self.cwd == project {
+            self.refresh(cx);
+        }
+    }
+    /// Drops a reread in flight, whose result belongs to an earlier state.
+    fn restart(&mut self) {
+        self.generation += 1;
+        self.loading = false;
+        self.reread = false;
+        self._load = None;
     }
     /// sessionReviewCache.startTurn: a new turn clears the card until it settles.
     pub(crate) fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
@@ -87,8 +111,7 @@ impl SessionReview {
         self.busy = busy;
         // The settled turn is reread by the conversation's refresh.
         if busy {
-            self.generation += 1;
-            self._load = None;
+            self.restart();
             self.publish(Ok(CheckpointStatus::default()), cx);
         }
         cx.notify();
@@ -104,6 +127,7 @@ impl SessionReview {
         self.publish(Ok(CheckpointStatus { files }), cx);
     }
     /// Reread the recorded turn, as after a turn, Git change or reload.
+    /// Rereads asked for while one runs collapse into one more afterwards.
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         if !self.valid() || self.busy {
             return;
@@ -111,16 +135,26 @@ impl SessionReview {
         let Some(store) = self.store else {
             return;
         };
-        self.generation += 1;
+        if self.loading {
+            self.reread = true;
+            return;
+        }
+        self.loading = true;
         let generation = self.generation;
         let (session, cwd) = (self.session.to_string(), self.cwd.clone());
         let work = cx
             .background_executor()
-            .spawn(async move { store.exclusive(|s| s.status(&session, &cwd)) });
+            .spawn(async move { store.status(&session, &cwd) });
         self._load = Some(cx.spawn(async move |this, cx| {
             let status = work.await;
             let _ = this.update(cx, |this, cx| {
-                if this.generation == generation && !this.busy {
+                if this.generation != generation {
+                    return;
+                }
+                this.loading = false;
+                if std::mem::take(&mut this.reread) {
+                    this.refresh(cx);
+                } else if !this.busy {
                     this.publish(status, cx);
                 }
             });
@@ -149,14 +183,14 @@ impl SessionReview {
         };
         self.acting = Some(action);
         cx.notify();
-        self.generation += 1;
+        self.restart();
         let generation = self.generation;
         let (session, cwd) = (self.session.to_string(), self.cwd.clone());
         let work = cx.background_executor().spawn(async move {
-            store.exclusive(|s| match action {
-                Action::Keep => s.keep(&session, &cwd, None),
-                Action::Undo => s.undo(&session, &cwd, None),
-            })
+            match action {
+                Action::Keep => store.keep(&session, &cwd, None),
+                Action::Undo => store.undo(&session, &cwd, None),
+            }
         });
         self._action = Some(cx.spawn(async move |this, cx| {
             let status = work.await;
@@ -534,6 +568,97 @@ mod tests {
             assert!(review.acting.is_none(), "Undo and Keep are enabled again");
         });
         assert_eq!(changed.get(), 1, "the git views hear about the rewrite");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn repo_with_recorded_turn() -> (std::path::PathBuf, &'static Store, String) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "monocode-review-reread-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            ));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init"]);
+        std::fs::write(repo.join("a.txt"), "original\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "initial"]);
+        let store: &'static Store = Box::leak(Box::new(Store::new(root.join("checkpoints"))));
+        let cwd = repo.to_string_lossy().into_owned();
+        store.begin_turn("1", &cwd, "turn").unwrap();
+        std::fs::write(repo.join("a.txt"), "changed\n").unwrap();
+        store.finish_turn("1", &cwd, "turn").unwrap();
+        (root, store, cwd)
+    }
+
+    #[gpui::test]
+    fn git_changes_during_a_reread_collapse_into_one_more_and_only_its_result_stays(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, store, cwd) = repo_with_recorded_turn();
+        let review = cx.new(|_| {
+            let mut review = SessionReview::new(1, cwd.clone());
+            review.store = Some(store);
+            review
+        });
+        review.update(cx, |review, cx| review.refresh(cx));
+        cx.run_until_parked();
+        review.read_with(cx, |review, _| assert_eq!(review.files.len(), 1));
+
+        // The user discards the file while a reread is on its way.
+        review.update(cx, |review, cx| {
+            review.refresh(cx);
+            assert!(review.loading);
+            std::fs::write(std::path::Path::new(&cwd).join("a.txt"), "original\n").unwrap();
+            for _ in 0..3 {
+                review.git_changed(&cwd, cx);
+            }
+            review.git_changed("/another/project", cx);
+            assert!(review.reread, "asked again, not started again");
+        });
+        cx.run_until_parked();
+        review.read_with(cx, |review, _| {
+            assert!(!review.loading && !review.reread);
+            assert!(review.files.is_empty(), "{:?}", review.files);
+        });
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[gpui::test]
+    fn a_reread_of_the_old_checkout_never_lands_after_the_card_moved(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, store, cwd) = repo_with_recorded_turn();
+        let review = cx.new(|_| {
+            let mut review = SessionReview::new(1, cwd.clone());
+            review.store = Some(store);
+            review
+        });
+        review.update(cx, |review, cx| {
+            review.refresh(cx);
+            review.follow(root.to_string_lossy().into_owned(), cx);
+        });
+        cx.run_until_parked();
+        review.read_with(cx, |review, _| {
+            assert!(review.files.is_empty(), "the old checkout's files are gone");
+            assert!(!review.loading);
+        });
         let _ = std::fs::remove_dir_all(root);
     }
 }

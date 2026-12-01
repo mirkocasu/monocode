@@ -306,6 +306,7 @@ mod tests {
             text: text.into(),
             first,
             sent_at: None,
+            action: None,
         };
         let tool = serde_json::to_string(&crate::tool::ToolCall::new("t", "Bash")).unwrap();
         let mut rows = Vec::new();

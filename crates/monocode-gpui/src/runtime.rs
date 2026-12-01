@@ -174,7 +174,7 @@ fn run_turn_using(
         persisted.plan = false;
         persisted.operator = false;
         persisted.orchestrator = false;
-        let start = transcript.begin_prompt(launch.prompt_role(), launch.prompt_sent_at(), &prompt);
+        let start = launch.begin_prompt(&mut transcript, &prompt);
         let started_at = transcript.rows[start].sent_at;
         transcript.attach_files(&launch.attachments);
         // Show the working receipt while connecting, before the first token.
@@ -402,11 +402,10 @@ fn run_turn_using(
             let id = monocode_core::checkpoint::new_turn_id();
             let session = summary.id.to_string();
             // Capture errors are persisted and shown in the review.
-            let _ = store.exclusive(|store| {
-                // An interrupted turn continues with this session's edit evidence.
-                store.capture(&session, cwd, &edited_paths(&transcript.rows[..turn_start]))?;
-                store.begin_turn(&session, cwd, &id)
-            });
+            // An interrupted turn continues with this session's edit evidence.
+            let _ = store
+                .capture(&session, cwd, &edited_paths(&transcript.rows[..turn_start]))
+                .and_then(|()| store.begin_turn(&session, cwd, &id));
             checkpoint = Some((cwd.to_owned(), id));
         }
         let mut prompt = provider::prepare_prompt(
@@ -887,10 +886,9 @@ fn run_turn_using(
     {
         // The provider has exited, so this snapshot is the turn's settled result.
         let session = summary.id.to_string();
-        let _ = store.exclusive(|store| {
-            store.capture(&session, cwd, &edited_paths(&transcript.rows[turn_start..]))?;
-            store.finish_turn(&session, cwd, id)
-        });
+        let _ = store
+            .capture(&session, cwd, &edited_paths(&transcript.rows[turn_start..]))
+            .and_then(|()| store.finish_turn(&session, cwd, id));
     }
     let (start, rows, mut status, mut end) = if !history_loaded {
         // A rejected preflight has no row baseline. Writing an error at row 0

@@ -5,163 +5,52 @@
 //! Once a step lands the pill moves on: staged work offers Commit, and an
 //! unpushed commit offers Push.
 use super::*;
+use crate::session_work::GitAction;
 use crate::ui::icon;
-
-/// Read older pages without installing their transcript payload in the UI.
-pub(super) fn restored_session_edits(
-    store: &monocode_core::store::Store,
-    session: i64,
-    rows: &[monocode_core::transcript::Row],
-) -> Result<Vec<String>, String> {
-    let mut paths = monocode_core::transcript::edited_paths(rows);
-    if let Some(before) = store.history_before(session)? {
-        for path in
-            monocode_core::transcript::edited_paths(&store.load_before(session, before, true)?.rows)
-        {
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
-        }
-    }
-    Ok(paths)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum GitAction {
-    Stage,
-    Commit,
-    CommitPush,
-    /// The follow-up to Commit, never offered in the menu.
-    Push,
-}
 
 /// The action the pill offers: the last one picked, across sessions.
 #[derive(Clone, Copy)]
 struct LastGitAction(GitAction);
 impl gpui::Global for LastGitAction {}
 
-impl GitAction {
-    pub(crate) const ALL: [Self; 3] = [Self::Stage, Self::Commit, Self::CommitPush];
-    const EVERY: [Self; 4] = [Self::Stage, Self::Commit, Self::CommitPush, Self::Push];
-    pub(crate) fn id(self) -> &'static str {
-        match self {
-            Self::Stage => "stage",
-            Self::Commit => "commit",
-            Self::CommitPush => "commit-push",
-            Self::Push => "push",
-        }
-    }
-    fn from_id(id: &str) -> Option<Self> {
-        Self::EVERY.into_iter().find(|action| action.id() == id)
-    }
-    /// The action a sent pill message asked for.
-    pub(crate) fn from_message(text: &str) -> Option<Self> {
-        Self::EVERY
-            .into_iter()
-            .find(|action| action.message() == text.trim())
-    }
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Stage => "Stage",
-            Self::Commit => "Commit",
-            Self::CommitPush => "Commit & push",
-            Self::Push => "Push",
-        }
-    }
-    fn description(self) -> &'static str {
-        match self {
-            Self::Stage => "Stage only this session's changes",
-            Self::Commit => "Stage and commit with a written message",
-            Self::CommitPush => "Commit, then push the branch",
-            Self::Push => "Push this session's commits",
-        }
-    }
-    pub(crate) fn icon(self) -> &'static str {
-        match self {
-            Self::Stage => "plus",
-            Self::Commit => "git-commit",
-            Self::CommitPush | Self::Push => "cloud-upload",
-        }
-    }
-    /// The icon a sent action's message carries in the transcript.
-    pub(crate) fn message_icon(text: &str) -> Option<&'static str> {
-        Self::from_message(text).map(Self::icon)
-    }
-    /// What the transcript shows for the turn.
-    pub(crate) fn message(self) -> &'static str {
-        match self {
-            Self::Stage => "Stage your changes",
-            Self::Commit => "Commit your changes",
-            Self::CommitPush => "Commit and push your changes",
-            Self::Push => "Push your commits",
-        }
-    }
-    /// What the agent receives instead.
-    pub(crate) fn prompt(self) -> String {
-        if self == Self::Push {
-            return "Push the current branch with git.\n\nDo not stage, commit, amend or change anything else. Use `git push`, or `git push -u origin <branch>` when the branch has no upstream. Never force-push. If the push is rejected, stop and report it; do not pull, rebase or merge.\n\nFinish with a short reply saying where it was pushed.".into();
-        }
-        let task = match self {
-            Self::Stage => "Stage the changes you made in this session with git. Do not commit.",
-            Self::Commit => "Commit the changes you made in this session with git.",
-            Self::CommitPush | Self::Push => {
-                "Commit the changes you made in this session with git, then push the branch."
-            }
-        };
-        let mut rules = vec![
-            "Work out which files you created, edited, renamed or deleted in this session from this conversation, then check them against `git status` and `git diff`.",
-            "Name every path explicitly. Never use `git add .`, `git add -A`, `git add -u`, `git commit -a` or any other repository-wide form.",
-            "If a file also holds changes that are not yours, take only your own hunks when you can separate them reliably (for example with `git apply --cached`). Otherwise leave that file out and say why.",
-            "Leave everything else as it is: do not unstage, stash, reset, check out, or discard any other change.",
-        ];
-        if self != Self::Stage {
-            rules.extend([
-                "Commit only your paths, listing them explicitly (`git commit -m \"…\" -- <paths>`), so anything someone else staged stays out of the commit. If you staged partial hunks, check that `git diff --cached` holds nothing but your changes and commit the index instead.",
-                "Write the message from what you did and why: a short summary line, then a body only if the change needs explaining. Follow the style of `git log`.",
-                "Do not amend, and do not skip hooks. If a hook fails because of your change, fix it and retry; otherwise stop and report the failure.",
-            ]);
-        }
-        rules.push(match self {
-            Self::Stage | Self::Commit => "Do not push.",
-            Self::CommitPush | Self::Push => {
-                "Then push the current branch (`git push`, or `git push -u origin <branch>` when it has no upstream). Never force-push. If the push is rejected, stop and report it; do not pull, rebase or merge."
-            }
-        });
-        let report = match self {
-            Self::Stage => "the output of `git diff --cached --stat`",
-            Self::Commit => "the commit's short hash and summary line, and the files it includes",
-            Self::CommitPush | Self::Push => {
-                "the commit's short hash and summary line, the files it includes, and where it was pushed"
-            }
-        };
-        format!(
-            "{task}\n\nOther agents and the user may be working in this same checkout, so the working tree can hold changes that are not yours. Include only what you changed:\n\n{}\n\nIf you changed nothing in this session, say so and stop. Otherwise finish with a short reply listing {report}, plus any changes you deliberately left out.",
-            rules
-                .iter()
-                .map(|rule| format!("- {rule}"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        )
-    }
-}
-
 impl Conversation {
-    pub(super) fn remember_session_edits(&mut self, paths: Vec<String>) {
+    /// Adds `paths` to this session's edits, resolved against its checkout;
+    /// returns the ones that were new.
+    pub(super) fn remember_session_edits(&mut self, paths: Vec<String>) -> Vec<String> {
+        let mut fresh = Vec::new();
         for path in paths {
-            let path = monocode_core::files::resolve_path(
+            let resolved = monocode_core::files::resolve_path(
                 Path::new(&path),
                 Path::new(self.execution_cwd()),
             )
             .to_string_lossy()
             .into_owned();
-            if !self.session_edits.contains(&path) {
-                self.session_edits.push(path);
+            if self.session_edits_seen.insert(resolved.clone()) {
+                self.session_edits.push(resolved);
+                fresh.push(path);
             }
+        }
+        fresh
+    }
+    /// Reads the tool rows that changed since the last read: new edits join
+    /// the saved set, and a commit becomes the one the pill may push.
+    fn absorb_work(&mut self, cx: &mut Context<Self>) {
+        let work = self.transcript.update(cx, |view, _| view.read_work());
+        let fresh = self.remember_session_edits(work.paths);
+        if !fresh.is_empty() {
+            let (store, session) = (self.store.clone(), self.summary.id);
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = locked(&store).and_then(|s| s.add_session_edits(session, &fresh));
+                })
+                .detach();
+        }
+        if let Some(commit) = work.commit {
+            self.latest_commit = commit;
         }
     }
     pub(super) fn collect_session_edits(&mut self, cx: &mut Context<Self>) {
-        let paths = monocode_core::transcript::edited_paths(self.transcript.read(cx).source_rows());
-        self.remember_session_edits(paths);
+        self.absorb_work(cx);
         if self.review.read(cx).session().1 != self.execution_cwd() {
             self.session_git = Default::default();
             self.session_unpushed = false;
@@ -171,6 +60,7 @@ impl Conversation {
     /// Recheck only this conversation's files, also when Git changes outside
     /// a turn. A late read must never publish into another working copy.
     pub(crate) fn refresh_git_actions(&mut self, cx: &mut Context<Self>) {
+        self.absorb_work(cx);
         self.session_edits_generation = self.session_edits_generation.wrapping_add(1);
         let generation = self.session_edits_generation;
         if !self.history_loaded() || self.busy || self.is_remote() || self.mono.is_some() {
@@ -187,8 +77,7 @@ impl Conversation {
         let cwd = self.execution_cwd().to_owned();
         let work_cwd = cwd.clone();
         let paths = self.session_edits.clone();
-        let commit =
-            crate::transcript::git_turns::latest_commit(self.transcript.read(cx).source_rows());
+        let commit = self.latest_commit.clone();
         let work = cx.background_executor().spawn(async move {
             let cwd = Path::new(&work_cwd);
             let changes = monocode_core::git::session_changes(cwd, &paths).unwrap_or_default();
@@ -340,7 +229,7 @@ impl Conversation {
         }
         let mut message = self.message(action.message().to_owned(), Vec::new(), None, cx);
         message.prepared_prompt = Some(action.prompt());
-        self.launch_message(message, None, cx);
+        self.launch_action(message, None, Some(action.id().to_owned()), cx);
         cx.notify();
     }
     /// The split pill: run the current action, or pick another from the
@@ -503,6 +392,7 @@ mod tests {
             text,
             first: true,
             sent_at: None,
+            action: None,
         };
         store
             .write_rows(
@@ -663,6 +553,7 @@ mod tests {
             text: text.into(),
             first: true,
             sent_at: None,
+            action: None,
         };
         store
             .write_rows(
@@ -780,6 +671,11 @@ mod tests {
                         .collect::<String>(),
                     "Stage your changes"
                 );
+                assert_eq!(
+                    rows.iter().find_map(GitAction::of_row),
+                    Some(GitAction::Stage),
+                    "the row records the action that sent it"
+                );
                 // The composer keeps its own selections for the next message.
                 assert!(view.settings.plan);
             })
@@ -837,10 +733,51 @@ mod tests {
                     GitAction::Stage,
                     "Push never becomes the habit"
                 );
+                let rows = view.transcript.read(cx).source_rows();
                 assert_eq!(
-                    GitAction::from_message("Push your commits"),
-                    Some(GitAction::Push)
+                    rows.iter().find_map(GitAction::of_row),
+                    Some(GitAction::Push),
+                    "the sent row records the action"
                 );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn typing_a_pills_message_sends_an_ordinary_turn(cx: &mut TestAppContext) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut summary = store.create("codex", "/missing/git-typed").unwrap();
+        summary.provider = "fixture".into();
+        let window = cx.update(|cx| {
+            input::bind(cx);
+            crate::popover::bind(cx);
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = Conversation::new(summary, Arc::new(Mutex::new(store)), cx);
+                    view.loaded = true;
+                    view.summary.has_messages = true;
+                    view
+                })
+            })
+            .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(visual, |view, _, cx| {
+                view.input.update(cx, |input, cx| {
+                    input.set_text(GitAction::Commit.message().into(), cx)
+                });
+                view.send(cx);
+                assert!(view.busy);
+                let rows = view.transcript.read(cx).source_rows();
+                assert_eq!(
+                    rows.iter()
+                        .filter(|row| row.is_prompt())
+                        .map(|row| row.text.as_str())
+                        .collect::<String>(),
+                    GitAction::Commit.message()
+                );
+                assert_eq!(rows.iter().find_map(GitAction::of_row), None);
             })
             .unwrap();
     }
@@ -895,12 +832,27 @@ mod tests {
     }
 
     #[test]
-    fn sent_actions_carry_their_icon() {
+    fn only_a_row_that_records_an_action_is_one() {
+        let row = |text: &str, action: Option<&str>| Row {
+            role: "user".into(),
+            text: text.into(),
+            first: true,
+            sent_at: None,
+            action: action.map(str::to_owned),
+        };
         assert_eq!(
-            GitAction::message_icon("Commit and push your changes"),
+            GitAction::of_row(&row("Commit and push your changes", Some("commit-push")))
+                .map(GitAction::icon),
             Some("cloud-upload")
         );
-        assert_eq!(GitAction::message_icon("Commit your changes please"), None);
+        for action in GitAction::EVERY {
+            assert_eq!(GitAction::of_row(&row(action.message(), None)), None);
+            assert_eq!(
+                GitAction::of_row(&row("anything", Some(action.id()))),
+                Some(action)
+            );
+        }
+        assert_eq!(GitAction::of_row(&row("Commit", Some("unknown"))), None);
     }
 
     #[test]

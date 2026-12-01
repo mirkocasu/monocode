@@ -279,10 +279,22 @@ pub struct TurnRequest {
     pub mono_message_id: Option<String>,
     pub mono_sent_at: Option<u64>,
     pub internal_message: bool,
+    /// The app action that sent the prompt, which its row records.
+    pub action: Option<String>,
     pub attachments: Vec<std::path::PathBuf>,
 }
 
 impl TurnRequest {
+    /// Starts the message that opens the turn, in `transcript`.
+    pub fn begin_prompt(
+        &self,
+        transcript: &mut crate::transcript::Transcript,
+        prompt: &str,
+    ) -> usize {
+        let at = transcript.begin_prompt(self.prompt_role(), self.prompt_sent_at(), prompt);
+        transcript.rows[at].action.clone_from(&self.action);
+        at
+    }
     /// The role of the message that opens the turn.
     pub fn prompt_role(&self) -> crate::transcript::Role {
         if self.internal_message {

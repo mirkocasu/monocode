@@ -498,6 +498,7 @@ fn a_provider_pick_reads_the_handoff_brief_off_the_main_thread(cx: &mut TestAppC
         text: text.into(),
         first: true,
         sent_at: None,
+        action: None,
     };
     let rows = vec![
         row(RowRole::User, "Fix the parser"),
@@ -536,6 +537,7 @@ fn a_turn_launched_early_reads_the_same_handoff_brief() {
         text: "The parser now accepts trailing commas.".into(),
         first: true,
         sent_at: None,
+        action: None,
     }];
     let brief = HandoffBrief::new(rows.clone());
     let launched = brief.clone();
@@ -740,6 +742,7 @@ fn streamed_rows_redraw_the_transcript_without_notifying_the_conversation(cx: &m
                     text: text.into(),
                     first: true,
                     sent_at: None,
+                    action: None,
                 };
                 view.apply_update(Update::rows(0, &[row], "Streaming…"), &mut run, cx);
             }

@@ -72,6 +72,7 @@ mod tests {
             text: text.into(),
             first: true,
             sent_at: None,
+            action: None,
         }
     }
     fn answered_by(provider: &str) -> monocode_core::agent::TurnInfo {

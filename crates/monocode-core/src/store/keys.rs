@@ -18,9 +18,10 @@ pub const APP_LAUNCH: &str = "operator-app-launch:";
 pub const SIDE_QUESTIONS: &str = "btw:";
 pub const VISUAL_DISCOVERY: &str = "visual-discovery:";
 pub const CONTRIBUTIONS_SCANNED: &str = "contributions-scanned:";
+pub const SESSION_EDITS: &str = "session-edits:";
 
 /// Each is `<prefix><session>` alone, or `<prefix><session>:<rest>`.
-pub(super) const OWNED: [&str; 14] = [
+pub(super) const OWNED: [&str; 15] = [
     AGENT,
     FOLLOW_UP,
     REMOTE_AGENT,
@@ -35,6 +36,7 @@ pub(super) const OWNED: [&str; 14] = [
     VISUAL_DISCOVERY,
     CONTRIBUTIONS_SCANNED,
     WORK_STAMP,
+    SESSION_EDITS,
 ];
 
 pub fn agent(session: i64) -> String {
@@ -92,6 +94,10 @@ pub fn side_questions(session: i64) -> String {
 /// The provider session a visual discovery last ran for, per provider and account.
 pub fn visual_discovery(session: i64, provider: &str, account: &str) -> String {
     format!("{VISUAL_DISCOVERY}{session}:{provider}:{account}")
+}
+/// The files the session's edit tools changed, as a JSON list.
+pub fn session_edits(session: i64) -> String {
+    format!("{SESSION_EDITS}{session}")
 }
 /// Marks a session whose saved history was already scanned for contributions.
 pub fn contributions_scanned(session: i64) -> String {

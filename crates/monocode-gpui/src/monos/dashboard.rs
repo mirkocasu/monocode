@@ -110,9 +110,6 @@ pub(super) fn merged_on(items: &[Contribution], day: NaiveDate) -> usize {
         .len()
 }
 
-/// What a saved tool call must mention to possibly be a contribution.
-const MENTIONS: [&str; 4] = ["git commit", "git -C", "gh pr", "pull_request"];
-
 /// Finds the contributions in a session's saved history, once. Later ones
 /// are recorded as its turns run. Sessions that never ran a matching command
 /// are ruled out by SQLite and never loaded.
@@ -123,7 +120,10 @@ fn scan(store: &Database, session: i64) {
         if store.setting(&key).ok().flatten().is_some() {
             return;
         }
-        if !store.session_mentions(session, &MENTIONS).unwrap_or(true) {
+        if !store
+            .session_mentions(session, &contributions::MENTIONS)
+            .unwrap_or(true)
+        {
             let _ = store.save_setting(&key, "1");
             return;
         }
@@ -142,7 +142,7 @@ fn scan(store: &Database, session: i64) {
     // Git runs without the store lock.
     let resolved: Vec<_> = (0..rows.len())
         .filter(|&at| rows[at].role == RowRole::Tool && rows[at].first)
-        .filter(|&at| MENTIONS.iter().any(|w| message_text(&rows, at).contains(w)))
+        .filter(|&at| contributions::may_contribute(&message_text(&rows, at)))
         .filter_map(|at| tool_call(&rows, at))
         .flat_map(|tool| contributions::found(&tool))
         .map(|found| {
@@ -1061,6 +1061,65 @@ mod tests {
         assert_eq!(days.iter().map(Day::count).sum::<u32>(), 5);
         assert_eq!(merged_on(&items, today), 2);
         assert_eq!(merged_on(&items, yesterday), 0);
+    }
+
+    #[test]
+    fn the_backfill_finds_what_live_recording_finds() {
+        use monocode_core::{
+            store::Store,
+            tool::{ToolCall, ToolState},
+            transcript::Row,
+        };
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let session = store.create("codex", "/nonexistent-checkout").unwrap().id;
+        let tool = |id: &str, name: &str, input: serde_json::Value, output: &str| {
+            let mut call = ToolCall::new(id, name);
+            call.input = input.to_string();
+            call.output = output.into();
+            call.state = ToolState::Completed;
+            Row {
+                role: RowRole::Tool,
+                text: serde_json::to_string(&call).unwrap(),
+                first: true,
+                sent_at: None,
+                action: None,
+            }
+        };
+        store
+            .write_rows(
+                session,
+                0,
+                &[
+                    tool(
+                        "c1",
+                        "Bash",
+                        serde_json::json!({"command":"git -c core.hooksPath=x commit -m x"}),
+                        "[main 3f2a91c] x",
+                    ),
+                    tool(
+                        "c2",
+                        "mcp__github__add_review_to_pr",
+                        serde_json::json!({"repo_full_name":"acme/app","pr_number":42}),
+                        "",
+                    ),
+                ],
+            )
+            .unwrap();
+        let store: Database = Arc::new(std::sync::Mutex::new(store));
+        scan(&store, session);
+        let items = locked(&store)
+            .unwrap()
+            .contributions(&[session], 0)
+            .unwrap();
+        let mut found: Vec<_> = items
+            .iter()
+            .map(|c| (c.kind, c.reference.as_str()))
+            .collect();
+        found.sort_by_key(|(_, reference)| *reference);
+        assert_eq!(
+            found,
+            [(Kind::Commit, "3f2a91c"), (Kind::Review, "acme/app#42@c2")]
+        );
     }
 
     #[test]

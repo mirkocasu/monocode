@@ -532,6 +532,7 @@ mod tests {
             text: text.into(),
             first: true,
             sent_at: None,
+            action: None,
         }
     }
 
@@ -826,6 +827,7 @@ mod tests {
                 .to_string(),
                 first: true,
                 sent_at: None,
+                action: None,
             };
             view.patch(assistant, vec![manifest, row("assistant", "Answer")], cx);
             assert!(

@@ -513,6 +513,7 @@ mod tests {
             text: text.into(),
             first,
             sent_at: None,
+            action: None,
         }
     }
 

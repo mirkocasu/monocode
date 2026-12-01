@@ -124,6 +124,7 @@ fn only_a_finished_edit_earns_the_outgoing_recap() {
             text: serde_json::to_string(&tool).unwrap(),
             first: true,
             sent_at: None,
+            action: None,
         }
     };
     assert!(!handoff::has_edits(&[]));

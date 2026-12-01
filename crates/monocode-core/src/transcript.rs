@@ -4,6 +4,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
 pub mod attachments;
+pub mod git_report;
 
 pub const ROW_BYTES: usize = 2048;
 
@@ -125,6 +126,10 @@ pub struct Row {
     /// Wall-clock send time on the first row; older histories may not have one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_at: Option<u64>,
+    /// The app action that started this user message, by id, so it is never
+    /// inferred from the text. Only the first row of a message carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
 }
 impl Row {
     pub fn is_prompt(&self) -> bool {
@@ -236,6 +241,7 @@ impl Transcript {
             text: String::new(),
             first: true,
             sent_at: Some(crate::time::now_ms()),
+            action: None,
         });
         ix
     }
@@ -298,6 +304,7 @@ impl Transcript {
                     text: String::new(),
                     first: false,
                     sent_at: None,
+                    action: None,
                 });
                 continue;
             }
@@ -310,6 +317,7 @@ impl Transcript {
                     text: String::new(),
                     first: false,
                     sent_at: None,
+                    action: None,
                 });
             }
         }
@@ -418,6 +426,7 @@ mod tests {
                 text: serde_json::to_string(&tool).unwrap(),
                 first: true,
                 sent_at: None,
+                action: None,
             }
         };
         let rows = vec![
@@ -446,6 +455,7 @@ mod tests {
                 text: "A plain question".into(),
                 first: true,
                 sent_at: None,
+                action: None,
             },
             row(
                 "fileChange",
@@ -467,6 +477,7 @@ mod tests {
             text: serde_json::to_string(&tool).unwrap(),
             first: true,
             sent_at: None,
+            action: None,
         }];
         assert_eq!(edited_paths(&rows), ["/repo/analysis.ipynb"]);
     }

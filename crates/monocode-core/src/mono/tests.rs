@@ -175,6 +175,7 @@ fn delivery_receipt_is_saved_with_the_user_message() {
         text: "hello".into(),
         first: true,
         sent_at: None,
+        action: None,
     };
     db.deliver_follow_up(session.id, 0, std::slice::from_ref(&row), "message-1")
         .unwrap();

@@ -774,6 +774,7 @@ fn the_activity_tab_keeps_its_turn_when_older_turns_load(cx: &mut TestAppContext
         text: text.into(),
         first: true,
         sent_at: None,
+        action: None,
     };
     let transcript = s
         .manager
@@ -2896,6 +2897,7 @@ fn a_visual_the_roster_keeps_without_a_body_is_read_from_the_chat(cx: &mut TestA
                 text: source.clone(),
                 first: true,
                 sent_at: Some(10),
+                action: None,
             }],
         )
         .unwrap();

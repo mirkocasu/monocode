@@ -77,8 +77,8 @@ fn image_lightbox_opens_from_composer_and_sent_images_and_restores_focus(cx: &mu
         });
         let transcript = shell.sessions[&active].read(cx).transcript.clone();
         transcript.update(cx, |view, cx| view.patch(0, vec![
-            monocode_core::transcript::Row { role: RowRole::User, text: "Look at this".into(), first: true, sent_at: None },
-            monocode_core::transcript::Row { role: RowRole::Attachments, text: serde_json::json!([{"kind":"image", "name":"Persisted image", "mimeType":"image/svg+xml", "data":data}]).to_string(), first: true, sent_at: None },
+            monocode_core::transcript::Row { role: RowRole::User, text: "Look at this".into(), first: true, sent_at: None, action: None },
+            monocode_core::transcript::Row { role: RowRole::Attachments, text: serde_json::json!([{"kind":"image", "name":"Persisted image", "mimeType":"image/svg+xml", "data":data}]).to_string(), first: true, sent_at: None, action: None },
         ], cx));
     }).unwrap();
     visual.refresh().unwrap();

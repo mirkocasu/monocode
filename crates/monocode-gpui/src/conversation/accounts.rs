@@ -637,6 +637,7 @@ mod tests {
                 text: text.into(),
                 first: true,
                 sent_at: None,
+                action: None,
             };
             for role in ["error", "system"] {
                 view.transcript.update(cx, |v, cx| {

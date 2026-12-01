@@ -5,9 +5,10 @@
 //! Shared reviews require successful edit evidence for each displayed file,
 //! without inferring which process owns individual lines. Synchronous: callers
 //! run these on a background executor.
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -44,12 +45,28 @@ enum FileState {
     Skipped,
 }
 
+/// Turns whose snapshot refs are kept in the repository; older ones are
+/// pruned when a turn finishes.
+const KEPT_TURNS: usize = 3;
+
 /// Per-session recordings under the app's data directory. Every operation
-/// runs under one lock, as the Tauri `CheckpointStore` did.
+/// takes its checkout's lock itself, so sessions in other repositories never
+/// wait for it.
 #[derive(Clone)]
 pub struct Store {
     root: PathBuf,
-    gate: Arc<Mutex<()>>,
+    gates: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
+    reviews: Arc<Mutex<HashMap<PathBuf, ReviewSummary>>>,
+}
+
+/// What `active_turns` needs of a session's `turn-review.json`, kept while the
+/// file is unchanged so that scanning every session does not parse them all.
+#[derive(Clone)]
+struct ReviewSummary {
+    modified: SystemTime,
+    len: u64,
+    cwd: String,
+    owner: Option<TurnOwner>,
 }
 
 static STORE: OnceLock<Store> = OnceLock::new();
@@ -67,19 +84,37 @@ impl Store {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
-            gate: Arc::new(Mutex::new(())),
+            gates: Default::default(),
+            reviews: Default::default(),
         }
     }
 
-    pub fn exclusive<T>(
+    /// Runs `operation` while holding the lock of the repository `cwd` is in
+    /// (the folder itself without one). Sessions sharing a checkout, including
+    /// nested folders of it, take turns; others never wait.
+    fn exclusive<T>(
         &self,
-        operation: impl FnOnce(&Self) -> Result<T, String>,
+        cwd: &str,
+        operation: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
-        let _guard = self
-            .gate
+        let root = expand_home(Path::new(cwd.trim()));
+        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        let key = root
+            .ancestors()
+            .find(|dir| dir.join(".git").exists())
+            .unwrap_or(&root)
+            .to_path_buf();
+        let gate = self
+            .gates
+            .lock()
+            .map_err(|_| "Checkpoint store lock poisoned".to_string())?
+            .entry(key)
+            .or_default()
+            .clone();
+        let _guard = gate
             .lock()
             .map_err(|_| "Checkpoint store lock poisoned".to_string())?;
-        operation(self)
+        operation()
     }
 
     fn session_dir(&self, session_id: &str) -> PathBuf {
@@ -92,15 +127,18 @@ impl Store {
         if paths.is_empty() {
             return Ok(());
         }
-        self.capture_turn_paths(session_id, cwd, paths).map(|_| ())
+        self.exclusive(cwd, || self.capture_turn_paths(session_id, cwd, paths))
+            .map(|_| ())
     }
 
     pub fn status(&self, session_id: &str, cwd: &str) -> Result<CheckpointStatus, String> {
         validate_id(session_id, "session")?;
-        Ok(self.turn_status(session_id, cwd)?.unwrap_or_default())
+        self.exclusive(cwd, || self.turn_status(session_id, cwd))
+            .map(Option::unwrap_or_default)
     }
 
     /// A presentation-only read, without persisting newly resolved paths.
+    /// The caller holds the checkout's lock.
     fn status_readonly(&self, session_id: &str, cwd: &str) -> Result<CheckpointStatus, String> {
         validate_id(session_id, "session")?;
         Ok(self
@@ -131,7 +169,7 @@ impl Store {
             .max_by_key(|(modified, index, _)| (*modified, *index));
         latest.map_or_else(
             || Ok(CheckpointStatus::default()),
-            |(_, _, id)| self.status_readonly(id, cwd),
+            |(_, _, id)| self.exclusive(cwd, || self.status_readonly(id, cwd)),
         )
     }
 
@@ -142,7 +180,7 @@ impl Store {
         relative: &str,
     ) -> Result<crate::scm::FileDiff, String> {
         validate_id(session_id, "session")?;
-        self.turn_file_diff(session_id, cwd, relative)?
+        self.exclusive(cwd, || self.turn_file_diff(session_id, cwd, relative))?
             .ok_or_else(|| "Session changes are no longer available".into())
     }
 
@@ -154,7 +192,7 @@ impl Store {
     ) -> Result<CheckpointStatus, String> {
         validate_id(session_id, "session")?;
         Ok(self
-            .undo_turn(session_id, cwd, relative)?
+            .exclusive(cwd, || self.undo_turn(session_id, cwd, relative))?
             .unwrap_or_default())
     }
 
@@ -166,7 +204,7 @@ impl Store {
     ) -> Result<CheckpointStatus, String> {
         validate_id(session_id, "session")?;
         Ok(self
-            .keep_turn(session_id, cwd, relative)?
+            .exclusive(cwd, || self.keep_turn(session_id, cwd, relative))?
             .unwrap_or_default())
     }
 
@@ -183,6 +221,10 @@ impl Store {
     pub fn begin_turn(&self, session_id: &str, cwd: &str, id: &str) -> Result<(), String> {
         validate_id(session_id, "session")?;
         validate_id(id, "turn")?;
+        self.exclusive(cwd, || self.begin_turn_locked(session_id, cwd, id))
+    }
+
+    fn begin_turn_locked(&self, session_id: &str, cwd: &str, id: &str) -> Result<(), String> {
         let root = std::fs::canonicalize(project_root(cwd)?).map_err(|e| e.to_string())?;
         let discovered = git_command(&root, &["rev-parse", "--show-toplevel"])
             .c_locale()
@@ -211,7 +253,7 @@ impl Store {
         if let Some(pending) = &pending {
             // A reload can interrupt checkpoint completion after the provider
             // already wrote files. Continue from that original boundary.
-            self.finish_turn(session_id, cwd, &pending.id)?;
+            self.finish_turn_locked(session_id, cwd, &pending.id)?;
             review = read_review(&dir)?.ok_or("Missing continued turn review")?;
         }
         // Work the previous turn left pending keeps its original contents in
@@ -253,7 +295,10 @@ impl Store {
                 .to_string();
             // Shared checkouts can include another session's writes. Keep the
             // recorded diff exact, but never offer to restore those turns.
-            for (other_dir, mut other) in self.active_turns(&root, session_id)? {
+            for other_dir in self.active_turns(&root, session_id)? {
+                let Some(mut other) = read_review(&other_dir)? else {
+                    continue;
+                };
                 turn.shared = true;
                 if let Some(active) = other.active.as_mut() {
                     active.shared = true;
@@ -288,6 +333,10 @@ impl Store {
     pub fn finish_turn(&self, session_id: &str, cwd: &str, id: &str) -> Result<(), String> {
         validate_id(session_id, "session")?;
         validate_id(id, "turn")?;
+        self.exclusive(cwd, || self.finish_turn_locked(session_id, cwd, id))
+    }
+
+    fn finish_turn_locked(&self, session_id: &str, cwd: &str, id: &str) -> Result<(), String> {
         let dir = self.session_dir(session_id);
         let Some(mut review) = self.matching_turn_review(session_id, cwd)? else {
             return Ok(());
@@ -312,6 +361,8 @@ impl Store {
         )?;
         review.latest = Some(turn);
         write_review(&dir, &review)?;
+        // A failed prune only leaves refs for the next turn to retry.
+        let _ = prune_turn_refs(Path::new(&review.cwd), session_id, id);
         match error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -386,11 +437,9 @@ impl Store {
         Ok((review.cwd == path_to_js(&root)).then_some(review))
     }
 
-    fn active_turns(
-        &self,
-        root: &Path,
-        except: &str,
-    ) -> Result<Vec<(PathBuf, TurnReview)>, String> {
+    /// The review folders of other sessions with a running turn in `root`'s
+    /// checkout, nested folders included.
+    fn active_turns(&self, root: &Path, except: &str) -> Result<Vec<PathBuf>, String> {
         let root = review_comparison_path(root);
         let mut active = Vec::new();
         if !self.root.exists() {
@@ -401,20 +450,64 @@ impl Store {
             if entry.file_name() == except {
                 continue;
             }
-            if let Some(review) = read_review(&entry.path())? {
-                let other = review_comparison_path(Path::new(&review.cwd));
-                // A turn whose process exited never finishes; it must not
-                // mark this checkout's later turns as shared.
-                let running = review
-                    .active
-                    .as_ref()
-                    .is_some_and(|turn| turn.owner.as_ref().is_some_and(TurnOwner::running));
-                if running && (root.starts_with(&other) || other.starts_with(&root)) {
-                    active.push((entry.path(), review));
-                }
+            let Some(review) = self.review_summary(&entry.path())? else {
+                continue;
+            };
+            let other = review_comparison_path(Path::new(&review.cwd));
+            // A turn whose process exited never finishes; it must not
+            // mark this checkout's later turns as shared.
+            let running = review.owner.as_ref().is_some_and(TurnOwner::running);
+            if running && (root.starts_with(&other) || other.starts_with(&root)) {
+                active.push(entry.path());
             }
         }
         Ok(active)
+    }
+
+    /// The session's active turn, if any, parsed only when its file changed.
+    fn review_summary(&self, dir: &Path) -> Result<Option<ReviewSummary>, String> {
+        let path = dir.join("turn-review.json");
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.to_string()),
+        };
+        let stamp = meta.modified().ok().map(|modified| (modified, meta.len()));
+        // A write within the clock's granularity of the last one can keep the
+        // same stamp, so recent files are always read.
+        let settled = stamp.filter(|(modified, _)| {
+            modified
+                .elapsed()
+                .is_ok_and(|age| age > std::time::Duration::from_secs(2))
+        });
+        if let Some((modified, len)) = settled {
+            let reviews = self
+                .reviews
+                .lock()
+                .map_err(|_| "Checkpoint store lock poisoned".to_string())?;
+            if let Some(known) = reviews
+                .get(&path)
+                .filter(|known| known.modified == modified && known.len == len)
+            {
+                return Ok(known.owner.is_some().then(|| known.clone()));
+            }
+        }
+        let Some(review) = read_review(dir)? else {
+            return Ok(None);
+        };
+        let summary = ReviewSummary {
+            modified: stamp.map_or(SystemTime::UNIX_EPOCH, |(modified, _)| modified),
+            len: meta.len(),
+            cwd: review.cwd,
+            owner: review.active.and_then(|turn| turn.owner),
+        };
+        if settled.is_some() {
+            self.reviews
+                .lock()
+                .map_err(|_| "Checkpoint store lock poisoned".to_string())?
+                .insert(path, summary.clone());
+        }
+        Ok(summary.owner.is_some().then_some(summary))
     }
 
     fn turn_status(&self, session_id: &str, cwd: &str) -> Result<Option<CheckpointStatus>, String> {
@@ -437,6 +530,12 @@ impl Store {
             .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string());
         let recorded = changes(&root, turn)?;
         let mut resolved = resolved_turn_paths(&root, turn, &recorded, head.as_deref())?;
+        let hashes = Hashes::of(
+            &root,
+            recorded.iter().filter(|change| {
+                !turn.dismissed.contains(&change.relative) && !resolved.contains(&change.relative)
+            }),
+        );
         // Discarded outside the app, as from the changes panel: the file is
         // back to its contents before the session, so nothing is pending.
         resolved.extend(
@@ -445,7 +544,7 @@ impl Store {
                 .filter(|change| {
                     !turn.dismissed.contains(&change.relative)
                         && !resolved.contains(&change.relative)
-                        && reverted(&root, change)
+                        && reverted(&root, change, &hashes)
                 })
                 .map(|change| change.relative.clone())
                 .collect::<Vec<_>>(),
@@ -466,7 +565,7 @@ impl Store {
             .filter(|change| !turn.dismissed.contains(&change.relative))
             .filter(|change| !turn.shared || turn.edited.contains(&change.relative))
             .map(|change| {
-                let undoable = can_restore && restorable(&root, &change);
+                let undoable = can_restore && restorable(&root, &change, &hashes);
                 CheckpointFile {
                     path: path_to_js(&root.join(&change.relative)),
                     relative: change.relative,
@@ -573,7 +672,11 @@ impl Store {
             .collect();
         // Validate all paths again before restoring any, preserving later edits
         // and refusing symlink traversal. The user's Git index is never reset.
-        if changes.iter().any(|change| !restorable(root, change)) {
+        let hashes = Hashes::of(root, changes.iter());
+        if changes
+            .iter()
+            .any(|change| !restorable(root, change, &hashes))
+        {
             return Err("Cannot safely undo: a recorded file changed after the checkpoint".into());
         }
         for change in changes {
@@ -614,23 +717,73 @@ impl Store {
             }
         }
         let prefix = format!("refs/monocode/checkpoints/{session_id}/");
+        // One repository failing leaves the recordings in place for a retry
+        // and must not keep the others' refs from going.
+        let mut failed = None;
         for repo in repos {
             if !Path::new(&repo).is_dir() {
                 continue;
             }
-            let refs = run_git(
-                Path::new(&repo),
-                &["for-each-ref", "--format=%(refname)", &prefix],
-            )?;
-            for reference in String::from_utf8_lossy(&refs)
-                .lines()
-                .filter(|reference| reference.starts_with(&prefix))
-            {
-                run_git(Path::new(&repo), &["update-ref", "-d", reference])?;
+            let deleted = self.exclusive(&repo, || {
+                let refs = run_git(
+                    Path::new(&repo),
+                    &["for-each-ref", "--format=%(refname)", &prefix],
+                )?;
+                for reference in String::from_utf8_lossy(&refs)
+                    .lines()
+                    .filter(|reference| reference.starts_with(&prefix))
+                {
+                    run_git(Path::new(&repo), &["update-ref", "-d", reference])?;
+                }
+                Ok(())
+            });
+            if let Err(error) = deleted {
+                failed.get_or_insert(error);
             }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
+}
+
+/// Deletes the snapshot refs of this session's turns older than the newest
+/// `KEPT_TURNS`, so the repository's refs and objects stop growing with every
+/// turn. The turn that just finished is always kept.
+fn prune_turn_refs(root: &Path, session: &str, finished: &str) -> Result<(), String> {
+    let prefix = format!("refs/monocode/checkpoints/{session}/");
+    let listing = run_git(
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(committerdate:unix)",
+            &prefix,
+        ],
+    )?;
+    let mut turns: BTreeMap<String, (i64, Vec<String>)> = BTreeMap::new();
+    for line in String::from_utf8_lossy(&listing).lines() {
+        let Some((reference, date)) = line.rsplit_once(' ') else {
+            continue;
+        };
+        let Some(turn) = reference
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.split('/').next())
+        else {
+            continue;
+        };
+        let entry = turns.entry(turn.to_owned()).or_default();
+        entry.0 = entry.0.max(date.parse().unwrap_or(0));
+        entry.1.push(reference.to_owned());
+    }
+    let mut ordered: Vec<_> = turns
+        .into_iter()
+        .filter(|(turn, _)| turn != finished)
+        .collect();
+    ordered.sort_by_key(|(_, (date, _))| std::cmp::Reverse(*date));
+    for (_, (_, references)) in ordered.into_iter().skip(KEPT_TURNS - 1) {
+        for reference in references {
+            run_git(root, &["update-ref", "-d", &reference])?;
+        }
+    }
+    Ok(())
 }
 
 fn review_comparison_path(path: &Path) -> PathBuf {
@@ -833,6 +986,42 @@ impl<'a> PrivateIndex<'a> {
         }
     }
 
+    /// Starts from a copy of the checkout's own index, whose stat data lets
+    /// `add -A` hash only files that changed instead of the whole tree.
+    /// Entries Git skips when they look unchanged (assume-unchanged,
+    /// skip-worktree), conflicts and intent-to-add entries would hide edits
+    /// from `add -A`, so those checkouts, and any failure, return `false` for
+    /// the caller to start from HEAD.
+    fn seed(&self) -> bool {
+        let Ok(location) = run_git(self.root, &["rev-parse", "--git-path", "index"]) else {
+            return false;
+        };
+        let source = self.root.join(String::from_utf8_lossy(&location).trim());
+        let Ok(modified) = std::fs::metadata(&source).and_then(|meta| meta.modified()) else {
+            return false;
+        };
+        let seeded = std::fs::copy(&source, &self.path).is_ok()
+            // Git trusts an entry's stat data only when the entry is older
+            // than the index file; the copy must keep the original's age.
+            && std::fs::File::options()
+                .write(true)
+                .open(&self.path)
+                .and_then(|file| file.set_modified(modified))
+                .is_ok()
+            && self
+                .run(&["ls-files", "-v", "-z"])
+                .is_ok_and(|listing| {
+                    listing
+                        .split(|byte| *byte == 0)
+                        .filter(|entry| !entry.is_empty())
+                        .all(|entry| entry.starts_with(b"H "))
+                });
+        if !seeded {
+            let _ = std::fs::remove_file(&self.path);
+        }
+        seeded
+    }
+
     fn run(&self, args: &[&str]) -> Result<Vec<u8>, String> {
         git_command(self.root, args)
             .env("GIT_INDEX_FILE", &self.path)
@@ -875,7 +1064,9 @@ fn capture_workspace(root: &Path, reference: &str) -> Result<String, String> {
     }
     let index = PrivateIndex::new(root);
     if run_git(root, &["rev-parse", "--verify", "HEAD"]).is_ok() {
-        index.run(&["read-tree", "HEAD"])?;
+        if !index.seed() {
+            index.run(&["read-tree", "HEAD"])?;
+        }
     } else {
         index.run(&["read-tree", "--empty"])?;
     }
@@ -1049,14 +1240,14 @@ fn git_paths(root: &Path, args: &[&str]) -> Result<HashSet<String>, String> {
 
 /// The file is back to its recorded baseline: absent when the session
 /// created it, or a regular file with the earlier blob and mode.
-fn reverted(root: &Path, change: &Change) -> bool {
+fn reverted(root: &Path, change: &Change, hashes: &Hashes) -> bool {
     if path_contains_symlink(root, &change.relative) {
         return false;
     }
-    workspace_matches(root, &change.relative, change.before.as_ref())
+    workspace_matches(root, &change.relative, change.before.as_ref(), hashes)
 }
 
-fn workspace_matches(root: &Path, relative: &str, blob: Option<&Blob>) -> bool {
+fn workspace_matches(root: &Path, relative: &str, blob: Option<&Blob>, hashes: &Hashes) -> bool {
     let path = root.join(relative);
     match (blob, std::fs::symlink_metadata(&path)) {
         (None, Err(error)) => error.kind() == std::io::ErrorKind::NotFound,
@@ -1069,18 +1260,13 @@ fn workspace_matches(root: &Path, relative: &str, blob: Option<&Blob>) -> bool {
             } else {
                 "100644"
             };
-            mode == blob.mode
-                && run_git(
-                    root,
-                    &["hash-object", &format!("--path={relative}"), "--", relative],
-                )
-                .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).trim() == blob.oid)
+            mode == blob.mode && hashes.oid(relative) == Some(blob.oid.as_str())
         }
         _ => false,
     }
 }
 
-fn restorable(root: &Path, change: &Change) -> bool {
+fn restorable(root: &Path, change: &Change, hashes: &Hashes) -> bool {
     if path_contains_symlink(root, &change.relative)
         || [change.before.as_ref(), change.after.as_ref()]
             .into_iter()
@@ -1089,7 +1275,55 @@ fn restorable(root: &Path, change: &Change) -> bool {
     {
         return false;
     }
-    workspace_matches(root, &change.relative, change.after.as_ref())
+    workspace_matches(root, &change.relative, change.after.as_ref(), hashes)
+}
+
+/// How many paths one `hash-object` run takes, keeping its command line short.
+const HASH_BATCH: usize = 256;
+
+/// The blob ids of the regular files a status read compares against the
+/// recorded ones, hashed in batches instead of one process per file and check.
+struct Hashes {
+    oids: HashMap<String, String>,
+}
+impl Hashes {
+    fn of<'a>(root: &Path, changes: impl Iterator<Item = &'a Change>) -> Self {
+        let files: Vec<&str> = changes
+            .map(|change| change.relative.as_str())
+            .filter(|relative| {
+                std::fs::symlink_metadata(root.join(relative)).is_ok_and(|meta| meta.is_file())
+                    && !path_contains_symlink(root, relative)
+            })
+            .collect();
+        let mut oids = HashMap::new();
+        for batch in files.chunks(HASH_BATCH) {
+            let hashed = run_git(root, &[&["hash-object", "--"], batch].concat())
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .ok()
+                .filter(|out| out.lines().count() == batch.len());
+            match hashed {
+                Some(out) => oids.extend(
+                    batch
+                        .iter()
+                        .zip(out.lines())
+                        .map(|(relative, oid)| ((*relative).to_owned(), oid.trim().to_owned())),
+                ),
+                // A file that vanished or cannot be read fails the whole run.
+                None => oids.extend(batch.iter().filter_map(|relative| {
+                    let oid = run_git(root, &["hash-object", "--", relative]).ok()?;
+                    Some((
+                        (*relative).to_owned(),
+                        String::from_utf8_lossy(&oid).trim().to_owned(),
+                    ))
+                })),
+            }
+        }
+        Self { oids }
+    }
+
+    fn oid(&self, relative: &str) -> Option<&str> {
+        self.oids.get(relative).map(String::as_str)
+    }
 }
 
 fn read_blob(root: &Path, blob: Option<&Blob>) -> Result<FileState, String> {

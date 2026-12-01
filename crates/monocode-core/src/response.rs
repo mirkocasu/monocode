@@ -288,36 +288,42 @@ mod tests {
                 text: "Check the footer".into(),
                 first: true,
                 sent_at: None,
+                action: None,
             },
             Row {
                 role: Role::Assistant,
                 text: "I’ll inspect ".into(),
                 first: true,
                 sent_at: None,
+                action: None,
             },
             Row {
                 role: Role::Assistant,
                 text: "the footer.".into(),
                 first: false,
                 sent_at: None,
+                action: None,
             },
             Row {
                 role: Role::Reasoning,
                 text: "Private reasoning".into(),
                 first: true,
                 sent_at: None,
+                action: None,
             },
             Row {
                 role: Role::Tool,
                 text: "Tool output".into(),
                 first: true,
                 sent_at: None,
+                action: None,
             },
             Row {
                 role: Role::Assistant,
                 text: "**The footer is ready.**\n\n```rust\nlet ready = true;\n```".into(),
                 first: true,
                 sent_at: None,
+                action: None,
             },
         ];
         assert_eq!(

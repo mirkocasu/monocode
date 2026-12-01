@@ -395,9 +395,21 @@ impl Conversation {
         delivering: Option<String>,
         cx: &mut Context<Self>,
     ) -> Launched {
+        self.launch_action(message, delivering, None, cx)
+    }
+    /// `launch_message` for a message the app sends for `action`, whose row
+    /// records it.
+    pub(super) fn launch_action(
+        &mut self,
+        message: Message,
+        delivering: Option<String>,
+        action: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Launched {
         let launch = Launch {
             request: TurnRequest {
                 prepared_prompt: message.prepared_prompt,
+                action,
                 attachments: message.attachments,
                 mono_message_id: delivering,
                 ..Default::default()

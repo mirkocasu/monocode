@@ -549,6 +549,7 @@ fn a_state_change_on_a_schema_without_its_column_is_an_error() {
         text: "Still saved".into(),
         first: true,
         sent_at: None,
+        action: None,
     }];
     store.write_rows(id, 0, &rows).unwrap();
     assert_eq!(store.load(id).unwrap().rows, rows);
@@ -1449,6 +1450,7 @@ fn every_session_key(id: i64) -> Vec<String> {
         keys::visual_discovery(id, "pi", "account"),
         keys::contributions_scanned(id),
         keys::work_stamp(id),
+        keys::session_edits(id),
     ]
 }
 

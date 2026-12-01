@@ -880,11 +880,8 @@ impl Shell {
         let git_changes = cx.subscribe(&git, |this, git, _: &crate::git_status::GitChanged, cx| {
             let cwd = git.read(cx).project().to_owned();
             for view in this.sessions.values() {
-                if view.read(cx).review.read(cx).session().1 == cwd {
-                    view.update(cx, |view, cx| {
-                        view.review.update(cx, |review, cx| review.refresh(cx))
-                    });
-                }
+                let review = view.read(cx).review.clone();
+                review.update(cx, |review, cx| review.git_changed(&cwd, cx));
             }
         });
         let resources = cx.new(ResourceMonitor::new);
@@ -11372,6 +11369,7 @@ mod tests {
                     text: "Existing desktop history".into(),
                     first: true,
                     sent_at: Some(123),
+                    action: None,
                 }],
             )
             .unwrap();
@@ -11528,6 +11526,7 @@ mod tests {
                     text: "History loaded when the adjacent tab becomes active".into(),
                     first: true,
                     sent_at: None,
+                    action: None,
                 }],
             )
             .unwrap();
@@ -12076,6 +12075,7 @@ mod tests {
                             text: serde_json::to_string(&tool).unwrap(),
                             first: true,
                             sent_at: None,
+                            action: None,
                         }],
                         cx,
                     );
@@ -13193,6 +13193,7 @@ mod tests {
                                 text: "Streaming output".into(),
                                 first: true,
                                 sent_at: None,
+                                action: None,
                             }],
                             cx,
                         )

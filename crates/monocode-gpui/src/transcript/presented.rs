@@ -190,6 +190,7 @@ mod tests {
             text: serde_json::to_string(call).unwrap(),
             first: true,
             sent_at: None,
+            action: None,
         }
     }
 

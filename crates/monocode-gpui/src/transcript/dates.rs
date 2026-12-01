@@ -186,6 +186,7 @@ mod tests {
                 text: text.into(),
                 first: true,
                 sent_at,
+                action: None,
             };
             view.patch(
                 0,
@@ -259,6 +260,7 @@ mod tests {
                 text: text.into(),
                 first: true,
                 sent_at,
+                action: None,
             };
             view.patch(
                 0,
@@ -356,24 +358,28 @@ mod tests {
                                     text: "Yesterday's message".into(),
                                     first: true,
                                     sent_at: Some(now - 86_400_000),
+                                    action: None,
                                 },
                                 Row {
                                     role: RowRole::Assistant,
                                     text: "First reply".into(),
                                     first: true,
                                     sent_at: None,
+                                    action: None,
                                 },
                                 Row {
                                     role: RowRole::User,
                                     text: "Today's message".into(),
                                     first: true,
                                     sent_at: Some(now),
+                                    action: None,
                                 },
                                 Row {
                                     role: RowRole::Assistant,
                                     text: "Second reply".into(),
                                     first: true,
                                     sent_at: None,
+                                    action: None,
                                 },
                             ],
                             cx,
