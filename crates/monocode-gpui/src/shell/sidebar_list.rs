@@ -1246,10 +1246,8 @@ mod tests {
                 .unwrap();
             (rebuilds, sidebar.read_with(visual, |view, _| view.renders))
         };
-        let steps: [(
-            &str,
-            Box<dyn Fn(&mut Shell, &mut Window, &mut Context<Shell>)>,
-        ); 5] = [
+        type Step = Box<dyn Fn(&mut Shell, &mut Window, &mut Context<Shell>)>;
+        let steps: [(&str, Step); 5] = [
             (
                 "the session clock",
                 Box::new(|shell, _, cx| shell.session_tick(true, cx)),
