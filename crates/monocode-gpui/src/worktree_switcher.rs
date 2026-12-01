@@ -667,7 +667,7 @@ mod tests {
         // deserialized. The old per-session agent_settings call fails here.
         store
             .save_setting(
-                &format!("agent:{}", session.id),
+                &monocode_core::store::keys::agent(session.id),
                 &serde_json::json!({
                     "worktree_cwd": feature, "turns": "not a turn map"
                 })

@@ -1461,9 +1461,11 @@ impl Monos {
         self.roster.hidden_sessions.retain(|&s| s != session);
         self.save(cx);
         let store = self.store.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { locked(&store)?.delete(session) });
+        let work = cx.background_executor().spawn(async move {
+            let recordings = locked(&store)?.delete(session)?;
+            recordings.forget();
+            Ok(())
+        });
         self.surface(work, cx);
     }
     pub(super) fn tick(&mut self, cx: &mut Context<Self>) {

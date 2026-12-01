@@ -24,7 +24,7 @@ impl Discovery {
             return Ok(None);
         }
         let discovery = Self {
-            key: format!("visual-discovery:{session}:{}:{account}", kind.id()),
+            key: monocode_core::store::keys::visual_discovery(session, kind.id(), account),
             executable: executable.to_string_lossy().into_owned(),
         };
         if let Some(provider_id) = provider_id {

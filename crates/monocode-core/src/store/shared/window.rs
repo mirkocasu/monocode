@@ -17,8 +17,8 @@ pub struct HistoryPage {
 }
 
 impl Store {
-    pub(super) fn is_indexed(&self, original: &str) -> Result<bool, String> {
-        Ok(has_table(&self.conn, "mono_transcripts")?
+    pub(in crate::store) fn is_indexed(&self, original: &str) -> Result<bool, String> {
+        Ok(self.has_table("mono_transcripts")?
             && sql(self.conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM mono_transcripts WHERE session_id=?1)",
                 [original],
@@ -36,7 +36,7 @@ impl Store {
         if let Some(from) = windows.borrow().get(&id) {
             return Ok(Some(*from));
         }
-        let from = if has_table(&self.conn, "mono_turns")? {
+        let from = if self.has_table("mono_turns")? {
             sql(self
                 .conn
                 .query_row(
@@ -101,7 +101,7 @@ impl Store {
         }
         let mut start = 0;
         let mut more = false;
-        if !all && has_table(&self.conn, "mono_turns")? {
+        if !all && self.has_table("mono_turns")? {
             let mut query = sql(self.conn.prepare(
                 "SELECT seq FROM mono_turns WHERE session_id=?1 AND seq<?2 ORDER BY seq DESC LIMIT ?3",
             ))?;
@@ -121,22 +121,5 @@ impl Store {
             turns: project_turns(&blocks)?,
             before: more.then_some(start),
         })
-    }
-    /// Whether any block of the whole history, not only the window, records
-    /// this accepted message.
-    pub(super) fn delivered(&self, id: i64, message: &str) -> Result<bool, String> {
-        let original = self.persisted_session_id(id)?;
-        if !self.is_indexed(&original)? {
-            return Ok(self
-                .session_blocks(id)?
-                .iter()
-                .any(|b| b["appRequestId"].as_str() == Some(message)));
-        }
-        sql(self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM mono_blocks WHERE session_id=?1 AND is_user=1
-             AND json_extract(block_json,'$.appRequestId')=?2)",
-            params![original, message],
-            |row| row.get::<_, bool>(0),
-        ))
     }
 }

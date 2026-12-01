@@ -1,7 +1,7 @@
 //! Listing and creating sessions: the one place that merges desktop rows with
 //! remote bindings and applies the sidebar's visibility rules.
 use super::{
-    shared::{db_int, has_table, parse, sql},
+    shared::{db_int, parse, sql},
     RemoteSession, Session, Store,
 };
 use rusqlite::params;
@@ -79,8 +79,35 @@ impl Store {
         })?;
         Ok(summary)
     }
-    pub(super) fn local_sessions(&self) -> Result<Vec<Session>, String> {
-        let columns = [
+    /// One session, as `sessions()` lists it, without listing the others.
+    pub fn session(&self, id: i64) -> Result<Option<Session>, String> {
+        if let Some(remote) = self.remote_session(id)? {
+            return Ok(Some(remote.summary));
+        }
+        if id < 0 || self.hidden_legacy_remote_sessions()?.contains(&id) {
+            return Ok(None);
+        }
+        let Ok(original) = self.persisted_session_id(id) else {
+            return Ok(None);
+        };
+        let mut query = sql(self.conn.prepare(&format!(
+            "SELECT {} FROM sessions WHERE id=?1 AND {}",
+            self.session_columns(),
+            self.visibility_filter()?
+        )))?;
+        let mut rows = sql(query.query([&original]))?;
+        let Some(row) = sql(rows.next())? else {
+            return Ok(None);
+        };
+        let (summary, hidden) = self.session_row(row)?;
+        // A hidden launch shows only beside its caller, which needs the listing.
+        if hidden {
+            return Ok(self.local_sessions()?.into_iter().find(|s| s.id == id));
+        }
+        Ok(Some(summary))
+    }
+    fn session_columns(&self) -> String {
+        [
             "id",
             "title",
             "harness",
@@ -105,34 +132,25 @@ impl Store {
             .map(|(name, default)| self.column_or(name, default)),
         )
         .collect::<Vec<_>>()
-        .join(",");
-        let index = if sql(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='sessions_cwd_cover_idx')",[],|r|r.get::<_,bool>(0)))? {
-            " INDEXED BY sessions_cwd_cover_idx"
-        } else { "" };
+        .join(",")
+    }
+    /// Sessions that belong to the sidebar rather than to the inbox or an orchestration.
+    fn visibility_filter(&self) -> Result<String, String> {
         let mut filters = vec!["1=1".to_string()];
         if self.has_column("inbox_ask") {
             filters.push("id NOT IN (SELECT id FROM sessions WHERE inbox_ask IS NOT NULL)".into());
         }
-        if has_table(&self.conn, "orchestration_workers")? {
+        if self.has_table("orchestration_workers")? {
             filters.push("id NOT IN (SELECT session_id FROM orchestration_workers)".into());
         }
-        let mut query = sql(self.conn.prepare(&format!(
-            "SELECT {columns} FROM sessions{index} WHERE {} ORDER BY updated_at DESC,id",
-            filters.join(" AND ")
-        )))?;
-        let mut rows = sql(query.query([]))?;
-        let mut result = Vec::new();
-        let mut hidden = HashSet::new();
-        let mut originals = HashMap::new();
-        while let Some(row) = sql(rows.next())? {
-            let original: String = sql(row.get(0))?;
-            let id = self.register(&original)?;
-            if sql(row.get::<_, bool>(10))? {
-                hidden.insert(id);
-            }
-            originals.insert(id, original);
-            result.push(Session {
-                id,
+        Ok(filters.join(" AND "))
+    }
+    /// A row of `session_columns`, and whether the sidebar hides it.
+    fn session_row(&self, row: &rusqlite::Row) -> Result<(Session, bool), String> {
+        let original: String = sql(row.get(0))?;
+        Ok((
+            Session {
+                id: self.register(&original)?,
                 title: sql(row.get(1))?,
                 provider: sql(row.get(2))?,
                 cwd: sql(row.get(3))?,
@@ -142,7 +160,31 @@ impl Store {
                 archived: sql(row.get(7))?,
                 pinned: sql(row.get(8))?,
                 work_item: sql(row.get::<_, Option<String>>(9))?.and_then(|raw| parse(&raw).ok()),
-            });
+            },
+            sql(row.get(10))?,
+        ))
+    }
+    pub(super) fn local_sessions(&self) -> Result<Vec<Session>, String> {
+        let columns = self.session_columns();
+        let index = if sql(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='sessions_cwd_cover_idx')",[],|r|r.get::<_,bool>(0)))? {
+            " INDEXED BY sessions_cwd_cover_idx"
+        } else { "" };
+        let mut query = sql(self.conn.prepare(&format!(
+            "SELECT {columns} FROM sessions{index} WHERE {} ORDER BY updated_at DESC,id",
+            self.visibility_filter()?
+        )))?;
+        let mut rows = sql(query.query([]))?;
+        let mut result = Vec::new();
+        let mut hidden = HashSet::new();
+        let mut originals = HashMap::new();
+        while let Some(row) = sql(rows.next())? {
+            let original: String = sql(row.get(0))?;
+            let (summary, is_hidden) = self.session_row(row)?;
+            if is_hidden {
+                hidden.insert(summary.id);
+            }
+            originals.insert(summary.id, original);
+            result.push(summary);
         }
         // Keep the source sidebar's compatibility exception for hidden
         // /operator launches. A Mono's own hidden conversation cannot be a

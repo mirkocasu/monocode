@@ -15,6 +15,8 @@ pub use session_metadata::{MobileSessionMetadata, SessionSidebarMetadata};
 mod session_preview;
 pub use session_preview::SessionPreviewData;
 mod edit;
+mod follow_ups;
+pub mod keys;
 mod shared;
 mod side_threads;
 mod thread_files;
@@ -48,6 +50,28 @@ pub struct Reminder {
     /// Unix milliseconds.
     pub due_at: u64,
     pub fired_at: Option<u64>,
+}
+
+/// The checkpoint recordings of a deleted session. Forgetting them runs Git
+/// and waits for any turn that is capturing its own, so the store's lock must
+/// be released first.
+#[must_use = "forget the recordings after releasing the store"]
+pub struct Recordings(Vec<String>);
+
+impl Recordings {
+    pub fn forget(self) {
+        if let Some(checkpoints) = crate::checkpoint::store() {
+            self.forget_in(checkpoints);
+        }
+    }
+    pub(crate) fn forget_in(self, checkpoints: &crate::checkpoint::Store) {
+        let _ = checkpoints.exclusive(|checkpoints| {
+            for name in &self.0 {
+                let _ = checkpoints.forget(name);
+            }
+            Ok(())
+        });
+    }
 }
 
 /// Tauri's application-data location, keyed by its bundle identifier.
@@ -87,7 +111,7 @@ impl Store {
     pub fn agent_settings(&self, id: i64) -> Result<Option<crate::agent::Settings>, String> {
         let remote = id < 0 || self.remote_session(id)?.is_some();
         if remote {
-            if let Some(raw) = self.setting(&format!("remote-agent:{id}"))? {
+            if let Some(raw) = self.setting(&keys::remote_agent(id))? {
                 return serde_json::from_str(&raw)
                     .map(Some)
                     .map_err(|e| format!("Cannot read remote settings: {e}"));
@@ -123,11 +147,7 @@ impl Store {
             .map(|note| {
                 let source_session = self.note_source_session(&note).unwrap_or(0);
                 crate::response::Note {
-                    id: note
-                        .id
-                        .strip_prefix("gpui-note-")
-                        .and_then(|id| id.parse().ok())
-                        .unwrap_or_else(|| shared::handle(&note.id) as u64),
+                    id: crate::response::Note::number_of(&note.id),
                     title: note.title,
                     body: note.body,
                     tags: note.tags,
@@ -144,7 +164,7 @@ impl Store {
     ) -> Result<(), String> {
         if id < 0 || self.remote_session(id)?.is_some() {
             return self.save_setting(
-                &format!("remote-agent:{id}"),
+                &keys::remote_agent(id),
                 &serde_json::to_string(settings).map_err(|e| e.to_string())?,
             );
         }
@@ -186,7 +206,7 @@ impl Store {
     pub fn started_links(&self) -> Result<std::collections::HashMap<i64, i64>, String> {
         let mut links = self.derived_started_links()?;
         let saved: std::collections::HashMap<_, _> = self
-            .settings_with_prefix("started-by:")?
+            .settings_with_prefix(keys::STARTED_BY)?
             .into_iter()
             .map(|(child, value)| Ok((child, value.trim().parse().map_err(|_| "Invalid caller")?)))
             .collect::<Result<_, String>>()?;
@@ -194,13 +214,13 @@ impl Store {
         Ok(links)
     }
     pub fn save_started_link(&self, child: i64, caller: i64) -> Result<(), String> {
-        self.save_setting(&format!("started-by:{child}"), &caller.to_string())
+        self.save_setting(&keys::started_by(child), &caller.to_string())
     }
     pub fn orchestration_summaries(
         &self,
     ) -> Result<std::collections::HashMap<i64, crate::orchestration::Summary>, String> {
         Ok(self
-            .settings_with_prefix("orchestration:")?
+            .settings_with_prefix(keys::ORCHESTRATION)?
             .into_iter()
             .filter_map(|(lead, value)| Some((lead, serde_json::from_str(&value).ok()?)))
             .collect())
@@ -211,7 +231,7 @@ impl Store {
         summary: &crate::orchestration::Summary,
     ) -> Result<(), String> {
         let value = serde_json::to_string(summary).map_err(|e| e.to_string())?;
-        self.save_setting(&format!("orchestration:{lead}"), &value)
+        self.save_setting(&keys::orchestration(lead), &value)
     }
     /// The cursor for the turns before `load`'s rows, when a Mono's history
     /// is paged rather than loaded whole.
@@ -239,19 +259,10 @@ impl Store {
         self.load_local(session)
     }
     pub fn write_rows(&self, session: i64, start: usize, rows: &[Row]) -> Result<(), String> {
-        self.write_rows_with_message(session, start, rows, None)
-    }
-    pub fn write_rows_with_message(
-        &self,
-        session: i64,
-        start: usize,
-        rows: &[Row],
-        message_id: Option<&str>,
-    ) -> Result<(), String> {
         if self.remote_session(session)?.is_some() {
             return Err("Remote transcripts are owned by the host".into());
         }
-        self.write_local_rows(session, start, rows, message_id)
+        self.write_local_rows(session, start, rows)
     }
     /// Archiving preserves the transcript, provider context and configuration.
     pub fn set_archived(&self, id: i64, archived: bool) -> Result<(), String> {
@@ -314,13 +325,26 @@ impl Store {
             .collect();
         self.fire_reminders(&due, now)
     }
-    /// Deletes the conversation, its settings, reminder and folder for good.
-    pub fn delete(&self, id: i64) -> Result<(), String> {
-        // Resolve the folder first; the persisted id is gone after deletion.
+    /// Deletes the conversation for good, with everything it owns: its
+    /// settings, reminder, queued-message copies and folder. Its recorded
+    /// checkpoints are returned, to be forgotten once the store is released.
+    pub fn delete(&self, id: i64) -> Result<Recordings, String> {
+        // Resolve the names first; the persisted id is gone after deletion.
+        let persisted = self.persisted_session_id(id).ok();
         let dir = self.thread_dir(id).ok().flatten();
         self.delete_rows(id)?;
+        self.forget_session_keys(id)?;
         thread_files::remove_dir(dir);
-        Ok(())
+        if let Some(data_dir) = self.data_dir() {
+            let _ = std::fs::remove_dir_all(crate::follow_up::composer_messages_dir(data_dir, id));
+        }
+        // A recording is named by the UI handle or by the desktop id.
+        Ok(Recordings(
+            [Some(id.to_string()), persisted]
+                .into_iter()
+                .flatten()
+                .collect(),
+        ))
     }
     fn delete_rows(&self, id: i64) -> Result<(), String> {
         if self.remote_session(id)?.is_some() {
@@ -408,7 +432,7 @@ mod tests {
             )
             .unwrap();
         store
-            .save_setting(&format!("agent:{}", corrupt.id), "invalid json")
+            .save_setting(&keys::agent(corrupt.id), "invalid json")
             .unwrap();
         let scopes = store.session_worktrees().unwrap();
         assert_eq!(scopes.len(), 3);
@@ -524,7 +548,7 @@ mod tests {
             2,
             "a stale time clears nothing"
         );
-        store.delete(gone.id).unwrap();
+        store.delete(gone.id).unwrap().forget();
         assert_eq!(store.reminders().unwrap().len(), 1);
         assert!(store.sessions().unwrap().iter().all(|s| s.id != gone.id));
         assert!(store.load(gone.id).is_err());

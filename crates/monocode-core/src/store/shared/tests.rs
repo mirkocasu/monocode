@@ -486,7 +486,7 @@ fn desktop_open_uses_existing_records_and_does_not_rewrite_the_database() {
     assert_eq!(store.sessions().unwrap()[0].id, row.id);
     assert_eq!(store.persisted_session_id(row.id).unwrap(), id);
     assert_eq!(std::fs::read(&path).unwrap(), original);
-    assert!(!has_table(&store.conn, "native_sessions").unwrap());
+    assert!(!table_exists(&store.conn, "native_sessions").unwrap());
 }
 
 #[test]
@@ -806,7 +806,6 @@ fn an_empty_queue_is_not_paused_whatever_the_stored_queue_status() {
             [&source],
         )
         .unwrap();
-    assert!(!store.read_follow_ups(id).unwrap().paused);
     assert!(!store.follow_ups(id).unwrap().paused);
 }
 
@@ -853,7 +852,7 @@ fn drafts_queues_and_receipts_keep_desktop_metadata_and_do_not_replay() {
     let from = t.begin(Role::User);
     t.append("Edited queued text");
     store
-        .write_rows_with_message(id, from, &t.rows[from..], Some("queued"))
+        .deliver_follow_up(id, from, &t.rows[from..], "queued")
         .unwrap();
     drop(store);
     let store = Store::open(&path).unwrap();
@@ -868,10 +867,8 @@ fn drafts_queues_and_receipts_keep_desktop_metadata_and_do_not_replay() {
         .unwrap();
     assert_eq!(raw, "[]");
     assert_eq!(
-        store
-            .setting(&format!("mono-delivered:{id}:queued"))
-            .unwrap(),
-        Some("1".into())
+        store.delivered_messages(id, &["queued"]).unwrap(),
+        ["queued".to_string()].into()
     );
 }
 
@@ -919,7 +916,7 @@ fn notes_reminders_search_and_read_only_connections_use_the_same_data() {
         .unwrap();
     assert!(!hits.is_empty());
     assert!(reader.title(id, "Must not write").is_err());
-    store.delete(id).unwrap();
+    store.delete(id).unwrap().forget();
     assert_eq!(
         store
             .conn
@@ -1069,7 +1066,10 @@ fn existing_side_questions_import_their_exact_source_bound_without_writes() {
             .unwrap(),
         schema
     );
-    assert!(store.setting(&format!("btw:{session}")).unwrap().is_none());
+    assert!(store
+        .setting(&keys::side_questions(session))
+        .unwrap()
+        .is_none());
 }
 
 #[test]
@@ -1348,4 +1348,403 @@ fn a_steer_with_an_earlier_turns_start_still_joins_the_running_turn() {
     .unwrap();
     assert_eq!(turns[&5].joined_turn, Some(3));
     assert_eq!(turns[&5].started_at, None);
+}
+
+fn every_session_key(id: i64) -> Vec<String> {
+    vec![
+        keys::agent(id),
+        keys::follow_up(id),
+        keys::remote_agent(id),
+        keys::started_by(id),
+        keys::orchestration(id),
+        keys::edit_recovery(id),
+        keys::mono_context(id),
+        keys::app_receipt(id, "request"),
+        keys::operator_receipt(id, "request"),
+        keys::app_launch(id, "request"),
+        keys::side_questions(id),
+        keys::visual_discovery(id, "pi", "account"),
+        keys::contributions_scanned(id),
+    ]
+}
+
+#[test]
+fn deleting_a_session_removes_every_key_and_file_tree_it_owns() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("monocode.db")).unwrap();
+    let doomed = store.create("codex", "/project").unwrap().id;
+    let kept = store.create("codex", "/project").unwrap().id;
+    assert_eq!(keys::OWNED.len(), every_session_key(doomed).len());
+    for id in [doomed, kept] {
+        for key in every_session_key(id) {
+            store.save_setting(&key, "{}").unwrap();
+        }
+    }
+    store.save_started_link(doomed, kept).unwrap();
+    store.save_started_link(kept, doomed).unwrap();
+
+    let persisted = store.persisted_session_id(doomed).unwrap();
+    let composer = crate::follow_up::composer_messages_dir(dir.path(), doomed);
+    let kept_composer = crate::follow_up::composer_messages_dir(dir.path(), kept);
+    let thread = store.thread_dir(doomed).unwrap().unwrap();
+    let checkpoints = crate::checkpoint::Store::new(dir.path().join("checkpoints"));
+    let recordings = [
+        checkpoints_dir(dir.path(), &doomed.to_string()),
+        checkpoints_dir(dir.path(), &persisted),
+    ];
+    let kept_recording = checkpoints_dir(dir.path(), &kept.to_string());
+    for folder in [&composer, &kept_composer, &thread, &kept_recording]
+        .into_iter()
+        .chain(&recordings)
+    {
+        std::fs::create_dir_all(folder.join("nested")).unwrap();
+        std::fs::write(folder.join("nested/file"), "x").unwrap();
+    }
+
+    store.delete(doomed).unwrap().forget_in(&checkpoints);
+
+    for key in every_session_key(doomed) {
+        assert_eq!(store.setting(&key).unwrap(), None, "{key}");
+    }
+    for key in every_session_key(kept) {
+        assert!(store.setting(&key).unwrap().is_some(), "{key}");
+    }
+    assert!(!store.started_links().unwrap().contains_key(&doomed));
+    assert_eq!(store.started_links().unwrap()[&kept], doomed);
+    for folder in [&composer, &thread].into_iter().chain(&recordings) {
+        assert!(!folder.exists(), "{}", folder.display());
+    }
+    assert!(kept_composer.exists() && kept_recording.exists());
+    assert!(store.session(doomed).unwrap().is_none());
+}
+
+fn checkpoints_dir(root: &Path, name: &str) -> PathBuf {
+    root.join("checkpoints").join(name)
+}
+
+#[test]
+fn a_session_another_process_created_resolves_from_its_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("monocode.db");
+    let store = Store::open(&path).unwrap();
+    let other = Connection::open(&path).unwrap();
+    other
+        .execute(
+            "INSERT INTO sessions(id,cwd,harness,model,model_settings,runtime_mode,title,blocks_json,
+             created_at,updated_at,has_user_message) VALUES('later-uuid','/project','codex','codex:m','{}',
+             'auto-accept-edits','Later','[]',1,2,1)",
+            [],
+        )
+        .unwrap();
+    let id = handle("later-uuid");
+    assert_eq!(store.persisted_session_id(id).unwrap(), "later-uuid");
+    assert_eq!(store.resolve_session_id("later-uuid").unwrap(), id);
+    assert_eq!(store.session(id).unwrap().unwrap().title, "Later");
+}
+
+#[test]
+fn a_session_another_process_deleted_no_longer_resolves_by_its_desktop_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("monocode.db");
+    let store = Store::open(&path).unwrap();
+    let id = store.create("codex", "/project").unwrap().id;
+    let original = store.persisted_session_id(id).unwrap();
+    assert_eq!(store.resolve_existing_session_id(&original), Some(id));
+    Connection::open(&path)
+        .unwrap()
+        .execute("DELETE FROM sessions WHERE id=?1", [&original])
+        .unwrap();
+    assert_eq!(store.resolve_existing_session_id(&original), None);
+}
+
+#[test]
+fn sidecar_values_are_read_from_the_file_so_processes_do_not_overwrite_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("monocode.db");
+    let one = Store::open(&path).unwrap();
+    let two = Store::open(&path).unwrap();
+    one.save_setting("key", "first").unwrap();
+    assert_eq!(two.setting("key").unwrap().as_deref(), Some("first"));
+    two.save_setting("key", "second").unwrap();
+    // The value one last saw is not what the file holds, so saving it again
+    // must not be skipped as unchanged.
+    one.save_setting("key", "first").unwrap();
+    assert_eq!(two.setting("key").unwrap().as_deref(), Some("first"));
+
+    one.update_setting("map", |old| {
+        assert_eq!(old, None);
+        Ok("one".into())
+    })
+    .unwrap();
+    two.update_setting("map", |old| Ok(format!("{}+two", old.unwrap())))
+        .unwrap();
+    assert_eq!(one.setting("map").unwrap().as_deref(), Some("one+two"));
+}
+
+#[test]
+fn title_search_skips_archived_and_empty_sessions() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let (live, _) = saved(&store, json!([{"id":"u","role":"user","text":"Hello"}]));
+    store.title(live, "Quartz notes").unwrap();
+    let archived = store.create("codex", "/project").unwrap().id;
+    store
+        .store_blocks(archived, &[json!({"id":"u","role":"user","text":"Hello"})])
+        .unwrap();
+    store.title(archived, "Quartz archive").unwrap();
+    store.set_archived(archived, true).unwrap();
+    let empty = store.create("codex", "/project").unwrap().id;
+    store.title(empty, "Quartz empty").unwrap();
+    let (hits, _) = store.search_sessions("quartz", Default::default()).unwrap();
+    let titles: Vec<_> = hits.iter().map(|hit| hit.title.as_str()).collect();
+    assert_eq!(titles, ["Quartz notes"]);
+}
+
+#[test]
+fn a_new_session_card_names_the_session_by_its_desktop_id() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let (host, _) = saved(&store, json!([]));
+    let (child, child_original) = {
+        let session = store.create("codex", "/project").unwrap();
+        let original = store.persisted_session_id(session.id).unwrap();
+        (session.id, original)
+    };
+    let mut transcript = crate::transcript::Transcript::default();
+    transcript.begin(Role::MonoCard);
+    transcript.append(
+        &json!({"id":"card","type":"session","sessionId":child,"note":"Review"}).to_string(),
+    );
+    store.write_rows(host, 0, &transcript.rows).unwrap();
+    let blocks = store.session_blocks(host).unwrap();
+    assert_eq!(blocks[0]["monoCard"]["sessionId"], json!(child_original));
+    assert!(blocks[0]["monoCard"].get("id").is_none());
+    let rows = store.load(host).unwrap().rows;
+    let card: Value = parse(&rows[0].text).unwrap();
+    assert_eq!(card["sessionId"], json!(child));
+}
+
+#[test]
+fn a_failed_write_leaves_the_revision_and_queue_caches_as_they_were() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let (id, _) = saved(&store, json!([{"id":"u","role":"user","text":"Original"}]));
+    store.load(id).unwrap();
+    let result: Result<(), String> = store.transaction(|| {
+        store.store_blocks(id, &[json!({"id":"u","role":"user","text":"Changed"})])?;
+        Err("later statement failed".into())
+    });
+    assert!(result.is_err());
+    let blocks = store.current_blocks(id).unwrap();
+    assert_eq!(blocks[0]["text"], "Original");
+    store
+        .store_blocks(id, &[json!({"id":"u","role":"user","text":"Next"})])
+        .unwrap();
+    assert_eq!(store.current_blocks(id).unwrap()[0]["text"], "Next");
+}
+
+#[test]
+fn one_session_lookup_matches_the_listing_for_local_hidden_and_missing_sessions() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let (id, _) = saved(&store, json!([{"id":"u","role":"user","text":"Hello"}]));
+    let listed = store.sessions().unwrap().into_iter().find(|s| s.id == id);
+    let one = store.session(id).unwrap().unwrap();
+    let listed = listed.unwrap();
+    assert_eq!(
+        (
+            one.id,
+            one.title,
+            one.provider,
+            one.has_messages,
+            one.updated_at
+        ),
+        (
+            listed.id,
+            listed.title,
+            listed.provider,
+            listed.has_messages,
+            listed.updated_at
+        )
+    );
+    assert!(store.session(handle("no-such-session")).unwrap().is_none());
+    assert!(store.session(-5).unwrap().is_none());
+    let (inbox, source) = {
+        let created = store.create("codex", "/project").unwrap();
+        (created.id, store.persisted_session_id(created.id).unwrap())
+    };
+    store
+        .conn
+        .execute(
+            "UPDATE sessions SET inbox_ask='question' WHERE id=?1",
+            [&source],
+        )
+        .unwrap();
+    assert!(store.sessions().unwrap().iter().all(|s| s.id != inbox));
+    assert!(store.session(inbox).unwrap().is_none());
+}
+
+#[test]
+fn delivered_messages_are_found_anywhere_in_the_history_with_one_lookup() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let (id, _) = saved(
+        &store,
+        json!([
+            {"id":"a","role":"user","text":"One","appRequestId":"first"},
+            {"id":"b","role":"assistant","text":"Reply"},
+            {"id":"c","role":"user","text":"Two","appRequestId":"second"},
+        ]),
+    );
+    let found = store
+        .delivered_messages(id, &["first", "second", "third"])
+        .unwrap();
+    assert_eq!(found, ["first".to_string(), "second".to_string()].into());
+    assert!(store.delivered_messages(id, &[]).unwrap().is_empty());
+    assert!(store.delivered_messages(-4, &["first"]).unwrap().is_empty());
+
+    let indexed = Store::open(Path::new(":memory:")).unwrap();
+    desktop_contract::tests::create_mono_tables(&indexed.conn);
+    let (id, source) = saved(&indexed, json!([]));
+    indexed
+        .conn
+        .execute(
+            "INSERT INTO mono_transcripts(session_id) VALUES(?1)",
+            [&source],
+        )
+        .unwrap();
+    indexed
+        .store_blocks(
+            id,
+            &[json!({"id":"a","role":"user","text":"One","appRequestId":"old"})],
+        )
+        .unwrap();
+    assert_eq!(
+        indexed.delivered_messages(id, &["old", "new"]).unwrap(),
+        ["old".to_string()].into()
+    );
+}
+
+#[test]
+fn clearing_a_queued_message_field_is_saved_and_steer_and_send_time_return() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("monocode.db");
+    let store = Store::open(&path).unwrap();
+    let (id, _) = saved(&store, json!([]));
+    let mut state = store.follow_ups(id).unwrap();
+    state.messages.push(crate::follow_up::Message {
+        id: "queued".into(),
+        text: "Next".into(),
+        error: Some("Could not send".into()),
+        mode: Some("queue".into()),
+        steer: true,
+        sent_at: Some(42),
+        ..Default::default()
+    });
+    state.revision += 1;
+    store.save_follow_ups(id, &state).unwrap();
+    let read = store.follow_ups(id).unwrap().messages.remove(0);
+    assert_eq!(read.error.as_deref(), Some("Could not send"));
+    assert_eq!(read.mode.as_deref(), Some("queue"));
+    assert!(read.steer);
+    assert_eq!(read.sent_at, Some(42));
+
+    state.messages[0].error = None;
+    state.messages[0].mode = None;
+    state.messages[0].steer = false;
+    state.messages[0].sent_at = None;
+    state.revision += 1;
+    store.save_follow_ups(id, &state).unwrap();
+    drop(store);
+    let read = Store::open(&path)
+        .unwrap()
+        .follow_ups(id)
+        .unwrap()
+        .messages
+        .remove(0);
+    assert_eq!(read.error, None);
+    assert_eq!(read.mode, None);
+    assert!(!read.steer);
+    assert_eq!(read.sent_at, None);
+}
+
+#[test]
+fn queued_attachment_copies_go_when_their_message_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("monocode.db")).unwrap();
+    let (id, _) = saved(&store, json!([]));
+    let original = dir.path().join("design.txt");
+    std::fs::write(&original, "content").unwrap();
+    let mut state = store.follow_ups(id).unwrap();
+    state.messages.push(crate::follow_up::Message {
+        id: "queued".into(),
+        text: "See file".into(),
+        attachments: vec![original],
+        ..Default::default()
+    });
+    state.retain_attachments(id, store.data_dir()).unwrap();
+    state.revision += 1;
+    store.save_follow_ups(id, &state).unwrap();
+    let copy = state.messages[0].attachments[0].clone();
+    assert!(copy.exists());
+    state.messages.clear();
+    state.revision += 1;
+    store.save_follow_ups(id, &state).unwrap();
+    assert!(!copy.exists());
+    assert!(!crate::follow_up::composer_messages_dir(dir.path(), id).exists());
+}
+
+#[test]
+fn remote_sessions_answer_local_column_accessors_without_errors() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let project = store
+        .remember_remote_project("env", &json!({"id":"project","cwd":"/host/repo"}))
+        .unwrap();
+    let remote = store.create("codex", &project.key).unwrap();
+    assert!(remote.id < 0);
+    assert_eq!(store.context_usage(remote.id).unwrap(), None);
+    store.provider_id(remote.id, "thread").unwrap();
+    store.reset_provider_id(remote.id).unwrap();
+    store.reset_provider_id_if(remote.id, None).unwrap();
+    store
+        .save_context_usage(
+            remote.id,
+            &crate::context::Usage {
+                used: 5,
+                window: None,
+            },
+        )
+        .unwrap();
+    assert!(!store
+        .replace_title(remote.id, "Other title", "New")
+        .unwrap());
+    assert!(store
+        .replace_title(remote.id, &remote.title, "Renamed")
+        .unwrap());
+    assert_eq!(store.session(remote.id).unwrap().unwrap().title, "Renamed");
+}
+
+#[test]
+fn a_save_counts_internal_and_draft_user_blocks_for_the_sidebar_flag() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let (id, source) = saved(&store, json!([]));
+    let flag = |store: &Store| -> bool {
+        store
+            .conn
+            .query_row(
+                "SELECT has_user_message FROM sessions WHERE id=?1",
+                [&source],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    store.store_blocks(id, &[]).unwrap();
+    assert!(!flag(&store));
+    let internal = json!({"id":"i","role":"user","internal":true,"text":"Context"});
+    store
+        .store_blocks(id, std::slice::from_ref(&internal))
+        .unwrap();
+    assert!(flag(&store));
+    store
+        .store_blocks(
+            id,
+            &[json!({"id":"d","role":"user","draft":true,"text":"Draft"})],
+        )
+        .unwrap();
+    assert!(flag(&store));
 }

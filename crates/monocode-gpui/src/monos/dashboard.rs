@@ -56,8 +56,6 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const FRESH: std::time::Duration = std::time::Duration::from_secs(30);
 /// How often opened pull requests are checked on GitHub for merging.
 const LANDED_EVERY: std::time::Duration = std::time::Duration::from_secs(15 * 60);
-/// The marker a session's saved history has been scanned under.
-const SCANNED: &str = "contributions-scanned:";
 
 /// A Mono's contributions as the Overview shows them.
 pub(super) struct Loaded {
@@ -119,7 +117,7 @@ const MENTIONS: [&str; 4] = ["git commit", "git -C", "gh pr", "pull_request"];
 /// are recorded as its turns run. Sessions that never ran a matching command
 /// are ruled out by SQLite and never loaded.
 fn scan(store: &Database, session: i64) {
-    let key = format!("{SCANNED}{session}");
+    let key = monocode_core::store::keys::contributions_scanned(session);
     let (rows, cwd, at) = {
         let Ok(store) = locked(store) else { return };
         if store.setting(&key).ok().flatten().is_some() {

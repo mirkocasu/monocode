@@ -71,14 +71,14 @@ impl Store {
     /// Durable guard for provider context that diverged after a confirmed edit.
     pub fn edit_recovery_reason(&self, id: i64) -> Result<Option<String>, String> {
         Ok(self
-            .setting(&format!("edit-recovery:{id}"))?
+            .setting(&super::keys::edit_recovery(id))?
             .filter(|reason| !reason.is_empty()))
     }
     pub fn mark_edit_recovery_required(&self, id: i64) -> Result<(), String> {
-        self.save_setting(&format!("edit-recovery:{id}"),"A previous edit changed provider context before local history could be reconciled. Start a new conversation; the saved history is preserved here.")
+        self.save_setting(&super::keys::edit_recovery(id),"A previous edit changed provider context before local history could be reconciled. Start a new conversation; the saved history is preserved here.")
     }
     fn clear_edit_recovery(&self, id: i64) -> Result<(), String> {
-        self.save_setting(&format!("edit-recovery:{id}"), "")
+        self.save_setting(&super::keys::edit_recovery(id), "")
     }
     /// `expected` is the visible transcript; never recall an unloaded revision.
     pub fn prepare_edit_last_turn(
@@ -95,11 +95,7 @@ impl Store {
     /// Checks again immediately before the external RPC, without retaining the
     /// database mutex while waiting on provider I/O.
     pub fn validate_edit_last_turn(&self, id: i64, edit: &EditSnapshot) -> Result<(), String> {
-        let session = self
-            .sessions()?
-            .into_iter()
-            .find(|s| s.id == id)
-            .ok_or("Conversation no longer exists")?;
+        let session = self.session(id)?.ok_or("Conversation no longer exists")?;
         if session.provider != edit.provider
             || session.provider_id.as_deref() != Some(edit.provider_id.as_str())
         {

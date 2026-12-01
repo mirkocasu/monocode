@@ -879,7 +879,7 @@ fn a_run_that_fails_to_start_gives_its_habit_back(cx: &mut TestAppContext) {
     s.store
         .lock()
         .unwrap()
-        .save_setting(&format!("agent:{}", s.session), "not json")
+        .save_setting(&monocode_core::store::keys::agent(s.session), "not json")
         .unwrap();
     s.manager.update(cx, |m, cx| {
         hold_runs(m);
@@ -1373,11 +1373,7 @@ fn durable_app_receipts_survive_cache_eviction_and_invalid_receipts_do_not_repea
         .unwrap()
         .is_err()
     );
-    let key = format!(
-        "mono-app-receipt:{}:{}",
-        s.session,
-        monocode_core::util::ids::content_hash("corrupt-habit")
-    );
+    let key = monocode_core::store::keys::app_receipt(s.session, "corrupt-habit");
     locked(&s.store)
         .unwrap()
         .save_setting(&key, "invalid receipt")

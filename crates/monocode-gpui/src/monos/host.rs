@@ -77,11 +77,7 @@ impl Monos {
         self.app_results
             .insert(key, (fingerprint(&call), result.clone()));
         let store = self.store.clone();
-        let receipt_key = format!(
-            "mono-app-receipt:{}:{}",
-            call.session,
-            monocode_core::util::ids::content_hash(&call.request_id)
-        );
+        let receipt_key = monocode_core::store::keys::app_receipt(call.session, &call.request_id);
         let receipt =
             serde_json::to_string(&(fingerprint(&call), result.clone())).unwrap_or_default();
         self.writes.push(cx, async move |_, cx| {
@@ -195,11 +191,7 @@ impl Monos {
             ));
             return;
         }
-        let receipt_key = format!(
-            "mono-app-receipt:{}:{}",
-            call.session,
-            monocode_core::util::ids::content_hash(&call.request_id)
-        );
+        let receipt_key = monocode_core::store::keys::app_receipt(call.session, &call.request_id);
         let store = self.store.clone();
         let lookup = cx.background_executor().spawn(async move {
             locked(&store)?

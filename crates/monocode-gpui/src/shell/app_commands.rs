@@ -435,7 +435,11 @@ impl Shell {
                             if let Err(error) =
                                 app::launch_checkout(&input, &project, summary.id, &mut settings)
                             {
-                                let _ = store.delete(summary.id);
+                                let deleted = store.delete(summary.id);
+                                drop(store);
+                                if let Ok(recordings) = deleted {
+                                    recordings.forget();
+                                }
                                 return Err(error);
                             }
                             store.title(summary.id, &title)?;
@@ -523,7 +527,7 @@ impl Shell {
                                 let result = cx
                                     .background_executor()
                                     .spawn(async move {
-                                        if locked(&store)?.sessions()?.iter().any(|s| s.id == id) {
+                                        if locked(&store)?.session(id)?.is_some() {
                                             Err("Could not delete session; its data was preserved"
                                                 .into())
                                         } else {

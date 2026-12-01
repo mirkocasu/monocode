@@ -47,12 +47,17 @@ fn session_id(folder: &str) -> Option<String> {
 
 impl Store {
     fn threads_root(&self) -> Option<PathBuf> {
-        // The old shared `threads` directory has no database ownership; leave it intact.
-        self.data_dir()?;
-        let path = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
-        let mut root = path.into_os_string();
-        root.push(".threads");
-        Some(root.into())
+        self.shared
+            .threads_root
+            .get_or_init(|| {
+                // The old shared `threads` directory has no database ownership; leave it intact.
+                self.data_dir()?;
+                let path = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
+                let mut root = path.into_os_string();
+                root.push(".threads");
+                Some(root.into())
+            })
+            .clone()
     }
     /// The conversation's own folder, or `None` for in-memory stores.
     pub fn thread_dir(&self, id: i64) -> Result<Option<PathBuf>, String> {
@@ -197,7 +202,7 @@ mod tests {
         std::fs::create_dir_all(deleted_dir.join(ATTACHMENTS)).unwrap();
         std::fs::write(deleted_dir.join(ATTACHMENTS).join("pasted.png"), b"png").unwrap();
 
-        store.delete(deleted).unwrap();
+        store.delete(deleted).unwrap().forget();
         assert!(!deleted_dir.exists());
         assert!(kept_dir.exists());
 
@@ -281,7 +286,7 @@ mod tests {
         std::fs::create_dir_all(image.parent().unwrap()).unwrap();
         std::fs::write(&image, b"legacy").unwrap();
 
-        live.delete(id).unwrap();
+        live.delete(id).unwrap().forget();
         live.sweep_thread_dirs().unwrap();
         backup.sweep_thread_dirs().unwrap();
         assert_eq!(std::fs::read(image).unwrap(), b"legacy");
@@ -300,7 +305,7 @@ mod tests {
         store
             .adopt_attachments(id, &staging, vec![path.clone()], &[path])
             .unwrap();
-        store.delete(id).unwrap();
+        store.delete(id).unwrap().forget();
         assert!(original.exists(), "parent escape moved the original");
     }
 
@@ -319,7 +324,7 @@ mod tests {
         store
             .adopt_attachments(id, &staging, vec![path.clone()], &[path])
             .unwrap();
-        store.delete(id).unwrap();
+        store.delete(id).unwrap().forget();
         assert!(original.exists(), "symlink escape moved the original");
     }
 }

@@ -425,9 +425,7 @@ impl Shell {
                     settings.revision = previous.revision;
                 }
                 store
-                    .sessions()?
-                    .into_iter()
-                    .find(|session| session.id == id)
+                    .session(id)?
                     .ok_or("The reusable session no longer exists")?
             } else {
                 let mut summary =

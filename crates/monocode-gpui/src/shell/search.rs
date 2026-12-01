@@ -267,9 +267,7 @@ impl Shell {
         let revision = self.navigation_revision;
         let work = cx.background_executor().spawn(async move {
             locked(&store)?
-                .sessions()?
-                .into_iter()
-                .find(|s| s.id == id)
+                .session(id)?
                 .ok_or_else(|| "Conversation no longer exists".to_owned())
         });
         cx.spawn(async move |this, cx| {

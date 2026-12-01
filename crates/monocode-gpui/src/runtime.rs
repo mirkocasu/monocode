@@ -199,12 +199,14 @@ fn run_turn_using(
         // Keep the already painted prompt in the failure replay even if saving
         // the turn's configuration fails before its first transcript write.
         locked(&store)?.configure_agent(summary.id, &summary.provider, &persisted)?;
-        locked(&store)?.write_rows_with_message(
-            summary.id,
-            start,
-            &transcript.rows[start..],
-            settings.mono_message_id.as_deref(),
-        )?;
+        {
+            let rows = &transcript.rows[start..];
+            let store = locked(&store)?;
+            match settings.mono_message_id.as_deref() {
+                Some(message) => store.deliver_follow_up(summary.id, start, rows, message)?,
+                None => store.write_rows(summary.id, start, rows)?,
+            }
+        }
         let mut info =
             settings
                 .turn_model
@@ -443,7 +445,8 @@ fn run_turn_using(
                 provider_id = None;
                 locked(&store)?.reset_provider_id(summary.id)?;
             }
-            let receipt = locked(&store)?.setting(&format!("mono-context:{}", summary.id))?;
+            let receipt =
+                locked(&store)?.setting(&monocode_core::store::keys::mono_context(summary.id))?;
             let rules = monocode_core::util::ids::content_hash(&monocode_core::mono::instructions(
                 &mono.mono,
                 &mono.executable,
@@ -763,10 +766,9 @@ fn run_turn_using(
                                     pending.provider_id = Some(id.clone());
                                     store.save_agent_settings(summary.id, &settings)?;
                                 } else if settings.account.id == source_account
-                                    && store.sessions()?.iter().any(|session| {
-                                        session.id == summary.id
-                                            && session.provider == summary.provider
-                                    })
+                                    && store
+                                        .session(summary.id)?
+                                        .is_some_and(|session| session.provider == summary.provider)
                                 {
                                     store.provider_id(summary.id, &id)?;
                                 }
@@ -791,9 +793,9 @@ fn run_turn_using(
                                 }
                                 pending.model_settings.extend(model_settings.clone());
                             } else if settings.account.id == source_account
-                                && store.sessions()?.iter().any(|session| {
-                                    session.id == summary.id && session.provider == summary.provider
-                                })
+                                && store
+                                    .session(summary.id)?
+                                    .is_some_and(|session| session.provider == summary.provider)
                             {
                                 if let Some(id) = &changed_model {
                                     settings.model = Some(id.clone());
@@ -925,7 +927,7 @@ fn run_turn_using(
             && let Some((fingerprint, rules)) = &mono_fingerprint
         {
             locked(&store)?.save_setting(
-                &format!("mono-context:{}", summary.id),
+                &monocode_core::store::keys::mono_context(summary.id),
                 &serde_json::json!({"provider":provider_id,"hash":fingerprint,"rules":rules})
                     .to_string(),
             )?;

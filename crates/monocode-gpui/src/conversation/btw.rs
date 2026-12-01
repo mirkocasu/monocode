@@ -183,7 +183,9 @@ impl Btw {
         let load_store = store.clone();
         let work = cx.background_executor().spawn(async move {
             let store = locked(&load_store)?;
-            if let Some(value) = store.setting(&format!("btw:{session}"))? {
+            if let Some(value) =
+                store.setting(&monocode_core::store::keys::side_questions(session))?
+            {
                 return serde_json::from_str::<Saved>(&value)
                     .map(Some)
                     .map_err(|error| format!("Could not restore side questions: {error}"));
@@ -599,7 +601,7 @@ impl Btw {
             threads: self.threads.clone(),
         };
         let store = self.store.clone();
-        let key = format!("btw:{}", self.session);
+        let key = monocode_core::store::keys::side_questions(self.session);
         let work = cx.background_executor().spawn(async move {
             let value = serde_json::to_string(&saved).map_err(|error| error.to_string())?;
             let store = locked(&store)?;

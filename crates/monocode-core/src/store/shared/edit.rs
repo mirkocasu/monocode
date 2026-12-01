@@ -44,11 +44,7 @@ impl Store {
     ) -> Result<EditSnapshot, String> {
         self.writer()?;
         self.edit_queue_empty(id)?;
-        let session = self
-            .sessions()?
-            .into_iter()
-            .find(|s| s.id == id)
-            .ok_or("Conversation no longer exists")?;
+        let session = self.session(id)?.ok_or("Conversation no longer exists")?;
         if !crate::provider::supports_rewind(crate::provider::Kind::from_id(&session.provider)) {
             return Err("This provider does not support editing the last turn".into());
         }
@@ -166,40 +162,25 @@ impl Store {
         edit: &EditSnapshot,
         provider_id: &str,
     ) -> Result<(), String> {
-        let conn = self.writer()?;
-        let tx = sql(conn.unchecked_transaction())?;
-        self.validate_edit_last_turn(id, edit)?;
-        let next = &edit.blocks[..edit.block_start];
-        self.store_blocks(id, next)?;
-        self.patch(
-            id,
-            &[
-                ("provider_session_id", json!(provider_id)),
-                ("updated_at", json!(crate::time::now_ms())),
-            ],
-        )?;
-        self.patch_available(
-            id,
-            &[(
-                "has_user_message",
-                json!(next
-                    .iter()
-                    .any(|b| b["role"] == "user" && b["internal"] != true && b["draft"] != true)),
-            )],
-        )?;
-        if let Some(mut settings) = self.agent_settings(id)? {
-            settings.turns.retain(|&row, _| row < edit.start);
-            // The validated prefix already retains its original rich turn
-            // receipts. Save only the trimmed sidecar/preferences in this tx.
-            self.save_agent_preferences(id, &settings)?;
-        }
-        self.save_context_usage(id, &Default::default())?;
-        sql(tx.commit())?;
-        self.shared
-            .snapshots
-            .borrow_mut()
-            .insert(id, HistoryRevision::of(next));
-        Ok(())
+        self.transaction(|| {
+            self.validate_edit_last_turn(id, edit)?;
+            let next = &edit.blocks[..edit.block_start];
+            self.store_blocks(id, next)?;
+            self.patch(
+                id,
+                &[
+                    ("provider_session_id", json!(provider_id)),
+                    ("updated_at", json!(crate::time::now_ms())),
+                ],
+            )?;
+            if let Some(mut settings) = self.agent_settings(id)? {
+                settings.turns.retain(|&row, _| row < edit.start);
+                // The validated prefix already retains its original rich turn
+                // receipts. Save only the trimmed sidecar/preferences in this tx.
+                self.save_agent_preferences(id, &settings)?;
+            }
+            self.save_context_usage(id, &Default::default())
+        })
     }
 }
 
@@ -248,6 +229,30 @@ mod tests {
         assert_eq!(retained.turns.len(), 1);
         assert_eq!(retained.turns[&1].model, "Earlier Model");
         assert_eq!(retained.turns[&1].duration_ms, 5000);
+    }
+    #[test]
+    fn the_sidebar_flag_after_an_edit_matches_the_one_after_a_save() {
+        let (store, id) = fixture(json!([
+            {"id":"context","role":"user","internal":true,"text":"Context"},
+            {"id":"user","role":"user","text":"Prompt","providerTurnId":"turn"},
+            {"id":"answer","role":"assistant","text":"Answer"}
+        ]));
+        let flag = |store: &Store| -> bool {
+            let original = store.persisted_session_id(id).unwrap();
+            store
+                .conn
+                .query_row(
+                    "SELECT has_user_message FROM sessions WHERE id=?1",
+                    [original],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let rows = store.load(id).unwrap().rows;
+        let edit = store.prepare_edit_last_turn(id, &rows, None).unwrap();
+        store.finish_edit_last_turn(id, &edit, "thread").unwrap();
+        assert_eq!(store.session_blocks(id).unwrap().len(), 1);
+        assert!(flag(&store));
     }
     #[test]
     fn hidden_metadata_changes_during_provider_rewind_preserve_every_source_block() {
