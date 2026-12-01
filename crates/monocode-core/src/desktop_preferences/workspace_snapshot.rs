@@ -18,7 +18,7 @@ impl DesktopPreferences {
             return None;
         }
         let key = crate::util::paths::path_key(cwd);
-        let project = |value: Value| {
+        let project = |value: &Value| {
             value.as_object().and_then(|values| {
                 values
                     .iter()
@@ -302,7 +302,13 @@ mod tests {
     }
     #[test]
     fn folders_map_string_ids_and_keep_custom_colors_and_collapsed_sections() {
-        let source = DesktopPreferences { available:true, values:[("monocode.sessionFolders".into(), json!({"/work/":[{"id":"f", "name":" Work ", "sessionIds":["123", "gone", "123"], "collapsed":true, "colorIndex":2, "customColor":"#AbC123"}]}).to_string()), ("monocode.pinnedSessionsCollapsed".into(), json!({"/work":true}).to_string())].into_iter().collect() };
+        let source = DesktopPreferences::from_values(&[
+            (
+                "monocode.sessionFolders",
+                json!({"/work/":[{"id":"f", "name":" Work ", "sessionIds":["123", "gone", "123"], "collapsed":true, "colorIndex":2, "customColor":"#AbC123"}]}),
+            ),
+            ("monocode.pinnedSessionsCollapsed", json!({"/work":true})),
+        ]);
         let groups = source
             .groups("/work", |id| (id == "123").then_some(42))
             .unwrap();
@@ -315,13 +321,13 @@ mod tests {
 
     #[test]
     fn unresolved_folder_members_do_not_discard_user_folder_metadata() {
-        let source = DesktopPreferences {
-            available: true,
-            values: [("monocode.sessionFolders".into(), json!({"/work":[
+        let source = DesktopPreferences::from_values(&[(
+            "monocode.sessionFolders",
+            json!({"/work":[
                 {"id":"stale", "name":"Keep my folder", "sessionIds":["gone"], "collapsed":true, "customColor":"#abc123"},
                 {"id":"empty", "name":"Empty folder", "sessionIds":[], "colorIndex":2}
-            ]}).to_string())].into_iter().collect(),
-        };
+            ]}),
+        )]);
         let groups = source.groups("/work", |_| None).unwrap();
         assert_eq!(groups.folders.len(), 2);
         assert!(groups

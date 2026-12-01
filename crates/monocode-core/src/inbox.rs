@@ -483,23 +483,23 @@ impl ViewState {
         }
         if let Some(filters) = desktop
             .json("monocode.inboxFilters")
-            .and_then(|v| serde_json::from_value(v).ok())
+            .and_then(|v| Deserialize::deserialize(v).ok())
         {
             state.filters = filters;
         }
         if let Some(seen) = desktop.json("monocode.inboxSeen") {
-            state.seen = serde_json::from_value(seen.clone()).unwrap_or_else(|_| Seen {
+            state.seen = Deserialize::deserialize(seen).unwrap_or_else(|_| Seen {
                 seeded: true,
-                items: serde_json::from_value(seen).unwrap_or_default(),
+                items: Deserialize::deserialize(seen).unwrap_or_default(),
             });
         }
         state.hidden_linear_teams = desktop
             .json("monocode.linearHiddenTeams")
-            .and_then(|v| serde_json::from_value(v).ok())
+            .and_then(|v| Deserialize::deserialize(v).ok())
             .unwrap_or_default();
         state.hidden_jira_projects = desktop
             .json("monocode.jiraHiddenProjects")
-            .and_then(|v| serde_json::from_value(v).ok())
+            .and_then(|v| Deserialize::deserialize(v).ok())
             .unwrap_or_default();
         state
     }

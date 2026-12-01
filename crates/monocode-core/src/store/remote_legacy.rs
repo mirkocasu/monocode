@@ -48,7 +48,7 @@ impl Store {
         let projects = self.remote_projects()?;
         let preferences = self.desktop_preferences();
         let tabs = preferences
-            .and_then(|prefs| prefs.json("monocode.remote-tabs.v2"))
+            .and_then(|prefs| prefs.json("monocode.remote-tabs.v2").cloned())
             .unwrap_or(json!({}));
         let Some(project) = projects
             .values()

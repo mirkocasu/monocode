@@ -30,7 +30,8 @@ pub fn monocode_database() -> PathBuf {
                 .unwrap_or_default()
                 .join(".local/share")
         });
-    base.join("com.monocode.desktop/monocode.db")
+    base.join(crate::desktop_preferences::DESKTOP_BUNDLE_ID)
+        .join("monocode.db")
 }
 
 #[derive(Debug, Default)]
