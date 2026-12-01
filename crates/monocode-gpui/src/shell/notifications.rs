@@ -1330,7 +1330,7 @@ impl Shell {
                 cx.spawn(async move |this, cx| {
                     let prompt = this.update_in(cx, |_, window, cx| {
                         window.prompt(
-                            gpui::PromptLevel::Warning,
+                            gpui::PromptLevel::Critical,
                             "Delete this conversation permanently?",
                             Some("Its messages and saved settings will be removed."),
                             &["Delete", "Cancel"],

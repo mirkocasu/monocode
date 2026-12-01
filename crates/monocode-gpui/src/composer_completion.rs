@@ -107,6 +107,8 @@ pub(crate) struct Completion {
     _observe: Subscription,
 }
 impl EventEmitter<ModePicked> for Completion {}
+/// Rows the slash menu builds; typing narrows the rest into view.
+const MAX_COMMAND_CHOICES: usize = 60;
 /// Composer.tsx's `buildMentionIndex`: a name is a label only when it is
 /// unique and needs no quoting.
 fn short_mentions(files: &[ProjectFile]) -> std::collections::HashMap<String, String> {
@@ -331,12 +333,15 @@ impl Completion {
         }
         let text = self.expand_mentions(text);
         let text = monocode_core::provider::native_prompt(self.provider, &text);
-        let text = self
-            .store
-            .as_ref()
-            .and_then(|store| crate::runtime::locked(store).ok())
-            .and_then(|store| store.apply_notes_to_turn(&text).ok())
-            .unwrap_or(text);
+        let text = if monocode_core::notes::slugs_in_text(&text).is_empty() {
+            text
+        } else {
+            self.store
+                .as_ref()
+                .and_then(|store| crate::runtime::locked(store).ok())
+                .and_then(|store| store.apply_notes_to_turn(&text).ok())
+                .unwrap_or(text)
+        };
         let servers = self
             .selected_mcp
             .iter()
@@ -845,12 +850,11 @@ impl Completion {
                 }
             }
             choices.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.label.cmp(&y.label)));
-            let limit = if self.native_commands.is_empty() {
-                60
-            } else {
-                usize::MAX
-            };
-            self.choices = choices.into_iter().take(limit).map(|(_, c)| c).collect();
+            self.choices = choices
+                .into_iter()
+                .take(MAX_COMMAND_CHOICES)
+                .map(|(_, c)| c)
+                .collect();
         }
         self.active = self.active.min(self.choices.len().saturating_sub(1));
         self.scroll.scroll_to_item(self.active);
@@ -1252,6 +1256,74 @@ mod tests {
                 assert_eq!(view.choices[1].insertion, "/orchestrator");
             })
             .unwrap();
+    }
+    #[gpui::test]
+    fn the_slash_menu_builds_a_bounded_list_however_many_commands_exist(cx: &mut TestAppContext) {
+        let window = window(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.provider = monocode_core::provider::Kind::Claude;
+                let commands = (0..200)
+                    .map(|n| monocode_core::provider::NativeCommand {
+                        name: format!("cmd{n:03}"),
+                        description: String::new(),
+                        invocation: format!("cmd{n:03}"),
+                        source: monocode_core::provider::Kind::Claude,
+                        origin: None,
+                        aliases: Vec::new(),
+                        input_hint: None,
+                        subcommands: Vec::new(),
+                    })
+                    .collect();
+                view.set_native_commands(commands, cx);
+                view.input
+                    .update(cx, |input, cx| input.set_text("/".into(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.choices.len(), MAX_COMMAND_CHOICES);
+                view.input
+                    .update(cx, |input, cx| input.set_text("/cmd199".into(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert_eq!(view.choices[0].insertion, "/cmd199");
+            })
+            .unwrap();
+    }
+    #[gpui::test]
+    fn a_send_without_note_mentions_does_not_wait_for_the_store(cx: &mut TestAppContext) {
+        let window = window(cx);
+        let store: crate::runtime::Database = std::sync::Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        ));
+        window
+            .update(cx, |view, _, _| view.store = Some(store.clone()))
+            .unwrap();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn({
+            let store = store.clone();
+            move || {
+                let _guard = store.lock().unwrap();
+                held_tx.send(()).unwrap();
+                done_rx.recv_timeout(Duration::from_secs(5)).is_ok()
+            }
+        });
+        held_rx.recv().unwrap();
+        let prepared = window
+            .update(cx, |view, _, _| view.prepare_prompt("Ordinary request"))
+            .unwrap();
+        done_tx.send(()).unwrap();
+        assert!(
+            holder.join().unwrap(),
+            "prepare_prompt waited for the store lock"
+        );
+        assert_eq!(prepared, "Ordinary request");
     }
     #[gpui::test]
     fn notifies_that_keep_the_text_and_caret_do_not_rescan_the_draft(cx: &mut TestAppContext) {

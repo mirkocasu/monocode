@@ -2019,7 +2019,7 @@ impl Shell {
         }
         self.quit_prompted = true;
         let answer = window.prompt(
-            gpui::PromptLevel::Warning,
+            gpui::PromptLevel::Critical,
             "Quit with unsaved file edits?",
             Some("Save your files before quitting to keep your changes."),
             &["Quit Without Saving", "Cancel"],
@@ -3232,7 +3232,7 @@ impl Shell {
                 return;
             };
             let answer = window.prompt(
-                gpui::PromptLevel::Warning,
+                gpui::PromptLevel::Critical,
                 &format!("\"{process}\" is still running in {label}. Stop it and close the panel?"),
                 None,
                 &["Stop", "Cancel"],
@@ -3254,7 +3254,7 @@ impl Shell {
             return;
         };
         let answer = window.prompt(
-            gpui::PromptLevel::Warning,
+            gpui::PromptLevel::Critical,
             &format!("\"{process}\" is still running in {label}. Close this terminal anyway?"),
             None,
             &["Close", "Cancel"],

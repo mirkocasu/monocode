@@ -340,6 +340,26 @@ mod model_label_tests {
     }
 
     #[gpui::test]
+    fn hovering_a_provider_tab_keeps_the_query_and_clicking_one_clears_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
+        let (window, _picks, _events) =
+            rendered_picker(cx, Kind::Codex, "/work", &["example-model"]);
+        window
+            .update(cx, |list, window, cx| {
+                list.search
+                    .update(cx, |search, cx| search.set_text("exam".into(), cx));
+                list.select_tab(ModelTab::Favorites, true, window, cx);
+                assert!(list.tab == ModelTab::Favorites);
+                assert_eq!(list.search.read(cx).text().as_ref(), "exam");
+                list.select_tab(ModelTab::Harness(Kind::Codex), false, window, cx);
+                assert_eq!(list.search.read(cx).text().as_ref(), "");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn picking_the_option_still_picks_and_leaves_favorites_alone(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
         let (window, picks, _events) =
@@ -852,7 +872,13 @@ impl ModelList {
             .position(|entry| entry.kind == self.provider && entry.id == self.current)
             .unwrap_or(0)
     }
-    fn select_tab(&mut self, tab: ModelTab, window: &mut Window, cx: &mut Context<Self>) {
+    fn select_tab(
+        &mut self,
+        tab: ModelTab,
+        keep_query: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.tab == tab {
             return;
         }
@@ -874,9 +900,11 @@ impl ModelList {
         {
             self.discover(kind, cx);
         }
-        self.search.update(cx, |search, cx| {
-            search.take(cx);
-        });
+        if !keep_query {
+            self.search.update(cx, |search, cx| {
+                search.take(cx);
+            });
+        }
         self.highlighted = self.current_index(cx);
         window.focus(&self.search.focus_handle(cx), cx);
         cx.notify();
@@ -934,13 +962,16 @@ impl ModelList {
                     .into_any_element(),
                 ModelTab::Harness(kind) => provider_icon(kind.id(), 16.).into_any_element(),
             })
-            // Hovering an unselected provider selects it, as in the rail.
+            // Hovering an unselected provider selects it, as in the rail; the
+            // pointer crossing the rail must not erase what was typed.
             .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
                 if *hovered && !this.quick {
-                    this.select_tab(tab, window, cx);
+                    this.select_tab(tab, true, window, cx);
                 }
             }))
-            .on_click(cx.listener(move |this, _, window, cx| this.select_tab(tab, window, cx)))
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.select_tab(tab, false, window, cx)),
+            )
             .into_any()
     }
 }
@@ -1376,7 +1407,7 @@ impl ModelList {
                                 }
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_tab(tab, window, cx)
+                                this.select_tab(tab, false, window, cx)
                             }))
                     })),
             )
@@ -1522,7 +1553,7 @@ impl ProjectPicker {
             .map_or_else(|| project_name(path), |a| a.label(path))
     }
     fn matches(&self, cx: &gpui::App) -> Vec<String> {
-        let query = self.search.read(cx).text().to_lowercase();
+        let query = self.search.read(cx).text().trim().to_lowercase();
         self.projects
             .iter()
             .filter(|path| {
@@ -1850,5 +1881,31 @@ impl Render for ProjectPicker {
                         )
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod project_picker_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn a_trailing_space_in_the_query_still_matches_projects(cx: &mut gpui::TestAppContext) {
+        let picker = cx.update(|cx| {
+            cx.new(|cx| {
+                ProjectPicker::new(
+                    &["/work/monocode".into(), "/work/other".into()],
+                    "/work/other",
+                    cx,
+                )
+            })
+        });
+        picker.update(cx, |picker, cx| {
+            picker
+                .search
+                .update(cx, |search, cx| search.set_text("mono ".into(), cx));
+        });
+        picker.read_with(cx, |picker, cx| {
+            assert_eq!(picker.matches(cx), ["/work/monocode".to_owned()]);
+        });
     }
 }

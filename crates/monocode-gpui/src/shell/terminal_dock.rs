@@ -385,7 +385,7 @@ impl Shell {
             return;
         };
         let answer = window.prompt(
-            gpui::PromptLevel::Warning,
+            gpui::PromptLevel::Critical,
             &message,
             None,
             &["Close", "Cancel"],

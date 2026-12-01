@@ -1478,7 +1478,7 @@ impl ReviewPane {
                 let (question, ok) = discard_question(file);
                 let relative = file.relative.clone();
                 let id = id.clone();
-                let Some(ask) = in_window(cx, |window, cx| confirm(question, ok, window, cx))
+                let Some(ask) = in_window(cx, |window, cx| confirm(question, ok, true, window, cx))
                 else {
                     return;
                 };

@@ -230,7 +230,7 @@ impl Monos {
         cx: &mut Context<Self>,
     ) {
         let prompt = window.prompt(
-            gpui::PromptLevel::Warning,
+            gpui::PromptLevel::Critical,
             "Reset conversation?",
             Some("The chat will be cleared. Its soul, memory and habits stay."),
             &["Cancel", "Reset"],
@@ -263,7 +263,7 @@ impl Monos {
     }
     pub(super) fn delete_mono(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let prompt = window.prompt(
-            gpui::PromptLevel::Warning,
+            gpui::PromptLevel::Critical,
             "Delete mono?",
             Some("Its scheduled habits stop. Sessions and notes it created stay saved."),
             &["Cancel", "Delete"],

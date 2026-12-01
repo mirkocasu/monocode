@@ -24,31 +24,46 @@ const PAD_RIGHT: f32 = 10.;
 const MORPH: Duration = Duration::from_millis(320);
 const ROLL: Duration = Duration::from_millis(240);
 
+/// What pressing the button does. Declaration order is the order of the roll:
+/// moving to a later action rises and moving back drops.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
+pub(crate) enum Action {
+    Send,
+    Queue,
+    Steer,
+    SaveDraft,
+    Stop,
+}
+impl Action {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Send => "Send",
+            Self::Queue => "Queue",
+            Self::Steer => "Steer",
+            Self::SaveDraft => "Save draft",
+            Self::Stop => "Stop",
+        }
+    }
+    fn glyph(self) -> &'static str {
+        match self {
+            Self::Queue => "queue-list",
+            Self::Steer => "queue-steer",
+            Self::Send | Self::SaveDraft | Self::Stop => "send",
+        }
+    }
+}
+
 /// What the button offers right now.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Face {
-    pub label: &'static str,
-    pub glyph: &'static str,
-    /// A stop square instead of the glyph.
-    pub stop: bool,
+    pub action: Action,
     /// Grown into a pill that shows the label.
     pub expanded: bool,
 }
 
 impl Face {
-    /// Where the action sits in the roll, so moving to a later one rises
-    /// and moving back drops.
-    fn rank(&self) -> i32 {
-        match (self.stop, self.label) {
-            (true, _) => 4,
-            (_, "Queue") => 1,
-            (_, "Steer") => 2,
-            (_, "Save draft") => 3,
-            _ => 0,
-        }
-    }
     fn same_line(&self, other: &Face) -> bool {
-        self.label == other.label && self.glyph == other.glyph && self.stop == other.stop
+        self.action == other.action
     }
 }
 
@@ -112,7 +127,7 @@ impl Morph {
         }
         // The line rolls when the action changes, not when it only grows.
         if let Some(previous) = previous.filter(|p| animate && !p.same_line(&face)) {
-            let dir = if face.rank() >= previous.rank() {
+            let dir = if face.action >= previous.action {
                 1.
             } else {
                 -1.
@@ -283,14 +298,16 @@ fn line(face: Face, ink: Hsla, open: f32) -> gpui::Div {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(if face.stop {
+                .child(if face.action == Action::Stop {
                     div()
                         .size(px(10.))
                         .rounded(px(2.))
                         .bg(ink)
                         .into_any_element()
                 } else {
-                    icon(face.glyph, GLYPH).text_color(ink).into_any_element()
+                    icon(face.action.glyph(), GLYPH)
+                        .text_color(ink)
+                        .into_any_element()
                 }),
         )
         .child(
@@ -301,7 +318,7 @@ fn line(face: Face, ink: Hsla, open: f32) -> gpui::Div {
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(ink)
                 .opacity(open)
-                .child(face.label),
+                .child(face.action.label()),
         )
 }
 
@@ -342,7 +359,7 @@ pub(crate) fn button(
         .id(id)
         .debug_selector(|| id.into())
         .role(Role::Button)
-        .aria_label(face.label)
+        .aria_label(face.action.label())
         .group(id)
         .cursor_pointer()
         .flex_shrink_0()
@@ -379,9 +396,7 @@ mod tests {
     use super::*;
 
     const SEND: Face = Face {
-        label: "Send",
-        glyph: "send",
-        stop: false,
+        action: Action::Send,
         expanded: false,
     };
 
@@ -396,7 +411,7 @@ mod tests {
         assert!(!morph.frame(SEND, 60., true).moving, "same face");
         assert!(morph.frame(grown, 60., true).moving, "growing into a pill");
         let queue = Face {
-            label: "Queue",
+            action: Action::Queue,
             ..grown
         };
         let mut morph = Morph::default();
@@ -406,5 +421,25 @@ mod tests {
             !Morph::default().frame(grown, 60., false).moving,
             "reduced motion"
         );
+    }
+
+    #[test]
+    fn the_roll_rises_toward_later_actions_and_drops_back() {
+        let face = |action| Face {
+            action,
+            expanded: true,
+        };
+        let direction = |from, to| {
+            let mut morph = Morph::default();
+            morph.frame(face(from), 60., false);
+            morph.frame(face(to), 60., true).roll.map(|(_, dir, _)| dir)
+        };
+        assert_eq!(direction(Action::Send, Action::Queue), Some(1.));
+        assert_eq!(direction(Action::Queue, Action::Steer), Some(1.));
+        assert_eq!(direction(Action::Steer, Action::SaveDraft), Some(1.));
+        assert_eq!(direction(Action::SaveDraft, Action::Stop), Some(1.));
+        assert_eq!(direction(Action::Steer, Action::Queue), Some(-1.));
+        assert_eq!(direction(Action::Stop, Action::Send), Some(-1.));
+        assert_eq!(direction(Action::Send, Action::Send), None);
     }
 }

@@ -950,7 +950,7 @@ mod tests {
             window
                 .update(cx, |view, _, cx| view.follow_up_action(alternate, cx))
                 .unwrap()
-                .map(|(label, _)| label)
+                .map(|action| action.label())
         };
         assert_eq!(action(cx, "steer", false), None, "idle sends start a turn");
         window.update(cx, |view, _, _| view.busy = true).unwrap();

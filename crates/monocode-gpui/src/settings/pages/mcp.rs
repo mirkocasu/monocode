@@ -280,7 +280,7 @@ impl SettingsView {
                                 .on_click(cx.listener(
                                     move |_, _, window, cx| {
                                         let prompt = window.prompt(
-                                            gpui::PromptLevel::Warning,
+                                            gpui::PromptLevel::Critical,
                                             "Remove MCP server",
                                             Some(&format!(
                                                 "Remove {} from {} scope?",

@@ -1093,7 +1093,8 @@ impl Conversation {
         &self,
         alternate: bool,
         cx: &gpui::App,
-    ) -> Option<(&'static str, &'static str)> {
+    ) -> Option<crate::send_morph::Action> {
+        use crate::send_morph::Action;
         // Stop and provider switches send the message as the next turn.
         if self.settings.mono.is_some()
             || self.is_remote()
@@ -1105,9 +1106,9 @@ impl Conversation {
         }
         Some(
             if self.busy && self.turn_mode().is_none() && self.steers_follow_up(alternate, cx) {
-                ("Steer", "queue-steer")
+                Action::Steer
             } else {
-                ("Queue", "queue-list")
+                Action::Queue
             },
         )
     }
@@ -3191,21 +3192,20 @@ impl Conversation {
             && (busy || !draft || (!self.busy && self.follow_ups.state.draft.is_none()));
         // Something to send grows the button into a pill naming the action;
         // empty or stopping, it rests as a square.
+        use crate::send_morph::Action;
         let face = crate::send_morph::Face {
-            label: if busy {
-                "Stop"
+            action: if busy {
+                Action::Stop
             } else if draft {
-                "Save draft"
+                Action::SaveDraft
             } else {
-                follow_up.map_or("Send", |(label, _)| label)
+                follow_up.unwrap_or(Action::Send)
             },
-            glyph: follow_up.map_or("send", |(_, glyph)| glyph),
-            stop: busy,
             expanded: !busy && has_value,
         };
         let frame = self.send_morph.borrow_mut().frame(
             face,
-            crate::send_morph::expanded_width(face.label, window),
+            crate::send_morph::expanded_width(face.action.label(), window),
             !cx.reduce_motion(),
         );
         if frame.moving {

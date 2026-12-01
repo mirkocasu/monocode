@@ -188,17 +188,22 @@ fn status_color(status: &str) -> Hsla {
 }
 /// `window.alert`.
 pub(crate) fn fail(error: String, window: &mut Window, cx: &mut App) {
-    drop(window.prompt(PromptLevel::Critical, &error, None, &["OK"], cx));
+    drop(window.prompt(PromptLevel::Warning, &error, None, &["OK"], cx));
 }
 /// confirmNative: Tauri's `ask` with the OK label it was given.
 pub(crate) fn confirm(
     message: String,
     ok: &'static str,
+    destructive: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> gpui::Task<bool> {
     let answer = window.prompt(
-        PromptLevel::Warning,
+        if destructive {
+            PromptLevel::Critical
+        } else {
+            PromptLevel::Warning
+        },
         &message,
         None,
         &[
@@ -581,7 +586,7 @@ impl Changes {
             return;
         }
         let (question, ok) = discard_question(&file);
-        let ask = confirm(question, ok, window, cx);
+        let ask = confirm(question, ok, true, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             if ask.await {
                 let _ = this.update_in(cx, start);
@@ -629,7 +634,7 @@ impl Changes {
                 "Discard",
             )
         };
-        let ask = confirm(message, ok, window, cx);
+        let ask = confirm(message, ok, true, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             if ask.await {
                 let _ = this.update_in(cx, start);
@@ -793,7 +798,8 @@ impl Changes {
         self.menu = None;
         cx.spawn_in(window, async move |this, cx| {
             for (question, ok) in questions {
-                let Ok(ask) = this.update_in(cx, |_, window, cx| confirm(question, ok, window, cx))
+                let Ok(ask) =
+                    this.update_in(cx, |_, window, cx| confirm(question, ok, false, window, cx))
                 else {
                     return;
                 };
@@ -890,9 +896,9 @@ impl Changes {
         let harness = self.text_harness(cx);
         cx.spawn_in(window, async move |this, cx| {
             if let Some(question) = question {
-                let Ok(ask) =
-                    this.update_in(cx, |_, window, cx| confirm(question, "OK", window, cx))
-                else {
+                let Ok(ask) = this.update_in(cx, |_, window, cx| {
+                    confirm(question, "OK", false, window, cx)
+                }) else {
                     return;
                 };
                 if !ask.await {

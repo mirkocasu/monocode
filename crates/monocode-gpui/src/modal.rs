@@ -248,7 +248,8 @@ pub(crate) fn overlay(
 }
 
 /// `cx.set_prompt_builder` target: renders `window.prompt` as a standard
-/// modal rather than a native sheet.
+/// modal rather than a native sheet. [`PromptLevel::Critical`] marks a
+/// destructive confirmation, whose default button is red.
 pub(crate) fn prompt_builder(
     level: PromptLevel,
     message: &str,
@@ -293,13 +294,9 @@ impl Prompt {
     fn default(&self) -> Option<usize> {
         self.actions.iter().position(|a| !a.is_cancel())
     }
-    fn destructive(&self, label: &str) -> bool {
-        self.level != PromptLevel::Info
-            && [
-                "delete", "remove", "discard", "revoke", "reset", "stop", "quit", "close",
-            ]
-            .iter()
-            .any(|word| label.to_lowercase().starts_with(word))
+    /// Only the default answer of a [`PromptLevel::Critical`] prompt is red.
+    fn destructive(&self, ix: usize) -> bool {
+        self.level == PromptLevel::Critical && Some(ix) == self.default()
     }
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let choice = match event.keystroke.key.as_str() {
@@ -325,7 +322,7 @@ impl Render for Prompt {
             let id = ("prompt-action", ix);
             let button = if action.is_cancel() || Some(ix) != default {
                 ghost_button(id, label)
-            } else if self.destructive(&label) {
+            } else if self.destructive(ix) {
                 danger_button(id, label)
             } else {
                 primary_button(id, label)
@@ -369,7 +366,7 @@ mod tests {
         let mut answer = window
             .update(cx, |_, window, cx| {
                 window.prompt(
-                    PromptLevel::Warning,
+                    PromptLevel::Critical,
                     "Delete?",
                     None,
                     &["Delete", "Cancel"],
@@ -397,5 +394,42 @@ mod tests {
         visual.simulate_keystrokes("enter");
         visual.run_until_parked();
         assert_eq!(answer.try_recv(), Ok(Some(0)));
+    }
+
+    #[gpui::test]
+    fn only_the_callers_critical_level_turns_the_default_answer_red(cx: &mut TestAppContext) {
+        let button = |label: &str| PromptButton::ok(label.to_owned());
+        let prompt = |level, labels: &[&str], cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                cx.new(|cx| Prompt {
+                    level,
+                    message: "Sure?".into(),
+                    detail: None,
+                    actions: labels
+                        .iter()
+                        .map(|label| {
+                            if *label == "Cancel" {
+                                PromptButton::cancel(*label)
+                            } else {
+                                button(label)
+                            }
+                        })
+                        .collect(),
+                    focus: cx.focus_handle(),
+                })
+            })
+        };
+        let warning = prompt(PromptLevel::Warning, &["Discard", "Cancel"], cx);
+        let critical = prompt(PromptLevel::Critical, &["Wipe it", "Cancel"], cx);
+        let info = prompt(PromptLevel::Info, &["Delete", "Cancel"], cx);
+        cx.update(|cx| {
+            assert!(
+                !warning.read(cx).destructive(0),
+                "wording alone is not enough"
+            );
+            assert!(critical.read(cx).destructive(0));
+            assert!(!critical.read(cx).destructive(1), "Cancel stays quiet");
+            assert!(!info.read(cx).destructive(0));
+        });
     }
 }
