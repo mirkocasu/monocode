@@ -11,21 +11,19 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS contributions(
   CREATE INDEX IF NOT EXISTS contributions_by_session ON contributions(session_id, at);";
 
 impl Store {
-    fn contributions_db(&self) -> Result<Option<&Connection>, String> {
-        let Some(conn) = self.native_db() else {
-            return Ok(None);
-        };
-        conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
-        Ok(Some(conn))
+    fn contributions_db(&self) -> Result<&Connection, String> {
+        let conn = self.native_db();
+        self.ensure_once("contributions", || {
+            conn.execute_batch(SCHEMA).map_err(|e| e.to_string())
+        })?;
+        Ok(conn)
     }
 
     /// Records a contribution unless its commit or pull request already is.
     /// An amended commit takes over the session's latest commit instead.
     pub fn record_contribution(&self, item: &Contribution, amend: bool) -> Result<(), String> {
         self.writer()?;
-        let Some(conn) = self.contributions_db()? else {
-            return Ok(());
-        };
+        let conn = self.contributions_db()?;
         if amend {
             let replaced = conn
                 .execute(
@@ -87,15 +85,7 @@ impl Store {
             return Ok(true);
         }
         // Long Mono conversations keep older history block by block.
-        let paged: bool = self
-            .conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='mono_blocks')",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if !paged {
+        if !self.has_table("mono_blocks")? {
             return Ok(false);
         }
         self.conn
@@ -112,12 +102,10 @@ impl Store {
 
     /// The contributions these sessions made since `since` (Unix ms), oldest first.
     pub fn contributions(&self, sessions: &[i64], since: u64) -> Result<Vec<Contribution>, String> {
-        let Some(conn) = self.contributions_db()? else {
-            return Ok(Vec::new());
-        };
         if sessions.is_empty() {
             return Ok(Vec::new());
         }
+        let conn = self.contributions_db()?;
         let ids = sessions
             .iter()
             .map(i64::to_string)

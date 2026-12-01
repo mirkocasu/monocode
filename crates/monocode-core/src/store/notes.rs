@@ -306,9 +306,22 @@ fn valid_id(id: &str) -> Result<(), String> {
 }
 
 impl Store {
+    /// The writer, with the notes table created and migrated on first use.
+    fn notes_writer(&self) -> Result<&Connection, String> {
+        let conn = self.writer()?;
+        self.ensure_once("notes", || {
+            ensure_notes_table(conn).map_err(|e| e.to_string())
+        })?;
+        Ok(conn)
+    }
+
     /// Full-fidelity desktop notes. Artifacts in the same table are excluded.
     pub fn list_notes(&self) -> Result<Vec<Note>, String> {
-        let mut notes: Vec<Note> = if super::shared::has_table(&self.conn, "notes")? {
+        self.read_notes(None)
+    }
+
+    fn read_notes(&self, only: Option<&str>) -> Result<Vec<Note>, String> {
+        let mut notes: Vec<Note> = if self.has_table("notes")? {
             let columns = self
                 .conn
                 .prepare("PRAGMA table_info(notes)")
@@ -327,13 +340,22 @@ impl Store {
             } else {
                 "'[]'"
             };
-            let kind = if columns.contains("content_kind") {
-                "WHERE content_kind='note'"
+            let mut filters = Vec::new();
+            if columns.contains("content_kind") {
+                filters.push("content_kind='note'");
+            }
+            if only.is_some() {
+                filters.push("id=?1");
+            }
+            let filter = if filters.is_empty() {
+                String::new()
             } else {
-                ""
+                format!("WHERE {}", filters.join(" AND "))
             };
-            let mut query = self.conn.prepare(&format!("SELECT id,slug,title,body,source_session_id,source_cwd,{tags},created_at,updated_at,{pending} FROM notes {kind} ORDER BY updated_at DESC,id ASC")).map_err(|e| e.to_string())?;
-            let rows = query.query_map([], read_note).map_err(|e| e.to_string())?;
+            let mut query = self.conn.prepare(&format!("SELECT id,slug,title,body,source_session_id,source_cwd,{tags},created_at,updated_at,{pending} FROM notes {filter} ORDER BY updated_at DESC,id ASC")).map_err(|e| e.to_string())?;
+            let rows = query
+                .query_map(rusqlite::params_from_iter(only), read_note)
+                .map_err(|e| e.to_string())?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(|e| e.to_string())?
         } else {
@@ -345,7 +367,7 @@ impl Store {
 
     pub fn get_note(&self, id: &str) -> Result<Option<Note>, String> {
         valid_id(id)?;
-        Ok(self.list_notes()?.into_iter().find(|note| note.id == id))
+        Ok(self.read_notes(Some(id))?.pop())
     }
 
     pub fn create_note(&self, cwd: Option<String>) -> Result<Note, String> {
@@ -372,17 +394,15 @@ impl Store {
         {
             valid_id(id)?;
         }
-        let conn = self.writer()?;
-        ensure_notes_table(conn).map_err(|e| e.to_string())?;
+        let conn = self.notes_writer()?;
         upsert_note(conn, note).map_err(|e| e.to_string())
     }
 
     pub fn delete_note(&self, id: &str) -> Result<(), String> {
         valid_id(id)?;
         let conn = self.writer()?;
-        if super::shared::has_table(conn, "notes")? {
-            ensure_notes_table(conn).map_err(|e| e.to_string())?;
-            delete_note(conn, id).map_err(|e| e.to_string())?;
+        if super::shared::table_exists(conn, "notes")? {
+            delete_note(self.notes_writer()?, id).map_err(|e| e.to_string())?;
         }
         // A deleted row stays deleted even if best-effort asset cleanup fails.
         if let Some(root) = self.data_dir() {
@@ -415,15 +435,15 @@ impl Store {
         if note.body.len() > MAX_BODY {
             return Err("Content is too large".into());
         }
-        let existing = self.list_notes()?.into_iter().find(|saved| {
-            saved.id == format!("gpui-note-{}", note.id)
-                || super::shared::handle(&saved.id) as u64 == note.id
-        });
+        let existing = self
+            .list_notes()?
+            .into_iter()
+            .find(|saved| crate::response::Note::names(&saved.id, note.id));
         let update = NoteUpsert {
             id: existing
                 .as_ref()
                 .map(|note| note.id.clone())
-                .unwrap_or_else(|| format!("gpui-note-{}", note.id)),
+                .unwrap_or_else(|| crate::response::Note::desktop_id(note.id)),
             title: note.title.clone(),
             body: note.body.clone(),
             tags: note.tags.clone(),
@@ -437,9 +457,8 @@ impl Store {
         };
         // The legacy facade also edits older note rows carrying an artifact
         // subtype. Preserve it instead of reclassifying or duplicating the row.
-        if existing.is_some() && super::shared::has_table(&self.conn, "notes")? {
-            self.writer()?;
-            ensure_notes_table(&self.conn).map_err(|e| e.to_string())?;
+        if existing.is_some() && self.has_table("notes")? {
+            self.notes_writer()?;
             let subtype: Option<String> = self
                 .conn
                 .query_row(

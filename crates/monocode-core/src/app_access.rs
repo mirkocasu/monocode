@@ -63,10 +63,7 @@ pub fn fingerprint(action: &str, input: &Value) -> String {
     crate::util::ids::content_hash(&format!("{action}:{input}"))
 }
 pub fn receipt_key(caller: i64, request: &str) -> String {
-    format!(
-        "operator-app-receipt:{caller}:{}",
-        crate::util::ids::content_hash(request)
-    )
+    crate::store::keys::operator_receipt(caller, request)
 }
 
 /// Advertise precisely the IDs and values accepted by launch_settings.
@@ -434,10 +431,10 @@ pub fn notes_action(
                 .iter()
                 .find(|n| {
                     (n.id == id
-                        || n.id == format!("gpui-note-{id}")
-                        || id.parse::<u64>().is_ok_and(|number| {
-                            crate::store::desktop_session_handle(&n.id) as u64 == number
-                        }))
+                        || n.id == crate::response::Note::desktop_id(id)
+                        || id
+                            .parse::<u64>()
+                            .is_ok_and(|number| crate::response::Note::names(&n.id, number)))
                         && allowed(n)
                 })
                 .ok_or("Note not found in this project")

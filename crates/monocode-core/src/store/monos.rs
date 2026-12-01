@@ -63,7 +63,7 @@ impl Store {
                 |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
-        let notes = if super::shared::has_table(&self.conn, "notes")? {
+        let notes = if self.has_table("notes")? {
             self.conn
                 .query_row(
                     "SELECT updated_at FROM notes ORDER BY updated_at DESC LIMIT 1",
@@ -95,7 +95,7 @@ impl Store {
         id: &str,
         body: bool,
     ) -> Result<Option<crate::mono::Document>, String> {
-        if !super::shared::has_table(&self.conn, "notes")? {
+        if !self.has_table("notes")? {
             return Ok(None);
         }
         let has_kind: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('notes') WHERE name='artifact_kind')", [], |r| r.get(0)).map_err(|e| e.to_string())?;
@@ -130,7 +130,7 @@ impl Store {
     /// and older sessions.blocks_json. No provider rollout is opened here.
     pub fn mono_work(&self, id: i64) -> Result<Option<crate::mono::Work>, String> {
         let original = self.persisted_session_id(id)?;
-        let indexed = super::shared::has_table(&self.conn, "mono_transcripts")?
+        let indexed = self.has_table("mono_transcripts")?
             && self
                 .conn
                 .query_row(

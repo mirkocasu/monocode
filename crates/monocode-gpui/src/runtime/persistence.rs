@@ -62,9 +62,8 @@ impl PendingSave {
                     .agent_settings(session)?
                     .is_some_and(|settings| settings.account.id == *account)
                     && store
-                        .sessions()?
-                        .iter()
-                        .any(|current| current.id == session && current.provider == *provider)
+                        .session(session)?
+                        .is_some_and(|current| current.provider == *provider)
             } else {
                 true
             };
@@ -89,12 +88,7 @@ impl PendingSave {
         now: Instant,
     ) -> Result<(), String> {
         let from = self.from.map_or(from, |old| old.min(from));
-        locked(store)?.write_rows_with_message(
-            session,
-            from,
-            &transcript.rows[from..],
-            Some(message),
-        )?;
+        locked(store)?.deliver_follow_up(session, from, &transcript.rows[from..], message)?;
         self.from = None;
         self.last_flush = now;
         Ok(())
@@ -192,10 +186,8 @@ mod tests {
         assert_eq!(store.load(id).unwrap().rows, transcript.rows);
         assert!(store.follow_ups(id).unwrap().messages.is_empty());
         assert_eq!(
-            store
-                .setting(&format!("mono-delivered:{id}:queued"))
-                .unwrap(),
-            Some("1".into())
+            store.delivered_messages(id, &["queued"]).unwrap(),
+            ["queued".to_string()].into()
         );
     }
 

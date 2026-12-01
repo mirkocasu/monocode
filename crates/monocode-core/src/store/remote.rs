@@ -151,11 +151,13 @@ impl Store {
         Ok(remote)
     }
     fn stored_remote_sessions(&self) -> Result<BTreeMap<i64, RemoteSession>, String> {
-        self.setting(SESSIONS)?
-            .map(|raw| {
-                serde_json::from_str(&raw).map_err(|e| format!("Cannot read remote sessions: {e}"))
-            })
-            .unwrap_or_else(|| Ok(BTreeMap::new()))
+        Self::decode_remote_sessions(self.setting(SESSIONS)?)
+    }
+    fn decode_remote_sessions(raw: Option<String>) -> Result<BTreeMap<i64, RemoteSession>, String> {
+        raw.map(|raw| {
+            serde_json::from_str(&raw).map_err(|e| format!("Cannot read remote sessions: {e}"))
+        })
+        .unwrap_or_else(|| Ok(BTreeMap::new()))
     }
     pub(super) fn remote_sessions(&self) -> Result<BTreeMap<i64, RemoteSession>, String> {
         let hidden = self.hidden_legacy_remote_sessions()?;
@@ -218,19 +220,18 @@ impl Store {
     }
     pub fn save_remote_session(&self, session: &RemoteSession) -> Result<(), String> {
         self.claim_legacy_remote_commands(session)?;
-        let mut sessions = self.stored_remote_sessions()?;
-        if session.summary.id >= 0 && session.session_id.is_some() {
-            sessions.retain(|id, existing| {
-                *id == session.summary.id
-                    || existing.project.environment_id != session.project.environment_id
-                    || existing.session_id != session.session_id
-            });
-        }
-        sessions.insert(session.summary.id, session.clone());
-        self.save_setting(
-            SESSIONS,
-            &serde_json::to_string(&sessions).map_err(|e| e.to_string())?,
-        )
+        self.update_setting(SESSIONS, |raw| {
+            let mut sessions = Self::decode_remote_sessions(raw)?;
+            if session.summary.id >= 0 && session.session_id.is_some() {
+                sessions.retain(|id, existing| {
+                    *id == session.summary.id
+                        || existing.project.environment_id != session.project.environment_id
+                        || existing.session_id != session.session_id
+                });
+            }
+            sessions.insert(session.summary.id, session.clone());
+            serde_json::to_string(&sessions).map_err(|e| e.to_string())
+        })
     }
     /// Reconcile only after a complete, successful host session listing. Draft
     /// desktop handles and commands awaiting receipts survive external deletion.
@@ -498,6 +499,25 @@ mod tests {
             .query_row("SELECT count(*) FROM sessions", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn two_processes_binding_remote_sessions_keep_each_others_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("native.db");
+        let one = Store::open(&path).unwrap();
+        let two = Store::open(&path).unwrap();
+        let project = project(&one, "env");
+        let first = one.create("codex", &project.key).unwrap();
+        let second = two.create("codex", &project.key).unwrap();
+        assert_ne!(first.id, second.id);
+        let mut binding = one.remote_session(first.id).unwrap().unwrap();
+        binding.session_id = Some("host-one".into());
+        one.save_remote_session(&binding).unwrap();
+        for store in [&one, &two] {
+            assert!(store.remote_session(first.id).unwrap().is_some());
+            assert!(store.remote_session(second.id).unwrap().is_some());
+        }
     }
 
     #[test]

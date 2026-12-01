@@ -28,10 +28,7 @@ impl Store {
         provider: &str,
         project: &str,
     ) -> Result<(Session, bool), String> {
-        let key = format!(
-            "operator-app-launch:{caller}:{}",
-            crate::util::ids::content_hash(request)
-        );
+        let key = super::keys::app_launch(caller, request);
         let previous = self
             .setting(&key)?
             .map(|raw| serde_json::from_str::<Value>(&raw).map_err(|e| e.to_string()))
@@ -44,9 +41,7 @@ impl Store {
         }
         if let Some(id) = previous.as_ref().and_then(|v| v["sessionId"].as_i64()) {
             return self
-                .sessions()?
-                .into_iter()
-                .find(|s| s.id == id)
+                .session(id)?
                 .map(|s| (s, false))
                 .ok_or("The session created by this request was removed".into());
         }
@@ -75,7 +70,7 @@ impl Store {
         page["sessionId"] = json!(id);
         page["busy"] = json!(busy);
         page["hasDraft"] = json!(has_draft || blocks.iter().any(|b| b["draft"] == true));
-        if let Some(session) = self.sessions()?.into_iter().find(|s| s.id == id) {
+        if let Some(session) = self.session(id)? {
             page["title"] = json!(session.title);
         }
         Ok(page)

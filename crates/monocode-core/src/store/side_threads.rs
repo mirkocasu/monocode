@@ -185,11 +185,7 @@ fn provider(blocks: &[Value], owner: usize, thread: &Value, fallback: &str) -> O
 impl Store {
     pub fn desktop_side_threads(&self, id: i64) -> Result<Vec<DesktopSideThread>, String> {
         let blocks = self.session_blocks(id)?;
-        let session = self
-            .sessions()?
-            .into_iter()
-            .find(|session| session.id == id)
-            .ok_or("Session not found")?;
+        let session = self.session(id)?.ok_or("Session not found")?;
         let mut imported = Vec::new();
         let mut seen = HashSet::new();
         let mut source_turn = 0;

@@ -1,10 +1,8 @@
 //! Project appearance and the image treatments from React's background worker.
 use image::{imageops, RgbaImage};
 use serde::{Deserialize, Serialize};
-use std::{
-    hash::{DefaultHasher, Hash, Hasher},
-    path::{Path, PathBuf},
-};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 
 pub const COLORS: [u32; 9] = [
     0x8b949c, 0x459cf7, 0xea603e, 0xf4bf25, 0x39c363, 0xe45a9f, 0xb168d4, 0x37beb4, 0xef8c39,
@@ -227,14 +225,21 @@ pub fn import_image(
         image
     };
     std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
-    let mut hash = DefaultHasher::new();
-    project.hash(&mut hash);
-    image.dimensions().hash(&mut hash);
-    image.as_raw().hash(&mut hash);
+    // The name is part of the saved appearance, so it must not depend on the
+    // toolchain the way `DefaultHasher` does.
+    let (width, height) = image.dimensions();
+    let mut hash = Sha256::new();
+    hash.update(project.as_bytes());
+    hash.update(width.to_le_bytes());
+    hash.update(height.to_le_bytes());
+    hash.update(image.as_raw());
+    let name: String = hash.finalize()[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     let path: PathBuf = directory.join(format!(
-        "{}-{:016x}.png",
+        "{}-{name}.png",
         if logo { "logo" } else { "background" },
-        hash.finish()
     ));
     if !path.exists() {
         image
@@ -509,6 +514,18 @@ mod tests {
                 .unwrap(),
             appearance
         );
+    }
+    #[test]
+    fn an_imported_image_keeps_its_name_whatever_the_toolchain() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("original.png");
+        RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255]))
+            .save(&source)
+            .unwrap();
+        let imported =
+            import_image(&source, &directory.path().join("assets"), "/project", false).unwrap();
+        let name = Path::new(&imported).file_name().unwrap().to_string_lossy();
+        assert_eq!(name, "background-50b416dbc48efdd4.png");
     }
     #[test]
     fn importing_owns_the_image_and_rejects_invalid_files() {

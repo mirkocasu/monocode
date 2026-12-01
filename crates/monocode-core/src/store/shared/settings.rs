@@ -1,11 +1,16 @@
-//! Native metadata lives separately from the desktop schema. Updating one key
-//! must not clone, serialize and fsync every cached app result under the Store
-//! mutex. SQLite commits only the changed key and retains durable receipts.
+//! Native metadata lives separately from the desktop schema, in a SQLite table
+//! read key by key. Nothing is held in memory: a process that shares the file
+//! with another one sees its writes, and no cached result outlives its use.
 use super::{parse, sql};
-use rusqlite::{params, Connection, OpenFlags, Transaction, TransactionBehavior};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 use std::{collections::BTreeMap, path::Path};
 
 type Snapshot = BTreeMap<String, String>;
+
+const TABLE: &str =
+    "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);";
 
 fn legacy(path: &Path) -> Result<Snapshot, String> {
     match std::fs::read_to_string(path) {
@@ -15,18 +20,29 @@ fn legacy(path: &Path) -> Result<Snapshot, String> {
     }
 }
 
-pub(super) fn open(
-    database: &Path,
-    read_only: bool,
-) -> Result<(Snapshot, Option<Connection>), String> {
+/// A private table holding `values`, for stores that have no sidecar file:
+/// in-memory fixtures and read-only access to a pre-sidecar installation.
+fn volatile(values: &Snapshot) -> Result<Connection, String> {
+    let conn = sql(Connection::open_in_memory())?;
+    sql(conn.execute_batch(TABLE))?;
+    {
+        let mut insert = sql(conn.prepare("INSERT INTO settings(key,value) VALUES(?1,?2)"))?;
+        for (key, value) in values {
+            sql(insert.execute(params![key, value]))?;
+        }
+    }
+    Ok(conn)
+}
+
+pub(super) fn open(database: &Path, read_only: bool) -> Result<Connection, String> {
     if database == Path::new(":memory:") {
-        return Ok((BTreeMap::new(), None));
+        return volatile(&BTreeMap::new());
     }
     let name = database.file_name().unwrap_or_default().to_string_lossy();
     let path = database.with_file_name(format!("{name}.gpui.sqlite3"));
     let old_path = database.with_file_name(format!("{name}.gpui.json"));
     if read_only && !path.exists() {
-        return Ok((legacy(&old_path)?, None));
+        return volatile(&legacy(&old_path)?);
     }
     if !read_only {
         // Match the old metadata file's permissions before storing any values.
@@ -56,7 +72,7 @@ pub(super) fn open(
     }
     if read_only && version == 0 {
         // An interrupted initial import has not replaced the legacy snapshot.
-        return Ok((legacy(&old_path)?, None));
+        return volatile(&legacy(&old_path)?);
     }
     if !read_only {
         sql(conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;"))?;
@@ -84,16 +100,54 @@ pub(super) fn open(
                 // file untouched as a backup, but never re-import stale values.
                 sql(tx.execute_batch("PRAGMA user_version=1;"))?;
                 sql(tx.commit())?;
-                return Ok((values, Some(conn)));
             }
         }
     }
-    let values = {
-        let mut query = sql(conn.prepare("SELECT key,value FROM settings"))?;
-        let values = sql(query.query_map([], |row| Ok((row.get(0)?, row.get(1)?))))?;
-        sql(values.collect())?
-    };
-    Ok((values, Some(conn)))
+    Ok(conn)
+}
+
+/// Keys that start with `prefix` sort between it and this bound.
+fn prefix_end(prefix: &str) -> String {
+    format!("{prefix}{}", char::MAX)
+}
+
+pub(super) fn get(conn: &Connection, key: &str) -> Result<Option<String>, String> {
+    sql(conn
+        .query_row("SELECT value FROM settings WHERE key=?1", [key], |row| {
+            row.get(0)
+        })
+        .optional())
+}
+
+/// Writes only when the stored value differs, so an unchanged save costs no commit.
+pub(super) fn put(conn: &Connection, key: &str, value: &str) -> Result<(), String> {
+    sql(conn.execute(
+        "INSERT INTO settings(key,value) VALUES(?1,?2)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value IS NOT excluded.value",
+        params![key, value],
+    ))?;
+    Ok(())
+}
+
+pub(super) fn with_prefix(
+    conn: &Connection,
+    prefix: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let mut query =
+        sql(conn.prepare("SELECT key,value FROM settings WHERE key>=?1 AND key<?2 ORDER BY key"))?;
+    let rows = sql(query.query_map(params![prefix, prefix_end(prefix)], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    }))?;
+    sql(rows.collect())
+}
+
+/// Removes `exact` and every key that begins with `prefix`.
+pub(super) fn remove(conn: &Connection, exact: &str, prefix: &str) -> Result<(), String> {
+    sql(conn.execute(
+        "DELETE FROM settings WHERE key=?1 OR (key>=?2 AND key<?3)",
+        params![exact, prefix, prefix_end(prefix)],
+    ))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -160,7 +214,7 @@ mod tests {
         store
             .save_setting("mono-app-receipt:1:large", &"x".repeat(10_000_000))
             .unwrap();
-        let conn = store.shared.extras_db.as_ref().unwrap();
+        let conn = &store.shared.sidecar;
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
             .unwrap();
         let wal = dir.path().join("monocode.db.gpui.sqlite3-wal");
@@ -176,11 +230,11 @@ mod tests {
     }
 
     #[test]
-    fn failed_save_preserves_the_committed_cache_and_can_be_retried() {
+    fn failed_save_keeps_the_stored_value_and_can_be_retried() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("monocode.db")).unwrap();
         store.save_setting("workspace", "old").unwrap();
-        let conn = store.shared.extras_db.as_ref().unwrap();
+        let conn = &store.shared.sidecar;
         conn.execute_batch("PRAGMA query_only=ON").unwrap();
         assert!(store.save_setting("workspace", "new").is_err());
         assert_eq!(store.setting("workspace").unwrap().as_deref(), Some("old"));
@@ -195,9 +249,8 @@ mod tests {
         let path = dir.path().join("monocode.db");
         let old = dir.path().join("monocode.db.gpui.json");
         std::fs::write(&old, r#"{"workspace":"saved"}"#).unwrap();
-        let (values, conn) = open(&path, true).unwrap();
-        assert_eq!(values["workspace"], "saved");
-        assert!(conn.is_none());
+        let conn = open(&path, true).unwrap();
+        assert_eq!(get(&conn, "workspace").unwrap().as_deref(), Some("saved"));
         assert!(!dir.path().join("monocode.db.gpui.sqlite3").exists());
         assert_eq!(
             std::fs::read_to_string(&old).unwrap(),
@@ -228,6 +281,10 @@ mod tests {
         assert!(open(&path, false).is_err());
         assert_eq!(std::fs::read_to_string(&old).unwrap(), "invalid JSON");
         std::fs::write(&old, r#"{"workspace":"recovered"}"#).unwrap();
-        assert_eq!(open(&path, false).unwrap().0["workspace"], "recovered");
+        let conn = open(&path, false).unwrap();
+        assert_eq!(
+            get(&conn, "workspace").unwrap().as_deref(),
+            Some("recovered")
+        );
     }
 }

@@ -43,8 +43,12 @@ pub(super) fn starts_turn(block: &Value, first: bool, after_handoff: bool) -> bo
         || block.get("monoHabit").is_some()
 }
 
+pub(super) fn is_user(block: &Value) -> bool {
+    block["role"] == "user"
+}
+
 pub(super) fn is_draft(block: &Value) -> bool {
-    block["role"] == "user" && block["draft"] == true
+    is_user(block) && block["draft"] == true
 }
 
 #[cfg(test)]

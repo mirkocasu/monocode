@@ -751,15 +751,14 @@ impl Monos {
             if let Some(session) = mono.session_id {
                 let summary = db.mono_session(session)?
                     .ok_or("This Mono's saved conversation is unavailable. Reset its conversation explicitly to start a new one.")?;
+                let queued: Vec<&str> = mono.outbox.iter().map(|q| q.id.as_str()).collect();
+                let delivered = db
+                    .delivered_messages(summary.id, &queued)
+                    .unwrap_or_default();
                 let delivered = mono
                     .outbox
                     .iter()
-                    .filter(|q| {
-                        db.setting(&format!("mono-delivered:{}:{}", summary.id, q.id))
-                            .ok()
-                            .flatten()
-                            .is_some()
-                    })
+                    .filter(|q| delivered.contains(&q.id))
                     .map(|q| q.id.clone())
                     .collect::<Vec<_>>();
                 return Ok::<_, String>((summary, None, delivered));

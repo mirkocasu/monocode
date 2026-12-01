@@ -207,9 +207,9 @@ impl Conversation {
                 if store
                     .agent_settings(session)?
                     .is_some_and(|settings| settings.account.id == persist_account)
-                    && store.sessions()?.iter().any(|current| {
-                        current.id == session && current.provider == persist_provider
-                    })
+                    && store
+                        .session(session)?
+                        .is_some_and(|current| current.provider == persist_provider)
                 {
                     store.save_context_usage(session, &context)?;
                 }

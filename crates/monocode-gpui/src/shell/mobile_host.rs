@@ -1053,9 +1053,7 @@ impl Shell {
             let (harness, cwd) = match summary {
                 Some(summary) => (summary.provider, summary.cwd),
                 None => store
-                    .sessions()?
-                    .into_iter()
-                    .find(|s| s.id == id)
+                    .session(id)?
                     .map(|s| (s.provider, s.cwd))
                     .ok_or("Session is no longer available")?,
             };
@@ -1863,9 +1861,7 @@ impl Shell {
                             let (cwd, provider) = match self.session_summaries.get(&id) {
                                 Some(summary) => (summary.cwd.clone(), summary.provider.clone()),
                                 None => store
-                                    .sessions()?
-                                    .into_iter()
-                                    .find(|s| s.id == id)
+                                    .session(id)?
                                     .map(|s| (s.cwd, s.provider))
                                     .ok_or("Session is no longer available")?,
                             };
@@ -2240,7 +2236,7 @@ fn older_page(
     mut look: PageLook,
 ) -> Result<Value, String> {
     if look.harness.is_empty()
-        && let Some(saved) = store.sessions()?.into_iter().find(|s| s.id == session)
+        && let Some(saved) = store.session(session)?
     {
         look.harness = saved.provider;
         look.cwd = saved.cwd;

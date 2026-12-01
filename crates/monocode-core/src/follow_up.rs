@@ -3,6 +3,12 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Where a session's queued and draft attachments are copied to, under the
+/// database's folder. Deleting the session removes it whole.
+pub(crate) fn composer_messages_dir(data_dir: &std::path::Path, session: i64) -> PathBuf {
+    data_dir.join("composer-messages").join(session.to_string())
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Message {
@@ -82,17 +88,12 @@ impl State {
         session: i64,
         directory: Option<&std::path::Path>,
     ) -> Result<(), String> {
-        use std::hash::{Hash, Hasher};
         let Some(directory) = directory else {
             return Ok(());
         };
         for message in self.messages.iter_mut().chain(self.draft.iter_mut()) {
-            let mut hash = std::collections::hash_map::DefaultHasher::new();
-            message.id.hash(&mut hash);
-            let root = directory
-                .join("composer-messages")
-                .join(session.to_string())
-                .join(format!("{:016x}", hash.finish()));
+            let root = composer_messages_dir(directory, session)
+                .join(crate::util::ids::content_hash(&message.id));
             for (index, source) in message.attachments.iter_mut().enumerate() {
                 let name = source.file_name().ok_or("An attachment has no file name")?;
                 let parent = root.join(index.to_string());
@@ -110,56 +111,6 @@ impl State {
             }
         }
         Ok(())
-    }
-}
-
-impl crate::store::Store {
-    pub fn follow_ups(&self, session: i64) -> Result<State, String> {
-        let mut state: State = if session >= 0 {
-            self.read_follow_ups(session)?
-        } else {
-            self.setting(&format!("follow-up:{session}"))?
-                .map(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
-                .transpose()?
-                .unwrap_or_default()
-        };
-        let mut remaining = Vec::new();
-        for message in state.messages {
-            if self
-                .setting(&format!("mono-delivered:{session}:{}", message.id))?
-                .is_none()
-            {
-                remaining.push(message);
-            }
-        }
-        state.messages = remaining;
-        if let Some(draft) = &state.draft {
-            if self
-                .setting(&format!("mono-delivered:{session}:{}", draft.id))?
-                .is_some()
-            {
-                state.draft = None;
-            }
-        }
-        // Recovery is always explicit, as in React's deserializeSession.
-        state.paused = !state.messages.is_empty();
-        Ok(state)
-    }
-    pub fn save_follow_ups(&self, session: i64, state: &State) -> Result<(), String> {
-        if session >= 0 {
-            return self.write_follow_ups(session, state);
-        }
-        let key = format!("follow-up:{session}");
-        let previous = self
-            .setting(&key)?
-            .and_then(|text| serde_json::from_str::<State>(&text).ok());
-        if previous.is_some_and(|previous| previous.revision > state.revision) {
-            return Ok(());
-        }
-        self.save_setting(
-            &key,
-            &serde_json::to_string(state).map_err(|e| e.to_string())?,
-        )
     }
 }
 
@@ -236,7 +187,7 @@ mod tests {
         transcript.begin(Role::User);
         transcript.append("delivered");
         store
-            .write_rows_with_message(session.id, 0, &transcript.rows, Some("first"))
+            .deliver_follow_up(session.id, 0, &transcript.rows, "first")
             .unwrap();
         assert!(store.follow_ups(session.id).unwrap().messages.is_empty());
         assert!(store.follow_ups(session.id).unwrap().draft.is_some());

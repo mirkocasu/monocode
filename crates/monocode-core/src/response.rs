@@ -29,6 +29,26 @@ pub struct Note {
     pub source_session: i64,
     pub source_cwd: String,
 }
+const NOTE_ID_PREFIX: &str = "gpui-note-";
+
+impl Note {
+    /// The desktop id a note created here is stored under.
+    pub(crate) fn desktop_id(number: impl std::fmt::Display) -> String {
+        format!("{NOTE_ID_PREFIX}{number}")
+    }
+    /// The number this facade shows for a desktop note.
+    pub(crate) fn number_of(desktop_id: &str) -> u64 {
+        desktop_id
+            .strip_prefix(NOTE_ID_PREFIX)
+            .and_then(|number| number.parse().ok())
+            .unwrap_or_else(|| crate::store::desktop_session_handle(desktop_id) as u64)
+    }
+    /// Whether `number` names the desktop note, by either of its aliases.
+    pub(crate) fn names(desktop_id: &str, number: u64) -> bool {
+        desktop_id == Self::desktop_id(number)
+            || crate::store::desktop_session_handle(desktop_id) as u64 == number
+    }
+}
 pub fn prose(rows: &[Row]) -> String {
     let mut messages: Vec<String> = Vec::new();
     let mut previous = false;
@@ -312,5 +332,22 @@ mod tests {
         assert!(review.contains("## User request\nCheck the footer"));
         assert!(review.contains("## What Codex reported"));
         assert!(!review.contains("Tool output"));
+    }
+}
+
+#[cfg(test)]
+mod note_alias_tests {
+    use super::Note;
+
+    #[test]
+    fn a_note_is_named_by_its_facade_number_or_its_desktop_id() {
+        assert_eq!(Note::desktop_id(7), "gpui-note-7");
+        assert_eq!(Note::number_of("gpui-note-7"), 7);
+        let desktop = "note-1700000000000-00ff";
+        let number = Note::number_of(desktop);
+        assert_eq!(number, crate::store::desktop_session_handle(desktop) as u64);
+        assert!(Note::names(desktop, number));
+        assert!(Note::names("gpui-note-7", 7));
+        assert!(!Note::names("gpui-note-8", 7));
     }
 }

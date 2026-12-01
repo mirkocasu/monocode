@@ -823,14 +823,9 @@ impl Shell {
             if let Some(previous) = previous {
                 previous.await;
             }
-            let work = cx.background_executor().spawn(async move {
-                locked(&store)?.delete(id)?;
-                // Drop the session's recorded turns and their Git refs.
-                if let Some(checkpoints) = monocode_core::checkpoint::store() {
-                    let _ = checkpoints.exclusive(|c| c.forget(&id.to_string()));
-                }
-                Ok::<_, String>(())
-            });
+            let work = cx
+                .background_executor()
+                .spawn(async move { locked(&store)?.delete(id) });
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.deleting.remove(&id);

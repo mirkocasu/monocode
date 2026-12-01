@@ -176,16 +176,14 @@ fn delivery_receipt_is_saved_with_the_user_message() {
         first: true,
         sent_at: None,
     };
-    db.write_rows_with_message(session.id, 0, std::slice::from_ref(&row), Some("message-1"))
+    db.deliver_follow_up(session.id, 0, std::slice::from_ref(&row), "message-1")
         .unwrap();
     drop(db);
     let db = Store::open(&path).unwrap();
     assert_eq!(db.load(session.id).unwrap().rows, vec![row]);
     assert_eq!(
-        db.setting(&format!("mono-delivered:{}:message-1", session.id))
-            .unwrap()
-            .as_deref(),
-        Some("1")
+        db.delivered_messages(session.id, &["message-1"]).unwrap(),
+        ["message-1".to_string()].into()
     );
 }
 

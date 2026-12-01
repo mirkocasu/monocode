@@ -523,7 +523,7 @@ impl Shell {
                                 let result = cx
                                     .background_executor()
                                     .spawn(async move {
-                                        if locked(&store)?.sessions()?.iter().any(|s| s.id == id) {
+                                        if locked(&store)?.session(id)?.is_some() {
                                             Err("Could not delete session; its data was preserved"
                                                 .into())
                                         } else {
