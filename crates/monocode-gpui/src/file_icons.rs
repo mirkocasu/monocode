@@ -37,7 +37,11 @@ pub(crate) fn file_icon_name(name: &str) -> &'static str {
 }
 /// `getFolderIcon` with the specific theme, never as a root.
 pub(crate) fn folder_icon_name(name: &str, open: bool) -> String {
-    let base = table().folders.get(name).map_or("folder", String::as_str);
+    let folders = &table().folders;
+    let base = folders
+        .get(name)
+        .or_else(|| folders.get(&name.to_lowercase()))
+        .map_or("folder", String::as_str);
     if open {
         format!("{base}-open")
     } else {
@@ -87,6 +91,16 @@ mod tests {
         assert_eq!(folder_icon_name("src", false), "folder-src");
         assert_eq!(folder_icon_name("src", true), "folder-src-open");
         assert_eq!(folder_icon_name("zzz-unknown", true), "folder-open");
+        assert_eq!(folder_icon_name("Src", false), "folder-src");
+        assert_eq!(
+            folder_icon_name("DOCS", true),
+            folder_icon_name("docs", true)
+        );
+        assert!(table().folders.contains_key("META-INF"));
+        assert_eq!(
+            folder_icon_name("META-INF", false),
+            table().folders["META-INF"]
+        );
         for icon in ["rust", "file", "folder", "folder-open", "folder-src-open"] {
             assert!(svg(&format!("mi/{icon}.svg")).is_some(), "{icon}");
         }

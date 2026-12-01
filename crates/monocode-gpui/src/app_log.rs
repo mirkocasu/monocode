@@ -2,9 +2,10 @@
 //! display link restarts through the `log` crate, and without a logger those
 //! reports were dropped, so a window that stopped repainting left no trace.
 //! Warnings from every crate, plus the macOS window's info lines, go to
-//! `~/Library/Logs/Monocode Native/gpui.log`.
+//! `gpui.log` in the platform's log directory.
 use std::{
     collections::HashMap,
+    ffi::OsString,
     fs::{File, OpenOptions},
     io::Write,
     path::PathBuf,
@@ -26,11 +27,56 @@ struct State {
     recent: HashMap<String, (Instant, u32)>,
 }
 
+#[derive(Clone, Copy)]
+enum Os {
+    Mac,
+    Windows,
+    Other,
+}
+
+impl Os {
+    const fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::Mac
+        } else if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::Other
+        }
+    }
+}
+
+fn log_dir(
+    os: Os,
+    home: Option<PathBuf>,
+    local_app_data: Option<OsString>,
+    xdg_state_home: Option<OsString>,
+) -> Option<PathBuf> {
+    match os {
+        Os::Mac => Some(home?.join("Library/Logs/Monocode Native")),
+        Os::Windows => {
+            let base = local_app_data.filter(|value| !value.is_empty())?;
+            Some(PathBuf::from(base).join("Monocode Native/Logs"))
+        }
+        Os::Other => {
+            let base = match xdg_state_home.filter(|value| !value.is_empty()) {
+                Some(base) => PathBuf::from(base),
+                None => home?.join(".local/state"),
+            };
+            Some(base.join("monocode-native"))
+        }
+    }
+}
+
 pub(crate) fn init() {
-    let Some(home) = monocode_core::util::env::home() else {
+    let Some(directory) = log_dir(
+        Os::current(),
+        monocode_core::util::env::home(),
+        std::env::var_os("LOCALAPPDATA"),
+        std::env::var_os("XDG_STATE_HOME"),
+    ) else {
         return;
     };
-    let directory = home.join("Library/Logs/Monocode Native");
     if std::fs::create_dir_all(&directory).is_err() {
         return;
     }
@@ -129,5 +175,38 @@ impl log::Log for FileLog {
         {
             let _ = file.flush();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_dir_follows_each_platform_convention() {
+        let home = Some(PathBuf::from("/home/ada"));
+        assert_eq!(
+            log_dir(Os::Mac, home.clone(), None, None),
+            Some(PathBuf::from("/home/ada/Library/Logs/Monocode Native"))
+        );
+        assert_eq!(
+            log_dir(Os::Other, home.clone(), None, None),
+            Some(PathBuf::from("/home/ada/.local/state/monocode-native"))
+        );
+        assert_eq!(
+            log_dir(Os::Other, home.clone(), None, Some("/state".into())),
+            Some(PathBuf::from("/state/monocode-native"))
+        );
+        assert_eq!(
+            log_dir(Os::Windows, None, Some("C:\\Local".into()), None),
+            Some(PathBuf::from("C:\\Local").join("Monocode Native/Logs"))
+        );
+        assert_eq!(log_dir(Os::Windows, home, None, None), None);
+    }
+
+    #[test]
+    fn linux_log_dir_never_uses_the_macos_library_path() {
+        let dir = log_dir(Os::Other, Some("/home/ada".into()), None, None).unwrap();
+        assert!(!dir.starts_with("/home/ada/Library"));
     }
 }
