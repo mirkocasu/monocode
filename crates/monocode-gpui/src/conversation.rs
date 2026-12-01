@@ -388,11 +388,11 @@ impl Conversation {
     }
     pub(crate) fn set_project_appearance(
         &mut self,
-        appearance: monocode_core::project_appearance::ProjectAppearance,
+        appearance: &monocode_core::project_appearance::ProjectAppearance,
         cx: &mut Context<Self>,
     ) {
-        if self.project_appearance != appearance {
-            self.project_appearance = appearance;
+        if self.project_appearance != *appearance {
+            self.project_appearance = appearance.clone();
             cx.notify();
         }
     }

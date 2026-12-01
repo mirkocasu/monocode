@@ -1435,9 +1435,10 @@ impl Monos {
                 })
                 .into_any_element(),
             Route::Session(id) => {
-                let view = self.owner.upgrade().and_then(|owner| {
-                    owner.update(cx, |owner, cx| owner.mono_ensure_session(id, cx))
-                });
+                let view = self
+                    .owner
+                    .upgrade()
+                    .and_then(|owner| owner.update(cx, |owner, cx| owner.ensure_session(id, cx)));
                 if let Some(view) = &view {
                     view.update(cx, |v, cx| v.load(cx));
                 }

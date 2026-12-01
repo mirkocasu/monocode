@@ -43,6 +43,24 @@ struct Running {
     label: String,
 }
 
+/// The prompt before closing terminals that still run something.
+fn close_others_message(running: &[Running]) -> Option<String> {
+    match running {
+        [] => None,
+        [one] => Some(format!(
+            "\"{}\" is still running in {}. Close this terminal anyway?",
+            one.process, one.label
+        )),
+        many => Some(format!(
+            "These terminals are still running:\n{}\n\nClose them anyway?",
+            many.iter()
+                .map(|r| format!("• {} ({})", r.label, r.process))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )),
+    }
+}
+
 /// TerminalLiveMark: three bars that light in turn over 3.2s.
 pub(super) struct LiveMark {
     epoch: Instant,
@@ -357,29 +375,12 @@ impl Shell {
         let Some(kept) = live.get(keep).cloned() else {
             return;
         };
-        let running: Vec<(String, String)> = live
-            .iter()
-            .enumerate()
-            .filter(|(ix, _)| *ix != keep)
-            .filter_map(|(_, terminal)| {
-                let t = terminal.read(cx);
-                let process = t.foreground.as_deref()?.trim().to_owned();
-                (!process.is_empty()).then(|| (t.title.clone(), process))
-            })
+        let running: Vec<Running> = self
+            .running_terminals(cx)
+            .into_iter()
+            .filter(|running| running.ix != keep)
             .collect();
-        let message = match running.as_slice() {
-            [] => None,
-            [(label, process)] => Some(format!(
-                "\"{process}\" is still running in {label}. Close this terminal anyway?"
-            )),
-            many => Some(format!(
-                "These terminals are still running:\n{}\n\nClose them anyway?",
-                many.iter()
-                    .map(|(label, process)| format!("• {label} ({process})"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            )),
-        };
+        let message = close_others_message(&running);
         let Some(message) = message else {
             self.keep_terminal(&project, &kept, window, cx);
             return;
@@ -1109,7 +1110,7 @@ impl Shell {
     ) -> Option<(SharedString, Vec<MenuItem>, f32, MenuStyle)> {
         match target {
             MenuTarget::TerminalTab(ix) => Some((
-                "File tab actions".into(),
+                "Terminal tab actions".into(),
                 self.terminal_tab_menu(*ix),
                 160.,
                 MenuStyle::Explorer,
@@ -1214,6 +1215,44 @@ mod tests {
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         visual.run_until_parked();
         assert!(visual.debug_bounds("footer-terminal").is_some());
+    }
+
+    #[gpui::test]
+    fn the_close_others_prompt_names_the_folder_not_the_process(cx: &mut gpui::TestAppContext) {
+        let (window, _, _) = crate::shell::tests::window(cx);
+        let folder = window
+            .update(cx, |shell, window, cx| {
+                shell.new_terminal(window, cx);
+                shell.new_terminal(window, cx);
+                let busy = shell.terminals[&shell.workspace.project][1].clone();
+                // A running command is also the terminal's title.
+                busy.update(cx, |t, _| {
+                    t.foreground = Some("vite".into());
+                    t.title = "vite".into();
+                });
+                shell.close_other_terminals(0, window, cx);
+                project_name(&busy.read(cx).cwd)
+            })
+            .unwrap();
+        assert_ne!(folder, "vite");
+        let (message, _) = cx.pending_prompt().unwrap();
+        assert_eq!(
+            message,
+            format!("\"vite\" is still running in {folder}. Close this terminal anyway?")
+        );
+    }
+
+    #[gpui::test]
+    fn the_terminal_tab_menu_is_labelled_as_a_terminal_menu(cx: &mut gpui::TestAppContext) {
+        let (window, _, _) = crate::shell::tests::window(cx);
+        window
+            .update(cx, |shell, _, cx| {
+                let (label, _, _, _) = shell
+                    .terminal_menu_items(&MenuTarget::TerminalTab(0), cx)
+                    .unwrap();
+                assert_eq!(label, "Terminal tab actions");
+            })
+            .unwrap();
     }
 
     #[test]

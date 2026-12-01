@@ -374,10 +374,13 @@ impl Shell {
             && self.classic_surface_open(cx);
         let tab_bar = if spans_window || (original && self.search_page()) {
             None
-        } else if original && self.app_view_open() {
-            Some(self.titlebar_controls_space(self.classic_app_surface_header(cx), window))
-        } else if original && self.mono_active(cx) {
-            let bar = self.classic_mono_header(cx);
+        } else if original && let Some(view) = self.active_app_view {
+            Some(self.titlebar_controls_space(self.classic_app_surface_header(view, cx), window))
+        } else if original
+            && self.mono_active(cx)
+            && let Some(monos) = self.monos.clone()
+        {
+            let bar = self.classic_mono_header(monos, cx);
             Some(self.titlebar_controls_space(bar, window))
         } else {
             Some(self.titlebar(window, cx))

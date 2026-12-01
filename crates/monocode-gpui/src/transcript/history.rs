@@ -237,8 +237,8 @@ impl TranscriptView {
             bytes.saturating_add(row.text.capacity())
         });
         let mut source = page.rows;
-        source.append(&mut self.source);
-        self.source = source;
+        source.append(&mut Arc::unwrap_or_clone(std::mem::take(&mut self.source)));
+        self.source = Arc::new(source);
         self.published.clear();
         for (turn, info) in page.turns {
             self.turns.entry(turn).or_insert(info);
@@ -431,7 +431,7 @@ impl TranscriptView {
             offset,
             following: self.list.is_following_tail(),
         });
-        self.source = Vec::new();
+        self.source = Default::default();
         self.response_prose = HashMap::new();
         self.published.clear();
         self.source_bytes = 0;
@@ -487,7 +487,7 @@ impl TranscriptView {
         let position = self.history_position.take();
         self.drop_older_history();
         // Reopening also handles a source that became empty in another window.
-        self.source = Vec::new();
+        self.source = Default::default();
         self.response_prose.clear();
         self.published.clear();
         self.source_bytes = 0;

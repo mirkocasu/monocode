@@ -33,6 +33,12 @@ impl LinkedActivity {
             can_delete: false,
         }
     }
+    /// Whether `set_snapshot` with these values would change nothing.
+    pub(crate) fn shows(&self, card: &Card, can_archive: bool, can_delete: bool) -> bool {
+        self.card.as_ref() == Some(card)
+            && self.can_archive == can_archive
+            && self.can_delete == can_delete
+    }
     pub(crate) fn set_snapshot(
         &mut self,
         card: Option<Card>,

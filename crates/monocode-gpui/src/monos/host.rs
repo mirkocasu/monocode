@@ -452,7 +452,7 @@ impl Monos {
                 if action == "sessions.send" || action == "sessions.draft" {
                     // Only a session it drives needs its conversation loaded.
                     let Some(view) =
-                        owner.update(cx, |owner, cx| owner.mono_ensure_session(session, cx))
+                        owner.update(cx, |owner, cx| owner.ensure_session(session, cx))
                     else {
                         self.finish_call(
                             call,

@@ -1555,7 +1555,7 @@ fn sidebar_hidden_launches_still_list_in_the_mono_panel_after_a_restart(cx: &mut
         assert!(view.title.contains("Quiet review"), "{}", view.title);
         assert!(
             owner
-                .update(cx, |shell, cx| shell.mono_ensure_session(child, cx))
+                .update(cx, |shell, cx| shell.ensure_session(child, cx))
                 .is_some()
         );
         assert!(s.manager.read(cx).hidden_session(child));
@@ -2007,7 +2007,7 @@ fn a_session_open_in_mono_details_keeps_its_history(cx: &mut TestAppContext) {
     s.window
         .update(visual, |shell, _, cx| {
             assert!(shell.workspace.right_panel_open);
-            let chat = shell.mono_ensure_session(session, cx).unwrap();
+            let chat = shell.ensure_session(session, cx).unwrap();
             assert!(chat.read(cx).history_loaded());
             assert!(!chat.update(cx, |chat, cx| chat.unload_history(cx)));
         })

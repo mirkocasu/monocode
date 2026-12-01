@@ -1,11 +1,13 @@
 use super::*;
+use crate::settings::Preferences;
 use crate::{
     project_background::ProjectBackground,
     project_settings::{AppearanceControls, BackgroundDialog, Event, project_icon},
     project_theme::ThemeDialog,
     settings::SliderKind,
 };
-use monocode_core::project_appearance::ProjectAppearance;
+use monocode_core::project_appearance::{Background, Effect, ProjectAppearance, Scope};
+use std::borrow::Cow;
 
 /// A project dialog from the project menu: its background or theme colors.
 pub(super) struct OpenBackground {
@@ -17,6 +19,55 @@ enum ProjectDialog {
     Background(Entity<BackgroundDialog>),
     Theme(Entity<ThemeDialog>),
 }
+/// The Settings chat background, resolved again only when a preference it
+/// reads changes.
+#[derive(Default)]
+pub(super) struct GlobalBackground {
+    source: Option<(Option<String>, String, String, u32, u32)>,
+    resolved: Option<Background>,
+}
+impl GlobalBackground {
+    pub(super) fn get(&mut self, p: &Preferences) -> Option<&Background> {
+        let current = self.source.as_ref().is_some_and(|s| {
+            s.0 == p.chat_background
+                && s.1 == p.chat_background_effect
+                && s.2 == p.chat_background_scope
+                && s.3 == p.chat_background_empty
+                && s.4 == p.chat_background_session
+        });
+        if !current {
+            self.source = Some((
+                p.chat_background.clone(),
+                p.chat_background_effect.clone(),
+                p.chat_background_scope.clone(),
+                p.chat_background_empty,
+                p.chat_background_session,
+            ));
+            self.resolved = p.chat_background.as_ref().map(|path| Background {
+                path: path.clone(),
+                effect: match p.chat_background_effect.as_str() {
+                    "dither" => Effect::Dither,
+                    "ascii" => Effect::Ascii,
+                    "halftone" => Effect::Halftone,
+                    "scanlines" => Effect::Scanlines,
+                    "gradient-blur" => Effect::GradientBlur,
+                    _ => Effect::None,
+                },
+                scope: if p.chat_background_scope == "empty" {
+                    Scope::Empty
+                } else {
+                    Scope::All
+                },
+                empty_opacity: SliderKind::BackgroundEmpty.clamp(p.chat_background_empty) as f32
+                    / 100.,
+                session_opacity: SliderKind::BackgroundSession.clamp(p.chat_background_session)
+                    as f32
+                    / 100.,
+            });
+        }
+        self.resolved.as_ref()
+    }
+}
 impl Shell {
     pub(super) fn appearance(&self, path: &str) -> ProjectAppearance {
         self.workspace
@@ -26,10 +77,16 @@ impl Shell {
             .unwrap_or_default()
     }
     pub(super) fn project_label(&self, path: &str) -> String {
-        self.appearance(path).label(path)
+        match self.workspace.project_appearance.get(path) {
+            Some(appearance) => appearance.label(path),
+            None => ProjectAppearance::default().label(path),
+        }
     }
     pub(super) fn project_mark(&self, path: &str, side: f32) -> AnyElement {
-        project_icon(&self.appearance(path), path, side)
+        match self.workspace.project_appearance.get(path) {
+            Some(appearance) => project_icon(appearance, path, side),
+            None => project_icon(&ProjectAppearance::default(), path, side),
+        }
     }
     pub(super) fn save_project_appearance(
         &mut self,
@@ -41,7 +98,7 @@ impl Shell {
         for session in self.sessions.values() {
             if session.read(cx).summary.cwd == path {
                 session.update(cx, |session, cx| {
-                    session.set_project_appearance(appearance.clone(), cx)
+                    session.set_project_appearance(&appearance, cx)
                 });
             }
         }
@@ -238,38 +295,30 @@ impl Shell {
             let session = chat.read(cx);
             (session.summary.cwd.clone(), !session.summary.has_messages)
         };
-        let mut appearance = self.appearance(&path);
-        if appearance.background.is_none() {
-            use monocode_core::project_appearance::{Background, Effect, Scope};
-            let p = &self.workspace.preferences;
-            appearance.background = p.chat_background.as_ref().map(|path| Background {
-                path: path.clone(),
-                effect: match p.chat_background_effect.as_str() {
-                    "dither" => Effect::Dither,
-                    "ascii" => Effect::Ascii,
-                    "halftone" => Effect::Halftone,
-                    "scanlines" => Effect::Scanlines,
-                    "gradient-blur" => Effect::GradientBlur,
-                    _ => Effect::None,
-                },
-                scope: if p.chat_background_scope == "empty" {
-                    Scope::Empty
-                } else {
-                    Scope::All
-                },
-                empty_opacity: SliderKind::BackgroundEmpty.clamp(p.chat_background_empty) as f32
-                    / 100.,
-                session_opacity: SliderKind::BackgroundSession.clamp(p.chat_background_session)
-                    as f32
-                    / 100.,
-            });
-        }
+        let own = self.workspace.project_appearance.get(&path);
+        let global = match own {
+            Some(own) if own.background.is_some() => None,
+            _ => self.global_background.get(&self.workspace.preferences),
+        };
+        let appearance = match (own, global) {
+            (Some(own), None) => Cow::Borrowed(own),
+            (own, Some(global)) => {
+                let mut appearance = own.cloned().unwrap_or_default();
+                appearance.background = Some(global.clone());
+                Cow::Owned(appearance)
+            }
+            (None, None) => Cow::Owned(ProjectAppearance::default()),
+        };
         let classic = self.workspace.boxy_layout();
         chat.update(cx, |session, cx| {
-            session.set_project_appearance(appearance.clone(), cx);
+            session.set_project_appearance(&appearance, cx);
             session.set_classic_layout(classic, cx);
         });
-        let settings = appearance.background.filter(|b| b.opacity(empty) > 0.);
+        let settings = appearance
+            .background
+            .as_ref()
+            .filter(|b| b.opacity(empty) > 0.)
+            .cloned();
         if settings.is_none() {
             self.backgrounds.remove(&id);
         }
@@ -378,5 +427,28 @@ impl Shell {
         self.sync_settings(cx);
         self.persist(cx);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_settings_background_is_resolved_only_when_its_preferences_change() {
+        let mut cache = GlobalBackground::default();
+        let mut prefs = Preferences::default();
+        assert!(cache.get(&prefs).is_none());
+        prefs.chat_background = Some("/pictures/sea.png".into());
+        prefs.chat_background_effect = "dither".into();
+        let first = cache.get(&prefs).unwrap().path.as_ptr();
+        assert_eq!(cache.get(&prefs).unwrap().path.as_ptr(), first);
+        assert_eq!(cache.get(&prefs).unwrap().effect, Effect::Dither);
+        prefs.chat_background_effect = "ascii".into();
+        let changed = cache.get(&prefs).unwrap();
+        assert_eq!(changed.effect, Effect::Ascii);
+        assert_ne!(changed.path.as_ptr(), first);
+        prefs.chat_background = None;
+        assert!(cache.get(&prefs).is_none());
     }
 }

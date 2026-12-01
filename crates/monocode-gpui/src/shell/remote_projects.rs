@@ -272,15 +272,41 @@ impl RemoteProjectPicker {
 impl Render for RemoteProjectPicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let machine = self.machine().cloned();
-        let mut view = div().id("remote-project-picker").debug_selector(|| "remote-project-picker".into()).role(Role::Dialog).aria_label("Open folder on a machine")
+        let mut view = div()
+            .id("remote-project-picker")
+            .debug_selector(|| "remote-project-picker".into())
+            .role(Role::Dialog)
+            .aria_label("Open folder on a machine")
             .track_focus(&self.focus)
-            .p_4().flex().flex_col().gap_3().min_h_0().text_color(content(1.))
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .min_h_0()
+            .text_color(content(1.))
             .on_key_down(cx.listener(|_, event: &gpui::KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" { cx.stop_propagation(); cx.emit(Picked::Cancel); }
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    cx.emit(Picked::Cancel);
+                }
             }))
-            .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child("Open folder on a machine"))
-            .child(div().text_size(px(12.)).line_height(px(17.)).text_color(content(0.55))
-                .child("Sessions in this project run on that machine, using its checkout and its Codex or Claude Code sign-in. They keep running when you close MonoCode here."));
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Open folder on a machine"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .text_color(content(0.55))
+                    .child(
+                        "Sessions in this project run on that machine, using its checkout and \
+                         its Codex or Claude Code sign-in. They keep running when you close \
+                         MonoCode here.",
+                    ),
+            );
         if !self.loaded {
             view = view.child(
                 div()

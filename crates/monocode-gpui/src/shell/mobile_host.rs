@@ -1,7 +1,7 @@
 //! A paired phone browses and drives this workspace. The core host pairs and
 //! serves devices; the shell answers their requests from its own state, through
 //! the same paths as the sidebar, composer and Changes panel.
-use super::*;
+use super::{new_chat_choice::hidden_providers, *};
 use crate::{
     accounts::Tone,
     mobile::{catalog as mobile_catalog, project, transcript as turns},
@@ -1802,44 +1802,7 @@ impl Shell {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(std::env::temp_dir)
                 .join("attachments");
-            std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-            let mut paths = Vec::new();
-            for item in items {
-                let name = item["name"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty() && name.len() <= 255)
-                    .ok_or("An attachment is missing its name")?;
-                let data = item["data"]
-                    .as_str()
-                    .ok_or_else(|| format!("{name} has no contents"))?;
-                use base64::Engine;
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(data)
-                    .map_err(|_| format!("{name} could not be read"))?;
-                // Only the file name survives; a phone never picks the folder.
-                let safe: String = Path::new(name)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "attachment".into())
-                    .chars()
-                    .map(|c| {
-                        if c.is_control() || c == '/' || c == '\\' {
-                            '_'
-                        } else {
-                            c
-                        }
-                    })
-                    .collect();
-                let path = root.join(format!(
-                    "mobile-{}-{safe}",
-                    monocode_core::util::ids::new_id()
-                ));
-                std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
-                paths.push(path);
-            }
-            monocode_core::composer::validate_attachments(&paths)?;
-            Ok(paths)
+            write_attachments(&root, items)
         })
     }
 
@@ -2360,6 +2323,63 @@ fn saved_snapshot(saved: &Saved) -> Snapshot<'_> {
     }
 }
 
+/// Decodes every attachment before writing any, and removes what was written
+/// if a later write or the size check fails, so a rejected message leaves no
+/// files behind.
+fn write_attachments(root: &Path, items: &[Value]) -> Result<Vec<PathBuf>, String> {
+    use base64::Engine;
+    let mut decoded = Vec::new();
+    for item in items {
+        let name = item["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && name.len() <= 255)
+            .ok_or("An attachment is missing its name")?;
+        let data = item["data"]
+            .as_str()
+            .ok_or_else(|| format!("{name} has no contents"))?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|_| format!("{name} could not be read"))?;
+        // Only the file name survives; a phone never picks the folder.
+        let safe: String = Path::new(name)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "attachment".into())
+            .chars()
+            .map(|c| {
+                if c.is_control() || c == '/' || c == '\\' {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        decoded.push((safe, bytes));
+    }
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    let mut paths = Vec::new();
+    let written = decoded
+        .into_iter()
+        .try_for_each(|(safe, bytes)| {
+            let path = root.join(format!(
+                "mobile-{}-{safe}",
+                monocode_core::util::ids::new_id()
+            ));
+            std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+            paths.push(path);
+            Ok::<_, String>(())
+        })
+        .and_then(|()| monocode_core::composer::validate_attachments(&paths));
+    if let Err(error) = written {
+        for path in &paths {
+            let _ = std::fs::remove_file(path);
+        }
+        return Err(error);
+    }
+    Ok(paths)
+}
+
 fn message_text(params: &Value) -> Result<String, String> {
     let text = params["text"]
         .as_str()
@@ -2369,7 +2389,7 @@ fn message_text(params: &Value) -> Result<String, String> {
     let attached = params["attachments"]
         .as_array()
         .is_some_and(|a| !a.is_empty());
-    if (text.is_empty() && !attached) || text.len() > MAX_MESSAGE {
+    if (text.is_empty() && !attached) || text.chars().count() > MAX_MESSAGE {
         return Err("Enter a message under 100,000 characters".into());
     }
     Ok(text)
@@ -2477,15 +2497,6 @@ fn start_model(
         (Some(kind), _) => explicit_model(prefs, cwd, kind),
         _ => default_model,
     }
-}
-
-/// Providers the phone's model sheet leaves out. Remote projects list them all,
-/// as the desktop model picker does.
-fn hidden_providers(prefs: &crate::settings::Preferences, cwd: &str) -> Vec<String> {
-    if monocode_core::util::paths::parse_remote_path(cwd).is_some() {
-        return Vec::new();
-    }
-    prefs.hidden_for(cwd)
 }
 
 #[cfg(test)]
@@ -2774,6 +2785,43 @@ mod tests {
         assert_eq!(page_turn("t7"), None);
         assert_eq!(page_turn("p42"), None);
         assert_eq!(page_turn("pxtn"), None);
+    }
+
+    #[test]
+    fn the_message_length_limit_counts_characters() {
+        let cjk = "字".repeat(40_000);
+        assert!(cjk.len() > MAX_MESSAGE);
+        assert_eq!(message_text(&json!({"text": cjk})).unwrap(), cjk);
+        assert!(message_text(&json!({"text": "字".repeat(MAX_MESSAGE + 1)})).is_err());
+    }
+
+    #[test]
+    fn a_rejected_attachment_leaves_no_files_behind() {
+        use base64::Engine;
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let root = std::env::temp_dir().join(format!(
+            "monocode-mobile-attachments-{}",
+            monocode_core::util::ids::new_id()
+        ));
+        let files = || std::fs::read_dir(&root).map_or(0, |dir| dir.count());
+        let good = json!({"name": "a.txt", "data": encode(b"first")});
+
+        let undecodable = json!({"name": "b.txt", "data": "not base64!"});
+        assert!(write_attachments(&root, &[good.clone(), undecodable]).is_err());
+        assert_eq!(files(), 0);
+
+        let unnamed = json!({"name": " ", "data": encode(b"x")});
+        assert!(write_attachments(&root, &[good.clone(), unnamed]).is_err());
+        assert_eq!(files(), 0);
+
+        let too_big = json!({"name": "big.bin", "data": encode(&vec![0; 21 * 1024 * 1024])});
+        assert!(write_attachments(&root, &[good.clone(), too_big]).is_err());
+        assert_eq!(files(), 0);
+
+        let paths = write_attachments(&root, &[good]).unwrap();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), b"first");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

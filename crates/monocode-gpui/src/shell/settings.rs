@@ -217,13 +217,7 @@ impl Shell {
                     cwd,
                     path,
                     delete_sessions,
-                } => this.remove_settings_worktree(
-                    cwd.clone(),
-                    path.clone(),
-                    *delete_sessions,
-                    window,
-                    cx,
-                ),
+                } => this.remove_settings_worktree(cwd.clone(), path.clone(), *delete_sessions, cx),
                 SettingsEvent::ChooseBackground => this.choose_chat_background(cx),
                 SettingsEvent::ResetMono(id) => {
                     if let Some(m) = this.monos.clone() {
@@ -452,21 +446,33 @@ impl Shell {
         self.invalidate_chrome(cx);
         cx.notify();
     }
+    /// Dock, pane and title-bar terminals all keep a shell in their folder.
+    fn terminal_inside(&self, path: &str, cx: &App) -> bool {
+        use monocode_core::files::is_equal_or_inside;
+        self.terminals
+            .values()
+            .flatten()
+            .chain(self.terminal_pane_views.values())
+            .any(|t| is_equal_or_inside(&t.read(cx).cwd, path))
+            || self
+                .workspace
+                .terminal_panes
+                .values()
+                .any(|pane| is_equal_or_inside(&pane.cwd, path))
+    }
+    fn any_busy(&self, ids: &[i64], cx: &App) -> bool {
+        ids.iter()
+            .any(|id| self.sessions.get(id).is_some_and(|v| v.read(cx).busy))
+    }
     fn remove_settings_worktree(
         &mut self,
         cwd: String,
         path: String,
         delete_sessions: bool,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use monocode_core::files::is_equal_or_inside;
-        if self
-            .terminals
-            .values()
-            .flatten()
-            .any(|t| is_equal_or_inside(&t.read(cx).cwd, &path))
-        {
+        if self.terminal_inside(&path, cx) {
             self.finish_worktree_action(
                 Err("Close the terminals using this worktree first.".into()),
                 cx,
@@ -479,10 +485,7 @@ impl Shell {
             .filter(|id| is_equal_or_inside(self.session_working_copy(**id, cx), &path))
             .copied()
             .collect::<Vec<_>>();
-        if ids
-            .iter()
-            .any(|id| self.sessions.get(id).is_some_and(|v| v.read(cx).busy))
-        {
+        if self.any_busy(&ids, cx) {
             self.finish_worktree_action(
                 Err("Stop the running sessions using this worktree first.".into()),
                 cx,
@@ -497,27 +500,82 @@ impl Shell {
                 Path::new(&check_path),
             )
         });
-        cx.spawn(async move|this,cx|{
-            let result=work.await;
-            if let Err(e)=result {let _=this.update(cx,|this,cx|this.finish_worktree_action(Err(e),cx));return;}
-            let pending=match this.update_in(cx,|this,window,cx| {
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = work.await {
+                let _ = this.update(cx, |this, cx| this.finish_worktree_action(Err(error), cx));
+                return;
+            }
+            let pending = this.update_in(cx, |this, window, cx| {
                 // Recheck before deleting any conversations after the preflight worker.
-                if this.terminals.values().flatten().any(|t|is_equal_or_inside(&t.read(cx).cwd,&path))||ids.iter().any(|id|this.sessions.get(id).is_some_and(|s|s.read(cx).busy)) {return Err("This worktree is now in use. Close its terminals and stop its sessions first.".to_owned());}
-                if delete_sessions {for id in &ids{this.delete_session(*id,window,cx);}}
-                Ok((this.group_writes.take(),this.store.clone()))
-            }) {Ok(Ok(v))=>v,Ok(Err(e))=>{let _=this.update(cx,|this,cx|this.finish_worktree_action(Err(e),cx));return;},Err(_)=>return};
-            if let Some(task)=pending.0 {task.await;}
-            let worker_cwd=cwd.clone();let worker_path=path.clone();let store=pending.1;
-            let work=cx.background_executor().spawn(async move{
-                if delete_sessions {let store=locked(&store)?;let paths=store.session_worktrees()?;if store.sessions()?.iter().any(|s|is_equal_or_inside(paths.get(&s.id).and_then(|p|p.as_deref()).unwrap_or(&s.cwd),&worker_path)){return Err("Some sessions could not be deleted, so the worktree was kept.".into());}}
-                let snapshot=monocode_core::git::snapshot(Path::new(&worker_cwd))?;
-                let main=snapshot.worktrees.first().ok_or("No main working copy found")?;
-                monocode_core::worktree_management::remove_blocking(Path::new(&main.path),Path::new(&worker_path))?;
-                locked(&store)?.detach_worktree(&worker_path,&main.path)
-            });let result=work.await;
-            let _=this.update(cx,|this,cx|{let result=result.map(|detached|{for(summary,settings)in detached{this.session_summaries.insert(summary.id, summary.clone());this.session_worktrees.insert(summary.id,settings.worktree_cwd.clone());if let Some(view)=this.sessions.get(&summary.id){view.update(cx,|v,cx|v.worktree_deleted(summary,settings,cx));}}this.worktree_focus.retain(|_,focus|!is_equal_or_inside(&focus.path,&path));});this.finish_worktree_action(result,cx);});
-        }).detach();
-        let _ = window;
+                if this.terminal_inside(&path, cx) || this.any_busy(&ids, cx) {
+                    return Err(
+                        "This worktree is now in use. Close its terminals and stop its \
+                                sessions first."
+                            .to_owned(),
+                    );
+                }
+                if delete_sessions {
+                    for id in &ids {
+                        this.delete_session(*id, window, cx);
+                    }
+                }
+                Ok((this.group_writes.take(), this.store.clone()))
+            });
+            let (deleting, store) = match pending {
+                Ok(Ok(pending)) => pending,
+                Ok(Err(error)) => {
+                    let _ = this.update(cx, |this, cx| this.finish_worktree_action(Err(error), cx));
+                    return;
+                }
+                Err(_) => return,
+            };
+            if let Some(task) = deleting {
+                task.await;
+            }
+            let worker_path = path.clone();
+            let work = cx.background_executor().spawn(async move {
+                if delete_sessions {
+                    let store = locked(&store)?;
+                    let worktrees = store.session_worktrees()?;
+                    let kept = store.sessions()?.iter().any(|s| {
+                        let working_copy = worktrees.get(&s.id).and_then(|p| p.as_deref());
+                        is_equal_or_inside(working_copy.unwrap_or(&s.cwd), &worker_path)
+                    });
+                    if kept {
+                        return Err(
+                            "Some sessions could not be deleted, so the worktree was kept.".into(),
+                        );
+                    }
+                }
+                let snapshot = monocode_core::git::snapshot(Path::new(&cwd))?;
+                let main = snapshot
+                    .worktrees
+                    .first()
+                    .ok_or("No main working copy found")?;
+                monocode_core::worktree_management::remove_blocking(
+                    Path::new(&main.path),
+                    Path::new(&worker_path),
+                )?;
+                locked(&store)?.detach_worktree(&worker_path, &main.path)
+            });
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                let result = result.map(|detached| {
+                    for (summary, settings) in detached {
+                        this.session_summaries.insert(summary.id, summary.clone());
+                        this.session_worktrees
+                            .insert(summary.id, settings.worktree_cwd.clone());
+                        if let Some(view) = this.sessions.get(&summary.id) {
+                            view.update(cx, |v, cx| v.worktree_deleted(summary, settings, cx));
+                        }
+                    }
+                    this.worktree_focus
+                        .retain(|_, focus| !is_equal_or_inside(&focus.path, &path));
+                });
+                this.finish_worktree_action(result, cx);
+            });
+        })
+        .detach();
     }
     fn delete_from_settings(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let prompt = window.prompt(
@@ -549,6 +607,95 @@ mod tests {
     use super::*;
     use crate::shell::tests::window;
     use gpui::TestAppContext;
+
+    struct TempRoot(std::path::PathBuf);
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A repository with one commit and a linked worktree beside it.
+    fn repo_with_worktree() -> (TempRoot, String, String) {
+        let root = TempRoot(std::env::temp_dir().join(format!(
+            "monocode-worktree-in-use-{}",
+            monocode_core::util::ids::new_id()
+        )));
+        let project = root.0.join("project");
+        let tree = root.0.join("feature");
+        std::fs::create_dir_all(&project).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&project)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        std::fs::write(project.join("README.md"), "Fixture\n").unwrap();
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "Fixture",
+        ]);
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feature",
+            &tree.to_string_lossy(),
+        ]);
+        let project = project.to_string_lossy().into_owned();
+        let tree = tree.to_string_lossy().into_owned();
+        (root, project, tree)
+    }
+
+    #[gpui::test]
+    fn a_worktree_with_a_pane_or_title_terminal_inside_is_kept(cx: &mut TestAppContext) {
+        let (_root, project, tree) = repo_with_worktree();
+        let (window, owner, _) = window(cx);
+        let pane = window
+            .update(cx, |shell, _, cx| {
+                let terminal = shell.spawn_terminal(tree.clone(), cx);
+                let pane = shell.workspace.next_pane_id();
+                shell.workspace.terminal_panes.insert(
+                    pane,
+                    crate::workspace::TerminalPane {
+                        owner,
+                        cwd: tree.clone(),
+                    },
+                );
+                shell.terminal_pane_views.insert(pane, terminal);
+                shell.remove_settings_worktree(project.clone(), tree.clone(), false, cx);
+                pane
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(Path::new(&tree).is_dir(), "the terminal's folder stays");
+        // Closed, the same removal goes through.
+        window
+            .update(cx, |shell, _, cx| {
+                shell.workspace.terminal_panes.remove(&pane);
+                shell.terminal_pane_views.remove(&pane);
+                shell.remove_settings_worktree(project.clone(), tree.clone(), false, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!Path::new(&tree).exists());
+    }
 
     #[gpui::test]
     fn pairing_dialog_is_a_window_overlay_and_updates_from_settings_notifications(

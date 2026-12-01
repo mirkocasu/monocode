@@ -4,6 +4,18 @@ use crate::{automations, inbox, notes};
 
 pub(super) use crate::workspace::AppView;
 
+pub(super) struct SurfaceTab {
+    pub(super) tab: TitleTab,
+    pub(super) menu: MenuTarget,
+    pub(super) label: &'static str,
+    pub(super) icon: &'static str,
+    pub(super) id: SharedString,
+    /// Hover group that reveals the close button.
+    pub(super) group: &'static str,
+    pub(super) close_id: SharedString,
+    pub(super) active: bool,
+}
+
 impl Shell {
     pub(super) fn app_view_open(&self) -> bool {
         self.active_app_view.is_some()
@@ -23,17 +35,48 @@ impl Shell {
         width: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let active = self.active_app_view == Some(view);
+        let label = view.label();
+        self.surface_title_tab(
+            SurfaceTab {
+                tab: TitleTab::App(view),
+                menu: MenuTarget::AppTab(view),
+                label,
+                icon: view.icon(),
+                id: format!("app-title-tab-{label}").into(),
+                group: "app-title-tab",
+                close_id: format!("close-app-tab-{label}").into(),
+                active: self.active_app_view == Some(view),
+            },
+            width,
+            cx,
+        )
+    }
+
+    /// A title bar tab for a page that has no conversation behind it.
+    pub(super) fn surface_title_tab(
+        &self,
+        spec: SurfaceTab,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let SurfaceTab {
+            tab,
+            menu,
+            label,
+            icon: icon_name,
+            id,
+            group,
+            close_id,
+            active,
+        } = spec;
         let close = active || width >= TAB_CLOSE_MIN_WIDTH;
+        let (tab_id, close_selector) = (id.clone(), close_id.clone());
         div()
-            .id(SharedString::from(format!(
-                "app-title-tab-{}",
-                view.label()
-            )))
-            .debug_selector(move || format!("app-title-tab-{}", view.label()))
-            .group("app-title-tab")
+            .id(id)
+            .debug_selector(move || tab_id.to_string())
+            .group(group)
             .role(Role::Tab)
-            .aria_label(view.label())
+            .aria_label(label)
             .aria_selected(active)
             .cursor_pointer()
             .w(px(width))
@@ -52,13 +95,13 @@ impl Shell {
                         d.px(px(((width - TAB_TILE.w) / 2.).max(0.)))
                     })
                     .gap(px(TAB_TILE_GAP))
-                    .group_hover("app-title-tab", |s| {
+                    .group_hover(group, |s| {
                         s.text_color(content(1.)).bg(title_tab_fill(active, true))
                     })
                     .child(mark_tile(
                         &TAB_TILE,
                         Face::Neutral,
-                        icon(view.icon(), 14.).text_color(crate::tab_tile::tile_ink()),
+                        icon(icon_name, 14.).text_color(crate::tab_tile::tile_ink()),
                     ))
                     .child(
                         div()
@@ -66,19 +109,17 @@ impl Shell {
                             .flex_1()
                             .truncate()
                             .text_size(px(TITLE_TAB_TEXT_SIZE))
-                            .child(view.label()),
+                            .child(label),
                     ),
             )
             .when(close, |d| {
+                let closing = tab.clone();
                 d.child(
                     div()
-                        .id(SharedString::from(format!(
-                            "close-app-tab-{}",
-                            view.label()
-                        )))
-                        .debug_selector(move || format!("close-app-tab-{}", view.label()))
+                        .id(close_id)
+                        .debug_selector(move || close_selector.to_string())
                         .role(Role::Button)
-                        .aria_label(format!("Close {}", view.label()))
+                        .aria_label(format!("Close {label}"))
                         .absolute()
                         .right_1()
                         .top(px(10.))
@@ -88,45 +129,38 @@ impl Shell {
                         .items_center()
                         .justify_center()
                         .opacity(0.)
-                        .group_hover("app-title-tab", |s| s.opacity(1.))
+                        .group_hover(group, |s| s.opacity(1.))
                         .hover(|s| s.bg(content(0.1)))
                         .child(icon("close", 12.))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.close_title_tabs(&[TitleTab::App(view)], None, window, cx);
+                            this.close_title_tabs(std::slice::from_ref(&closing), None, window, cx);
                         })),
                 )
             })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event, _, cx| {
-                    this.start_tab_drag(TitleTab::App(view), event, cx)
-                }),
-            )
+            .on_mouse_down(MouseButton::Left, {
+                let tab = tab.clone();
+                cx.listener(move |this, event, _, cx| this.start_tab_drag(tab.clone(), event, cx))
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    this.open_menu(
-                        MenuTarget::AppTab(view),
-                        Anchor::Point(event.position),
-                        window,
-                        cx,
-                    )
+                    this.open_menu(menu.clone(), Anchor::Point(event.position), window, cx)
                 }),
             )
-            .on_mouse_up(
-                MouseButton::Middle,
+            .on_mouse_up(MouseButton::Middle, {
+                let tab = tab.clone();
                 cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
-                    this.close_title_tabs(&[TitleTab::App(view)], None, window, cx);
-                }),
-            )
+                    this.close_title_tabs(std::slice::from_ref(&tab), None, window, cx);
+                })
+            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 if std::mem::take(&mut this.skip_tab_click) {
                     return;
                 }
-                this.open_title_tab(&TitleTab::App(view), window, cx);
+                this.open_title_tab(&tab, window, cx);
             }))
     }
     /// Reads how many notes the store holds for the sidebar's Notes row.

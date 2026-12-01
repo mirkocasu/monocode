@@ -1241,15 +1241,18 @@ impl Shell {
             .read(cx)
             .cards
             .get(&id)
-            .filter(|card| self.linked_activity_allowed(card))
-            .cloned()?;
+            .filter(|card| self.linked_activity_allowed(card))?;
         let can_cleanup = self.session_summaries.get(&id).is_some_and(|s| !s.archived);
         if let Some(notice) = self.notification_state.linked.get(&id) {
-            notice.update(cx, |notice, cx| {
-                notice.set_snapshot(Some(card), can_cleanup, can_cleanup, cx)
-            });
+            if !notice.read(cx).shows(card, can_cleanup, can_cleanup) {
+                let card = card.clone();
+                notice.update(cx, |notice, cx| {
+                    notice.set_snapshot(Some(card), can_cleanup, can_cleanup, cx)
+                });
+            }
             return Some(notice.clone());
         }
+        let card = card.clone();
         let notice = cx.new(|cx| {
             let mut notice = LinkedActivity::new();
             notice.set_snapshot(Some(card), can_cleanup, can_cleanup, cx);

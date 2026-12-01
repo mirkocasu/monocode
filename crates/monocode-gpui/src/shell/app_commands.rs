@@ -235,7 +235,6 @@ impl Shell {
             });
         })
         .detach();
-        let _ = window;
     }
     fn app_target(
         &self,
@@ -312,6 +311,42 @@ impl Shell {
         }
         self.persist(cx);
     }
+    fn app_sessions_list(&self, project: &str, cx: &App) -> Value {
+        let sessions = self
+            .order
+            .iter()
+            .filter_map(|id| {
+                let metadata = self.session_metadata(*id, cx);
+                if metadata.summary.cwd != project
+                    || self
+                        .monos
+                        .as_ref()
+                        .is_some_and(|m| m.read(cx).hidden_session(*id))
+                    || self.orchestration_worker(*id)
+                {
+                    return None;
+                }
+                let live = self.sessions.get(id).map(|v| v.read(cx));
+                let model = live
+                    .and_then(|v| v.settings.model.clone())
+                    .or_else(|| self.session_details.get(id).and_then(|m| m.model.clone()));
+                let has_draft = live
+                    .is_some_and(|v| v.has_saved_draft() || !v.input.read(cx).content.is_empty())
+                    || self.draft_sessions.contains(id);
+                Some(json!({
+                    "id": id,
+                    "sessionId": id,
+                    "title": metadata.summary.title,
+                    "harness": metadata.summary.provider,
+                    "model": model,
+                    "busy": metadata.busy,
+                    "hasDraft": has_draft,
+                    "archived": metadata.summary.archived,
+                }))
+            })
+            .collect::<Vec<_>>();
+        json!({"cwd": project, "sessions": sessions})
+    }
     fn dispatch_app_call(&mut self, call: Call, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(error) = self.authorize_app_call(&call, cx) {
             self.finish_app_call(call, Err(error), cx);
@@ -324,14 +359,7 @@ impl Shell {
         let input = call.input.clone();
         let action = call.action.clone();
         let result: Result<Value, String> = match action.as_str() {
-            "sessions.list" => Ok(
-                json!({"cwd":project,"sessions":self.order.iter().filter_map(|id|{
-                let metadata=self.session_metadata(*id,cx);
-                if metadata.summary.cwd!=project || self.monos.as_ref().is_some_and(|m|m.read(cx).hidden_session(*id)) || self.orchestration_worker(*id){return None;}
-                let live=self.sessions.get(id).map(|v|v.read(cx));
-                Some(json!({"id":id,"sessionId":id,"title":metadata.summary.title,"harness":metadata.summary.provider,"model":live.and_then(|v|v.settings.model.clone()).or_else(||self.session_details.get(id).and_then(|m|m.model.clone())),"busy":metadata.busy,"hasDraft":live.is_some_and(|v|v.has_saved_draft() || !v.input.read(cx).content.is_empty()) || self.draft_sessions.contains(id),"archived":metadata.summary.archived}))
-            }).collect::<Vec<_>>()}),
-            ),
+            "sessions.list" => Ok(self.app_sessions_list(&project, cx)),
             "models.list" => {
                 let profiles: Vec<_> = Kind::ALL
                     .into_iter()
@@ -377,27 +405,67 @@ impl Shell {
                 let caller = call.session;
                 let request = call.request_id.clone();
                 let fingerprint = app::fingerprint(&action, &input);
-                self.app_background(call,move|store| {
-                    let models=if input.get("model").is_some() || input.get("modelSettings").is_some() || input.get("effort").is_some() {
-                        monocode_core::catalog::models_for_blocking(kind,&settings.account)?
-                    }else{monocode_core::catalog::cached_models_for(kind,&settings.account).map(|models| models.to_vec()).unwrap_or_default()};
-                    let mut settings=app::launch_settings(&input,&provider,settings,kind,&models)?;
-                    settings.revision=0;
-                    let title=app::optional_text(&input,"title",160)?.unwrap_or_else(||prompt.chars().take(160).collect());
-                    let mut store=locked(&store)?;
-                    let (mut summary,fresh)=store.create_app_session(caller,&request,&fingerprint,kind.id(),&project)?;
-                    if fresh {
-                        if let Err(error)=app::launch_checkout(&input,&project,summary.id,&mut settings) {let _=store.delete(summary.id);return Err(error);}
-                        store.title(summary.id,&title)?;summary.title=title;
-                        store.configure_agent(summary.id,kind.id(),&settings)?;
-                        store.save_started_link(summary.id,caller)?;
-                        store.prepare_app_prompt(summary.id,&request,&prompt)?;
-                        summary.has_messages=true;
-                    }
-                    let draft=input["draft"].as_bool().unwrap_or(false);let reveal=input["reveal"].as_bool().unwrap_or(false);
-                    let value=json!({"id":summary.id,"sessionId":summary.id,"cwd":project,"harness":kind.id(),"model":settings.model,"submitted":!draft,"draft":draft,"accepted":true});
-                    Ok((value,if fresh {Effect::Start(Box::new((summary,settings,draft,reveal,placement)))}else{Effect::None}))
-                },cx);
+                self.app_background(
+                    call,
+                    move |store| {
+                        let wants_models = input.get("model").is_some()
+                            || input.get("modelSettings").is_some()
+                            || input.get("effort").is_some();
+                        let models = if wants_models {
+                            monocode_core::catalog::models_for_blocking(kind, &settings.account)?
+                        } else {
+                            monocode_core::catalog::cached_models_for(kind, &settings.account)
+                                .map(|models| models.to_vec())
+                                .unwrap_or_default()
+                        };
+                        let mut settings =
+                            app::launch_settings(&input, &provider, settings, kind, &models)?;
+                        settings.revision = 0;
+                        let title = app::optional_text(&input, "title", 160)?
+                            .unwrap_or_else(|| prompt.chars().take(160).collect());
+                        let mut store = locked(&store)?;
+                        let (mut summary, fresh) = store.create_app_session(
+                            caller,
+                            &request,
+                            &fingerprint,
+                            kind.id(),
+                            &project,
+                        )?;
+                        if fresh {
+                            if let Err(error) =
+                                app::launch_checkout(&input, &project, summary.id, &mut settings)
+                            {
+                                let _ = store.delete(summary.id);
+                                return Err(error);
+                            }
+                            store.title(summary.id, &title)?;
+                            summary.title = title;
+                            store.configure_agent(summary.id, kind.id(), &settings)?;
+                            store.save_started_link(summary.id, caller)?;
+                            store.prepare_app_prompt(summary.id, &request, &prompt)?;
+                            summary.has_messages = true;
+                        }
+                        let draft = input["draft"].as_bool().unwrap_or(false);
+                        let reveal = input["reveal"].as_bool().unwrap_or(false);
+                        let value = json!({
+                            "id": summary.id,
+                            "sessionId": summary.id,
+                            "cwd": project,
+                            "harness": kind.id(),
+                            "model": settings.model,
+                            "submitted": !draft,
+                            "draft": draft,
+                            "accepted": true,
+                        });
+                        let effect = if fresh {
+                            Effect::Start(Box::new((summary, settings, draft, reveal, placement)))
+                        } else {
+                            Effect::None
+                        };
+                        Ok((value, effect))
+                    },
+                    cx,
+                );
                 return;
             }
             "sessions.read" => match self.app_target(&input, call.session, &project, false, cx) {
@@ -505,9 +573,11 @@ impl Shell {
                                                 )
                                             }
                                         });
-                                        Ok(
-                                            json!({"sessionId":id,"submitted":action=="sessions.send","saved":action=="sessions.draft"}),
-                                        )
+                                        Ok(json!({
+                                            "sessionId": id,
+                                            "submitted": action == "sessions.send",
+                                            "saved": action == "sessions.draft",
+                                        }))
                                     }
                                 }
                             }
@@ -537,9 +607,20 @@ impl Shell {
                 );
                 return;
             }
-            "folders.list" => Ok(
-                json!({"cwd":project,"folders":self.groups.get(&project).cloned().unwrap_or_default().folders.iter().map(|f|json!({"id":f.id,"name":f.name,"sessionIds":f.session_ids})).collect::<Vec<_>>()}),
-            ),
+            "folders.list" => {
+                let folders = self
+                    .groups
+                    .get(&project)
+                    .map(|groups| {
+                        groups
+                            .folders
+                            .iter()
+                            .map(|f| json!({"id": f.id, "name": f.name, "sessionIds": f.session_ids}))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                Ok(json!({"cwd": project, "folders": folders}))
+            }
             "folders.move" => match self.app_target(&input, call.session, &project, false, cx) {
                 Err(e) => Err(e),
                 Ok(id) => {
@@ -566,7 +647,19 @@ impl Shell {
                                 } else {
                                     groups.add_to_folder(&folder, id);
                                     let name = groups.folder(&folder).unwrap().name.clone();
-                                    self.app_background(call,move|store|{locked(&store)?.save_groups(&project,&groups)?;Ok((json!({"sessionId":id,"folderId":folder,"folderName":name}),Effect::Groups(project,groups)))},cx);
+                                    self.app_background(
+                                        call,
+                                        move |store| {
+                                            locked(&store)?.save_groups(&project, &groups)?;
+                                            let value = json!({
+                                                "sessionId": id,
+                                                "folderId": folder,
+                                                "folderName": name,
+                                            });
+                                            Ok((value, Effect::Groups(project, groups)))
+                                        },
+                                        cx,
+                                    );
                                     return;
                                 }
                             }
@@ -581,7 +674,18 @@ impl Shell {
                         let root = std::path::Path::new(&project);
                         let value = if action == "worktrees.list" {
                             let snapshot = monocode_core::git::snapshot(root)?;
-                            json!({"worktrees":snapshot.worktrees.iter().map(worktree_json).collect::<Vec<_>>(),"branches":snapshot.branches.iter().map(|b|json!({"name":b.name,"remote":b.remote})).collect::<Vec<_>>()})
+                            json!({
+                                "worktrees": snapshot
+                                    .worktrees
+                                    .iter()
+                                    .map(worktree_json)
+                                    .collect::<Vec<_>>(),
+                                "branches": snapshot
+                                    .branches
+                                    .iter()
+                                    .map(|b| json!({"name": b.name, "remote": b.remote}))
+                                    .collect::<Vec<_>>(),
+                            })
                         } else {
                             let branch = app::text(&input, "branch", 400)?;
                             let base = app::optional_text(&input, "base", 400)?;
@@ -593,7 +697,7 @@ impl Shell {
                                 root,
                                 &branch,
                                 base.as_deref(),
-                                existing
+                                existing,
                             )?)
                         };
                         Ok((value, Effect::None))
@@ -620,7 +724,13 @@ fn mutating(action: &str) -> bool {
     )
 }
 fn worktree_json(tree: &monocode_core::git::Worktree) -> Value {
-    json!({"path":tree.path,"branch":tree.branch,"head":tree.head,"main":tree.main,"missing":tree.missing})
+    json!({
+        "path": tree.path,
+        "branch": tree.branch,
+        "head": tree.head,
+        "main": tree.main,
+        "missing": tree.missing,
+    })
 }
 fn session_id(input: &Value, key: &str, store: &Database) -> Result<i64, String> {
     match input.get(key) {

@@ -751,6 +751,7 @@ pub(crate) struct Shell {
     pub(crate) menu: Option<ShellMenu>,
     background_dialog: Option<project_settings::OpenBackground>,
     backgrounds: HashMap<i64, Entity<crate::project_background::ProjectBackground>>,
+    global_background: project_settings::GlobalBackground,
     /// The last active chat and whether it drew a background, so arriving
     /// from one without fades the next one in.
     backdrop: Option<(i64, bool)>,
@@ -1136,6 +1137,7 @@ impl Shell {
             menu: None,
             background_dialog: None,
             backgrounds: HashMap::new(),
+            global_background: Default::default(),
             backdrop: None,
             background_card: AnchorSlot::default(),
             project_anchor: AnchorSlot::default(),
@@ -1408,7 +1410,7 @@ impl Shell {
             if let Some(bridge) = &self.app_bridge {
                 view.set_app_environment(bridge.environment(id));
             }
-            view.set_project_appearance(appearance, cx);
+            view.set_project_appearance(&appearance, cx);
             view.transcript.update(cx, |transcript, cx| {
                 transcript.apply_preferences(&self.workspace.preferences, cx)
             });
