@@ -184,7 +184,7 @@ fn provider(blocks: &[Value], owner: usize, thread: &Value, fallback: &str) -> O
 }
 impl Store {
     pub fn desktop_side_threads(&self, id: i64) -> Result<Vec<DesktopSideThread>, String> {
-        let blocks = self.shared_blocks(id)?;
+        let blocks = self.session_blocks(id)?;
         let session = self
             .sessions()?
             .into_iter()

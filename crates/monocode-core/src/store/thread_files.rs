@@ -111,7 +111,7 @@ impl Store {
     /// crash between deleting the conversation and its folder, or a deletion by
     /// another app sharing this database. Returns how many were removed.
     pub fn sweep_thread_dirs(&self) -> Result<usize, String> {
-        if self.shared_writable().is_err() {
+        if self.writer().is_err() {
             return Ok(0);
         }
         let Some(root) = self.threads_root() else {

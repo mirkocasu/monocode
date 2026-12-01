@@ -32,10 +32,10 @@ impl Store {
     pub fn mobile_session_metadata(&self) -> Result<HashMap<i64, MobileSessionMetadata>, String> {
         let query = format!(
             "SELECT id,harness,substr(model,1,512),substr({},1,512),substr({},1,4096),coalesce({},0),coalesce({},'supervised') FROM sessions",
-            self.shared_field("branch", "NULL"),
-            self.shared_field("worktree_cwd", "NULL"),
-            self.shared_field("worktree_removed", "0"),
-            self.shared_field("runtime_mode", "'supervised'"),
+            self.column_or("branch", "NULL"),
+            self.column_or("worktree_cwd", "NULL"),
+            self.column_or("worktree_removed", "0"),
+            self.column_or("runtime_mode", "'supervised'"),
         );
         let mut statement = self.conn.prepare(&query).map_err(|e| e.to_string())?;
         let rows = statement
@@ -55,7 +55,7 @@ impl Store {
         for row in rows {
             let (id, provider, model, branch, worktree_cwd, worktree_removed, access) =
                 row.map_err(|e| e.to_string())?;
-            let id = self.shared_register(&id)?;
+            let id = self.register(&id)?;
             result.insert(
                 id,
                 MobileSessionMetadata {
@@ -79,7 +79,7 @@ impl Store {
             worktrees: self.session_worktrees().unwrap_or_default(),
             details: self.mobile_session_metadata().unwrap_or_default(),
             drafts: self.draft_sessions().unwrap_or_default(),
-            sidebar_hidden: self.shared_sidebar_hidden().unwrap_or_default(),
+            sidebar_hidden: self.sidebar_hidden_sessions().unwrap_or_default(),
             started_by: self.started_links().unwrap_or_default(),
             orchestrations: self.orchestration_summaries().unwrap_or_default(),
             groups: projects

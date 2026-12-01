@@ -13,7 +13,7 @@ impl Store {
     pub fn session_preview(&self, id: i64) -> Result<SessionPreviewData, String> {
         // Old desktop schemas may not have worktree metadata. Read just
         // these two scalar columns, never blocks_json/model_settings.
-        let cwd = self.shared_field("worktree_cwd", "NULL");
+        let cwd = self.column_or("worktree_cwd", "NULL");
         let result = self
             .conn
             .query_row(

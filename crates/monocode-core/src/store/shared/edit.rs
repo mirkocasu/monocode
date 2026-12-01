@@ -2,13 +2,13 @@ use super::*;
 use crate::store::EditSnapshot;
 
 impl Store {
-    pub(in crate::store) fn shared_validate_edit_rows(
+    pub(in crate::store) fn validate_edit_rows(
         &self,
         id: i64,
         expected: &[Value],
         rows: &[Row],
     ) -> Result<(), String> {
-        let current = self.shared_blocks(id)?;
+        let current = self.session_blocks(id)?;
         if current != expected || blocks::project(&current)? != rows {
             return Err("Conversation metadata changed; its history was preserved".into());
         }
@@ -17,7 +17,7 @@ impl Store {
     pub(in crate::store) fn edit_queue_empty(&self, id: i64) -> Result<(), String> {
         // Validation must not refresh the optimistic queue/history revision:
         // a failed edit leaves the visible revision old and still guarded.
-        let field = self.shared_field("queued_messages_json", "'[]'");
+        let field = self.column_or("queued_messages_json", "'[]'");
         let raw: String = sql(self.conn.query_row(
             &format!("SELECT {field} FROM sessions WHERE id=?1"),
             [self.persisted_session_id(id)?],
@@ -26,7 +26,7 @@ impl Store {
         let queued: Vec<Value> = parse(&raw)?;
         if !queued.is_empty()
             || self
-                .shared_blocks(id)?
+                .session_blocks(id)?
                 .iter()
                 .any(|block| block["draft"] == true)
         {
@@ -36,13 +36,13 @@ impl Store {
         }
         Ok(())
     }
-    pub(in crate::store) fn shared_prepare_edit(
+    pub(in crate::store) fn prepare_edit(
         &self,
         id: i64,
         expected: &[Row],
         turn_id: Option<&str>,
     ) -> Result<EditSnapshot, String> {
-        self.shared_writable()?;
+        self.writer()?;
         self.edit_queue_empty(id)?;
         let session = self
             .sessions()?
@@ -52,12 +52,8 @@ impl Store {
         if !crate::provider::supports_rewind(crate::provider::Kind::from_id(&session.provider)) {
             return Err("This provider does not support editing the last turn".into());
         }
-        let blocks = self.shared_blocks(id)?;
-        if self
-            .shared_all_blocks(id)?
-            .iter()
-            .any(|b| b["role"] == "handoff")
-        {
+        let blocks = self.session_blocks(id)?;
+        if self.all_blocks(id)?.iter().any(|b| b["role"] == "handoff") {
             return Err("Editing a turn across a provider handoff is unavailable".into());
         }
         let rows = blocks::project(&blocks)?;
@@ -164,35 +160,38 @@ impl Store {
             provider: session.provider,
         })
     }
-    pub(in crate::store) fn shared_finish_edit(
+    pub(in crate::store) fn finish_edit(
         &self,
         id: i64,
         edit: &EditSnapshot,
         provider_id: &str,
     ) -> Result<(), String> {
-        self.shared_writable()?;
-        let tx = sql(self.conn.unchecked_transaction())?;
+        let conn = self.writer()?;
+        let tx = sql(conn.unchecked_transaction())?;
         self.validate_edit_last_turn(id, edit)?;
         let next = &edit.blocks[..edit.block_start];
-        self.shared_store_blocks(id, next)?;
-        self.shared_patch(
+        self.store_blocks(id, next)?;
+        self.patch(
             id,
             &[
                 ("provider_session_id", json!(provider_id)),
                 ("updated_at", json!(crate::time::now_ms())),
-                (
-                    "has_user_message",
-                    json!(next.iter().any(|b| b["role"] == "user"
-                        && b["internal"] != true
-                        && b["draft"] != true)),
-                ),
             ],
+        )?;
+        self.patch_available(
+            id,
+            &[(
+                "has_user_message",
+                json!(next
+                    .iter()
+                    .any(|b| b["role"] == "user" && b["internal"] != true && b["draft"] != true)),
+            )],
         )?;
         if let Some(mut settings) = self.agent_settings(id)? {
             settings.turns.retain(|&row, _| row < edit.start);
             // The validated prefix already retains its original rich turn
             // receipts. Save only the trimmed sidecar/preferences in this tx.
-            self.shared_save_agent_preferences(id, &settings)?;
+            self.save_agent_preferences(id, &settings)?;
         }
         self.save_context_usage(id, &Default::default())?;
         sql(tx.commit())?;
@@ -213,7 +212,7 @@ mod tests {
         let session = store.create("codex", "/project").unwrap();
         store.provider_id(session.id, "thread").unwrap();
         store
-            .shared_store_blocks(session.id, blocks.as_array().unwrap())
+            .store_blocks(session.id, blocks.as_array().unwrap())
             .unwrap();
         (store, session.id)
     }
@@ -236,12 +235,12 @@ mod tests {
         assert_eq!(edit.prompt, "Edited follow-up");
         assert_eq!(edit.attachments, vec![PathBuf::from("/tmp/image.png")]);
         assert_eq!(
-            store.shared_blocks(id).unwrap(),
+            store.session_blocks(id).unwrap(),
             blocks.as_array().unwrap().to_vec()
         );
         store.finish_edit_last_turn(id, &edit, "thread").unwrap();
         assert_eq!(
-            store.shared_blocks(id).unwrap(),
+            store.session_blocks(id).unwrap(),
             blocks.as_array().unwrap()[..3]
         );
         assert_eq!(store.load(id).unwrap().rows, rows[..2]);
@@ -258,11 +257,11 @@ mod tests {
         ]));
         let rows = store.load(id).unwrap().rows;
         let edit = store.prepare_edit_last_turn(id, &rows, None).unwrap();
-        let mut newer = store.shared_blocks(id).unwrap();
+        let mut newer = store.session_blocks(id).unwrap();
         newer[1]["future"] = json!("another window");
-        store.shared_store_blocks(id, &newer).unwrap();
+        store.store_blocks(id, &newer).unwrap();
         assert!(store.finish_edit_last_turn(id, &edit, "fork").is_err());
-        assert_eq!(store.shared_blocks(id).unwrap(), newer);
+        assert_eq!(store.session_blocks(id).unwrap(), newer);
         assert_eq!(
             store.sessions().unwrap()[0].provider_id.as_deref(),
             Some("thread")
@@ -280,7 +279,7 @@ mod tests {
             let rows = store.load(id).unwrap().rows;
             assert!(store.prepare_edit_last_turn(id, &rows, None).is_err());
             assert_eq!(
-                store.shared_blocks(id).unwrap(),
+                store.session_blocks(id).unwrap(),
                 blocks.as_array().unwrap().to_vec()
             );
         }

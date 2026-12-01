@@ -9,7 +9,7 @@ mod tests;
 mod window;
 pub use window::{HistoryPage, PAGE_TURNS};
 
-use super::{Reminder, Session, Store};
+use super::{desktop_contract, sessions::started_caller, Reminder, Session, Store};
 use crate::{
     agent::{control, Settings},
     catalog::{desktop_model, native_model},
@@ -111,20 +111,15 @@ impl HistoryRevision {
     }
 }
 
-fn sql<T>(result: rusqlite::Result<T>) -> Result<T, String> {
+pub(super) fn sql<T>(result: rusqlite::Result<T>) -> Result<T, String> {
     result.map_err(|e| e.to_string())
 }
-fn parse<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
+pub(super) fn parse<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
     serde_json::from_str(raw).map_err(|e| e.to_string())
 }
-/// Desktop app CLI requests name children `app-<caller>-<request>`.
-/// Both parts can contain hyphens, so the longest existing caller wins.
-fn started_caller<'a>(id: &'a str, ids: &HashSet<String>) -> Option<&'a str> {
-    let rest = id.strip_prefix("app-")?;
-    rest.match_indices('-')
-        .rev()
-        .map(|(index, _)| &rest[..index])
-        .find(|candidate| ids.contains(*candidate))
+/// SQLite integers are signed; a larger value saturates rather than wrapping.
+pub(super) fn db_int(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
 }
 pub(super) fn encode<T: serde::Serialize>(value: &T) -> Result<String, String> {
     serde_json::to_string(value).map_err(|e| e.to_string())
@@ -301,7 +296,7 @@ impl Store {
         // Register only identities here. No blocks_json is read at startup.
         let mut query = sql(store.conn.prepare("SELECT id FROM sessions"))?;
         for id in sql(query.query_map([], |r| r.get::<_, String>(0)))? {
-            store.shared_register(&sql(id)?)?;
+            store.register(&sql(id)?)?;
         }
         drop(query);
         Ok(store)
@@ -317,8 +312,13 @@ impl Store {
         &self.shared.preferences
     }
 
-    pub(super) fn shared_search_reader(&self) -> Result<Self, String> {
-        Self::open_with(&self.path, true, Some(self.shared.preferences.clone()))
+    /// A WAL reader for background search, independent of the writer's mutex.
+    /// In-memory fixture stores must continue using their original connection.
+    pub fn search_reader(&self) -> Result<Option<Self>, String> {
+        if self.path == Path::new(":memory:") {
+            return Ok(None);
+        }
+        Self::open_with(&self.path, true, Some(self.shared.preferences.clone())).map(Some)
     }
 
     /// Resolve only a persisted identity; unlike CLI handle parsing this never
@@ -332,7 +332,7 @@ impl Store {
                 |r| r.get::<_, bool>(0),
             )
             .ok()?;
-        exists.then(|| self.shared_register(id).ok()).flatten()
+        exists.then(|| self.register(id).ok()).flatten()
     }
     /// UI handles are stable hashes; the database always retains its original IDs.
     pub fn persisted_session_id(&self, id: i64) -> Result<String, String> {
@@ -367,11 +367,11 @@ impl Store {
             [id],
             |r| r.get::<_, bool>(0),
         ))? {
-            return self.shared_register(id);
+            return self.register(id);
         }
         id.parse::<i64>().map_err(|_| "Unknown session ID".into())
     }
-    pub(super) fn shared_register(&self, id: &str) -> Result<i64, String> {
+    pub(super) fn register(&self, id: &str) -> Result<i64, String> {
         let key = handle(id);
         let mut ids = self.shared.ids.borrow_mut();
         if ids.get(&key).is_some_and(|existing| existing != id) {
@@ -380,27 +380,48 @@ impl Store {
         ids.insert(key, id.into());
         Ok(key)
     }
-    pub(super) fn shared_writable(&self) -> Result<(), String> {
+    /// The connection for writes. A read-only store refuses here, before any
+    /// SQL runs or any cached state changes, so no writer can forget the check.
+    pub(super) fn writer(&self) -> Result<&Connection, String> {
         if self.shared.read_only {
             Err("This Monocode store is read-only".into())
         } else {
-            Ok(())
+            Ok(&self.conn)
         }
     }
-    pub(super) fn shared_field(&self, name: &str, fallback: &str) -> String {
-        if self.shared.columns.contains(name) {
+    pub(super) fn has_column(&self, name: &str) -> bool {
+        self.shared.columns.contains(name)
+    }
+    pub(super) fn column_or(&self, name: &str, fallback: &str) -> String {
+        if self.has_column(name) {
             name.into()
         } else {
             fallback.into()
         }
     }
-    pub(super) fn shared_patch(&self, id: i64, fields: &[(&str, Value)]) -> Result<(), String> {
-        self.shared_writable()?;
-        let id = self.persisted_session_id(id)?;
-        let fields: Vec<_> = fields
+    /// Updates session columns. A column an older desktop schema lacks is an
+    /// error: a state change must not report success and revert on restart.
+    pub(super) fn patch(&self, id: i64, fields: &[(&str, Value)]) -> Result<(), String> {
+        if let Some((name, _)) = fields.iter().find(|(name, _)| !self.has_column(name)) {
+            return Err(format!(
+                "This Monocode database has no sessions.{name} column. Open it once in the desktop app to update it."
+            ));
+        }
+        self.update_columns(id, fields)
+    }
+    /// Updates only the columns the schema has. For columns that merely index or
+    /// summarise other saved state, which an older desktop schema may lack.
+    pub(super) fn patch_available(&self, id: i64, fields: &[(&str, Value)]) -> Result<(), String> {
+        let available: Vec<_> = fields
             .iter()
-            .filter(|(name, _)| self.shared.columns.contains(*name))
+            .filter(|(name, _)| self.has_column(name))
+            .cloned()
             .collect();
+        self.update_columns(id, &available)
+    }
+    fn update_columns(&self, id: i64, fields: &[(&str, Value)]) -> Result<(), String> {
+        let conn = self.writer()?;
+        let id = self.persisted_session_id(id)?;
         if fields.is_empty() {
             return Ok(());
         }
@@ -418,7 +439,7 @@ impl Store {
             Value::String(v) => rusqlite::types::Value::Text(v.clone()),
             v => rusqlite::types::Value::Text(v.to_string()),
         }));
-        sql(self.conn.execute(
+        sql(conn.execute(
             &format!("UPDATE sessions SET {updates} WHERE id=?1"),
             rusqlite::params_from_iter(values),
         ))?;
@@ -430,7 +451,7 @@ impl Store {
             .and_then(|v| v.split_once(':'))
         {
             if let Ok(id) = id.parse::<i64>() {
-                if self.shared_delivered(id, message)? {
+                if self.delivered(id, message)? {
                     return Ok(Some("1".into()));
                 }
             }
@@ -438,7 +459,7 @@ impl Store {
         Ok(self.shared.extras.borrow().get(key).cloned())
     }
     pub fn save_setting(&self, key: &str, value: &str) -> Result<(), String> {
-        self.shared_writable()?;
+        self.writer()?;
         let shared = &self.shared;
         if shared
             .extras
@@ -458,154 +479,19 @@ impl Store {
         shared.extras.borrow_mut().insert(key.into(), value.into());
         Ok(())
     }
-    pub(super) fn local_sessions(&self) -> Result<Vec<Session>, String> {
-        let columns = [
-            "id",
-            "title",
-            "harness",
-            "cwd",
-            "provider_session_id",
-            "updated_at",
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .chain(
-            [
-                (
-                    "has_user_message",
-                    "CASE WHEN blocks_json!='[]' THEN 1 ELSE 0 END",
-                ),
-                ("archived", "0"),
-                ("pinned", "0"),
-                ("linked_work_item_json", "NULL"),
-                ("sidebar_hidden", "0"),
-            ]
-            .into_iter()
-            .map(|(name, default)| self.shared_field(name, default)),
-        )
-        .collect::<Vec<_>>()
-        .join(",");
-        let index = if sql(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='sessions_cwd_cover_idx')",[],|r|r.get::<_,bool>(0)))? {
-            " INDEXED BY sessions_cwd_cover_idx"
-        } else { "" };
-        let mut filters = vec!["1=1".to_string()];
-        if self.shared.columns.contains("inbox_ask") {
-            filters.push("id NOT IN (SELECT id FROM sessions WHERE inbox_ask IS NOT NULL)".into());
-        }
-        if has_table(&self.conn, "orchestration_workers")? {
-            filters.push("id NOT IN (SELECT session_id FROM orchestration_workers)".into());
-        }
-        let mut query = sql(self.conn.prepare(&format!(
-            "SELECT {columns} FROM sessions{index} WHERE {} ORDER BY updated_at DESC,id",
-            filters.join(" AND ")
-        )))?;
-        let mut rows = sql(query.query([]))?;
-        let mut result = Vec::new();
-        let mut hidden = HashSet::new();
-        let mut originals = HashMap::new();
-        while let Some(row) = sql(rows.next())? {
-            let original: String = sql(row.get(0))?;
-            let id = self.shared_register(&original)?;
-            if sql(row.get::<_, bool>(10))? {
-                hidden.insert(id);
-            }
-            originals.insert(id, original);
-            result.push(Session {
-                id,
-                title: sql(row.get(1))?,
-                provider: sql(row.get(2))?,
-                cwd: sql(row.get(3))?,
-                provider_id: sql(row.get(4))?,
-                updated_at: sql(row.get::<_, i64>(5))?.max(0) as u64,
-                has_messages: sql(row.get(6))?,
-                archived: sql(row.get(7))?,
-                pinned: sql(row.get(8))?,
-                work_item: sql(row.get::<_, Option<String>>(9))?.and_then(|raw| parse(&raw).ok()),
-            });
-        }
-        // Keep the source sidebar's compatibility exception for hidden
-        // /operator launches. A Mono's own hidden conversation cannot be a
-        // listed caller. The UI also checks project/worktree and Mono scope.
-        let shown: HashMap<_, _> = result
-            .iter()
-            .filter(|s| !hidden.contains(&s.id) && s.has_messages)
-            .map(|s| (originals[&s.id].clone(), s.cwd.clone()))
-            .collect();
-        let shown_ids = shown.keys().cloned().collect();
-        result.retain(|s| {
-            !hidden.contains(&s.id)
-                || started_caller(&originals[&s.id], &shown_ids)
-                    .is_some_and(|caller| shown[caller] == s.cwd)
-        });
-        Ok(result)
-    }
-    pub(super) fn local_create(&self, provider: &str, cwd: &str) -> Result<Session, String> {
-        self.shared_create_named(provider, cwd, &uuid::Uuid::new_v4().to_string())
-            .map(|(session, _)| session)
-    }
-    pub(super) fn shared_create_named(
-        &self,
-        provider: &str,
-        cwd: &str,
-        original: &str,
-    ) -> Result<(Session, bool), String> {
-        self.shared_writable()?;
-        let label = crate::provider::Kind::parse(provider)
-            .ok_or_else(|| format!("Unknown provider: {provider}"))?
-            .label();
-        let id = self.shared_register(original)?;
-        let exists: bool = sql(self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
-            [original],
-            |row| row.get(0),
-        ))?;
-        if exists {
-            let existing = self
-                .local_sessions()?
-                .into_iter()
-                .find(|s| s.id == id)
-                .ok_or("The session created by this request was removed")?;
-            if existing.provider != provider
-                || crate::util::paths::path_key(&existing.cwd) != crate::util::paths::path_key(cwd)
-            {
-                return Err("Request ID was already used for another session".into());
-            }
-            return Ok((existing, false));
-        }
-        let now = crate::time::now_ms().min(i64::MAX as u64) as i64;
-        let title = format!("New {label} session");
-        sql(self.conn.execute("INSERT INTO sessions(id,cwd,harness,model,model_settings,runtime_mode,title,blocks_json,created_at,updated_at)
-            VALUES(?1,?2,?3,?4,'{}','supervised',?5,'[]',?6,?6)",
-            params![original,cwd,provider,format!("{provider}:default"),title,now]))?;
-        Ok((
-            Session {
-                id,
-                title,
-                provider: provider.into(),
-                cwd: cwd.into(),
-                provider_id: None,
-                has_messages: false,
-                updated_at: now as u64,
-                archived: false,
-                pinned: false,
-                work_item: None,
-            },
-            true,
-        ))
-    }
-    pub(super) fn shared_agent(&self, id: i64) -> Result<Option<Settings>, String> {
+    pub(super) fn read_agent(&self, id: i64) -> Result<Option<Settings>, String> {
         let fields = ["harness", "model", "model_settings", "runtime_mode"]
             .into_iter()
             .map(str::to_owned)
             .chain(
                 ["worktree_cwd", "worktree_removed", "provider_account_id"]
                     .into_iter()
-                    .map(|name| self.shared_field(name, "NULL")),
+                    .map(|name| self.column_or(name, "NULL")),
             )
             .chain([
                 "cwd".to_owned(),
                 "provider_session_id".to_owned(),
-                self.shared_field(
+                self.column_or(
                     "has_user_message",
                     "CASE WHEN blocks_json!='[]' THEN 1 ELSE 0 END",
                 ),
@@ -681,7 +567,7 @@ impl Store {
         settings.account.id = account.unwrap_or_else(|| crate::accounts::DEFAULT.into());
         // Desktop blocks are authoritative. Native-only legacy metadata remains
         // available, but cannot override a saved desktop turn's identity/time.
-        let blocks = self.shared_blocks(id)?;
+        let blocks = self.session_blocks(id)?;
         settings.operator_enabled |= blocks.iter().any(|block| {
             block["role"] == "user"
                 && block["draft"] != true
@@ -726,15 +612,15 @@ impl Store {
         }
         Ok(Some(settings))
     }
-    pub(super) fn shared_save_agent(&self, id: i64, settings: &Settings) -> Result<(), String> {
-        self.shared_save_turns(id, &settings.turns)?;
-        self.shared_save_agent_preferences(id, settings)
+    pub(super) fn save_agent(&self, id: i64, settings: &Settings) -> Result<(), String> {
+        self.save_turns(id, &settings.turns)?;
+        self.save_agent_preferences(id, settings)
     }
     /// Preference-only updates for validated operations which already preserve
     /// their source transcript inside a surrounding transaction (rewind and
     /// worktree cleanup). These must not re-save or re-index turn receipts.
-    fn shared_save_agent_preferences(&self, id: i64, settings: &Settings) -> Result<(), String> {
-        let current = self.shared_agent(id)?.unwrap_or_default();
+    fn save_agent_preferences(&self, id: i64, settings: &Settings) -> Result<(), String> {
+        let current = self.read_agent(id)?.unwrap_or_default();
         let mut controls = current.model_settings;
         controls.extend(settings.model_settings.clone());
         let (provider, saved_model): (String, String) = sql(self.conn.query_row(
@@ -759,9 +645,6 @@ impl Store {
         let mut fields = vec![
             ("model_settings", json!(encode(&controls)?)),
             ("runtime_mode", json!(settings.access.id())),
-            ("worktree_cwd", json!(settings.worktree_cwd)),
-            ("worktree_removed", json!(settings.worktree_removed)),
-            ("provider_account_id", json!(settings.account.id)),
         ];
         if settings.model != native_model(&saved_model, &provider) {
             fields.push((
@@ -769,12 +652,20 @@ impl Store {
                 json!(desktop_model(settings.model.as_deref(), &provider)),
             ));
         }
-        self.shared_patch(id, &fields)?;
+        self.patch(id, &fields)?;
+        self.patch_available(
+            id,
+            &[
+                ("worktree_cwd", json!(settings.worktree_cwd)),
+                ("worktree_removed", json!(settings.worktree_removed)),
+                ("provider_account_id", json!(settings.account.id)),
+            ],
+        )?;
         self.save_setting(&format!("agent:{id}"), &encode(settings)?)
     }
     /// Add native turn receipts to their original desktop prompt objects.
     /// Unknown rich fields and existing provenance are retained verbatim.
-    fn shared_save_turns(
+    fn save_turns(
         &self,
         id: i64,
         turns: &HashMap<usize, crate::agent::TurnInfo>,
@@ -782,9 +673,9 @@ impl Store {
         if turns.is_empty() {
             return Ok(());
         }
-        self.shared_writable()?;
-        let tx = sql(self.conn.unchecked_transaction())?;
-        let mut blocks = self.shared_blocks(id)?;
+        let conn = self.writer()?;
+        let tx = sql(conn.unchecked_transaction())?;
+        let mut blocks = self.session_blocks(id)?;
         if self
             .shared
             .snapshots
@@ -794,7 +685,7 @@ impl Store {
         {
             return Err("This conversation changed in another window. Reopen it before saving; its data was preserved.".into());
         }
-        let (session_provider, session_model): (String, String) = sql(self.conn.query_row(
+        let (session_provider, session_model): (String, String) = sql(conn.query_row(
             "SELECT harness,model FROM sessions WHERE id=?1",
             [self.persisted_session_id(id)?],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -879,7 +770,7 @@ impl Store {
             }
         }
         if changed {
-            self.shared_store_blocks(id, &blocks)?;
+            self.store_blocks(id, &blocks)?;
         }
         sql(tx.commit())?;
         if changed {
@@ -893,8 +784,8 @@ impl Store {
     pub fn context_usage(&self, id: i64) -> Result<Option<Usage>, String> {
         let fields = format!(
             "{},{}",
-            self.shared_field("context_used", "NULL"),
-            self.shared_field("context_window", "NULL")
+            self.column_or("context_used", "NULL"),
+            self.column_or("context_window", "NULL")
         );
         let (used, window) = sql(self.conn.query_row(
             &format!("SELECT {fields} FROM sessions WHERE id=?1"),
@@ -908,10 +799,10 @@ impl Store {
     }
     /// The blocks whose rows this store numbers: an indexed Mono's window, or
     /// the whole history of one stored as a blob.
-    pub(super) fn shared_blocks(&self, id: i64) -> Result<Vec<Value>, String> {
+    pub(super) fn session_blocks(&self, id: i64) -> Result<Vec<Value>, String> {
         let original = self.persisted_session_id(id)?;
-        if let Some(from) = self.shared_window(id, &original)? {
-            self.shared_indexed_blocks(&original, from, i64::MAX)
+        if let Some(from) = self.history_window(id, &original)? {
+            self.indexed_blocks(&original, from, i64::MAX)
         } else {
             let raw: String = sql(self.conn.query_row(
                 "SELECT blocks_json FROM sessions WHERE id=?1",
@@ -921,9 +812,9 @@ impl Store {
             parse(&raw)
         }
     }
-    pub(super) fn shared_load(&self, id: i64) -> Result<Transcript, String> {
+    pub(super) fn load_local(&self, id: i64) -> Result<Transcript, String> {
         let original = self.persisted_session_id(id)?;
-        if let Some(from) = self.shared_window(id, &original)? {
+        if let Some(from) = self.history_window(id, &original)? {
             // Project one source block at a time. A long Mono must not retain
             // a second complete JSON history alongside its display rows.
             // The scalar count and the rows share one SQLite read snapshot.
@@ -951,7 +842,7 @@ impl Store {
                 .insert(id, HistoryRevision(digest.finalize().into()));
             return Ok(Transcript { rows });
         }
-        let blocks = self.shared_blocks(id)?;
+        let blocks = self.session_blocks(id)?;
         let rows = blocks::project(&blocks)?;
         self.shared
             .snapshots
@@ -959,10 +850,10 @@ impl Store {
             .insert(id, HistoryRevision::of(&blocks));
         Ok(Transcript { rows })
     }
-    pub(super) fn shared_store_blocks(&self, id: i64, blocks: &[Value]) -> Result<(), String> {
+    pub(super) fn store_blocks(&self, id: i64, blocks: &[Value]) -> Result<(), String> {
         let original = self.persisted_session_id(id)?;
-        let (has_user, draft) = if let Some(from) = self.shared_window(id, &original)? {
-            self.shared_store_indexed_blocks(&original, from, blocks)?;
+        let (has_user, draft) = if let Some(from) = self.history_window(id, &original)? {
+            self.store_indexed_blocks(&original, from, blocks)?;
             // Blocks before the window count too, and were never read.
             sql(self.conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM mono_blocks WHERE session_id=?1 AND is_user=1),
@@ -971,7 +862,7 @@ impl Store {
                 |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
             ))?
         } else {
-            self.shared_patch(id, &[("blocks_json", json!(encode(&blocks)?))])?;
+            self.patch(id, &[("blocks_json", json!(encode(&blocks)?))])?;
             (
                 blocks.iter().any(|b| b["role"] == "user"),
                 blocks
@@ -979,7 +870,7 @@ impl Store {
                     .any(|b| b["role"] == "user" && b["draft"] == true),
             )
         };
-        self.shared_patch(
+        self.patch_available(
             id,
             &[
                 ("has_user_message", json!(has_user)),
@@ -989,7 +880,7 @@ impl Store {
     }
     /// Replace the window's blocks, from sequence `from` on. Earlier blocks are
     /// outside every row index this store handed out, so they stay untouched.
-    fn shared_store_indexed_blocks(
+    fn store_indexed_blocks(
         &self,
         original: &str,
         from: i64,
@@ -1072,31 +963,13 @@ impl Store {
                 }
             };
             if changed {
-                let search = [
-                    block["text"].as_str(),
-                    block["tool"]["title"].as_str(),
-                    block["tool"]["detail"].as_str(),
-                    block["image"]["name"].as_str(),
-                    block["image"]["alt"].as_str(),
-                    block["tool"]["preview"]["path"].as_str(),
-                    block["tool"]["preview"]["query"].as_str(),
-                    block["tool"]["preview"]["output"].as_str(),
-                ]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join("\n")
-                .to_lowercase();
+                let search = desktop_contract::search_text(block);
                 sql(self.conn.execute("INSERT INTO mono_blocks(session_id,seq,block_id,block_json,search_text,is_user,is_draft)
                     VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(session_id,seq) DO UPDATE SET block_json=excluded.block_json,
                     search_text=excluded.search_text,is_user=excluded.is_user,is_draft=excluded.is_draft",
-                    params![original,seq,id,encode(block)?,search,block["role"]=="user",block["draft"]==true]))?;
+                    params![original,seq,id,encode(block)?,search,block["role"]=="user",desktop_contract::is_draft(block)]))?;
             }
-            if ix == 0
-                || after_handoff
-                || (block["role"] == "user" && block["internal"] != true)
-                || block.get("monoHabit").is_some()
-            {
+            if desktop_contract::starts_turn(block, ix == 0, after_handoff) {
                 sql(self.conn.execute(
                     "INSERT OR IGNORE INTO mono_turns(session_id,seq) VALUES(?1,?2)",
                     params![original, seq],
@@ -1106,16 +979,16 @@ impl Store {
         }
         Ok(())
     }
-    pub(super) fn shared_write_rows(
+    pub(super) fn write_local_rows(
         &self,
         id: i64,
         start: usize,
         rows: &[Row],
         message_id: Option<&str>,
     ) -> Result<(), String> {
-        self.shared_writable()?;
-        let tx = sql(self.conn.unchecked_transaction())?;
-        let current = self.shared_blocks(id)?;
+        let conn = self.writer()?;
+        let tx = sql(conn.unchecked_transaction())?;
+        let current = self.session_blocks(id)?;
         if self
             .shared
             .snapshots
@@ -1136,11 +1009,11 @@ impl Store {
             }
             next.retain(|b| !(b["draft"] == true && b["id"].as_str() == Some(message)));
         }
-        self.shared_store_blocks(id, &next)?;
+        self.store_blocks(id, &next)?;
         let mut next_queue = None;
         if let Some(message) = message_id {
-            let field = self.shared_field("queued_messages_json", "'[]'");
-            let raw: String = sql(self.conn.query_row(
+            let field = self.column_or("queued_messages_json", "'[]'");
+            let raw: String = sql(conn.query_row(
                 &format!("SELECT {field} FROM sessions WHERE id=?1"),
                 [self.persisted_session_id(id)?],
                 |r| r.get(0),
@@ -1148,12 +1021,12 @@ impl Store {
             let mut queued: Vec<Value> = parse(&raw)?;
             queued.retain(|m| m["id"].as_str() != Some(message));
             let encoded = encode(&queued)?;
-            self.shared_patch(id, &[("queued_messages_json", json!(encoded))])?;
+            self.patch_available(id, &[("queued_messages_json", json!(encoded))])?;
             next_queue = Some(encoded);
         }
 
         if !rows.is_empty() {
-            self.shared_patch(id, &[("updated_at", json!(crate::time::now_ms()))])?;
+            self.patch(id, &[("updated_at", json!(crate::time::now_ms()))])?;
         }
         sql(tx.commit())?;
         if let Some(queue) = next_queue {
@@ -1167,22 +1040,22 @@ impl Store {
         Ok(())
     }
     pub fn reset_provider_id_if(&self, id: i64, expected: Option<&str>) -> Result<(), String> {
-        self.shared_writable()?;
-        sql(self.conn.execute("UPDATE sessions SET provider_session_id=NULL WHERE id=?1 AND provider_session_id IS ?2",
+        let conn = self.writer()?;
+        sql(conn.execute("UPDATE sessions SET provider_session_id=NULL WHERE id=?1 AND provider_session_id IS ?2",
             params![self.persisted_session_id(id)?,expected]))?;
         Ok(())
     }
-    pub(super) fn shared_change_provider(&self, id: i64, provider: &str) -> Result<(), String> {
-        self.shared_writable()?;
-        sql(self.conn.execute(
+    pub(super) fn change_local_provider(&self, id: i64, provider: &str) -> Result<(), String> {
+        let conn = self.writer()?;
+        sql(conn.execute(
             "UPDATE sessions SET harness=?2,provider_session_id=NULL WHERE id=?1 AND harness<>?2",
             params![self.persisted_session_id(id)?, provider],
         ))?;
         Ok(())
     }
     pub fn replace_title(&self, id: i64, expected: &str, title: &str) -> Result<bool, String> {
-        self.shared_writable()?;
-        sql(self.conn.execute(
+        let conn = self.writer()?;
+        sql(conn.execute(
             "UPDATE sessions SET title=?3 WHERE id=?1 AND title=?2",
             params![self.persisted_session_id(id)?, expected, title],
         ))
@@ -1191,32 +1064,32 @@ impl Store {
     pub fn session_worktrees(&self) -> Result<HashMap<i64, Option<String>>, String> {
         let mut query = sql(self.conn.prepare(&format!(
             "SELECT id,{} FROM sessions",
-            self.shared_field("worktree_cwd", "NULL")
+            self.column_or("worktree_cwd", "NULL")
         )))?;
         let mut out = HashMap::new();
         for row in sql(query.query_map([], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
         }))? {
             let (id, path) = sql(row)?;
-            out.insert(self.shared_register(&id)?, path);
+            out.insert(self.register(&id)?, path);
         }
         Ok(out)
     }
-    pub(super) fn shared_sidebar_hidden(&self) -> Result<HashSet<i64>, String> {
+    pub(super) fn sidebar_hidden_sessions(&self) -> Result<HashSet<i64>, String> {
         let mut query = sql(self.conn.prepare(&format!(
             "SELECT id FROM sessions WHERE {}!=0",
-            self.shared_field("sidebar_hidden", "0")
+            self.column_or("sidebar_hidden", "0")
         )))?;
         let mut out = HashSet::new();
         for id in sql(query.query_map([], |r| r.get::<_, String>(0)))? {
-            out.insert(self.shared_register(&sql(id)?)?);
+            out.insert(self.register(&sql(id)?)?);
         }
         Ok(out)
     }
-    pub(super) fn shared_started_links(&self) -> Result<HashMap<i64, i64>, String> {
+    pub(super) fn derived_started_links(&self) -> Result<HashMap<i64, i64>, String> {
         let mut query = sql(self.conn.prepare(&format!(
             "SELECT id,{} FROM sessions",
-            self.shared_field("sidebar_hidden", "0")
+            self.column_or("sidebar_hidden", "0")
         )))?;
         let rows: Vec<(String, bool)> = sql(query.query_map([], |r| Ok((r.get(0)?, r.get(1)?))))?
             .collect::<rusqlite::Result<_>>()
@@ -1231,13 +1104,13 @@ impl Store {
             .filter_map(|(id, hidden)| {
                 started_caller(id, if *hidden { &shown } else { &ids }).map(|caller| (id, caller))
             })
-            .map(|(id, caller)| Ok((self.shared_register(id)?, self.shared_register(caller)?)))
+            .map(|(id, caller)| Ok((self.register(id)?, self.register(caller)?)))
             .collect()
     }
-    pub(super) fn shared_pins(&self, ids: &[i64], pinned: bool) -> Result<(), String> {
+    pub(super) fn pin_sessions(&self, ids: &[i64], pinned: bool) -> Result<(), String> {
         let tx = sql(self.conn.unchecked_transaction())?;
         for id in ids {
-            self.shared_patch(*id, &[("pinned", json!(pinned))])?;
+            self.patch(*id, &[("pinned", json!(pinned))])?;
         }
         sql(tx.commit())
     }
@@ -1255,11 +1128,11 @@ impl Store {
     pub fn draft_sessions(&self) -> Result<HashSet<i64>, String> {
         let mut query = sql(self.conn.prepare(&format!(
             "SELECT id FROM sessions WHERE {}!=0",
-            self.shared_field("is_draft", "0")
+            self.column_or("is_draft", "0")
         )))?;
         let mut out = HashSet::new();
         for id in sql(query.query_map([], |r| r.get::<_, String>(0)))? {
-            out.insert(self.shared_register(&sql(id)?)?);
+            out.insert(self.register(&sql(id)?)?);
         }
         Ok(out)
     }
@@ -1327,7 +1200,7 @@ impl Store {
         }))? {
             let (id, due, fired) = sql(row)?;
             out.push(Reminder {
-                session_id: self.shared_register(&id)?,
+                session_id: self.register(&id)?,
                 due_at: due.max(0) as u64,
                 fired_at: fired.map(|at| at.max(0) as u64),
             });
@@ -1335,16 +1208,13 @@ impl Store {
         Ok(out)
     }
     pub fn set_reminders(&self, ids: &[i64], due: u64) -> Result<(), String> {
-        self.shared_writable()?;
-        let tx = sql(self.conn.unchecked_transaction())?;
+        let conn = self.writer()?;
+        let tx = sql(conn.unchecked_transaction())?;
         for id in ids {
-            sql(self.conn.execute(
+            sql(conn.execute(
                 "INSERT INTO session_reminders(session_id,due_at,fired_at) VALUES(?1,?2,NULL)
                 ON CONFLICT(session_id) DO UPDATE SET due_at=excluded.due_at,fired_at=NULL",
-                params![
-                    self.persisted_session_id(*id)?,
-                    due.min(i64::MAX as u64) as i64
-                ],
+                params![self.persisted_session_id(*id)?, db_int(due)],
             ))?;
         }
         sql(tx.commit())
@@ -1355,34 +1225,31 @@ impl Store {
         expected_due: u64,
         new_due: u64,
     ) -> Result<bool, String> {
-        self.shared_writable()?;
-        sql(self.conn.execute("UPDATE session_reminders SET due_at=?3,fired_at=NULL WHERE session_id=?1 AND due_at=?2",
-            params![self.persisted_session_id(id)?, expected_due.min(i64::MAX as u64) as i64, new_due.min(i64::MAX as u64) as i64])).map(|changed|changed==1)
+        let conn = self.writer()?;
+        sql(conn.execute("UPDATE session_reminders SET due_at=?3,fired_at=NULL WHERE session_id=?1 AND due_at=?2",
+            params![self.persisted_session_id(id)?, db_int(expected_due), db_int(new_due)])).map(|changed|changed==1)
     }
     pub fn clear_reminders(&self, ids: &[i64], expected: Option<u64>) -> Result<(), String> {
-        self.shared_writable()?;
+        let conn = self.writer()?;
         for id in ids {
-            sql(self.conn.execute(
+            sql(conn.execute(
                 "DELETE FROM session_reminders WHERE session_id=?1 AND (?2 IS NULL OR due_at=?2)",
-                params![
-                    self.persisted_session_id(*id)?,
-                    expected.map(|at| at.min(i64::MAX as u64) as i64)
-                ],
+                params![self.persisted_session_id(*id)?, expected.map(db_int)],
             ))?;
         }
         Ok(())
     }
-    pub(super) fn shared_fire_reminders(
+    pub(super) fn fire_reminders(
         &self,
         due: &[Reminder],
         now: u64,
     ) -> Result<Vec<Reminder>, String> {
-        self.shared_writable()?;
-        let tx = sql(self.conn.unchecked_transaction())?;
+        let conn = self.writer()?;
+        let tx = sql(conn.unchecked_transaction())?;
         let mut fired = Vec::new();
         for reminder in due {
-            let changed=sql(self.conn.execute("UPDATE session_reminders SET fired_at=?2 WHERE session_id=?1 AND fired_at IS NULL AND due_at=?3",
-                params![self.persisted_session_id(reminder.session_id)?, now.min(i64::MAX as u64) as i64, reminder.due_at.min(i64::MAX as u64) as i64]))?;
+            let changed=sql(conn.execute("UPDATE session_reminders SET fired_at=?2 WHERE session_id=?1 AND fired_at IS NULL AND due_at=?3",
+                params![self.persisted_session_id(reminder.session_id)?, db_int(now), db_int(reminder.due_at)]))?;
             if changed == 1 {
                 fired.push(reminder.clone());
             }
@@ -1390,10 +1257,10 @@ impl Store {
         sql(tx.commit())?;
         Ok(fired)
     }
-    pub(super) fn shared_delete(&self, id: i64) -> Result<(), String> {
-        self.shared_writable()?;
+    pub(super) fn delete_local(&self, id: i64) -> Result<(), String> {
+        let conn = self.writer()?;
         let original = self.persisted_session_id(id)?;
-        let tx = sql(self.conn.unchecked_transaction())?;
+        let tx = sql(conn.unchecked_transaction())?;
         for (table, column) in [
             ("session_reminders", "session_id"),
             ("mono_blocks", "session_id"),
@@ -1404,16 +1271,14 @@ impl Store {
             ("orchestration_sidebar", "lead_id"),
             ("orchestration_runs", "lead_id"),
         ] {
-            if has_table(&self.conn, table)? {
-                sql(self.conn.execute(
+            if has_table(conn, table)? {
+                sql(conn.execute(
                     &format!("DELETE FROM {table} WHERE {column}=?1"),
                     [&original],
                 ))?;
             }
         }
-        sql(self
-            .conn
-            .execute("DELETE FROM sessions WHERE id=?1", [original]))?;
+        sql(conn.execute("DELETE FROM sessions WHERE id=?1", [original]))?;
         sql(tx.commit())?;
         self.shared.snapshots.borrow_mut().remove(&id);
         Ok(())
@@ -1426,7 +1291,7 @@ impl Store {
         let tx = sql(self.conn.unchecked_transaction())?;
         let mut out = Vec::new();
         for mut session in self.local_sessions()? {
-            let mut settings = self.shared_agent(session.id)?.unwrap_or_default();
+            let mut settings = self.read_agent(session.id)?.unwrap_or_default();
             let execution = settings.worktree_cwd.as_deref().unwrap_or(&session.cwd);
             if !crate::util::paths::is_equal_or_inside(execution, path) {
                 continue;
@@ -1440,14 +1305,14 @@ impl Store {
                 session.cwd = main.into();
             }
             session.provider_id = None;
-            self.shared_patch(
+            self.patch(
                 session.id,
                 &[
                     ("cwd", json!(session.cwd)),
                     ("provider_session_id", Value::Null),
                 ],
             )?;
-            self.shared_save_agent_preferences(session.id, &settings)?;
+            self.save_agent_preferences(session.id, &settings)?;
             out.push((session, settings));
         }
         sql(tx.commit())?;
@@ -1475,7 +1340,7 @@ impl Store {
                 if cancel.load(Ordering::Acquire) {
                     return Ok((Vec::new(), false));
                 }
-                let rows = blocks::project(&self.shared_all_blocks(summary.id)?)?;
+                let rows = blocks::project(&self.all_blocks(summary.id)?)?;
                 let mut ix = 0;
                 while ix < rows.len() {
                     if cancel.load(Ordering::Acquire) {
@@ -1527,16 +1392,12 @@ impl Store {
             result
         }
     }
-    pub(crate) fn shared_follow_ups(&self, id: i64) -> Result<crate::follow_up::State, String> {
-        let fields = format!(
-            "{},{}",
-            self.shared_field("queued_messages_json", "'[]'"),
-            self.shared_field("queue_status", "NULL")
-        );
-        let (raw, status) = sql(self.conn.query_row(
+    pub(crate) fn read_follow_ups(&self, id: i64) -> Result<crate::follow_up::State, String> {
+        let fields = self.column_or("queued_messages_json", "'[]'");
+        let raw: String = sql(self.conn.query_row(
             &format!("SELECT {fields} FROM sessions WHERE id=?1"),
             [self.persisted_session_id(id)?],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            |r| r.get(0),
         ))?;
         let mut state: crate::follow_up::State = self
             .setting(&format!("follow-up:{id}"))?
@@ -1545,22 +1406,21 @@ impl Store {
             .unwrap_or_default();
         self.shared.queues.borrow_mut().insert(id, raw.clone());
         state.messages = parse::<Vec<Value>>(&raw)?.iter().map(follow_up).collect();
-        let blocks = self.shared_blocks(id)?;
+        let blocks = self.session_blocks(id)?;
         state.draft = None;
         if let Some((at, block)) = blocks.iter().enumerate().find(|(_, b)| b["draft"] == true) {
             let mut draft = follow_up(block);
             draft.at = blocks::project(&blocks[..at])?.len();
             state.draft = Some(draft);
         }
-        state.paused = status.as_deref() == Some("paused") || !state.messages.is_empty();
         Ok(state)
     }
-    pub(crate) fn shared_save_follow_ups(
+    pub(crate) fn write_follow_ups(
         &self,
         id: i64,
         state: &crate::follow_up::State,
     ) -> Result<(), String> {
-        self.shared_writable()?;
+        let conn = self.writer()?;
         let previous: crate::follow_up::State = self
             .setting(&format!("follow-up:{id}"))?
             .map(|raw| parse(&raw))
@@ -1569,9 +1429,9 @@ impl Store {
         if previous.revision > state.revision {
             return Ok(());
         }
-        let tx = sql(self.conn.unchecked_transaction())?;
-        let fields = self.shared_field("queued_messages_json", "'[]'");
-        let raw: String = sql(self.conn.query_row(
+        let tx = sql(conn.unchecked_transaction())?;
+        let fields = self.column_or("queued_messages_json", "'[]'");
+        let raw: String = sql(conn.query_row(
             &format!("SELECT {fields} FROM sessions WHERE id=?1"),
             [self.persisted_session_id(id)?],
             |r| r.get(0),
@@ -1599,7 +1459,7 @@ impl Store {
                 value
             })
             .collect::<Vec<_>>();
-        self.shared_patch(
+        self.patch(
             id,
             &[
                 ("queued_messages_json", json!(encode(&messages)?)),
@@ -1609,7 +1469,7 @@ impl Store {
                 ),
             ],
         )?;
-        let mut blocks = self.shared_blocks(id)?;
+        let mut blocks = self.session_blocks(id)?;
         if self
             .shared
             .snapshots
@@ -1638,7 +1498,7 @@ impl Store {
             }
             blocks.insert(at, value);
         }
-        self.shared_store_blocks(id, &blocks)?;
+        self.store_blocks(id, &blocks)?;
         sql(tx.commit())?;
         self.shared
             .snapshots

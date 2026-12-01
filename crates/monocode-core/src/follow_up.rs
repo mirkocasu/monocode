@@ -116,7 +116,7 @@ impl State {
 impl crate::store::Store {
     pub fn follow_ups(&self, session: i64) -> Result<State, String> {
         let mut state: State = if session >= 0 {
-            self.shared_follow_ups(session)?
+            self.read_follow_ups(session)?
         } else {
             self.setting(&format!("follow-up:{session}"))?
                 .map(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
@@ -147,7 +147,7 @@ impl crate::store::Store {
     }
     pub fn save_follow_ups(&self, session: i64, state: &State) -> Result<(), String> {
         if session >= 0 {
-            return self.shared_save_follow_ups(session, state);
+            return self.write_follow_ups(session, state);
         }
         let key = format!("follow-up:{session}");
         let previous = self

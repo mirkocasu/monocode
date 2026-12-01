@@ -22,6 +22,7 @@ impl Store {
     /// Records a contribution unless its commit or pull request already is.
     /// An amended commit takes over the session's latest commit instead.
     pub fn record_contribution(&self, item: &Contribution, amend: bool) -> Result<(), String> {
+        self.writer()?;
         let Some(conn) = self.contributions_db()? else {
             return Ok(());
         };

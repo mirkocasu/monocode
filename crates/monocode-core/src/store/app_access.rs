@@ -55,7 +55,7 @@ impl Store {
             "operator-{}",
             crate::util::ids::content_hash(&format!("{caller}:{request}"))
         );
-        let result = self.shared_create_named(provider, project, &original)?;
+        let result = self.create_named(provider, project, &original)?;
         self.save_setting(
             &key,
             &json!({"fingerprint":fingerprint,"sessionId":result.0.id}).to_string(),
@@ -70,7 +70,7 @@ impl Store {
         busy: bool,
         has_draft: bool,
     ) -> Result<Value, String> {
-        let blocks = self.shared_blocks(id)?;
+        let blocks = self.session_blocks(id)?;
         let mut page = crate::app_access::conversation_page(&blocks, input)?;
         page["sessionId"] = json!(id);
         page["busy"] = json!(busy);

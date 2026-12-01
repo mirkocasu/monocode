@@ -13,13 +13,13 @@ impl Store {
             "cwd".into(),
             "provider_session_id".into(),
             "updated_at".into(),
-            self.shared_field(
+            self.column_or(
                 "has_user_message",
                 "CASE WHEN blocks_json!='[]' THEN 1 ELSE 0 END",
             ),
-            self.shared_field("archived", "0"),
-            self.shared_field("pinned", "0"),
-            self.shared_field("linked_work_item_json", "NULL"),
+            self.column_or("archived", "0"),
+            self.column_or("pinned", "0"),
+            self.column_or("linked_work_item_json", "NULL"),
         ]
         .join(",");
         self.conn
@@ -205,7 +205,7 @@ impl Store {
             for value in values {
                 let external = value["sessionId"].as_str().unwrap();
                 // Retain deleted references too: unavailable filtering needs them.
-                let session_id = self.shared_register(external)?;
+                let session_id = self.register(external)?;
                 if launches
                     .iter()
                     .any(|l: &crate::mono::Launch| l.session_id == session_id)
@@ -366,7 +366,7 @@ mod tests {
                     )
                     .unwrap();
             }
-            let before = store.shared_blocks(mono.id).unwrap();
+            let before = store.session_blocks(mono.id).unwrap();
             let (documents, launches) = store.mono_work(mono.id).unwrap().unwrap();
             assert_eq!(documents.len(), 1);
             assert_eq!(documents[0].title, "Saved title");
@@ -391,7 +391,7 @@ mod tests {
                     .cwd,
                 "/moved-project"
             );
-            assert_eq!(store.shared_blocks(mono.id).unwrap(), before);
+            assert_eq!(store.session_blocks(mono.id).unwrap(), before);
             assert!(store.mono_work_revision(mono.id).unwrap().is_some());
         }
     }

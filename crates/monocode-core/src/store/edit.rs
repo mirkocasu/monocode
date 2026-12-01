@@ -90,7 +90,7 @@ impl Store {
         if let Some(reason) = self.edit_recovery_reason(id)? {
             return Err(reason);
         }
-        self.shared_prepare_edit(id, expected, turn_id)
+        self.prepare_edit(id, expected, turn_id)
     }
     /// Checks again immediately before the external RPC, without retaining the
     /// database mutex while waiting on provider I/O.
@@ -116,7 +116,7 @@ impl Store {
                     .into(),
             );
         }
-        self.shared_validate_edit_rows(id, &edit.blocks, &edit.rows)?;
+        self.validate_edit_rows(id, &edit.blocks, &edit.rows)?;
         self.edit_queue_empty(id)?;
         Ok(())
     }
@@ -131,7 +131,7 @@ impl Store {
         // This API is called only after provider confirmation. A failed local
         // transaction or crash must leave a durable guard against resuming it.
         self.mark_edit_recovery_required(id)?;
-        self.shared_finish_edit(id, edit, provider_id)?;
+        self.finish_edit(id, edit, provider_id)?;
         self.clear_edit_recovery(id)
     }
 }

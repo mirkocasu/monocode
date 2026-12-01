@@ -2,7 +2,7 @@ use super::*;
 use crate::accounts::{Account, Book, DesktopOverrides, DEFAULT};
 
 impl Store {
-    fn shared_desktop_accounts(&self) -> Option<Book> {
+    fn desktop_accounts(&self) -> Option<Book> {
         let preferences = self.desktop_preferences();
         if !preferences.is_available() {
             return None;
@@ -18,7 +18,7 @@ impl Store {
     }
 
     pub fn provider_accounts(&self) -> Result<Book, String> {
-        if let Some(mut desktop) = self.shared_desktop_accounts() {
+        if let Some(mut desktop) = self.desktop_accounts() {
             *self.shared.account_source.borrow_mut() = Some(desktop.clone());
             if let Some(raw) = self.setting("provider-account-overrides")? {
                 desktop.apply_desktop_overrides(parse::<DesktopOverrides>(&raw)?);
@@ -79,7 +79,7 @@ impl Store {
             .account_source
             .borrow()
             .clone()
-            .or_else(|| self.shared_desktop_accounts());
+            .or_else(|| self.desktop_accounts());
         if let Some(source) = source {
             self.save_setting(
                 "provider-account-overrides",
@@ -101,7 +101,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("monocode.db");
         let store = Store::open(&path).unwrap();
-        assert!(store.shared_desktop_accounts().is_none());
+        assert!(store.desktop_accounts().is_none());
         let mut book = Book::default();
         let account = book.add(Kind::Codex, "My development account").unwrap();
         book.select(Kind::Codex, "/project", &account.id).unwrap();

@@ -1,6 +1,7 @@
 //! Session storage. Desktop launches use Monocode's existing schema directly.
 mod app_access;
 mod contributions;
+mod desktop_contract;
 mod managed_sessions;
 mod monos;
 mod notes;
@@ -9,6 +10,7 @@ mod remote_legacy;
 pub use remote::{RemoteProject, RemoteSession, RemoteUpload};
 pub(crate) use shared::handle as desktop_session_handle;
 mod session_metadata;
+mod sessions;
 pub use session_metadata::{MobileSessionMetadata, SessionSidebarMetadata};
 mod session_preview;
 pub use session_preview::SessionPreviewData;
@@ -94,7 +96,7 @@ impl Store {
                 return Ok(None);
             }
         }
-        let mut settings = self.shared_agent(id)?;
+        let mut settings = self.read_agent(id)?;
         if remote {
             if let Some(settings) = settings.as_mut() {
                 if settings.worktree_cwd.is_none() {
@@ -105,7 +107,8 @@ impl Store {
         Ok(settings)
     }
     pub fn save_context_usage(&self, id: i64, usage: &crate::context::Usage) -> Result<(), String> {
-        self.shared_patch(
+        // Usage is advisory; a schema without its columns must not fail a turn.
+        self.patch_available(
             id,
             &[
                 ("context_used", serde_json::json!(usage.used)),
@@ -145,7 +148,7 @@ impl Store {
                 &serde_json::to_string(settings).map_err(|e| e.to_string())?,
             );
         }
-        self.shared_save_agent(id, settings)
+        self.save_agent(id, settings)
     }
     pub fn configure_agent(
         &self,
@@ -174,14 +177,14 @@ impl Store {
             }
             return Ok(());
         }
-        self.shared_change_provider(id, provider)
+        self.change_local_provider(id, provider)
     }
     pub fn save_ui_state(&self, state: &str) -> Result<(), String> {
         self.save_setting("workspace", state)
     }
     /// Each session another one started through the app CLI, and its caller.
     pub fn started_links(&self) -> Result<std::collections::HashMap<i64, i64>, String> {
-        let mut links = self.shared_started_links()?;
+        let mut links = self.derived_started_links()?;
         let saved: std::collections::HashMap<_, _> = self
             .settings_with_prefix("started-by:")?
             .into_iter()
@@ -210,25 +213,13 @@ impl Store {
         let value = serde_json::to_string(summary).map_err(|e| e.to_string())?;
         self.save_setting(&format!("orchestration:{lead}"), &value)
     }
-    /// A WAL reader for background search, independent of the writer's mutex.
-    /// In-memory fixture stores must continue using their original connection.
-    pub fn search_reader(&self) -> Result<Option<Self>, String> {
-        if self.path == Path::new(":memory:") {
-            return Ok(None);
-        }
-        self.shared_search_reader().map(Some)
-    }
     /// The cursor for the turns before `load`'s rows, when a Mono's history
     /// is paged rather than loaded whole.
     pub fn history_before(&self, session: i64) -> Result<Option<i64>, String> {
         if self.remote_session(session)?.is_some() {
             return Ok(None);
         }
-        self.shared_history_before(session)
-    }
-    /// The page of turns before `before`, or with `all` every older turn.
-    pub fn load_before(&self, session: i64, before: i64, all: bool) -> Result<HistoryPage, String> {
-        self.shared_load_before(session, before, all)
+        self.history_cursor(session)
     }
     pub fn load(&self, session: i64) -> Result<Transcript, String> {
         if let Some(remote) = self.remote_session(session)? {
@@ -245,7 +236,7 @@ impl Store {
             );
             return Self::project_remote_history(&snapshot).map(|(history, _)| history);
         }
-        self.shared_load(session)
+        self.load_local(session)
     }
     pub fn write_rows(&self, session: i64, start: usize, rows: &[Row]) -> Result<(), String> {
         self.write_rows_with_message(session, start, rows, None)
@@ -260,14 +251,14 @@ impl Store {
         if self.remote_session(session)?.is_some() {
             return Err("Remote transcripts are owned by the host".into());
         }
-        self.shared_write_rows(session, start, rows, message_id)
+        self.write_local_rows(session, start, rows, message_id)
     }
     /// Archiving preserves the transcript, provider context and configuration.
     pub fn set_archived(&self, id: i64, archived: bool) -> Result<(), String> {
         if self.remote_session(id)?.is_some() {
             return self.patch_remote_session(id, serde_json::json!({"archived": archived}));
         }
-        self.shared_patch(id, &[("archived", serde_json::json!(archived))])
+        self.patch(id, &[("archived", serde_json::json!(archived))])
     }
     pub fn set_pinned(&self, ids: &[i64], pinned: bool) -> Result<(), String> {
         let any_remote = ids
@@ -286,7 +277,7 @@ impl Store {
             }
             return Ok(());
         }
-        self.shared_pins(ids, pinned)
+        self.pin_sessions(ids, pinned)
     }
     pub fn set_work_item(
         &self,
@@ -296,7 +287,7 @@ impl Store {
         if self.remote_session(id)?.is_some() {
             return self.patch_remote_session(id, serde_json::json!({"linkedWorkItem": item}));
         }
-        self.shared_patch(
+        self.patch(
             id,
             &[(
                 "linked_work_item_json",
@@ -321,7 +312,7 @@ impl Store {
             .into_iter()
             .filter(|r| r.due_at <= now && r.fired_at.is_none())
             .collect();
-        self.shared_fire_reminders(&due, now)
+        self.fire_reminders(&due, now)
     }
     /// Deletes the conversation, its settings, reminder and folder for good.
     pub fn delete(&self, id: i64) -> Result<(), String> {
@@ -335,22 +326,22 @@ impl Store {
         if self.remote_session(id)?.is_some() {
             return self.delete_remote_session(id);
         }
-        self.shared_delete(id)
+        self.delete_local(id)
     }
     pub fn provider_id(&self, id: i64, provider_id: &str) -> Result<(), String> {
-        self.shared_patch(
+        self.patch(
             id,
             &[("provider_session_id", serde_json::json!(provider_id))],
         )
     }
     pub fn reset_provider_id(&self, id: i64) -> Result<(), String> {
-        self.shared_patch(id, &[("provider_session_id", serde_json::Value::Null)])
+        self.patch(id, &[("provider_session_id", serde_json::Value::Null)])
     }
     pub fn title(&self, id: i64, title: &str) -> Result<(), String> {
         if self.remote_session(id)?.is_some() {
             return self.patch_remote_session(id, serde_json::json!({"title": title}));
         }
-        self.shared_patch(id, &[("title", serde_json::json!(title))])
+        self.patch(id, &[("title", serde_json::json!(title))])
     }
 }
 
