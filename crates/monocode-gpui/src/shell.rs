@@ -1542,6 +1542,7 @@ impl Shell {
         if self.workspace.sidebar_visible {
             self.repaint_sidebar(cx);
         }
+        self.tick_app_view(cx);
     }
     /// The sidebar's sessions, folders, order or filters changed: list its
     /// rows again before drawing it.
@@ -13270,6 +13271,38 @@ mod tests {
             );
         }
         assert_eq!(walks[0], walks[1], "more tabs, no more walks of the order");
+    }
+
+    #[gpui::test]
+    fn shell_redraws_reuse_the_open_app_view(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        window
+            .update(cx, |shell, w, cx| {
+                shell.automation_state.service = Some(Arc::new(Mutex::new(
+                    monocode_core::automations::Service::open(std::path::Path::new(":memory:"))
+                        .unwrap(),
+                )));
+                shell.open_automations(w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let automations = window
+            .read_with(cx, |shell, _| shell.automations.clone().unwrap())
+            .unwrap();
+        let renders = automations.read_with(cx, |view, _| view.renders);
+        assert!(renders > 0);
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(automations.read_with(cx, |view, _| view.renders), renders);
+        window
+            .update(cx, |shell, _, cx| shell.session_tick(true, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            automations.read_with(cx, |view, _| view.renders),
+            renders + 1,
+            "the session clock keeps its relative times current"
+        );
     }
 
     #[gpui::test]

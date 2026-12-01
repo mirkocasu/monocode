@@ -251,11 +251,29 @@ impl Shell {
         cx.notify();
     }
 
+    /// The open app view, drawn again only when it changes itself: Shell's
+    /// own redraws reuse what it drew.
     pub(super) fn app_view_body(&self) -> Option<AnyElement> {
+        let view = self.active_app_view_handle()?;
+        Some(
+            view.cached(StyleRefinement::default().size_full())
+                .into_any_element(),
+        )
+    }
+
+    fn active_app_view_handle(&self) -> Option<gpui::AnyView> {
         match self.active_app_view? {
-            AppView::Notes => self.notes.clone().map(IntoElement::into_any_element),
-            AppView::Inbox => self.inbox.clone().map(IntoElement::into_any_element),
-            AppView::Automations => self.automations.clone().map(IntoElement::into_any_element),
+            AppView::Notes => self.notes.clone().map(Into::into),
+            AppView::Inbox => self.inbox.clone().map(Into::into),
+            AppView::Automations => self.automations.clone().map(Into::into),
+        }
+    }
+
+    /// The open app view shows times relative to now ("3m", a run's
+    /// minutes): the session clock draws it again.
+    pub(super) fn tick_app_view(&self, cx: &mut App) {
+        if let Some(view) = self.active_app_view_handle() {
+            cx.notify(view.entity_id());
         }
     }
 
