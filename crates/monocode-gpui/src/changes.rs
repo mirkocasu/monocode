@@ -1944,6 +1944,7 @@ fn text_prompt(
             access: AccessMode::ReadOnly,
             ..Default::default()
         },
+        turn: Default::default(),
     };
     let mut text = String::new();
     provider::run(request, cancel.clone(), |events| {

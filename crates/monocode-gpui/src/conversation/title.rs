@@ -55,7 +55,7 @@ impl Conversation {
         }
     }
     pub(super) fn generate_title(&mut self, message: &str, cx: &mut Context<Self>) {
-        if self.summary.has_messages || self.settings.mono.is_some() || !self.untitled() {
+        if self.summary.has_messages || self.mono.is_some() || !self.untitled() {
             return;
         }
         self.cancel_title_generation();

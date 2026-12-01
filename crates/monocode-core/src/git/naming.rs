@@ -108,6 +108,7 @@ fn request(
             account: text.account,
             ..Default::default()
         },
+        turn: Default::default(),
     })
 }
 

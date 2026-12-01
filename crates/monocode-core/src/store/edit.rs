@@ -29,11 +29,10 @@ impl EditSnapshot {
 
 pub(super) fn codex_turn_start(
     rows: &[Row],
-    settings: &crate::agent::Settings,
+    receipts: &crate::agent::TurnReceipts,
     id: &str,
 ) -> Option<usize> {
-    let response = settings
-        .turns
+    let response = receipts
         .iter()
         .filter(|(_, info)| info.provider_turn_id.as_deref() == Some(id))
         .map(|(&row, _)| row)
@@ -150,15 +149,14 @@ mod tests {
             transcript.append(text);
         }
         store.write_rows(session.id, 0, &transcript.rows).unwrap();
-        let mut settings = crate::agent::Settings::default();
-        settings.turns.insert(
+        let receipts = crate::agent::TurnReceipts::from([(
             3,
             crate::agent::TurnInfo {
                 provider_turn_id: Some("turn".into()),
                 ..Default::default()
             },
-        );
-        store.save_agent_settings(session.id, &settings).unwrap();
+        )]);
+        store.save_turn_receipts(session.id, &receipts).unwrap();
         (store, session.id, transcript.rows)
     }
     #[test]
@@ -210,15 +208,18 @@ mod tests {
         transcript.append("After steer");
         rows = transcript.rows;
         store.write_rows(id, 4, &rows[4..]).unwrap();
-        let mut settings = store.agent_settings(id).unwrap().unwrap();
-        settings.turns.insert(
-            5,
-            crate::agent::TurnInfo {
-                provider_turn_id: Some("turn".into()),
-                ..Default::default()
-            },
-        );
-        store.save_agent_settings(id, &settings).unwrap();
+        store
+            .save_turn_receipts(
+                id,
+                &crate::agent::TurnReceipts::from([(
+                    5,
+                    crate::agent::TurnInfo {
+                        provider_turn_id: Some("turn".into()),
+                        ..Default::default()
+                    },
+                )]),
+            )
+            .unwrap();
         let edit = store
             .prepare_edit_last_turn(id, &rows, Some("turn"))
             .unwrap();
@@ -226,7 +227,7 @@ mod tests {
         assert_eq!(edit.start, 2);
         store.finish_edit_last_turn(id, &edit, "thread").unwrap();
         assert_eq!(store.load(id).unwrap().rows, rows[..2]);
-        assert!(store.agent_settings(id).unwrap().unwrap().turns.is_empty());
+        assert!(store.turn_receipts(id).unwrap().is_empty());
     }
     #[test]
     fn native_attachment_links_are_never_recalled_as_text_without_the_original_files() {

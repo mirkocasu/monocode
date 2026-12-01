@@ -1,6 +1,8 @@
 //! Native provider transports, ported from Monocode's TS adapters.
 //! Blocking work belongs to a worker; never call `run` from a render/input handler.
-use crate::agent::{AccessMode, Approval, Control, Decision, Effort, Settings, TurnMetrics};
+use crate::agent::{
+    AccessMode, Approval, Control, Decision, Effort, Settings, TurnMetrics, TurnRequest,
+};
 use crate::tool::{ToolCall, ToolState};
 use crate::{process, transcript::snapshot_remainder};
 use serde_json::{json, Value};
@@ -71,6 +73,13 @@ pub use rewind::{rewind_last_turn, supports_rewind, RewindError};
 mod text_tests;
 pub use kind::{Facts, Kind, Wire};
 
+/// What a provider run fails with once the caller cancelled it.
+pub const STOPPED: &str = "Stopped";
+
+pub fn is_stopped(error: &str) -> bool {
+    error == STOPPED
+}
+
 #[derive(Clone, Debug)]
 pub struct Request {
     pub kind: Kind,
@@ -80,6 +89,7 @@ pub struct Request {
     pub provider_id: Option<String>,
     pub model: Option<String>,
     pub settings: Settings,
+    pub turn: TurnRequest,
     /// The session the provider process works for: the running-work list
     /// shows it there, and a warm process is reused only for the same one.
     pub owner: Option<i64>,
@@ -642,9 +652,12 @@ pub fn run_text(mut request: Request, cancel: Arc<AtomicBool>) -> Result<String,
     request.provider_id = None;
     request.settings = Settings {
         account: request.settings.account.clone(),
-        text_only: true,
         access: AccessMode::ReadOnly,
         effort: (request.kind == Kind::Codex).then(|| "low".into()),
+        ..Default::default()
+    };
+    request.turn = TurnRequest {
+        text_only: true,
         ..Default::default()
     };
     let mut output = String::new();
@@ -686,6 +699,7 @@ pub(crate) fn catalog_for(kind: Kind, account: crate::accounts::Profile) -> Resu
                 access: AccessMode::ReadOnly,
                 ..Default::default()
             },
+            turn: Default::default(),
         },
         Arc::new(AtomicBool::new(false)),
         None,
@@ -715,17 +729,16 @@ fn run_operation(
     mut emit: impl FnMut(Vec<Event>) -> Result<(), String>,
 ) -> Result<Option<Value>, String> {
     if cancel.load(Ordering::Relaxed) {
-        return Err("Stopped".into());
+        return Err(STOPPED.into());
     }
     match request.kind.wire() {
         Wire::None => return Err(request.kind.unavailable_hint()),
         Wire::OpenCode => return opencode::run(request, cancel, controls, operation, emit),
         Wire::Codex | Wire::Claude | Wire::Acp | Wire::Pi => {}
     }
-    let claude_new_session = (request.kind == Kind::Claude
-        && request.provider_id.is_none()
-        && !request.settings.text_only)
-        .then(lifecycle::claude_session_id);
+    let claude_new_session =
+        (request.kind == Kind::Claude && request.provider_id.is_none() && !request.turn.text_only)
+            .then(lifecycle::claude_session_id);
     #[cfg(unix)]
     if std::env::var_os("MONOCODE_NATIVE_TRACE").is_some() {
         unsafe {
@@ -741,11 +754,11 @@ fn run_operation(
     match request.kind {
         Kind::Codex => {
             command.arg("app-server");
-            crate::visual_bridge::configure_codex(&mut command, &request.settings.environment);
+            crate::visual_bridge::configure_codex(&mut command, &request.turn.environment);
             crate::mono::bridge::configure_codex(
                 &mut command,
-                request.settings.mono.as_ref(),
-                &request.settings.environment,
+                request.turn.mono.as_ref(),
+                &request.turn.environment,
             );
             codex::use_mono_home(&mut command, &request)?;
         }
@@ -761,13 +774,14 @@ fn run_operation(
                 "stdio",
             ]);
             let settings = &request.settings;
+            let turn = &request.turn;
             let mode = if settings.plan {
                 "plan"
             } else {
                 access::claude(settings.access)
             };
             command.args(["--permission-mode", mode]);
-            if settings.text_only {
+            if turn.text_only {
                 command.args([
                     "--tools",
                     "",
@@ -779,18 +793,16 @@ fn run_operation(
                     "{\"mcpServers\":{}}",
                 ]);
             }
-            let visual_server = (!settings.text_only)
-                .then(|| crate::visual_bridge::mcp_server(&settings.environment))
+            let visual_server = (!turn.text_only)
+                .then(|| crate::visual_bridge::mcp_server(&turn.environment))
                 .flatten();
             let mut allowed = Vec::new();
-            if !settings.text_only && settings.access == AccessMode::ReadOnly {
+            if !turn.text_only && settings.access == AccessMode::ReadOnly {
                 command.args(["--tools", "Read,Glob,Grep,Bash"]);
                 allowed.push("Read,Glob,Grep,Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git show *),Bash(pwd),Bash(ls *),Bash(rg *)");
             }
-            let app_server = (!settings.text_only)
-                .then(|| {
-                    crate::mono::bridge::mcp_server(settings.mono.as_ref(), &settings.environment)
-                })
+            let app_server = (!turn.text_only)
+                .then(|| crate::mono::bridge::mcp_server(turn.mono.as_ref(), &turn.environment))
                 .flatten();
             let mut servers = serde_json::Map::new();
             if let Some(server) = app_server {
@@ -798,14 +810,14 @@ fn run_operation(
                 allowed.push(crate::mono::bridge::CLAUDE_ALLOWED_TOOLS);
             }
             let mut system = Vec::new();
-            if let Some(mono) = settings.mono.as_ref().filter(|_| !settings.text_only) {
+            if let Some(mono) = turn.mono.as_ref().filter(|_| !turn.text_only) {
                 system.push(crate::mono::instructions(&mono.mono, &mono.executable));
             }
             if let Some(server) = visual_server {
                 servers.insert("monocode_visual".into(), server);
                 allowed.push(crate::visual_bridge::CLAUDE_ALLOWED_TOOLS);
                 if let Some(instructions) =
-                    crate::visual_bridge::instructions(&settings.environment, true)
+                    crate::visual_bridge::instructions(&turn.environment, true)
                 {
                     system.push(instructions);
                 }
@@ -823,7 +835,7 @@ fn run_operation(
                 command.arg("--allow-dangerously-skip-permissions");
             }
             let mut config = json!({});
-            if settings.disable_claude_hooks || settings.text_only {
+            if turn.disable_claude_hooks || turn.text_only {
                 config["disableAllHooks"] = true.into();
             }
             if settings.fast {
@@ -839,7 +851,7 @@ fn run_operation(
                 command.args(["--effort", claude::effort(request.model.as_deref(), effort)]);
             }
             command.args(["--settings", &config.to_string()]);
-            if !settings.text_only {
+            if !turn.text_only {
                 command.arg("--setting-sources=user,project,local");
             }
             if let Some(id) = &request.provider_id {
@@ -855,10 +867,10 @@ fn run_operation(
         _ => acp::configure(&mut command, &request)?,
     }
     if cancel.load(Ordering::Relaxed) {
-        return Err("Stopped".into());
+        return Err(STOPPED.into());
     }
     let eligible =
-        matches!(operation, Operation::Turn | Operation::Compact) && !request.settings.text_only;
+        matches!(operation, Operation::Turn | Operation::Compact) && !request.turn.text_only;
     let cached = eligible
         .then(|| parked::take(&parked::key(&request)))
         .flatten();
@@ -929,7 +941,7 @@ fn run_operation(
             if cancel.load(Ordering::Relaxed) && !interrupted {
                 interrupted = true;
                 if let lifecycle::Stop::Return = protocol.interrupt(&mut stdin)? {
-                    return Err("Stopped".into());
+                    return Err(STOPPED.into());
                 }
             }
             if !interrupted {
@@ -958,9 +970,9 @@ fn run_operation(
             }
             if interrupted && protocol.done {
                 stop_confirmed = true;
-                return Err("Stopped".into());
+                return Err(STOPPED.into());
             }
-            if protocol.request.settings.text_only && started.elapsed() >= deadlines::TEXT_ONLY {
+            if protocol.request.turn.text_only && started.elapsed() >= deadlines::TEXT_ONLY {
                 return Err("Background text request timed out".into());
             }
             match rx.recv_timeout(pending.wait()) {
@@ -1020,12 +1032,12 @@ fn run_operation(
                             if terminal || claude_end {
                                 protocol.done = true;
                             }
-                            return Err("Stopped".into());
+                            return Err(STOPPED.into());
                         }
                     }
                     let events = match protocol.frame(value, &mut stdin) {
                         Ok(events) => events,
-                        Err(_) if interrupted => return Err("Stopped".into()),
+                        Err(_) if interrupted => return Err(STOPPED.into()),
                         Err(error) => return Err(error),
                     };
                     for event in events {
@@ -1061,7 +1073,7 @@ fn run_operation(
                 Ok(Err(error)) => return Err(error),
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     if interrupted {
-                        return Err("Stopped".into());
+                        return Err(STOPPED.into());
                     }
                     return Err(format!(
                         "Provider exited before completing the turn. {}",
@@ -1075,13 +1087,13 @@ fn run_operation(
             }
             // A visual publication may arrive while the provider is waiting
             // for its tool result and therefore emits no stream events.
-            if crate::visual_bridge::configured(&protocol.request.settings.environment) {
+            if crate::visual_bridge::pending(&protocol.request.turn.environment) {
                 emit(Vec::new())?;
             }
             if protocol.done {
                 if interrupted {
                     stop_confirmed = true;
-                    return Err("Stopped".into());
+                    return Err(STOPPED.into());
                 }
                 return Ok(protocol.catalog_result.take());
             }
@@ -1142,6 +1154,7 @@ mod tests {
             provider_id: None,
             model: None,
             settings: Default::default(),
+            turn: Default::default(),
         })
     }
     #[test]
@@ -1176,7 +1189,7 @@ mod tests {
     #[test]
     fn a_monos_rules_reach_codex_as_developer_instructions() {
         let mut p = protocol(Kind::Codex);
-        p.request.settings.mono = Some(crate::agent::MonoContext {
+        p.request.turn.mono = Some(crate::agent::MonoContext {
             mono: crate::mono::Mono {
                 projects: vec!["/repo".into()],
                 ..Default::default()
@@ -1574,11 +1587,12 @@ mod process_tests {
             provider_id: None,
             model: None,
             settings: Default::default(),
+            turn: Default::default(),
         };
         (tmp, request)
     }
     #[test]
-    fn a_quiet_turn_wakes_on_a_slow_poll_instead_of_every_frame() {
+    fn a_quiet_turn_hands_the_consumer_no_empty_batches() {
         let (_tmp, mut request) = fixture(
             r#"#!/usr/bin/env python3
 import json,sys,time
@@ -1589,26 +1603,22 @@ for line in sys.stdin:
     elif v.get('id')==2: send({'id':2,'result':{'thread':{'id':'thread'}}})
     elif v.get('id')==3:
         send({'id':3,'result':{'turn':{'id':'turn'}}})
-        time.sleep(1.5)
+        time.sleep(0.5)
         send({'method':'turn/completed','params':{'turn':{'id':'turn','status':'completed'}}})
 "#,
         );
-        // A configured visual bridge makes the loop hand the consumer an empty
-        // batch each time it wakes, which counts the wakeups.
-        for key in ["ENDPOINT", "TOKEN", "SESSION", "EXECUTABLE"] {
-            request
-                .settings
-                .environment
-                .insert(format!("MONOCODE_VISUAL_{key}"), "unused".into());
-        }
-        let mut wakeups = 0;
+        let bridge = crate::visual_bridge::Server::start(9_001).unwrap();
+        request.turn.environment = bridge.environment(std::path::Path::new("/test/monocode"));
+        let mut empty = 0;
         run(request, Arc::new(AtomicBool::new(false)), |events| {
-            wakeups += usize::from(events.is_empty());
+            empty += usize::from(events.is_empty());
             Ok(())
         })
         .unwrap();
-        // 1.5 seconds of silence: about 30 polls, where a 16 ms tick made 90.
-        assert!(wakeups <= 45, "{wakeups}");
+        assert_eq!(
+            empty, 0,
+            "a configured bridge with nothing queued is not polled through the consumer"
+        );
     }
     #[test]
     fn cancellation_reaps_child_and_descendant_promptly() {
@@ -1665,13 +1675,14 @@ for line in sys.stdin:
             provider_id: None,
             model: None,
             settings: Default::default(),
+            turn: Default::default(),
         };
         request
-            .settings
+            .turn
             .environment
             .insert("REPLAY_SECONDS".into(), "0.4".into());
         request
-            .settings
+            .turn
             .environment
             .insert("REPLAY_INTERVAL_MS".into(), "10".into());
         let (mut text, mut done) = (String::new(), false);

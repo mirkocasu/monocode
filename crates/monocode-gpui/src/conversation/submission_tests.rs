@@ -377,7 +377,7 @@ fn a_queued_message_runs_in_its_own_mode_and_leaves_the_composers(cx: &mut TestA
             view.toggle_mode(Plan, cx);
             let message = view.message("Queued".into(), Vec::new(), Some(Operator), cx);
             assert_eq!(message.mode.as_deref(), Some("operator"));
-            view.launch_message(message, cx);
+            view.launch_message(message, None, cx);
             assert!(view.busy);
             assert!(view.settings.operator_enabled, "the turn ran as Operator");
             assert!(!view.app_read_only, "and not as the composer's Plan");
@@ -545,4 +545,249 @@ fn a_turn_launched_early_reads_the_same_handoff_brief() {
         monocode_core::response::handoff(&rows)
     );
     assert_eq!(brief.text(), monocode_core::response::handoff(&rows));
+}
+
+fn run_of(view: &Conversation) -> Run {
+    Run {
+        generation: view.submission_generation,
+        source_provider: view.summary.provider.clone(),
+        source_account: view.settings.account.id.clone(),
+        worktree_message: String::new(),
+        model_id: None,
+    }
+}
+
+#[gpui::test]
+fn a_launch_that_waits_for_history_still_runs_with_its_own_request(cx: &mut TestAppContext) {
+    use input::Command::Operator;
+    let window = conversation(cx);
+    window
+        .update(cx, |view, _, cx| {
+            let composer = std::path::PathBuf::from("/tmp/composer-draft.png");
+            view.attachments.paths.push(composer.clone());
+            view.loading = true;
+            let mut message = view.message(
+                "Queued".into(),
+                vec!["/tmp/queued.png".into()],
+                Some(Operator),
+                cx,
+            );
+            message.prepared_prompt = Some("Queued, with context".into());
+            assert!(matches!(
+                view.launch_message(message, Some("queued-id".into()), cx),
+                Launched::Deferred
+            ));
+            assert!(!view.busy, "history has not restored yet");
+            assert_eq!(view.turn_mode(), None, "the mode is not applied early");
+            view.loading = false;
+            view.run_history_actions(cx);
+            assert!(view.busy);
+            assert_eq!(view.delivering.as_deref(), Some("queued-id"));
+            assert!(
+                view.settings.operator_enabled,
+                "the deferred turn ran in its message's own mode"
+            );
+            assert_eq!(view.turn_mode(), None, "and the composer's mode is back");
+            assert_eq!(view.attachments.paths, vec![composer]);
+            let manifest = view
+                .transcript
+                .read(cx)
+                .source_rows()
+                .iter()
+                .find(|row| row.role == RowRole::Attachments)
+                .cloned()
+                .expect("the message's own files are in its turn");
+            assert_eq!(
+                attachments::paths(&manifest).unwrap(),
+                [std::path::PathBuf::from("/tmp/queued.png")]
+            );
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_launch_during_an_account_switch_is_refused_with_a_reason(cx: &mut TestAppContext) {
+    let window = conversation(cx);
+    window
+        .update(cx, |view, _, cx| {
+            assert!(view.ready_for_external(cx));
+            assert!(view.git_actions_ready(cx));
+            view.account_switching = true;
+            assert!(!view.ready_for_external(cx));
+            assert!(!view.git_actions_ready(cx));
+            let message = view.message("Queued".into(), Vec::new(), None, cx);
+            assert!(matches!(
+                view.launch_message(message, None, cx),
+                Launched::Refused
+            ));
+            assert!(!view.busy);
+            assert!(view.status.contains("account"), "{}", view.status);
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_started_turn_carries_the_mono_and_environment_only_in_its_request(cx: &mut TestAppContext) {
+    let window = conversation(cx);
+    window
+        .update(cx, |view, _, cx| {
+            view.mono_environment
+                .insert("MONO_KEY".into(), "secret".into());
+            view.app_environment
+                .insert("APP_KEY".into(), "bridge".into());
+            let before = serde_json::to_value(&view.settings).unwrap();
+            view.input
+                .update(cx, |input, cx| input.set_text("Hello".into(), cx));
+            view.send(cx);
+            assert!(view.busy);
+            assert_eq!(
+                serde_json::to_value(&view.settings).unwrap(),
+                before,
+                "nothing a turn needs for one launch is left in the settings"
+            );
+        })
+        .unwrap();
+}
+
+/// Compaction and rewinds run outside a turn, but a Mono chat's Codex thread
+/// lives in the Mono's own home, so they need its context as much as a turn.
+#[gpui::test]
+fn every_provider_run_of_a_mono_chat_carries_its_mono_and_bridges(cx: &mut TestAppContext) {
+    let window = conversation(cx);
+    window
+        .update(cx, |view, _, cx| {
+            let mono = monocode_core::mono::Mono {
+                id: "mono".into(),
+                ..Default::default()
+            };
+            view.configure_mono(
+                mono,
+                "/tmp/monos".into(),
+                std::collections::HashMap::from([("MONO_KEY".into(), "secret".into())]),
+                cx,
+            );
+            view.app_environment
+                .insert("APP_KEY".into(), "bridge".into());
+            let request = view.bridged_request();
+            assert_eq!(
+                request
+                    .mono
+                    .as_ref()
+                    .map(|context| context.mono.id.as_str()),
+                Some("mono")
+            );
+            assert_eq!(request.environment["MONO_KEY"], "secret");
+            assert_eq!(request.environment["APP_KEY"], "bridge");
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn an_update_that_does_not_end_the_turn_still_tells_the_chrome_about_a_new_title(
+    cx: &mut TestAppContext,
+) {
+    let window = conversation(cx);
+    let view = window.root(cx).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<(bool, String)>::new()));
+    let log = seen.clone();
+    let _changes = cx.update(|cx| {
+        cx.subscribe(&view, move |view, _: &SessionChanged, cx| {
+            let view = view.read(cx);
+            log.lock()
+                .unwrap()
+                .push((view.busy, view.summary.title.to_string()));
+        })
+    });
+    window
+        .update(cx, |view, _, cx| {
+            view.busy = true;
+            let mut run = run_of(view);
+            let update = Update {
+                title: Some("Named by the host".into()),
+                ..Update::status("Streaming…")
+            };
+            view.apply_update(update, &mut run, cx);
+        })
+        .unwrap();
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        [(true, "Named by the host".to_owned())]
+    );
+}
+
+#[gpui::test]
+fn a_session_id_lands_on_the_provider_switch_armed_away_from_its_run(cx: &mut TestAppContext) {
+    let window = conversation(cx);
+    window
+        .update(cx, |view, _, cx| {
+            view.busy = true;
+            view.summary.provider = "codex".into();
+            view.settings.pending_provider_switch = Some(monocode_core::agent::ProviderSwitch {
+                from: "claude".into(),
+                ..Default::default()
+            });
+            let mut run = run_of(view);
+            run.source_provider = "claude".into();
+            let update = Update {
+                provider_id: Some("outgoing-session".into()),
+                ..Update::status("Streaming…")
+            };
+            view.apply_update(update, &mut run, cx);
+            assert_eq!(
+                view.settings
+                    .pending_provider_switch
+                    .as_ref()
+                    .and_then(|pending| pending.provider_id.as_deref()),
+                Some("outgoing-session")
+            );
+            assert_eq!(view.summary.provider_id, None);
+
+            view.settings.pending_provider_switch = None;
+            let update = Update {
+                provider_id: Some("stale".into()),
+                ..Update::status("Streaming…")
+            };
+            view.apply_update(update, &mut run, cx);
+            assert_eq!(
+                view.summary.provider_id, None,
+                "a run the conversation has moved on from reports nowhere"
+            );
+            run.source_provider = "codex".into();
+            let update = Update {
+                provider_id: Some("selected".into()),
+                ..Update::status("Streaming…")
+            };
+            view.apply_update(update, &mut run, cx);
+            assert_eq!(view.summary.provider_id.as_deref(), Some("selected"));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn the_way_a_turn_ended_decides_whether_the_queue_carries_on(cx: &mut TestAppContext) {
+    let window = conversation(cx);
+    window
+        .update(cx, |view, _, cx| {
+            for (end, status, paused) in [
+                (End::Failed, "Ready", true),
+                (End::Ready, "anything the worker says", false),
+            ] {
+                view.busy = true;
+                view.follow_ups.state.paused = false;
+                view.follow_ups.state.messages = vec![monocode_core::follow_up::Message {
+                    id: "queued".into(),
+                    text: "Later".into(),
+                    ..Default::default()
+                }];
+                let mut run = run_of(view);
+                let update = Update {
+                    end: Some(end),
+                    ..Update::status(status)
+                };
+                view.apply_update(update, &mut run, cx);
+                assert!(!view.busy);
+                assert_eq!(view.follow_ups.state.paused, paused, "{end:?}");
+            }
+        })
+        .unwrap();
 }

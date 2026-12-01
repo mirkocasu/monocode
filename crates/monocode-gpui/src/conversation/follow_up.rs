@@ -36,9 +36,8 @@ impl Conversation {
         cx: &gpui::App,
     ) -> Message {
         static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let prepared = self.completion.read(cx).prepare_prompt(&text);
         Message {
-            prepared_prompt: (prepared != text).then_some(prepared),
+            prepared_prompt: self.prepared(&text, cx),
             id: format!(
                 "composer-{}-{}-{}",
                 self.summary.id,
@@ -303,7 +302,7 @@ impl Conversation {
         if self.settings.usage_limit.is_some()
             || self.settings.worktree_removed
             || self.account_switching
-            || self.settings.mono.is_some()
+            || self.mono.is_some()
             || !self.loaded
             || self.preparing_worktree
             || (self.follow_ups.state.paused && self.follow_ups.requested.is_none())
@@ -381,10 +380,7 @@ impl Conversation {
             }
             self.follow_ups.sending = Some(message.id.clone());
             let message_id = message.id.clone();
-            self.settings.mono_message_id = Some(message.id.clone());
-            self.launch_message(message, cx);
-            self.settings.mono_message_id = None;
-            if !self.busy {
+            if self.launch_message(message, Some(message_id.clone()), cx) == Launched::Refused {
                 self.fail_follow_up(&message_id, self.status.clone(), cx);
             }
         }
@@ -393,22 +389,23 @@ impl Conversation {
     /// Starts `message` with its own one-shot mode, attachments and prompt.
     /// The user's next composer selection must not change a message already
     /// queued, and the message must not take the composer's.
-    pub(super) fn launch_message(&mut self, message: Message, cx: &mut Context<Self>) {
-        let previous = self.turn_mode();
-        let mode = message.mode.as_deref().and_then(input::Command::from_name);
-        composer_features::set_turn_mode(&mut self.settings, mode);
-        self.planning_orchestration = mode == Some(input::Command::Orchestrator);
-        self.orchestration_plan = None;
-        self.orchestration_error = None;
-        let composer_attachments = std::mem::take(&mut self.attachments.paths);
-        self.settings.attachments = message.attachments;
-        let previous_prepared = self.settings.prepared_prompt.take();
-        self.settings.prepared_prompt = message.prepared_prompt;
-        self.launch_prompt(message.text, cx);
-        self.settings.prepared_prompt = previous_prepared;
-        self.attachments.paths = composer_attachments;
-        self.settings.attachments.clear();
-        composer_features::set_turn_mode(&mut self.settings, previous);
+    pub(super) fn launch_message(
+        &mut self,
+        message: Message,
+        delivering: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Launched {
+        let launch = Launch {
+            request: TurnRequest {
+                prepared_prompt: message.prepared_prompt,
+                attachments: message.attachments,
+                mono_message_id: delivering,
+                ..Default::default()
+            },
+            mode: Some(message.mode.as_deref().and_then(input::Command::from_name)),
+            own_attachments: true,
+        };
+        self.launch_prompt(message.text, launch, cx)
     }
     fn resume_queue(&mut self, cx: &mut Context<Self>) {
         if self.stopping {
@@ -421,7 +418,11 @@ impl Conversation {
         // Resume the interrupted provider turn before releasing its outbox,
         // matching App.tsx's queueStatus = "resuming" continuation.
         self.follow_ups.resuming = true;
-        self.launch_prompt("Continue from where you left off.".into(), cx);
+        self.launch_prompt(
+            "Continue from where you left off.".into(),
+            Launch::default(),
+            cx,
+        );
         if !self.busy {
             self.follow_ups.resuming = false;
         }

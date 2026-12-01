@@ -171,11 +171,10 @@ impl Conversation {
         else {
             return;
         };
-        self.settings.remote_action = Some(plan.command());
         self.remote_plans.reader = None;
         // Launch the host command directly: the composer draft and its local
         // attachments belong to the user's next message, not this approval.
-        self.launch_prompt(plan.prompt(), cx);
+        self.launch_prompt(plan.prompt(), Launch::remote(plan.command()), cx);
     }
     pub(super) fn remote_plan_reader(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let reader = self.remote_plans.reader.as_ref()?;

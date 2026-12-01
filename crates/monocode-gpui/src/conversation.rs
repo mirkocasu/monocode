@@ -20,6 +20,8 @@ mod remote;
 pub(crate) mod remote_plans;
 mod response_menu;
 pub(crate) use response_menu::{Request as ResponseRequest, Transfer};
+#[path = "runtime/apply.rs"]
+mod apply;
 #[cfg(test)]
 mod submission_tests;
 mod title;
@@ -38,7 +40,7 @@ use crate::{
         Align, Anchor, Flyout, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, Side,
         menu_popover, popover,
     },
-    runtime::{Database, locked, run_turn},
+    runtime::{Database, End, Update, coalesce, locked, run_turn, spawn_worker},
     theme::*,
     transcript::TranscriptView,
 };
@@ -48,12 +50,13 @@ use gpui::{
     SharedString, StyleRefinement, Subscription, Window, canvas, div, prelude::*, px,
 };
 pub(crate) use mobile::{
-    Waiting as MobileWaiting, mobile_access_modes, usage_state as mobile_usage_state,
+    Usage as MobileUsage, Waiting as MobileWaiting, mobile_access_modes,
+    usage_state as mobile_usage_state,
 };
 pub(crate) use mono::QueueChanged as MonoQueueChanged;
 pub(crate) use mono::Submitted as MonoSubmitted;
 use monocode_core::{
-    agent::{AccessMode, Approval, Control, Decision, Settings},
+    agent::{AccessMode, Approval, Control, Decision, Landing, Settings, TurnRequest},
     catalog::{self, Model},
 };
 use monocode_core::{provider::Kind, store::Session};
@@ -178,6 +181,13 @@ pub(crate) struct Conversation {
     model: Option<String>,
     resolved_model: Option<String>,
     pub(crate) settings: Settings,
+    /// The mono this chat belongs to, and the credentials it calls back with.
+    pub(crate) mono: Option<monocode_core::agent::MonoContext>,
+    mono_environment: std::collections::HashMap<String, String>,
+    /// What the saved turns record; kept apart from the settings they once rode in.
+    pub(crate) receipts: monocode_core::agent::TurnReceipts,
+    /// The mono or queued message the running turn was started for.
+    delivering: Option<String>,
     pub(crate) mono_turn: u64,
     pub(crate) submission_generation: u64,
     mono_ui: mono::ChatState,
@@ -241,19 +251,48 @@ pub(crate) struct Conversation {
     /// The armed handoff's brief, while it is still being read.
     handoff_brief: Option<HandoffBrief>,
 }
+/// The status line of a conversation with nothing to report.
+const READY: &str = "Ready";
 const WAITING_FOR_APPROVAL: &str = "Waiting for approval";
 const WAITING_FOR_ANSWER: &str = "Waiting for your answer";
 
-/// The switch armed away from the provider and account a turn runs on.
-fn outgoing_switch<'a>(
-    settings: &'a mut Settings,
-    provider: &str,
-    account: &str,
-) -> Option<&'a mut monocode_core::agent::ProviderSwitch> {
-    settings
-        .pending_provider_switch
-        .as_mut()
-        .filter(|pending| pending.from == provider && pending.account.id == account)
+/// What the reducer needs to know about the turn an update came from.
+struct Run {
+    generation: u64,
+    source_provider: String,
+    source_account: String,
+    worktree_message: String,
+    model_id: Option<String>,
+}
+
+/// How a prompt is sent: the request the turn is built from, and a one-shot
+/// mode that holds for this turn only.
+#[derive(Default)]
+pub(super) struct Launch {
+    request: TurnRequest,
+    mode: Option<Option<input::Command>>,
+    /// The turn is a queued message's own: files in the composer stay there.
+    own_attachments: bool,
+}
+impl Launch {
+    fn remote(action: serde_json::Value) -> Self {
+        Self {
+            request: TurnRequest {
+                remote_action: Some(action),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Launched {
+    Started,
+    /// Held back until the conversation can take it; it will still run.
+    Deferred,
+    /// Dropped, with the reason in the status.
+    Refused,
 }
 
 /// A handoff brief read once from the rows it was armed with, by whichever
@@ -734,6 +773,10 @@ impl Conversation {
                 ..Default::default()
             },
             project_appearance: Default::default(),
+            mono: None,
+            mono_environment: Default::default(),
+            receipts: Default::default(),
+            delivering: None,
             classic_layout: false,
             catalog: Vec::new(),
             catalog_epoch: 0,
@@ -819,9 +862,19 @@ impl Conversation {
         self.refresh_catalog(cx);
         let store = self.store.clone();
         let id = self.summary.id;
-        let mono = self.settings.mono.is_some();
+        let mono = self.mono.is_some();
         let work = cx.background_executor().spawn(async move {
-            let settings = locked(&store).and_then(|s| s.agent_settings(id));
+            let record = locked(&store).and_then(|s| s.history_record(id));
+            let settings = record
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|(_, operator)| {
+                    Ok(locked(&store)?.agent_settings(id)?.map(|mut settings| {
+                        settings.operator_enabled |= operator;
+                        settings
+                    }))
+                });
+            let receipts = record.map(|(receipts, _)| receipts);
             (
                 locked(&store)
                     .and_then(|s| {
@@ -840,13 +893,14 @@ impl Conversation {
                         )
                     }),
                 settings,
+                receipts,
                 locked(&store).and_then(|s| s.context_usage(id)),
                 locked(&store).and_then(|s| s.follow_ups(id)),
                 locked(&store).and_then(|s| s.history_before(id)),
             )
         });
         cx.spawn(async move |this, cx| {
-            let (result, settings, context, follow_ups, before) = work.await;
+            let (result, settings, receipts, context, follow_ups, before) = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;
                 this.context = context.ok().flatten();
@@ -869,10 +923,10 @@ impl Conversation {
                 }
                 // The composer may have a newer revision while history loads;
                 // historical turn provenance still belongs to the loaded rows.
-                if let Ok(Some(settings)) = &settings {
+                if let Ok(receipts) = receipts {
                     this.transcript
-                        .update(cx, |view, _| view.set_turns(settings.turns.clone()));
-                    this.settings.turns = settings.turns.clone();
+                        .update(cx, |view, _| view.set_turns(receipts.clone()));
+                    this.receipts = receipts;
                 }
                 if let Ok(Some(mut settings)) = settings
                     && settings.revision >= this.settings.revision
@@ -891,12 +945,8 @@ impl Conversation {
                             .unwrap_or_default();
                     }
                     this.model = settings.model.clone();
-                    let mono = this.settings.mono.take();
-                    let environment = std::mem::take(&mut this.settings.environment);
                     this.settings = settings;
                     this.attach_account(cx);
-                    this.settings.mono = mono;
-                    this.settings.environment = environment;
                 }
                 match result {
                     Ok((history, edits)) => {
@@ -986,7 +1036,7 @@ impl Conversation {
         if self.handle_local_command(cx) {
             return;
         }
-        if self.settings.mono.is_some() {
+        if self.mono.is_some() {
             if self.attachments.reading || self.input.read(cx).is_composing() {
                 return;
             }
@@ -1063,7 +1113,7 @@ impl Conversation {
         self.planning_orchestration = mode == Some(input::Command::Orchestrator);
         self.orchestration_plan = None;
         self.orchestration_error = None;
-        self.launch_prompt(prompt, cx);
+        self.launch_prompt(prompt, Launch::default(), cx);
         if self.busy && mode.is_some() {
             self.clear_submitted_mode(cx);
         }
@@ -1083,7 +1133,7 @@ impl Conversation {
     ) -> Option<crate::send_morph::Action> {
         use crate::send_morph::Action;
         // Stop and provider switches send the message as the next turn.
-        if self.settings.mono.is_some()
+        if self.mono.is_some()
             || self.is_remote()
             || self.stopping
             || self.settings.pending_provider_switch.is_some()
@@ -1099,18 +1149,37 @@ impl Conversation {
             },
         )
     }
-    fn launch_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
+    /// Starts `prompt` as a turn, or parks it until the conversation can take
+    /// it; the launch is parked whole, so it still carries its request and
+    /// mode when it runs.
+    fn launch_prompt(
+        &mut self,
+        prompt: String,
+        launch: Launch,
+        cx: &mut Context<Self>,
+    ) -> Launched {
         if self.stopping {
-            self.enqueue_follow_up(prompt, self.turn_mode(), cx);
+            let mode = launch.mode.unwrap_or_else(|| self.turn_mode());
+            let composer = std::mem::take(&mut self.attachments.paths);
+            self.attachments.paths = launch.request.attachments;
+            self.enqueue_follow_up(prompt, mode, cx);
+            self.attachments.paths = composer;
             self.continue_with_last_follow_up();
-            return;
+            return Launched::Deferred;
         }
         if !self.history_ready() {
-            self.defer_history_action(move |this, cx| this.launch_prompt(prompt, cx), cx);
-            return;
+            self.defer_history_action(
+                move |this, cx| {
+                    this.launch_prompt(prompt, launch, cx);
+                },
+                cx,
+            );
+            return Launched::Deferred;
         }
         if self.account_switching {
-            return;
+            self.status = "Wait for the account switch to finish.".into();
+            cx.notify();
+            return Launched::Refused;
         }
         let kind = Kind::from_id(&self.summary.provider);
         if self.settings.account.id != monocode_core::accounts::DEFAULT
@@ -1118,15 +1187,66 @@ impl Conversation {
                 .is_some_and(|center| !center.read(cx).book.exists(kind, &self.settings.account.id))
         {
             self.account_unavailable(cx);
-            return;
+            return Launched::Refused;
         }
+        let Launch {
+            request,
+            mode,
+            own_attachments,
+        } = launch;
+        let previous = mode.map(|mode| {
+            let previous = self.turn_mode();
+            composer_features::set_turn_mode(&mut self.settings, mode);
+            self.planning_orchestration = mode == Some(input::Command::Orchestrator);
+            self.orchestration_plan = None;
+            self.orchestration_error = None;
+            previous
+        });
+        self.start_turn(prompt, request, own_attachments, cx);
+        if let Some(previous) = previous {
+            composer_features::set_turn_mode(&mut self.settings, previous);
+        }
+        Launched::Started
+    }
+    fn is_ready(&self) -> bool {
+        self.status == READY
+    }
+    /// The transport-only form of `text` (selected MCP servers and the like),
+    /// when it differs from what the user typed.
+    pub(super) fn prepared(&self, text: &str, cx: &gpui::App) -> Option<String> {
+        let prepared = self.completion.read(cx).prepare_prompt(text);
+        (prepared != text).then_some(prepared)
+    }
+    /// A request carrying this chat's Mono and the bridges it may call, which
+    /// every provider run for the chat starts from.
+    pub(super) fn bridged_request(&self) -> TurnRequest {
+        let mut environment = self.mono_environment.clone();
+        environment.extend(self.app_environment.clone());
+        TurnRequest {
+            mono: self.mono.clone(),
+            environment,
+            ..Default::default()
+        }
+    }
+    fn start_turn(
+        &mut self,
+        prompt: String,
+        mut request: TurnRequest,
+        own_attachments: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.settings.usage_limit = None;
         self.attach_account(cx);
+        let composer: &[std::path::PathBuf] = if own_attachments {
+            &[]
+        } else {
+            &self.attachments.paths
+        };
         let worktree_message = if prompt.trim().is_empty() {
-            self.settings
+            request
                 .attachments
                 .iter()
-                .chain(&self.attachments.paths)
+                .chain(composer)
                 .filter_map(|path| path.file_name())
                 .map(|name| name.to_string_lossy())
                 .collect::<Vec<_>>()
@@ -1145,9 +1265,13 @@ impl Conversation {
         self.transcript
             .update(cx, |v, _| v.identity(&self.summary.provider, &model_label));
         self.begin_turn(cx);
-        let generation = self.submission_generation;
-        let source_provider = self.summary.provider.clone();
-        let source_account = self.settings.account.id.clone();
+        let run = Run {
+            generation: self.submission_generation,
+            source_provider: self.summary.provider.clone(),
+            source_account: self.settings.account.id.clone(),
+            worktree_message,
+            model_id: None,
+        };
         self.status = if self.settings.pending_provider_switch.is_some() {
             "Preparing handoff…"
         } else {
@@ -1174,7 +1298,7 @@ impl Conversation {
                     .or_insert_with(|| control.current.clone());
             }
         }
-        settings.turn_model = Some(monocode_core::agent::TurnInfo {
+        request.turn_model = Some(monocode_core::agent::TurnInfo {
             provider: self.summary.provider.clone(),
             model: model_label.to_string(),
             model_id: self
@@ -1184,49 +1308,52 @@ impl Conversation {
             started_at: Some(monocode_core::time::now_ms()),
             ..Default::default()
         });
-        if !self.is_remote() && settings.prepared_prompt.is_none() {
-            let prepared = self.completion.read(cx).prepare_prompt(&prompt);
-            if prepared != prompt {
-                settings.prepared_prompt = Some(prepared);
-            }
+        if !self.is_remote() && request.prepared_prompt.is_none() {
+            request.prepared_prompt = self.prepared(&prompt, cx);
         }
         let preferences = cx.try_global::<crate::settings::Preferences>();
-        settings.disable_claude_hooks = preferences.is_some_and(|p| !p.claude_hooks);
-        settings.disabled_skill_paths = preferences
+        request.disable_claude_hooks = preferences.is_some_and(|p| !p.claude_hooks);
+        request.disabled_skill_paths = preferences
             .map(|p| p.disabled_skill_paths.clone())
             .unwrap_or_default();
         settings.model = self.model.clone();
-        settings.environment.extend(self.app_environment.clone());
-        if settings.remote_action.as_ref().is_none_or(|action| {
-            (action["type"] == "send"
-                && action["draftBlockId"].is_null()
-                && action["planBlockId"].is_null())
-                || action["type"] == "draft"
-        }) {
-            settings
+        let bridged = self.bridged_request();
+        request.mono = bridged.mono;
+        request.environment = bridged.environment;
+        if !own_attachments
+            && request.remote_action.as_ref().is_none_or(|action| {
+                (action["type"] == "send"
+                    && action["draftBlockId"].is_null()
+                    && action["planBlockId"].is_null())
+                    || action["type"] == "draft"
+            })
+        {
+            request
                 .attachments
                 .extend(std::mem::take(&mut self.attachments.paths));
         }
-        if settings
+        if request
             .remote_action
             .as_ref()
             .is_some_and(|action| action["planBlockId"].is_string())
         {
-            settings.attachments.clear();
+            request.attachments.clear();
         }
+        self.delivering = request.mono_message_id.clone();
         self.preparing_worktree = settings.new_worktree && settings.worktree_cwd.is_none();
         if self.preparing_worktree {
             settings.worktree_base = settings.worktree_base.or(self.branch.clone());
             self.status = "Creating worktree…".into();
         }
-        if settings.mono.is_none()
-            && settings
+        if request.mono.is_none()
+            && request
                 .remote_action
                 .as_ref()
                 .is_none_or(|action| action["type"] == "send")
         {
-            self.transcript
-                .update(cx, |view, cx| view.submit_prompt(&prompt, &settings, cx));
+            self.transcript.update(cx, |view, cx| {
+                view.submit_prompt(&prompt, &settings, &request, cx)
+            });
         }
         if settings.orchestrator {
             settings.plan = true;
@@ -1241,7 +1368,8 @@ impl Conversation {
         self.approvals.clear();
         self.questions.clear();
         let (tx, rx) = async_channel::bounded(8);
-        let mut turn_model_id = settings
+        let mut run = run;
+        run.model_id = request
             .turn_model
             .as_ref()
             .and_then(|turn| turn.model_id.clone())
@@ -1250,337 +1378,39 @@ impl Conversation {
             .is_remote()
             .then(|| self.remote_state.client.clone())
             .flatten();
-        cx.background_executor()
-            .spawn(async move {
-                if let Some(brief) = handoff_brief
-                    && let Some(handoff) = &mut settings.handoff
-                    && handoff.brief.is_empty()
-                {
-                    handoff.brief = brief.text().to_owned();
-                }
-                if let Some(client) = remote_client {
-                    crate::runtime::remote::run_with_client(
-                        client, summary, prompt, settings, control_rx, store, cancel, tx,
-                    );
-                } else {
-                    run_turn(summary, prompt, settings, control_rx, store, cancel, tx);
-                }
-            })
-            .detach();
+        spawn_worker(cx, move || {
+            if let Some(brief) = handoff_brief
+                && let Some(handoff) = &mut settings.handoff
+                && handoff.brief.is_empty()
+            {
+                handoff.brief = brief.text().to_owned();
+            }
+            if let Some(client) = remote_client {
+                crate::runtime::remote::run_with_client(
+                    client, summary, prompt, settings, request, control_rx, store, cancel, tx,
+                );
+            } else {
+                run_turn(
+                    summary, prompt, settings, request, control_rx, store, cancel, tx,
+                );
+            }
+        });
         cx.spawn(async move |this, cx| {
-            while let Ok(update) = rx.recv().await {
-                // Land each update on the spinners' 30Hz beat: the reply then
-                // redraws in their frames instead of adding frames of its own.
-                if !update.finished {
+            let mut run = run;
+            while let Ok(first) = rx.recv().await {
+                // Land each beat's updates together on the spinners' 30Hz beat:
+                // the reply then redraws in their frames instead of adding
+                // frames of its own.
+                if !first.finished() {
                     crate::pulse::beat(cx).await;
                 }
-                let finished = update.finished;
-                if this
-                    .update(cx, |this, cx| {
-                        if this.submission_generation != generation {
-                            return;
-                        }
-                        let stopping = this.stopping;
-                        // The final update settles accepted rows and storage.
-                        // Ignore streaming notifications after the user stops.
-                        if stopping && !finished {
-                            return;
-                        }
-                        let source_selected = this.summary.provider == source_provider
-                            && this.settings.account.id == source_account;
-                        if let Some(cwd) = update.worktree_cwd
-                            && (this.settings.worktree_cwd.as_ref() != Some(&cwd)
-                                || this.settings.new_worktree)
-                        {
-                            this.preparing_worktree = false;
-                            this.settings.worktree_cwd = Some(cwd);
-                            this.settings.new_worktree = false;
-                            this.save_settings(cx);
-                            this.generate_worktree_branch(&worktree_message, cx);
-                            this.refresh_git(cx);
-                        }
-                        // The host renamed the conversation; it is not sent back.
-                        if let Some(title) = update.title
-                            && this.summary.title != title
-                        {
-                            this.summary.title = title;
-                            cx.emit(SessionChanged);
-                        }
-                        if let Some(commands) = update.commands.filter(|_| source_selected) {
-                            this.completion.update(cx, |completion, cx| {
-                                completion.set_native_commands(commands, cx)
-                            });
-                        }
-                        let needed_approval = this.needs_approval();
-                        let incoming_notification_input = !stopping
-                            && (!update.approvals.is_empty() || !update.questions.is_empty());
-                        let mono_queue_changed = this.settings.mono.is_some()
-                            && (update.turn_ready
-                                || update.delivered.is_some()
-                                || !update.follow_up_delivered.is_empty()
-                                || !update.follow_up_errors.is_empty());
-                        this.transcript.update(cx, |v, cx| {
-                            v.patch(update.start, update.rows, cx);
-                            if stopping {
-                                v.stop_streaming(cx);
-                            }
-                        });
-                        if let Some(id) = update.provider_turn_id {
-                            this.transcript
-                                .update(cx, |view, _| view.record_provider_turn(id));
-                        }
-                        if let Some(id) = update.provider_id {
-                            if let Some(pending) = outgoing_switch(
-                                &mut this.settings,
-                                &source_provider,
-                                &source_account,
-                            ) {
-                                pending.provider_id = Some(id);
-                            } else if source_selected {
-                                this.summary.provider_id = Some(id);
-                            }
-                        }
-                        if let Some(handoff) = update.handoff {
-                            this.settings.pending_provider_switch = None;
-                            this.settings.handoff = handoff;
-                            this.save_settings(cx);
-                        }
-                        if let Some(model) = update.config_model {
-                            if let Some(pending) = outgoing_switch(
-                                &mut this.settings,
-                                &source_provider,
-                                &source_account,
-                            ) {
-                                pending.model = Some(model);
-                            } else if source_selected {
-                                this.model = Some(model.clone());
-                                this.settings.model = Some(model);
-                            }
-                        }
-                        if let Some(settings) = update.config_settings {
-                            if let Some(pending) = outgoing_switch(
-                                &mut this.settings,
-                                &source_provider,
-                                &source_account,
-                            ) {
-                                pending.model_settings.extend(settings);
-                            } else if source_selected {
-                                this.settings.model_settings.extend(settings);
-                            }
-                            this.save_settings(cx);
-                        }
-                        if let Some(model) = update.model {
-                            turn_model_id = Some(model.clone());
-                            let name: SharedString = this
-                                .catalog
-                                .iter()
-                                .find(|entry| source_selected && entry.id == model)
-                                .map(|entry| {
-                                    let name = model_display_name(
-                                        Kind::from_id(&source_provider),
-                                        &entry.id,
-                                        &entry.name,
-                                    );
-                                    name.strip_prefix("Claude ")
-                                        .unwrap_or(&name)
-                                        .to_owned()
-                                        .into()
-                                })
-                                .unwrap_or_else(|| {
-                                    model_name(Kind::from_id(&source_provider), Some(&model))
-                                });
-                            if source_selected {
-                                this.resolved_model = Some(model);
-                            }
-                            this.transcript
-                                .update(cx, |v, _| v.identity(&source_provider, &name));
-                        }
-                        if let Some(context) = update.context.filter(|_| source_selected) {
-                            this.context = Some(context);
-                        }
-                        if let Some(metrics) = update.metrics {
-                            this.transcript.update(cx, |v, _| v.metrics(metrics));
-                        }
-                        if update.turn_ready && !stopping {
-                            this.follow_ups.ready = true;
-                        }
-                        for id in update.follow_up_delivered {
-                            if this.settings.mono.is_some() {
-                                this.mono_message_delivered(id, cx);
-                            } else {
-                                this.follow_up_delivered(&id, cx);
-                            }
-                        }
-                        for (id, error) in update.follow_up_errors {
-                            if this.settings.mono.is_some() {
-                                this.mono_message_failed(id, error);
-                            } else {
-                                this.fail_follow_up(&id, error, cx);
-                            }
-                        }
-                        if let Some(id) = update.delivered {
-                            if this.settings.mono.is_some() {
-                                this.mono_message_delivered(id, cx);
-                            } else {
-                                this.follow_up_delivered(&id, cx);
-                            }
-                        }
-                        if !stopping || finished {
-                            this.status = update.status;
-                        }
-                        if let Some(tasks) = update.background.filter(|_| !stopping) {
-                            this.set_background(tasks, cx);
-                        }
-                        if !stopping {
-                            this.approvals.extend(update.approvals);
-                        }
-                        for id in update.approvals_resolved {
-                            this.approvals.retain(|approval| approval.id != id);
-                        }
-                        for id in update.questions_resolved {
-                            this.dismiss_questions(|card, cx| card.read(cx).id() == id, cx);
-                        }
-                        for request in update.questions.into_iter().filter(|_| !stopping) {
-                            let card =
-                                cx.new(|cx| crate::questions::QuestionCard::new(request, cx));
-                            let events = cx.subscribe(
-                                &card,
-                                |this, _, reply: &crate::questions::Answered, cx| {
-                                    if this
-                                        .questions
-                                        .front()
-                                        .is_none_or(|(card, _)| card.read(cx).id() != reply.id)
-                                    {
-                                        return;
-                                    }
-                                    let before = this.needs_approval();
-                                    let decision = reply
-                                        .answers
-                                        .clone()
-                                        .map_or(Decision::Deny, Decision::Answer);
-                                    if this.controls.as_ref().is_none_or(|controls| {
-                                        controls
-                                            .send(Control {
-                                                id: reply.id.clone(),
-                                                decision,
-                                            })
-                                            .is_err()
-                                    }) {
-                                        this.status =
-                                            "The provider is no longer waiting for this answer"
-                                                .into();
-                                        cx.notify();
-                                        return;
-                                    }
-                                    if let Some((card, _)) = this.questions.pop_front() {
-                                        this.question_overlay.release(card, cx);
-                                    }
-                                    this.status = this.turn_status().into();
-                                    if before != this.needs_approval() {
-                                        cx.emit(SessionChanged);
-                                    }
-                                    cx.notify();
-                                },
-                            );
-                            let keep_open = cx.subscribe(
-                                &card,
-                                |this, _, request: &crate::questions::KeptOpen, cx| {
-                                    if let Some(controls) = &this.controls {
-                                        let _ = controls.send(Control {
-                                            id: request.id.clone(),
-                                            decision: Decision::KeepOpen,
-                                        });
-                                    }
-                                    cx.emit(SessionChanged);
-                                    cx.notify();
-                                },
-                            );
-                            this.questions.push_back((card, vec![events, keep_open]));
-                            this.status = WAITING_FOR_ANSWER.into();
-                        }
-                        if !finished && let Some(waiting) = this.waiting_status() {
-                            this.status = waiting.into();
-                        }
-                        if finished {
-                            if this.is_remote() {
-                                this.settings.remote_action = None;
-                                this.remote_state.refreshing = false;
-                            }
-                            this.summary.updated_at = monocode_core::time::now_ms();
-                            this.busy = false;
-                            this.stopping = false;
-                            this.clear_background();
-                            if this.is_remote() {
-                                this.refresh_remote_snapshot(cx);
-                            }
-                            this.preparing_worktree = false;
-                            if !stopping && let Some(limit) = update.usage_limit {
-                                this.settings.usage_limit = Some(limit);
-                            }
-                            if !this.is_remote() {
-                                this.detect_usage_limit(cx);
-                            }
-                            this.review
-                                .update(cx, |review, cx| review.set_busy(false, cx));
-                            this.follow_ups.ready = false;
-                            if this.follow_ups.resuming {
-                                this.follow_ups.resuming = false;
-                                if !stopping && this.status == "Ready" {
-                                    this.follow_ups.state.paused = false;
-                                    for message in &mut this.follow_ups.state.messages {
-                                        message.error = None;
-                                    }
-                                    this.save_follow_ups(cx);
-                                }
-                            }
-                            if let Some(id) = this.follow_ups.sending.clone() {
-                                this.fail_follow_up(
-                                    &id,
-                                    "The turn ended before this message was accepted".into(),
-                                    cx,
-                                );
-                            }
-                            if this.status != "Ready" && !this.follow_ups.state.messages.is_empty()
-                            {
-                                this.follow_ups.state.paused = true;
-                                this.save_follow_ups(cx);
-                            }
-                            this.approvals.clear();
-                            this.dismiss_questions(|_, _| true, cx);
-                            this.controls = None;
-                            this.transcript.update(cx, |v, cx| v.streaming(false, cx));
-                            let model_id = turn_model_id.clone();
-                            this.transcript.update(cx, |view, _| {
-                                if let Some(turn) = view.active_turn()
-                                    && let Some(info) = view.turns.get_mut(&turn)
-                                {
-                                    info.model_id = model_id;
-                                }
-                            });
-                            if stopping {
-                                this.planning_orchestration = false;
-                                this.orchestration_progress = None;
-                            } else {
-                                this.finish_orchestration_plan(cx);
-                            }
-                            this.settings.turns = this.transcript.read(cx).window_turns();
-                            this.save_settings(cx);
-                            this.refresh_git(cx);
-                            this.run_history_actions(cx);
-                            this.mono_flush_external(cx);
-                            cx.emit(SessionChanged);
-                        } else if incoming_notification_input
-                            || mono_queue_changed
-                            || needed_approval != this.needs_approval()
-                        {
-                            cx.emit(SessionChanged);
-                        }
-                        this.pump_follow_ups(cx);
-                        cx.notify();
-                    })
-                    .is_err()
-                {
-                    break;
+                for update in coalesce(first, &rx) {
+                    if this
+                        .update(cx, |this, cx| this.apply_update(update, &mut run, cx))
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
             }
         })
@@ -1629,23 +1459,12 @@ impl Conversation {
         }
         if self.needs_history_restore() || self.stopping {
             self.defer_history_action(
-                move |this, cx| {
-                    // Mono callers may configure their live context immediately
-                    // after installing a transfer. Keep that context at replay.
-                    let mono = this.settings.mono.take();
-                    let environment = std::mem::take(&mut this.settings.environment);
-                    let mut settings = settings;
-                    if settings.mono.is_none() {
-                        settings.mono = mono;
+                move |this, cx| match prompt {
+                    Some(prompt) if this.preserve_new_composer(cx) => {
+                        this.install_transfer(settings, None, cx);
+                        this.enqueue_restored_prompt(prompt, cx);
                     }
-                    settings.environment.extend(environment);
-                    match prompt {
-                        Some(prompt) if this.preserve_new_composer(cx) => {
-                            this.install_transfer(settings, None, cx);
-                            this.enqueue_restored_prompt(prompt, cx);
-                        }
-                        prompt => this.install_transfer(settings, prompt, cx),
-                    }
+                    prompt => this.install_transfer(settings, prompt, cx),
                 },
                 cx,
             );
@@ -1802,7 +1621,7 @@ impl Conversation {
     /// The review card follows the checkout and rereads its recorded turn.
     pub(crate) fn sync_review(&mut self, cx: &mut Context<Self>) {
         self.sync_tool_paths(cx);
-        if self.settings.mono.is_some() || self.is_remote() {
+        if self.mono.is_some() || self.is_remote() {
             return;
         }
         self.collect_session_edits(cx);
@@ -2719,7 +2538,7 @@ impl Conversation {
     /// The model trigger: the composer's model menu.
     #[cfg(test)]
     pub(crate) fn toggle_model_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.mono.is_some() {
+        if self.mono.is_some() {
             self.toggle_mono_models(window, cx);
             return;
         }
@@ -2828,7 +2647,7 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) -> Option<Entity<crate::composer_runner::Runner>> {
         // A Mono already signs its turns with its own mascot.
-        if self.settings.mono.is_some()
+        if self.mono.is_some()
             || cx
                 .try_global::<crate::settings::Preferences>()
                 .is_some_and(|p| !p.composer_mascot)
@@ -3137,7 +2956,7 @@ impl Conversation {
                         )
                     })
                     .when(
-                        self.status != "Ready"
+                        !self.is_ready()
                             && !self.busy
                             && !self.loading
                             && self.settings.usage_limit.is_none(),
@@ -3389,7 +3208,7 @@ fn perf_prompt(cx: &mut Context<Conversation>) {
                     .update(cx, |completion, cx| completion.set_provider(claude, cx));
                 this.catalog.clear();
             }
-            this.launch_prompt(prompt, cx);
+            this.launch_prompt(prompt, Launch::default(), cx);
         })
         .ok();
     })
@@ -3742,7 +3561,7 @@ impl Render for Conversation {
                 },
             ));
         }
-        if self.settings.mono.is_some() {
+        if self.mono.is_some() {
             self.retire_empty_canvases(true, true, window, cx);
             return self.render_mono(window, cx);
         }

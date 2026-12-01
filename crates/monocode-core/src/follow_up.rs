@@ -146,16 +146,6 @@ mod tests {
         assert!(message.prepared_prompt.is_none());
     }
     #[test]
-    fn prepared_context_never_serializes_into_agent_settings() {
-        let settings = crate::agent::Settings {
-            prepared_prompt: Some("MCP context: transport only".into()),
-            ..Default::default()
-        };
-        assert!(!serde_json::to_string(&settings)
-            .unwrap()
-            .contains("transport only"));
-    }
-    #[test]
     fn recovery_preserves_attachments_and_edits_but_never_replays_delivered_messages() {
         let store = Store::open(std::path::Path::new(":memory:")).unwrap();
         let session = store.create("codex", "/tmp").unwrap();

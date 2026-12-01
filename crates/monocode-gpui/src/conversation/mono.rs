@@ -140,13 +140,13 @@ impl Conversation {
         let name = mono.label();
         self.transcript
             .update(cx, |t, _| t.mono_mode(&mono.mascot, mono.color, &name));
-        self.settings.environment = environment;
+        self.mono_environment = environment;
         self.mono_ui.pending = mono.outbox.clone();
         self.mono_ui
             .delivered
             .retain(|id| mono.outbox.iter().any(|m| &m.id == id));
         self.sync_mono_pending(cx);
-        self.settings.mono = Some(monocode_core::agent::MonoContext {
+        self.mono = Some(monocode_core::agent::MonoContext {
             mono,
             root,
             executable: std::env::current_exe().unwrap_or_default(),
@@ -180,7 +180,7 @@ impl Conversation {
         // Taken for a new send, it would steer into itself, or after a
         // provider switch, which stays armed until the turn takes it up, stop
         // the turn it just started before the new provider says a word.
-        if self.busy && self.settings.mono_message_id.as_deref() == Some(message.id.as_str()) {
+        if self.busy && self.delivering.as_deref() == Some(message.id.as_str()) {
             return false;
         }
         if !self.history_ready() {
@@ -208,12 +208,11 @@ impl Conversation {
             {
                 return false;
             }
-            let prepared = self.completion.read(cx).prepare_prompt(&message.text);
             let steer = monocode_core::follow_up::Message {
                 id: message.id.clone(),
                 text: message.text.clone(),
                 sent_at: message.sent_at,
-                prepared_prompt: (prepared != message.text).then_some(prepared),
+                prepared_prompt: self.prepared(&message.text, cx),
                 attachments: message.attachments.iter().map(PathBuf::from).collect(),
                 steer: true,
                 ..Default::default()
@@ -232,11 +231,17 @@ impl Conversation {
             return false;
         }
         self.mono_ui.sending = None;
-        self.settings.mono_message_id = Some(message.id.clone());
-        self.settings.mono_sent_at = message.sent_at;
-        self.settings.internal_message = message.internal;
-        self.settings.attachments = message.attachments.iter().map(PathBuf::from).collect();
-        self.launch_prompt(message.text.clone(), cx);
+        let launch = Launch {
+            request: TurnRequest {
+                mono_message_id: Some(message.id.clone()),
+                mono_sent_at: message.sent_at,
+                internal_message: message.internal,
+                attachments: message.attachments.iter().map(PathBuf::from).collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        self.launch_prompt(message.text.clone(), launch, cx);
         true
     }
     pub(crate) fn mono_rows<'a>(&self, cx: &'a App) -> &'a [monocode_core::transcript::Row] {
@@ -545,7 +550,7 @@ impl Conversation {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mono = self.settings.mono.as_ref().unwrap().mono.clone();
+        let mono = self.mono.as_ref().unwrap().mono.clone();
         let status = self.mono_status();
         let name = mono.label();
         // MonoHeader's greeting: it shows only before the first message.

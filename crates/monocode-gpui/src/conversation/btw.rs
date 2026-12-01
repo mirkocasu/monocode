@@ -72,6 +72,7 @@ pub(super) struct Target {
     model: Option<String>,
     cwd: String,
     settings: Settings,
+    environment: std::collections::HashMap<String, String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Thread {
@@ -247,7 +248,7 @@ impl Btw {
                             if thread.cwd.is_empty() {
                                 thread.cwd = this.target.cwd.clone();
                             }
-                            thread.environment = this.target.settings.environment.clone();
+                            thread.environment = this.target.environment.clone();
                             if thread.status == "running" {
                                 thread.status = "stopped".into();
                             }
@@ -541,7 +542,7 @@ impl Btw {
             account: self.target.settings.account.clone(),
             effort: self.target.settings.effort.clone(),
             model_settings: self.target.settings.model_settings.clone(),
-            environment: self.target.settings.environment.clone(),
+            environment: self.target.environment.clone(),
             rows: Vec::new(),
             draft: String::new(),
             status: "draft".into(),
@@ -688,12 +689,15 @@ impl Btw {
         let cwd = thread.cwd.clone();
         let mut settings = Settings {
             account: thread.account.clone(),
-            environment: thread.environment.clone(),
             effort: thread.effort.clone(),
             model_settings: thread.model_settings.clone(),
+            access: AccessMode::ReadOnly,
+            ..Default::default()
+        };
+        let turn = TurnRequest {
+            environment: thread.environment.clone(),
             text_only: true,
             disable_claude_hooks: true,
-            access: AccessMode::ReadOnly,
             ..Default::default()
         };
         thread.status = "running".into();
@@ -717,7 +721,7 @@ impl Btw {
                     settings.account.root = store.data_dir().map(std::path::Path::to_path_buf);
                 }
                 let binary = provider::resolve(provider).ok_or_else(|| provider.unavailable_hint())?;
-                provider::run(Request { kind:provider, binary, cwd:cwd.into(), prompt, provider_id:None, model, settings, owner:None }, cancel.clone(), |events| {
+                provider::run(Request { kind:provider, binary, cwd:cwd.into(), prompt, provider_id:None, model, settings, turn, owner:None }, cancel.clone(), |events| {
                     for event in events {
                         match event {
                             Event::Text(text) => tx.send_blocking(Stream::Text(text)).map_err(|_| "Side question closed".to_owned())?,
@@ -819,10 +823,12 @@ impl Btw {
             Ok(()) => thread.status = "completed".into(),
             // Cutting a long answer stops the provider; the note already says
             // so, and the user did not stop it.
-            Err(error) if error == "Stopped" && progress.truncated => {
+            Err(error) if monocode_core::provider::is_stopped(&error) && progress.truncated => {
                 thread.status = "completed".into()
             }
-            Err(error) if error == "Stopped" => thread.status = "stopped".into(),
+            Err(error) if monocode_core::provider::is_stopped(&error) => {
+                thread.status = "stopped".into()
+            }
             Err(error) => {
                 thread.status = "error".into();
                 thread.error = Some(error);
@@ -1844,7 +1850,7 @@ impl Conversation {
         #[cfg(test)]
         tests::TARGETS.with(|count| count.set(count.get() + 1));
         if !self.history_ready()
-            || self.settings.mono.is_some()
+            || self.mono.is_some()
             || self.settings.worktree_removed
             || self.editing_last_turn.pending()
         {
@@ -1852,8 +1858,7 @@ impl Conversation {
         }
         let rows = self.transcript.read(cx).source_rows();
         let (turn, info) = self
-            .settings
-            .turns
+            .receipts
             .iter()
             .filter(|(_, info)| {
                 info.completed_at.is_some()
@@ -1876,7 +1881,7 @@ impl Conversation {
             return None;
         }
         let mut settings = self.settings.clone();
-        settings.environment.extend(self.app_environment.clone());
+        let environment = self.bridged_request().environment;
         if provider != Kind::from_id(&self.summary.provider) {
             settings.account = crate::accounts::get(cx)
                 .map(|center| center.read(cx).selected(provider, self.execution_cwd()))
@@ -1889,6 +1894,7 @@ impl Conversation {
             model: info.model_id.clone().or_else(|| self.model.clone()),
             cwd: self.execution_cwd().into(),
             settings,
+            environment,
         })
     }
     pub(super) fn open_btw(&mut self, text: String, draft: bool, cx: &mut Context<Self>) -> bool {
@@ -1978,6 +1984,7 @@ mod tests {
             model: None,
             cwd: "/repo".into(),
             settings: Settings::default(),
+            environment: Default::default(),
         }
     }
     fn sheet(session: i64, store: &Database, cx: &mut TestAppContext) -> Entity<Btw> {

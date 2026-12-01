@@ -63,8 +63,11 @@ for line in sys.stdin:
             TurnInput {
                 summary,
                 prompt: "Carry on".into(),
-                settings: Settings {
+                launch: TurnRequest {
                     text_only: true,
+                    ..Default::default()
+                },
+                settings: Settings {
                     pending_provider_switch: Some(monocode_core::agent::ProviderSwitch {
                         from: "claude".into(),
                         model_label: "Opus 5.5".into(),
@@ -96,7 +99,7 @@ for line in sys.stdin:
             );
             running_seen = true;
         }
-        if update.finished {
+        if update.finished() {
             break update.status;
         }
     };

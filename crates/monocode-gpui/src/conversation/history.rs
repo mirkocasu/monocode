@@ -28,14 +28,13 @@ impl Conversation {
     }
 
     pub(super) fn preserve_new_composer(&self, cx: &gpui::App) -> bool {
-        self.settings.mono.is_none()
+        self.mono.is_none()
             && (!self.input.read(cx).text().is_empty() || !self.attachments.is_empty())
     }
     pub(super) fn enqueue_restored_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
         // The accepted prompt predates this composer draft. Queue it without
         // taking any files the user attached while history was restoring.
         let attachments = std::mem::take(&mut self.attachments.paths);
-        self.attachments.paths = std::mem::take(&mut self.settings.attachments);
         self.enqueue_follow_up(prompt, self.turn_mode(), cx);
         self.attachments.paths = attachments;
     }
@@ -88,13 +87,13 @@ impl Conversation {
         self.loading = true;
         let id = self.summary.id;
         let store = self.store.clone();
-        let mono = self.settings.mono.is_some();
+        let mono = self.mono.is_some();
         let work = cx.background_executor().spawn(async move {
             let (history, turns, before) = {
                 let store = locked(&store)?;
                 (
                     store.load(id)?,
-                    store.agent_settings(id)?.unwrap_or_default().turns,
+                    store.turn_receipts(id)?,
                     store.history_before(id)?,
                 )
             };
@@ -110,7 +109,7 @@ impl Conversation {
                 this.loading = false;
                 match result {
                     Ok((history, turns, before)) => {
-                        this.settings.turns = turns.clone();
+                        this.receipts = turns.clone();
                         let pager = this.history_pager();
                         this.transcript.update(cx, |view, cx| {
                             view.set_turns(turns);
@@ -212,7 +211,7 @@ mod tests {
             // Keep the test's restore under its own control; no provider runs.
             chat.loading = true;
             chat.settings.revision = 17;
-            chat.settings.mono_message_id = Some("delivery-receipt".into());
+            chat.delivering = Some("delivery-receipt".into());
             chat.model = Some("original-model".into());
             chat.input
                 .update(cx, |input, cx| input.set_text("Unsent draft".into(), cx));
@@ -225,10 +224,7 @@ mod tests {
             assert!(!chat.busy);
             assert_eq!(chat.settings.revision, 17);
             assert_eq!(chat.model.as_deref(), Some("original-model"));
-            assert_eq!(
-                chat.settings.mono_message_id.as_deref(),
-                Some("delivery-receipt")
-            );
+            assert_eq!(chat.delivering.as_deref(), Some("delivery-receipt"));
             assert_eq!(chat.input.read(cx).text(), "Unsent draft");
             assert_eq!(chat.history_actions.len(), 1);
             assert!(!chat.ready_for_external(cx));
@@ -273,10 +269,7 @@ mod tests {
             chat.run_history_actions(cx);
             assert_eq!(chat.settings.revision, 19);
             assert!(chat.history_actions.is_empty());
-            assert_eq!(
-                chat.settings.mono_message_id.as_deref(),
-                Some("delivery-receipt")
-            );
+            assert_eq!(chat.delivering.as_deref(), Some("delivery-receipt"));
             chat.follow_ups.state.paused = true;
             chat.attachments
                 .paths
@@ -297,9 +290,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn restored_external_prompt_keeps_its_files_separate_from_new_composer_files(
-        cx: &mut TestAppContext,
-    ) {
+    fn restored_external_prompt_leaves_new_composer_files_in_the_composer(cx: &mut TestAppContext) {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let session = store.create("codex", "/project").unwrap();
         let chat = cx.new(|cx| Conversation::new(session, Arc::new(Mutex::new(store)), cx));
@@ -309,22 +300,15 @@ mod tests {
             chat.input
                 .update(cx, |input, cx| input.set_text("New draft".into(), cx));
             chat.attachments.paths.push("/tmp/new-draft.png".into());
-            chat.settings
-                .attachments
-                .push("/tmp/accepted-prompt.png".into());
             chat.enqueue_restored_prompt("Accepted prompt".into(), cx);
             assert_eq!(chat.input.read(cx).text(), "New draft");
             assert_eq!(
                 chat.attachments.paths,
                 vec![std::path::PathBuf::from("/tmp/new-draft.png")]
             );
-            assert!(chat.settings.attachments.is_empty());
             let queued = &chat.follow_ups.state.messages[0];
             assert_eq!(queued.text, "Accepted prompt");
-            assert_eq!(
-                queued.attachments,
-                vec![std::path::PathBuf::from("/tmp/accepted-prompt.png")]
-            );
+            assert!(queued.attachments.is_empty());
             assert!(!chat.busy);
         });
     }

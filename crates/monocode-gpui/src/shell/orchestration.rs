@@ -80,9 +80,6 @@ impl Shell {
         settings.operator = false;
         settings.operator_enabled = false;
         settings.handoff = None;
-        settings.turns.clear();
-        settings.environment.clear();
-        settings.attachments.clear();
         let provider = conversation.summary.provider.clone();
         let tasks = plan
             .tasks

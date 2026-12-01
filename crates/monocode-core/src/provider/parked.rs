@@ -166,13 +166,54 @@ impl Drop for Wire {
         }
     }
 }
+/// Everything that decides how a provider process is launched. Both structs
+/// are taken apart without `..`, so a field added to either has to be placed
+/// here, or marked as not affecting the launch, before this compiles.
 pub(super) fn key(request: &Request) -> String {
-    let mut settings = request.settings.clone();
-    settings.turns.clear();
-    settings.attachments.clear();
-    settings.revision = 0;
-    settings.handoff = None;
-    settings.pending_provider_switch = None;
+    let Settings {
+        account,
+        usage_limit: _,
+        revision: _,
+        model: _,
+        effort,
+        access,
+        fast,
+        service_tier,
+        thinking,
+        model_settings,
+        plan,
+        operator,
+        operator_enabled,
+        orchestrator,
+        new_worktree: _,
+        worktree_base: _,
+        worktree_cwd: _,
+        worktree_removed: _,
+        handoff: _,
+        pending_provider_switch: _,
+    } = &request.settings;
+    let TurnRequest {
+        remote_action: _,
+        text_only,
+        prepared_prompt: _,
+        turn_model: _,
+        disable_claude_hooks,
+        disabled_skill_paths: _,
+        environment,
+        mono,
+        mono_message_id: _,
+        mono_sent_at: _,
+        internal_message: _,
+        attachments: _,
+    } = &request.turn;
+    // Claude takes the Mono's instructions as a launch argument, so a warm
+    // process keeps the old ones after the Mono is edited.
+    let instructions = mono
+        .as_ref()
+        .filter(|_| request.kind == Kind::Claude)
+        .map(|mono| {
+            crate::util::ids::content_hash(&crate::mono::instructions(&mono.mono, &mono.executable))
+        });
     json!([
         request.owner,
         request.kind.id(),
@@ -180,14 +221,24 @@ pub(super) fn key(request: &Request) -> String {
         request.cwd,
         request.provider_id,
         request.model,
-        settings,
-        request.settings.environment,
-        request
-            .settings
-            .mono
-            .as_ref()
-            .map(|mono| (&mono.root, &mono.mono.id)),
-        request.settings.disable_claude_hooks,
+        [
+            account,
+            effort,
+            access,
+            fast,
+            service_tier,
+            thinking,
+            model_settings,
+            plan,
+            operator,
+            operator_enabled,
+            orchestrator
+        ],
+        environment,
+        mono.as_ref().map(|mono| (&mono.root, &mono.mono.id)),
+        instructions,
+        text_only,
+        disable_claude_hooks,
         crate::accounts::claude_entrypoint()
     ])
     .to_string()
@@ -398,8 +449,7 @@ fn parked(wire: Wire, mut protocol: Protocol) -> Option<Entry> {
     protocol.active_compaction = None;
     protocol.claude.tools.clear();
     protocol.request.prompt.clear();
-    protocol.request.settings.attachments.clear();
-    protocol.request.settings.turns.clear();
+    protocol.request.turn.attachments.clear();
     process::attribute(wire.child.id(), None);
     Some(Entry {
         binding: Binding::request(&protocol.request),
@@ -601,10 +651,11 @@ mod tests {
             prompt: "hello".into(),
             provider_id: Some("saved-thread".into()),
             model: None,
-            settings: Settings::default(),
+            settings: Default::default(),
+            turn: Default::default(),
         };
         let regular = key(&request);
-        request.settings.mono = Some(crate::agent::MonoContext {
+        request.turn.mono = Some(crate::agent::MonoContext {
             mono: crate::mono::Mono {
                 id: "first-mono".into(),
                 ..Default::default()
@@ -614,11 +665,64 @@ mod tests {
         });
         let first = key(&request);
         assert_ne!(regular, first);
-        request.settings.mono.as_mut().unwrap().mono.id = "other-mono".into();
+        request.turn.mono.as_mut().unwrap().mono.id = "other-mono".into();
         assert_ne!(first, key(&request));
-        request.settings.mono.as_mut().unwrap().mono.id = "first-mono".into();
-        request.settings.mono.as_mut().unwrap().root = PathBuf::from("/isolated/monos");
+        request.turn.mono.as_mut().unwrap().mono.id = "first-mono".into();
+        request.turn.mono.as_mut().unwrap().root = PathBuf::from("/isolated/monos");
         assert_ne!(first, key(&request));
+    }
+
+    fn keyed(kind: Kind) -> Request {
+        Request {
+            owner: None,
+            kind,
+            binary: PathBuf::from("provider"),
+            cwd: PathBuf::from("/project"),
+            prompt: "hello".into(),
+            provider_id: Some("saved-thread".into()),
+            model: None,
+            settings: Default::default(),
+            turn: Default::default(),
+        }
+    }
+
+    #[test]
+    fn what_changes_with_every_turn_never_cools_a_parked_process() {
+        let mut request = keyed(Kind::Codex);
+        let warm = key(&request);
+        request.settings.usage_limit = Some(Default::default());
+        request.settings.revision = 9;
+        request.settings.model = Some("next-model".into());
+        request.settings.worktree_cwd = Some("/elsewhere".into());
+        request.turn.prepared_prompt = Some("with context".into());
+        request.turn.turn_model = Some(Default::default());
+        request.turn.mono_message_id = Some("message".into());
+        request.turn.mono_sent_at = Some(1);
+        request.turn.internal_message = true;
+        request.turn.attachments = vec![PathBuf::from("/tmp/file.png")];
+        request.turn.remote_action = Some(json!({"type": "send"}));
+        request.turn.disabled_skill_paths = vec!["/skills/one".into()];
+        assert_eq!(warm, key(&request));
+    }
+
+    #[test]
+    fn a_claude_process_is_not_reused_after_its_mono_instructions_change() {
+        let mono = |projects: &[&str]| crate::agent::MonoContext {
+            mono: crate::mono::Mono {
+                id: "mono".into(),
+                projects: projects.iter().map(ToString::to_string).collect(),
+                ..Default::default()
+            },
+            root: PathBuf::from("/desktop/monos"),
+            executable: PathBuf::from("monocode"),
+        };
+        for (kind, reused) in [(Kind::Claude, false), (Kind::Codex, true)] {
+            let mut request = keyed(kind);
+            request.turn.mono = Some(mono(&["/one"]));
+            let before = key(&request);
+            request.turn.mono = Some(mono(&["/one", "/two"]));
+            assert_eq!(before == key(&request), reused, "{kind:?}");
+        }
     }
 
     /// The idle limit and the pool are process-wide, so a test that parks
@@ -679,7 +783,8 @@ mod tests {
             prompt: String::new(),
             provider_id: Some("thread".into()),
             model: None,
-            settings: Settings::default(),
+            settings: Default::default(),
+            turn: Default::default(),
         };
         let mut command = Command::new(&request.binary);
         command
@@ -754,7 +859,8 @@ for line in sys.stdin:
             prompt: "first".into(),
             provider_id: None,
             model: None,
-            settings: Settings::default(),
+            settings: Default::default(),
+            turn: Default::default(),
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
@@ -820,7 +926,8 @@ for line in sys.stdin:
             prompt: "hello".into(),
             provider_id: None,
             model: None,
-            settings: Settings::default(),
+            settings: Default::default(),
+            turn: Default::default(),
         };
         run(
             request.clone(),

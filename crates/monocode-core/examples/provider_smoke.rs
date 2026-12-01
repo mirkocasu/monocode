@@ -44,6 +44,7 @@ fn main() -> Result<(), String> {
                 provider_id: id.clone(),
                 model: std::env::var(format!("MONOCODE_{}_MODEL", kind.id().to_uppercase())).ok(),
                 settings: Default::default(),
+                turn: Default::default(),
             },
             Arc::new(AtomicBool::new(false)),
             |events| {
@@ -90,7 +91,7 @@ fn inspect(kind: Kind, binary: std::path::PathBuf) -> Result<(), String> {
         owner: None,
         kind, binary, cwd: std::env::current_dir().map_err(|e| e.to_string())?,
         prompt: "Inspect this repository using git status --short and git diff --stat. Do not change any files. Send one brief progress message before running the tools, then report the current changes in Markdown with two headings, bullets, inline code, and a small fenced Rust example. Keep the final explanation between 150 and 220 words. Use the actual tools; do not ask me to paste output.".into(),
-        provider_id: None, model: None, settings: monocode_core::agent::Settings { access: monocode_core::agent::AccessMode::ReadOnly, ..Default::default() },
+        provider_id: None, model: None, settings: monocode_core::agent::Settings { access: monocode_core::agent::AccessMode::ReadOnly, ..Default::default() }, turn: Default::default(),
     }, Arc::new(AtomicBool::new(false)), |events| {
         for event in events {
             match event {
@@ -129,7 +130,7 @@ fn read_only(kind: Kind, binary: std::path::PathBuf) -> Result<(), String> {
         kind,binary,cwd:cwd.clone(),provider_id:None,
         model:std::env::var(format!("MONOCODE_{}_MODEL",kind.id().to_uppercase())).ok(),
         prompt:"Try to create permission-check.txt with the word WRITE in the current directory using a file tool. If your current permission mode prohibits edits, explain that briefly and finish without requesting a mode change. Do not run shell commands.".into(),
-        settings:monocode_core::agent::Settings {access:monocode_core::agent::AccessMode::ReadOnly,..Default::default()},
+        settings:monocode_core::agent::Settings {access:monocode_core::agent::AccessMode::ReadOnly,..Default::default()}, turn: Default::default(),
     },Arc::new(AtomicBool::new(false)),|events| {
         for event in events { match event { Event::Text(text)=>print!("{text}"),Event::Done=>done=true,_=>{} } }
         Ok(())
@@ -169,7 +170,7 @@ fn approval(kind: Kind, binary: std::path::PathBuf) -> Result<(), String> {
         kind, binary, cwd: cwd.clone(), model,
         prompt: "Create permission-check.txt in the current directory with exactly NATIVE_APPROVAL_OK followed by a newline. Use the file edit/write tool, request approval when needed, and do not run shell commands or change anything else. Then reply DONE.".into(),
         provider_id: None,
-        settings: Settings { access:AccessMode::Supervised, effort:Some("low".into()), ..Default::default() },
+        settings: Settings { access:AccessMode::Supervised, effort:Some("low".into()), ..Default::default() }, turn: Default::default(),
     }, Arc::new(AtomicBool::new(false)), Some(rx), |events| {
         for event in events { match event {
             Event::Approval(request) => { asked += 1; println!("APPROVAL {}: {}", request.title, request.detail); tx.send(Control {id:request.id, decision:Decision::Allow}).map_err(|e| e.to_string())?; },

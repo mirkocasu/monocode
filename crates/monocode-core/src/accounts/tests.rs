@@ -239,6 +239,7 @@ for line in sys.stdin:
                 account: profile.clone(),
                 ..Default::default()
             },
+            turn: Default::default(),
         };
         assert_eq!(
             provider::run_text(request, Arc::new(AtomicBool::new(false))).unwrap(),

@@ -24,7 +24,7 @@ pub(super) fn initialized() -> Value {
 /// A Mono's conversations live in the Mono's own Codex home, so every Codex
 /// process that touches one of its threads must start there.
 pub(super) fn use_mono_home(command: &mut Command, request: &Request) -> Result<(), String> {
-    let Some(mono) = &request.settings.mono else {
+    let Some(mono) = &request.turn.mono else {
         return Ok(());
     };
     if let Some(home) = crate::mono::codex_home(&mono.root, &request.settings.account.id)? {
@@ -133,7 +133,7 @@ impl Protocol {
                 && self.request.provider_id.is_some()
                 && lifecycle::recoverable_codex_resume(&message)
             {
-                if self.request.settings.mono.is_some() {
+                if self.request.turn.mono.is_some() {
                     return Err("The saved Mono Codex context could not be resumed. Retry to keep its saved context.".into());
                 }
                 self.request.provider_id = None;
@@ -151,7 +151,7 @@ impl Protocol {
                 let mut params = json!({"cwd":self.request.cwd,"approvalPolicy":policy,"sandbox":sandbox,"sandboxPolicy":sandbox_policy,"approvalsReviewer":reviewer,
                     "developerInstructions":format!("You are the coding agent in Monocode. Use the available tools to inspect and work in the supplied cwd. Do not ask the user to paste files or git output you can inspect yourself. Respect the selected access policy and request approval when required. {}", if self.request.settings.plan { "This is a planning turn: inspect and propose a plan without changing files." } else { "" })});
                 if let Some(instructions) =
-                    crate::visual_bridge::instructions(&self.request.settings.environment, false)
+                    crate::visual_bridge::instructions(&self.request.turn.environment, false)
                 {
                     params["developerInstructions"] = format!(
                         "{}\n\n{instructions}",
@@ -161,10 +161,10 @@ impl Protocol {
                 }
                 if let Some(mono) = self
                     .request
-                    .settings
+                    .turn
                     .mono
                     .as_ref()
-                    .filter(|_| !self.request.settings.text_only)
+                    .filter(|_| !self.request.turn.text_only)
                 {
                     params["developerInstructions"] = format!(
                         "{}\n\n{}",
@@ -173,7 +173,7 @@ impl Protocol {
                     )
                     .into();
                 }
-                if self.request.settings.text_only {
+                if self.request.turn.text_only {
                     params["ephemeral"] = true.into();
                     params["developerInstructions"] = "Answer the supplied text request directly. Do not call tools or inspect the workspace.".into();
                 }

@@ -172,15 +172,58 @@ fn in_parallel<T: Sync, R: Send>(
     results.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
+/// What a child session takes from the session that starts it: the model
+/// choices and where it works. Every field is named, so a new `Settings` field
+/// is inherited only by being added here.
+fn inherited(caller: Settings) -> Settings {
+    let Settings {
+        account,
+        usage_limit: _,
+        revision,
+        model,
+        effort,
+        access,
+        fast,
+        service_tier,
+        thinking,
+        model_settings,
+        plan: _,
+        operator: _,
+        operator_enabled: _,
+        orchestrator: _,
+        new_worktree: _,
+        worktree_base,
+        worktree_cwd,
+        worktree_removed: _,
+        handoff: _,
+        pending_provider_switch: _,
+    } = caller;
+    Settings {
+        account,
+        revision,
+        model,
+        effort,
+        access,
+        fast,
+        service_tier,
+        thinking,
+        model_settings,
+        worktree_base,
+        worktree_cwd,
+        ..Default::default()
+    }
+}
+
 /// Account choice is supplied by the caller; transports and credentials are never
 /// inherited from a Mono or an Operator grant into its child.
 pub fn launch_settings(
     input: &Value,
     source_provider: &str,
-    mut settings: Settings,
+    caller: Settings,
     kind: Kind,
     models: &[Model],
 ) -> Result<Settings, String> {
+    let mut settings = inherited(caller);
     crate::mono::api::validate("sessions.start", input)?;
     let requested =
         optional_text(input, "model", 512)?.and_then(|m| crate::store::native_model(&m, kind.id()));
@@ -266,26 +309,6 @@ pub fn launch_settings(
     if input.get("worktreeCwd").is_some() && workspace == "worktree" {
         return Err("worktreeCwd requires workspaceMode current".into());
     }
-    settings.mono = None;
-    settings.mono_message_id = None;
-    settings.mono_sent_at = None;
-    settings.operator = false;
-    settings.operator_enabled = false;
-    settings.orchestrator = false;
-    settings.plan = false;
-    settings.environment.clear();
-    settings.attachments.clear();
-    settings.turns.clear();
-    settings.internal_message = false;
-    settings.usage_limit = None;
-    settings.handoff = None;
-    settings.pending_provider_switch = None;
-    settings.remote_action = None;
-    settings.prepared_prompt = None;
-    settings.turn_model = None;
-    settings.text_only = false;
-    settings.worktree_removed = false;
-    settings.new_worktree = false;
     if workspace == "worktree" {
         settings.worktree_cwd = None;
     }

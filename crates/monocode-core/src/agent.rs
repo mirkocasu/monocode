@@ -140,41 +140,14 @@ pub mod control {
             .unwrap_or(own)
     }
 }
+/// A session's persisted choices. Nothing that belongs to one turn lives here
+/// (see [`TurnRequest`]), nor does the per-turn history ([`TurnReceipts`]), so
+/// cloning, saving or deriving a child session never carries them along.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Native remote control invocation, never saved as provider configuration.
-    #[serde(skip)]
-    pub remote_action: Option<serde_json::Value>,
     pub account: crate::accounts::Profile,
     pub usage_limit: Option<crate::usage::Limit>,
-    /// Isolated background text jobs; never persisted as conversation settings.
-    #[serde(skip)]
-    pub text_only: bool,
-    /// Transport-only context (for example selected MCP servers). The raw user
-    /// message remains the transcript and queue label.
-    #[serde(skip)]
-    pub prepared_prompt: Option<String>,
-    /// Immutable identity captured for this newly submitted turn.
-    #[serde(skip)]
-    pub turn_model: Option<TurnInfo>,
-    #[serde(skip)]
-    pub disable_claude_hooks: bool,
-    /// The user's disabled skills, never expanded into this turn's prompt.
-    #[serde(skip)]
-    pub disabled_skill_paths: Vec<String>,
-    #[serde(skip)]
-    pub environment: std::collections::HashMap<String, String>,
-    #[serde(skip)]
-    pub mono: Option<MonoContext>,
-    #[serde(skip)]
-    pub mono_message_id: Option<String>,
-    #[serde(skip)]
-    pub mono_sent_at: Option<u64>,
-    #[serde(skip)]
-    pub internal_message: bool,
-    #[serde(skip)]
-    pub attachments: Vec<std::path::PathBuf>,
     pub revision: u64,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -195,9 +168,79 @@ pub struct Settings {
     pub worktree_removed: bool,
     pub handoff: Option<Handoff>,
     pub pending_provider_switch: Option<ProviderSwitch>,
-    pub turns: std::collections::HashMap<usize, TurnInfo>,
+}
+
+/// What each finished turn recorded about itself, keyed by the row after its
+/// prompt. They live with the transcript, not with [`Settings`].
+pub type TurnReceipts = std::collections::HashMap<usize, TurnInfo>;
+
+/// What one turn needs besides the session's [`Settings`]: built for each
+/// launch and never persisted, so a field added here cannot reach a saved
+/// conversation, a child session or a warm-process key by accident.
+#[derive(Clone, Debug, Default)]
+pub struct TurnRequest {
+    /// Native remote control invocation.
+    pub remote_action: Option<serde_json::Value>,
+    /// Isolated background text jobs.
+    pub text_only: bool,
+    /// Transport-only context (for example selected MCP servers). The raw user
+    /// message remains the transcript and queue label.
+    pub prepared_prompt: Option<String>,
+    /// Immutable identity captured for this newly submitted turn.
+    pub turn_model: Option<TurnInfo>,
+    pub disable_claude_hooks: bool,
+    /// The user's disabled skills, never expanded into this turn's prompt.
+    pub disabled_skill_paths: Vec<String>,
+    /// Credentials and endpoints of the app bridges the turn may call.
+    pub environment: std::collections::HashMap<String, String>,
+    pub mono: Option<MonoContext>,
+    pub mono_message_id: Option<String>,
+    pub mono_sent_at: Option<u64>,
+    pub internal_message: bool,
+    pub attachments: Vec<std::path::PathBuf>,
+}
+
+/// Where a provider run's reported value belongs.
+pub enum Landing<'a> {
+    /// The switch armed away from the run's provider and account.
+    Outgoing(&'a mut ProviderSwitch),
+    /// The run's provider and account are still the selected ones.
+    Selected,
+    /// The conversation has moved on from the run's provider or account.
+    Elsewhere,
 }
 impl Settings {
+    /// These choices for a new session on `account`: what the old session had
+    /// run into, or been granted, does not follow.
+    pub fn for_new_session(&self, account: crate::accounts::Profile) -> Settings {
+        Settings {
+            account,
+            usage_limit: None,
+            handoff: None,
+            operator_enabled: false,
+            revision: 0,
+            ..self.clone()
+        }
+    }
+    /// Where something a run on `run_provider` and `run_account` reports lands,
+    /// given the provider the session is on now.
+    pub fn landing(
+        &mut self,
+        session_provider: &str,
+        run_provider: &str,
+        run_account: &str,
+    ) -> Landing<'_> {
+        let selected = session_provider == run_provider && self.account.id == run_account;
+        match self
+            .pending_provider_switch
+            .as_mut()
+            .filter(|pending| pending.from == run_provider && pending.account.id == run_account)
+        {
+            Some(pending) => Landing::Outgoing(pending),
+            None if selected => Landing::Selected,
+            None => Landing::Elsewhere,
+        }
+    }
     /// Adopt stored controls, filling the common switches from their keys.
     pub fn set_controls(
         &mut self,
@@ -358,6 +401,69 @@ mod tests {
         );
         assert_eq!(Effort::nearest("ultrathink", &offered(&["low"])), None);
         assert_eq!(Effort::nearest("low", &offered(&["turbo"])), None);
+    }
+
+    #[test]
+    fn a_new_session_keeps_the_choices_but_not_what_the_old_one_ran_into() {
+        let old = Settings {
+            usage_limit: Some(Default::default()),
+            handoff: Some(Handoff {
+                from: "claude".into(),
+                brief: "carry on".into(),
+            }),
+            operator_enabled: true,
+            revision: 7,
+            model: Some("kept".into()),
+            plan: true,
+            ..Default::default()
+        };
+        let account = crate::accounts::Profile {
+            id: "other".into(),
+            root: None,
+        };
+        let fresh = old.for_new_session(account.clone());
+        assert_eq!(fresh.account, account);
+        assert_eq!(fresh.model.as_deref(), Some("kept"));
+        assert!(fresh.plan);
+        assert!(fresh.usage_limit.is_none() && fresh.handoff.is_none());
+        assert!(!fresh.operator_enabled);
+        assert_eq!(fresh.revision, 0);
+    }
+
+    #[test]
+    fn a_runs_reports_land_on_the_switch_armed_away_from_it_or_on_the_selection() {
+        let mut settings = Settings::default();
+        assert!(matches!(
+            settings.landing("codex", "codex", crate::accounts::DEFAULT),
+            Landing::Selected
+        ));
+        assert!(matches!(
+            settings.landing("codex", "claude", crate::accounts::DEFAULT),
+            Landing::Elsewhere
+        ));
+        assert!(matches!(
+            settings.landing("codex", "codex", "other-account"),
+            Landing::Elsewhere
+        ));
+        settings.pending_provider_switch = Some(ProviderSwitch {
+            from: "claude".into(),
+            ..Default::default()
+        });
+        assert!(matches!(
+            settings.landing("codex", "claude", crate::accounts::DEFAULT),
+            Landing::Outgoing(_)
+        ));
+        assert!(
+            matches!(
+                settings.landing("codex", "codex", crate::accounts::DEFAULT),
+                Landing::Selected
+            ),
+            "the incoming provider's own run is the selection"
+        );
+        assert!(matches!(
+            settings.landing("codex", "claude", "other-account"),
+            Landing::Elsewhere
+        ));
     }
 
     #[test]

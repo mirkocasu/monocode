@@ -1675,9 +1675,6 @@ impl Monos {
                         if !triage {
                             settings.access = AccessMode::FullAccess;
                         }
-                        settings.internal_message = true;
-                        settings.mono = None;
-                        settings.environment.clear();
                         view.update(cx, |v, cx| {
                             v.install_transfer(settings, None, cx);
                             v.configure_mono(mono, root, env, cx);

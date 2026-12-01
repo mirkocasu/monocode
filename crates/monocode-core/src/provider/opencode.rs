@@ -69,7 +69,7 @@ fn exec(request: &Request, args: &[&str], cancel: &AtomicBool) -> Result<String,
     let started = Instant::now();
     let result = loop {
         if cancel.load(Ordering::Relaxed) {
-            break Err("Stopped".into());
+            break Err(STOPPED.into());
         }
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -294,7 +294,7 @@ fn start_server(
     let started = Instant::now();
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return Err("Stopped".into());
+            return Err(STOPPED.into());
         }
         if !matches!(server.child.try_wait(), Ok(None)) {
             return Err(format!("{SERVER_EXITED} it was ready"));
@@ -335,18 +335,18 @@ pub(super) fn run(
             .map(Some);
     }
     if cancel.load(Ordering::Relaxed) {
-        return Err("Stopped".into());
+        return Err(STOPPED.into());
     }
     request.prompt = commands::prepare_prompt(
         Kind::OpenCode,
         request
-            .settings
+            .turn
             .prepared_prompt
             .as_deref()
             .unwrap_or(&request.prompt),
         &request.cwd.to_string_lossy(),
-        &request.settings.attachments,
-        &request.settings.disabled_skill_paths,
+        &request.turn.attachments,
+        &request.turn.disabled_skill_paths,
     )?;
     let (client, mut server, session) = match connect(&request, &cancel, v2)
         .and_then(|(client, server)| client.session(&request).map(|s| (client, server, s)))
@@ -377,7 +377,7 @@ pub(super) fn run(
             if cancel.load(Ordering::Relaxed) {
                 state.cancel(&client);
                 aborted = true;
-                return Err("Stopped".into());
+                return Err(STOPPED.into());
             }
             if let Some(server) = server.as_mut() {
                 if !matches!(server.child.try_wait(), Ok(None)) {
@@ -401,13 +401,13 @@ pub(super) fn run(
                     let mut request = request.clone();
                     let send = send.clone();
                     thread::spawn(move || {
-                        request.settings.attachments = message.attachments.clone();
+                        request.turn.attachments = message.attachments.clone();
                         let result = commands::prepare_prompt(
                             Kind::OpenCode,
                             message.prepared_prompt.as_deref().unwrap_or(&message.text),
                             &request.cwd.to_string_lossy(),
                             &message.attachments,
-                            &request.settings.disabled_skill_paths,
+                            &request.turn.disabled_skill_paths,
                         )
                         .and_then(|prompt| {
                             request.prompt = prompt;
@@ -472,7 +472,7 @@ pub(super) fn run(
             if pending.due() {
                 emit(pending.take())?;
             }
-            if crate::visual_bridge::configured(&request.settings.environment) {
+            if crate::visual_bridge::pending(&request.turn.environment) {
                 emit(Vec::new())?;
             }
             if !connected && started.elapsed() >= deadlines::OPENCODE_STARTUP {
@@ -481,7 +481,7 @@ pub(super) fn run(
             if compact && started.elapsed() >= deadlines::OPENCODE_COMPACTION {
                 return Err("OpenCode compaction timed out".into());
             }
-            if request.settings.text_only && started.elapsed() >= deadlines::TEXT_ONLY {
+            if request.turn.text_only && started.elapsed() >= deadlines::TEXT_ONLY {
                 return Err("Background text request timed out".into());
             }
         }
@@ -734,6 +734,7 @@ mod tests {
             provider_id: None,
             model: None,
             settings: Default::default(),
+            turn: Default::default(),
         }
     }
     fn calls(dir: &Path) -> usize {

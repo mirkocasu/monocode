@@ -105,11 +105,11 @@ pub(super) fn configure(command: &mut Command, request: &Request) -> Result<(), 
 impl Protocol {
     /// The native visual tools, plus a Mono's app tool.
     fn mcp_servers(&self) -> Value {
-        let settings = &self.request.settings;
-        let mut servers = crate::visual_bridge::acp_servers(&settings.environment);
+        let turn = &self.request.turn;
+        let mut servers = crate::visual_bridge::acp_servers(&turn.environment);
         if let (Some(list), Some(app)) = (
             servers.as_array_mut(),
-            crate::mono::bridge::acp_server(settings.mono.as_ref(), &settings.environment),
+            crate::mono::bridge::acp_server(turn.mono.as_ref(), &turn.environment),
         ) {
             list.push(app);
         }
@@ -778,7 +778,7 @@ impl Protocol {
                             params["_meta"] = json!({"api_key":key});
                         } else if self.operation == Operation::Models
                             || self.operation == Operation::Commands
-                            || self.request.settings.text_only
+                            || self.request.turn.text_only
                         {
                             return Err("Devin is not logged in. Run devin auth login in a terminal, then retry.".into());
                         }
@@ -1446,6 +1446,7 @@ mod tests {
             provider_id: None,
             model: None,
             settings: Default::default(),
+            turn: Default::default(),
         })
     }
     #[test]

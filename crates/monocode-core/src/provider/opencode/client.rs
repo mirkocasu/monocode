@@ -151,7 +151,7 @@ impl Client {
         let started = Instant::now();
         loop {
             if stop.load(Ordering::Relaxed) {
-                return Err("Stopped".into());
+                return Err(STOPPED.into());
             }
             match self
                 .wire_on(&self.stream_agent, "GET", &self.path("/event"))
@@ -533,7 +533,7 @@ fn parts(request: &Request) -> Result<Vec<Value>, String> {
     if !request.prompt.is_empty() {
         parts.push(json!({"type":"text","text":request.prompt}));
     }
-    for path in &request.settings.attachments {
+    for path in &request.turn.attachments {
         let mime = crate::composer::image_mime(path)
             .map(str::to_owned)
             .or_else(|| looks_like_text(path).then(|| "text/plain".into()));
@@ -635,6 +635,7 @@ mod tests {
             provider_id: Some("ses".into()),
             model: None,
             settings: Default::default(),
+            turn: Default::default(),
         };
         let error = client.session(&request).unwrap_err();
         assert!(
@@ -662,6 +663,7 @@ mod tests {
             provider_id: Some("ses".into()),
             model: None,
             settings: Default::default(),
+            turn: Default::default(),
         };
         let error = client.session(&request).unwrap_err();
         assert!(error.contains("repair"), "{error}");

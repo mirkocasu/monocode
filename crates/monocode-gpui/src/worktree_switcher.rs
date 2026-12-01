@@ -655,13 +655,13 @@ mod tests {
                 },
             )
             .unwrap();
-        // Membership remains readable even when full turn metadata cannot be
+        // Membership remains readable even when the full settings cannot be
         // deserialized. The old per-session agent_settings call fails here.
         store
             .save_setting(
                 &monocode_core::store::keys::agent(session.id),
                 &serde_json::json!({
-                    "worktree_cwd": feature, "turns": "not a turn map"
+                    "worktree_cwd": feature, "revision": "not a number"
                 })
                 .to_string(),
             )

@@ -30,10 +30,7 @@ fn desktop_operator_access_restores_only_from_submitted_user_messages() {
     ] {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let (id, _) = saved(&store, json!([block]));
-        assert_eq!(
-            store.agent_settings(id).unwrap().unwrap().operator_enabled,
-            enabled
-        );
+        assert_eq!(store.history_record(id).unwrap().1, enabled);
     }
 }
 
@@ -136,7 +133,7 @@ fn a_long_indexed_mono_opens_on_its_newest_turns_and_pages_older_ones() {
     let window = store.load(id).unwrap();
     assert_eq!(window.rows, blocks::project(&blocks[30..]).unwrap());
     assert_eq!(window.rows[0].text, "Question 15");
-    let turns = store.agent_settings(id).unwrap().unwrap().turns;
+    let turns = store.turn_receipts(id).unwrap();
     assert!(turns.contains_key(&1), "receipts count from the window");
     assert_eq!(turns[&1].started_at, Some(15));
 
@@ -1141,7 +1138,7 @@ fn desktop_turn_receipts_restore_exact_model_timing_metrics_and_projected_offset
         )
         .unwrap();
     let history = store.load(id).unwrap();
-    let settings = store.agent_settings(id).unwrap().unwrap();
+    let receipts = store.turn_receipts(id).unwrap();
     let first = history
         .rows
         .iter()
@@ -1158,7 +1155,7 @@ fn desktop_turn_receipts_restore_exact_model_timing_metrics_and_projected_offset
         second > 3,
         "hidden note metadata contributes to row offsets"
     );
-    let receipt = &settings.turns[&first];
+    let receipt = &receipts[&first];
     assert_eq!(receipt.provider, "claude");
     assert_eq!(receipt.model, "Saved Model");
     assert_eq!(receipt.model_id.as_deref(), Some("claude:old-model"));
@@ -1173,13 +1170,10 @@ fn desktop_turn_receipts_restore_exact_model_timing_metrics_and_projected_offset
         Some(90),
         "send and start times remain distinct"
     );
-    assert!(
-        settings.turns[&second].has_duration(),
-        "measured zero is present"
-    );
-    assert_eq!(settings.turns[&second].completed_at, Some(20000));
+    assert!(receipts[&second].has_duration(), "measured zero is present");
+    assert_eq!(receipts[&second].completed_at, Some(20000));
     assert_eq!(
-        settings.turns.len(),
+        receipts.len(),
         2,
         "legacy model/time are not fabricated from the current picker"
     );
@@ -1202,6 +1196,60 @@ fn desktop_turn_receipts_restore_exact_model_timing_metrics_and_projected_offset
 }
 
 #[test]
+fn loading_settings_never_decodes_the_history() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let (id, original) = saved(
+        &store,
+        json!([{"id":"first","role":"user","text":"Hello","startedAt":100,"durationMs":10,
+            "turnModel":{"harness":"claude","name":"Saved Model"}}]),
+    );
+    assert_eq!(store.turn_receipts(id).unwrap().len(), 1);
+    store
+        .conn
+        .execute(
+            "UPDATE sessions SET blocks_json='not json' WHERE id=?1",
+            [&original],
+        )
+        .unwrap();
+    assert!(
+        store.agent_settings(id).unwrap().is_some(),
+        "the settings come from the session's own columns"
+    );
+    assert!(store.turn_receipts(id).is_err());
+}
+
+#[test]
+fn receipts_left_in_the_old_settings_sidecar_are_not_read_back() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let (id, _) = saved(
+        &store,
+        json!([{"id":"first","role":"user","text":"Hello","startedAt":100,"durationMs":10,
+            "turnModel":{"harness":"claude","name":"Saved Model"}}]),
+    );
+    let stale = crate::agent::TurnInfo {
+        provider: "codex".into(),
+        model: "Stale Model".into(),
+        ..Default::default()
+    };
+    store
+        .save_setting(
+            &crate::store::keys::agent(id),
+            &json!({"turns": {"99": stale}}).to_string(),
+        )
+        .unwrap();
+    let receipts = store.turn_receipts(id).unwrap();
+    assert_eq!(receipts.len(), 1, "{receipts:?}");
+    assert!(!receipts.contains_key(&99));
+    assert!(receipts
+        .values()
+        .all(|receipt| receipt.model == "Saved Model"));
+    store
+        .save_agent_settings(id, &store.agent_settings(id).unwrap().unwrap())
+        .unwrap();
+    assert_eq!(store.turn_receipts(id).unwrap().len(), receipts.len());
+}
+
+#[test]
 fn fresh_native_turn_receipts_persist_source_fields_without_changing_saved_provenance() {
     let store = Store::open(Path::new(":memory:")).unwrap();
     let session = store.create("codex", "/project").unwrap();
@@ -1212,8 +1260,7 @@ fn fresh_native_turn_receipts_persist_source_fields_without_changing_saved_prove
     let turn = transcript.begin(Role::Assistant);
     transcript.append("Answer");
     store.write_rows(session.id, 0, &transcript.rows).unwrap();
-    let mut settings = store.agent_settings(session.id).unwrap().unwrap();
-    settings.turns.insert(
+    let mut receipts = crate::agent::TurnReceipts::from([(
         turn,
         crate::agent::TurnInfo {
             provider: "codex".into(),
@@ -1221,15 +1268,15 @@ fn fresh_native_turn_receipts_persist_source_fields_without_changing_saved_prove
             started_at: Some(100),
             ..Default::default()
         },
-    );
-    store.save_agent_settings(session.id, &settings).unwrap();
+    )]);
+    store.save_turn_receipts(session.id, &receipts).unwrap();
     let initial = store.session_blocks(session.id).unwrap();
     assert_eq!(initial[0]["startedAt"], 100);
     assert!(
         initial[0]["durationMs"].is_null(),
         "a live turn has no invented duration"
     );
-    let receipt = settings.turns.get_mut(&turn).unwrap();
+    let receipt = receipts.get_mut(&turn).unwrap();
     receipt.model_id = Some("actual-model".into());
     receipt.provider_turn_id = Some("provider-turn".into());
     receipt.duration_ms = 5000;
@@ -1240,7 +1287,7 @@ fn fresh_native_turn_receipts_persist_source_fields_without_changing_saved_prove
         output_tokens: 10,
         ..Default::default()
     });
-    store.save_agent_settings(session.id, &settings).unwrap();
+    store.save_turn_receipts(session.id, &receipts).unwrap();
     let source = store.session_blocks(session.id).unwrap();
     assert_eq!(
         source[0]["turnModel"],
@@ -1249,19 +1296,18 @@ fn fresh_native_turn_receipts_persist_source_fields_without_changing_saved_prove
     assert_eq!(source[0]["providerTurnId"], "provider-turn");
     assert_eq!(source[0]["durationMs"], 5000);
     assert_eq!(source[0]["turnMetrics"]["outputTokens"], 10);
-    let restored = store.agent_settings(session.id).unwrap().unwrap();
-    assert_eq!(restored.turns[&turn].completed_at, Some(5100));
+    let restored = store.turn_receipts(session.id).unwrap();
+    assert_eq!(restored[&turn].completed_at, Some(5100));
     assert_eq!(store.load(session.id).unwrap().rows, transcript.rows);
-    settings.model = Some("new-picker-value".into());
-    settings.turns.get_mut(&turn).unwrap().model = "Wrong later picker".into();
-    store.save_agent_settings(session.id, &settings).unwrap();
+    receipts.get_mut(&turn).unwrap().model = "Wrong later picker".into();
+    store.save_turn_receipts(session.id, &receipts).unwrap();
     assert_eq!(
         store.session_blocks(session.id).unwrap(),
         source,
         "existing source turn provenance is immutable"
     );
     assert_eq!(
-        store.agent_settings(session.id).unwrap().unwrap().turns[&turn].model,
+        store.turn_receipts(session.id).unwrap()[&turn].model,
         "Chosen Model"
     );
 }
@@ -1282,10 +1328,7 @@ fn indexed_mono_turn_receipts_restore_and_save_in_the_original_block_table() {
     ];
     store.store_blocks(id, &source).unwrap();
     let mut transcript = store.load(id).unwrap();
-    assert_eq!(
-        store.agent_settings(id).unwrap().unwrap().turns[&1].model,
-        "Saved Model"
-    );
+    assert_eq!(store.turn_receipts(id).unwrap()[&1].model, "Saved Model");
     let start = transcript.begin(Role::MonoSystem);
     transcript.rows[start].sent_at = Some(9000);
     transcript.append("Follow up");
@@ -1294,8 +1337,7 @@ fn indexed_mono_turn_receipts_restore_and_save_in_the_original_block_table() {
     store
         .write_rows(id, start, &transcript.rows[start..])
         .unwrap();
-    let mut settings = store.agent_settings(id).unwrap().unwrap();
-    settings.turns.insert(
+    let receipts = crate::agent::TurnReceipts::from([(
         turn,
         crate::agent::TurnInfo {
             provider: "claude".into(),
@@ -1306,12 +1348,12 @@ fn indexed_mono_turn_receipts_restore_and_save_in_the_original_block_table() {
             duration_known: true,
             ..Default::default()
         },
-    );
-    store.save_agent_settings(id, &settings).unwrap();
+    )]);
+    store.save_turn_receipts(id, &receipts).unwrap();
     assert_eq!(store.session_blocks(id).unwrap()[0], source[0]);
     assert_eq!(store.session_blocks(id).unwrap()[2]["durationMs"], 2000);
     assert_eq!(
-        store.agent_settings(id).unwrap().unwrap().turns[&turn].completed_at,
+        store.turn_receipts(id).unwrap()[&turn].completed_at,
         Some(11000)
     );
     assert_eq!(store.load(id).unwrap().rows, transcript.rows);
@@ -1344,8 +1386,7 @@ fn fresh_receipt_preserves_the_matching_desktop_model_id_spelling() {
     transcript.append("New request");
     let turn = transcript.begin(Role::Assistant);
     store.write_rows(id, 0, &transcript.rows).unwrap();
-    let mut settings = store.agent_settings(id).unwrap().unwrap();
-    settings.turns.insert(
+    let receipts = crate::agent::TurnReceipts::from([(
         turn,
         crate::agent::TurnInfo {
             provider: "claude".into(),
@@ -1354,8 +1395,8 @@ fn fresh_receipt_preserves_the_matching_desktop_model_id_spelling() {
             started_at: transcript.rows[0].sent_at,
             ..Default::default()
         },
-    );
-    store.save_agent_settings(id, &settings).unwrap();
+    )]);
+    store.save_turn_receipts(id, &receipts).unwrap();
     assert_eq!(
         store.session_blocks(id).unwrap()[0]["turnModel"]["id"],
         "claude:sonnet-4.6"

@@ -832,11 +832,7 @@ impl Monos {
                 view.update(cx, |view, cx| {
                     view.configure_mono(mono, root, env, cx);
                     if let Some(settings) = settings {
-                        let config = view.settings.mono.take();
-                        let env = std::mem::take(&mut view.settings.environment);
                         view.install_transfer(settings, None, cx);
-                        view.settings.mono = config;
-                        view.settings.environment = env;
                     }
                     view.load(cx);
                 });

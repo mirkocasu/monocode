@@ -79,7 +79,8 @@ for line in sys.stdin:
             TurnInput {
                 summary,
                 prompt: "Start working".into(),
-                settings: Settings {
+                settings: Settings::default(),
+                launch: TurnRequest {
                     text_only: true,
                     turn_model: Some(monocode_core::agent::TurnInfo {
                         provider: "codex".into(),
@@ -109,7 +110,7 @@ for line in sys.stdin:
                 })
                 .unwrap();
         }
-        if !update.finished && update.follow_up_delivered.contains(&message.id) {
+        if !update.finished() && update.follow_up_delivered.contains(&message.id) {
             let prompt = update.rows.iter().position(Row::is_prompt).unwrap();
             let response = update.rows.last().unwrap();
             assert_eq!(response.role, RowRole::Assistant);
@@ -121,19 +122,19 @@ for line in sys.stdin:
             let saved = store.load(session).unwrap();
             assert_eq!(saved.rows.last().unwrap(), response);
             let turn = saved.rows.len() - 1;
-            let settings = store.agent_settings(session).unwrap().unwrap();
-            assert_eq!(settings.turns[&turn].provider, "codex");
-            assert_eq!(settings.turns[&turn].model, "Chosen Model");
-            assert!(!settings.turns[&turn].has_duration());
+            let receipts = store.turn_receipts(session).unwrap();
+            assert_eq!(receipts[&turn].provider, "codex");
+            assert_eq!(receipts[&turn].model, "Chosen Model");
+            assert!(!receipts[&turn].has_duration());
             assert_eq!(
-                settings.turns[&turn].joined_turn,
+                receipts[&turn].joined_turn,
                 Some(1),
                 "the accepted steer keeps its original run after reload"
             );
             receipt_seen = true;
             std::fs::write(fixture.0.join("receipt-observed"), "ready").unwrap();
         }
-        if update.finished {
+        if update.finished() {
             break update.status;
         }
     };

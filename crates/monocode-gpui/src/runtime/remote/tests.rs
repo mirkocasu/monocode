@@ -363,7 +363,7 @@ fn attaching_never_replays_pending_sends_or_stops_a_run_when_receiver_closes() {
     });
     let (tx, rx) = async_channel::unbounded();
     let (_controls_tx, controls) = std::sync::mpsc::channel();
-    let settings = Settings {
+    let turn = TurnRequest {
         remote_action: Some(json!({"type":"attach"})),
         ..Default::default()
     };
@@ -375,7 +375,8 @@ fn attaching_never_replays_pending_sends_or_stops_a_run_when_receiver_closes() {
             client,
             summary,
             String::new(),
-            settings,
+            Settings::default(),
+            turn,
             controls,
             worker_store,
             Arc::new(AtomicBool::new(false)),
@@ -383,7 +384,7 @@ fn attaching_never_replays_pending_sends_or_stops_a_run_when_receiver_closes() {
         )
     });
     let next = receive(&rx);
-    assert!(!next.finished);
+    assert!(!next.finished());
     assert_eq!(next.rows[0].text, "Original message");
     drop(rx);
     worker.join().unwrap();
@@ -431,7 +432,7 @@ fn explicit_stop_is_journaled_once_for_the_observed_run() {
     });
     let (tx, rx) = async_channel::unbounded();
     let (_controls_tx, controls) = std::sync::mpsc::channel();
-    let settings = Settings {
+    let turn = TurnRequest {
         remote_action: Some(json!({"type":"attach"})),
         ..Default::default()
     };
@@ -442,7 +443,8 @@ fn explicit_stop_is_journaled_once_for_the_observed_run() {
             client,
             summary,
             String::new(),
-            settings,
+            Settings::default(),
+            turn,
             controls,
             store,
             Arc::new(AtomicBool::new(true)),
@@ -450,7 +452,7 @@ fn explicit_stop_is_journaled_once_for_the_observed_run() {
         )
     });
     loop {
-        if receive(&rx).finished {
+        if receive(&rx).finished() {
             break;
         }
     }
@@ -613,10 +615,13 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     let settings = Settings {
         model: Some("codex:fixture-model".into()),
         effort: Some("high".into()),
+        ..Default::default()
+    };
+    let attachments = TurnRequest {
         attachments: vec![attachment],
         ..Default::default()
     };
-    let run_action = |settings: Settings, text: &str| {
+    let run_action = |settings: Settings, turn: TurnRequest, text: &str| {
         let (tx, rx) = async_channel::unbounded();
         let (_controls_tx, controls) = std::sync::mpsc::channel();
         let worker_client = client.clone();
@@ -629,6 +634,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
                 worker_summary,
                 text,
                 settings,
+                turn,
                 controls,
                 worker_store,
                 Arc::new(AtomicBool::new(false)),
@@ -637,11 +643,12 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
         });
         let mut rows = Vec::new();
         loop {
-            let update = receive(&rx);
+            let mut update = receive(&rx);
+            let finished = update.finished();
             if !update.rows.is_empty() {
-                rows = update.rows;
+                rows = std::mem::take(&mut update.rows);
             }
-            if update.finished {
+            if finished {
                 assert_eq!(update.status, "Ready");
                 break;
             }
@@ -649,7 +656,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
         worker.join().unwrap();
         rows
     };
-    let rows = run_action(settings, "Hello fixture");
+    let rows = run_action(settings, attachments, "Hello fixture");
     assert!(
         rows.iter()
             .any(|row| row.role == RowRole::Assistant
@@ -679,10 +686,13 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     );
     let draft = Settings {
         model: Some("codex:fixture-model".into()),
+        ..Default::default()
+    };
+    let keep = TurnRequest {
         remote_action: Some(json!({"type":"draft"})),
         ..Default::default()
     };
-    run_action(draft, "Keep this draft");
+    run_action(draft, keep, "Keep this draft");
     let snapshot = client.load_session(&machine.id, session_id, None).unwrap();
     let draft = snapshot["session"]["blocks"]
         .as_array()
@@ -692,10 +702,13 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
         .unwrap();
     let remove = Settings {
         model: Some("codex:fixture-model".into()),
+        ..Default::default()
+    };
+    let removal = TurnRequest {
         remote_action: Some(json!({"type":"removeDraft","draftBlockId":draft["id"]})),
         ..Default::default()
     };
-    run_action(remove, "");
+    run_action(remove, removal, "");
     let snapshot = client.load_session(&machine.id, session_id, None).unwrap();
     assert!(
         !snapshot["session"]["blocks"]
@@ -751,7 +764,8 @@ fn ambiguous_legacy_requests_block_direct_send_and_retry_before_transport() {
             client.clone(),
             binding.summary.clone(),
             "new message".into(),
-            Settings {
+            Settings::default(),
+            TurnRequest {
                 remote_action: Some(json!({"type":action})),
                 ..Default::default()
             },
@@ -761,7 +775,7 @@ fn ambiguous_legacy_requests_block_direct_send_and_retry_before_transport() {
             tx,
         );
         let result = receive(&rx);
-        assert!(result.finished);
+        assert!(result.finished());
         assert_eq!(result.status, "Recover the original request");
         assert_eq!(
             locked(&store)
@@ -824,7 +838,7 @@ fn observer_reports_a_host_title_change_once_and_never_writes_it_back() {
     });
     let (tx, rx) = async_channel::unbounded();
     let (_controls_tx, controls) = std::sync::mpsc::channel();
-    let settings = Settings {
+    let turn = TurnRequest {
         remote_action: Some(json!({"type":"attach"})),
         ..Default::default()
     };
@@ -836,7 +850,8 @@ fn observer_reports_a_host_title_change_once_and_never_writes_it_back() {
             client,
             summary,
             String::new(),
-            settings,
+            Settings::default(),
+            turn,
             controls,
             saved,
             Arc::new(AtomicBool::new(false)),
@@ -847,7 +862,7 @@ fn observer_reports_a_host_title_change_once_and_never_writes_it_back() {
     loop {
         let next = receive(&rx);
         titles.push(next.title.clone());
-        if next.finished {
+        if next.finished() {
             break;
         }
     }

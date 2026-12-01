@@ -58,7 +58,7 @@ impl Conversation {
                     .child(self.model_anchor.probe())
                     .on_click(cx.listener(|this, _, window, cx| {
                         // A Mono's trigger always opens its list afresh.
-                        if this.settings.mono.is_some() {
+                        if this.mono.is_some() {
                             this.mono_ui.models = None;
                         }
                         this.toggle_menu(ComposerMenu::Model, window, cx)

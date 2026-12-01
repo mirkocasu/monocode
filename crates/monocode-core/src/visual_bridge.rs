@@ -147,6 +147,8 @@ struct ActiveTurn {
     generation: u64,
     send: mpsc::SyncSender<Publication>,
     publications: usize,
+    /// Publications sent and not yet drained by the turn's `Server`.
+    queued: Arc<AtomicUsize>,
 }
 
 struct SessionCapability {
@@ -163,12 +165,13 @@ struct Hub {
 
 /// One process-owned listener serves stable session capabilities. Only the
 /// currently attached turn receiver can accept a publication.
-fn hub() -> Result<Arc<Hub>, String> {
+fn hub_slot() -> &'static Mutex<Option<Arc<Hub>>> {
     static HUB: OnceLock<Mutex<Option<Arc<Hub>>>> = OnceLock::new();
-    let mut slot = HUB
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|_| "Visual bridge unavailable")?;
+    HUB.get_or_init(Default::default)
+}
+
+fn hub() -> Result<Arc<Hub>, String> {
+    let mut slot = hub_slot().lock().map_err(|_| "Visual bridge unavailable")?;
     if let Some(hub) = &*slot {
         return Ok(hub.clone());
     }
@@ -210,6 +213,7 @@ pub struct Server {
     session: i64,
     generation: u64,
     publications: mpsc::Receiver<Publication>,
+    queued: Arc<AtomicUsize>,
 }
 
 impl Drop for Server {
@@ -228,6 +232,7 @@ impl Server {
     pub fn start(session: i64) -> Result<Self, String> {
         let hub = hub()?;
         let (send, publications) = mpsc::sync_channel(16);
+        let queued = Arc::new(AtomicUsize::new(0));
         let (token, generation) = {
             let mut sessions = hub
                 .sessions
@@ -253,6 +258,7 @@ impl Server {
                 generation: capability.generation,
                 send,
                 publications: 0,
+                queued: queued.clone(),
             });
             (capability.token.clone(), capability.generation)
         };
@@ -262,6 +268,7 @@ impl Server {
             session,
             generation,
             publications,
+            queued,
         })
     }
 
@@ -281,6 +288,7 @@ impl Server {
         self.publications
             .try_iter()
             .filter_map(|publication| {
+                self.queued.fetch_sub(1, Ordering::Relaxed);
                 if publication.generation == self.generation
                     && active_generation(&self.hub, self.session) == Some(self.generation)
                 {
@@ -429,14 +437,21 @@ fn serve(mut stream: TcpStream, hub: &Hub) -> Result<(), String> {
                     return Err("Visual receipt capacity reached".into());
                 }
             }
-            active
+            // Counted before it is sent, so a drain that takes it at once
+            // never brings the count below zero.
+            active.queued.fetch_add(1, Ordering::Relaxed);
+            if active
                 .send
                 .try_send(Publication {
                     document: wire.document,
                     reply,
                     generation,
                 })
-                .map_err(|_| "Visual publication queue unavailable")?;
+                .is_err()
+            {
+                active.queued.fetch_sub(1, Ordering::Relaxed);
+                return Err("Visual publication queue unavailable".into());
+            }
             active.publications += 1;
             capability
                 .receipts
@@ -695,6 +710,28 @@ fn documentation() -> Value {
     })
 }
 
+/// Whether a publication waits to be drained by the turn that `environment`
+/// belongs to, so a provider only wakes its consumer when there is something
+/// to collect.
+pub fn pending(environment: &HashMap<String, String>) -> bool {
+    let Some(session) = environment
+        .get(ENV_SESSION)
+        .and_then(|session| session.parse::<i64>().ok())
+    else {
+        return false;
+    };
+    let Some(hub) = hub_slot().lock().ok().and_then(|slot| slot.clone()) else {
+        return false;
+    };
+    let Ok(sessions) = hub.sessions.lock() else {
+        return false;
+    };
+    sessions
+        .get(&session)
+        .and_then(|capability| capability.active.as_ref())
+        .is_some_and(|active| active.queued.load(Ordering::Relaxed) > 0)
+}
+
 pub fn configured(environment: &HashMap<String, String>) -> bool {
     [ENV_ENDPOINT, ENV_TOKEN, ENV_SESSION, ENV_EXECUTABLE]
         .iter()
@@ -887,6 +924,26 @@ mod tests {
         assert!(publish_with_environment(changed, &environment)
             .unwrap_err()
             .contains("already used"));
+    }
+
+    #[test]
+    fn a_publication_is_pending_from_its_arrival_until_the_turn_drains_it() {
+        let server = Server::start(61).unwrap();
+        let environment = server.environment(std::path::Path::new("/test/app"));
+        assert!(!pending(&environment), "nothing has been published");
+        assert!(!pending(&HashMap::new()), "no session, nothing to wait for");
+        let child = environment.clone();
+        let worker = std::thread::spawn(move || publish_with_environment(input(), &child));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !pending(&environment) {
+            assert!(std::time::Instant::now() < deadline, "never became pending");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let drained = server.drain();
+        assert_eq!(drained.len(), 1);
+        assert!(!pending(&environment), "draining collects it");
+        drained[0].reply.send(Ok(json!({"id":"hello"}))).unwrap();
+        worker.join().unwrap().unwrap();
     }
 
     #[test]
