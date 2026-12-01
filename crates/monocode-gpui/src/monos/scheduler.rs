@@ -1852,7 +1852,7 @@ impl Monos {
         self.changed(cx);
     }
     /// A run that never started gives its habit back to the schedule.
-    fn release_habit(&mut self, mono: String, habit: String, cx: &mut Context<Self>) {
+    pub(super) fn release_habit(&mut self, mono: String, habit: String, cx: &mut Context<Self>) {
         self.finish_habit(mono, habit, |h| h.running_since = None, cx);
     }
     /// Settles a claimed habit in habits.json. Scheduling waits for the write.
@@ -1882,7 +1882,13 @@ impl Monos {
                 this.finishing -= 1;
                 match result {
                     Ok(()) => this.reload_files(&mono, cx),
-                    Err(e) => this.error = Some(e),
+                    Err(e) => {
+                        this.error = Some(e);
+                        // The habit is still claimed in habits.json and would
+                        // never run again: the next pass records it as
+                        // interrupted, as after a restart.
+                        this.habits_recovered = false;
+                    }
                 }
                 this.changed(cx);
             });

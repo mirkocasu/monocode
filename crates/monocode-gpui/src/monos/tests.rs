@@ -972,6 +972,45 @@ fn only_the_first_pass_records_runs_a_restart_interrupted(cx: &mut TestAppContex
     assert!(saved[1].runs.is_empty());
 }
 
+#[gpui::test]
+fn a_habit_left_claimed_by_a_failed_write_is_recovered_by_the_next_pass(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let s = setup(cx);
+    s.manager.update(cx, |m, cx| m.tick(cx));
+    cx.run_until_parked();
+    let now = monocode_core::time::now_ms();
+    let mut habit = Habit::new(
+        "Claimed".into(),
+        "Here".into(),
+        habits::Schedule::default(),
+        now,
+    )
+    .unwrap();
+    habit.running_since = Some(now - 60_000);
+    habits::update(&s.root, &s.id, |all| {
+        all.push(habit.clone());
+        Ok(())
+    })
+    .unwrap();
+    let dir = habits_file(&s).parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    s.manager.update(cx, |m, cx| {
+        m.release_habit(s.id.clone(), habit.id.clone(), cx)
+    });
+    cx.run_until_parked();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    s.manager.read_with(cx, |m, _| assert!(m.error.is_some()));
+    assert_eq!(
+        habits::load(&s.root, &s.id).unwrap()[0].running_since,
+        habit.running_since
+    );
+    s.manager.update(cx, |m, cx| m.tick(cx));
+    cx.run_until_parked();
+    let saved = habits::load(&s.root, &s.id).unwrap();
+    assert_eq!(saved[0].running_since, None);
+    assert_eq!(saved[0].last_outcome, Some(habits::Outcome::Interrupted));
+}
+
 fn call(
     s: &Setup,
     request: &str,
