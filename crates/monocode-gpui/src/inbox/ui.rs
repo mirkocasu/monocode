@@ -147,7 +147,8 @@ fn review_event(comment: &model::Comment) -> bool {
 }
 #[derive(Clone)]
 pub(super) enum Activity {
-    Comment(std::sync::Arc<model::Comment>),
+    /// Index into the thread's comments.
+    Comment(usize),
     Commits(Vec<model::Commit>),
 }
 #[derive(Default)]
@@ -673,19 +674,22 @@ impl Inbox {
             .into_any_element()
     }
 
-    fn related_sessions(&self, item: &Item) -> Vec<Session> {
+    /// A refetch in the background keeps the details on screen, and the button live.
+    pub(super) fn can_start(&self) -> bool {
+        self.details.is_some()
+    }
+
+    pub(super) fn related_sessions(&self, item: &Item) -> Vec<&Linked> {
         let work_item = item.work_item();
-        self.sessions
+        self.linked
             .iter()
-            .filter(|s| {
-                s.work_item.as_ref().is_some_and(|work| {
-                    (!work.url.is_empty() && work.url == work_item.url)
-                        || (work.kind == work_item.kind
-                            && work.number == work_item.number
-                            && work.repo.eq_ignore_ascii_case(&work_item.repo))
-                })
+            .filter(|linked| {
+                let work = &linked.work;
+                (!work.url.is_empty() && work.url == work_item.url)
+                    || (work.kind == work_item.kind
+                        && work.number == work_item.number
+                        && work.repo.eq_ignore_ascii_case(&work_item.repo))
             })
-            .cloned()
             .collect()
     }
 
@@ -899,19 +903,15 @@ impl Inbox {
                                 )
                                 .children(self.related_sessions(&item).into_iter().map(
                                     |session| {
-                                        action(
-                                            format!("inbox-session-{}", session.id),
-                                            session.title,
-                                        )
-                                        .h(px(24.))
-                                        .bg(content(0.05))
-                                        .max_w(px(256.))
-                                        .truncate()
-                                        .on_click(
-                                            cx.listener(move |_, _, _, cx| {
-                                                cx.emit(Event::OpenSession(session.id))
-                                            }),
-                                        )
+                                        let id = session.id;
+                                        action(format!("inbox-session-{id}"), session.title.clone())
+                                            .h(px(24.))
+                                            .bg(content(0.05))
+                                            .max_w(px(256.))
+                                            .truncate()
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                cx.emit(Event::OpenSession(id))
+                                            }))
                                     },
                                 )),
                         )
@@ -930,11 +930,9 @@ impl Inbox {
                                         .bg(content(1.))
                                         .text_color(shell_fill())
                                         .font_weight(FontWeight::MEDIUM)
-                                        .when(self.detail_loading || self.details.is_none(), |d| {
-                                            d.opacity(0.4)
-                                        })
+                                        .when(!self.can_start(), |d| d.opacity(0.4))
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            if !this.detail_loading && this.details.is_some() {
+                                            if this.can_start() {
                                                 this.start(cx);
                                             }
                                         })),
@@ -1254,9 +1252,8 @@ impl Inbox {
             content(0.5)
         };
         let document = self
-            .comments
-            .iter()
-            .find(|(cached, _)| cached.id == comment.id)
+            .documents
+            .get(&comment.id)
             .map(|(_, document)| document.clone());
         let clamped = timeline
             && !self.expanded_comments.contains(&comment.id)
@@ -1471,10 +1468,11 @@ impl Inbox {
             let mut entries = thread
                 .comments
                 .iter()
-                .map(|comment| {
+                .enumerate()
+                .map(|(ix, comment)| {
                     (
                         model::timestamp_ms(&comment.created_at),
-                        Activity::Comment(std::sync::Arc::new(comment.clone())),
+                        Activity::Comment(ix),
                     )
                 })
                 .chain(thread.commits.iter().map(|commit| {
@@ -1504,13 +1502,7 @@ impl Inbox {
             }
             self.activity = groups;
         } else {
-            self.activity = thread
-                .comments
-                .iter()
-                .cloned()
-                .map(std::sync::Arc::new)
-                .map(Activity::Comment)
-                .collect();
+            self.activity = (0..thread.comments.len()).map(Activity::Comment).collect();
         }
         self.summary_scroll.remeasure();
     }
@@ -1523,19 +1515,23 @@ impl Inbox {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let entry = self.activity[ix].clone();
+        let Some(thread) = &self.thread else {
+            return div().into_any_element();
+        };
         let timeline = item.kind == "pr" && item.provider == "github";
         let width = self.summary_body_width();
         if !timeline {
             let Activity::Comment(comment) = entry else {
                 unreachable!()
             };
+            let comment = &thread.comments[comment];
             return div()
                 .pb(px(if ix + 1 == self.activity.len() {
                     0.
                 } else {
                     8.
                 }))
-                .child(self.comment_card(item, &comment, CommentStyle::Plain, width, window, cx))
+                .child(self.comment_card(item, comment, CommentStyle::Plain, width, window, cx))
                 .into_any_element();
         }
         let first = ix == 0;
@@ -1543,7 +1539,8 @@ impl Inbox {
         let mut activity = Vec::new();
         match entry {
             Activity::Comment(comment) => {
-                let event = review_event(&comment);
+                let comment = &thread.comments[comment];
+                let event = review_event(comment);
                 let state = comment.state.to_uppercase();
                 let color = if state == "APPROVED" {
                     rgb(0x4ade80).into()
@@ -1586,7 +1583,7 @@ impl Inbox {
                 } else {
                     self.comment_card(
                         item,
-                        &comment,
+                        comment,
                         CommentStyle::Timeline,
                         (width - px(32.)).max(px(1.)),
                         window,
@@ -1815,9 +1812,17 @@ impl Inbox {
             let mut keys: Vec<SharedString> = vec!["intro".into()];
             if discussion {
                 keys.push("activity".into());
-                keys.extend(self.activity.iter().map(|activity| match activity {
-                    Activity::Comment(comment) => format!("comment:{}", comment.id).into(),
-                    Activity::Commits(commits) => format!("push:{}", commits[0].oid).into(),
+                keys.extend(self.activity.iter().map(|activity| {
+                    match activity {
+                        Activity::Comment(comment) => format!(
+                            "comment:{}",
+                            self.thread
+                                .as_ref()
+                                .map_or("", |thread| thread.comments[*comment].id.as_str())
+                        )
+                        .into(),
+                        Activity::Commits(commits) => format!("push:{}", commits[0].oid).into(),
+                    }
                 }));
             }
             keys.push("composer".into());
@@ -2040,10 +2045,10 @@ impl Inbox {
             .flex_col()
             .when(self.extra_loading, |d| d.child(message("Loading changes…")))
             .when_some(self.extra_error.clone(), |d, text| d.child(error(text)))
-            .when(self.diff.is_some(), |d| {
+            .when(self.diff_truncated.is_some(), |d| {
                 d.child(div().flex_1().min_h_0().child(self.diff_view.clone()))
             })
-            .when(self.diff.as_ref().is_some_and(|diff| diff.truncated), |d| {
+            .when(self.diff_truncated == Some(true), |d| {
                 d.child(message(
                     "This diff is truncated. Open the pull request to see all changes.",
                 ))
@@ -2056,7 +2061,7 @@ impl Inbox {
             .when(self.extra_loading, |d| d.child(message("Loading checks…")))
             .when_some(self.extra_error.clone(), |d, text| d.child(error(text)))
             .when_some(self.checks.clone(), |d, checks| {
-                let failed = checks.checks.iter().filter(|c| matches!(c.state.to_lowercase().as_str(), "failure" | "failed" | "error" | "timed_out" | "cancelled" | "action_required")).cloned().collect::<Vec<_>>();
+                let failed = checks.checks.iter().filter(|c| failed_check(&c.state)).cloned().collect::<Vec<_>>();
                 d.when(checks.checks.is_empty(), |d| d.child(message("No checks reported")))
                     .when(!failed.is_empty(), |d| d.child(div().mb(px(12.)).flex().items_center().gap(px(8.))
                         .child(div().flex_1().text_size(px(12.)).text_color(content(0.7)).child(format!("{} failing checks", failed.len())))
@@ -2071,7 +2076,7 @@ impl Inbox {
                     .children(checks.checks.iter().enumerate().map(|(ix, check)| {
                         let state = check.state.to_lowercase();
                         let color: Hsla = if matches!(state.as_str(), "success" | "neutral" | "skipped") { rgb(0x4ade80).into() }
-                            else if matches!(state.as_str(), "failure" | "failed" | "error" | "timed_out" | "cancelled" | "action_required") { rgb(0xf87171).into() }
+                            else if failed_check(&state) { rgb(0xf87171).into() }
                             else { rgb(0xfbbf24).into() };
                         let url = check.url.clone();
                         div().id(("inbox-check", ix)).py(px(12.)).border_b_1().border_color(content(0.07)).flex().items_center().gap(px(10.))
@@ -2098,12 +2103,12 @@ impl Inbox {
             || (self.state.source == "linear" && !self.state.hidden_linear_teams.is_empty())
             || (self.state.source == "jira" && !self.state.hidden_jira_projects.is_empty())
     }
-    fn filters_changed(&mut self, refetch: bool, cx: &mut Context<Self>) {
+    pub(super) fn filters_changed(&mut self, refetch: bool, cx: &mut Context<Self>) {
         self.save();
         if let Some(item) = self.visible_items(cx).first() {
             self.select(item.key(), cx);
         } else {
-            self.selected = None;
+            self.deselect(cx);
         }
         if refetch {
             self.refresh(cx);
@@ -2889,6 +2894,7 @@ impl gpui::Render for Inbox {
                     .child(div().flex_1().min_w_0().min_h_0().child(detail)),
             )
             .when_some(self.error.clone(), |d, text| d.child(error(text)))
+            .when_some(self.sessions_error.clone(), |d, text| d.child(error(text)))
             .when(self.filters_open, |d| d.child(self.filters_menu(cx)))
             .when(self.connections_open, |d| d.child(self.connection_menu(cx)))
             .when(self.project_picker, |d| d.child(self.project_menu(cx)))
@@ -2945,7 +2951,7 @@ mod tests {
                     id: format!("comment-{ix}"), body: (0..30).map(|line| format!("### Finding {line}\n\nReview **retry handling** in `src/main.rs` before returning.\n\n")).collect(),
                     created_at: format!("2026-10-22T08:{:02}:00Z", ix % 60), ..Default::default()
                 }).collect::<Vec<_>>();
-                view.comments = comments.iter().map(|comment| (comment.clone(), cx.new(|cx| document::InboxDocument::new(comment.body.clone(), PathBuf::from("/repo"), PathBuf::new(), cx)))).collect();
+                view.documents = comments.iter().map(|comment| (comment.id.clone(), (body_key(&comment.body), cx.new(|cx| document::InboxDocument::new(comment.body.clone(), PathBuf::from("/repo"), PathBuf::new(), cx))))).collect();
                 view.thread = Some(Thread { comments, ..Default::default() });
                 view.rebuild_activity(); view
             });
@@ -3021,7 +3027,7 @@ mod tests {
 
                     assert_eq!(inbox.selected, None);
                     assert!(inbox.details.is_none() && inbox.thread.is_none());
-                    assert!(inbox.document.is_none() && inbox.comments.is_empty());
+                    assert!(inbox.document.is_none() && inbox.documents.is_empty());
                     assert!(!inbox.detail_loading);
                     assert_ne!(
                         inbox.detail_generation, request,
@@ -3049,8 +3055,8 @@ mod tests {
             .update(cx, |fixture, _, cx| {
                 fixture.inbox.update(cx, |inbox, cx| {
                     let measured = inbox
-                        .comments
-                        .iter()
+                        .documents
+                        .values()
                         .filter(|(_, doc)| doc.read(cx).measured_rows() > 0)
                         .count();
                     assert!(
@@ -3107,13 +3113,8 @@ mod tests {
                     let Activity::Comment(comment) = &inbox.activity[0] else {
                         panic!()
                     };
-                    let id = comment.id.clone();
-                    let doc = &inbox
-                        .comments
-                        .iter()
-                        .find(|(comment, _)| comment.id == id)
-                        .unwrap()
-                        .1;
+                    let id = inbox.thread.as_ref().unwrap().comments[*comment].id.clone();
+                    let doc = &inbox.documents[&id].1;
                     let previous = doc.read(cx).measured_rows();
                     inbox.expanded_comments.insert(id.clone());
                     inbox.summary_scroll.remeasure();
@@ -3125,17 +3126,12 @@ mod tests {
         window
             .update(cx, |fixture, _, cx| {
                 fixture.inbox.update(cx, |inbox, cx| {
-                    let doc = &inbox
-                        .comments
-                        .iter()
-                        .find(|(comment, _)| comment.id == id)
-                        .unwrap()
-                        .1;
+                    let doc = &inbox.documents[&id].1;
                     assert!(doc.read(cx).measured_rows() > previous);
                     let Activity::Comment(first) = &inbox.activity[0] else {
                         panic!()
                     };
-                    assert_eq!(first.id, id);
+                    assert_eq!(inbox.thread.as_ref().unwrap().comments[*first].id, id);
                     assert_eq!(inbox.summary_scroll.logical_scroll_top().item_ix, 0);
                 })
             })
@@ -3213,7 +3209,9 @@ mod tests {
                             cx,
                         )
                     });
-                    inbox.comments.push((comment.clone(), doc));
+                    inbox
+                        .documents
+                        .insert(comment.id.clone(), (body_key(&comment.body), doc));
                     inbox.thread.as_mut().unwrap().comments.push(comment);
                     inbox.rebuild_activity();
                     before

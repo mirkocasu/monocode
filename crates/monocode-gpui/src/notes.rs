@@ -783,7 +783,7 @@ impl Notes {
                     )
                     .child(
                         note.project_name()
-                            .and_then(|_| note.source_cwd.as_deref())
+                            .and(note.source_cwd.as_deref())
                             .map(|path| self.project_label(path))
                             .unwrap_or_else(|| "No project".into()),
                     )

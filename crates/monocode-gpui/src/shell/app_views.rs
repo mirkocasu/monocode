@@ -315,7 +315,7 @@ impl Shell {
         self.prepare_app_view(window, cx);
         self.ensure_background_inbox(window, cx);
         if let Some(inbox) = &self.inbox {
-            inbox.update(cx, |inbox, cx| inbox.refresh(cx));
+            inbox.update(cx, |inbox, cx| inbox.refresh_unless_loading(cx));
         }
         self.show_app_view(AppView::Inbox, window, cx);
     }
@@ -416,11 +416,8 @@ impl Shell {
                 let connections = self
                     .inbox
                     .as_ref()
-                    .map(|inbox| inbox.read(cx).connection_statuses())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(provider, (connected, _))| (provider, connected))
-                    .collect();
+                    .map(|inbox| inbox.read(cx).connected_providers())
+                    .unwrap_or_default();
                 view.set_trigger_connections(connections, cx);
                 view.set_context(cwd, projects, cx);
                 if !fresh {
