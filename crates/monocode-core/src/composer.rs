@@ -242,15 +242,20 @@ pub fn prepare_prompt(
     attachments: &[PathBuf],
     disabled_skills: &[String],
 ) -> Result<String, String> {
-    expand_prompt(text, cwd, attachments, || {
-        crate::skills::list_skills(cwd.to_owned(), Some(disabled_skills.to_vec()))
-    })
+    expand_prompt(
+        text,
+        cwd,
+        attachments,
+        disabled_skills,
+        crate::skills::list_skills,
+    )
 }
 fn expand_prompt(
     text: &str,
     cwd: &str,
     attachments: &[PathBuf],
-    skills: impl FnOnce() -> Result<Vec<DiscoveredSkill>, String>,
+    disabled_skills: &[String],
+    discover: impl FnOnce(String, Option<Vec<String>>) -> Result<Vec<DiscoveredSkill>, String>,
 ) -> Result<String, String> {
     validate_attachments(attachments)?;
     let live = live_text(text);
@@ -258,7 +263,7 @@ fn expand_prompt(
     let mut context_bytes = 0;
     let invoked = invoked_skills(&live);
     if !invoked.is_empty() {
-        for skill in skills()? {
+        for skill in discover(cwd.to_owned(), Some(disabled_skills.to_vec()))? {
             if invoked.contains(skill.name.as_str()) {
                 let body = read_text(Path::new(&skill.path), 256 * 1024)?;
                 context_bytes += body.len();
@@ -556,7 +561,8 @@ mod tests {
             "/native-test-skill do it",
             root.to_str().unwrap(),
             &[file],
-            || Ok(vec![found]),
+            &[],
+            |_, _| Ok(vec![found]),
         )
         .unwrap();
         assert!(prompt.contains("Inspect before edits."));
@@ -569,16 +575,19 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let disabled = skill(project.path(), "review", "Disabled project review.");
         skill(home.path(), "review", "Personal review.");
+        // list_skills reads the real home folder; this discovery reads a
+        // temporary one with the disabled list the prompt hands it.
         let prompt = expand_prompt(
             "/review this",
             project.path().to_str().unwrap(),
             &[],
-            || {
+            std::slice::from_ref(&disabled.path),
+            |cwd, disabled| {
                 Ok(crate::skills::list_skills_from(
-                    project.path(),
+                    Path::new(&cwd),
                     Some(home.path()),
                     None,
-                    Some(std::slice::from_ref(&disabled.path)),
+                    disabled.as_deref(),
                 ))
             },
         )
@@ -592,7 +601,7 @@ mod tests {
         let cwd = temp.path().to_str().unwrap();
         let discovers = |text: &str| {
             let mut discovered = false;
-            expand_prompt(text, cwd, &[], || {
+            expand_prompt(text, cwd, &[], &[], |_, _| {
                 discovered = true;
                 Ok(Vec::new())
             })
@@ -613,7 +622,7 @@ mod tests {
         let deploy = skill(root, "deploy", "Deploy instructions.");
         std::fs::write(root.join("secret.txt"), "x").unwrap();
         let text = "Explain this:\n```sh\n/deploy @secret.txt\n```\n~~~\n/deploy\n~~~\nand `run /deploy @secret.txt` ``a ` /deploy``";
-        let prompt = expand_prompt(text, root.to_str().unwrap(), &[], || {
+        let prompt = expand_prompt(text, root.to_str().unwrap(), &[], &[], |_, _| {
             Ok(vec![deploy.clone()])
         })
         .unwrap();
@@ -622,7 +631,8 @@ mod tests {
             "```\nunclosed\n```\n/deploy @secret.txt",
             root.to_str().unwrap(),
             &[],
-            || Ok(vec![deploy]),
+            &[],
+            |_, _| Ok(vec![deploy]),
         )
         .unwrap();
         assert!(prompt.contains("Deploy instructions."));
