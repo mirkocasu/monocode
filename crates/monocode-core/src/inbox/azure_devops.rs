@@ -411,6 +411,16 @@ fn azure_devops_mr_diff_for(
     );
     let response = azure_get(config, &changes_path)?;
     let changes = parse_iteration_change_list(&response.value);
+    assemble_diff(&changes, response.truncated, |change| {
+        diff_iteration_file(config, &project, &repo_name, change, &source_sha, &base_sha)
+    })
+}
+
+fn assemble_diff(
+    changes: &[IterationChange],
+    mut truncated: bool,
+    mut diff_file: impl FnMut(&IterationChange) -> Result<FileDiff, String>,
+) -> Result<AzureDevOpsMrDiff, String> {
     let mut files: Vec<AzureDevOpsMrFile> = changes
         .iter()
         .map(|change| AzureDevOpsMrFile {
@@ -422,15 +432,17 @@ fn azure_devops_mr_diff_for(
     let mut patch = String::new();
     let mut additions = 0_i64;
     let mut deletions = 0_i64;
-    let mut truncated = response.truncated;
     let mut hunked = 0_usize;
+    let mut read_any = false;
     let mut failure = None;
     for (index, change) in changes.iter().enumerate() {
         if hunked >= MAX_DIFF_HUNK_FILES {
             truncated = true;
             break;
         }
-        match diff_iteration_file(config, &project, &repo_name, change, &source_sha, &base_sha) {
+        let diff = diff_file(change);
+        read_any |= diff.is_ok();
+        match diff {
             Ok(FileDiff::Ready {
                 additions: file_adds,
                 deletions: file_dels,
@@ -463,7 +475,7 @@ fn azure_devops_mr_diff_for(
             }
         }
     }
-    if let Some(error) = failure.filter(|_| hunked == 0) {
+    if let Some(error) = failure.filter(|_| !read_any) {
         return Err(error);
     }
     Ok(AzureDevOpsMrDiff {
@@ -2000,5 +2012,25 @@ mod tests {
             wit_web_url("https://dev.azure.com/acme/", &item.repo, item.number),
             "https://dev.azure.com/acme/My%20Team/_workitems/edit/7"
         );
+    }
+
+    #[test]
+    fn unreadable_files_mark_the_diff_incomplete_and_fail_it_only_when_none_was_read() {
+        let changes: Vec<_> = ["big.bin", "gone.rs"]
+            .into_iter()
+            .map(|path| IterationChange {
+                path: path.into(),
+                change_type: "edit".into(),
+            })
+            .collect();
+        let diff = assemble_diff(&changes, false, |change| match change.path.as_str() {
+            "big.bin" => Ok(FileDiff::Skipped { too_large: false }),
+            _ => Err("Azure DevOps request failed (500)".into()),
+        })
+        .unwrap();
+        assert!(diff.truncated);
+        assert_eq!(diff.files.len(), 2);
+        let error = assemble_diff(&changes, false, |_| Err("expired token".into())).unwrap_err();
+        assert_eq!(error, "expired token");
     }
 }
