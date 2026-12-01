@@ -545,9 +545,9 @@ fn write_json_config(
     path: &Path,
     update: impl FnOnce(&mut Value) -> Result<(), String>,
 ) -> Result<(), String> {
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let parent = path.parent().ok_or("Invalid config path")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    // The lock stays beside the link, out of the folder it points into.
     let lock_path = parent.join(format!(
         ".{}.lock",
         path.file_name()
@@ -562,6 +562,7 @@ fn write_json_config(
         .open(lock_path)
         .map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let raw = if path.exists() {
         Some(std::fs::read_to_string(&path).map_err(|e| e.to_string())?)
     } else {
@@ -1518,6 +1519,12 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
+        assert_eq!(
+            std::fs::read_dir(dotfiles.parent().unwrap())
+                .unwrap()
+                .count(),
+            1
+        );
         let raw = std::fs::read_to_string(&dotfiles).unwrap();
         assert!(raw.contains("// shared"));
         assert_eq!(
