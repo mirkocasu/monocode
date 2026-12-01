@@ -189,8 +189,9 @@ impl Conversation {
             crate::transcript::git_turns::latest_commit(self.transcript.read(cx).source_rows());
         let work = cx.background_executor().spawn(async move {
             let cwd = Path::new(&work_cwd);
-            let changes = monocode_core::git::session_changes(cwd, &paths);
-            let unpushed = commit.is_some_and(|commit| monocode_core::git::unpushed(cwd, &commit));
+            let changes = monocode_core::git::session_changes(cwd, &paths).unwrap_or_default();
+            let unpushed = commit
+                .is_some_and(|commit| monocode_core::git::unpushed(cwd, &commit).unwrap_or(false));
             (changes, unpushed)
         });
         cx.spawn(async move |this, cx| {

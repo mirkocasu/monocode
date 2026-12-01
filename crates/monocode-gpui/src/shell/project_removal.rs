@@ -2,6 +2,7 @@
 //! external editor (useProjectMenu.tsx and App.tsx's onRemoveProject).
 use super::*;
 use monocode_core::external_editor::{self, ExternalEditor};
+use monocode_core::util::paths::is_remote_path;
 
 impl Shell {
     /// Finds installed editors once, off the main thread; the first lookup
@@ -20,7 +21,7 @@ impl Shell {
         let item = MenuAction::new("external-editor", "Open in editor").icon("app-window");
         let none =
             |label: &str| vec![MenuAction::new("external-editor:none", label).disabled(true)];
-        if path.starts_with("remote://") {
+        if is_remote_path(path) {
             return item
                 .disabled(true)
                 .submenu(none("Remote folders stay on their host"));

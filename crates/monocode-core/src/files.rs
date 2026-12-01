@@ -40,7 +40,7 @@ pub struct DirEntry {
 /// Immediate children of `path` (project tree). Folders first, then natural name order.
 pub fn list_dir(path: &Path) -> Result<Vec<DirEntry>, String> {
     if remote::is_remote(path) {
-        return remote::command("list_dir", serde_json::json!({"path":path}));
+        return remote::command(remote::Command::ListDir, serde_json::json!({"path":path}));
     }
     let dir = expand_home(path);
     let reader = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -277,7 +277,7 @@ fn entry_exists(path: &Path) -> bool {
 pub fn create_path(parent: &Path, name: &str, is_dir: bool) -> Result<String, String> {
     if remote::is_remote(parent) {
         return remote::command(
-            "create_path",
+            remote::Command::CreatePath,
             serde_json::json!({"parent":parent,"name":name,"isDir":is_dir}),
         );
     }
@@ -310,7 +310,10 @@ pub fn create_path(parent: &Path, name: &str, is_dir: bool) -> Result<String, St
 /// Rename `path` to `name` (relative to the current parent; `/` nests).
 pub fn rename_path(path: &Path, name: &str) -> Result<String, String> {
     if remote::is_remote(path) {
-        return remote::command("rename_path", serde_json::json!({"path":path,"name":name}));
+        return remote::command(
+            remote::Command::RenamePath,
+            serde_json::json!({"path":path,"name":name}),
+        );
     }
     let from = expand_home(path);
     if !entry_exists(&from) {
@@ -356,7 +359,10 @@ pub fn rename_path(path: &Path, name: &str) -> Result<String, String> {
 /// Permanently delete a file or folder (not the trash).
 pub fn delete_path(path: &Path) -> Result<(), String> {
     if remote::is_remote(path) {
-        return remote::command("delete_path", serde_json::json!({"path":path}));
+        return remote::command(
+            remote::Command::DeletePath,
+            serde_json::json!({"path":path}),
+        );
     }
     let path = expand_home(path);
     let Ok(meta) = path.symlink_metadata() else {
@@ -374,7 +380,7 @@ pub fn delete_path(path: &Path) -> Result<(), String> {
 pub fn copy_path(from: &Path, dest_parent: &Path) -> Result<String, String> {
     if remote::is_remote(from) || remote::is_remote(dest_parent) {
         return remote::command(
-            "copy_path",
+            remote::Command::CopyPath,
             serde_json::json!({"from":from,"destParent":dest_parent}),
         );
     }
@@ -402,7 +408,7 @@ pub fn copy_path(from: &Path, dest_parent: &Path) -> Result<String, String> {
 pub fn move_path(from: &Path, dest_parent: &Path) -> Result<String, String> {
     if remote::is_remote(from) || remote::is_remote(dest_parent) {
         return remote::command(
-            "move_path",
+            remote::Command::MovePath,
             serde_json::json!({"from":from,"destParent":dest_parent}),
         );
     }

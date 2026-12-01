@@ -1,10 +1,11 @@
 //! Project indexes are fetched on workers; opening a row materializes the chat.
 use super::*;
+use monocode_core::util::paths::is_remote_path;
 use serde_json::json;
 
 impl Shell {
     pub(super) fn refresh_remote_projects(&mut self, cx: &mut Context<Self>) {
-        if self.remote_refreshing || !self.workspace.project.starts_with("remote://") {
+        if self.remote_refreshing || !is_remote_path(&self.workspace.project) {
             return;
         }
         self.remote_refreshing = true;

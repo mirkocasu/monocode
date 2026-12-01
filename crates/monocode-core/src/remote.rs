@@ -1,6 +1,7 @@
 //! Remote host connections. The renderer receives machine metadata, never the
 //! saved bearer credential. Workspace requests never fall back to local calls.
 pub mod attachments;
+pub mod commands;
 pub mod protocol;
 mod ssh;
 pub mod ssh_askpass;
@@ -371,7 +372,7 @@ impl Connections {
                 .entry("supportedProviders")
                 .or_insert_with(|| json!(protocol::supported_providers()));
         }
-        if !supported_remote_method(method) {
+        if !commands::method_supported(method) {
             return Err("Unsupported remote operation".into());
         }
         let machine = {
@@ -418,43 +419,6 @@ impl Connections {
         }
         Ok(result)
     }
-}
-
-fn supported_remote_method(method: &str) -> bool {
-    matches!(
-        method,
-        "environment.describe"
-            | "projects.list"
-            | "projects.browse"
-            | "projects.open"
-            | "models.list"
-            | "sessions.list"
-            | "sessions.update"
-            | "sessions.delete"
-            | "sessions.sync"
-            | "sessions.syncChunk"
-            | "commands.dispatch"
-            | "attachments.upload"
-            | "attachments.read"
-            | "devices.revokeSelf"
-            | "git.diff"
-            | "git.branches"
-            | "git.switch"
-            | "git.createBranch"
-            | "git.worktrees"
-            | "git.worktreeCreate"
-            | "files.read"
-            | "files.list"
-            | "files.index"
-            | "workspace.run"
-            | "files.search"
-            | "files.searchContent"
-            | "files.create"
-            | "files.write"
-            | "git.index"
-            | "git.fileDiff"
-            | "git.action"
-    )
 }
 
 impl Connections {
@@ -827,7 +791,7 @@ mod tests {
         );
         assert_eq!(
             connections
-                .request("missing", "files.read", json!({ "path": "/tmp/private" }))
+                .request("missing", "sessions.list", json!({}))
                 .unwrap_err(),
             "Machine is no longer connected"
         );
@@ -878,9 +842,9 @@ mod tests {
             "attachments.upload",
             "attachments.read",
         ] {
-            assert!(supported_remote_method(method), "{method}");
+            assert!(commands::method_supported(method), "{method}");
         }
-        assert!(!supported_remote_method("git.arbitrary"));
+        assert!(!commands::method_supported("git.arbitrary"));
     }
     #[test]
     fn endpoints_require_an_encrypted_route_and_no_embedded_secrets() {

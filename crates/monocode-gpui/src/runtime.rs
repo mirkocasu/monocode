@@ -1,5 +1,6 @@
 use monocode_core::agent::{Control, Landing, Settings, TurnRequest};
 use monocode_core::transcript::{Role as RowRole, set_tool_call, tool_call, tool_calls};
+use monocode_core::util::paths::is_remote_path;
 use monocode_core::{
     provider::{self, Event, Kind, Request},
     store::{Session, Store},
@@ -88,7 +89,7 @@ pub(crate) fn run_turn(
     cancel: Arc<AtomicBool>,
     tx: async_channel::Sender<Update>,
 ) {
-    if summary.cwd.starts_with("remote://") {
+    if is_remote_path(&summary.cwd) {
         remote::run(
             summary, prompt, settings, launch, controls, store, cancel, tx,
         );

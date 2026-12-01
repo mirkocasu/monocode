@@ -1,5 +1,6 @@
 //! RemoteSession.tsx's host observation and composer restrictions.
 use super::*;
+use monocode_core::util::paths::is_remote_path;
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -22,7 +23,7 @@ impl State {
 }
 impl Conversation {
     pub(super) fn is_remote(&self) -> bool {
-        self.summary.cwd.starts_with("remote://")
+        is_remote_path(&self.summary.cwd)
     }
     pub(crate) fn remote_connection_error(&mut self, error: &str, cx: &mut Context<Self>) {
         if self.is_remote() && !self.busy {

@@ -9,6 +9,7 @@ use crate::{
     pickers,
 };
 use gpui::{EntityId, Task};
+use monocode_core::util::paths::is_remote_path;
 use monocode_core::{
     agent::{AccessMode, Settings, TurnInfo},
     mobile::{Event, Invite, MobileHost, Push, Request, Status, WatchStart, notify, watch},
@@ -2307,7 +2308,7 @@ fn saved_snapshot(saved: &Saved) -> Snapshot<'_> {
                 settings: &saved.settings,
                 receipts: &saved.receipts,
                 busy: false,
-                remote: saved.cwd.starts_with("remote://"),
+                remote: is_remote_path(&saved.cwd),
             },
             saved.settings.usage_limit.as_ref(),
         ),

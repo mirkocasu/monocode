@@ -15,6 +15,7 @@ use gpui::{
     Pixels, Point, Role, SharedString, StyleRefinement, Task, Window, div, point, prelude::*, px,
     rgb,
 };
+use monocode_core::util::paths::is_remote_path;
 use std::time::{Duration, Instant};
 
 /// useAnimatedReorder's drag of one dock tab along the strip.
@@ -173,7 +174,7 @@ impl Shell {
     pub(super) fn terminal_in_panel(&self, cx: &App) -> bool {
         self.workspace.preferences.terminal_placement() == "panel"
             && !self.workspace.classic_layout
-            && !self.workspace.project.starts_with("remote://")
+            && !is_remote_path(&self.workspace.project)
             && !self.mono_active(cx)
             && self.git.read(cx).available()
     }
@@ -181,7 +182,7 @@ impl Shell {
     /// actions and the footer button.
     pub(super) fn terminal_in_title(&self) -> bool {
         self.workspace.preferences.terminal_placement() == "title"
-            && !self.workspace.project.starts_with("remote://")
+            && !is_remote_path(&self.workspace.project)
     }
     pub(super) fn panel_terminal_shown(&self, cx: &App) -> bool {
         self.workspace.right_panel_open

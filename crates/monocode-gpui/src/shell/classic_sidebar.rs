@@ -5,6 +5,7 @@ use crate::motion::reorder::{Reorder, Shifts};
 use crate::right_panel::RightTab;
 use crate::ui::{icon, icon_button};
 use crate::worktree_switcher::{Event, TabSession, WorktreeSwitcher};
+use monocode_core::util::paths::is_remote_path;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) enum ClassicSidebarTab {
@@ -372,7 +373,7 @@ impl Shell {
     fn classic_workspace_picker(&self, cx: &Context<Self>) -> AnyElement {
         if self.workspace.project.is_empty()
             || self.workspace.project == "~"
-            || self.workspace.project.starts_with("remote://")
+            || is_remote_path(&self.workspace.project)
         {
             return div()
                 .flex_1()

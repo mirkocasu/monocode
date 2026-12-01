@@ -35,14 +35,21 @@ pub struct Snapshot {
 /// checkout hooks, which inherit it. Callers that pass paths say
 /// `--literal-pathspecs`.
 pub(crate) fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    if crate::files::remote::is_remote(cwd) {
-        return Err("This isn’t available for projects on another machine yet.".into());
-    }
+    refuse_remote(cwd)?;
     let out = crate::util::git::git(cwd)
         .default_pathspecs()
         .args(args)
         .checked()?;
     String::from_utf8(out).map_err(|e| e.to_string())
+}
+/// What a status query answers for a working copy on another machine, where
+/// it cannot run: not "clean", which is a finding about a checkout it never saw.
+pub const UNSUPPORTED: &str = "This isn’t available for projects on another machine yet.";
+fn refuse_remote(cwd: &Path) -> Result<(), String> {
+    if crate::files::remote::is_remote(cwd) {
+        return Err(UNSUPPORTED.into());
+    }
+    Ok(())
 }
 /// A checkout found from the folders above a path, without running git.
 pub struct Checkout {
@@ -111,17 +118,19 @@ impl SessionChanges {
 }
 /// Whether any of `paths` has uncommitted changes, staged or not. Paths
 /// outside the checkout count as clean. Never takes Git's index lock.
-pub fn uncommitted(cwd: &Path, paths: &[String]) -> bool {
-    session_changes(cwd, paths).uncommitted()
+/// A working copy on another machine answers `UNSUPPORTED` rather than clean.
+pub fn uncommitted(cwd: &Path, paths: &[String]) -> Result<bool, String> {
+    Ok(session_changes(cwd, paths)?.uncommitted())
 }
 /// Which of `paths`' uncommitted changes are staged, as `uncommitted` reads them.
-pub fn session_changes(cwd: &Path, paths: &[String]) -> SessionChanges {
+pub fn session_changes(cwd: &Path, paths: &[String]) -> Result<SessionChanges, String> {
+    refuse_remote(cwd)?;
     let mut changes = SessionChanges::default();
     if paths.is_empty() {
-        return changes;
+        return Ok(changes);
     }
     let Ok(root) = git(cwd, &["rev-parse", "--show-toplevel"]) else {
-        return changes;
+        return Ok(changes);
     };
     let root = Path::new(root.trim());
     let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
@@ -141,7 +150,7 @@ pub fn session_changes(cwd: &Path, paths: &[String]) -> SessionChanges {
         .map(|path| path.to_string_lossy().into_owned())
         .collect();
     if inside.is_empty() {
-        return changes;
+        return Ok(changes);
     }
     let mut args = vec![
         "--literal-pathspecs",
@@ -154,22 +163,23 @@ pub fn session_changes(cwd: &Path, paths: &[String]) -> SessionChanges {
     ];
     args.extend(inside.iter().map(String::as_str));
     let Ok(out) = git(&root, &args) else {
-        return changes;
+        return Ok(changes);
     };
     for entry in crate::scm::parse_status(&out).1 {
         changes.staged |= entry.staged;
         changes.unstaged |= entry.unstaged;
     }
-    changes
+    Ok(changes)
 }
 /// `commit` is on the current branch but on no remote-tracking branch yet.
-pub fn unpushed(cwd: &Path, commit: &str) -> bool {
+pub fn unpushed(cwd: &Path, commit: &str) -> Result<bool, String> {
+    refuse_remote(cwd)?;
     if commit.is_empty() || commit.starts_with('-') {
-        return false;
+        return Ok(false);
     }
     let on_branch = git(cwd, &["symbolic-ref", "-q", "HEAD"]).is_ok()
         && git(cwd, &["merge-base", "--is-ancestor", commit, "HEAD"]).is_ok();
-    on_branch && crate::scm::pushed(cwd, commit) == Some(false)
+    Ok(on_branch && crate::scm::pushed(cwd, commit) == Some(false))
 }
 /// One file of a commit, as `git show --numstat` counts it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -479,7 +489,10 @@ mod tests {
         for name in ["a[1].rs", "a1.rs"] {
             std::fs::write(cwd.join(name), "base\n").unwrap();
         }
-        assert!(uncommitted(&cwd, &["a[1].rs".into()]), "unborn repository");
+        assert!(
+            uncommitted(&cwd, &["a[1].rs".into()]).unwrap(),
+            "unborn repository"
+        );
         git(&cwd, &["add", "."]).unwrap();
         git(
             &cwd,
@@ -494,41 +507,68 @@ mod tests {
             .into_owned();
         std::fs::write(&outside, "outside\n").unwrap();
         std::fs::write(cwd.join("a1.rs"), "another session\n").unwrap();
-        assert!(!uncommitted(&cwd, &[]));
+        assert!(!uncommitted(&cwd, &[]).unwrap());
         assert!(
-            !uncommitted(&cwd, &own),
+            !uncommitted(&cwd, &own).unwrap(),
             "pathspec metacharacters are literal"
         );
-        assert!(!uncommitted(&cwd, std::slice::from_ref(&outside)));
+        assert!(!uncommitted(&cwd, std::slice::from_ref(&outside)).unwrap());
 
         std::fs::write(cwd.join("a[1].rs"), "this session\n").unwrap();
-        assert!(uncommitted(&cwd, &own));
-        assert!(uncommitted(&cwd, &["./a[1].rs".into()]));
-        assert!(uncommitted(&cwd, &[outside, own[0].clone()]));
+        assert!(uncommitted(&cwd, &own).unwrap());
+        assert!(uncommitted(&cwd, &["./a[1].rs".into()]).unwrap());
+        assert!(uncommitted(&cwd, &[outside, own[0].clone()]).unwrap());
         let nested = cwd.join("nested");
         std::fs::create_dir(&nested).unwrap();
-        assert!(uncommitted(&nested, &["../a[1].rs".into()]));
-        assert!(uncommitted(&nested, &own));
+        assert!(uncommitted(&nested, &["../a[1].rs".into()]).unwrap());
+        assert!(uncommitted(&nested, &own).unwrap());
 
         git(&cwd, &["--literal-pathspecs", "add", "--", "a[1].rs"]).unwrap();
-        assert!(uncommitted(&cwd, &own), "Stage is still uncommitted");
+        assert!(
+            uncommitted(&cwd, &own).unwrap(),
+            "Stage is still uncommitted"
+        );
         git(
             &cwd,
             &["-c", "commit.gpgsign=false", "commit", "-m", "Own edits"],
         )
         .unwrap();
-        assert!(!uncommitted(&cwd, &own), "other dirty files do not count");
+        assert!(
+            !uncommitted(&cwd, &own).unwrap(),
+            "other dirty files do not count"
+        );
 
         std::fs::remove_file(cwd.join("a[1].rs")).unwrap();
-        assert!(uncommitted(&cwd, &own), "deleted paths still count");
+        assert!(
+            uncommitted(&cwd, &own).unwrap(),
+            "deleted paths still count"
+        );
         std::fs::write(cwd.join("a[1].rs"), "this session\n").unwrap();
-        assert!(!uncommitted(&cwd, &own), "Undo clears the pill's condition");
+        assert!(
+            !uncommitted(&cwd, &own).unwrap(),
+            "Undo clears the pill's condition"
+        );
         std::fs::write(cwd.join("new file.rs"), "new\n").unwrap();
-        assert!(uncommitted(&cwd, &["new file.rs".into()]));
+        assert!(uncommitted(&cwd, &["new file.rs".into()]).unwrap());
         git(&cwd, &["mv", "--", "a[1].rs", "renamed.rs"]).unwrap();
-        assert!(uncommitted(&cwd, &own), "renamed source paths still count");
-        assert!(uncommitted(&cwd, &["renamed.rs".into()]));
-        assert!(!uncommitted(temp.path(), &own), "not a repository");
+        assert!(
+            uncommitted(&cwd, &own).unwrap(),
+            "renamed source paths still count"
+        );
+        assert!(uncommitted(&cwd, &["renamed.rs".into()]).unwrap());
+        assert!(!uncommitted(temp.path(), &own).unwrap(), "not a repository");
+    }
+
+    #[test]
+    fn status_queries_on_a_remote_working_copy_are_unsupported_not_clean() {
+        let remote = Path::new("remote://env/home/code");
+        let paths = ["a.rs".to_owned()];
+        assert_eq!(session_changes(remote, &paths).unwrap_err(), UNSUPPORTED);
+        assert_eq!(session_changes(remote, &[]).unwrap_err(), UNSUPPORTED);
+        assert_eq!(uncommitted(remote, &paths).unwrap_err(), UNSUPPORTED);
+        assert_eq!(unpushed(remote, "abc123").unwrap_err(), UNSUPPORTED);
+        assert_eq!(unpushed(remote, "").unwrap_err(), UNSUPPORTED);
+        assert_eq!(commit_files(remote, "abc123").unwrap_err(), UNSUPPORTED);
     }
 
     #[test]
@@ -545,17 +585,20 @@ mod tests {
         git(&cwd, &["add", "."]).unwrap();
         git(&cwd, &["commit", "-m", "Base"]).unwrap();
         let own = vec!["a.rs".to_owned(), "new.rs".to_owned()];
-        assert_eq!(session_changes(&cwd, &own), SessionChanges::default());
+        assert_eq!(
+            session_changes(&cwd, &own).unwrap(),
+            SessionChanges::default()
+        );
 
         std::fs::write(cwd.join("a.rs"), "edited\n").unwrap();
         std::fs::write(cwd.join("new.rs"), "new\n").unwrap();
-        let changes = session_changes(&cwd, &own);
+        let changes = session_changes(&cwd, &own).unwrap();
         assert!(!changes.staged && changes.unstaged);
         git(&cwd, &["add", "a.rs"]).unwrap();
-        let changes = session_changes(&cwd, &own);
+        let changes = session_changes(&cwd, &own).unwrap();
         assert!(changes.staged && changes.unstaged, "new.rs is untracked");
         git(&cwd, &["add", "new.rs"]).unwrap();
-        let changes = session_changes(&cwd, &own);
+        let changes = session_changes(&cwd, &own).unwrap();
         assert!(changes.staged && !changes.unstaged, "everything is staged");
 
         git(&cwd, &["commit", "-m", "Own edits"]).unwrap();
@@ -576,13 +619,13 @@ mod tests {
                 },
             ]
         );
-        assert!(unpushed(&cwd, &head), "no remote has it yet");
+        assert!(unpushed(&cwd, &head).unwrap(), "no remote has it yet");
         let remote = temp.path().join("remote.git");
         git(temp.path(), &["init", "--bare", remote.to_str().unwrap()]).unwrap();
         git(&cwd, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
         git(&cwd, &["push", "-u", "origin", "main"]).unwrap();
-        assert!(!unpushed(&cwd, &head), "pushed");
-        assert!(!unpushed(&cwd, "--all"));
+        assert!(!unpushed(&cwd, &head).unwrap(), "pushed");
+        assert!(!unpushed(&cwd, "--all").unwrap());
     }
 
     #[cfg(unix)]

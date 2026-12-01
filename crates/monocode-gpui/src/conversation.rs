@@ -55,6 +55,7 @@ pub(crate) use mobile::{
 };
 pub(crate) use mono::QueueChanged as MonoQueueChanged;
 pub(crate) use mono::Submitted as MonoSubmitted;
+use monocode_core::util::paths::is_remote_path;
 use monocode_core::{
     agent::{AccessMode, Approval, Control, Decision, Landing, Settings, TurnRequest},
     catalog::{self, Model},
@@ -356,7 +357,7 @@ impl Drop for Conversation {
         if let Some(cancel) = self.worktree_name_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
-        if !self.summary.cwd.starts_with("remote://") {
+        if !is_remote_path(&self.summary.cwd) {
             self.cancel.store(true, Ordering::Relaxed);
         }
         self.cancel_title_generation();

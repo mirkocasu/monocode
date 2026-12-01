@@ -5,6 +5,12 @@ use std::path::Path;
 
 pub const REMOTE_PATH_PREFIX: &str = "remote://";
 
+/// Whether `path` names a location on another machine. This is the one place
+/// the scheme is recognised; `parse_remote_path` goes on to split it.
+pub fn is_remote_path(path: &str) -> bool {
+    path.starts_with(REMOTE_PATH_PREFIX)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemotePath {
     pub environment_id: String,

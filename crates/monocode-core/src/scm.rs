@@ -122,7 +122,10 @@ const MAX_UNTRACKED_BYTES: u64 = 1024 * 1024;
 /// (gitignore-aware) files counted as additions.
 pub fn diff_stats(cwd: &Path) -> Result<DiffStats, String> {
     if remote_workspace::is_remote(cwd) {
-        return remote_workspace::command("git_diff_stats", json!({"cwd":cwd}));
+        return remote_workspace::command(
+            remote_workspace::Command::GitDiffStats,
+            json!({"cwd":cwd}),
+        );
     }
     Ok(diff_stats_for(&expand_home(cwd)))
 }
@@ -131,7 +134,10 @@ pub fn diff_stats(cwd: &Path) -> Result<DiffStats, String> {
 /// status, and branch/upstream synchronization metadata.
 pub fn diff_index(cwd: &Path) -> Result<DiffIndex, String> {
     if remote_workspace::is_remote(cwd) {
-        return remote_workspace::command("git_diff_index", json!({"cwd":cwd}));
+        return remote_workspace::command(
+            remote_workspace::Command::GitDiffIndex,
+            json!({"cwd":cwd}),
+        );
     }
     let root = expand_home(cwd);
     Ok(list_changes(&root)
@@ -146,7 +152,10 @@ pub fn diff_index(cwd: &Path) -> Result<DiffIndex, String> {
 /// Newest first, with parent SHAs for the graph.
 pub fn history(cwd: &Path, limit: Option<u32>) -> Result<History, String> {
     if remote_workspace::is_remote(cwd) {
-        return remote_workspace::command("git_history", json!({"cwd":cwd,"limit":limit}));
+        return remote_workspace::command(
+            remote_workspace::Command::GitHistory,
+            json!({"cwd":cwd,"limit":limit}),
+        );
     }
     history_for(&expand_home(cwd), limit)
 }
@@ -154,7 +163,10 @@ pub fn history(cwd: &Path, limit: Option<u32>) -> Result<History, String> {
 /// Stage a changed file or folder (`git add`).
 pub fn stage_file(cwd: &Path, relative: &str) -> Result<(), String> {
     if remote_workspace::is_remote(cwd) {
-        return remote_workspace::command("git_stage_file", json!({"cwd":cwd,"relative":relative}));
+        return remote_workspace::command(
+            remote_workspace::Command::GitStageFile,
+            json!({"cwd":cwd,"relative":relative}),
+        );
     }
     let root = expand_home(cwd);
     let relative = resolve_repo_path(&root, relative)?;
@@ -165,7 +177,7 @@ pub fn stage_file(cwd: &Path, relative: &str) -> Result<(), String> {
 pub fn unstage_file(cwd: &Path, relative: &str) -> Result<(), String> {
     if remote_workspace::is_remote(cwd) {
         return remote_workspace::command(
-            "git_unstage_file",
+            remote_workspace::Command::GitUnstageFile,
             json!({"cwd":cwd,"relative":relative}),
         );
     }
@@ -178,7 +190,7 @@ pub fn unstage_file(cwd: &Path, relative: &str) -> Result<(), String> {
 pub fn discard_file(cwd: &Path, relative: &str) -> Result<(), String> {
     if remote_workspace::is_remote(cwd) {
         return remote_workspace::command(
-            "git_discard_file",
+            remote_workspace::Command::GitDiscardFile,
             json!({"cwd":cwd,"relative":relative}),
         );
     }
@@ -188,7 +200,10 @@ pub fn discard_file(cwd: &Path, relative: &str) -> Result<(), String> {
 /// Stage every changed file in the repo.
 pub fn stage_all(cwd: &Path) -> Result<(), String> {
     if remote_workspace::is_remote(cwd) {
-        return remote_workspace::command("git_stage_all", json!({"cwd":cwd}));
+        return remote_workspace::command(
+            remote_workspace::Command::GitStageAll,
+            json!({"cwd":cwd}),
+        );
     }
     run(git(&expand_home(cwd)).args(["add", "-A", "--", "."]))
 }
@@ -196,7 +211,10 @@ pub fn stage_all(cwd: &Path) -> Result<(), String> {
 /// Unstage every staged file.
 pub fn unstage_all(cwd: &Path) -> Result<(), String> {
     if remote_workspace::is_remote(cwd) {
-        return remote_workspace::command("git_unstage_all", json!({"cwd":cwd}));
+        return remote_workspace::command(
+            remote_workspace::Command::GitUnstageAll,
+            json!({"cwd":cwd}),
+        );
     }
     run(git(&expand_home(cwd)).args(["restore", "--staged", "--", "."]))
 }
@@ -204,7 +222,10 @@ pub fn unstage_all(cwd: &Path) -> Result<(), String> {
 /// Discard every unstaged change (restore tracked files; delete untracked).
 pub fn discard_all(cwd: &Path) -> Result<(), String> {
     if remote_workspace::is_remote(cwd) {
-        return remote_workspace::command("git_discard_all", json!({"cwd":cwd}));
+        return remote_workspace::command(
+            remote_workspace::Command::GitDiscardAll,
+            json!({"cwd":cwd}),
+        );
     }
     let root = expand_home(cwd);
     let Some(status) = read_status(&root) else {
@@ -236,7 +257,7 @@ pub fn discard_all(cwd: &Path) -> Result<(), String> {
 pub fn commit(cwd: &Path, message: &str, amend: bool) -> Result<(), String> {
     if remote_workspace::is_remote(cwd) {
         return remote_workspace::command(
-            "git_commit",
+            remote_workspace::Command::GitCommit,
             json!({"cwd":cwd,"message":message,"amend":amend}),
         );
     }
@@ -247,7 +268,10 @@ pub fn commit(cwd: &Path, message: &str, amend: bool) -> Result<(), String> {
 /// Full message (subject and body) of the commit at HEAD.
 pub fn head_message(cwd: &Path) -> Result<String, String> {
     if remote_workspace::is_remote(cwd) {
-        return remote_workspace::command("git_head_message", json!({"cwd":cwd}));
+        return remote_workspace::command(
+            remote_workspace::Command::GitHeadMessage,
+            json!({"cwd":cwd}),
+        );
     }
     git(&expand_home(cwd))
         .args(["log", "-1", "--pretty=%B"])
@@ -258,7 +282,7 @@ pub fn head_message(cwd: &Path) -> Result<String, String> {
 /// Push the current branch to its upstream, or set upstream on first push.
 pub fn push(cwd: &Path) -> Result<(), String> {
     if remote_workspace::is_remote(cwd) {
-        return remote_workspace::command("git_push", json!({"cwd":cwd}));
+        return remote_workspace::command(remote_workspace::Command::GitPush, json!({"cwd":cwd}));
     }
     push_for(&expand_home(cwd))
 }
@@ -266,7 +290,7 @@ pub fn push(cwd: &Path) -> Result<(), String> {
 /// Fast-forward the current branch from its upstream.
 pub fn pull(cwd: &Path) -> Result<(), String> {
     if remote_workspace::is_remote(cwd) {
-        return remote_workspace::command("git_pull", json!({"cwd":cwd}));
+        return remote_workspace::command(remote_workspace::Command::GitPull, json!({"cwd":cwd}));
     }
     run(with_helpers(&expand_home(cwd)).args(["pull", "--ff-only"]))
 }
@@ -274,7 +298,7 @@ pub fn pull(cwd: &Path) -> Result<(), String> {
 /// Pull incoming commits, then push local commits.
 pub fn sync(cwd: &Path) -> Result<(), String> {
     if remote_workspace::is_remote(cwd) {
-        return remote_workspace::command("git_sync", json!({"cwd":cwd}));
+        return remote_workspace::command(remote_workspace::Command::GitSync, json!({"cwd":cwd}));
     }
     let root = expand_home(cwd);
     if upstream(&root).is_some() {
@@ -287,7 +311,10 @@ pub fn sync(cwd: &Path) -> Result<(), String> {
 /// Staged diff (or unstaged vs HEAD if nothing is staged) for commit text generation.
 pub fn staged_context(cwd: &Path) -> Result<StagedContext, String> {
     if remote_workspace::is_remote(cwd) {
-        return remote_workspace::command("git_staged_context", json!({"cwd":cwd}));
+        return remote_workspace::command(
+            remote_workspace::Command::GitStagedContext,
+            json!({"cwd":cwd}),
+        );
     }
     let root = expand_home(cwd);
     let root = root.as_path();
@@ -326,7 +353,10 @@ pub fn staged_context(cwd: &Path) -> Result<StagedContext, String> {
 /// Commits and diff between the default branch and HEAD, for PR text generation.
 pub fn range_context(cwd: &Path) -> Result<RangeContext, String> {
     if remote_workspace::is_remote(cwd) {
-        return remote_workspace::command("git_range_context", json!({"cwd":cwd}));
+        return remote_workspace::command(
+            remote_workspace::Command::GitRangeContext,
+            json!({"cwd":cwd}),
+        );
     }
     let root = expand_home(cwd);
     let root = root.as_path();
@@ -377,7 +407,10 @@ fn prompt_text(git: Git<'_>, units: usize) -> Option<String> {
 /// Latest pull request for the current branch, if `gh` can see one.
 pub fn pr_status(cwd: &Path) -> Result<Option<Pr>, String> {
     if remote_workspace::is_remote(cwd) {
-        return remote_workspace::command("git_pr_status", json!({"cwd":cwd}));
+        return remote_workspace::command(
+            remote_workspace::Command::GitPrStatus,
+            json!({"cwd":cwd}),
+        );
     }
     Ok(pr_status_for(&expand_home(cwd)))
 }
@@ -400,7 +433,7 @@ pub fn pr_create(
 ) -> Result<String, String> {
     if remote_workspace::is_remote(cwd) {
         return remote_workspace::command(
-            "git_pr_create",
+            remote_workspace::Command::GitPrCreate,
             json!({"cwd":cwd,"title":title,"body":body,"base":base,"head":head}),
         );
     }
