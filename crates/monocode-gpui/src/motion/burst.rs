@@ -18,22 +18,6 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    pub(crate) fn from_prompt(
-        prompt: &str,
-        settings: &monocode_core::agent::Settings,
-    ) -> Option<Self> {
-        if monocode_core::composer::consume_command(prompt, "visualize").is_some() {
-            Some(Self::Visualize)
-        } else if settings.orchestrator {
-            Some(Self::Orchestrator)
-        } else if settings.plan {
-            Some(Self::Plan)
-        } else if settings.operator {
-            Some(Self::Operator)
-        } else {
-            None
-        }
-    }
     /// Each component's CELEBRATE_MS.
     fn duration_ms(self) -> f32 {
         match self {

@@ -1,5 +1,4 @@
 pub(crate) mod attachments;
-
 pub(crate) mod dates;
 mod drafts;
 mod fence_highlights;
@@ -584,6 +583,25 @@ pub(crate) fn mono_work_label(source: &[Row], group: usize) -> String {
 }
 /// A reasoning summary's heading, as Codex writes them (`**Finding the repo**`),
 /// when it is short enough for a status line.
+/// The celebration a freshly sent prompt plays, if its mode has one.
+fn burst_kind(
+    prompt: &str,
+    settings: &monocode_core::agent::Settings,
+) -> Option<crate::motion::burst::Kind> {
+    use crate::motion::burst::Kind;
+    if monocode_core::composer::consume_command(prompt, "visualize").is_some() {
+        Some(Kind::Visualize)
+    } else if settings.orchestrator {
+        Some(Kind::Orchestrator)
+    } else if settings.plan {
+        Some(Kind::Plan)
+    } else if settings.operator {
+        Some(Kind::Operator)
+    } else {
+        None
+    }
+}
+
 fn reasoning_heading(text: &str) -> Option<String> {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
     let heading = line
@@ -2929,7 +2947,7 @@ impl TranscriptView {
         }
         submitted.begin(RowRole::Assistant);
         if !settings.internal_message && !self.mono && self.visible && !cx.reduce_motion() {
-            self.burst = crate::motion::burst::Kind::from_prompt(prompt, settings)
+            self.burst = burst_kind(prompt, settings)
                 .map(|kind| crate::motion::burst::Burst::new(self.source.len(), kind));
         }
         if self.mono {
