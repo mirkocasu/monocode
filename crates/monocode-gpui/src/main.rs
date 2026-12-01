@@ -79,6 +79,7 @@ mod right_panel;
 mod runtime;
 mod search;
 mod send_morph;
+mod services;
 mod session_mark;
 mod session_review;
 mod settings;
@@ -128,8 +129,12 @@ fn quit(cx: &mut App) {
     .detach();
 }
 
-/// Quit, then relaunch the same app once this process has exited.
+/// Quit, then relaunch the same app once this process has exited. Like `quit`,
+/// it waits for a running update installation.
 fn restart(cx: &mut App) {
+    if notifications::updater::defer_restart(cx) {
+        return;
+    }
     let shutdown = cx
         .background_executor()
         .spawn(async { monocode_core::process::shutdown_all() });
@@ -140,7 +145,8 @@ fn restart(cx: &mut App) {
     .detach();
 }
 
-fn data_dir() -> PathBuf {
+/// Where development builds keep their database.
+fn dev_data_dir() -> PathBuf {
     if let Some(path) = std::env::var_os("MONOCODE_NATIVE_DATA_DIR") {
         return path.into();
     }
@@ -293,7 +299,7 @@ fn main() {
     let database = if use_monocode {
         monocode_db
     } else {
-        data_dir().join("monocode.db")
+        dev_data_dir().join("monocode.db")
     };
     if !use_monocode
         && database
@@ -334,16 +340,11 @@ fn main() {
         }
         return;
     }
-    monocode_core::checkpoint::init(
-        database
-            .parent()
-            .unwrap_or(std::path::Path::new("."))
-            .join("checkpoints"),
-    );
     let saved = db.ui_state().unwrap_or_else(|e| {
         eprintln!("Cannot read workspace settings: {e}");
         None
     });
+    let saved_sessions = db.sessions().ok();
     let existing_project = if use_monocode {
         saved
             .as_deref()
@@ -355,9 +356,9 @@ fn main() {
                     .map(str::to_owned)
             })
             .or_else(|| {
-                db.sessions()
-                    .ok()
-                    .and_then(|sessions| sessions.into_iter().find(|s| !s.archived).map(|s| s.cwd))
+                saved_sessions.as_ref().and_then(|sessions| {
+                    sessions.iter().find(|s| !s.archived).map(|s| s.cwd.clone())
+                })
             })
     } else {
         None
@@ -369,9 +370,9 @@ fn main() {
     } else if explicit_cwd || std::path::Path::new(&cwd).parent().is_some() {
         cwd
     } else {
-        db.sessions()
-            .ok()
-            .and_then(|sessions| sessions.into_iter().map(|s| s.cwd).find(|c| c != &cwd))
+        saved_sessions
+            .as_ref()
+            .and_then(|sessions| sessions.iter().map(|s| s.cwd.clone()).find(|c| c != &cwd))
             .unwrap_or_else(|| {
                 monocode_core::util::env::home().map_or(cwd, |home| home.display().to_string())
             })
@@ -410,7 +411,12 @@ fn main() {
         db.write_rows(s.id, 0, &fixtures::visual_story().rows)
             .unwrap();
     }
-    let mut sessions = db.sessions().expect("read native sessions");
+    // The fixtures add sessions, so only an unseeded store reuses the first read.
+    let mut sessions = match saved_sessions.filter(|_| !(fixture || chat_fixture || visual_fixture))
+    {
+        Some(sessions) => sessions,
+        None => db.sessions().expect("read native sessions"),
+    };
     if sessions.is_empty() {
         sessions.push(db.create("codex", &cwd).expect("create initial session"));
     }
@@ -421,12 +427,12 @@ fn main() {
         .map(|s| (s.id, s.cwd.clone()))
         .collect::<Vec<_>>();
     let workspace = workspace::Workspace::restore(saved.as_deref(), &metadata, &cwd);
-    let mut projects = workspace.projects;
-    if !projects.contains(&workspace.project) {
-        projects.push(workspace.project);
-    }
-    let sidebar_metadata = db.session_sidebar_metadata(&projects);
     let db = Arc::new(Mutex::new(db));
+    let sidebar_metadata = services::sidebar_metadata(&db, &workspace);
+    services::start_core(
+        database.parent().unwrap_or(std::path::Path::new(".")),
+        &workspace.preferences,
+    );
     app_log::init();
     let platform = gpui_platform::current_platform(false);
     let title_raster = particle_text::GlyphRaster(platform.text_system());
@@ -435,8 +441,8 @@ fn main() {
         .run(move |cx: &mut App| {
             #[cfg(debug_assertions)]
             dev_reload::install(cx);
-            cx.set_global(title_raster);
             image_memory::init(cx);
+            let services = services::install(&db, &workspace.preferences, Some(title_raster), cx);
             #[cfg(target_os = "macos")]
             memory_log::start(cx);
             frame_log::start(cx);
@@ -470,13 +476,14 @@ fn main() {
             })
             .detach();
             let bounds = workspace.window.bounds(cx);
+            let decorations = workspace
+                .preferences
+                .wayland_decorations(cx.compositor_name());
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(bounds),
                     window_min_size: Some(size(px(820.), px(520.))),
-                    window_decorations: workspace
-                        .preferences
-                        .wayland_decorations(cx.compositor_name()),
+                    window_decorations: decorations,
                     // Linux desktops match this to the .desktop file's
                     // StartupWMClass to show the app icon.
                     app_id: Some("dev.usemono.gpui".into()),
@@ -525,9 +532,9 @@ fn main() {
                         shell::Shell::new_with_metadata(
                             db,
                             sessions,
-                            cwd,
-                            saved,
+                            workspace,
                             sidebar_metadata,
+                            services,
                             cx,
                         )
                     });

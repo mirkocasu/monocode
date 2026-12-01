@@ -670,7 +670,7 @@ impl Shell {
                 && occurred >= self.notification_state.sounds_enabled_at
                 && let Some(cue) = cue
             {
-                crate::sound::play(cue);
+                crate::sound::play(cue, &crate::services::data_dir(cx));
             }
             return;
         }
@@ -700,7 +700,7 @@ impl Shell {
         });
         cx.spawn(async move |this, cx| {
             let accepted = work.await;
-            let _ = this.update(cx, |this, _| {
+            let _ = this.update(cx, |this, cx| {
                 let now = monocode_core::time::now_ms();
                 let prefs = &this.workspace.preferences;
                 if !accepted
@@ -709,7 +709,7 @@ impl Shell {
                     && prefs.allows_project_notification(&directory, &category, Some(occurred), now)
                     && let Some(cue) = cue
                 {
-                    crate::sound::play(cue);
+                    crate::sound::play(cue, &crate::services::data_dir(cx));
                 }
             });
         })
@@ -1196,7 +1196,10 @@ impl Shell {
                 && occurred >= self.notification_state.linked_started_at
             {
                 // React uses a deduplicated chime, without an OS/banner here.
-                crate::sound::play(crate::sound::Cue::LinkedActivity);
+                crate::sound::play(
+                    crate::sound::Cue::LinkedActivity,
+                    &crate::services::data_dir(cx),
+                );
             }
         }
         self.notification_state.linked_primed = true;

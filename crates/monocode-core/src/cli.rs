@@ -13,11 +13,10 @@ fn paths() -> &'static RwLock<HashMap<String, String>> {
     static PATHS: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
     PATHS.get_or_init(Default::default)
 }
-pub fn initialize(overrides: &HashMap<String, String>) {
-    static INIT: OnceLock<()> = OnceLock::new();
-    INIT.get_or_init(|| {
-        *paths().write().unwrap() = overrides.clone();
-    });
+/// Replaces the CLI path overrides. The app calls it once at startup: Settings
+/// tells the user a changed path applies after a restart.
+pub fn configure(overrides: &HashMap<String, String>) {
+    *paths().write().unwrap() = overrides.clone();
 }
 pub fn configured(kind: Kind) -> Option<PathBuf> {
     paths()
@@ -135,5 +134,21 @@ mod tests {
         assert!(inspect_blocking(Kind::Codex, path.to_str())
             .unwrap_err()
             .contains("invalid version"));
+    }
+}
+
+#[cfg(test)]
+mod configure_tests {
+    use super::*;
+
+    #[test]
+    fn configure_replaces_the_overrides_every_time() {
+        let with = |path: &str| HashMap::from([(Kind::Fx.id().to_owned(), path.to_owned())]);
+        configure(&with("/opt/fx-one"));
+        assert_eq!(configured(Kind::Fx), Some(PathBuf::from("/opt/fx-one")));
+        configure(&with("/opt/fx-two"));
+        assert_eq!(configured(Kind::Fx), Some(PathBuf::from("/opt/fx-two")));
+        configure(&HashMap::new());
+        assert_eq!(configured(Kind::Fx), None);
     }
 }

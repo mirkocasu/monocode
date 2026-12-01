@@ -19,17 +19,27 @@ impl Global for Shared {}
 struct InstallGate {
     installing: bool,
     quitting: bool,
+    /// The exit that waits for the install is a relaunch, not a plain quit.
+    restarting: bool,
 }
 
 /// A normal quit can cancel a download, but must not interrupt a file swap or
 /// a privileged package install. Keep this gate outside the entity borrow so
 /// successful installation can call the regular quit path from its callback.
 pub(crate) fn defer_quit(cx: &App) -> bool {
+    defer_exit(cx, false)
+}
+/// The same gate for a reload, which relaunches once the install has ended.
+pub(crate) fn defer_restart(cx: &App) -> bool {
+    defer_exit(cx, true)
+}
+fn defer_exit(cx: &App, restart: bool) -> bool {
     let Some(shared) = cx.try_global::<Shared>() else {
         return false;
     };
     let mut gate = shared.1.lock().unwrap_or_else(|e| e.into_inner());
     gate.quitting = true;
+    gate.restarting = restart;
     gate.installing
 }
 pub(crate) enum Event {
@@ -279,7 +289,13 @@ impl Updater {
                         "Couldn’t install the update: {error}"
                     )));
                     this.changed(cx);
-                    if this.gate.lock().unwrap_or_else(|e| e.into_inner()).quitting {
+                    let (quitting, restarting) = {
+                        let gate = this.gate.lock().unwrap_or_else(|e| e.into_inner());
+                        (gate.quitting, gate.restarting)
+                    };
+                    if restarting {
+                        crate::restart(cx);
+                    } else if quitting {
                         crate::quit(cx);
                     }
                 }
@@ -439,6 +455,26 @@ mod tests {
         assert!(gate.lock().unwrap().quitting);
         gate.lock().unwrap().installing = false;
         assert!(!cx.update(|cx| defer_quit(cx)));
+    }
+    #[gpui::test]
+    fn reload_waits_for_installation_to_finish(cx: &mut TestAppContext) {
+        let store = Arc::new(Mutex::new(
+            monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        ));
+        let updater = cx.update(|cx| shared(store, cx));
+        let gate = updater.read_with(cx, |updater, _| updater.gate.clone());
+        gate.lock().unwrap().installing = true;
+        cx.update(crate::restart);
+        {
+            let gate = gate.lock().unwrap();
+            assert!(gate.quitting && gate.restarting, "the reload is held back");
+        }
+        gate.lock().unwrap().installing = false;
+        assert!(cx.update(|cx| !defer_quit(cx)));
+        assert!(
+            !gate.lock().unwrap().restarting,
+            "a plain quit is not a reload"
+        );
     }
     #[gpui::test]
     fn windows_share_one_updater_and_busy_operations_cannot_start_again(cx: &mut TestAppContext) {
