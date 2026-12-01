@@ -916,7 +916,7 @@ fn notes_reminders_search_and_read_only_connections_use_the_same_data() {
         .unwrap();
     assert!(!hits.is_empty());
     assert!(reader.title(id, "Must not write").is_err());
-    store.delete(id).unwrap();
+    store.delete(id).unwrap().forget();
     assert_eq!(
         store
             .conn
@@ -1066,7 +1066,10 @@ fn existing_side_questions_import_their_exact_source_bound_without_writes() {
             .unwrap(),
         schema
     );
-    assert!(store.setting(&format!("btw:{session}")).unwrap().is_none());
+    assert!(store
+        .setting(&keys::side_questions(session))
+        .unwrap()
+        .is_none());
 }
 
 #[test]
@@ -1359,6 +1362,9 @@ fn every_session_key(id: i64) -> Vec<String> {
         keys::app_receipt(id, "request"),
         keys::operator_receipt(id, "request"),
         keys::app_launch(id, "request"),
+        keys::side_questions(id),
+        keys::visual_discovery(id, "pi", "account"),
+        keys::contributions_scanned(id),
     ]
 }
 
@@ -1395,7 +1401,7 @@ fn deleting_a_session_removes_every_key_and_file_tree_it_owns() {
         std::fs::write(folder.join("nested/file"), "x").unwrap();
     }
 
-    store.delete_with(doomed, Some(&checkpoints)).unwrap();
+    store.delete(doomed).unwrap().forget_in(&checkpoints);
 
     for key in every_session_key(doomed) {
         assert_eq!(store.setting(&key).unwrap(), None, "{key}");
@@ -1434,6 +1440,21 @@ fn a_session_another_process_created_resolves_from_its_handle() {
     assert_eq!(store.persisted_session_id(id).unwrap(), "later-uuid");
     assert_eq!(store.resolve_session_id("later-uuid").unwrap(), id);
     assert_eq!(store.session(id).unwrap().unwrap().title, "Later");
+}
+
+#[test]
+fn a_session_another_process_deleted_no_longer_resolves_by_its_desktop_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("monocode.db");
+    let store = Store::open(&path).unwrap();
+    let id = store.create("codex", "/project").unwrap().id;
+    let original = store.persisted_session_id(id).unwrap();
+    assert_eq!(store.resolve_existing_session_id(&original), Some(id));
+    Connection::open(&path)
+        .unwrap()
+        .execute("DELETE FROM sessions WHERE id=?1", [&original])
+        .unwrap();
+    assert_eq!(store.resolve_existing_session_id(&original), None);
 }
 
 #[test]
@@ -1699,7 +1720,7 @@ fn remote_sessions_answer_local_column_accessors_without_errors() {
 }
 
 #[test]
-fn the_sidebar_flag_counts_every_user_block_after_a_save_and_after_an_edit() {
+fn a_save_counts_internal_and_draft_user_blocks_for_the_sidebar_flag() {
     let store = Store::open(Path::new(":memory:")).unwrap();
     let (id, source) = saved(&store, json!([]));
     let flag = |store: &Store| -> bool {

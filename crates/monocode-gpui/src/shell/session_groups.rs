@@ -823,9 +823,11 @@ impl Shell {
             if let Some(previous) = previous {
                 previous.await;
             }
-            let work = cx
-                .background_executor()
-                .spawn(async move { locked(&store)?.delete(id) });
+            let work = cx.background_executor().spawn(async move {
+                let recordings = locked(&store)?.delete(id)?;
+                recordings.forget();
+                Ok::<_, String>(())
+            });
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.deleting.remove(&id);

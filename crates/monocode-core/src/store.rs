@@ -52,6 +52,28 @@ pub struct Reminder {
     pub fired_at: Option<u64>,
 }
 
+/// The checkpoint recordings of a deleted session. Forgetting them runs Git
+/// and waits for any turn that is capturing its own, so the store's lock must
+/// be released first.
+#[must_use = "forget the recordings after releasing the store"]
+pub struct Recordings(Vec<String>);
+
+impl Recordings {
+    pub fn forget(self) {
+        if let Some(checkpoints) = crate::checkpoint::store() {
+            self.forget_in(checkpoints);
+        }
+    }
+    pub(crate) fn forget_in(self, checkpoints: &crate::checkpoint::Store) {
+        let _ = checkpoints.exclusive(|checkpoints| {
+            for name in &self.0 {
+                let _ = checkpoints.forget(name);
+            }
+            Ok(())
+        });
+    }
+}
+
 /// Tauri's application-data location, keyed by its bundle identifier.
 pub fn monocode_database() -> std::path::PathBuf {
     #[cfg(target_os = "macos")]
@@ -304,15 +326,9 @@ impl Store {
         self.fire_reminders(&due, now)
     }
     /// Deletes the conversation for good, with everything it owns: its
-    /// settings, reminder, queued-message copies, folder and recorded checkpoints.
-    pub fn delete(&self, id: i64) -> Result<(), String> {
-        self.delete_with(id, crate::checkpoint::store())
-    }
-    pub(crate) fn delete_with(
-        &self,
-        id: i64,
-        checkpoints: Option<&crate::checkpoint::Store>,
-    ) -> Result<(), String> {
+    /// settings, reminder, queued-message copies and folder. Its recorded
+    /// checkpoints are returned, to be forgotten once the store is released.
+    pub fn delete(&self, id: i64) -> Result<Recordings, String> {
         // Resolve the names first; the persisted id is gone after deletion.
         let persisted = self.persisted_session_id(id).ok();
         let dir = self.thread_dir(id).ok().flatten();
@@ -322,16 +338,13 @@ impl Store {
         if let Some(data_dir) = self.data_dir() {
             let _ = std::fs::remove_dir_all(crate::follow_up::composer_messages_dir(data_dir, id));
         }
-        if let Some(checkpoints) = checkpoints {
-            // A recording is named by the UI handle or by the desktop id.
-            let _ = checkpoints.exclusive(|checkpoints| {
-                for name in [Some(id.to_string()), persisted].into_iter().flatten() {
-                    let _ = checkpoints.forget(&name);
-                }
-                Ok(())
-            });
-        }
-        Ok(())
+        // A recording is named by the UI handle or by the desktop id.
+        Ok(Recordings(
+            [Some(id.to_string()), persisted]
+                .into_iter()
+                .flatten()
+                .collect(),
+        ))
     }
     fn delete_rows(&self, id: i64) -> Result<(), String> {
         if self.remote_session(id)?.is_some() {
@@ -535,7 +548,7 @@ mod tests {
             2,
             "a stale time clears nothing"
         );
-        store.delete(gone.id).unwrap();
+        store.delete(gone.id).unwrap().forget();
         assert_eq!(store.reminders().unwrap().len(), 1);
         assert!(store.sessions().unwrap().iter().all(|s| s.id != gone.id));
         assert!(store.load(gone.id).is_err());

@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 
 const PROJECTS: &str = "remote-projects.v2";
-const SESSIONS: &str = "remote-sessions.v1";
+pub(super) const SESSIONS: &str = "remote-sessions.v1";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

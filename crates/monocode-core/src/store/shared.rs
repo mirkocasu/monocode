@@ -344,9 +344,6 @@ impl Store {
     /// Resolve only a persisted identity; unlike CLI handle parsing this never
     /// treats a stale numeric-looking desktop ID as an existing session.
     pub fn resolve_existing_session_id(&self, id: &str) -> Option<i64> {
-        if let Some(handle) = self.shared.ids.borrow().handles.get(id) {
-            return Some(*handle);
-        }
         let exists = self
             .conn
             .query_row(

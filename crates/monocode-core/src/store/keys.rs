@@ -11,9 +11,12 @@ pub const MONO_CONTEXT: &str = "mono-context:";
 pub const APP_RECEIPT: &str = "mono-app-receipt:";
 pub const OPERATOR_RECEIPT: &str = "operator-app-receipt:";
 pub const APP_LAUNCH: &str = "operator-app-launch:";
+pub const SIDE_QUESTIONS: &str = "btw:";
+pub const VISUAL_DISCOVERY: &str = "visual-discovery:";
+pub const CONTRIBUTIONS_SCANNED: &str = "contributions-scanned:";
 
-/// Each is `<prefix><session>` alone, or `<prefix><session>:<request>`.
-pub(super) const OWNED: [&str; 10] = [
+/// Each is `<prefix><session>` alone, or `<prefix><session>:<rest>`.
+pub(super) const OWNED: [&str; 13] = [
     AGENT,
     FOLLOW_UP,
     REMOTE_AGENT,
@@ -24,6 +27,9 @@ pub(super) const OWNED: [&str; 10] = [
     APP_RECEIPT,
     OPERATOR_RECEIPT,
     APP_LAUNCH,
+    SIDE_QUESTIONS,
+    VISUAL_DISCOVERY,
+    CONTRIBUTIONS_SCANNED,
 ];
 
 pub fn agent(session: i64) -> String {
@@ -67,4 +73,15 @@ pub fn app_launch(caller: i64, request: &str) -> String {
         "{APP_LAUNCH}{caller}:{}",
         crate::util::ids::content_hash(request)
     )
+}
+pub fn side_questions(session: i64) -> String {
+    format!("{SIDE_QUESTIONS}{session}")
+}
+/// The provider session a visual discovery last ran for, per provider and account.
+pub fn visual_discovery(session: i64, provider: &str, account: &str) -> String {
+    format!("{VISUAL_DISCOVERY}{session}:{provider}:{account}")
+}
+/// Marks a session whose saved history was already scanned for contributions.
+pub fn contributions_scanned(session: i64) -> String {
+    format!("{CONTRIBUTIONS_SCANNED}{session}")
 }

@@ -792,9 +792,11 @@ impl Monos {
                     // A chat this load created has no Mono to belong to.
                     if let Ok((summary, Some(_), _)) = result {
                         let store = this.store.clone();
-                        let work = cx
-                            .background_executor()
-                            .spawn(async move { locked(&store)?.delete(summary.id) });
+                        let work = cx.background_executor().spawn(async move {
+                            let recordings = locked(&store)?.delete(summary.id)?;
+                            recordings.forget();
+                            Ok(())
+                        });
                         this.surface(work, cx);
                     }
                     return;

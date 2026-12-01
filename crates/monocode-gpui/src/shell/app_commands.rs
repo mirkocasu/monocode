@@ -435,7 +435,11 @@ impl Shell {
                             if let Err(error) =
                                 app::launch_checkout(&input, &project, summary.id, &mut settings)
                             {
-                                let _ = store.delete(summary.id);
+                                let deleted = store.delete(summary.id);
+                                drop(store);
+                                if let Ok(recordings) = deleted {
+                                    recordings.forget();
+                                }
                                 return Err(error);
                             }
                             store.title(summary.id, &title)?;

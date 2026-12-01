@@ -149,7 +149,8 @@ mod tests {
             view.update(cx, |view, cx| {
                 view.start_worktree_naming(cx, move |_, _| {
                     if deleted {
-                        locked(&worker_store).unwrap().delete(id).unwrap();
+                        let recordings = locked(&worker_store).unwrap().delete(id).unwrap();
+                        recordings.forget();
                     }
                     Some(name)
                 });

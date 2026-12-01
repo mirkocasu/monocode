@@ -202,7 +202,7 @@ mod tests {
         std::fs::create_dir_all(deleted_dir.join(ATTACHMENTS)).unwrap();
         std::fs::write(deleted_dir.join(ATTACHMENTS).join("pasted.png"), b"png").unwrap();
 
-        store.delete(deleted).unwrap();
+        store.delete(deleted).unwrap().forget();
         assert!(!deleted_dir.exists());
         assert!(kept_dir.exists());
 
@@ -286,7 +286,7 @@ mod tests {
         std::fs::create_dir_all(image.parent().unwrap()).unwrap();
         std::fs::write(&image, b"legacy").unwrap();
 
-        live.delete(id).unwrap();
+        live.delete(id).unwrap().forget();
         live.sweep_thread_dirs().unwrap();
         backup.sweep_thread_dirs().unwrap();
         assert_eq!(std::fs::read(image).unwrap(), b"legacy");
@@ -305,7 +305,7 @@ mod tests {
         store
             .adopt_attachments(id, &staging, vec![path.clone()], &[path])
             .unwrap();
-        store.delete(id).unwrap();
+        store.delete(id).unwrap().forget();
         assert!(original.exists(), "parent escape moved the original");
     }
 
@@ -324,7 +324,7 @@ mod tests {
         store
             .adopt_attachments(id, &staging, vec![path.clone()], &[path])
             .unwrap();
-        store.delete(id).unwrap();
+        store.delete(id).unwrap().forget();
         assert!(original.exists(), "symlink escape moved the original");
     }
 }

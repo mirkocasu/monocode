@@ -186,7 +186,7 @@ impl Store {
             })
             .map_err(|error| error.to_string())?;
         let stored: BTreeMap<i64, RemoteSession> = self
-            .setting("remote-sessions.v1")?
+            .setting(super::remote::SESSIONS)?
             .map(|raw| serde_json::from_str(&raw).map_err(|error| error.to_string()))
             .transpose()?
             .unwrap_or_default();
