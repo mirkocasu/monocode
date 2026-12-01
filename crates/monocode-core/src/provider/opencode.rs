@@ -90,7 +90,7 @@ fn exec(request: &Request, args: &[&str], cancel: &AtomicBool) -> Result<String,
         if started.elapsed() >= deadlines::OPENCODE_STARTUP {
             break Err(format!("OpenCode {} timed out", args.join(" ")));
         }
-        thread::sleep(TICK);
+        thread::sleep(batch::POLL);
     };
     process::terminate(&mut child);
     for reader in readers {
@@ -223,7 +223,7 @@ fn connect(
         if !matches!(server.child.try_wait(), Ok(None)) {
             return Err("OpenCode server exited before it was ready".into());
         }
-        match receive.recv_timeout(TICK) {
+        match receive.recv_timeout(batch::POLL) {
             Ok(url) => {
                 server.url = url.clone();
                 return Ok((Client::new(url, directory, false, None), Some(server)));
@@ -283,6 +283,7 @@ pub(super) fn run(
     let mut steering = false;
     let mut aborted = false;
     let mut queue = VecDeque::new();
+    let mut pending = batch::Batch::new();
     let result = (|| -> Result<(), String> {
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -300,10 +301,7 @@ pub(super) fn run(
                     if let Decision::Steer(message) = control.decision {
                         queue.push_back(message);
                     } else {
-                        let events = state.respond(&client, control)?;
-                        if !events.is_empty() {
-                            emit(events)?;
-                        }
+                        pending.extend(state.respond(&client, control)?);
                     }
                 }
             }
@@ -330,7 +328,7 @@ pub(super) fn run(
                     });
                 }
             }
-            match receive.recv_timeout(TICK) {
+            match receive.recv_timeout(pending.wait()) {
                 Ok(Wire::Connected) => {
                     connected = true;
                     let client = client.clone();
@@ -344,18 +342,18 @@ pub(super) fn run(
                     });
                 }
                 Ok(Wire::Frame(event)) => {
-                    let events = state.frame(&client, event, controls.is_some())?;
-                    if !events.is_empty() {
-                        emit(events)?;
+                    for event in state.frame(&client, event, controls.is_some())? {
+                        pending.push(event);
                     }
                 }
                 Ok(Wire::Admitted(result)) => {
                     state.admit(result?);
                     if compact && !v2 {
-                        return emit(vec![Event::Done]);
+                        pending.extend([Event::Done]);
+                        return emit(pending.take());
                     }
                     if !compact {
-                        emit(vec![Event::Ready])?;
+                        pending.extend([Event::Ready]);
                     }
                 }
                 Ok(Wire::Steered(message, result)) => {
@@ -363,12 +361,12 @@ pub(super) fn run(
                     match result {
                         Ok(_) => {
                             state.protocol.text_key = None;
-                            emit(vec![Event::FollowUp(message)])?;
+                            pending.extend([Event::FollowUp(message)]);
                         }
-                        Err(error) => emit(vec![Event::FollowUpFailed {
+                        Err(error) => pending.extend([Event::FollowUpFailed {
                             id: message.id,
                             error,
-                        }])?,
+                        }]),
                     }
                 }
                 Ok(Wire::Ended(error)) => return Err(error),
@@ -379,7 +377,11 @@ pub(super) fn run(
             }
             if let Some(result) = state.terminal.take() {
                 result?;
-                return emit(vec![Event::Done]);
+                pending.extend([Event::Done]);
+                return emit(pending.take());
+            }
+            if pending.due() {
+                emit(pending.take())?;
             }
             if crate::visual_bridge::configured(&request.settings.environment) {
                 emit(Vec::new())?;
@@ -395,6 +397,9 @@ pub(super) fn run(
             }
         }
     })();
+    if !pending.is_empty() {
+        let _ = emit(pending.take());
+    }
     drop(stop);
     if result.is_err() && !aborted {
         state.cancel(&client);

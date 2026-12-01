@@ -23,6 +23,7 @@ pub use commands::{
     NativeCommand, NativeSubcommand,
 };
 mod attachments;
+mod batch;
 mod codex;
 mod compaction;
 mod deadlines;
@@ -64,9 +65,6 @@ pub use rewind::{rewind_last_turn, supports_rewind, RewindError};
 #[cfg(all(test, unix))]
 mod text_tests;
 pub use kind::{Facts, Kind, Wire};
-
-const BATCH_BYTES: usize = 64 * 1024;
-const TICK: Duration = Duration::from_millis(16);
 
 #[derive(Clone, Debug)]
 pub struct Request {
@@ -136,23 +134,6 @@ pub struct BackgroundTask {
     pub command: Option<String>,
     /// Unix milliseconds.
     pub started_at: u64,
-}
-
-/// Add `event` to the batch. A tool snapshot replaces a queued snapshot of the
-/// same call where that one stands, so the call keeps its place in the batch.
-fn queue(pending: &mut Vec<Event>, event: Event) {
-    let Event::Tool(tool) = event else {
-        pending.push(event);
-        return;
-    };
-    let queued = pending.iter_mut().rev().find_map(|queued| match queued {
-        Event::Tool(old) if old.id == tool.id => Some(old),
-        _ => None,
-    });
-    match queued {
-        Some(old) => *old = tool,
-        None => pending.push(Event::Tool(tool)),
-    }
 }
 
 fn codex_error(error: &Value, fallback: &str) -> String {
@@ -1622,10 +1603,10 @@ fn run_operation(
     let rx = &wire.rx;
     let tail = &wire.tail;
     let mut stdin = &mut wire.stdin;
-    let mut pending = Vec::new();
+    let mut pending = batch::Batch::new();
     if let Some(id) = claude_new_session {
         protocol.request.provider_id = Some(id.clone());
-        pending.push(Event::SessionId(id));
+        pending.extend([Event::SessionId(id)]);
     }
     let mut stop_confirmed = false;
     let result = (|| {
@@ -1662,8 +1643,6 @@ fn run_operation(
                 json!({"type":"control_request","request_id":"native-init","request":{"subtype":"initialize"}}),
             )?;
         }
-        let mut pending_bytes = 0;
-        let mut last_emit = Instant::now();
         let started = Instant::now();
         let mut ready_emitted = false;
         let mut interrupted = false;
@@ -1681,7 +1660,7 @@ fn run_operation(
                             let id = message.id.clone();
                             match protocol.steer(message, &mut stdin) {
                                 Ok(events) => pending.extend(events),
-                                Err(error) => pending.push(Event::FollowUpFailed { id, error }),
+                                Err(error) => pending.extend([Event::FollowUpFailed { id, error }]),
                             }
                         } else {
                             protocol.respond(control, &mut stdin)?;
@@ -1692,7 +1671,7 @@ fn run_operation(
                 pending.extend(protocol.lifecycle_tick(started, &mut stdin)?);
                 if protocol.ready() && !ready_emitted {
                     ready_emitted = true;
-                    pending.push(Event::Ready);
+                    pending.extend([Event::Ready]);
                 }
             }
             if interrupted && protocol.request.kind.is_pi() {
@@ -1705,7 +1684,7 @@ fn run_operation(
             if protocol.request.settings.text_only && started.elapsed() >= deadlines::TEXT_ONLY {
                 return Err("Background text request timed out".into());
             }
-            match rx.recv_timeout(TICK) {
+            match rx.recv_timeout(pending.wait()) {
                 Ok(Ok(line)) => {
                     let value: Value = match serde_json::from_slice(&line) {
                         Ok(value) => value,
@@ -1794,21 +1773,10 @@ fn run_operation(
                         if interrupted {
                             continue;
                         }
-                        pending_bytes += match &event {
-                            Event::Text(text) | Event::Reasoning(text) | Event::Status(text) => {
-                                text.len()
-                            }
-                            Event::Tool(tool) => tool.input.len() + tool.output.len(),
-                            Event::Approval(approval) => approval.detail.len(),
-                            Event::Question(question) => {
-                                question.items.iter().map(|q| q.prompt.len()).sum()
-                            }
-                            _ => 64,
-                        };
                         if let Event::SessionId(id) = &event {
                             protocol.request.provider_id = Some(id.clone());
                         }
-                        queue(&mut pending, event);
+                        pending.push(event);
                     }
                 }
                 Ok(Err(error)) => return Err(error),
@@ -1823,12 +1791,8 @@ fn run_operation(
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
-            if !pending.is_empty()
-                && (last_emit.elapsed() >= TICK || pending_bytes >= BATCH_BYTES || protocol.done)
-            {
-                emit(std::mem::take(&mut pending))?;
-                pending_bytes = 0;
-                last_emit = Instant::now();
+            if pending.due() || (protocol.done && !pending.is_empty()) {
+                emit(pending.take())?;
             }
             // A visual publication may arrive while the provider is waiting
             // for its tool result and therefore emits no stream events.
@@ -1863,11 +1827,11 @@ fn run_operation(
     }
     if result.is_err() && !cancel.load(Ordering::Relaxed) {
         if let Some(limit) = protocol.claude_usage_limit.take() {
-            pending.push(Event::UsageLimited(limit));
+            pending.extend([Event::UsageLimited(limit)]);
         }
     }
     if !pending.is_empty() {
-        let _ = emit(std::mem::take(&mut pending));
+        let _ = emit(pending.take());
     }
     if eligible
         && cancel.load(Ordering::Relaxed)
@@ -2171,14 +2135,16 @@ mod tests {
         done["aggregatedOutput"] = json!(lines);
         frames.push(json!({"method":"item/completed","params":{"item":done}}));
 
-        let mut pending = vec![Event::BeginAssistant];
+        let mut batch = batch::Batch::new();
+        batch.push(Event::BeginAssistant);
         let mut snapshots = 0;
         for frame in frames {
             for event in p.frame(frame, &mut out).unwrap() {
                 snapshots += usize::from(matches!(event, Event::Tool(_)));
-                queue(&mut pending, event);
+                batch.push(event);
             }
         }
+        let pending = batch.take();
         assert!(snapshots > 200, "{snapshots}");
         assert_eq!(pending.len(), 3);
         assert_eq!(pending[0], Event::BeginAssistant);
@@ -2294,6 +2260,39 @@ mod process_tests {
             settings: Default::default(),
         };
         (tmp, request)
+    }
+    #[test]
+    fn a_quiet_turn_wakes_on_a_slow_poll_instead_of_every_frame() {
+        let (_tmp, mut request) = fixture(
+            r#"#!/usr/bin/env python3
+import json,sys,time
+def send(v): print(json.dumps(v),flush=True)
+for line in sys.stdin:
+    v=json.loads(line)
+    if v.get('id')==1: send({'id':1,'result':{}})
+    elif v.get('id')==2: send({'id':2,'result':{'thread':{'id':'thread'}}})
+    elif v.get('id')==3:
+        send({'id':3,'result':{'turn':{'id':'turn'}}})
+        time.sleep(1.5)
+        send({'method':'turn/completed','params':{'turn':{'id':'turn','status':'completed'}}})
+"#,
+        );
+        // A configured visual bridge makes the loop hand the consumer an empty
+        // batch each time it wakes, which counts the wakeups.
+        for key in ["ENDPOINT", "TOKEN", "SESSION", "EXECUTABLE"] {
+            request
+                .settings
+                .environment
+                .insert(format!("MONOCODE_VISUAL_{key}"), "unused".into());
+        }
+        let mut wakeups = 0;
+        run(request, Arc::new(AtomicBool::new(false)), |events| {
+            wakeups += usize::from(events.is_empty());
+            Ok(())
+        })
+        .unwrap();
+        // 1.5 seconds of silence: about 30 polls, where a 16 ms tick made 90.
+        assert!(wakeups <= 45, "{wakeups}");
     }
     #[test]
     fn cancellation_reaps_child_and_descendant_promptly() {
