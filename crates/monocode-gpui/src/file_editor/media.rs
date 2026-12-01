@@ -190,7 +190,7 @@ impl MediaPreview {
             } = &mut this.kind
             {
                 let sprites = decoded.take().into_iter();
-                pdf_view::release(sprites.chain(checker.take().map(|c| c.1)).collect(), cx);
+                crate::image_memory::release(sprites.chain(checker.take().map(|c| c.1)), cx);
             }
             this.pdf_release(cx);
         })
@@ -229,20 +229,28 @@ impl MediaPreview {
     /// Shows a rewritten image in place: the reader's zoom and position
     /// survive, and the previous pixels stay up until the new ones decode.
     pub(super) fn replace_image(&mut self, file: ImageFile, cx: &mut Context<Self>) {
-        let Kind::Image { image, decode, .. } = &mut self.kind else {
+        let Kind::Image { image, .. } = &mut self.kind else {
             return;
         };
         *image = file.image.clone();
-        *decode += 1;
-        let decode = *decode;
         self.width = file.width;
         self.height = file.height;
         self.size = file.size;
         self.format = file.format.into();
+        self.decode_image(cx);
+    }
+    /// Decodes the image on screen, no larger than the sprite atlas can hold.
+    fn decode_image(&mut self, cx: &mut Context<Self>) {
+        let Kind::Image { image, decode, .. } = &mut self.kind else {
+            return;
+        };
+        *decode += 1;
+        let decode = *decode;
+        let image = image.clone();
         let renderer = cx.svg_renderer();
-        let work = cx
-            .background_executor()
-            .spawn(async move { file.image.to_image_data(renderer).ok() });
+        let work = cx.background_executor().spawn(async move {
+            crate::image_memory::decode(&image, renderer, crate::image_memory::ATLAS_MAX_SIDE)
+        });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -257,8 +265,9 @@ impl MediaPreview {
                 if *current != decode {
                     return;
                 }
+                this.failed = result.is_none();
                 if let Some(old) = std::mem::replace(decoded, result) {
-                    cx.drop_image(old, None);
+                    crate::image_memory::release([old], cx);
                 }
                 cx.notify();
             });
@@ -364,13 +373,36 @@ impl MediaPreview {
         self.visible = visible;
         if !visible {
             self.pdf_release(cx);
+            self.release_decode(cx);
         }
         if changed {
             self.pdf_shown(visible, cx);
+            if visible {
+                self.restore_decode(cx);
+            }
         }
         #[cfg(target_os = "macos")]
         if !visible && let Kind::Video { player, .. } = &self.kind {
             player.hide();
+        }
+    }
+    /// A hidden tab gives back its decoded pixels and sprite; the encoded
+    /// image stays to decode again when the tab returns.
+    fn release_decode(&mut self, cx: &mut Context<Self>) {
+        if let Kind::Image {
+            decoded, decode, ..
+        } = &mut self.kind
+        {
+            // A decode still running must not bring the pixels back.
+            *decode += 1;
+            if let Some(old) = decoded.take() {
+                crate::image_memory::release([old], cx);
+            }
+        }
+    }
+    fn restore_decode(&mut self, cx: &mut Context<Self>) {
+        if matches!(&self.kind, Kind::Image { decoded: None, .. }) {
+            self.decode_image(cx);
         }
     }
     fn scale(&self) -> f32 {
@@ -508,7 +540,7 @@ impl MediaPreview {
             Kind::Image { checker, .. } => {
                 let sprite = checkerboard(device_scale);
                 if let Some((_, old)) = checker.replace((device_scale, sprite.clone())) {
-                    pdf_view::release(vec![old], cx);
+                    crate::image_memory::release([old], cx);
                 }
                 sprite
             }
@@ -617,10 +649,14 @@ impl MediaPreview {
             .text_color(content(0.5))
             .child(if self.is_pdf() {
                 "Couldn’t open this PDF"
+            } else if self.is_image() {
+                "Couldn’t decode this image"
             } else {
                 "Couldn’t play this video"
             })
-            .child(if !self.is_pdf() {
+            .child(if self.is_image() {
+                "The file is damaged or in a format that can’t be decoded."
+            } else if !self.is_pdf() {
                 "This video’s format or codec is unsupported, or the file is damaged."
             } else if cfg!(target_os = "macos") {
                 "The file is damaged, password-protected, or isn’t a PDF."
@@ -682,6 +718,7 @@ impl gpui::Render for MediaPreview {
             }
         }
         let body = match &self.kind {
+            Kind::Image { .. } if self.failed => self.failed_body(cx),
             Kind::Image { decoded, .. } => {
                 let decoded = decoded.clone();
                 self.image_body(decoded, window.scale_factor(), cx)
@@ -800,6 +837,68 @@ mod tests {
             size,
             format: "png",
         }
+    }
+    fn encoded_png(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        ::image::RgbaImage::new(width, height)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                ::image::ImageFormat::Png,
+            )
+            .unwrap();
+        bytes
+    }
+    fn decoded_size(preview: &MediaPreview) -> Option<(u32, u32)> {
+        let Kind::Image { decoded, .. } = &preview.kind else {
+            return None;
+        };
+        let size = decoded.as_ref()?.size(0);
+        Some((size.width.0 as u32, size.height.0 as u32))
+    }
+    #[gpui::test]
+    fn a_full_page_screenshot_is_decoded_within_the_atlas_limit(cx: &mut TestAppContext) {
+        let limit = crate::image_memory::ATLAS_MAX_SIDE;
+        let tall = encoded_png(40, limit + 600);
+        let preview = cx.new(|cx| {
+            MediaPreview::image("/tmp/tall.png".into(), png(&tall, 40, limit + 600, 1), cx)
+        });
+        cx.run_until_parked();
+        let (width, height) = preview.read_with(cx, |m, _| decoded_size(m)).unwrap();
+        assert_eq!(height, limit);
+        assert!(width >= 1 && width < 40, "the aspect ratio is kept");
+    }
+    #[gpui::test]
+    fn an_image_that_cannot_be_decoded_shows_the_failure_and_a_rewrite_clears_it(
+        cx: &mut TestAppContext,
+    ) {
+        let good = encoded_png(8, 8);
+        let truncated = &good[..good.len() / 2];
+        let preview =
+            cx.new(|cx| MediaPreview::image("/tmp/cut.png".into(), png(truncated, 8, 8, 1), cx));
+        cx.run_until_parked();
+        preview.read_with(cx, |m, _| {
+            assert!(m.failed && decoded_size(m).is_none());
+        });
+        preview.update(cx, |m, cx| m.replace_image(png(&good, 8, 8, 2), cx));
+        cx.run_until_parked();
+        preview.read_with(cx, |m, _| {
+            assert!(!m.failed);
+            assert_eq!(decoded_size(m), Some((8, 8)));
+        });
+    }
+    #[gpui::test]
+    fn a_hidden_image_gives_back_its_pixels_and_decodes_again_when_shown(cx: &mut TestAppContext) {
+        let bytes = encoded_png(16, 16);
+        let preview =
+            cx.new(|cx| MediaPreview::image("/tmp/hide.png".into(), png(&bytes, 16, 16, 1), cx));
+        cx.run_until_parked();
+        preview.read_with(cx, |m, _| assert!(decoded_size(m).is_some()));
+        preview.update(cx, |m, cx| m.set_visible(false, cx));
+        cx.run_until_parked();
+        preview.read_with(cx, |m, _| assert!(decoded_size(m).is_none() && !m.failed));
+        preview.update(cx, |m, cx| m.set_visible(true, cx));
+        cx.run_until_parked();
+        preview.read_with(cx, |m, _| assert_eq!(decoded_size(m), Some((16, 16))));
     }
     #[test]
     fn the_checkerboard_is_a_few_sprites_of_alternating_squares() {

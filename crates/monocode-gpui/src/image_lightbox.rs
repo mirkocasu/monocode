@@ -119,9 +119,11 @@ impl ImageLightbox {
             let renderer = cx.svg_renderer();
             let work = cx.background_executor().spawn(async move {
                 let bytes = monocode_core::composer::decode_image_data(&data).ok()?;
-                Image::from_bytes(format, bytes)
-                    .to_image_data(renderer)
-                    .ok()
+                crate::image_memory::decode(
+                    &Image::from_bytes(format, bytes),
+                    renderer,
+                    crate::image_memory::ATLAS_MAX_SIDE,
+                )
             });
             cx.spawn(async move |this, cx| {
                 let image = work.await;
@@ -137,7 +139,7 @@ impl ImageLightbox {
         // preview must give back the full-resolution copy.
         cx.on_release(|this, cx| {
             if let Some(image) = this.image.take() {
-                cx.drop_image(image, None);
+                crate::image_memory::release([image], cx);
             }
             if let Source::Path(path) = &this.source {
                 cx.remove_asset::<ImgResourceLoader>(&path.clone().into());
@@ -237,7 +239,12 @@ impl Render for ImageLightbox {
             && let Some(result) = window.use_asset::<ImgResourceLoader>(&path.clone().into(), cx)
         {
             match result {
-                Ok(image) => self.image = Some(image),
+                Ok(image) => {
+                    self.image = Some(crate::image_memory::fit(
+                        image,
+                        crate::image_memory::ATLAS_MAX_SIDE,
+                    ))
+                }
                 Err(_) => self.failed = true,
             }
         }

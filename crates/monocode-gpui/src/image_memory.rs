@@ -1,9 +1,12 @@
 //! Bounded image memory. GPUI keeps every `img(path)` decode and its atlas
 //! sprite for the life of the app; these caches cap both. Least recently drawn
 //! images are evicted past a byte budget, giving their GPU sprites back too.
+//! Every image site decodes through [`decode`] or [`fit`] so no image is larger
+//! than the sprite atlas can hold, and frees sprites through [`release`].
 use gpui::{
-    App, AppContext, Asset, Context, Entity, EntityId, ImageAssetLoader, ImageCache,
-    ImageCacheError, ImageSource, Img, RenderImage, Resource, Task, WeakEntity, Window, img,
+    App, AppContext, Asset, Context, Entity, EntityId, Image, ImageAssetLoader, ImageCache,
+    ImageCacheError, ImageSource, Img, RenderImage, Resource, SvgRenderer, Task, WeakEntity,
+    Window, img,
 };
 use std::{
     cell::RefCell,
@@ -14,9 +17,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Images drawn this recently stay, even past the budget: a cached view may
-/// still be painting them without asking the cache again.
-const KEEP_RECENT: Duration = Duration::from_secs(2);
+/// The longest side the sprite atlas can place. A bigger image never gets a
+/// sprite: the atlas would grow a texture it cannot use.
+pub(crate) const ATLAS_MAX_SIDE: u32 = 16384;
+/// A failed load is shown for this long, then tried again by the next draw.
+const ERROR_TTL: Duration = Duration::from_secs(10);
 
 struct Caches {
     thumbnails: Entity<BoundedImages>,
@@ -77,7 +82,15 @@ enum Entry {
         result: Loaded,
         bytes: usize,
         used: Instant,
+        loaded: Instant,
+        /// The views that drew it, told when it is evicted so each asks again.
+        views: HashSet<EntityId>,
     },
+}
+impl Entry {
+    fn expired_error(&self) -> bool {
+        matches!(self, Entry::Ready { result: Err(_), loaded, .. } if loaded.elapsed() >= ERROR_TTL)
+    }
 }
 
 pub(crate) struct BoundedImages {
@@ -92,7 +105,7 @@ pub(crate) struct BoundedImages {
 impl BoundedImages {
     fn new(max_side: u32, budget: usize, cx: &mut App) -> Entity<Self> {
         cx.new(|cx| Self {
-            max_side,
+            max_side: max_side.min(ATLAS_MAX_SIDE),
             budget,
             bytes: 0,
             entries: HashMap::new(),
@@ -102,7 +115,8 @@ impl BoundedImages {
     }
 
     /// The image for `key` if it is ready; otherwise starts `load` once and
-    /// notifies `view` when it finishes.
+    /// notifies `view` when it finishes. A failure is returned until
+    /// [`ERROR_TTL`] has passed, then loaded again.
     pub(crate) fn request<F>(
         &mut self,
         key: u64,
@@ -114,8 +128,17 @@ impl BoundedImages {
         F: Future<Output = Loaded> + Send + 'static,
     {
         match self.entries.get_mut(&key) {
-            Some(Entry::Ready { result, used, .. }) => {
+            Some(entry) if entry.expired_error() => {
+                self.entries.remove(&key);
+            }
+            Some(Entry::Ready {
+                result,
+                used,
+                views,
+                ..
+            }) => {
                 *used = Instant::now();
+                views.insert(view);
                 return Some(result.clone());
             }
             Some(Entry::Loading { views, .. }) => {
@@ -150,14 +173,18 @@ impl BoundedImages {
         };
         let bytes = result.as_deref().map_or(0, decoded_bytes);
         self.bytes += bytes;
+        let now = Instant::now();
         self.entries.insert(
             key,
             Entry::Ready {
                 result,
                 bytes,
-                used: Instant::now(),
+                used: now,
+                loaded: now,
+                views: views.clone(),
             },
         );
+        self.entries.retain(|_, entry| !entry.expired_error());
         let app: &mut App = cx;
         for view in views {
             app.notify(view);
@@ -167,15 +194,17 @@ impl BoundedImages {
             // Evict after this frame, never while a window is mid-draw.
             let this = self.this.clone();
             cx.defer(move |cx| {
-                let _ = this.update(cx, |this, cx| this.trim(cx));
+                let _ = this.update(cx, |this, cx| this.trim_to(this.budget, cx));
             });
         }
     }
 
-    fn trim(&mut self, cx: &mut Context<Self>) {
+    /// Evict the least recently drawn images until at most `target` bytes are
+    /// left, but never the newest. Each view that drew an evicted image is
+    /// notified, so it paints again instead of replaying the dropped sprite.
+    fn trim_to(&mut self, target: usize, cx: &mut Context<Self>) {
         self.trimming = false;
-        let now = Instant::now();
-        let mut idle: Vec<(Instant, u64)> = self
+        let mut by_use: Vec<(Instant, u64)> = self
             .entries
             .iter()
             .filter_map(|(&key, entry)| match entry {
@@ -183,33 +212,64 @@ impl BoundedImages {
                     result: Ok(_),
                     used,
                     ..
-                } if now.duration_since(*used) >= KEEP_RECENT => Some((*used, key)),
+                } => Some((*used, key)),
                 _ => None,
             })
             .collect();
-        idle.sort_unstable();
-        let mut evicted = false;
-        for (_, key) in idle {
-            if self.bytes <= self.budget {
+        by_use.sort_unstable();
+        by_use.pop();
+        let mut affected = HashSet::new();
+        for (_, key) in by_use {
+            if self.bytes <= target {
                 break;
             }
             if let Some(Entry::Ready {
                 result: Ok(image),
                 bytes,
+                views,
                 ..
             }) = self.entries.remove(&key)
             {
                 self.bytes -= bytes;
                 cx.drop_image(image, None);
-                evicted = true;
+                affected.extend(views);
             }
         }
-        // Cached views reuse last frame's sprites; redraw them all so none
-        // paints an evicted one. An image still on screen loads again.
-        if evicted {
-            cx.refresh_windows();
+        let app: &mut App = cx;
+        for view in affected {
+            app.notify(view);
         }
     }
+}
+
+/// Make room under pressure: every cache gives back down to half its budget.
+pub(crate) fn relieve(cx: &mut App) {
+    let caches = CACHES.with(|slot| {
+        slot.borrow().as_ref().map(|caches| {
+            [
+                caches.thumbnails.clone(),
+                caches.previews.clone(),
+                caches.images.clone(),
+            ]
+        })
+    });
+    for cache in caches.into_iter().flatten() {
+        cache.update(cx, |cache, cx| cache.trim_to(cache.budget / 2, cx));
+    }
+}
+
+/// Frees sprites once the window being updated is back in the app:
+/// `drop_image` cannot reach a window while it is drawing or handling input.
+pub(crate) fn release(images: impl IntoIterator<Item = Arc<RenderImage>>, cx: &mut App) {
+    let images: Vec<_> = images.into_iter().collect();
+    if images.is_empty() {
+        return;
+    }
+    cx.defer(move |cx| {
+        for image in images {
+            cx.drop_image(image, None);
+        }
+    });
 }
 
 impl ImageCache for BoundedImages {
@@ -236,9 +296,23 @@ fn decoded_bytes(image: &RenderImage) -> usize {
         .sum()
 }
 
-/// Shrink a still image whose longer side exceeds `max_side`. Animations keep
-/// their frames as decoded.
-fn fit(image: Arc<RenderImage>, max_side: u32) -> Arc<RenderImage> {
+/// Decode `image` for the atlas, no longer on its longest side than `max_side`
+/// (and never than the atlas limit). Runs off the UI thread.
+pub(crate) fn decode(
+    image: &Image,
+    renderer: SvgRenderer,
+    max_side: u32,
+) -> Option<Arc<RenderImage>> {
+    image
+        .to_image_data(renderer)
+        .ok()
+        .map(|decoded| fit(decoded, max_side))
+}
+
+/// Shrink a still image whose longer side exceeds `max_side`, or the atlas
+/// limit when that is lower. Animations keep their frames as decoded.
+pub(crate) fn fit(image: Arc<RenderImage>, max_side: u32) -> Arc<RenderImage> {
+    let max_side = max_side.min(ATLAS_MAX_SIDE);
     if image.frame_count() != 1 {
         return image;
     }
@@ -269,6 +343,8 @@ fn fit(image: Arc<RenderImage>, max_side: u32) -> Arc<RenderImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{IntoElement, TestAppContext, point, px};
+    use std::{cell::Cell, rc::Rc};
 
     fn solid(width: u32, height: u32) -> Arc<RenderImage> {
         Arc::new(RenderImage::new(vec![image::Frame::new(
@@ -287,37 +363,165 @@ mod tests {
         assert_eq!(decoded_bytes(&large), 128 * 64 * 4);
     }
 
-    #[gpui::test]
-    fn eviction_past_the_budget_frees_the_least_recently_drawn(cx: &mut gpui::TestAppContext) {
-        let image = 64 * 64 * 4;
-        let cache = cx.update(|cx| BoundedImages::new(4096, 2 * image, cx));
-        let view = cx.update(|cx| cx.new(|_| ()).entity_id());
-        let request = |key: u64, cx: &mut gpui::TestAppContext| {
-            cx.update(|cx| {
-                cache.update(cx, |cache, cx| {
-                    cache.request(key, view, |_| async { Ok(solid(64, 64)) }, cx)
-                })
+    #[test]
+    fn nothing_decodes_larger_than_the_atlas_can_place() {
+        let tall = fit(solid(40, ATLAS_MAX_SIDE + 1000), u32::MAX);
+        let size = tall.size(0);
+        assert_eq!(size.height.0 as u32, ATLAS_MAX_SIDE);
+        assert!(size.width.0 >= 1 && (size.width.0 as u32) < 40);
+        let flat = fit(solid(ATLAS_MAX_SIDE, 8), u32::MAX);
+        assert_eq!(flat.size(0).width.0 as u32, ATLAS_MAX_SIDE);
+    }
+
+    fn cache(max_side: u32, budget: usize, cx: &mut TestAppContext) -> Entity<BoundedImages> {
+        cx.update(|cx| BoundedImages::new(max_side, budget, cx))
+    }
+    fn request(
+        cache: &Entity<BoundedImages>,
+        key: u64,
+        view: EntityId,
+        load: impl FnOnce() -> Loaded + Send + 'static,
+        cx: &mut TestAppContext,
+    ) -> Option<Loaded> {
+        cx.update(|cx| {
+            cache.update(cx, |cache, cx| {
+                cache.request(key, view, |_| async move { load() }, cx)
             })
-        };
+        })
+    }
+    fn view_id(cx: &mut TestAppContext) -> EntityId {
+        cx.update(|cx| cx.new(|_| ()).entity_id())
+    }
+
+    #[gpui::test]
+    fn eviction_past_the_budget_frees_the_least_recently_drawn(cx: &mut TestAppContext) {
+        let image = 64 * 64 * 4;
+        let cache = cache(4096, 2 * image, cx);
+        let view = view_id(cx);
         for key in 0..2 {
-            assert!(request(key, cx).is_none());
+            assert!(request(&cache, key, view, || Ok(solid(64, 64)), cx).is_none());
             cx.run_until_parked();
-            assert!(request(key, cx).is_some_and(|r| r.is_ok()));
+            assert!(
+                request(&cache, key, view, || Ok(solid(64, 64)), cx).is_some_and(|r| r.is_ok())
+            );
         }
-        // Age both past the redraw guard; key 0 was drawn longest ago.
-        cache.update(cx, |cache, _| {
-            for (key, entry) in &mut cache.entries {
-                if let Entry::Ready { used, .. } = entry {
-                    *used -= KEEP_RECENT * (5 - *key as u32);
-                }
-            }
-        });
-        assert!(request(2, cx).is_none());
+        assert!(request(&cache, 2, view, || Ok(solid(64, 64)), cx).is_none());
         cx.run_until_parked();
         cache.update(cx, |cache, _| {
             assert_eq!(cache.bytes, 2 * image);
             assert!(!cache.entries.contains_key(&0));
             assert!(cache.entries.contains_key(&1) && cache.entries.contains_key(&2));
         });
+    }
+
+    #[gpui::test]
+    fn a_burst_of_loads_is_trimmed_at_once_not_after_a_wait(cx: &mut TestAppContext) {
+        let image = 32 * 32 * 4;
+        let cache = cache(4096, 2 * image, cx);
+        let view = view_id(cx);
+        for key in 0..6 {
+            request(&cache, key, view, || Ok(solid(32, 32)), cx);
+        }
+        cx.run_until_parked();
+        cache.update(cx, |cache, _| {
+            assert!(cache.bytes <= 2 * image, "{} bytes kept", cache.bytes);
+            assert!(!cache.entries.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn evicting_notifies_only_the_views_that_drew_the_image(cx: &mut TestAppContext) {
+        struct Probe;
+        let image = 32 * 32 * 4;
+        let cache = cache(4096, image, cx);
+        let drew = cx.update(|cx| cx.new(|_| Probe));
+        let other = cx.update(|cx| cx.new(|_| Probe));
+        let mut seen = Vec::new();
+        for probe in [&drew, &other] {
+            let count = Rc::new(Cell::new(0));
+            let counter = count.clone();
+            seen.push(count);
+            cx.update(|cx| {
+                cx.observe(probe, move |_, _| counter.set(counter.get() + 1))
+                    .detach()
+            });
+        }
+        let first = drew.entity_id();
+        request(&cache, 1, first, || Ok(solid(32, 32)), cx);
+        cx.run_until_parked();
+        let before = seen[0].get();
+        request(&cache, 2, other.entity_id(), || Ok(solid(32, 32)), cx);
+        cx.run_until_parked();
+        assert!(seen[0].get() > before, "the evicted image's view is told");
+    }
+
+    #[gpui::test]
+    fn a_failed_load_is_retried_once_its_ttl_has_passed(cx: &mut TestAppContext) {
+        let cache = cache(4096, 1 << 20, cx);
+        let view = view_id(cx);
+        let fail = || Err(ImageCacheError::Asset("not written yet".into()));
+        assert!(request(&cache, 7, view, fail, cx).is_none());
+        cx.run_until_parked();
+        assert!(request(&cache, 7, view, fail, cx).is_some_and(|r| r.is_err()));
+        // Within the TTL the failure is kept and nothing reloads.
+        assert!(request(&cache, 7, view, || Ok(solid(8, 8)), cx).is_some_and(|r| r.is_err()));
+        cache.update(cx, |cache, _| {
+            let Some(Entry::Ready { loaded, .. }) = cache.entries.get_mut(&7) else {
+                panic!("the failure is cached");
+            };
+            *loaded -= ERROR_TTL;
+        });
+        assert!(request(&cache, 7, view, || Ok(solid(8, 8)), cx).is_none());
+        cx.run_until_parked();
+        assert!(request(&cache, 7, view, fail, cx).is_some_and(|r| r.is_ok()));
+    }
+
+    #[gpui::test]
+    fn expired_failures_are_dropped_when_the_next_load_lands(cx: &mut TestAppContext) {
+        let cache = cache(4096, 1 << 20, cx);
+        let view = view_id(cx);
+        for key in 0..3 {
+            request(
+                &cache,
+                key,
+                view,
+                || Err(ImageCacheError::Asset("x".into())),
+                cx,
+            );
+        }
+        cx.run_until_parked();
+        cache.update(cx, |cache, _| {
+            for entry in cache.entries.values_mut() {
+                if let Entry::Ready { loaded, .. } = entry {
+                    *loaded -= ERROR_TTL;
+                }
+            }
+        });
+        request(&cache, 9, view, || Ok(solid(8, 8)), cx);
+        cx.run_until_parked();
+        cache.update(cx, |cache, _| assert_eq!(cache.entries.len(), 1));
+    }
+
+    #[gpui::test]
+    fn a_release_during_a_draw_still_reaches_that_window(cx: &mut TestAppContext) {
+        let image = solid(4, 4);
+        let window = cx.add_empty_window();
+        window.draw(
+            point(px(0.), px(0.)),
+            gpui::size(px(10.), px(10.)),
+            |_, _| img(ImageSource::Render(image.clone())).into_any_element(),
+        );
+        assert!(window.update(|window, _| window.has_image_atlas_entry(&image)));
+        // Inside the draw the window is leased, so a direct drop would skip it.
+        window.draw(point(px(0.), px(0.)), gpui::size(px(10.), px(10.)), {
+            let image = image.clone();
+            move |_, cx| {
+                release([image.clone()], cx);
+                gpui::div().into_any_element()
+            }
+        });
+        let app: &TestAppContext = window;
+        app.update(|_| {});
+        assert!(!window.update(|window, _| window.has_image_atlas_entry(&image)));
     }
 }

@@ -300,7 +300,7 @@ impl FileEditor {
         });
         cx.on_release(|this, cx| {
             if let Some(image) = this.svg_preview.take() {
-                cx.drop_image(image, None);
+                crate::image_memory::release([image], cx);
             }
         })
         .detach();
@@ -905,7 +905,7 @@ impl FileEditor {
                 let _ = this.update(cx, |this, cx| {
                     this.svg_failed = image.is_none();
                     if let Some(old) = std::mem::replace(&mut this.svg_preview, image) {
-                        cx.drop_image(old, None);
+                        crate::image_memory::release([old], cx);
                     }
                     cx.notify();
                 });
