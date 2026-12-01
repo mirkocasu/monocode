@@ -2,15 +2,13 @@
 //! the first prompt another provider answers.
 use super::*;
 use crate::ui::provider_icon;
-use monocode_core::transcript::Role as RowRole;
+use monocode_core::transcript::{Role as RowRole, turn_after};
 
 impl TranscriptView {
     /// The provider that answered, or is answering, the prompt at `start`.
     fn prompt_provider(&self, start: usize) -> Option<&str> {
         // Receipts are keyed by the first row after the prompt block.
-        let turn = (start..self.source.len())
-            .find(|&at| !self.source[at].is_prompt())
-            .unwrap_or(self.source.len());
+        let turn = turn_after(&self.source, start);
         self.turns
             .get(&turn)
             .map(|info| info.provider.as_str())

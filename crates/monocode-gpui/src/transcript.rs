@@ -1,5 +1,6 @@
 pub(crate) mod attachments;
 pub(crate) mod cards;
+pub(crate) mod projection;
 pub(crate) use cards::{CardAction, Cards};
 pub(crate) mod dates;
 mod drafts;
@@ -53,7 +54,7 @@ use gpui::{
 };
 use monocode_core::tool::{ToolAction, ToolCall, ToolState, tasks::PanelKind};
 use monocode_core::transcript::{
-    Role as RowRole, Row, message_end, message_text, set_tool_call, tool_call,
+    Role as RowRole, Row, message_end, message_text, set_tool_call, tool_call, turn_after, turn_key,
 };
 use monocode_core::user_links::{UserMessageLink, link_in_chunks};
 use std::{
@@ -529,12 +530,7 @@ pub(crate) fn mono_continues(source: &[Row], turn: usize) -> Option<usize> {
     {
         return None;
     }
-    Some(
-        source[..prompt]
-            .iter()
-            .rposition(|r| r.is_prompt())
-            .map_or(0, |i| i + 1),
-    )
+    Some(turn_key(&source[..prompt]))
 }
 /// monoWorkStatus: a short status for the turn's latest activity.
 pub(crate) fn mono_work_label(source: &[Row], group: usize) -> String {
@@ -1277,11 +1273,7 @@ impl TranscriptView {
         if !self.mono || !self.streaming || self.source.len() <= self.live_start {
             return None;
         }
-        let latest = self
-            .source
-            .iter()
-            .rposition(|r| r.is_prompt())
-            .map_or(0, |ix| ix + 1);
+        let latest = turn_key(&self.source);
         if latest < self.live_start && self.source[..latest].iter().any(Row::is_prompt) {
             return None;
         }
@@ -1580,11 +1572,7 @@ impl TranscriptView {
         if self.viewport.size.width <= px(0.) {
             return;
         }
-        let turn = self
-            .source
-            .iter()
-            .rposition(|r| r.is_prompt())
-            .map_or(0, |ix| ix + 1);
+        let turn = turn_key(&self.source);
         let prompt = self.prompt_start(self.mono_group_start(turn));
         let group = self
             .messages
@@ -1875,24 +1863,14 @@ impl TranscriptView {
     }
     /// Whether `at` sits in a completion run that continues the turn above,
     /// returning the turn that opens the group: groupMonoChatTurns.
-    fn mono_group_start(&self, mut turn: usize) -> usize {
+    pub(crate) fn mono_group_start(&self, mut turn: usize) -> usize {
         let mut visited = Vec::new();
         let group = loop {
             if let Some(group) = self.mono_groups.borrow().get(&turn).copied() {
                 break group;
             }
             visited.push(turn);
-            match self
-                .turns
-                .get(&turn)
-                .and_then(|info| info.joined_turn)
-                // A steer stays beside the prompt it joins only until the
-                // Mono has replied in words; after that, the chat reads in order.
-                .filter(|&root| {
-                    root < turn && !mono_spoke(&self.source, root, prompt_start(&self.source, turn))
-                })
-                .or_else(|| mono_continues(&self.source, turn))
-            {
+            match projection::group_parent(&self.source, &self.turns, turn) {
                 Some(previous) => turn = previous,
                 None => break turn,
             }
@@ -1905,11 +1883,7 @@ impl TranscriptView {
     }
     fn mono_next_run_continues(&self, turn: usize, end: usize) -> bool {
         end < self.source.len()
-            && self.mono_group_start(
-                (end..self.source.len())
-                    .find(|&at| !self.source[at].is_prompt())
-                    .unwrap_or(self.source.len()),
-            ) == self.mono_group_start(turn)
+            && self.mono_group_start(turn_after(&self.source, end)) == self.mono_group_start(turn)
     }
     /// The first row of the prompt block that opens `turn`.
     fn prompt_start(&self, turn: usize) -> usize {
@@ -1921,11 +1895,8 @@ impl TranscriptView {
         let end = (at + 1..self.source.len())
             .find(|&i| self.source[i].is_prompt())
             .unwrap_or(self.source.len());
-        let turn = self.source[..at]
-            .iter()
-            .rposition(Row::is_prompt)
-            .map_or(0, |prompt| prompt + 1);
-        let internal = turn > 0 && self.source[turn - 1].role == RowRole::MonoSystem;
+        let turn = turn_key(&self.source[..at]);
+        let internal = projection::internal_run(&self.source, turn);
         // A direct reply keeps its opening sentence for the conversation.
         // Notification runs keep all commentary in activity and show only
         // their final message. Every Mono message appears whole.
@@ -1935,11 +1906,7 @@ impl TranscriptView {
             .unwrap_or(at);
         let complete = (start + 1..self.source.len()).any(|i| self.source[i].first)
             || !(self.streaming && start >= self.live_start);
-        if !internal
-            && self.source[turn..start]
-                .iter()
-                .all(|r| !r.first || r.role == RowRole::Reasoning)
-        {
+        if !internal && projection::opens_reply(&self.source, turn, start) {
             return !complete;
         }
         // Starting a request precedes delivery of its prompt. History remains
@@ -1950,11 +1917,7 @@ impl TranscriptView {
                 .get(end)
                 .is_some_and(|row| row.role == RowRole::User)
                 && self.mono_next_run_continues(turn, end))
-            || self.source[at + 1..end].iter().any(|r| {
-                r.first
-                    && (matches!(r.role, RowRole::Tool | RowRole::Reasoning)
-                        || (internal && r.role == RowRole::Assistant))
-            })
+            || projection::work_follows(&self.source, at + 1, end, internal)
     }
     /// monoSpawnedSessions: sessions a run's `sessions.start` calls accepted.
     fn run_launches(&self, turn: usize, end: usize) -> Vec<i64> {
@@ -2692,11 +2655,7 @@ impl TranscriptView {
     }
     /// Stop visible work immediately, while the provider drains and saves.
     pub(crate) fn stop_streaming(&mut self, cx: &mut Context<Self>) {
-        let start = self
-            .source
-            .iter()
-            .rposition(Row::is_prompt)
-            .map_or(0, |at| at + 1);
+        let start = turn_key(&self.source);
         for at in start..self.source.len() {
             if let Some(mut tool) = tool_call(&self.source, at)
                 && tool.state == ToolState::Running
@@ -2735,11 +2694,7 @@ impl TranscriptView {
         // What the user already reads while the Mono works, such as its
         // opening sentence, must not enter again when the run settles.
         let shown: HashSet<usize> = if self.mono && !streaming {
-            let run = self
-                .source
-                .iter()
-                .rposition(|r| r.is_prompt())
-                .map_or(0, |i| i + 1);
+            let run = turn_key(&self.source);
             (run..self.source.len())
                 .filter(|&at| self.source[at].first && !self.mono_prose_hidden(at))
                 .collect()
@@ -2803,11 +2758,7 @@ impl TranscriptView {
         if !streaming && self.mono && self.visible && !cx.reduce_motion() {
             // The reply a Mono kept in its trail while it worked appears now.
             let now = Instant::now();
-            let run = self
-                .source
-                .iter()
-                .rposition(|r| r.is_prompt())
-                .map_or(0, |i| i + 1);
+            let run = turn_key(&self.source);
             for at in run..self.source.len() {
                 let row = &self.source[at];
                 if row.first
@@ -2822,11 +2773,7 @@ impl TranscriptView {
         // Starting a normal turn must not re-open the previous turn's work or
         // rebuild it as live while the new prompt is still in transit.
         if (!streaming || self.mono) && !self.messages.is_empty() {
-            let start = self
-                .source
-                .iter()
-                .rposition(|r| r.is_prompt())
-                .map_or(0, |i| i + 1);
+            let start = turn_key(&self.source);
             self.rebuild(start, cx);
             true
         } else {
@@ -3132,10 +3079,7 @@ impl TranscriptView {
         // A newly placed visual leaves its own row earlier in the turn, so the
         // whole turn rebuilds rather than just the changed suffix.
         let start = if placed {
-            self.source[..start]
-                .iter()
-                .rposition(|r| r.is_prompt())
-                .map_or(0, |i| i + 1)
+            turn_key(&self.source[..start])
         } else {
             start
         };
@@ -3161,10 +3105,7 @@ impl TranscriptView {
             .get(offset.item_ix)
             .and_then(|r| r.owner(&self.messages))
             .map(|m| m.turn);
-        let current_turn = self.source[..(start + 1).min(self.source.len())]
-            .iter()
-            .rposition(|r| r.is_prompt())
-            .map_or(0, |i| i + 1);
+        let current_turn = turn_key(&self.source[..(start + 1).min(self.source.len())]);
         let current_end = (current_turn..self.source.len())
             .find(|&i| self.source[i].is_prompt())
             .unwrap_or(self.source.len());
@@ -3249,10 +3190,11 @@ impl TranscriptView {
         }
         let agent_in_turn = !self.mono && {
             let cwd = self.file_link_base.as_deref();
+            let live = phases::live_turn(&self.source, self.streaming);
             (current_turn..current_end).any(|at| {
                 self.tool_cache
                     .get(&self.source, at, cwd)
-                    .is_some_and(|call| call.panel_kind() == Some(PanelKind::Agent))
+                    .is_some_and(|call| phases::pins(&call, at, live))
             })
         };
         if !self.mono
@@ -3394,10 +3336,7 @@ impl TranscriptView {
                         .find(|&i| !self.source[i].is_prompt())
                         .unwrap_or(self.source.len())
                 } else {
-                    self.source[..at]
-                        .iter()
-                        .rposition(|r| r.is_prompt())
-                        .map_or(0, |i| i + 1)
+                    turn_key(&self.source[..at])
                 };
                 turn_end = (turn..self.source.len())
                     .find(|&i| self.source[i].is_prompt())
@@ -3586,17 +3525,9 @@ impl TranscriptView {
                 // Saved work references are rendered once under the settled reply.
             } else if reaction {
                 // MonoReactionBadge: the emoji sits on the message it answers.
-                if let Some(emoji) = text
-                    .trim()
-                    .strip_prefix("<reaction>")
-                    .and_then(|s| s.strip_suffix("</reaction>"))
-                    .filter(|e| e.chars().count() <= 16)
-                    && let Some(prompt) = self.source[..at].iter().rposition(|r| r.is_prompt())
+                if let Some(emoji) = projection::reaction(&text)
+                    && let Some(prompt) = projection::reaction_target(&self.source, at)
                 {
-                    let prompt = self.source[..=prompt]
-                        .iter()
-                        .rposition(|r| r.first)
-                        .unwrap_or(prompt);
                     let live = self.streaming && at >= self.live_start && self.visible;
                     match self.indexed.reactions.get(&prompt) {
                         Some((current, _)) if current == emoji => {}
@@ -3824,22 +3755,8 @@ impl TranscriptView {
                     && turn_end == self.source.len()
                     && turn_end > self.live_start);
                 if settled {
-                    let mut documents = Vec::new();
-                    for row in &self.source[self.prompt_start(turn)..turn_end] {
-                        if row.role == RowRole::MonoDocument
-                            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&row.text)
-                        {
-                            if let Some(old) =
-                                documents.iter_mut().find(|old: &&mut serde_json::Value| {
-                                    old["documentId"] == value["documentId"]
-                                })
-                            {
-                                *old = value;
-                            } else {
-                                documents.push(value);
-                            }
-                        }
-                    }
+                    let documents =
+                        projection::run_documents(&self.source, self.prompt_start(turn)..turn_end);
                     for (k, value) in documents.into_iter().enumerate() {
                         self.rows.push(UiRow::new(
                             RowKey::new(at, Slot::Document(k)),
@@ -3888,11 +3805,7 @@ impl TranscriptView {
             // while streaming and after the provider's final answer is saved.
             let messages = &self.messages;
             let pending_group = self.mono_pending_joins_live_turn().then(|| {
-                let latest = self
-                    .source
-                    .iter()
-                    .rposition(Row::is_prompt)
-                    .map_or(0, |at| at + 1);
+                let latest = turn_key(&self.source);
                 self.mono_group_start(latest)
             });
             let tail = self.source.len();

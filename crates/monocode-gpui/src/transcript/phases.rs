@@ -2,7 +2,7 @@
 use super::Presented;
 use monocode_core::{
     tool::{ToolState, tasks::PanelKind},
-    transcript::{Role as RowRole, Row, message_end},
+    transcript::{Role as RowRole, Row, message_end, turn_key},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -31,6 +31,19 @@ impl Phases {
     }
 }
 
+/// The key of the turn a stream is writing, while one is.
+pub(crate) fn live_turn(rows: &[Row], streaming: bool) -> Option<usize> {
+    streaming.then(|| turn_key(rows))
+}
+
+/// Whether the delegated run `call` at `at` stays outside the work fold: it is
+/// live in the streaming turn, or it failed and its report must stay visible.
+pub(crate) fn pins(call: &Presented, at: usize, live_turn: Option<usize>) -> bool {
+    call.panel_kind() == Some(PanelKind::Agent)
+        && (live_turn.is_some_and(|turn| at >= turn)
+            || matches!(call.state, ToolState::Failed | ToolState::Cancelled))
+}
+
 /// `tool` reads the tool message starting at a source row.
 pub(crate) fn collect(
     rows: &[Row],
@@ -41,11 +54,8 @@ pub(crate) fn collect(
     let mut result = Phases::default();
     let mut members = Vec::new();
     let mut calls = Vec::new();
-    let live_turn = streaming.then(|| rows.iter().rposition(Row::is_prompt).map_or(0, |i| i + 1));
-    let turn = rows[..from]
-        .iter()
-        .rposition(Row::is_prompt)
-        .map_or(0, |i| i + 1);
+    let live_turn = live_turn(rows, streaming);
+    let turn = turn_key(&rows[..from]);
     let mut leading = !rows[turn..from].iter().any(|r| {
         r.role == RowRole::Tool || (r.role == RowRole::Assistant && !r.text.trim().is_empty())
     });
@@ -78,16 +88,11 @@ pub(crate) fn collect(
         } else if *role == RowRole::Tool
             && let Some(call) = tool(at)
         {
-            let standalone = match call.panel_kind() {
-                Some(PanelKind::Agent)
-                    if live_turn.is_some_and(|turn| at >= turn)
-                        || matches!(call.state, ToolState::Failed | ToolState::Cancelled) =>
-                {
-                    result.pinned.insert(at);
-                    true
-                }
-                Some(PanelKind::Tasks) => true,
-                _ => false,
+            let standalone = if pins(&call, at, live_turn) {
+                result.pinned.insert(at);
+                true
+            } else {
+                call.panel_kind() == Some(PanelKind::Tasks)
             };
             if standalone {
                 flush(at, &mut members, &mut calls, &mut result);
@@ -189,6 +194,36 @@ mod tests {
         );
         assert_eq!(phases.at(5).unwrap().start, 5);
     }
+    #[test]
+    fn a_delegated_run_is_pinned_by_one_rule_for_the_fold_and_the_rebuild() {
+        let agent = |state| {
+            let mut call = ToolCall::new("run", "Task");
+            call.state = state;
+            row("tool", &serde_json::to_string(&call).unwrap())
+        };
+        let rows = [
+            row("user", "Delegate"),
+            agent(ToolState::Running),
+            agent(ToolState::Completed),
+            agent(ToolState::Failed),
+        ];
+        for streaming in [false, true] {
+            let live = live_turn(&rows, streaming);
+            let phases = collect(&rows, 0, streaming, |at| {
+                super::super::presented::read(&rows, at)
+            });
+            for at in 1..rows.len() {
+                let call = super::super::presented::read(&rows, at).unwrap();
+                assert_eq!(
+                    pins(&call, at, live),
+                    phases.pinned.contains(&at),
+                    "row {at} while streaming={streaming}"
+                );
+            }
+            assert_eq!(phases.pinned.len(), if streaming { 3 } else { 1 });
+        }
+    }
+
     #[test]
     fn initial_placeholder_is_replaced_by_prose_but_not_by_tools() {
         let phases = build(&[

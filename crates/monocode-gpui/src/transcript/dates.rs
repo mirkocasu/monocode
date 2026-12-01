@@ -3,7 +3,7 @@
 use super::*;
 use chrono::{DateTime, Datelike, Local, NaiveDate};
 use monocode_core::time::local_day;
-use monocode_core::transcript::Role as RowRole;
+use monocode_core::transcript::{Role as RowRole, turn_key};
 
 pub(super) fn full_stamp(at: u64) -> String {
     i64::try_from(at)
@@ -118,10 +118,7 @@ impl TranscriptView {
         } else if row.is_prompt() {
             return None;
         } else {
-            let turn = self.source[..start]
-                .iter()
-                .rposition(|r| r.is_prompt())
-                .map_or(0, |ix| ix + 1);
+            let turn = turn_key(&self.source[..start]);
             if start != turn {
                 return opens_later_day(&self.source, start)
                     .then_some(row.sent_at)

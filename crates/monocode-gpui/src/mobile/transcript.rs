@@ -9,14 +9,14 @@
 //! prompts or background-task labels; and assignment wrappers stay in user
 //! text, as the desktop shows them.
 use crate::activity::Kind;
-use crate::transcript::{self as desk, Presented, attachments, dates, phases};
+use crate::transcript::{self as desk, Presented, attachments, dates, phases, projection};
 use monocode_core::{
     agent::TurnInfo,
     tool::{
         ToolCall, ToolState,
         tasks::{Panel, PanelKind, TaskStatus},
     },
-    transcript::{Interjection, Role as RowRole, Row, decode_tool, message_end},
+    transcript::{Interjection, Role as RowRole, Row, decode_tool, message_end, turn_after},
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -114,9 +114,7 @@ fn runs(rows: &[Row]) -> Vec<Run> {
         });
     }
     while at < rows.len() {
-        let key = (at..rows.len())
-            .find(|&i| !rows[i].is_prompt())
-            .unwrap_or(rows.len());
+        let key = turn_after(rows, at);
         let end = next_prompt(key);
         out.push(Run {
             prompt: at,
@@ -130,13 +128,17 @@ fn runs(rows: &[Row]) -> Vec<Run> {
 
 fn turns(source: &Source) -> Vec<Turn> {
     let mut out: Vec<Turn> = Vec::new();
+    let mut group = 0;
     for run in runs(source.rows) {
-        let continues = source.mono.is_some()
-            && !out.is_empty()
-            && desk::mono_continues(source.rows, run.key).is_some();
+        let start = source
+            .mono
+            .map(|_| projection::group_start(source.rows, source.turns, run.key));
         match out.last_mut() {
-            Some(turn) if continues => turn.runs.push(run),
-            _ => out.push(Turn { runs: vec![run] }),
+            Some(turn) if start == Some(group) => turn.runs.push(run),
+            _ => {
+                group = start.unwrap_or(run.key);
+                out.push(Turn { runs: vec![run] });
+            }
         }
     }
     out
@@ -281,21 +283,7 @@ fn document_item(value: &Value, id: &str) -> Option<Value> {
 /// The documents a run wrote, under its reply once it settles, each once at
 /// its latest title, as the desktop's chat lists them.
 fn run_documents(rows: &[Row], run: Run) -> Vec<Value> {
-    let mut documents: Vec<Value> = Vec::new();
-    for row in &rows[run.prompt..run.end] {
-        if row.role == RowRole::MonoDocument
-            && let Ok(value) = serde_json::from_str::<Value>(&row.text)
-        {
-            match documents
-                .iter_mut()
-                .find(|old| old["documentId"] == value["documentId"])
-            {
-                Some(old) => *old = value,
-                None => documents.push(value),
-            }
-        }
-    }
-    documents
+    projection::run_documents(rows, run.prompt..run.end)
         .iter()
         .filter_map(|value| {
             let id = format!("doc:{}", value["documentId"].as_str()?);
@@ -701,13 +689,6 @@ fn agent_turn(source: &Source, turn: &Turn, live: bool) -> Value {
     Value::Object(out)
 }
 
-fn reaction(text: &str) -> Option<&str> {
-    text.trim()
-        .strip_prefix("<reaction>")
-        .and_then(|s| s.strip_suffix("</reaction>"))
-        .filter(|emoji| emoji.chars().count() <= 16)
-}
-
 /// A Mono's turn, as its chat shows it: the user's messages, the Mono's
 /// signature line, and the prose it settled on; its process stays in the
 /// signature's live status.
@@ -723,17 +704,14 @@ fn mono_turn(source: &Source, turn: &Turn, live: bool, name: &str) -> Value {
         user_items(rows, run, &mut items, &mut by_row);
         standalone &= items.len() == before;
         let run_live = live && run.end == rows.len();
-        let internal = run.key > run.prompt && rows[run.key - 1].role == RowRole::MonoSystem;
+        let internal = projection::internal_run(rows, run.key);
         for (at, end) in messages_in(rows, run.key, run.end) {
             let role = &rows[at].role;
             let text = joined(&rows[at..end]);
             if *role == RowRole::Assistant {
-                if let Some(emoji) = reaction(&text) {
+                if let Some(emoji) = projection::reaction(&text) {
                     // MonoReactionBadge: the emoji sits on the message it answers.
-                    let prompt = rows[..at]
-                        .iter()
-                        .rposition(Row::is_prompt)
-                        .and_then(|p| rows[..=p].iter().rposition(|r| r.first));
+                    let prompt = projection::reaction_target(rows, at);
                     if let Some(&item) = prompt.and_then(|p| by_row.get(&p)) {
                         items[item]["reaction"] = emoji.into();
                         reacted = true;
@@ -747,19 +725,11 @@ fn mono_turn(source: &Source, turn: &Turn, live: bool, name: &str) -> Value {
                 // direct reply keeps its opening sentence once it's whole;
                 // other prose said while working stays in the activity
                 // trail, as does all of it while the run is live.
-                let opening = !internal
-                    && rows[run.key..at]
-                        .iter()
-                        .all(|r| !r.first || r.role == RowRole::Reasoning);
+                let opening = !internal && projection::opens_reply(rows, run.key, at);
                 let hidden = if opening {
                     run_live && end == rows.len()
                 } else {
-                    run_live
-                        || rows[at + 1..run.end].iter().any(|r| {
-                            r.first
-                                && (matches!(r.role, RowRole::Tool | RowRole::Reasoning)
-                                    || (internal && r.role == RowRole::Assistant))
-                        })
+                    run_live || projection::work_follows(rows, at + 1, run.end, internal)
                 };
                 if hidden {
                     continue;
@@ -802,7 +772,7 @@ fn mono_turn(source: &Source, turn: &Turn, live: bool, name: &str) -> Value {
         messages_in(rows, run.key, run.end).any(|(at, end)| {
             rows[at].role == RowRole::Assistant
                 && readable(&rows[at..end])
-                && reaction(&joined(&rows[at..end])).is_none()
+                && projection::reaction(&joined(&rows[at..end])).is_none()
         })
     });
     let standalone = standalone && has_prose;
@@ -957,6 +927,87 @@ mod tests {
     }
     fn all(source: &Source) -> Vec<Value> {
         build(source, 0..usize::MAX)
+    }
+    #[gpui::test]
+    fn the_phone_and_the_desktop_group_the_same_turns(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        let steer = |at| TurnInfo {
+            joined_turn: Some(at),
+            ..Default::default()
+        };
+        let fixtures = [
+            (
+                "a steer sent before the Mono spoke joins the prompt",
+                vec![
+                    row("user", "what"),
+                    row("assistant", ""),
+                    row("user", "is"),
+                    row("assistant", "Both answered"),
+                ],
+                HashMap::from([(3, steer(1))]),
+                1,
+            ),
+            (
+                "a steer sent after the Mono spoke reads as a new turn",
+                vec![
+                    row("user", "Check the changes"),
+                    row("assistant", "I'll start a review."),
+                    row("user", "thanks"),
+                    row("assistant", "It is running."),
+                ],
+                HashMap::from([(3, steer(1))]),
+                2,
+            ),
+            (
+                "a completion run continues the turn it completes",
+                vec![
+                    row("user", "Start the review"),
+                    row("assistant", "Started."),
+                    row("mono-system", "The review finished"),
+                    row("assistant", "It found nothing."),
+                ],
+                HashMap::new(),
+                1,
+            ),
+            (
+                "separate questions stay separate",
+                vec![
+                    row("user", "One"),
+                    row("assistant", "First"),
+                    row("user", "Two"),
+                    row("assistant", "Second"),
+                ],
+                HashMap::new(),
+                2,
+            ),
+        ];
+        for (name, rows, turns, expected) in fixtures {
+            let source = Source {
+                mono: Some("Cat"),
+                ..source(&rows, &turns, false)
+            };
+            let phone = turn_ids(&source);
+            let desktop = cx.new(|_| {
+                let mut view = desk::TranscriptView::new();
+                view.mono_mode("cat", 0xe86b5f, "Cat", desk::cards::stub());
+                view
+            });
+            let desktop: Vec<String> = desktop.update(cx, |view, cx| {
+                view.turns = turns.clone();
+                view.patch(0, rows.clone(), cx);
+                let mut ids: Vec<String> = Vec::new();
+                for run in runs(&rows) {
+                    let group = view.mono_group_start(run.key);
+                    let id = format!("t{}", desk::prompt_start(&rows, group));
+                    if ids.last() != Some(&id) {
+                        ids.push(id);
+                    }
+                }
+                ids
+            });
+            assert_eq!(phone, desktop, "{name}");
+            assert_eq!(phone.len(), expected, "{name}");
+        }
     }
     #[test]
     fn native_visuals_keep_a_readable_phone_fallback_outside_folded_work() {

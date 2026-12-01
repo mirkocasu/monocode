@@ -152,6 +152,21 @@ pub fn set_tool_call(rows: &mut [Row], at: usize, call: &ToolCall) {
     }
 }
 
+/// The key of the turn that `rows` end in: the first row after its latest
+/// prompt block, or 0 before any prompt. A turn's receipts, folds and groups
+/// are all keyed by it.
+pub fn turn_key(rows: &[Row]) -> usize {
+    rows.iter().rposition(Row::is_prompt).map_or(0, |at| at + 1)
+}
+
+/// The key of the turn whose prompt block starts at or after `from`: the first
+/// row that is not a prompt, or the end.
+pub fn turn_after(rows: &[Row], from: usize) -> usize {
+    rows.get(from..)
+        .and_then(|rest| rest.iter().position(|row| !row.is_prompt()))
+        .map_or(rows.len(), |next| from + next)
+}
+
 /// Where the message starting at `at` ends: the next first row, or the end.
 pub fn message_end(rows: &[Row], at: usize) -> usize {
     rows.get(at + 1..)
