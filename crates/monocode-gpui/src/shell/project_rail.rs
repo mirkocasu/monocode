@@ -1717,8 +1717,14 @@ impl Shell {
             let values = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.project_rail_stats.loading = false;
-                this.project_rail_stats.values.extend(values);
-                this.projects_frame.update(cx, |_, cx| cx.notify());
+                let mut changed = false;
+                for (path, stats) in values {
+                    let old = this.project_rail_stats.values.insert(path, stats.clone());
+                    changed |= old != Some(stats);
+                }
+                if changed {
+                    this.projects_frame.update(cx, |_, cx| cx.notify());
+                }
                 this.load_project_rail_stats(cx);
             });
         })
@@ -1742,7 +1748,8 @@ impl Shell {
         self.project_rail_stats
             .values
             .retain(|path, _| projects.contains(path));
-        if !self.workspace.classic_layout
+        if !self.window_active
+            || !self.workspace.classic_layout
             || !self.workspace.project_rail_open
             || self.settings.is_some()
         {
@@ -1799,12 +1806,45 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(additions(cx), Some(0));
+        let frame = window
+            .read_with(cx, |shell, _| shell.projects_frame.clone())
+            .unwrap();
+        let notified = std::rc::Rc::new(std::cell::Cell::new(0));
+        let _watch = cx.update({
+            let notified = notified.clone();
+            |cx| cx.observe(&frame, move |_, _| notified.set(notified.get() + 1))
+        });
+        let refresh = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, cx| {
+                    assert!(!shell.project_rail_stats.loading);
+                    shell.refresh_project_rail_stats(cx);
+                    shell.project_rail_stats.loading
+                })
+                .unwrap()
+        };
         std::fs::write(root.join("new.txt"), "one\ntwo\n").unwrap();
         window
-            .update(cx, |shell, _, cx| shell.refresh_project_rail_stats(cx))
+            .update(cx, |shell, _, _| shell.window_active = false)
             .unwrap();
+        assert!(!refresh(cx), "an inactive window reads no stats");
+        cx.run_until_parked();
+        assert_eq!(additions(cx), Some(0));
+        window
+            .update(cx, |shell, _, _| shell.window_active = true)
+            .unwrap();
+        assert!(refresh(cx));
         cx.run_until_parked();
         assert_eq!(additions(cx), Some(2));
+        let after_change = notified.get();
+        assert!(after_change > 0);
+        assert!(refresh(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            notified.get(),
+            after_change,
+            "unchanged counts leave the rail alone"
+        );
         window
             .update(cx, |shell, _, cx| {
                 shell.workspace.projects.retain(|path| path != &other);
