@@ -123,20 +123,31 @@ pub(super) fn code_box(id: SharedString, lines: impl IntoElement) -> AnyElement 
         .into_any_element()
 }
 
-/// The rows of `text`, links resolved against `base`. The chunks the
-/// renderer cuts a long fence into for the transcript's virtual list are
-/// joined again: a page shows the whole fence in one box.
-pub(crate) fn document_rows(text: &str, base: Option<&str>, hard_breaks: bool) -> Vec<MarkdownRow> {
+/// The rows of `text`, links resolved against `base`, as the transcript's
+/// virtual list takes them: long fences and tables in chunks.
+pub(crate) fn text_rows(text: &str, base: Option<&str>, hard_breaks: bool) -> Vec<MarkdownRow> {
     let tree = if hard_breaks {
         crate::markdown_model::parse_full_hard_breaks(text)
     } else {
         crate::markdown_model::parse_full(text)
     };
+    tree.blocks
+        .iter()
+        .flat_map(|block| rows(&block.block))
+        .map(|mut row| {
+            if let Some(base) = base {
+                resolve_file_links(&mut row, base);
+            }
+            row
+        })
+        .collect()
+}
+
+/// `text_rows` with the chunks of a fence joined again: a page shows the
+/// whole fence in one box.
+pub(crate) fn document_rows(text: &str, base: Option<&str>, hard_breaks: bool) -> Vec<MarkdownRow> {
     let mut out: Vec<MarkdownRow> = Vec::new();
-    for mut row in tree.blocks.iter().flat_map(|block| rows(&block.block)) {
-        if let Some(base) = base {
-            resolve_file_links(&mut row, base);
-        }
+    for row in text_rows(text, base, hard_breaks) {
         if let Part::Code { fence, lines } = &row.part
             && let Some(previous) = out.last_mut()
             && let Part::Code {

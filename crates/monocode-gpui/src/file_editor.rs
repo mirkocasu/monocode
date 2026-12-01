@@ -5,7 +5,6 @@ use crate::{
     input::{self, Input},
     schedule,
     theme::*,
-    transcript::TranscriptView,
     ui::{icon_action, stroke},
 };
 use gpui::{
@@ -205,7 +204,7 @@ pub(crate) struct FileEditor {
     /// hidden for a while.
     hidden: Option<Task<()>>,
     preview: bool,
-    markdown: Option<Entity<TranscriptView>>,
+    markdown: Option<Entity<crate::markdown::Page>>,
     markdown_source: SharedString,
     navigation: Option<(usize, usize)>,
     _subscriptions: Vec<Subscription>,
@@ -955,11 +954,8 @@ impl FileEditor {
                 let base = PathBuf::from(&self.path)
                     .parent()
                     .map(|p| p.to_string_lossy().into_owned());
-                self.markdown = Some(cx.new(|cx| {
-                    let mut view = TranscriptView::document(text.to_string(), cx);
-                    view.file_link_base = base;
-                    view
-                }));
+                self.markdown =
+                    Some(cx.new(|_| crate::markdown::Page::new(&text, base.as_deref())));
             }
         }
     }

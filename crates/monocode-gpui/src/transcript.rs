@@ -35,8 +35,8 @@ pub(crate) use visuals::placements;
 use crate::markdown_model::MarkdownParser;
 use crate::popover::{Anchor, Side, popover};
 use crate::syntax::{HighlightRequest, Syntax};
+use crate::ui::icon;
 use crate::ui::{AnchorSlot, Feedback};
-use crate::ui::{icon, icon_button};
 use crate::{conversation::ResponseRequest, response_actions};
 use crate::{
     markdown::{self, Fence, MarkdownRow, Part},
@@ -4518,8 +4518,6 @@ impl TranscriptView {
             self.fence_highlights.want(fence_id, &fence);
             self.pump_highlights(cx);
         }
-        let first = lines.start == 0;
-        let last = lines.end == fence.lines.len();
         let code = fence.code.clone();
         let copied = self.copied.is_shown(&Copied::Fence(row_key));
         let file_link = fence.path.as_ref().map(|raw| {
@@ -4541,123 +4539,27 @@ impl TranscriptView {
                     |prepared| prepared.selection.clone(),
                 ))
             });
-        div()
-            .relative()
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
-            .rounded_t(px(if first { 10. } else { 0. }))
-            .rounded_b(px(if last { 10. } else { 0. }))
-            .border_x_1()
-            .when(first, |d| d.border_t_1())
-            .when(last, |d| d.border_b_1())
-            .border_color(content(0.1))
-            .bg(content(0.06))
-            .when(first, |d| {
-                d.child(
-                    div()
-                        .when(!fence.label.is_empty(), |d| d.min_h(px(36.)))
-                        .when(fence.label.is_empty(), |d| {
-                            d.absolute().top(px(6.)).right(px(6.))
-                        })
-                        .px(px(10.))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_size(px(12.))
-                        .text_color(content(0.65))
-                        .when(!fence.label.is_empty(), |d| {
-                            let file = if fence.label.contains('.') {
-                                fence.label.clone()
-                            } else {
-                                format!("code.{}", Syntax::for_fence(&fence.language).extension)
-                            };
-                            d.child(crate::activity::file_icon(&file, 16.))
-                        })
-                        .child(
-                            div()
-                                .id(("code-file-link", ix))
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .when_some(file_link, |d, path| {
-                                    let menu_path = path.clone();
-                                    d.role(Role::Link)
-                                        .cursor_pointer()
-                                        .hover(|s| s.text_color(rgb(crate::ui::LINK_HOVER)))
-                                        .on_click(move |event, window, cx| {
-                                            if event.click_count() == 1 {
-                                                window.dispatch_action(
-                                                    Box::new(crate::file_editor::OpenPath(
-                                                        path.clone(),
-                                                    )),
-                                                    cx,
-                                                );
-                                            }
-                                        })
-                                        .on_mouse_down(
-                                            gpui::MouseButton::Right,
-                                            move |event, window, cx| {
-                                                markdown::link_menu(
-                                                    &menu_path,
-                                                    event.position,
-                                                    window,
-                                                    cx,
-                                                );
-                                                cx.stop_propagation();
-                                            },
-                                        )
-                                })
-                                .child(fence.label.clone()),
-                        )
-                        .child(
-                            icon_button(
-                                "copy-code",
-                                if copied { "Copied" } else { "Copy code" },
-                                if copied { "check" } else { "copy" },
-                            )
-                            .debug_selector(move || format!("copy-code-{ix}"))
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        code.strip_suffix("\r\n")
-                                            .or_else(|| code.strip_suffix('\n'))
-                                            .unwrap_or(&code)
-                                            .to_owned(),
-                                    ));
-                                    this.copied.flash(
-                                        Copied::Fence(row_key),
-                                        CODE_COPIED,
-                                        |this| &mut this.copied,
-                                        cx,
-                                    );
-                                },
-                            )),
-                        ),
-                )
-            })
-            .child(
-                div()
-                    .id(("code-scroll", ix))
-                    .overflow_x_scroll()
-                    .when_some(prepared.and_then(|p| p.scroll.as_ref()), |d, scroll| {
-                        d.track_scroll(scroll)
-                    })
-                    .w_full()
-                    .py(px(10.))
-                    .pr_2()
-                    .when(first && !fence.label.is_empty(), |d| {
-                        d.border_t_1().border_color(content(0.1))
-                    })
-                    .child(markdown::code_lines(
-                        &fence,
-                        lines,
-                        self.fence_highlights.get(fence_id, &fence),
-                        self.markdown_cache.search_for(row_key.at),
-                        selection,
-                    )),
-            )
-            .into_any_element()
+        let on_copy = cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(markdown::copyable(&code)));
+            this.copied.flash(
+                Copied::Fence(row_key),
+                CODE_COPIED,
+                |this| &mut this.copied,
+                cx,
+            );
+        });
+        markdown::code_card(markdown::CodeCard {
+            id: ix,
+            fence: &fence,
+            lines,
+            highlighted: self.fence_highlights.get(fence_id, &fence),
+            search: self.markdown_cache.search_for(row_key.at),
+            selection,
+            scroll: prepared.and_then(|p| p.scroll.as_ref()),
+            file_link,
+            copied,
+            on_copy: Box::new(on_copy),
+        })
     }
     fn row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         if !self.measuring {

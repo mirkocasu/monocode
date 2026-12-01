@@ -1,17 +1,20 @@
 //! GPUI port of AgentMarkdown.tsx and its .agent-markdown CSS.
 mod cache;
+mod code_card;
 mod document;
 pub(crate) mod mermaid;
+mod page;
 mod search;
 mod selection;
 use crate::markdown_model::{Block, InlineRun, TableAlign};
 use crate::syntax::{HighlightedDocument, SyntaxKind};
 use crate::theme::*;
 pub(crate) use cache::{CacheKey, PreparedRow, RenderCache};
+pub(crate) use code_card::{CodeCard, code_card, copyable};
 #[cfg(test)]
 pub(crate) use document::CODE_BUILT;
 pub(crate) use document::{
-    Frame, Segment, document_column, document_row, document_rows, frame, segments,
+    Frame, Segment, document_column, document_row, document_rows, frame, segments, text_rows,
 };
 use gpui::Window;
 use gpui::{
@@ -19,6 +22,7 @@ use gpui::{
     MouseButton, Pixels, Point, Role, SharedString, StrikethroughStyle, StyledText, div,
     prelude::*, px, rgb,
 };
+pub(crate) use page::Page;
 pub(crate) use search::{mark_row, mark_styles, row_text};
 pub(crate) use selection::{Selection, SelectionHost};
 
