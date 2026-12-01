@@ -33,9 +33,20 @@ pub fn output_blocking(
     cwd: &Path,
     timeout: Duration,
 ) -> Result<String, String> {
-    let output = Run::gui(binary)
-        .args(args)
-        .current_dir(cwd)
+    output_blocking_with(binary, args, cwd, timeout, |_| Ok(()))
+}
+/// [`output_blocking`] with `configure` applied to the command first, such as
+/// the environment of the account it runs as.
+pub fn output_blocking_with(
+    binary: &Path,
+    args: &[String],
+    cwd: &Path,
+    timeout: Duration,
+    configure: impl FnOnce(&mut std::process::Command) -> Result<(), String>,
+) -> Result<String, String> {
+    let mut run = Run::gui(binary).args(args).current_dir(cwd);
+    configure(run.command_mut())?;
+    let output = run
         .stdout(Keep::Tail(OUTPUT_TAIL))
         .stderr(Keep::Tail(OUTPUT_TAIL))
         .deadline(timeout)

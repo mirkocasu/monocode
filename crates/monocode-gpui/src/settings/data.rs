@@ -1,6 +1,6 @@
 //! Settings discovery runs on a worker; rendering never probes CLIs or Git.
 use monocode_core::{
-    git,
+    git, mcp,
     provider::{self, Kind},
 };
 use std::path::{Path, PathBuf};
@@ -15,8 +15,8 @@ pub(super) struct Skill {
 #[derive(Clone, Debug)]
 pub(super) struct McpServer {
     pub name: String,
-    pub provider: String,
-    pub scope: String,
+    pub provider: mcp::Provider,
+    pub scope: mcp::Scope,
     pub path: PathBuf,
     pub transport: String,
     pub status: String,
@@ -94,7 +94,7 @@ impl Discovery {
         }
     }
 }
-pub(super) fn discover(cwd: &str, part: Part) -> Found {
+pub(super) fn discover(cwd: &str, part: Part, accounts: &mcp::Accounts) -> Found {
     match part {
         Part::Binaries => Found::Binaries(
             Kind::ALL
@@ -115,7 +115,7 @@ pub(super) fn discover(cwd: &str, part: Part) -> Found {
                 })
                 .collect(),
         ),
-        Part::Mcp => Found::Mcp(monocode_core::mcp::mcp_discover(cwd.into()).map(|servers| {
+        Part::Mcp => Found::Mcp(mcp::discover(cwd, accounts).map(|servers| {
             servers
                 .into_iter()
                 .map(|s| McpServer {

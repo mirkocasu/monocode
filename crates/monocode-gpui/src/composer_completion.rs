@@ -507,6 +507,7 @@ impl Completion {
         let generation = self.generation;
         let disabled = self.disabled_paths.clone();
         let store = self.store.clone();
+        let accounts = crate::accounts::mcp_accounts(cx, &cwd);
         let work = cx.background_executor().spawn(async move {
             let notes = store
                 .and_then(|s| {
@@ -519,7 +520,7 @@ impl Completion {
                 monocode_core::skills::list_skills(cwd.clone(), Some(disabled)).unwrap_or_default();
             let files =
                 monocode_core::files::list_project_files_sync_cancellable(&cwd, Some(&cancel));
-            let mcp = monocode_core::mcp::mcp_discover(cwd).unwrap_or_default();
+            let mcp = monocode_core::mcp::discover(&cwd, &accounts).unwrap_or_default();
             (skills, files, notes, mcp)
         });
         cx.spawn(async move |this, cx| {
@@ -587,9 +588,9 @@ impl Completion {
             let mut servers = self.mcp.clone();
             servers.sort_by_key(|server| {
                 (
-                    server.provider != self.provider.id() || !server.enabled,
+                    server.provider.id() != self.provider.id() || !server.enabled,
                     server.name.to_lowercase(),
-                    server.provider.clone(),
+                    server.provider,
                 )
             });
             self.choices = servers
@@ -600,7 +601,7 @@ impl Completion {
                         "{} · {} · {}",
                         server.provider,
                         server.scope,
-                        if server.provider != self.provider.id() {
+                        if server.provider.id() != self.provider.id() {
                             "Different provider"
                         } else if !server.enabled {
                             "Disabled in provider configuration"
@@ -1353,9 +1354,9 @@ mod tests {
                     .update(cx, |input, cx| input.set_text("/mcp".into(), cx));
                 view.loading = true;
                 view.mcp = vec![monocode_core::mcp::McpConnection {
-                    provider: "codex".into(),
+                    provider: monocode_core::mcp::Provider::Codex,
                     name: "docs".into(),
-                    scope: "project".into(),
+                    scope: monocode_core::mcp::Scope::Project,
                     config_path: "/repo/config.toml".into(),
                     transport: "stdio".into(),
                     enabled: true,

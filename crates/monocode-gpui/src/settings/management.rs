@@ -1,7 +1,7 @@
 //! React Settings forms and their asynchronous actions.
 use super::widgets::{note, secondary_button};
 use super::*;
-use monocode_core::provider::Kind;
+use monocode_core::{mcp, provider::Kind};
 
 #[derive(Clone)]
 pub(super) enum Target {
@@ -98,12 +98,8 @@ impl SettingsView {
             } else {
                 "project"
             }
-        } else if matches!(provider.as_str(), "claude_desktop" | "codex") {
-            "user"
-        } else if provider == "claude" {
-            "local"
         } else {
-            "project"
+            mcp_scopes(&provider)[0].id()
         }
         .into();
         self.management = Some(Editor {
@@ -222,6 +218,7 @@ impl SettingsView {
         let name = editor.name.read(cx).content.trim().to_owned();
         let body = editor.body.read(cx).content.to_string();
         let cwd = self.selected_project.clone();
+        let accounts = crate::accounts::mcp_accounts(cx, &cwd);
         let target = editor.target.clone();
         let provider = editor.provider.clone();
         let scope = editor.scope.clone();
@@ -249,7 +246,12 @@ impl SettingsView {
         let generation = self.management_generation;
         let work = cx.background_executor().spawn(async move {
             match target {
-                Target::Mcp => monocode_core::mcp::mcp_add(cwd, provider, scope, name, body),
+                Target::Mcp => match (mcp::Provider::parse(&provider), mcp::Scope::parse(&scope)) {
+                    (Some(provider), Some(scope)) => {
+                        mcp::add(&cwd, &accounts, provider, scope, &name, &body)
+                    }
+                    _ => Err("Unsupported scope for this provider".into()),
+                },
                 Target::Skill => {
                     monocode_core::skills::create_blank(&cwd, &name, scope == "user").map(|_| ())
                 }
@@ -403,27 +405,16 @@ impl SettingsView {
                                 "mcp-provider",
                                 "Provider",
                                 &provider,
-                                [
-                                    ("claude", "Claude Code"),
-                                    ("claude_desktop", "Claude Desktop"),
-                                    ("codex", "Codex"),
-                                    ("cursor", "Cursor"),
-                                    ("opencode", "OpenCode"),
-                                ]
-                                .into_iter()
-                                .map(|(id, label)| (id.into(), label.into(), None))
-                                .collect(),
+                                mcp::Provider::ALL
+                                    .into_iter()
+                                    .map(|p| (p.id().into(), p.label().into(), None))
+                                    .collect(),
                                 Some(column),
                                 cx,
                                 |this, v, cx| {
                                     if let Some(e) = &mut this.management {
+                                        e.scope = mcp_scopes(&v)[0].id().into();
                                         e.provider = v;
-                                        e.scope = match e.provider.as_str() {
-                                            "claude" => "local",
-                                            "codex" | "claude_desktop" => "user",
-                                            _ => "project",
-                                        }
-                                        .into();
                                     }
                                     cx.notify();
                                 },
@@ -435,19 +426,9 @@ impl SettingsView {
                                 "mcp-scope",
                                 "Scope",
                                 &scope,
-                                scopes(&provider)
+                                mcp_scopes(&provider)
                                     .iter()
-                                    .map(|s| {
-                                        (
-                                            s.to_string(),
-                                            SharedString::from(match *s {
-                                                "local" => "Local",
-                                                "project" => "Project",
-                                                _ => "User",
-                                            }),
-                                            None,
-                                        )
-                                    })
+                                    .map(|s| (s.id().into(), SharedString::from(s.label()), None))
                                     .collect(),
                                 Some(column),
                                 cx,
@@ -884,12 +865,9 @@ impl SettingsView {
         Some(crate::modal::window_overlay(window, overlay).into_any_element())
     }
 }
-fn scopes(provider: &str) -> &'static [&'static str] {
-    match provider {
-        "claude" => &["local", "project", "user"],
-        "codex" | "claude_desktop" => &["user"],
-        _ => &["project", "user"],
-    }
+/// Where the provider picked by `id` adds servers, the default first.
+fn mcp_scopes(id: &str) -> &'static [mcp::Scope] {
+    mcp::Provider::parse(id).map_or(&[mcp::Scope::Project, mcp::Scope::User], |p| p.scopes())
 }
 /// A labelled input; `code` sets it in the monospace font.
 fn form_field(label: &str, input: Entity<Input>, height: f32, code: bool) -> AnyElement {

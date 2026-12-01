@@ -30,6 +30,17 @@ impl Global for Shared {}
 pub(crate) fn get(cx: &App) -> Option<Entity<Accounts>> {
     cx.try_global::<Shared>().map(|s| s.0.clone())
 }
+/// The accounts whose MCP servers `project` runs with.
+pub(crate) fn mcp_accounts(cx: &App, project: &str) -> monocode_core::mcp::Accounts {
+    let Some(center) = get(cx) else {
+        return Default::default();
+    };
+    let center = center.read(cx);
+    monocode_core::mcp::Accounts {
+        claude: center.selected(Kind::Claude, project),
+        codex: center.selected(Kind::Codex, project),
+    }
+}
 pub(crate) fn install(store: Database, cx: &mut App) {
     if get(cx).is_some() {
         return;

@@ -7,7 +7,7 @@ use crate::{
     theme::*,
 };
 use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};
-use monocode_core::mcp::ServerHealth;
+use monocode_core::mcp::{Provider, Scope, ServerHealth};
 use std::time::{Duration, Instant};
 
 /// How long one `claude mcp list` answer stands for the next.
@@ -96,24 +96,19 @@ impl SettingsView {
         let filter = self.mcp_filter.clone();
         let counts = std::iter::once(("all", "All"))
             .chain(
-                [
-                    ("claude", "Claude Code"),
-                    ("claude_desktop", "Claude Desktop"),
-                    ("codex", "Codex"),
-                    ("cursor", "Cursor"),
-                    ("opencode", "OpenCode"),
-                ]
-                .into_iter()
-                .filter(|(p, _)| {
-                    self.mcp_show_all || self.discovery.mcp.iter().any(|s| s.provider == *p)
-                }),
+                Provider::ALL
+                    .into_iter()
+                    .filter(|p| {
+                        self.mcp_show_all || self.discovery.mcp.iter().any(|s| s.provider == *p)
+                    })
+                    .map(|p| (p.id(), p.label())),
             )
             .map(|(id, label)| {
                 let count = self
                     .discovery
                     .mcp
                     .iter()
-                    .filter(|s| id == "all" || s.provider == id)
+                    .filter(|s| id == "all" || s.provider.id() == id)
                     .count();
                 (id, format!("{label} {count}"))
             })
@@ -158,7 +153,7 @@ impl SettingsView {
             .discovery
             .mcp
             .iter()
-            .filter(|s| filter == "all" || filter == s.provider)
+            .filter(|s| filter == "all" || filter == s.provider.id())
             .cloned()
             .collect::<Vec<_>>();
         if servers.is_empty() {
@@ -183,14 +178,7 @@ impl SettingsView {
                             .py(px(14.))
                             .border_b_1()
                             .border_color(content(0.05))
-                            .child(provider_icon(
-                                if server.provider == "claude_desktop" {
-                                    "claude"
-                                } else {
-                                    &server.provider
-                                },
-                                16.,
-                            ))
+                            .child(provider_icon(server.provider.kind().id(), 16.))
                             .child(
                                 div()
                                     .min_w_0()
@@ -208,14 +196,7 @@ impl SettingsView {
                                             .text_color(content(0.45))
                                             .child(format!(
                                                 "{} · {} · {} · {}",
-                                                if server.provider == "claude_desktop" {
-                                                    "Claude Desktop"
-                                                } else {
-                                                    monocode_core::provider::Kind::from_id(
-                                                        &server.provider,
-                                                    )
-                                                    .label()
-                                                },
+                                                server.provider.label(),
                                                 server.scope,
                                                 server.transport,
                                                 server.status
@@ -229,10 +210,7 @@ impl SettingsView {
                                             .child(server.path.display().to_string()),
                                     ),
                             );
-                        if server.provider != "claude_desktop"
-                            && !server.transport.is_empty()
-                            && !matches!(server.transport.as_str(), "stdio" | "local" | "ws")
-                        {
+                        if server.provider.can_sign_in(&server.transport) {
                             let login = server.clone();
                             row = row.child(
                                 secondary_button(
@@ -247,24 +225,27 @@ impl SettingsView {
                                 )),
                             );
                         }
-                        if server.provider == "claude" {
+                        if server.provider.can_remove() {
                             let mut remove = server.clone();
                             if server.path.as_os_str().is_empty() {
                                 let name = server.name.clone();
                                 let scope = self
                                     .mcp_remove_scopes
                                     .get(&name)
-                                    .cloned()
-                                    .unwrap_or_else(|| "local".into());
-                                remove.scope = scope.clone();
+                                    .copied()
+                                    .unwrap_or(Scope::Local);
+                                remove.scope = scope;
+                                let options = Scope::ALL.map(|scope| (scope.id(), scope.label()));
                                 row = row.child(self.segmented(
                                     "mcp-remove-scope",
                                     "Scope to remove this server from",
-                                    &scope,
-                                    &[("local", "Local"), ("project", "Project"), ("user", "User")],
+                                    scope.id(),
+                                    &options,
                                     cx,
                                     move |this, value, cx| {
-                                        this.mcp_remove_scopes.insert(name.clone(), value.into());
+                                        if let Some(scope) = Scope::parse(value) {
+                                            this.mcp_remove_scopes.insert(name.clone(), scope);
+                                        }
                                         cx.notify();
                                     },
                                 ));
@@ -336,9 +317,10 @@ impl SettingsView {
         }
         let cwd = self.selected_project.clone();
         let expected = cwd.clone();
+        let accounts = crate::accounts::mcp_accounts(cx, &cwd);
         let work = cx
             .background_executor()
-            .spawn(async move { monocode_core::mcp::claude_health(&cwd) });
+            .spawn(async move { monocode_core::mcp::claude_health(&cwd, &accounts) });
         self.mcp_health = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -371,7 +353,7 @@ impl SettingsView {
         for health in servers {
             let mut found = false;
             for server in &mut self.discovery.mcp {
-                if server.provider == "claude" && server.name == health.name {
+                if server.provider == Provider::Claude && server.name == health.name {
                     if server.status != "Disabled" {
                         server.status = health.status.into();
                     }
@@ -381,8 +363,8 @@ impl SettingsView {
             if !found {
                 self.discovery.mcp.push(super::super::data::McpServer {
                     name: health.name.clone(),
-                    provider: "claude".into(),
-                    scope: "local".into(),
+                    provider: Provider::Claude,
+                    scope: Scope::Local,
                     path: Default::default(),
                     transport: if health.http { "http" } else { "" }.into(),
                     status: health.status.into(),
@@ -402,11 +384,18 @@ impl SettingsView {
         self.mcp_busy = true;
         let cwd = self.selected_project.clone();
         let expected = cwd.clone();
+        let accounts = crate::accounts::mcp_accounts(cx, &cwd);
         let work = cx.background_executor().spawn(async move {
             if remove {
-                monocode_core::mcp::remove(&cwd, &server.name, &server.scope)
+                monocode_core::mcp::remove(
+                    &cwd,
+                    &accounts,
+                    server.provider,
+                    server.scope,
+                    &server.name,
+                )
             } else {
-                monocode_core::mcp::login(&cwd, &server.provider, &server.name)
+                monocode_core::mcp::login(&cwd, &accounts, server.provider, &server.name)
             }
         });
         cx.spawn(async move |this, cx| {

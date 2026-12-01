@@ -1,4 +1,5 @@
 //! Provider-owned sign-ins. Metadata never contains credentials.
+pub(crate) mod claude_json;
 mod desktop;
 mod identity;
 pub(crate) use desktop::DesktopOverrides;

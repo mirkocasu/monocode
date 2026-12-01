@@ -38,7 +38,7 @@ fn claude_identity(dir: Option<PathBuf>) -> Option<Identity> {
         Some(dir) => dir.join(".claude.json"),
         None => crate::util::env::home()?.join(".claude.json"),
     };
-    parse_claude_identity(&read_json(&path)?)
+    parse_claude_identity(super::claude_json::read(&path)?.as_ref())
 }
 
 /// Parse the `oauthAccount` block Claude Code writes to `.claude.json`.
