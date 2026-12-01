@@ -108,7 +108,7 @@ impl Store {
     pub fn remote_projects(&self) -> Result<BTreeMap<String, RemoteProject>, String> {
         let mut projects: BTreeMap<String, RemoteProject> = self
             .desktop_preferences()
-            .and_then(|prefs| prefs.get("monocode.remote-projects.v2"))
+            .get("monocode.remote-projects.v2")
             .map(|raw| {
                 serde_json::from_str(raw)
                     .map_err(|e| format!("Cannot read desktop remote projects: {e}"))
@@ -157,7 +157,7 @@ impl Store {
             })
             .unwrap_or_else(|| Ok(BTreeMap::new()))
     }
-    fn remote_sessions(&self) -> Result<BTreeMap<i64, RemoteSession>, String> {
+    pub(super) fn remote_sessions(&self) -> Result<BTreeMap<i64, RemoteSession>, String> {
         let hidden = self.hidden_legacy_remote_sessions()?;
         let mut sessions = self.legacy_remote_sessions()?;
         sessions.retain(|id, _| !hidden.contains(id));
@@ -231,67 +231,6 @@ impl Store {
             SESSIONS,
             &serde_json::to_string(&sessions).map_err(|e| e.to_string())?,
         )
-    }
-    pub fn sessions(&self) -> Result<Vec<Session>, String> {
-        let hidden = self.hidden_legacy_remote_sessions()?;
-        let mut sessions: BTreeMap<_, _> = self
-            .local_sessions()?
-            .into_iter()
-            .filter(|summary| !hidden.contains(&summary.id))
-            .map(|summary| (summary.id, summary))
-            .collect();
-        sessions.extend(
-            self.remote_sessions()?
-                .into_iter()
-                .map(|(id, remote)| (id, remote.summary)),
-        );
-        let mut sessions: Vec<_> = sessions.into_values().collect();
-        sessions.sort_by_key(|s| (std::cmp::Reverse(s.updated_at), std::cmp::Reverse(s.id)));
-        Ok(sessions)
-    }
-    pub fn create(&self, provider: &str, cwd: &str) -> Result<Session, String> {
-        if !cwd.starts_with("remote://") {
-            return self.local_create(provider, cwd);
-        }
-        let kind = crate::provider::Kind::parse(provider).ok_or("Unknown remote provider")?;
-        let project = self
-            .remote_projects()?
-            .into_values()
-            .find(|project| {
-                project.key.trim_end_matches('/') == cwd.trim_end_matches('/')
-                    || crate::util::paths::remote_path(
-                        &project.environment_id,
-                        project.cwd.replace('\\', "/").trim_end_matches('/'),
-                    )
-                    .trim_end_matches('/')
-                        == cwd.trim_end_matches('/')
-            })
-            .ok_or("Open this folder on its machine again to restore its project identity")?;
-        let id = -shared::handle(&format!("remote:blank:{}", uuid::Uuid::new_v4()));
-        let summary = Session {
-            id,
-            title: format!("New {} session", kind.label()),
-            provider: provider.into(),
-            cwd: project.key.clone(),
-            provider_id: None,
-            has_messages: false,
-            updated_at: crate::time::now_ms(),
-            archived: false,
-            pinned: false,
-            work_item: None,
-        };
-        self.save_remote_session(&RemoteSession {
-            summary: summary.clone(),
-            project,
-            session_id: None,
-            outbox: vec![],
-            uploads: vec![],
-            rejected: None,
-            configuration: None,
-            running: false,
-            needs_input: false,
-        })?;
-        Ok(summary)
     }
     /// Reconcile only after a complete, successful host session listing. Draft
     /// desktop handles and commands awaiting receipts survive external deletion.
@@ -554,15 +493,11 @@ mod tests {
         assert_eq!(restored.outbox, binding.outbox);
         assert_eq!(restored.uploads[0].id, binding.uploads[0].id);
         assert_eq!(store.sessions().unwrap()[0].id, summary.id);
-        for table in ["native_sessions", "native_rows"] {
-            let count: i64 = store
-                .conn
-                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
-                    row.get(0)
-                })
-                .unwrap();
-            assert_eq!(count, 0);
-        }
+        let count: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[test]

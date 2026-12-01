@@ -165,6 +165,16 @@ pub fn normalize_tags(tags: &[String]) -> Vec<String> {
     result
 }
 
+pub fn normalize_title(title: &str) -> String {
+    let sliced: String = title.trim().chars().take(MAX_TITLE).collect();
+    let sliced = sliced.trim();
+    if sliced.is_empty() {
+        "Untitled".into()
+    } else {
+        sliced.into()
+    }
+}
+
 pub fn title(text: &str) -> String {
     for line in text.lines() {
         if let Some(heading) = heading(line) {
@@ -268,4 +278,27 @@ pub fn image_markdown(asset: &NoteImageAsset) -> String {
         .replace('[', "\\[")
         .replace(']', "\\]");
     format!("![{alt}]({})", asset.markdown_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titles_and_tags_are_trimmed_to_the_one_set_of_limits() {
+        assert_eq!(normalize_title("  A title  "), "A title");
+        assert_eq!(normalize_title("   "), "Untitled");
+        assert_eq!(
+            normalize_title(&"é".repeat(MAX_TITLE + 40)).chars().count(),
+            MAX_TITLE
+        );
+        let tags = normalize_tags(&[
+            " #Design Notes ".into(),
+            "design-notes".into(),
+            "x".repeat(MAX_TAG_LENGTH + 10),
+        ]);
+        assert_eq!(tags[0], "design-notes");
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[1].len(), MAX_TAG_LENGTH);
+    }
 }

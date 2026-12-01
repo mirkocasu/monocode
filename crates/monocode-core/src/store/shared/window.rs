@@ -17,7 +17,7 @@ pub struct HistoryPage {
 }
 
 impl Store {
-    pub(super) fn shared_indexed(&self, original: &str) -> Result<bool, String> {
+    pub(super) fn is_indexed(&self, original: &str) -> Result<bool, String> {
         Ok(has_table(&self.conn, "mono_transcripts")?
             && sql(self.conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM mono_transcripts WHERE session_id=?1)",
@@ -28,11 +28,11 @@ impl Store {
     /// The first block sequence of an indexed Mono's window, chosen once per
     /// store so that every row index handed out for it shares one origin.
     /// None for a history stored as one blob, which is always read whole.
-    pub(super) fn shared_window(&self, id: i64, original: &str) -> Result<Option<i64>, String> {
-        if !self.shared_indexed(original)? {
+    pub(super) fn history_window(&self, id: i64, original: &str) -> Result<Option<i64>, String> {
+        if !self.is_indexed(original)? {
             return Ok(None);
         }
-        let windows = &self.shared.as_ref().unwrap().windows;
+        let windows = &self.shared.windows;
         if let Some(from) = windows.borrow().get(&id) {
             return Ok(Some(*from));
         }
@@ -52,7 +52,7 @@ impl Store {
         windows.borrow_mut().insert(id, from);
         Ok(Some(from))
     }
-    pub(super) fn shared_indexed_blocks(
+    pub(super) fn indexed_blocks(
         &self,
         original: &str,
         from: i64,
@@ -70,18 +70,18 @@ impl Store {
     }
     /// Every block, numbered from the first. Only whole-history readers such as
     /// search use this; row indices it implies are not the window's.
-    pub(super) fn shared_all_blocks(&self, id: i64) -> Result<Vec<Value>, String> {
+    pub(super) fn all_blocks(&self, id: i64) -> Result<Vec<Value>, String> {
         let original = self.persisted_session_id(id)?;
-        if self.shared_indexed(&original)? {
-            self.shared_indexed_blocks(&original, 0, i64::MAX)
+        if self.is_indexed(&original)? {
+            self.indexed_blocks(&original, 0, i64::MAX)
         } else {
-            self.shared_blocks(id)
+            self.session_blocks(id)
         }
     }
     /// The cursor for the page before the window, if anything precedes it.
-    pub(crate) fn shared_history_before(&self, id: i64) -> Result<Option<i64>, String> {
+    pub(crate) fn history_cursor(&self, id: i64) -> Result<Option<i64>, String> {
         let original = self.persisted_session_id(id)?;
-        let Some(from) = self.shared_window(id, &original)? else {
+        let Some(from) = self.history_window(id, &original)? else {
             return Ok(None);
         };
         let older = sql(self.conn.query_row(
@@ -94,14 +94,9 @@ impl Store {
     /// The turns before `before`: one page, or with `all` everything older.
     /// Pages are read-only. Their rows precede the window and have no index in
     /// it, so nothing here records a revision or moves the window.
-    pub(crate) fn shared_load_before(
-        &self,
-        id: i64,
-        before: i64,
-        all: bool,
-    ) -> Result<HistoryPage, String> {
+    pub fn load_before(&self, id: i64, before: i64, all: bool) -> Result<HistoryPage, String> {
         let original = self.persisted_session_id(id)?;
-        if !self.shared_indexed(&original)? {
+        if !self.is_indexed(&original)? {
             return Ok(HistoryPage::default());
         }
         let mut start = 0;
@@ -120,7 +115,7 @@ impl Store {
                 more = true;
             }
         }
-        let blocks = self.shared_indexed_blocks(&original, start, before)?;
+        let blocks = self.indexed_blocks(&original, start, before)?;
         Ok(HistoryPage {
             rows: blocks::project(&blocks)?,
             turns: project_turns(&blocks)?,
@@ -129,11 +124,11 @@ impl Store {
     }
     /// Whether any block of the whole history, not only the window, records
     /// this accepted message.
-    pub(super) fn shared_delivered(&self, id: i64, message: &str) -> Result<bool, String> {
+    pub(super) fn delivered(&self, id: i64, message: &str) -> Result<bool, String> {
         let original = self.persisted_session_id(id)?;
-        if !self.shared_indexed(&original)? {
+        if !self.is_indexed(&original)? {
             return Ok(self
-                .shared_blocks(id)?
+                .session_blocks(id)?
                 .iter()
                 .any(|b| b["appRequestId"].as_str() == Some(message)));
         }

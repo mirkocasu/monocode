@@ -484,7 +484,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let repo = Repo::new();
-        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let store = Store::open(Path::new(":memory:")).unwrap();
         let mut summary = store.create("codex", &repo.cwd()).unwrap();
         summary.provider = "fixture".into();
         summary.has_messages = true;
@@ -649,7 +649,7 @@ mod tests {
     fn shell_edits_in_the_recorded_turns_offer_the_pill(cx: &mut TestAppContext) {
         let repo = Repo::new();
         std::fs::write(repo.0.join("own.rs"), "written by a shell command\n").unwrap();
-        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let store = Store::open(Path::new(":memory:")).unwrap();
         let mut summary = store.create("codex", &repo.cwd()).unwrap();
         summary.provider = "fixture".into();
         summary.has_messages = true;

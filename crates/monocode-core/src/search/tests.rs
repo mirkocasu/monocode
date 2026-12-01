@@ -16,7 +16,7 @@ fn row(role: &str, text: &str, first: bool) -> Row {
 
 #[test]
 fn desktop_title_prefixes_are_hidden_before_search_highlighting() {
-    let store = Store::open_monocode(std::path::Path::new(":memory:")).unwrap();
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
     let mut session = store.create("codex", "/project").unwrap();
     session.title = "codex · Café repair".into();
     let hits = titles(&[session.clone()], "café");
@@ -44,7 +44,7 @@ fn desktop_title_prefixes_are_hidden_before_search_highlighting() {
 fn saved_search_rejoins_messages_is_literal_and_survives_reopening() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sessions.db");
-    let mut store = Store::open(&path).unwrap();
+    let store = Store::open(&path).unwrap();
     let session = store.create("codex", "/other/project").unwrap();
     store
         .write_rows(
@@ -89,7 +89,7 @@ fn saved_search_rejoins_messages_is_literal_and_survives_reopening() {
 
 #[test]
 fn cancelled_session_search_does_not_interrupt_later_store_operations() {
-    let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
     let s = store.create("claude", "/a").unwrap();
     store
         .write_rows(s.id, 0, &[row("user", "needle", true)])
@@ -190,7 +190,7 @@ fn fuzzy_tokens_filename_priority_and_utf8_ranges_match_react() {
 #[test]
 fn unopened_titles_are_searchable_and_the_reader_sees_new_writes() {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = Store::open(&dir.path().join("search.db")).unwrap();
+    let store = Store::open(&dir.path().join("search.db")).unwrap();
     let session = store.create("codex", "/another-project").unwrap();
     store
         .title(session.id, "Unopened needle conversation")
@@ -220,7 +220,7 @@ fn unopened_titles_are_searchable_and_the_reader_sees_new_writes() {
 
 #[test]
 fn saved_search_builds_its_matcher_once_for_every_message() {
-    let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
     for _ in 0..3 {
         let s = store.create("codex", "/a").unwrap();
         let rows: Vec<_> = (0..20)

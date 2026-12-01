@@ -653,6 +653,15 @@ mod tests {
         );
         let store = Store::open(Path::new(":memory:")).unwrap();
         let session = store.create("codex", cwd).unwrap();
+        store
+            .save_agent_settings(
+                session.id,
+                &monocode_core::agent::Settings {
+                    worktree_cwd: Some(feature.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         // Membership remains readable even when full turn metadata cannot be
         // deserialized. The old per-session agent_settings call fails here.
         store

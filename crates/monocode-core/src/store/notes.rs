@@ -1,11 +1,8 @@
 //! Desktop-compatible note persistence, deliberately separate from session handles.
 use super::Store;
-use crate::notes::{Note, NoteImageAsset, NoteUpsert, MAX_BODY};
+use crate::notes::{normalize_tags, normalize_title, Note, NoteImageAsset, NoteUpsert, MAX_BODY};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Component, Path, PathBuf};
-const TITLE_MAX: usize = 200;
-const TAG_MAX: usize = 48;
-const TAGS_MAX: usize = 20;
 pub fn ensure_notes_table(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS notes (
@@ -121,7 +118,7 @@ pub(crate) fn upsert_content(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let now = crate::time::now_ms() as i64;
+    let now = super::shared::db_int(crate::time::now_ms());
 
     if let Some(existing) = get_content(conn, &note.id, kind)? {
         let project_cwd = source_cwd.map(str::to_string).or(existing.source_cwd);
@@ -234,40 +231,6 @@ fn read_note(row: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
     })
 }
 
-fn normalize_tags(tags: &[String]) -> Vec<String> {
-    let mut normalized = Vec::new();
-    for input in tags {
-        let tag = input
-            .trim()
-            .trim_start_matches('#')
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join("-")
-            .to_lowercase();
-        let tag: String = tag.chars().take(TAG_MAX).collect();
-        let tag = tag.trim_end_matches('-').to_string();
-        if tag.is_empty() || normalized.contains(&tag) {
-            continue;
-        }
-        normalized.push(tag);
-        if normalized.len() == TAGS_MAX {
-            break;
-        }
-    }
-    normalized
-}
-
-fn normalize_title(title: &str) -> String {
-    let trimmed = title.trim();
-    let sliced: String = trimmed.chars().take(TITLE_MAX).collect();
-    let sliced = sliced.trim().to_string();
-    if sliced.is_empty() {
-        "Untitled".into()
-    } else {
-        sliced
-    }
-}
-
 /// Lowercase ASCII words of `title` joined by single hyphens, untruncated.
 fn slug_words(title: &str) -> String {
     let mut out = String::new();
@@ -345,7 +308,7 @@ fn valid_id(id: &str) -> Result<(), String> {
 impl Store {
     /// Full-fidelity desktop notes. Artifacts in the same table are excluded.
     pub fn list_notes(&self) -> Result<Vec<Note>, String> {
-        let mut notes = if super::shared::has_table(&self.conn, "notes")? {
+        let mut notes: Vec<Note> = if super::shared::has_table(&self.conn, "notes")? {
             let columns = self
                 .conn
                 .prepare("PRAGMA table_info(notes)")
@@ -376,28 +339,6 @@ impl Store {
         } else {
             Vec::new()
         };
-        // Keep early native prototype notes accessible without modifying data on read.
-        if self.shared.is_none() {
-            for note in self.legacy_notes()? {
-                let id = format!("gpui-note-{}", note.id);
-                if notes.iter().any(|saved| saved.id == id) {
-                    continue;
-                }
-                notes.push(Note {
-                    id,
-                    slug: format!("note-{}", note.id),
-                    title: note.title,
-                    body: note.body,
-                    tags: note.tags,
-                    source_session_id: (note.source_session != 0)
-                        .then(|| note.source_session.to_string()),
-                    source_cwd: (!note.source_cwd.is_empty()).then_some(note.source_cwd),
-                    slug_pending: false,
-                    created_at: note.id.min(i64::MAX as u64) as i64,
-                    updated_at: note.id.min(i64::MAX as u64) as i64,
-                });
-            }
-        }
         notes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
         Ok(notes)
     }
@@ -431,31 +372,17 @@ impl Store {
         {
             valid_id(id)?;
         }
-        if self.shared.is_some() {
-            self.shared_writable()?;
-        }
-        ensure_notes_table(&self.conn).map_err(|e| e.to_string())?;
-        upsert_note(&self.conn, note).map_err(|e| e.to_string())
+        let conn = self.writer()?;
+        ensure_notes_table(conn).map_err(|e| e.to_string())?;
+        upsert_note(conn, note).map_err(|e| e.to_string())
     }
 
     pub fn delete_note(&self, id: &str) -> Result<(), String> {
         valid_id(id)?;
-        if self.shared.is_some() {
-            self.shared_writable()?;
-        }
-        if super::shared::has_table(&self.conn, "notes")? {
-            ensure_notes_table(&self.conn).map_err(|e| e.to_string())?;
-            delete_note(&self.conn, id).map_err(|e| e.to_string())?;
-        }
-        if self.shared.is_none() {
-            if let Some(id) = id.strip_prefix("gpui-note-") {
-                self.conn
-                    .execute(
-                        "DELETE FROM native_settings WHERE key=?1",
-                        [format!("note:{id}")],
-                    )
-                    .map_err(|e| e.to_string())?;
-            }
+        let conn = self.writer()?;
+        if super::shared::has_table(conn, "notes")? {
+            ensure_notes_table(conn).map_err(|e| e.to_string())?;
+            delete_note(conn, id).map_err(|e| e.to_string())?;
         }
         // A deleted row stays deleted even if best-effort asset cleanup fails.
         if let Some(root) = self.data_dir() {
@@ -484,7 +411,7 @@ impl Store {
         Ok(crate::notes::inject_prompt(text, &picked))
     }
 
-    pub(super) fn save_response_note(&self, note: &crate::response::Note) -> Result<(), String> {
+    pub fn save_note(&self, note: &crate::response::Note) -> Result<(), String> {
         if note.body.len() > MAX_BODY {
             return Err("Content is too large".into());
         }
@@ -500,7 +427,9 @@ impl Store {
             title: note.title.clone(),
             body: note.body.clone(),
             tags: note.tags.clone(),
-            source_session_id: (note.source_session != 0)
+            // A native remote conversation has a negative handle and no
+            // desktop row a note could point at.
+            source_session_id: (note.source_session > 0)
                 .then(|| self.persisted_session_id(note.source_session).ok())
                 .flatten(),
             source_cwd: (!note.source_cwd.is_empty()).then(|| note.source_cwd.clone()),
@@ -509,9 +438,7 @@ impl Store {
         // The legacy facade also edits older note rows carrying an artifact
         // subtype. Preserve it instead of reclassifying or duplicating the row.
         if existing.is_some() && super::shared::has_table(&self.conn, "notes")? {
-            if self.shared.is_some() {
-                self.shared_writable()?;
-            }
+            self.writer()?;
             ensure_notes_table(&self.conn).map_err(|e| e.to_string())?;
             let subtype: Option<String> = self
                 .conn
@@ -533,9 +460,7 @@ impl Store {
 
     pub fn save_note_image(&self, note_id: &str, source: &Path) -> Result<NoteImageAsset, String> {
         valid_id(note_id)?;
-        if self.shared.is_some() {
-            self.shared_writable()?;
-        }
+        self.writer()?;
         if self.get_note(note_id)?.is_none() {
             return Err("Note no longer exists".into());
         }
@@ -649,7 +574,7 @@ mod tests {
             "design-notes".into(),
             "Rust".into(),
         ];
-        request.source_session_id = Some(session.id.to_string());
+        request.source_session_id = Some(store.persisted_session_id(session.id).unwrap());
         request.source_cwd = Some("/project".into());
         let saved = store.upsert_note(&request).unwrap();
         assert_eq!(saved.title, "A title");
@@ -750,7 +675,7 @@ mod tests {
     }
 
     #[test]
-    fn response_note_facade_and_legacy_settings_share_one_saved_identity() {
+    fn response_note_facade_keeps_one_saved_identity() {
         let store = store();
         let session = store.create("codex", "/project").unwrap();
         let mut response = crate::response::Note {
@@ -761,14 +686,6 @@ mod tests {
             source_session: session.id,
             source_cwd: "/project".into(),
         };
-        store
-            .conn
-            .execute(
-                "INSERT INTO native_settings(key,value) VALUES('note:123',?1)",
-                [serde_json::to_string(&response).unwrap()],
-            )
-            .unwrap();
-        assert_eq!(store.list_notes().unwrap().len(), 1);
         store.save_note(&response).unwrap();
         response.body = "Edited response".into();
         store.save_note(&response).unwrap();
@@ -783,9 +700,35 @@ mod tests {
     }
 
     #[test]
+    fn a_note_from_a_remote_session_is_saved_without_a_source_session() {
+        let store = store();
+        let project = store
+            .remember_remote_project(
+                "env",
+                &serde_json::json!({"id":"project","cwd":"/host/repo"}),
+            )
+            .unwrap();
+        let remote = store.create("codex", &project.key).unwrap();
+        assert!(remote.id < 0);
+        store
+            .save_note(&crate::response::Note {
+                id: 7,
+                title: "Remote answer".into(),
+                body: "Body".into(),
+                tags: Vec::new(),
+                source_session: remote.id,
+                source_cwd: "/host/repo".into(),
+            })
+            .unwrap();
+        let saved = store.list_notes().unwrap().pop().unwrap();
+        assert_eq!(saved.title, "Remote answer");
+        assert_eq!(saved.source_session_id, None);
+    }
+
+    #[test]
     fn shared_response_bridge_preserves_original_identity_slug_and_subtype() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Store::open_monocode(&directory.path().join("monocode.db")).unwrap();
+        let store = Store::open(&directory.path().join("monocode.db")).unwrap();
         store.conn.execute("INSERT INTO notes(id,slug,title,body,created_at,updated_at,artifact_kind) VALUES('source-id','stable','Saved','Body',1,2,'document')", []).unwrap();
         let mut compatible = store.notes().unwrap().pop().unwrap();
         compatible.body = "Changed".into();

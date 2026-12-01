@@ -5,21 +5,11 @@ use std::collections::HashMap;
 
 impl Store {
     pub fn set_automation_id(&self, id: i64, automation: &str) -> Result<(), String> {
-        if self.shared.is_some() {
-            self.shared_patch(id, &[("automation_id", Value::String(automation.into()))])
-        } else {
-            self.save_setting(&format!("automation:{id}"), automation)
-        }
+        self.patch(id, &[("automation_id", Value::String(automation.into()))])
     }
 
     pub fn automation_session_ids(&self) -> Result<HashMap<i64, String>, String> {
-        if self.shared.is_none() {
-            return Ok(self
-                .settings_with_prefix("automation:")?
-                .into_iter()
-                .collect());
-        }
-        let field = self.shared_field("automation_id", "NULL");
+        let field = self.column_or("automation_id", "NULL");
         let mut query = self
             .conn
             .prepare(&format!(
@@ -33,7 +23,7 @@ impl Store {
             .map_err(|error| error.to_string())?;
         rows.map(|row| {
             let (id, automation) = row.map_err(|error| error.to_string())?;
-            Ok((self.shared_register(&id)?, automation))
+            Ok((self.register(&id)?, automation))
         })
         .collect()
     }
@@ -46,7 +36,7 @@ mod tests {
 
     #[test]
     fn automation_metadata_uses_the_original_desktop_session_identity() {
-        let store = Store::open_monocode(Path::new(":memory:")).unwrap();
+        let store = Store::open(Path::new(":memory:")).unwrap();
         let session = store.create("codex", "/project").unwrap();
         store
             .set_automation_id(session.id, "automation-one")

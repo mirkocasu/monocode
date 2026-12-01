@@ -9099,12 +9099,14 @@ mod tests {
             .unwrap();
         cx.refresh().unwrap();
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
-        let row = visual.debug_bounds("sidebar-session-1").unwrap();
+        let row = visual
+            .debug_bounds(Box::leak(format!("sidebar-session-{a}").into_boxed_str()))
+            .unwrap();
         visual.simulate_mouse_move(row.center(), None, Default::default());
         visual.run_until_parked();
         visual.refresh().unwrap();
         let archive = visual
-            .debug_bounds("archive-session-1")
+            .debug_bounds(Box::leak(format!("archive-session-{a}").into_boxed_str()))
             .expect("hover reveals Archive");
         visual.simulate_click(archive.center(), Default::default());
         visual.run_until_parked();
@@ -9249,12 +9251,14 @@ mod tests {
             .unwrap();
         cx.refresh().unwrap();
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
-        let first = visual
-            .debug_bounds(Box::leak(format!("sidebar-session-{b}").into_boxed_str()))
-            .unwrap();
-        let second = visual
-            .debug_bounds(Box::leak(format!("sidebar-session-{a}").into_boxed_str()))
-            .unwrap();
+        let mut rows = [a, b].map(|id| {
+            let bounds = visual
+                .debug_bounds(Box::leak(format!("sidebar-session-{id}").into_boxed_str()))
+                .unwrap();
+            (id, bounds)
+        });
+        rows.sort_by_key(|(_, bounds)| bounds.top());
+        let [(first_id, first), (second_id, second)] = rows;
         assert_eq!(first.size.height, px(32.));
         assert_eq!(
             second.top() - first.bottom(),
@@ -9280,7 +9284,7 @@ mod tests {
                     .session_preview
                     .as_ref()
                     .expect("hover opens a preview");
-                assert_eq!(preview.id, b);
+                assert_eq!(preview.id, first_id);
                 (
                     preview.anchor.get().unwrap(),
                     preview.surface.get().unwrap(),
@@ -9310,9 +9314,12 @@ mod tests {
         window
             .update(cx, |shell, window, cx| {
                 let preview = shell.session_preview.as_ref().unwrap();
-                assert_eq!(preview.id, a, "another row replaces the old preview");
+                assert_eq!(
+                    preview.id, second_id,
+                    "another row replaces the old preview"
+                );
                 assert_eq!(preview.anchor.get().unwrap().top() - first.bottom(), px(1.));
-                shell.open(a, window, cx);
+                shell.open(second_id, window, cx);
                 assert!(
                     shell.session_preview.is_none(),
                     "selection dismisses the card"
@@ -11662,11 +11669,19 @@ mod tests {
             .update(cx, |shell, _, _| assert!(shell.menu.is_none()))
             .unwrap();
         let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|c| c.text()));
-        assert_eq!(copied, Some(a.to_string()));
+        let original = window
+            .update(cx, |shell, _, _| {
+                locked(&shell.store)
+                    .unwrap()
+                    .persisted_session_id(a)
+                    .unwrap()
+            })
+            .unwrap();
+        assert_eq!(copied, Some(original));
     }
     #[gpui::test]
     fn desktop_database_sessions_load_and_copy_their_original_ids(cx: &mut TestAppContext) {
-        let mut store = Store::open_monocode(std::path::Path::new(":memory:")).unwrap();
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
         let summary = store.create("codex", "/work/monocode").unwrap();
         let id = summary.id;
         let original = store.persisted_session_id(id).unwrap();
@@ -11822,7 +11837,7 @@ mod tests {
             .unwrap();
     }
     pub(super) fn window(cx: &mut TestAppContext) -> (WindowHandle<Shell>, i64, i64) {
-        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
         let mut a = store.create("codex", "/work/another-project").unwrap();
         let b = store.create("claude", "/work/monocode").unwrap();
         store

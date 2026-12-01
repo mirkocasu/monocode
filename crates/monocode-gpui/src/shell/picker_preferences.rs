@@ -36,7 +36,7 @@ mod tests {
 
     #[gpui::test]
     fn favorite_models_reach_the_workspace_and_the_saved_state(cx: &mut TestAppContext) {
-        let store = Store::open_monocode(std::path::Path::new(":memory:")).unwrap();
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
         let summary = store.create("codex", "/work/monocode").unwrap();
         let summaries = store.sessions().unwrap();
         let mut state = Workspace::default();

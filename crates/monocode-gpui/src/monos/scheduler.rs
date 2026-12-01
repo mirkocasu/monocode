@@ -1916,7 +1916,7 @@ mod tests {
         ));
         let root = dir.join("monos");
         let (chat, left) = {
-            let mut db = locked(&store).unwrap();
+            let db = locked(&store).unwrap();
             let chat = db.create("codex", &project).unwrap();
             let left = db.create("codex", &project).unwrap();
             db.title(left.id, "Hermes effort").unwrap();

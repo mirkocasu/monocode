@@ -151,9 +151,7 @@ impl NewSessionDefaults {
         } = self;
         let summary = store.create(kind.id(), cwd)?;
         let mut settings = new_session_settings(
-            store
-                .desktop_preferences()
-                .and_then(|preferences| preferences.session_defaults(kind.id(), cwd)),
+            store.desktop_preferences().session_defaults(kind.id(), cwd),
             model,
         );
         settings.access = access;
@@ -192,7 +190,7 @@ mod tests {
     fn whole_project_sidebar_keeps_seven_today_sessions_across_worktrees_lazy(
         cx: &mut TestAppContext,
     ) {
-        let store = Store::open_monocode(std::path::Path::new(":memory:")).unwrap();
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
         let mut summaries = Vec::new();
         let mut main = HashSet::new();
         let mut feature = HashSet::new();
@@ -378,7 +376,7 @@ mod tests {
             .update(cx, |shell, _, cx| {
                 let mut summaries = Vec::new();
                 {
-                    let mut store = locked(&shell.store).unwrap();
+                    let store = locked(&shell.store).unwrap();
                     for i in 0..12 {
                         let summary = store.create("codex", "/work/cache").unwrap();
                         store

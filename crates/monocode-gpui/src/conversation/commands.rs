@@ -224,9 +224,8 @@ impl Conversation {
             };
             compact_tool.output = result.as_ref().err().map_or("", String::as_str).into();
             compact_row.text = serde_json::to_string(&compact_tool).unwrap();
-            let saved = locked(&store).and_then(|mut store| {
-                store.write_rows(session, compact_start, &[compact_row.clone()])
-            });
+            let saved = locked(&store)
+                .and_then(|store| store.write_rows(session, compact_start, &[compact_row.clone()]));
             (result.and(saved), context, commands, compact_row)
         });
         cx.spawn(async move |this, cx| {

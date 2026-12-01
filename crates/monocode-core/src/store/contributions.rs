@@ -22,6 +22,7 @@ impl Store {
     /// Records a contribution unless its commit or pull request already is.
     /// An amended commit takes over the session's latest commit instead.
     pub fn record_contribution(&self, item: &Contribution, amend: bool) -> Result<(), String> {
+        self.writer()?;
         let Some(conn) = self.contributions_db()? else {
             return Ok(());
         };
@@ -68,21 +69,6 @@ impl Store {
                 .join(" OR ")
         };
         let mut values: Vec<&dyn rusqlite::ToSql> = Vec::new();
-        if self.shared.is_none() {
-            values.push(&session);
-            values.extend(needles.iter().map(|n| n as &dyn rusqlite::ToSql));
-            return self
-                .conn
-                .query_row(
-                    &format!(
-                        "SELECT EXISTS(SELECT 1 FROM native_rows WHERE session_id=?1 AND role='tool' AND ({}))",
-                        any("body")
-                    ),
-                    values.as_slice(),
-                    |r| r.get(0),
-                )
-                .map_err(|e| e.to_string());
-        }
         let original = self.persisted_session_id(session)?;
         values.push(&original);
         values.extend(needles.iter().map(|n| n as &dyn rusqlite::ToSql));
@@ -193,9 +179,9 @@ mod tests {
     #[test]
     fn sessions_are_searched_for_commands_without_loading_them() {
         let dir = tempfile::tempdir().unwrap();
-        let shared = Store::open_monocode(&dir.path().join("monocode.db")).unwrap();
-        let legacy = Store::open(std::path::Path::new(":memory:")).unwrap();
-        for mut store in [shared, legacy] {
+        let on_disk = Store::open(&dir.path().join("monocode.db")).unwrap();
+        let in_memory = Store::open(std::path::Path::new(":memory:")).unwrap();
+        for store in [on_disk, in_memory] {
             let id = store.create("codex", "/tmp").unwrap().id;
             let mut tool = crate::tool::ToolCall::new("t", "Bash");
             tool.input = serde_json::json!({"command": "git commit -m x"}).to_string();
@@ -230,7 +216,7 @@ mod tests {
     #[test]
     fn contributions_record_once_and_amends_replace_the_latest_commit() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open_monocode(&dir.path().join("monocode.db")).unwrap();
+        let store = Store::open(&dir.path().join("monocode.db")).unwrap();
         store
             .record_contribution(&item(1, Kind::Commit, "aaa", 10), false)
             .unwrap();
