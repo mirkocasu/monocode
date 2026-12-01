@@ -47,14 +47,16 @@ struct Item {
     row: Row,
     graph: Rc<Graph>,
 }
-/// A row's graph: its lanes tessellated on first paint, and their colours
-/// softened toward the ink of the theme they were last painted in.
+/// A row's graph: its lanes tessellated on first unfiltered paint, and their
+/// colours softened toward the ink of the theme they were last painted in.
 struct Graph {
     shape: RowGraph,
-    lanes: OnceCell<Vec<(gpui::Path<gpui::Pixels>, u32)>>,
+    /// Each tessellated lane with its index in `shape.paths`.
+    lanes: OnceCell<Vec<(gpui::Path<gpui::Pixels>, usize)>>,
     colors: RefCell<Option<(Hsla, Rc<Colors>)>>,
 }
 struct Colors {
+    /// One per `shape.paths` entry.
     lanes: Vec<Hsla>,
     fills: Vec<Option<Hsla>>,
 }
@@ -67,9 +69,10 @@ impl Graph {
             _ => {
                 let colors = Rc::new(Colors {
                     lanes: self
-                        .lanes()
+                        .shape
+                        .paths
                         .iter()
-                        .map(|(_, color)| soft(*color).opacity(0.8))
+                        .map(|path| soft(path.color).opacity(0.8))
                         .collect(),
                     fills: self
                         .shape
@@ -83,12 +86,13 @@ impl Graph {
             }
         }
     }
-    fn lanes(&self) -> &[(gpui::Path<gpui::Pixels>, u32)] {
+    fn lanes(&self) -> &[(gpui::Path<gpui::Pixels>, usize)] {
         self.lanes.get_or_init(|| {
             self.shape
                 .paths
                 .iter()
-                .filter_map(|path| Some((git_graph::stroke(&path.segments)?, path.color)))
+                .enumerate()
+                .filter_map(|(ix, path)| Some((git_graph::stroke(&path.segments)?, ix)))
                 .collect()
         })
     }
@@ -697,9 +701,10 @@ fn paint_graph(
     window: &mut Window,
 ) {
     let origin = bounds.origin;
+    let colors = graph.colors();
     if !filtered {
-        for ((lane, _), color) in graph.lanes().iter().zip(&graph.colors().lanes) {
-            git_graph::paint_stroke(lane, origin, *color, window);
+        for (lane, ix) in graph.lanes() {
+            git_graph::paint_stroke(lane, origin, colors.lanes[*ix], window);
         }
     }
     let count = graph.shape.circles.len();
@@ -722,7 +727,7 @@ fn paint_graph(
         let fill_color = if head && ix + 1 == count {
             Some(tint)
         } else {
-            graph.colors().fills[ix]
+            colors.fills[ix]
         };
         let disc = |r: f32, color: Hsla, window: &mut Window| {
             window.paint_quad(
@@ -918,6 +923,42 @@ mod tests {
         window
             .update(visual, |history, _, _| {
                 assert_eq!(lanes(history, 0), Some(first), "the next frame reuses them");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_search_paints_nodes_without_tessellating_lanes(cx: &mut gpui::TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                let git = cx.new(|cx| ProjectGit::new("/nonexistent-monocode-history".into(), cx));
+                cx.new(|cx| History::new(git, window, cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |history, _, cx| history.set_enabled(true, cx))
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |history, _, cx| {
+                history.set_commits(linear(20));
+                history.query = "Commit 1".into();
+                history.filter();
+                cx.notify();
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        window
+            .update(visual, |history, _, _| {
+                assert!(history.visible.contains(&1));
+                let graph = &history.items[1].graph;
+                assert!(graph.colors.borrow().is_some(), "the row was painted");
+                assert!(
+                    graph.lanes.get().is_none(),
+                    "a filtered row draws no lanes, so it builds none"
+                );
             })
             .unwrap();
     }
