@@ -75,6 +75,10 @@ impl Outline {
 }
 
 impl TranscriptView {
+    #[cfg(test)]
+    pub(super) fn outline_prompts_for_test(&self) -> &[usize] {
+        &self.outline.prompts
+    }
     /// The display rows of the prompt that starts at source index `start`.
     fn prompt_rows(&self, start: usize) -> Option<(usize, usize)> {
         let message = self
@@ -150,7 +154,14 @@ impl TranscriptView {
         self.outline.open = false;
         cx.notify();
     }
-    fn jump_to_prompt(&mut self, prompt: usize, cx: &mut Context<Self>) {
+    pub(super) fn jump_to_prompt(&mut self, prompt: usize, cx: &mut Context<Self>) {
+        if prompt < self.history_start {
+            // Its turn is above the rows shown so far.
+            self.history_jump = Some(prompt);
+            self.list.pause_following_tail();
+            self.load_older_history(cx);
+            return;
+        }
         let Some((first, _)) = self.prompt_rows(prompt) else {
             return;
         };

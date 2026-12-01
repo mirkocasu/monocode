@@ -659,6 +659,27 @@ impl TranscriptView {
 }
 
 #[cfg(test)]
+impl TranscriptView {
+    /// Select `bytes` of row `row`, with the menu open, as a finished drag does.
+    pub(super) fn select_for_test(&mut self, row: (usize, usize), bytes: Range<usize>) {
+        let mut state = self.selection.0.borrow_mut();
+        state.response = row.0;
+        state.anchor = Some(Position {
+            row,
+            byte: bytes.start,
+        });
+        state.head = Some(Position {
+            row,
+            byte: bytes.end,
+        });
+        state.menu = Some(gpui::point(px(10.), px(10.)));
+    }
+    pub(super) fn selection_menu_hidden_for_test(&self) -> bool {
+        self.selection.0.borrow().menu.is_none()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use gpui::TestAppContext;

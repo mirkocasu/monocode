@@ -58,16 +58,7 @@ impl TranscriptView {
                 .unwrap_or(self.rows.len());
             self.rows.insert(
                 index,
-                UiRow {
-                    key: (SAVED_DRAFT_START, 0),
-                    body: Body::SavedDraft,
-                    message: usize::MAX,
-                    first: false,
-                    last: false,
-                    work: false,
-                    work_tail: false,
-                    thought_phase: None,
-                },
+                UiRow::new((SAVED_DRAFT_START, 0), Body::SavedDraft, usize::MAX),
             );
         }
     }
@@ -106,7 +97,7 @@ impl TranscriptView {
                         div()
                             .relative()
                             .min_w_0()
-                            .max_w(px(576.))
+                            .max_w(PROMPT_BUBBLE_MAX)
                             .rounded(px(12.))
                             .border_1()
                             .border_color(content(0.))

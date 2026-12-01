@@ -144,17 +144,25 @@ struct RenderedBlock {
     rows: Vec<Arc<MarkdownRow>>,
     words: usize,
 }
+/// The copy button showing "Copied".
+#[derive(Clone, Copy, PartialEq)]
+enum Copied {
+    /// A code fence, by its content key.
+    Fence(u64),
+    /// A sent message, by its source start.
+    Prompt(usize),
+}
 #[derive(Clone)]
 enum Body {
-    RemotePlan(crate::conversation::remote_plans::Plan),
+    RemotePlan(Arc<crate::conversation::remote_plans::Plan>),
     SavedDraft,
     Markdown(Arc<MarkdownRow>),
     /// A dithered break between text replies in one Mono turn.
     MonoDivider,
     Visual(Arc<monocode_core::visual::VisualDocument>),
     Plain(SharedString),
-    Interjection(monocode_core::transcript::Interjection),
-    MonoCard(serde_json::Value),
+    Interjection(Arc<monocode_core::transcript::Interjection>),
+    MonoCard(Arc<serde_json::Value>),
     /// A queued message's bubble, by its index in `pending`.
     Pending(usize),
     /// LaunchedSessionCard for a session the run started.
@@ -162,7 +170,7 @@ enum Body {
     /// A commit pill turn's status line, then its card.
     GitAction(Arc<git_turns::GitCard>),
     Tool {
-        call: Box<ToolCall>,
+        call: Arc<ToolCall>,
         group: Option<usize>,
         tail: bool,
         /// Its phase is still the live end of the turn.
@@ -195,8 +203,25 @@ struct UiRow {
     work_tail: bool,
     /// Reasoning headers and their expanded Markdown share the tool phase.
     thought_phase: Option<(usize, bool)>,
+    /// Its content's generation: a rebuilt row keeps the stamp of the row it
+    /// replaces while it would lay out the same, so a measured height can be
+    /// checked against one number.
+    stamp: u64,
 }
 impl UiRow {
+    fn new(key: (usize, usize), body: Body, message: usize) -> Self {
+        Self {
+            key,
+            body,
+            message,
+            first: false,
+            last: false,
+            work: false,
+            work_tail: false,
+            thought_phase: None,
+            stamp: 0,
+        }
+    }
     fn phase_group(&self) -> Option<usize> {
         self.thought_phase
             .map(|(group, _)| group)
@@ -209,6 +234,9 @@ impl UiRow {
         self.phase_group().is_some()
     }
 }
+/// Older turns are shown once the reader is this many rows from the first
+/// one shown, so scrolling up does not stop at the edge of a page.
+const HISTORY_LEAD_ROWS: usize = 16;
 const TOP_INSET: f32 = 20.;
 // Saved drafts are presentation rows, outside the provider transcript.
 const SAVED_DRAFT_START: usize = usize::MAX - 1;
@@ -221,6 +249,18 @@ const PROMPT_TEXT_SIZE: Pixels = px(14.);
 const PROMPT_BUBBLE_MAX: Pixels = px(576.);
 /// Horizontal padding on both sides together.
 const PROMPT_PAD_X: Pixels = px(24.);
+/// `pl-14`: the room a chat bubble leaves on the reply's side.
+const PROMPT_GUTTER: f32 = 56.;
+/// A one-line bubble is a pill, like React's measured single-line bubble,
+/// including when a window resize makes the same text wrap; a taller one,
+/// or one chunk of a split message, has `rounded-xl` corners.
+fn prompt_bubble_radius(height: Pixels, whole: bool) -> f32 {
+    if whole && height <= px(37.) {
+        f32::from(height) * 0.5
+    } else {
+        12.
+    }
+}
 /// Text width that leaves room for "Show less" on a blank last chunk.
 const PROMPT_DISCLOSURE_MIN: Pixels = px(72.);
 /// `.turn-actions-hover`'s 120ms opacity transition, in seconds.
@@ -678,6 +718,8 @@ pub(crate) struct TranscriptView {
     /// The last page read failed; only a scroll retries it.
     history_failed: bool,
     history_search: Option<(usize, String)>,
+    /// The outline prompt to scroll to once the turns down to it are shown.
+    history_jump: Option<usize>,
     prepared_parsers: HashMap<usize, MarkdownParser>,
     mono: bool,
     mono_groups: std::cell::RefCell<HashMap<usize, usize>>,
@@ -715,10 +757,16 @@ pub(crate) struct TranscriptView {
     /// short of a fast disclosure, so an anchored prompt bounces.
     frame_now: Instant,
     measurements: measurements::Measurements,
+    /// The last content stamp given to a row.
+    row_stamp: u64,
     markdown_cache: markdown::RenderCache,
     messages: Vec<Message>,
     rows: Vec<UiRow>,
     streaming: bool,
+    /// Redraws the working time each second of a run.
+    working_clock: Option<gpui::Task<()>>,
+    #[cfg(test)]
+    working_ticks: usize,
     perf_scroll: perf_scroll::PerfScroll,
     chat_layout: bool,
     anchor_prompts: bool,
@@ -733,9 +781,19 @@ pub(crate) struct TranscriptView {
     highlight_queue: VecDeque<Arc<Fence>>,
     highlight_active: bool,
     highlight_epoch: u64,
+    /// Advances when the loaded rows are replaced or released, so a page of
+    /// older turns read for the previous rows is dropped.
+    history_generation: u64,
     highlight_order: VecDeque<(u64, usize)>,
     highlight_bytes: usize,
-    copied: Option<u64>,
+    copied: Option<Copied>,
+    /// Each settled reply's prose by turn, with the end of the rows it reads.
+    response_prose: HashMap<usize, (usize, SharedString)>,
+    #[cfg(test)]
+    prose_passes: usize,
+    /// Full passes over the rows made by animation frames.
+    #[cfg(test)]
+    row_scans: usize,
     copied_response: Option<(usize, Instant)>,
     note_pending: HashSet<usize>,
     note_feedback: HashMap<usize, Result<(), String>>,
@@ -976,7 +1034,9 @@ impl TranscriptView {
         };
         self.turns.entry(turn).or_default().provider_turn_id = Some(id);
     }
-    pub(crate) fn response_rows(&self, turn: usize) -> (Vec<Row>, Vec<Row>) {
+    /// The rows of `history_rows` that answer the prompt before `turn`, from
+    /// that prompt up to the next one.
+    pub(crate) fn response_range(&self, turn: usize) -> std::ops::Range<usize> {
         let end = (turn..self.source.len())
             .find(|&i| {
                 self.source[i].is_prompt() && !(self.mono && self.mono_next_run_continues(turn, i))
@@ -989,10 +1049,21 @@ impl TranscriptView {
         while start > 0 && !self.source[start].first {
             start -= 1;
         }
-        (
-            self.source[start..end].to_vec(),
-            self.source[..end].to_vec(),
-        )
+        start..end
+    }
+    /// The reply's prose, as its copy and note actions take it.
+    fn response_prose(&mut self, turn: usize) -> SharedString {
+        if let Some((_, prose)) = self.response_prose.get(&turn) {
+            return prose.clone();
+        }
+        #[cfg(test)]
+        {
+            self.prose_passes += 1;
+        }
+        let range = self.response_range(turn);
+        let prose = SharedString::from(monocode_core::response::prose(&self.source[range.clone()]));
+        self.response_prose.insert(turn, (range.end, prose.clone()));
+        prose
     }
     pub(crate) fn note_result(
         &mut self,
@@ -1025,7 +1096,7 @@ impl TranscriptView {
     fn mono_actions(
         &mut self,
         turn: usize,
-        output: String,
+        output: SharedString,
         before_user: bool,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -1068,7 +1139,7 @@ impl TranscriptView {
                         false,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
                         let born = Instant::now();
                         this.copied_response = Some((turn, born));
                         cx.notify();
@@ -1106,7 +1177,7 @@ impl TranscriptView {
                             this.note_feedback.remove(&turn);
                             cx.emit(ResponseRequest::SaveNote {
                                 turn,
-                                text: output.clone(),
+                                text: output.to_string(),
                                 selection: false,
                             });
                             cx.notify();
@@ -1123,7 +1194,7 @@ impl TranscriptView {
                     )
                     .on_click(cx.listener(move |_, _, window, cx| {
                         cx.emit(MonoResponseAction::Quote {
-                            text: quote.clone(),
+                            text: quote.to_string(),
                             window: window.window_handle(),
                         })
                     })),
@@ -1320,7 +1391,7 @@ impl TranscriptView {
             .iter()
             .map(|r| r.text.as_str())
             .collect();
-        let copied = self.copied.is_some_and(|id| id == start as u64);
+        let copied = self.copied == Some(Copied::Prompt(start));
         let sent_at = self.source[start].sent_at;
         let base = self.base;
         let stamp_anchor = self
@@ -1356,7 +1427,7 @@ impl TranscriptView {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                    this.copied = Some(start as u64);
+                    this.copied = Some(Copied::Prompt(start));
                     cx.notify();
                 })),
             )
@@ -1741,16 +1812,8 @@ impl TranscriptView {
             if Some(&self.pending[i].id) == self.submitted_mono_message.as_ref() {
                 continue;
             }
-            self.rows.push(UiRow {
-                key: (at, 100_000 + i),
-                body: Body::Pending(i),
-                message: usize::MAX,
-                first: false,
-                last: false,
-                work: false,
-                work_tail: false,
-                thought_phase: None,
-            });
+            self.rows
+                .push(UiRow::new((at, 100_000 + i), Body::Pending(i), usize::MAX));
         }
     }
     /// Starting the provider precedes its new prompt. Until that prompt
@@ -1962,7 +2025,7 @@ impl TranscriptView {
                     .w_full()
                     .max_w(px(COLUMN))
                     .min_w_0()
-                    .pl(px(56.))
+                    .pl(px(PROMPT_GUTTER))
                     .pr(px(COLUMN_PAD))
                     .pt_1()
                     .pb(px(if stacked { 0. } else { 20. }))
@@ -1974,7 +2037,7 @@ impl TranscriptView {
                     .child(
                         div()
                             .relative()
-                            .max_w(px(576.))
+                            .max_w(PROMPT_BUBBLE_MAX)
                             .min_w_0()
                             .flex()
                             .flex_col()
@@ -1984,11 +2047,7 @@ impl TranscriptView {
                                 canvas(
                                     |_, _, _| {},
                                     move |bounds, _, window, _| {
-                                        let radius = if bounds.size.height <= px(37.) {
-                                            f32::from(bounds.size.height) * 0.5
-                                        } else {
-                                            12.
-                                        };
+                                        let radius = prompt_bubble_radius(bounds.size.height, true);
                                         window.paint_quad(
                                             gpui::fill(bounds, user_bubble_fill())
                                                 .corner_radii(px(radius)),
@@ -2172,8 +2231,7 @@ impl TranscriptView {
                 }))
                 .into_any_element();
         }
-        let (rows, _) = self.response_rows(turn);
-        let output = monocode_core::response::prose(&rows);
+        let output = self.response_prose(turn);
         if self.mono {
             return self.mono_actions(turn, output, before_user, cx);
         }
@@ -2215,7 +2273,7 @@ impl TranscriptView {
                     this.action_hover(turn, "copy", *hovered, cx)
                 }))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
                     let born = Instant::now();
                     this.copied_response = Some((turn, born));
                     cx.notify();
@@ -2262,7 +2320,7 @@ impl TranscriptView {
                         this.note_feedback.remove(&turn);
                         cx.emit(ResponseRequest::SaveNote {
                             turn,
-                            text: output.clone(),
+                            text: output.to_string(),
                             selection: false,
                         });
                         cx.notify();
@@ -2468,6 +2526,7 @@ impl TranscriptView {
             history_pager: None,
             history_failed: false,
             history_search: None,
+            history_jump: None,
             prepared_parsers: HashMap::new(),
             mono: false,
             mono_groups: Default::default(),
@@ -2492,6 +2551,9 @@ impl TranscriptView {
             messages: Vec::new(),
             rows: Vec::new(),
             streaming: false,
+            working_clock: None,
+            #[cfg(test)]
+            working_ticks: 0,
             perf_scroll: Default::default(),
             chat_layout: true,
             anchor_prompts: true,
@@ -2504,9 +2566,15 @@ impl TranscriptView {
             highlight_queue: VecDeque::new(),
             highlight_active: false,
             highlight_epoch: 0,
+            history_generation: 0,
             highlight_order: VecDeque::new(),
             highlight_bytes: 0,
             copied: None,
+            response_prose: HashMap::new(),
+            #[cfg(test)]
+            prose_passes: 0,
+            #[cfg(test)]
+            row_scans: 0,
             copied_response: None,
             note_pending: HashSet::new(),
             note_feedback: HashMap::new(),
@@ -2571,6 +2639,7 @@ impl TranscriptView {
             render_passes: 0,
             #[cfg(test)]
             rebuild_passes: 0,
+            row_stamp: 0,
         }
     }
     pub(crate) fn apply_preferences(
@@ -2633,14 +2702,19 @@ impl TranscriptView {
         for reveal in self.reveals.values_mut() {
             reveal.settle();
         }
-        self.streaming(false, cx);
-        self.rebuild(start, cx);
-        cx.notify();
+        // The cancelled tools changed the source even when nothing was streaming.
+        if !self.set_streaming(false, cx) {
+            self.rebuild(start, cx);
+        }
     }
 
     pub(crate) fn streaming(&mut self, streaming: bool, cx: &mut Context<Self>) {
+        self.set_streaming(streaming, cx);
+    }
+    /// Whether the change rebuilt the current turn's rows.
+    fn set_streaming(&mut self, streaming: bool, cx: &mut Context<Self>) -> bool {
         if self.streaming == streaming {
-            return;
+            return false;
         }
         // What the user already reads while the Mono works, such as its
         // opening sentence, must not enter again when the run settles.
@@ -2670,28 +2744,29 @@ impl TranscriptView {
                 self.list.set_follow_mode(FollowMode::Tail);
             }
             self.started = Some(std::time::Instant::now());
-            cx.spawn(async move |this, cx| {
+            self.working_clock = Some(cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor()
                         .timer(std::time::Duration::from_secs(1))
                         .await;
-                    let keep = this
-                        .update(cx, |this, cx| {
-                            // The working time redraws the whole transcript;
-                            // skip it while the tab or the app is out of view.
-                            if this.streaming && this.visible && crate::pulse::app_active(cx) {
-                                cx.notify_paint();
-                            }
-                            this.streaming
-                        })
-                        .unwrap_or(false);
-                    if !keep {
+                    let alive = this.update(cx, |this, cx| {
+                        #[cfg(test)]
+                        {
+                            this.working_ticks += 1;
+                        }
+                        // The working time redraws the whole transcript;
+                        // skip it while the tab or the app is out of view.
+                        if this.visible && crate::pulse::app_active(cx) {
+                            cx.notify_paint();
+                        }
+                    });
+                    if alive.is_err() {
                         break;
                     }
                 }
-            })
-            .detach();
+            }));
         } else {
+            self.working_clock = None;
             self.follow.until = Some(Instant::now() + std::time::Duration::from_millis(1200));
             if let Some(started) = self.started.take()
                 && let Some(turn) = self.active_turn()
@@ -2737,8 +2812,10 @@ impl TranscriptView {
                 .rposition(|r| r.is_prompt())
                 .map_or(0, |i| i + 1);
             self.rebuild(start, cx);
+            true
         } else {
             cx.notify();
+            false
         }
     }
     pub(crate) fn visible(&mut self, visible: bool, cx: &mut Context<Self>) {
@@ -3215,6 +3292,13 @@ impl TranscriptView {
                 .min()
                 .unwrap_or(self.rows.len())
         };
+        if self.mono {
+            // A later run can join an earlier reply, so a Mono's reply
+            // depends on rows past its own end.
+            self.response_prose.clear();
+        } else {
+            self.response_prose.retain(|_, (end, _)| *end < start);
+        }
         let old_count = self.rows.len();
         let old_rows = self.rows[display_start..].to_vec();
         let old_layouts: Vec<_> = old_rows
@@ -3352,20 +3436,15 @@ impl TranscriptView {
                     && self.mono_group_start(turn) != turn
                     && !(self.history_start > 0 && self.prompt_start(turn) == self.history_start))
             {
-                self.rows.push(UiRow {
-                    key: (0, 0),
-                    body: Body::WorkLine {
+                self.rows.push(UiRow::new(
+                    (0, 0),
+                    Body::WorkLine {
                         turn,
                         // Unfolded work is always shown; the header only labels it.
                         expandable: has_work && ready && self.fold_work,
                     },
                     message,
-                    first: false,
-                    last: false,
-                    work: false,
-                    work_tail: false,
-                    thought_phase: None,
-                });
+                ));
             }
             let phase = activity.at(at);
             // A lone tool call gets the same header as a run of them ("Ran a
@@ -3403,16 +3482,8 @@ impl TranscriptView {
                 && !(card.live() && git_live_shown)
             {
                 git_live_shown = true;
-                self.rows.push(UiRow {
-                    key: (0, 0),
-                    body: Body::GitAction(card.clone()),
-                    message,
-                    first: false,
-                    last: false,
-                    work: false,
-                    work_tail: false,
-                    thought_phase: None,
-                });
+                self.rows
+                    .push(UiRow::new((0, 0), Body::GitAction(card.clone()), message));
             }
             let git_hidden = git_stand_in.as_ref().is_some_and(|card| card.live());
             if !self.mono
@@ -3427,21 +3498,16 @@ impl TranscriptView {
                 } else {
                     crate::activity::summary(&group.calls, active)
                 };
-                self.rows.push(UiRow {
-                    key: (0, 0),
-                    body: Body::Phase {
+                self.rows.push(UiRow::new(
+                    (0, 0),
+                    Body::Phase {
                         title,
                         group: group.start,
                         icon,
                         active,
                     },
                     message,
-                    first: false,
-                    last: false,
-                    work: false,
-                    work_tail: false,
-                    thought_phase: None,
-                });
+                ));
             }
             let reaction =
                 self.mono && role == RowRole::Assistant && text.trim().starts_with("<reaction>");
@@ -3451,29 +3517,19 @@ impl TranscriptView {
                 }
             } else if role == RowRole::Interjection {
                 if let Ok(note) = serde_json::from_str(&text) {
-                    self.rows.push(UiRow {
-                        key: (0, 0),
-                        body: Body::Interjection(note),
+                    self.rows.push(UiRow::new(
+                        (0, 0),
+                        Body::Interjection(Arc::new(note)),
                         message,
-                        first: false,
-                        last: false,
-                        work: false,
-                        work_tail: false,
-                        thought_phase: None,
-                    });
+                    ));
                 }
             } else if role == RowRole::RemotePlan {
                 if let Ok(plan) = serde_json::from_str(&text) {
-                    self.rows.push(UiRow {
-                        key: (0, 0),
-                        body: Body::RemotePlan(plan),
+                    self.rows.push(UiRow::new(
+                        (0, 0),
+                        Body::RemotePlan(Arc::new(plan)),
                         message,
-                        first: false,
-                        last: false,
-                        work: false,
-                        work_tail: false,
-                        thought_phase: None,
-                    });
+                    ));
                 }
             } else if role == RowRole::Visual {
                 let document = serde_json::from_str::<monocode_core::visual::VisualDocument>(&text)
@@ -3490,29 +3546,12 @@ impl TranscriptView {
                         Some(document) => Body::Visual(Arc::new(document)),
                         None => Body::Plain("This visual could not be loaded.".into()),
                     };
-                    self.rows.push(UiRow {
-                        key: (0, 0),
-                        body,
-                        message,
-                        first: false,
-                        last: false,
-                        work: false,
-                        work_tail: false,
-                        thought_phase: None,
-                    });
+                    self.rows.push(UiRow::new((0, 0), body, message));
                 }
             } else if matches!(role, RowRole::MonoCard | RowRole::MonoNote) {
                 if let Ok(value) = serde_json::from_str(&text) {
-                    self.rows.push(UiRow {
-                        key: (0, 0),
-                        body: Body::MonoCard(value),
-                        message,
-                        first: false,
-                        last: false,
-                        work: false,
-                        work_tail: false,
-                        thought_phase: None,
-                    });
+                    self.rows
+                        .push(UiRow::new((0, 0), Body::MonoCard(Arc::new(value)), message));
                 }
             } else if stopped_notice
                 || matches!(
@@ -3560,33 +3599,19 @@ impl TranscriptView {
             } else if role == RowRole::Tool
                 && let Some(tool) = decode_tool(&text)
             {
-                self.rows.push(UiRow {
-                    key: (0, 0),
-                    body: Body::Tool {
-                        call: Box::new(tool),
+                self.rows.push(UiRow::new(
+                    (0, 0),
+                    Body::Tool {
+                        call: Arc::new(tool),
                         group: phase.filter(|_| grouped).map(|group| group.start),
                         tail: phase.is_none_or(|group| group.last == at),
                         live: active,
                     },
                     message,
-                    first: false,
-                    last: false,
-                    work: false,
-                    work_tail: false,
-                    thought_phase: None,
-                });
+                ));
             } else if matches!(role, RowRole::Assistant | RowRole::Reasoning) {
                 if role == RowRole::Reasoning {
-                    self.rows.push(UiRow {
-                        key: (0, 0),
-                        body: Body::Reasoning,
-                        message,
-                        first: false,
-                        last: false,
-                        work: false,
-                        work_tail: false,
-                        thought_phase: None,
-                    });
+                    self.rows.push(UiRow::new((0, 0), Body::Reasoning, message));
                 }
                 self.prepare_reveal(
                     at,
@@ -3635,16 +3660,8 @@ impl TranscriptView {
                         (rows, base - word_cursor)
                     };
                     for row in &rows {
-                        self.rows.push(UiRow {
-                            key: (0, 0),
-                            body: Body::Markdown(row.clone()),
-                            message,
-                            first: false,
-                            last: false,
-                            work: false,
-                            work_tail: false,
-                            thought_phase: None,
-                        });
+                        self.rows
+                            .push(UiRow::new((0, 0), Body::Markdown(row.clone()), message));
                     }
                     word_cursor += words;
                     cached.push(RenderedBlock {
@@ -3691,16 +3708,8 @@ impl TranscriptView {
                 }
                 let shown = if clamped { 1 } else { text_rows.len() };
                 for text in text_rows.into_iter().take(shown) {
-                    self.rows.push(UiRow {
-                        key: (0, 0),
-                        body: Body::Plain(text.into()),
-                        message,
-                        first: false,
-                        last: false,
-                        work: false,
-                        work_tail: false,
-                        thought_phase: None,
-                    });
+                    self.rows
+                        .push(UiRow::new((0, 0), Body::Plain(text.into()), message));
                 }
             }
             let mut prose_ordinal = 16;
@@ -3801,28 +3810,18 @@ impl TranscriptView {
                         }
                     }
                     for (k, value) in documents.into_iter().enumerate() {
-                        self.rows.push(UiRow {
-                            key: (at, usize::MAX - 128 + k.min(60)),
-                            body: Body::MonoCard(value),
+                        self.rows.push(UiRow::new(
+                            (at, usize::MAX - 128 + k.min(60)),
+                            Body::MonoCard(Arc::new(value)),
                             message,
-                            first: false,
-                            last: false,
-                            work: false,
-                            work_tail: false,
-                            thought_phase: None,
-                        });
+                        ));
                     }
                     for (k, id) in self.run_launches(turn, turn_end).into_iter().enumerate() {
-                        self.rows.push(UiRow {
-                            key: (at, usize::MAX - 64 + k.min(60)),
-                            body: Body::Launch(id),
+                        self.rows.push(UiRow::new(
+                            (at, usize::MAX - 64 + k.min(60)),
+                            Body::Launch(id),
                             message,
-                            first: false,
-                            last: false,
-                            work: false,
-                            work_tail: false,
-                            thought_phase: None,
-                        });
+                        ));
                     }
                 }
             }
@@ -3834,9 +3833,9 @@ impl TranscriptView {
                 && end == turn_end
                 && !(self.mono && self.mono_next_run_continues(turn, turn_end))
             {
-                self.rows.push(UiRow {
-                    key: (at, usize::MAX - 1),
-                    body: Body::Actions {
+                self.rows.push(UiRow::new(
+                    (at, usize::MAX - 1),
+                    Body::Actions {
                         turn: if self.mono {
                             self.mono_group_start(turn)
                         } else {
@@ -3845,12 +3844,7 @@ impl TranscriptView {
                         complete: !self.streaming || end < self.source.len(),
                     },
                     message,
-                    first: false,
-                    last: false,
-                    work: false,
-                    work_tail: false,
-                    thought_phase: None,
-                });
+                ));
             }
             at = end;
         }
@@ -3892,9 +3886,11 @@ impl TranscriptView {
             let mut parked: HashMap<usize, Vec<UiRow>> = HashMap::new();
             let mut ordered = Vec::new();
             for row in self.rows.drain(display_start..) {
+                // The saved draft's row belongs to no message.
                 let answer = self
-                    .fold_targets
-                    .get(&self.messages[row.message].turn)
+                    .messages
+                    .get(row.message)
+                    .and_then(|message| self.fold_targets.get(&message.turn))
                     .copied()
                     .flatten();
                 if activity.pinned.contains(&row.key.0)
@@ -3962,34 +3958,46 @@ impl TranscriptView {
         };
         self.phase_toggle = None;
         self.rows.extend(merged);
-        self.windowed_phases = self
-            .rows
-            .iter()
-            .filter_map(|row| match row.body {
-                Body::Phase { group, active, .. }
-                    if active
-                        || (self.phase_scrolls.contains_key(&group)
-                            && !self
-                                .phases
-                                .get(&group)
-                                .copied()
-                                .unwrap_or(self.phase_opens(active))) =>
-                {
-                    Some(group)
+        let replaced: HashMap<_, _> = old_layouts.iter().map(|(row, _)| (row.key, row)).collect();
+        for row in &mut self.rows[display_start..] {
+            row.stamp = match replaced.get(&row.key) {
+                Some(old) if measurements::same_content(old, row) => old.stamp,
+                _ => {
+                    self.row_stamp += 1;
+                    self.row_stamp
                 }
-                _ => None,
-            })
-            .collect();
+            };
+        }
+        drop(replaced);
+        let mut live_phases = HashSet::new();
+        self.windowed_phases.clear();
+        for row in &self.rows {
+            if let Body::Phase { group, active, .. } = row.body {
+                if active {
+                    live_phases.insert(group);
+                }
+                if active
+                    || (self.phase_scrolls.contains_key(&group)
+                        && !self
+                            .phases
+                            .get(&group)
+                            .copied()
+                            .unwrap_or(self.phase_opens(active)))
+                {
+                    self.windowed_phases.insert(group);
+                }
+            }
+        }
         // A closing live phase keeps its bounded window for the exit. Once
         // settled, an explicitly opened group returns to virtualized rows.
         let opens_running = self.phase_opens(true);
         for (&group, scroll) in &mut self.phase_scrolls {
-            let enabled = self.visible && self.rows.iter().any(|row| {
-                matches!(row.body, Body::Phase { group: id, active: true, .. } if id == group)
-            }) && self.phases.get(&group).copied().unwrap_or(opens_running);
+            let enabled = self.visible
+                && live_phases.contains(&group)
+                && self.phases.get(&group).copied().unwrap_or(opens_running);
             scroll.enable(enabled);
         }
-        self.index_messages();
+        self.index_messages_from(message_ix, display_start);
         // Preserve surviving indices and scroll offsets while the tail reflows.
         let common = old_count.min(self.rows.len());
         self.measurements.rows_changed();
@@ -4105,14 +4113,26 @@ impl TranscriptView {
             .is_none_or(|r| !r.text().trim().is_empty())
     }
     fn index_messages(&mut self) {
+        self.index_messages_from(0, 0);
+    }
+    /// Point each message at its first row, or at the next message's when it
+    /// shows none, after the rows from `rows_from` on were replaced by those
+    /// of the messages from `messages_from` on. Messages whose rows all come
+    /// before `rows_from` keep their place and are not visited.
+    fn index_messages_from(&mut self, messages_from: usize, rows_from: usize) {
         let mut first = HashMap::new();
-        for (ix, row) in self.rows.iter().enumerate() {
+        let mut lowest = messages_from;
+        for (ix, row) in self.rows.iter().enumerate().skip(rows_from) {
             first.entry(row.message).or_insert(ix);
+            // A reordered run can sit below rows of a later message.
+            lowest = lowest.min(row.message);
         }
         let mut next = self.rows.len();
         for (ix, message) in self.messages.iter_mut().enumerate().rev() {
             if let Some(at) = first.get(&ix) {
                 next = *at;
+            } else if ix < lowest && message.display_start < rows_from {
+                break;
             }
             message.display_start = next;
         }
@@ -4315,18 +4335,10 @@ impl TranscriptView {
         if !self.visible {
             return;
         }
-        let mut changed_phases = HashSet::new();
         // Revealing words keeps every size but the revealed rows', which
         // measure again by their content; anything else here resizes rows.
         let mut resized = self.agent_panels.animating() || !self.motions.is_empty();
-        for start in self.agent_panels.animate() {
-            for (ix, row) in self.rows.iter().enumerate() {
-                if row.key.0 == start {
-                    self.list.remeasure_items(ix..ix + 1);
-                    changed_phases.extend(row.phase_group());
-                }
-            }
-        }
+        let panels: HashSet<usize> = self.agent_panels.animate().into_iter().collect();
         let now = Instant::now();
         let mut changed = None;
         for (&at, reveal) in &mut self.reveals {
@@ -4337,39 +4349,10 @@ impl TranscriptView {
         if let Some(start) = changed {
             self.rebuild_rows(start, cx);
         }
-        let mut removed = Vec::new();
-        let offset = self.list.logical_scroll_top();
-        let anchor = (!self.list.is_following_tail())
-            .then(|| self.rows.get(offset.item_ix).map(|r| r.key))
-            .flatten();
-        for (ix, row) in self.rows.iter().enumerate() {
-            if let Some(motion) = self.motions.get(&row.key) {
-                changed_phases.extend(row.phase_group());
-                if motion.finished(now) && !motion.opening {
-                    removed.push(ix);
-                } else {
-                    self.list.remeasure_items(ix..ix + 1);
-                }
-            }
-        }
-        for (ix, row) in self.rows.iter().enumerate() {
-            if matches!(row.body, Body::Phase { group, .. } if changed_phases.contains(&group) && self.windowed_phase(group))
-            {
-                self.list.remeasure_items(ix..ix + 1);
-            }
-        }
-        for ix in removed.into_iter().rev() {
-            self.rows.remove(ix);
-            self.list.splice(ix..ix + 1, 0);
-        }
-        if let Some(key) = anchor
-            && let Some(item_ix) = self.rows.iter().position(|r| r.key == key)
-            && item_ix != offset.item_ix
-        {
-            self.list.scroll_to(ListOffset {
-                item_ix,
-                offset_in_item: offset.offset_in_item,
-            });
+        // Only rows that move, and the panels and phase windows that hold
+        // them, measure again; a frame that animates none reads no rows.
+        if !panels.is_empty() || !self.motions.is_empty() {
+            self.remeasure_moving_rows(&panels, now);
         }
         self.motions.retain(|_, motion| !motion.finished(now));
         self.burst = self.burst.filter(|burst| burst.active(now));
@@ -4385,13 +4368,71 @@ impl TranscriptView {
         }
         self.list
             .remeasure_items(self.footer_ix()..self.footer_ix() + 1);
-        self.index_messages();
         resized |= self.agent_panels.animating() || !self.motions.is_empty();
         if resized {
             cx.notify();
         } else {
             cx.notify_paint();
         }
+    }
+    /// Measure again the rows of the agent `panels` that stepped and every
+    /// row in motion, and drop the rows whose exit has finished.
+    fn remeasure_moving_rows(&mut self, panels: &HashSet<usize>, now: Instant) {
+        #[cfg(test)]
+        {
+            self.row_scans += 1;
+        }
+        let mut changed_phases = HashSet::new();
+        let mut removed = Vec::new();
+        for (ix, row) in self.rows.iter().enumerate() {
+            let mut remeasure = panels.contains(&row.key.0);
+            if let Some(motion) = self.motions.get(&row.key) {
+                if motion.finished(now) && !motion.opening {
+                    removed.push(ix);
+                } else {
+                    remeasure = true;
+                }
+            } else if !remeasure {
+                continue;
+            }
+            changed_phases.extend(row.phase_group());
+            if remeasure {
+                self.list.remeasure_items(ix..ix + 1);
+            }
+        }
+        if changed_phases
+            .iter()
+            .any(|&group| self.windowed_phase(group))
+        {
+            #[cfg(test)]
+            {
+                self.row_scans += 1;
+            }
+            for (ix, row) in self.rows.iter().enumerate() {
+                if matches!(row.body, Body::Phase { group, .. } if changed_phases.contains(&group) && self.windowed_phase(group))
+                {
+                    self.list.remeasure_items(ix..ix + 1);
+                }
+            }
+        }
+        if removed.is_empty() {
+            return;
+        }
+        let offset = self.list.logical_scroll_top();
+        let anchored = !self.list.is_following_tail() && offset.item_ix < self.rows.len();
+        for &ix in removed.iter().rev() {
+            self.rows.remove(ix);
+            self.list.splice(ix..ix + 1, 0);
+        }
+        // The row being read keeps its place as rows above it leave.
+        let above = removed.partition_point(|&ix| ix < offset.item_ix);
+        if anchored && above > 0 && removed.get(above) != Some(&offset.item_ix) {
+            self.list.scroll_to(ListOffset {
+                item_ix: offset.item_ix - above,
+                offset_in_item: offset.offset_in_item,
+            });
+        }
+        self.index_messages();
     }
     fn highlight(&mut self, fence: &Arc<Fence>, cx: &mut Context<Self>) {
         if self.highlights.contains_key(&fence.key) || self.highlighting.contains(&fence.key) {
@@ -4475,7 +4516,7 @@ impl TranscriptView {
         let last = lines.end == fence.lines.len();
         let key = fence.key;
         let code = fence.code.clone();
-        let copied = self.copied == Some(key);
+        let copied = self.copied == Some(Copied::Fence(key));
         let file_link = fence.path.as_ref().map(|raw| {
             markdown::file_target(
                 raw,
@@ -4586,14 +4627,14 @@ impl TranscriptView {
                                             .unwrap_or(&code)
                                             .to_owned(),
                                     ));
-                                    this.copied = Some(key);
+                                    this.copied = Some(Copied::Fence(key));
                                     cx.notify();
                                     cx.spawn(async move |this, cx| {
                                         cx.background_executor()
                                             .timer(std::time::Duration::from_millis(1500))
                                             .await;
                                         let _ = this.update(cx, |this, cx| {
-                                            if this.copied == Some(key) {
+                                            if this.copied == Some(Copied::Fence(key)) {
                                                 this.copied = None;
                                                 cx.notify();
                                             }
@@ -5154,7 +5195,7 @@ impl TranscriptView {
                         div()
                             .when(tiled, |d| d.min_w_0().flex_1())
                             .opacity(step_opacity)
-                            .child(self.tool(*call, message_start, None, None, tiled, cx)),
+                            .child(self.tool(&call, message_start, None, None, tiled, cx)),
                     )
                     .into_any_element()
             }
@@ -5311,14 +5352,8 @@ impl TranscriptView {
                                 canvas(
                                     |_, _, _| {},
                                     move |bounds, _, window, cx| {
-                                        // Match React's measured single-line bubble, including
-                                        // when a window resize makes the same text wrap.
                                         let radius =
-                                            if first && last && bounds.size.height <= px(37.) {
-                                                f32::from(bounds.size.height) * 0.5
-                                            } else {
-                                                12.
-                                            };
+                                            prompt_bubble_radius(bounds.size.height, first && last);
                                         let corners = gpui::Corners {
                                             top_left: px(if first { radius } else { 0. }),
                                             top_right: px(if first { radius } else { 0. }),
@@ -5390,12 +5425,8 @@ impl TranscriptView {
                         canvas(
                             |_, _, _| {},
                             move |bounds, _, window, cx| {
-                                // The same corners the bubble's fill paints.
-                                let radius = if last && bounds.size.height <= px(37.) {
-                                    f32::from(bounds.size.height) * 0.5
-                                } else {
-                                    12.
-                                };
+                                // The burst is drawn on a message's first chunk.
+                                let radius = prompt_bubble_radius(bounds.size.height, last);
                                 let bottom = px(if last { radius } else { 0. });
                                 let corners = gpui::Corners {
                                     top_left: px(radius),
@@ -5591,7 +5622,7 @@ impl TranscriptView {
                             .text_size(px(14.))
                             .line_height(px(24.))
                             .when(user && self.chat_layout, |d| {
-                                d.pl(px(56.)).flex().justify_end()
+                                d.pl(px(PROMPT_GUTTER)).flex().justify_end()
                             })
                             .when(user && self.mono, |d| d.pr(px(COLUMN_PAD)))
                             .child(
@@ -5806,7 +5837,7 @@ impl TranscriptView {
         // `COLUMN_PAD` both sides otherwise), the bubble's 36rem cap and its
         // `px-3`.
         let bubble = if self.chat_layout {
-            (column - px(56. + COLUMN_PAD)).min(PROMPT_BUBBLE_MAX)
+            (column - px(PROMPT_GUTTER + COLUMN_PAD)).min(PROMPT_BUBBLE_MAX)
         } else {
             column - px(2. * COLUMN_PAD)
         };
@@ -5843,7 +5874,7 @@ impl Render for TranscriptView {
             && self.list.bounds_for_item(0).is_some();
         if (std::mem::take(&mut self.history_requested)
             && !self.list.is_following_tail()
-            && top.item_ix <= 2)
+            && top.item_ix <= HISTORY_LEAD_ROWS)
             || short
         {
             self.load_older_history(cx);
@@ -5938,7 +5969,9 @@ impl Render for TranscriptView {
                                     let view = cx.entity();
                                     cx.defer(move |cx| view.update(cx, |_, cx| cx.notify()));
                                 }
-                                this.selection.clear();
+                                // The selection is byte anchors in rows, which
+                                // a reflow keeps; only the menu's point moves.
+                                this.selection.hide_menu();
                                 this.viewport = bounds;
                                 this.list
                                     .remeasure_items(this.footer_ix()..this.footer_ix() + 1);

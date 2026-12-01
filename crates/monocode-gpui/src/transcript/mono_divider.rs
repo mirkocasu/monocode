@@ -17,16 +17,7 @@ pub(super) fn insert(rows: &mut Vec<UiRow>, messages: &[Message], from: usize) {
             && after.role == RowRole::Assistant
             && before.turn == after.turn
         {
-            rows.push(UiRow {
-                key: (row.key.0, 8),
-                body: Body::MonoDivider,
-                message: row.message,
-                first: false,
-                last: false,
-                work: false,
-                work_tail: false,
-                thought_phase: None,
-            });
+            rows.push(UiRow::new((row.key.0, 8), Body::MonoDivider, row.message));
         }
         rows.push(row);
     }

@@ -1720,12 +1720,14 @@ impl Conversation {
             .filter(|s| !s.is_empty())
             .unwrap_or(&self.summary.provider)
             .to_owned();
-        let (rows, through) = self.transcript.read(cx).response_rows(turn);
+        let transcript = self.transcript.read(cx);
+        let response = transcript.response_range(turn);
+        let through = transcript.history_rows()[..response.end].to_vec();
         let transfer = Transfer {
             kind,
             target,
             from,
-            turn: rows,
+            turn: through[response].to_vec(),
             through,
             cwd: self.summary.cwd.clone(),
             title: self.summary.title.clone(),

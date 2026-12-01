@@ -83,19 +83,19 @@ impl TranscriptView {
     /// Monocode tool would otherwise carry.
     pub(super) fn tool(
         &mut self,
-        tool: ToolCall,
+        tool: &ToolCall,
         start: usize,
         scope: Option<&str>,
         width: Option<gpui::Pixels>,
         tiled: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if let Some(panel) = tasks::render(self, &tool, start, width, cx) {
+        if let Some(panel) = tasks::render(self, tool, start, width, cx) {
             return panel;
         }
         let identity = scope.map_or_else(|| start.to_string(), |scope| format!("{start}:{scope}"));
         if tool.is_milestone() {
-            let running = self.running_live(&tool, start);
+            let running = self.running_live(tool, start);
             let failed = tool.state == ToolState::Failed;
             let label = tool.summary().0.to_string();
             return div()

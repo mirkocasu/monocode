@@ -12,18 +12,20 @@ pub(crate) type HistoryPager = Arc<dyn Fn(i64, bool) -> Result<HistoryPage, Stri
 /// Only the displayed window needs Markdown and presentation objects.
 pub(crate) struct PreparedHistory {
     rows: Vec<Row>,
+    /// Where the newest page of turns starts: the first row to display.
+    start: usize,
     parsers: HashMap<usize, MarkdownParser>,
 }
 impl PreparedHistory {
     /// Run on the history loader, before handing its result to the UI.
     pub(crate) fn new(rows: Vec<Row>, mono: bool) -> Self {
-        let start = if mono {
-            page_start(&rows, rows.len())
-        } else {
-            0
-        };
+        let start = page_start(&rows, rows.len());
         let parsers = prepare_parsers(&rows[start..], start, mono);
-        Self { rows, parsers }
+        Self {
+            rows,
+            start,
+            parsers,
+        }
     }
 }
 
@@ -72,6 +74,9 @@ impl TranscriptView {
             return;
         }
         self.prepared_parsers = history.parsers;
+        if self.source.is_empty() {
+            self.history_start = history.start;
+        }
         self.patch(0, history.rows, cx);
     }
 
@@ -128,15 +133,20 @@ impl TranscriptView {
         self.history_loading = true;
         self.list.pause_following_tail();
         let previous = self.history_start;
+        // A search hit or an outline prompt further up is reached in one read.
         let before = self
             .history_search
             .as_ref()
-            .map_or(previous, |(row, _)| row.saturating_add(1).min(previous));
+            .map(|(row, _)| *row)
+            .into_iter()
+            .chain(self.history_jump)
+            .min()
+            .map_or(previous, |row| row.saturating_add(1).min(previous));
         let start = page_start(&self.source, before);
         // Snapshot only this page. A render/scroll callback must never copy
         // the long-lived conversation or parse its Markdown synchronously.
         let rows = self.source[start..previous].to_vec();
-        let epoch = self.highlight_epoch;
+        let generation = self.history_generation;
         let mono = self.mono;
         let work = cx
             .background_executor()
@@ -144,7 +154,7 @@ impl TranscriptView {
         cx.spawn(async move |this, cx| {
             let parsers = work.await;
             let _ = this.update(cx, |this, cx| {
-                if epoch != this.highlight_epoch || this.history_start != previous {
+                if generation != this.history_generation || this.history_start != previous {
                     return;
                 }
                 this.history_loading = false;
@@ -153,6 +163,9 @@ impl TranscriptView {
                 this.rebuild(start, cx);
                 if let Some((row, query)) = this.history_search.take() {
                     this.reveal_search(row, &query, cx);
+                }
+                if let Some(prompt) = this.history_jump.take() {
+                    this.jump_to_prompt(prompt, cx);
                 }
             });
         })
@@ -167,7 +180,7 @@ impl TranscriptView {
         };
         self.history_loading = true;
         self.list.pause_following_tail();
-        let epoch = self.highlight_epoch;
+        let generation = self.history_generation;
         let mono = self.mono;
         let work = cx.background_executor().spawn(async move {
             let page = pager(before, all)?;
@@ -177,7 +190,7 @@ impl TranscriptView {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                if epoch != this.highlight_epoch || this.history_before != Some(before) {
+                if generation != this.history_generation || this.history_before != Some(before) {
                     return;
                 }
                 this.history_loading = false;
@@ -287,15 +300,16 @@ impl TranscriptView {
             .filter_map(|((at, part), motion)| Some(((f(at)?, part), motion)))
             .collect();
         pair(&mut self.history_search, f);
+        self.history_jump = self.history_jump.and_then(f);
         pair(&mut self.search_match, f);
         pair(&mut self.copied_response, f);
         pair(&mut self.hovered_action, f);
         pair(&mut self.target_action, f);
         pair(&mut self.prompt_rise, f);
-        self.copied = self
-            .copied
-            .and_then(|at| f(at as usize))
-            .map(|at| at as u64);
+        self.copied = match self.copied {
+            Some(Copied::Prompt(at)) => f(at).map(Copied::Prompt),
+            fence => fence,
+        };
         self.phase_toggle = self.phase_toggle.and_then(f);
         self.anchor_turn = self.anchor_turn.and_then(row);
         self.introduced_prompt = self.introduced_prompt.and_then(f);
@@ -333,6 +347,7 @@ impl TranscriptView {
         self.history_loading = false;
         self.history_requested = false;
         self.history_search = None;
+        self.history_jump = None;
         self.prepared_parsers.clear();
         self.mono_groups.get_mut().clear();
         self.active_provider_turn_id = None;
@@ -349,6 +364,7 @@ impl TranscriptView {
         self.tool_details.retain_sources(len);
         self.work_item_cards.retain_sources(len);
         self.phase_layouts.clear();
+        self.phase_scrolls.clear();
         self.attachment_images.clear();
         self.visuals.clear();
         self.reveals.clear();
@@ -363,6 +379,7 @@ impl TranscriptView {
         self.outline = Default::default();
         self.reflow = Default::default();
         self.follow = Default::default();
+        self.history_generation = self.history_generation.wrapping_add(1);
         self.highlight_epoch = self.highlight_epoch.wrapping_add(1);
         self.highlights.clear();
         self.highlighting.clear();
@@ -415,12 +432,14 @@ impl TranscriptView {
             following: self.list.is_following_tail(),
         });
         self.source = Vec::new();
+        self.response_prose = HashMap::new();
         self.published.clear();
         self.source_bytes = 0;
         self.history_start = 0;
         self.history_loading = false;
         self.history_requested = false;
         self.history_search = None;
+        self.history_jump = None;
         self.prepared_parsers = HashMap::new();
         self.mono_groups = Default::default();
         self.attachment_images = HashMap::new();
@@ -431,6 +450,7 @@ impl TranscriptView {
         self.markdown_cache = Default::default();
         self.measurements = Default::default();
         self.phase_layouts = HashMap::new();
+        self.phase_scrolls = HashMap::new();
         self.motions = HashMap::new();
         self.entrances = HashMap::new();
         self.taken = Vec::new();
@@ -442,6 +462,7 @@ impl TranscriptView {
         self.outline = Default::default();
         self.reflow = Default::default();
         self.follow = Default::default();
+        self.history_generation = self.history_generation.wrapping_add(1);
         // A running syntax task owns its input until completion; its old epoch
         // cannot repopulate this cache after suspension or after a quick reopen.
         self.highlight_epoch = self.highlight_epoch.wrapping_add(1);
@@ -467,6 +488,7 @@ impl TranscriptView {
         self.drop_older_history();
         // Reopening also handles a source that became empty in another window.
         self.source = Vec::new();
+        self.response_prose.clear();
         self.published.clear();
         self.source_bytes = 0;
         self.messages = Vec::new();
@@ -478,6 +500,14 @@ impl TranscriptView {
         self.list.reset(1);
         self.install_prepared_history(history, cx);
         if let Some(position) = position {
+            // The reader may have left it above the newest page.
+            if !position.following
+                && let Some((row, _)) = position.key
+                && row < self.history_start
+            {
+                self.history_start = page_start(&self.source, row + 1);
+                self.rebuild(self.history_start, cx);
+            }
             if position.following {
                 self.list.set_follow_mode(FollowMode::Tail);
                 self.list.scroll_to_end();
@@ -731,6 +761,160 @@ mod tests {
         view.update(cx, |view, _| {
             assert!(view.source.is_empty() && view.messages.is_empty());
             assert_eq!(view.history_start, 0);
+        });
+    }
+
+    fn long_chat(turns: usize) -> Vec<Row> {
+        (0..turns)
+            .flat_map(|turn| {
+                let mut call = monocode_core::tool::ToolCall::new(&format!("t{turn}"), "Bash");
+                call.input = format!(r#"{{"command":"rg needle-{turn} src"}}"#);
+                call.output = "match\n".repeat(20).into();
+                call.state = monocode_core::tool::ToolState::Completed;
+                [
+                    ("user", format!("Question {turn}")),
+                    ("tool", serde_json::to_string(&call).unwrap()),
+                    ("assistant", format!("Answer **{turn}**.\n\nMore of it.")),
+                ]
+            })
+            .map(|(role, text)| Row {
+                role: role.into(),
+                text,
+                first: true,
+                sent_at: None,
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    fn a_long_chat_shows_its_newest_turns_and_reads_older_ones_on_the_way_up(
+        cx: &mut TestAppContext,
+    ) {
+        let prepared = PreparedHistory::new(long_chat(300), false);
+        assert_eq!(
+            prepared.parsers.len(),
+            PAGE_TURNS,
+            "only the shown replies are parsed"
+        );
+        let view = cx.new(|_| TranscriptView::new());
+        let key = view.update(cx, |view, cx| {
+            view.install_prepared_history(prepared, cx);
+            assert_eq!(view.source.len(), 900, "every row stays in the source");
+            assert_eq!(view.messages.len(), PAGE_TURNS * 3);
+            assert_eq!(view.messages[0].start, 870);
+            assert!(view.rows.len() < 100);
+            assert!(matches!(view.rows[0].body, Body::Plain(_)));
+            assert_eq!(view.outline_prompts_for_test().len(), 300);
+
+            // A reply that streams afterwards leaves the older turns unshown.
+            view.streaming(true, cx);
+            view.patch(
+                900,
+                vec![
+                    Row {
+                        role: "user".into(),
+                        text: "One more".into(),
+                        first: true,
+                        sent_at: None,
+                    },
+                    Row {
+                        role: "assistant".into(),
+                        text: "Sure.".into(),
+                        first: true,
+                        sent_at: None,
+                    },
+                ],
+                cx,
+            );
+            view.streaming(false, cx);
+            assert_eq!(view.messages[0].start, 870);
+
+            view.list.pause_following_tail();
+            view.list.scroll_to(ListOffset {
+                item_ix: 3,
+                offset_in_item: px(4.),
+            });
+            let key = view.rows[3].key;
+            view.load_older_history(cx);
+            key
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert_eq!(view.messages[0].start, 840, "ten more turns are shown");
+            let top = view.list.logical_scroll_top();
+            assert_eq!(view.rows[top.item_ix].key, key, "the row being read stays");
+            assert_eq!(top.offset_in_item, px(4.));
+            view.reveal_search(301, "needle-100", cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            assert_eq!(view.search_match, Some((301, "needle-100".into())));
+            assert!(view.messages.iter().any(|message| message.start == 301));
+        });
+    }
+
+    #[gpui::test]
+    fn an_outline_prompt_above_the_shown_turns_is_read_and_scrolled_to(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |view, cx| {
+            view.install_prepared_history(PreparedHistory::new(long_chat(40), false), cx);
+            assert_eq!(view.history_start, 90);
+            view.jump_to_prompt(15, cx);
+            assert!(view.history_loading);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            assert!(!view.history_loading && view.history_jump.is_none());
+            assert_eq!(view.history_start, 0, "prompt 15 is in the first ten turns");
+            let top = view.list.logical_scroll_top();
+            assert_eq!(view.rows[top.item_ix].key.0, 15);
+            assert_eq!(top.offset_in_item, px(0.));
+            assert!(!view.list.is_following_tail());
+        });
+    }
+
+    #[gpui::test]
+    fn a_suspended_chat_reopens_on_the_older_turn_being_read(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        let key = view.update(cx, |view, cx| {
+            view.visible(false, cx);
+            view.install_prepared_history(PreparedHistory::new(long_chat(40), false), cx);
+            view.jump_to_prompt(30, cx);
+            view.history_start
+        });
+        assert_eq!(key, 90);
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            let top = view.list.logical_scroll_top();
+            let key = view.rows[top.item_ix].key;
+            assert_eq!(key.0, 30);
+            assert!(view.suspend_history(cx));
+            view.restore_prepared_history(PreparedHistory::new(long_chat(40), false), cx);
+            assert!(view.history_start <= 30, "the turn being read is shown");
+            assert!(
+                view.history_start > 0,
+                "turns above it stay unshown until they are scrolled to"
+            );
+            let top = view.list.logical_scroll_top();
+            assert_eq!(view.rows[top.item_ix].key, key);
+        });
+    }
+
+    #[gpui::test]
+    fn renumbering_rows_moves_a_copied_message_but_not_a_copied_code_block(
+        cx: &mut TestAppContext,
+    ) {
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |view, _| {
+            view.copied = Some(Copied::Prompt(4));
+            view.shift_rows(&|row| Some(row + 20));
+            assert!(view.copied == Some(Copied::Prompt(24)));
+            // A fence is known by its content, whatever rows come before it.
+            view.copied = Some(Copied::Fence(4));
+            view.shift_rows(&|row| Some(row + 20));
+            assert!(view.copied == Some(Copied::Fence(4)));
+            view.shift_rows(&|row| row.checked_sub(1_000));
+            assert!(view.copied == Some(Copied::Fence(4)));
         });
     }
 
