@@ -1433,7 +1433,8 @@ impl TranscriptView {
                 } else if this.hovered_prompt_actions == Some(start) {
                     this.hovered_prompt_actions = None;
                 }
-                cx.notify();
+                // The actions hang below the row, outside its height.
+                cx.notify_paint();
             }))
             .flex()
             .items_center()
@@ -1542,7 +1543,9 @@ impl TranscriptView {
         if current != self.hovered_turn.map(|(t, _)| t) {
             self.hovered_turn = current.map(|t| (t, Instant::now()));
         }
-        cx.notify();
+        // Hover fades actions in and out and shows a prompt's hanging ones;
+        // no row changes height.
+        cx.notify_paint();
     }
     /// Measures the live turn's tail before the list lays it out, so growth
     /// the list follows is painted as an offset that eases away.
@@ -2225,7 +2228,8 @@ impl TranscriptView {
         } else if self.hovered_action == Some((turn, action)) {
             self.hovered_action = None;
         }
-        cx.notify();
+        // Only a tooltip comes and goes.
+        cx.notify_paint();
     }
     fn response_actions(
         &mut self,

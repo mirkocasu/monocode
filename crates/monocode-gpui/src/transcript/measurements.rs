@@ -1125,6 +1125,35 @@ mod tests {
     }
 
     #[gpui::test]
+    fn hovering_a_reply_or_its_actions_measures_no_row_again(cx: &mut TestAppContext) {
+        let window = fixture(cx, true);
+        settled_turn(window, cx);
+        let transcript = window
+            .update(cx, |fixture, _, _| fixture.transcript.clone())
+            .unwrap();
+        let (passes, fresh) =
+            transcript.update(cx, |view, _| (view.render_passes, view.measurements.fresh));
+        let actions = transcript.update(cx, |view, _| {
+            view.rows
+                .iter()
+                .position(|row| matches!(row.body, Body::Actions { .. }))
+                .unwrap()
+        });
+        transcript.update(cx, |view, cx| {
+            let key = view.rows[actions].key;
+            view.mono_hover(false, actions, 1, key, true, cx);
+        });
+        cx.run_until_parked();
+        transcript.update(cx, |view, cx| view.action_hover(1, "copy", true, cx));
+        cx.run_until_parked();
+        transcript.update(cx, |view, _| {
+            assert_eq!(view.hovered_turn.map(|(turn, _)| turn), Some(1));
+            assert!(view.render_passes > passes, "the hover drew");
+            assert_eq!(view.measurements.fresh, fresh);
+        });
+    }
+
+    #[gpui::test]
     fn a_row_spaced_by_its_neighbors_is_measured_again_when_one_changes(cx: &mut TestAppContext) {
         let window = chat(cx);
         settled_turn(window, cx);

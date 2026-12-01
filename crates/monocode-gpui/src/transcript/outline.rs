@@ -133,9 +133,10 @@ impl TranscriptView {
         }
         above.or(prompts.first().copied())
     }
+    // The rail floats over the rows, so hovering it resizes none of them.
     fn hover_prompt(&mut self, prompt: usize, cx: &mut Context<Self>) {
         self.outline.hovered = Some(prompt);
-        cx.notify();
+        cx.notify_paint();
         if self.outline.open || self.outline.opening.is_some() {
             return;
         }
@@ -145,7 +146,7 @@ impl TranscriptView {
             let _ = this.update(cx, |this, cx| {
                 this.outline.opening = None;
                 this.outline.open = true;
-                cx.notify();
+                cx.notify_paint();
             });
         }));
     }
@@ -153,7 +154,7 @@ impl TranscriptView {
         self.outline.opening = None;
         self.outline.hovered = None;
         self.outline.open = false;
-        cx.notify();
+        cx.notify_paint();
     }
     pub(super) fn jump_to_prompt(&mut self, prompt: usize, cx: &mut Context<Self>) {
         if prompt < self.history_start {
@@ -296,7 +297,7 @@ impl TranscriptView {
             );
         }
         if animating {
-            window.request_animation_frame();
+            crate::motion::paint_next_frame(window);
         }
         if self.outline.open
             && let Some(hovered) = self.outline.hovered.filter(|_| hover_ix.is_some())
