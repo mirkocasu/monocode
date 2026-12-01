@@ -256,11 +256,7 @@ impl Roster {
             })
             .transpose()?
             .unwrap_or_default();
-        if store.uses_monocode_schema() {
-            if let Some(preferences) = store.desktop_preferences() {
-                roster.reconcile_desktop(store, preferences)?;
-            }
-        }
+        roster.reconcile_desktop(store, store.desktop_preferences())?;
         let mut ids = HashSet::new();
         roster.monos.retain(|m| {
             !m.id.is_empty()

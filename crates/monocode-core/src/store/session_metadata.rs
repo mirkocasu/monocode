@@ -30,24 +30,13 @@ impl Store {
     /// One bounded metadata query per publication. Never decode transcript
     /// bodies or model controls, or load a Conversation just to list it.
     pub fn mobile_session_metadata(&self) -> Result<HashMap<i64, MobileSessionMetadata>, String> {
-        let shared = self.shared.is_some();
-        let query = if shared {
-            format!(
-                "SELECT id,harness,substr(model,1,512),substr({},1,512),substr({},1,4096),coalesce({},0),coalesce({},'supervised') FROM sessions",
-                self.shared_field("branch", "NULL"),
-                self.shared_field("worktree_cwd", "NULL"),
-                self.shared_field("worktree_removed", "0"),
-                self.shared_field("runtime_mode", "'supervised'"),
-            )
-        } else {
-            "SELECT cast(n.id AS TEXT),n.provider,
-             CASE WHEN json_valid(s.value) THEN substr(json_extract(s.value,'$.model'),1,512) END,
-             NULL,
-             CASE WHEN json_valid(s.value) THEN substr(json_extract(s.value,'$.worktree_cwd'),1,4096) END,
-             CASE WHEN json_valid(s.value) THEN coalesce(json_extract(s.value,'$.worktree_removed'),0) ELSE 0 END,
-             CASE WHEN json_valid(s.value) THEN coalesce(json_extract(s.value,'$.access'),'supervised') ELSE 'supervised' END
-             FROM native_sessions n LEFT JOIN native_settings s ON s.key='agent:'||n.id".into()
-        };
+        let query = format!(
+            "SELECT id,harness,substr(model,1,512),substr({},1,512),substr({},1,4096),coalesce({},0),coalesce({},'supervised') FROM sessions",
+            self.shared_field("branch", "NULL"),
+            self.shared_field("worktree_cwd", "NULL"),
+            self.shared_field("worktree_removed", "0"),
+            self.shared_field("runtime_mode", "'supervised'"),
+        );
         let mut statement = self.conn.prepare(&query).map_err(|e| e.to_string())?;
         let rows = statement
             .query_map([], |row| {
@@ -66,11 +55,7 @@ impl Store {
         for row in rows {
             let (id, provider, model, branch, worktree_cwd, worktree_removed, access) =
                 row.map_err(|e| e.to_string())?;
-            let id = if shared {
-                self.shared_register(&id)?
-            } else {
-                id.parse::<i64>().map_err(|e| e.to_string())?
-            };
+            let id = self.shared_register(&id)?;
             result.insert(
                 id,
                 MobileSessionMetadata {
@@ -94,11 +79,7 @@ impl Store {
             worktrees: self.session_worktrees().unwrap_or_default(),
             details: self.mobile_session_metadata().unwrap_or_default(),
             drafts: self.draft_sessions().unwrap_or_default(),
-            sidebar_hidden: if self.shared.is_some() {
-                self.shared_sidebar_hidden().unwrap_or_default()
-            } else {
-                HashSet::new()
-            },
+            sidebar_hidden: self.shared_sidebar_hidden().unwrap_or_default(),
             started_by: self.started_links().unwrap_or_default(),
             orchestrations: self.orchestration_summaries().unwrap_or_default(),
             groups: projects
@@ -121,7 +102,7 @@ mod tests {
 
     #[test]
     fn mobile_metadata_keeps_saved_branches_worktrees_models_and_access_without_decoding_history() {
-        let store = Store::open_monocode(Path::new(":memory:")).unwrap();
+        let store = Store::open(Path::new(":memory:")).unwrap();
         let session = store.create("claude", "/project").unwrap();
         let id = store.persisted_session_id(session.id).unwrap();
         store.conn.execute("UPDATE sessions SET model='claude:opus-5-5[effort=high]',branch='feature/mobile',worktree_cwd='/project-worktrees/mobile',runtime_mode='full-access',model_settings='broken JSON',blocks_json='broken JSON' WHERE id=?1", [&id]).unwrap();
@@ -152,25 +133,19 @@ mod tests {
     }
 
     #[test]
-    fn mobile_metadata_supports_legacy_defaults_and_invalid_settings_without_history_reads() {
+    fn mobile_metadata_uses_defaults_for_a_new_session_and_ignores_broken_history() {
         let store = Store::open(Path::new(":memory:")).unwrap();
-        let first = store.create("codex", "/project").unwrap();
-        let second = store.create("claude", "/other").unwrap();
-        store.conn.execute("INSERT INTO native_settings(key,value) VALUES('agent:'||?1,?2)", rusqlite::params![first.id, serde_json::json!({"model":"codex:gpt-6.1-sol", "worktree_cwd":"/linked", "access":"auto", "worktree_removed":true}).to_string()]).unwrap();
+        let session = store.create("codex", "/project").unwrap();
+        let id = store.persisted_session_id(session.id).unwrap();
         store
             .conn
             .execute(
-                "INSERT INTO native_settings(key,value) VALUES('agent:'||?1,'broken JSON')",
-                [second.id],
+                "UPDATE sessions SET model_settings='broken JSON',blocks_json='broken JSON' WHERE id=?1",
+                [&id],
             )
             .unwrap();
-        store.conn.execute_batch("DROP TABLE native_rows").unwrap();
         let metadata = store.mobile_session_metadata().unwrap();
-        assert_eq!(metadata[&first.id].model.as_deref(), Some("gpt-6.1-sol"));
-        assert_eq!(metadata[&first.id].worktree_cwd.as_deref(), Some("/linked"));
-        assert_eq!(metadata[&first.id].access, AccessMode::Auto);
-        assert!(metadata[&first.id].worktree_removed);
-        assert_eq!(metadata[&second.id], MobileSessionMetadata::default());
+        assert_eq!(metadata[&session.id], MobileSessionMetadata::default());
     }
 
     #[test]
@@ -179,7 +154,14 @@ mod tests {
         let first = store.create("codex", "/work/first").unwrap();
         let second = store.create("claude", "/work/second").unwrap();
         // A malformed body must not be decoded while gathering sidebar state.
-        store.conn.execute("INSERT INTO native_rows(session_id,row_ix,role,body,first) VALUES(?1,0,'user','not JSON',1)", [first.id]).unwrap();
+        let original = store.persisted_session_id(first.id).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE sessions SET blocks_json='not JSON' WHERE id=?1",
+                [original],
+            )
+            .unwrap();
         let snapshot = store.session_sidebar_metadata(&["/work/first".into()]);
         assert!(snapshot.worktrees.contains_key(&first.id));
         assert!(snapshot.worktrees.contains_key(&second.id));

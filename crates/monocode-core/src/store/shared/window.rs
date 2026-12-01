@@ -32,7 +32,7 @@ impl Store {
         if !self.shared_indexed(original)? {
             return Ok(None);
         }
-        let windows = &self.shared.as_ref().unwrap().windows;
+        let windows = &self.shared.windows;
         if let Some(from) = windows.borrow().get(&id) {
             return Ok(Some(*from));
         }

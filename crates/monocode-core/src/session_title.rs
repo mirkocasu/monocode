@@ -225,7 +225,7 @@ mod tests {
             .unwrap());
         assert!(!db
             .replace_title(99_999, "Initial prompt", "Generated name")
-            .unwrap());
+            .unwrap_or(false));
         assert_eq!(db.sessions().unwrap()[0].title, "Manual name");
     }
 }

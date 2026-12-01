@@ -168,7 +168,7 @@ fn schedules_are_strictly_future_and_reject_invalid_fields() {
 fn delivery_receipt_is_saved_with_the_user_message() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("native.sqlite");
-    let mut db = Store::open(&path).unwrap();
+    let db = Store::open(&path).unwrap();
     let session = db.create("codex", "/project").unwrap();
     let row = Row {
         role: Role::User,

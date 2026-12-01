@@ -423,7 +423,7 @@ impl Shell {
                         settings.revision = 0;
                         let title = app::optional_text(&input, "title", 160)?
                             .unwrap_or_else(|| prompt.chars().take(160).collect());
-                        let mut store = locked(&store)?;
+                        let store = locked(&store)?;
                         let (mut summary, fresh) = store.create_app_session(
                             caller,
                             &request,

@@ -234,7 +234,7 @@ mod tests {
 
     #[test]
     fn desktop_identity_retains_uuid_session_configuration_and_appearance() {
-        let store = Store::open_monocode(Path::new(":memory:")).unwrap();
+        let store = Store::open(Path::new(":memory:")).unwrap();
         let session = store.create("codex", "/project").unwrap();
         let original = store.persisted_session_id(session.id).unwrap();
         let mono = desktop_mono(
@@ -263,7 +263,7 @@ mod tests {
 
     #[test]
     fn missing_desktop_session_never_becomes_an_unclaimed_new_mono() {
-        let store = Store::open_monocode(Path::new(":memory:")).unwrap();
+        let store = Store::open(Path::new(":memory:")).unwrap();
         let mono = desktop_mono(
             &store,
             &json!({"id":"saved-mono", "sessionId":"missing-uuid"}),

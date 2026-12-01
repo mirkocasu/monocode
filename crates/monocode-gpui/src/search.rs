@@ -1205,7 +1205,7 @@ mod tests {
             "const value = 'needle content';\n",
         )
         .unwrap();
-        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
         let mut session = store.create("codex", "/another-project").unwrap();
         store.title(session.id, "Needle conversation").unwrap();
         session.title = "Needle conversation".into();

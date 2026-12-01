@@ -2513,7 +2513,7 @@ mod tests {
                 assert!(shell.project_groups().folders.is_empty());
                 let store = locked(&shell.store).unwrap();
                 assert!(!store.sessions().unwrap().iter().any(|s| s.id == a));
-                assert!(store.load(a).unwrap().rows.is_empty());
+                assert!(store.load(a).is_err());
                 assert!(store.reminders().unwrap().is_empty());
                 assert!(
                     store

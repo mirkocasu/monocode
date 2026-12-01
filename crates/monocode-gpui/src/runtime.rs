@@ -129,10 +129,7 @@ fn run_turn_using(
     let user_request = prompt.clone();
     let mut transcript = Transcript::default();
     let mut history_loaded = false;
-    let shared = locked(&store)
-        .map(|s| s.uses_monocode_schema())
-        .unwrap_or(false);
-    let mut pending = PendingSave::new(shared, std::time::Instant::now());
+    let mut pending = PendingSave::new(std::time::Instant::now());
     pending.own_context(&summary.provider, &source_account);
     let mut initial_delivery = None;
     let mut accepted_messages = Vec::new();

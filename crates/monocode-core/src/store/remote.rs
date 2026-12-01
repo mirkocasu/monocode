@@ -108,7 +108,7 @@ impl Store {
     pub fn remote_projects(&self) -> Result<BTreeMap<String, RemoteProject>, String> {
         let mut projects: BTreeMap<String, RemoteProject> = self
             .desktop_preferences()
-            .and_then(|prefs| prefs.get("monocode.remote-projects.v2"))
+            .get("monocode.remote-projects.v2")
             .map(|raw| {
                 serde_json::from_str(raw)
                     .map_err(|e| format!("Cannot read desktop remote projects: {e}"))
@@ -554,15 +554,11 @@ mod tests {
         assert_eq!(restored.outbox, binding.outbox);
         assert_eq!(restored.uploads[0].id, binding.uploads[0].id);
         assert_eq!(store.sessions().unwrap()[0].id, summary.id);
-        for table in ["native_sessions", "native_rows"] {
-            let count: i64 = store
-                .conn
-                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
-                    row.get(0)
-                })
-                .unwrap();
-            assert_eq!(count, 0);
-        }
+        let count: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[test]

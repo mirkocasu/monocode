@@ -306,10 +306,10 @@ fn main() {
         );
         std::process::exit(2);
     }
-    let mut db = if check_data {
-        Store::read_monocode(&database)
+    let db = if check_data {
+        Store::open_read_only(&database)
     } else {
-        Store::open_monocode(&database)
+        Store::open(&database)
     }
     .unwrap_or_else(|error| {
         eprintln!("Cannot open {}: {error}", database.display());

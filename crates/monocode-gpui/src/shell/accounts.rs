@@ -215,7 +215,7 @@ mod tests {
                     });
                 }
                 {
-                    let mut store = locked(&shell.store).unwrap();
+                    let store = locked(&shell.store).unwrap();
                     store.save_provider_accounts(&center.read(cx).book).unwrap();
                     store.provider_id(id, "saved-thread").unwrap();
                     store.write_rows(id, 0, &rows).unwrap();

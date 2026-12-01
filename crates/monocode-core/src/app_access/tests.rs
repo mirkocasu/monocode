@@ -70,17 +70,9 @@ fn operator_launch_applies_validated_overrides_without_transferring_app_access()
 #[test]
 fn operator_thread_access_survives_reopen_without_enabling_other_sessions() {
     let dir = tempfile::tempdir().unwrap();
-    for shared in [false, true] {
-        let path = dir
-            .path()
-            .join(if shared { "shared.db" } else { "native.db" });
-        let open = || {
-            if shared {
-                Store::open_monocode(&path).unwrap()
-            } else {
-                Store::open(&path).unwrap()
-            }
-        };
+    {
+        let path = dir.path().join("monocode.db");
+        let open = || Store::open(&path).unwrap();
         let store = open();
         let caller = store.create("codex", "/project").unwrap();
         let other = store.create("codex", "/project").unwrap();
@@ -176,7 +168,7 @@ fn conversation_pages_keep_source_cursors_prose_boundaries_and_character_caps() 
 
 #[test]
 fn operator_notes_support_desktop_ids_partial_updates_empty_bodies_and_pagination() {
-    let store = Store::open_monocode(Path::new(":memory:")).unwrap();
+    let store = Store::open(Path::new(":memory:")).unwrap();
     let caller = store.create("codex", "/project").unwrap();
     let original = store
         .upsert_note(&NoteUpsert {
@@ -279,17 +271,9 @@ fn operator_notes_support_desktop_ids_partial_updates_empty_bodies_and_paginatio
 #[test]
 fn launch_identity_and_unsent_prompt_survive_reopen_without_duplicate_sessions() {
     let dir = tempfile::tempdir().unwrap();
-    for shared in [false, true] {
-        let path = dir
-            .path()
-            .join(if shared { "shared.db" } else { "legacy.db" });
-        let open = || {
-            if shared {
-                Store::open_monocode(&path).unwrap()
-            } else {
-                Store::open(&path).unwrap()
-            }
-        };
+    {
+        let path = dir.path().join("monocode.db");
+        let open = || Store::open(&path).unwrap();
         let store = open();
         let caller = store.create("codex", "/project").unwrap();
         let (child, fresh) = store

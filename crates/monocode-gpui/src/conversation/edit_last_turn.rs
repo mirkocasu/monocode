@@ -364,7 +364,7 @@ mod tests {
     use std::sync::Mutex;
     #[gpui::test]
     fn cancelled_recall_preserves_history_and_native_provider_binding(cx: &mut TestAppContext) {
-        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let store = Store::open(Path::new(":memory:")).unwrap();
         let mut session = store.create("codex", "/project").unwrap();
         store.provider_id(session.id, "thread").unwrap();
         session.provider_id = Some("thread".into());
@@ -425,7 +425,7 @@ mod tests {
     }
     #[gpui::test]
     fn local_commands_and_cancel_never_remove_recalled_history(cx: &mut TestAppContext) {
-        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let store = Store::open(Path::new(":memory:")).unwrap();
         let mut session = store.create("codex", "/project").unwrap();
         store.provider_id(session.id, "thread").unwrap();
         session.provider_id = Some("thread".into());
@@ -466,7 +466,7 @@ mod tests {
     fn persisted_recovery_guard_preserves_a_new_composer_before_normal_send(
         cx: &mut TestAppContext,
     ) {
-        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let store = Store::open(Path::new(":memory:")).unwrap();
         let mut session = store.create("pi", "/project").unwrap();
         store.provider_id(session.id, "original").unwrap();
         session.provider_id = Some("original".into());

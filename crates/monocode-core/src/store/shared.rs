@@ -1,5 +1,5 @@
-//! A view adapter over the desktop schema: no imported sessions, replacement IDs,
-//! persistent native_* tables, or history conversion on open.
+//! The adapter over the desktop schema: no imported sessions, replacement IDs,
+//! or history conversion on open.
 mod accounts;
 pub(super) mod blocks;
 mod edit;
@@ -210,27 +210,22 @@ pub(super) fn project_turns(
 impl Store {
     /// Open the same sessions, notes and reminders as the desktop app. Only a
     /// brand-new file gets a schema; existing schema/data is not migrated.
-    pub fn open_monocode(path: &Path) -> Result<Self, String> {
-        Self::open_shared(path, false, None)
+    /// `:memory:` gives an isolated store with the full desktop schema.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_with(path, false, None)
     }
-    pub fn read_monocode(path: &Path) -> Result<Self, String> {
-        Self::open_shared(path, true, None)
-    }
-    #[cfg(test)]
-    pub(crate) fn read_monocode_with_preferences_for_test(
-        path: &Path,
-        preferences: std::sync::Arc<crate::desktop_preferences::DesktopPreferences>,
-    ) -> Result<Self, String> {
-        Self::open_shared(path, true, Some(preferences))
+    pub fn open_read_only(path: &Path) -> Result<Self, String> {
+        Self::open_with(path, true, None)
     }
     #[cfg(test)]
-    pub(crate) fn open_monocode_with_preferences_for_test(
+    pub(crate) fn open_with_preferences(
         path: &Path,
+        read_only: bool,
         preferences: std::sync::Arc<crate::desktop_preferences::DesktopPreferences>,
     ) -> Result<Self, String> {
-        Self::open_shared(path, false, Some(preferences))
+        Self::open_with(path, read_only, Some(preferences))
     }
-    fn open_shared(
+    fn open_with(
         path: &Path,
         read_only: bool,
         preferences: Option<std::sync::Arc<crate::desktop_preferences::DesktopPreferences>>,
@@ -283,7 +278,7 @@ impl Store {
         let store = Self {
             conn,
             path: path.into(),
-            shared: Some(Shared {
+            shared: Shared {
                 columns,
                 ids: RefCell::new(HashMap::new()),
                 extras: RefCell::new(extras),
@@ -301,7 +296,7 @@ impl Store {
                     )
                 }),
                 read_only,
-            }),
+            },
         };
         // Register only identities here. No blocks_json is read at startup.
         let mut query = sql(store.conn.prepare("SELECT id FROM sessions"))?;
@@ -311,55 +306,33 @@ impl Store {
         drop(query);
         Ok(store)
     }
-    pub fn uses_monocode_schema(&self) -> bool {
-        self.shared.is_some()
-    }
-    /// Where native-only tables live: the sidecar beside a desktop database,
-    /// which the desktop schema never sees, or a prototype database itself.
+    /// Where native-only tables live: the sidecar beside the desktop
+    /// database, which the desktop schema never sees.
     pub(super) fn native_db(&self) -> Option<&Connection> {
-        match &self.shared {
-            Some(shared) => shared.extras_db.as_ref(),
-            None => Some(&self.conn),
-        }
+        self.shared.extras_db.as_ref()
     }
     /// A read-only snapshot of desktop preferences, shared by this store's
     /// consumers. Reopening the store refreshes it without per-message WebKit I/O.
-    pub fn desktop_preferences(&self) -> Option<&crate::desktop_preferences::DesktopPreferences> {
-        self.shared
-            .as_ref()
-            .map(|shared| shared.preferences.as_ref())
+    pub fn desktop_preferences(&self) -> &crate::desktop_preferences::DesktopPreferences {
+        &self.shared.preferences
     }
 
     pub(super) fn shared_search_reader(&self) -> Result<Self, String> {
-        Self::open_shared(
-            &self.path,
-            true,
-            self.shared
-                .as_ref()
-                .map(|shared| shared.preferences.clone()),
-        )
+        Self::open_with(&self.path, true, Some(self.shared.preferences.clone()))
     }
 
     /// Resolve only a persisted identity; unlike CLI handle parsing this never
     /// treats a stale numeric-looking desktop ID as an existing session.
     pub fn resolve_existing_session_id(&self, id: &str) -> Option<i64> {
-        if self.shared.is_some() {
-            let exists = self
-                .conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
-                    [id],
-                    |r| r.get::<_, bool>(0),
-                )
-                .ok()?;
-            return exists.then(|| self.shared_register(id).ok()).flatten();
-        }
-        let id = id.parse::<i64>().ok()?;
-        self.sessions()
-            .ok()?
-            .iter()
-            .any(|s| s.id == id)
-            .then_some(id)
+        let exists = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
+                [id],
+                |r| r.get::<_, bool>(0),
+            )
+            .ok()?;
+        exists.then(|| self.shared_register(id).ok()).flatten()
     }
     /// UI handles are stable hashes; the database always retains its original IDs.
     pub fn persisted_session_id(&self, id: i64) -> Result<String, String> {
@@ -372,40 +345,35 @@ impl Store {
                 ));
             }
         }
-        if let Some(shared) = &self.shared {
-            shared
-                .ids
-                .borrow()
-                .get(&id)
-                .cloned()
-                .ok_or_else(|| "Session no longer exists".into())
-        } else {
-            Ok(id.to_string())
-        }
+        self.shared
+            .ids
+            .borrow()
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| "Session no longer exists".into())
     }
     pub fn resolve_session_id(&self, id: &str) -> Result<i64, String> {
-        if let Some(shared) = &self.shared {
-            if let Some((key, _)) = shared
-                .ids
-                .borrow()
-                .iter()
-                .find(|(_, value)| value.as_str() == id)
-            {
-                return Ok(*key);
-            }
-            if sql(self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
-                [id],
-                |r| r.get::<_, bool>(0),
-            ))? {
-                return self.shared_register(id);
-            }
+        if let Some((key, _)) = self
+            .shared
+            .ids
+            .borrow()
+            .iter()
+            .find(|(_, value)| value.as_str() == id)
+        {
+            return Ok(*key);
+        }
+        if sql(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
+            [id],
+            |r| r.get::<_, bool>(0),
+        ))? {
+            return self.shared_register(id);
         }
         id.parse::<i64>().map_err(|_| "Unknown session ID".into())
     }
     pub(super) fn shared_register(&self, id: &str) -> Result<i64, String> {
         let key = handle(id);
-        let mut ids = self.shared.as_ref().unwrap().ids.borrow_mut();
+        let mut ids = self.shared.ids.borrow_mut();
         if ids.get(&key).is_some_and(|existing| existing != id) {
             return Err("Session identity collision; the database has not been modified".into());
         }
@@ -413,14 +381,14 @@ impl Store {
         Ok(key)
     }
     pub(super) fn shared_writable(&self) -> Result<(), String> {
-        if self.shared.as_ref().unwrap().read_only {
+        if self.shared.read_only {
             Err("This Monocode store is read-only".into())
         } else {
             Ok(())
         }
     }
     pub(super) fn shared_field(&self, name: &str, fallback: &str) -> String {
-        if self.shared.as_ref().unwrap().columns.contains(name) {
+        if self.shared.columns.contains(name) {
             name.into()
         } else {
             fallback.into()
@@ -431,7 +399,7 @@ impl Store {
         let id = self.persisted_session_id(id)?;
         let fields: Vec<_> = fields
             .iter()
-            .filter(|(name, _)| self.shared.as_ref().unwrap().columns.contains(*name))
+            .filter(|(name, _)| self.shared.columns.contains(*name))
             .collect();
         if fields.is_empty() {
             return Ok(());
@@ -456,7 +424,7 @@ impl Store {
         ))?;
         Ok(())
     }
-    pub(super) fn shared_setting(&self, key: &str) -> Result<Option<String>, String> {
+    pub fn setting(&self, key: &str) -> Result<Option<String>, String> {
         if let Some((id, message)) = key
             .strip_prefix("mono-delivered:")
             .and_then(|v| v.split_once(':'))
@@ -467,18 +435,11 @@ impl Store {
                 }
             }
         }
-        Ok(self
-            .shared
-            .as_ref()
-            .unwrap()
-            .extras
-            .borrow()
-            .get(key)
-            .cloned())
+        Ok(self.shared.extras.borrow().get(key).cloned())
     }
-    pub(super) fn shared_save_setting(&self, key: &str, value: &str) -> Result<(), String> {
+    pub fn save_setting(&self, key: &str, value: &str) -> Result<(), String> {
         self.shared_writable()?;
-        let shared = self.shared.as_ref().unwrap();
+        let shared = &self.shared;
         if shared
             .extras
             .borrow()
@@ -497,7 +458,7 @@ impl Store {
         shared.extras.borrow_mut().insert(key.into(), value.into());
         Ok(())
     }
-    pub(super) fn shared_sessions(&self) -> Result<Vec<Session>, String> {
+    pub(super) fn local_sessions(&self) -> Result<Vec<Session>, String> {
         let columns = [
             "id",
             "title",
@@ -528,7 +489,7 @@ impl Store {
             " INDEXED BY sessions_cwd_cover_idx"
         } else { "" };
         let mut filters = vec!["1=1".to_string()];
-        if self.shared.as_ref().unwrap().columns.contains("inbox_ask") {
+        if self.shared.columns.contains("inbox_ask") {
             filters.push("id NOT IN (SELECT id FROM sessions WHERE inbox_ask IS NOT NULL)".into());
         }
         if has_table(&self.conn, "orchestration_workers")? {
@@ -578,7 +539,7 @@ impl Store {
         });
         Ok(result)
     }
-    pub(super) fn shared_create(&self, provider: &str, cwd: &str) -> Result<Session, String> {
+    pub(super) fn local_create(&self, provider: &str, cwd: &str) -> Result<Session, String> {
         self.shared_create_named(provider, cwd, &uuid::Uuid::new_v4().to_string())
             .map(|(session, _)| session)
     }
@@ -600,7 +561,7 @@ impl Store {
         ))?;
         if exists {
             let existing = self
-                .shared_sessions()?
+                .local_sessions()?
                 .into_iter()
                 .find(|s| s.id == id)
                 .ok_or("The session created by this request was removed")?;
@@ -689,7 +650,7 @@ impl Store {
         };
         let mut controls: HashMap<String, String> = parse(&controls)?;
         let mut settings: Settings = self
-            .shared_setting(&format!("agent:{id}"))?
+            .setting(&format!("agent:{id}"))?
             .map(|raw| parse(&raw))
             .transpose()?
             .unwrap_or_default();
@@ -707,7 +668,7 @@ impl Store {
         {
             if let Some(defaults) = self
                 .desktop_preferences()
-                .and_then(|preferences| preferences.session_defaults(&provider, &project))
+                .session_defaults(&provider, &project)
             {
                 settings.model = defaults.model;
                 controls = defaults.model_settings;
@@ -809,7 +770,7 @@ impl Store {
             ));
         }
         self.shared_patch(id, &fields)?;
-        self.shared_save_setting(&format!("agent:{id}"), &encode(settings)?)
+        self.save_setting(&format!("agent:{id}"), &encode(settings)?)
     }
     /// Add native turn receipts to their original desktop prompt objects.
     /// Unknown rich fields and existing provenance are retained verbatim.
@@ -826,8 +787,6 @@ impl Store {
         let mut blocks = self.shared_blocks(id)?;
         if self
             .shared
-            .as_ref()
-            .unwrap()
             .snapshots
             .borrow()
             .get(&id)
@@ -925,15 +884,13 @@ impl Store {
         sql(tx.commit())?;
         if changed {
             self.shared
-                .as_ref()
-                .unwrap()
                 .snapshots
                 .borrow_mut()
                 .insert(id, HistoryRevision::of(&blocks));
         }
         Ok(())
     }
-    pub(super) fn shared_context(&self, id: i64) -> Result<Option<Usage>, String> {
+    pub fn context_usage(&self, id: i64) -> Result<Option<Usage>, String> {
         let fields = format!(
             "{},{}",
             self.shared_field("context_used", "NULL"),
@@ -989,8 +946,6 @@ impl Store {
                 rows.extend(blocks::project(std::slice::from_ref(&block))?);
             }
             self.shared
-                .as_ref()
-                .unwrap()
                 .snapshots
                 .borrow_mut()
                 .insert(id, HistoryRevision(digest.finalize().into()));
@@ -999,8 +954,6 @@ impl Store {
         let blocks = self.shared_blocks(id)?;
         let rows = blocks::project(&blocks)?;
         self.shared
-            .as_ref()
-            .unwrap()
             .snapshots
             .borrow_mut()
             .insert(id, HistoryRevision::of(&blocks));
@@ -1165,8 +1118,6 @@ impl Store {
         let current = self.shared_blocks(id)?;
         if self
             .shared
-            .as_ref()
-            .unwrap()
             .snapshots
             .borrow()
             .get(&id)
@@ -1206,27 +1157,16 @@ impl Store {
         }
         sql(tx.commit())?;
         if let Some(queue) = next_queue {
-            self.shared
-                .as_ref()
-                .unwrap()
-                .queues
-                .borrow_mut()
-                .insert(id, queue);
+            self.shared.queues.borrow_mut().insert(id, queue);
         }
         self.shared
-            .as_ref()
-            .unwrap()
             .snapshots
             .borrow_mut()
             .insert(id, HistoryRevision::of(&next));
         // The source appRequestId is the durable, transactional receipt.
         Ok(())
     }
-    pub(super) fn shared_reset_provider_id_if(
-        &self,
-        id: i64,
-        expected: Option<&str>,
-    ) -> Result<(), String> {
+    pub fn reset_provider_id_if(&self, id: i64, expected: Option<&str>) -> Result<(), String> {
         self.shared_writable()?;
         sql(self.conn.execute("UPDATE sessions SET provider_session_id=NULL WHERE id=?1 AND provider_session_id IS ?2",
             params![self.persisted_session_id(id)?,expected]))?;
@@ -1240,12 +1180,7 @@ impl Store {
         ))?;
         Ok(())
     }
-    pub(super) fn shared_replace_title(
-        &self,
-        id: i64,
-        expected: &str,
-        title: &str,
-    ) -> Result<bool, String> {
+    pub fn replace_title(&self, id: i64, expected: &str, title: &str) -> Result<bool, String> {
         self.shared_writable()?;
         sql(self.conn.execute(
             "UPDATE sessions SET title=?3 WHERE id=?1 AND title=?2",
@@ -1253,7 +1188,7 @@ impl Store {
         ))
         .map(|n| n == 1)
     }
-    pub(super) fn shared_worktrees(&self) -> Result<HashMap<i64, Option<String>>, String> {
+    pub fn session_worktrees(&self) -> Result<HashMap<i64, Option<String>>, String> {
         let mut query = sql(self.conn.prepare(&format!(
             "SELECT id,{} FROM sessions",
             self.shared_field("worktree_cwd", "NULL")
@@ -1306,14 +1241,9 @@ impl Store {
         }
         sql(tx.commit())
     }
-    pub(super) fn shared_settings_with_prefix(
-        &self,
-        prefix: &str,
-    ) -> Result<Vec<(i64, String)>, String> {
+    pub(super) fn settings_with_prefix(&self, prefix: &str) -> Result<Vec<(i64, String)>, String> {
         Ok(self
             .shared
-            .as_ref()
-            .unwrap()
             .extras
             .borrow()
             .iter()
@@ -1322,7 +1252,7 @@ impl Store {
             })
             .collect())
     }
-    pub(super) fn shared_drafts(&self) -> Result<HashSet<i64>, String> {
+    pub fn draft_sessions(&self) -> Result<HashSet<i64>, String> {
         let mut query = sql(self.conn.prepare(&format!(
             "SELECT id FROM sessions WHERE {}!=0",
             self.shared_field("is_draft", "0")
@@ -1333,19 +1263,17 @@ impl Store {
         }
         Ok(out)
     }
-    pub(super) fn shared_groups(&self, cwd: &str) -> Result<crate::session_groups::Groups, String> {
-        if let Some(raw) = self.shared_setting(&format!("groups:{cwd}"))? {
+    pub fn groups(&self, cwd: &str) -> Result<crate::session_groups::Groups, String> {
+        if let Some(raw) = self.setting(&format!("groups:{cwd}"))? {
             return parse(&raw);
         }
         Ok(self
             .desktop_preferences()
-            .and_then(|preferences| {
-                preferences.groups(cwd, |id| self.resolve_existing_session_id(id))
-            })
+            .groups(cwd, |id| self.resolve_existing_session_id(id))
             .unwrap_or_default())
     }
-    pub(super) fn shared_ui_state(&self) -> Result<Option<String>, String> {
-        let saved = self.shared_setting("workspace")?;
+    pub fn ui_state(&self) -> Result<Option<String>, String> {
+        let saved = self.setting("workspace")?;
         let mut workspace = saved.as_deref().map(parse::<Value>).transpose()?;
         if has_table(&self.conn, "workspace_snapshot")? {
             let raw: Option<String> = sql(self
@@ -1375,16 +1303,14 @@ impl Store {
             }
         }
         let mut merged = workspace.clone().unwrap_or_else(|| json!({}));
-        if let Some(preferences) = self.desktop_preferences() {
-            preferences.apply_workspace(&mut merged);
-        }
+        self.desktop_preferences().apply_workspace(&mut merged);
         if merged.as_object().is_some_and(|object| !object.is_empty()) {
             Ok(Some(merged.to_string()))
         } else {
             Ok(workspace.map(|value| value.to_string()))
         }
     }
-    pub(super) fn shared_reminders(&self) -> Result<Vec<Reminder>, String> {
+    pub fn reminders(&self) -> Result<Vec<Reminder>, String> {
         if !has_table(&self.conn, "session_reminders")? {
             return Ok(Vec::new());
         }
@@ -1408,7 +1334,7 @@ impl Store {
         }
         Ok(out)
     }
-    pub(super) fn shared_set_reminders(&self, ids: &[i64], due: u64) -> Result<(), String> {
+    pub fn set_reminders(&self, ids: &[i64], due: u64) -> Result<(), String> {
         self.shared_writable()?;
         let tx = sql(self.conn.unchecked_transaction())?;
         for id in ids {
@@ -1423,7 +1349,7 @@ impl Store {
         }
         sql(tx.commit())
     }
-    pub(super) fn shared_snooze_reminder_if(
+    pub fn snooze_reminder_if(
         &self,
         id: i64,
         expected_due: u64,
@@ -1433,11 +1359,7 @@ impl Store {
         sql(self.conn.execute("UPDATE session_reminders SET due_at=?3,fired_at=NULL WHERE session_id=?1 AND due_at=?2",
             params![self.persisted_session_id(id)?, expected_due.min(i64::MAX as u64) as i64, new_due.min(i64::MAX as u64) as i64])).map(|changed|changed==1)
     }
-    pub(super) fn shared_clear_reminders(
-        &self,
-        ids: &[i64],
-        expected: Option<u64>,
-    ) -> Result<(), String> {
+    pub fn clear_reminders(&self, ids: &[i64], expected: Option<u64>) -> Result<(), String> {
         self.shared_writable()?;
         for id in ids {
             sql(self.conn.execute(
@@ -1493,22 +1415,17 @@ impl Store {
             .conn
             .execute("DELETE FROM sessions WHERE id=?1", [original]))?;
         sql(tx.commit())?;
-        self.shared
-            .as_ref()
-            .unwrap()
-            .snapshots
-            .borrow_mut()
-            .remove(&id);
+        self.shared.snapshots.borrow_mut().remove(&id);
         Ok(())
     }
-    pub(super) fn shared_detach_worktree(
+    pub fn detach_worktree(
         &self,
         path: &str,
         main: &str,
     ) -> Result<Vec<(Session, Settings)>, String> {
         let tx = sql(self.conn.unchecked_transaction())?;
         let mut out = Vec::new();
-        for mut session in self.shared_sessions()? {
+        for mut session in self.local_sessions()? {
             let mut settings = self.shared_agent(session.id)?.unwrap_or_default();
             let execution = settings.worktree_cwd.as_deref().unwrap_or(&session.cwd);
             if !crate::util::paths::is_equal_or_inside(execution, path) {
@@ -1536,7 +1453,7 @@ impl Store {
         sql(tx.commit())?;
         Ok(out)
     }
-    pub(super) fn shared_search(
+    pub fn search_sessions(
         &self,
         query: &str,
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1551,7 +1468,7 @@ impl Store {
             .progress_handler(2000, Some(move || flag.load(Ordering::Acquire))))?;
         let matcher = crate::search::LiteralMatcher::new(query);
         let result = (|| {
-            let summaries = self.shared_sessions()?;
+            let summaries = self.local_sessions()?;
             let mut hits = Vec::new();
             let mut truncated = false;
             'sessions: for summary in summaries.iter().filter(|s| !s.archived && s.has_messages) {
@@ -1622,16 +1539,11 @@ impl Store {
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
         ))?;
         let mut state: crate::follow_up::State = self
-            .shared_setting(&format!("follow-up:{id}"))?
+            .setting(&format!("follow-up:{id}"))?
             .map(|raw| parse(&raw))
             .transpose()?
             .unwrap_or_default();
-        self.shared
-            .as_ref()
-            .unwrap()
-            .queues
-            .borrow_mut()
-            .insert(id, raw.clone());
+        self.shared.queues.borrow_mut().insert(id, raw.clone());
         state.messages = parse::<Vec<Value>>(&raw)?.iter().map(follow_up).collect();
         let blocks = self.shared_blocks(id)?;
         state.draft = None;
@@ -1650,7 +1562,7 @@ impl Store {
     ) -> Result<(), String> {
         self.shared_writable()?;
         let previous: crate::follow_up::State = self
-            .shared_setting(&format!("follow-up:{id}"))?
+            .setting(&format!("follow-up:{id}"))?
             .map(|raw| parse(&raw))
             .transpose()?
             .unwrap_or_default();
@@ -1666,8 +1578,6 @@ impl Store {
         ))?;
         if self
             .shared
-            .as_ref()
-            .unwrap()
             .queues
             .borrow()
             .get(&id)
@@ -1702,8 +1612,6 @@ impl Store {
         let mut blocks = self.shared_blocks(id)?;
         if self
             .shared
-            .as_ref()
-            .unwrap()
             .snapshots
             .borrow()
             .get(&id)
@@ -1733,18 +1641,14 @@ impl Store {
         self.shared_store_blocks(id, &blocks)?;
         sql(tx.commit())?;
         self.shared
-            .as_ref()
-            .unwrap()
             .snapshots
             .borrow_mut()
             .insert(id, HistoryRevision::of(&blocks));
         self.shared
-            .as_ref()
-            .unwrap()
             .queues
             .borrow_mut()
             .insert(id, encode(&messages)?);
-        self.shared_save_setting(&format!("follow-up:{id}"), &encode(state)?)
+        self.save_setting(&format!("follow-up:{id}"), &encode(state)?)
     }
 }
 

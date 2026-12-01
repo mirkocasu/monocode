@@ -5,20 +5,10 @@ use std::collections::HashMap;
 
 impl Store {
     pub fn set_automation_id(&self, id: i64, automation: &str) -> Result<(), String> {
-        if self.shared.is_some() {
-            self.shared_patch(id, &[("automation_id", Value::String(automation.into()))])
-        } else {
-            self.save_setting(&format!("automation:{id}"), automation)
-        }
+        self.shared_patch(id, &[("automation_id", Value::String(automation.into()))])
     }
 
     pub fn automation_session_ids(&self) -> Result<HashMap<i64, String>, String> {
-        if self.shared.is_none() {
-            return Ok(self
-                .settings_with_prefix("automation:")?
-                .into_iter()
-                .collect());
-        }
         let field = self.shared_field("automation_id", "NULL");
         let mut query = self
             .conn
@@ -46,7 +36,7 @@ mod tests {
 
     #[test]
     fn automation_metadata_uses_the_original_desktop_session_identity() {
-        let store = Store::open_monocode(Path::new(":memory:")).unwrap();
+        let store = Store::open(Path::new(":memory:")).unwrap();
         let session = store.create("codex", "/project").unwrap();
         store
             .set_automation_id(session.id, "automation-one")

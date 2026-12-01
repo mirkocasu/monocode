@@ -105,7 +105,7 @@ mod tests {
     fn legacy_settings_and_large_receipts_import_once_without_changing_desktop_data() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("monocode.db");
-        drop(Store::open_monocode(&path).unwrap());
+        drop(Store::open(&path).unwrap());
         // Exercise a legacy installation, before the sidecar existed.
         std::fs::remove_file(dir.path().join("monocode.db.gpui.sqlite3")).unwrap();
         let old = dir.path().join("monocode.db.gpui.json");
@@ -117,7 +117,7 @@ mod tests {
         let original = serde_json::to_vec(&values).unwrap();
         std::fs::write(&old, &original).unwrap();
         let desktop = std::fs::read(&path).unwrap();
-        let store = Store::open_monocode(&path).unwrap();
+        let store = Store::open(&path).unwrap();
         assert_eq!(
             store.setting("workspace").unwrap().as_deref(),
             Some("saved tabs")
@@ -130,7 +130,7 @@ mod tests {
         drop(store);
         assert_eq!(std::fs::read(&old).unwrap(), original);
         assert_eq!(std::fs::read(&path).unwrap(), desktop);
-        let reopened = Store::open_monocode(&path).unwrap();
+        let reopened = Store::open(&path).unwrap();
         assert_eq!(
             reopened.setting("workspace").unwrap().as_deref(),
             Some("new tabs")
@@ -156,11 +156,11 @@ mod tests {
     #[test]
     fn small_updates_do_not_rewrite_large_cached_results_and_unchanged_saves_do_not_write() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open_monocode(&dir.path().join("monocode.db")).unwrap();
+        let store = Store::open(&dir.path().join("monocode.db")).unwrap();
         store
             .save_setting("mono-app-receipt:1:large", &"x".repeat(10_000_000))
             .unwrap();
-        let conn = store.shared.as_ref().unwrap().extras_db.as_ref().unwrap();
+        let conn = store.shared.extras_db.as_ref().unwrap();
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
             .unwrap();
         let wal = dir.path().join("monocode.db.gpui.sqlite3-wal");
@@ -178,9 +178,9 @@ mod tests {
     #[test]
     fn failed_save_preserves_the_committed_cache_and_can_be_retried() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open_monocode(&dir.path().join("monocode.db")).unwrap();
+        let store = Store::open(&dir.path().join("monocode.db")).unwrap();
         store.save_setting("workspace", "old").unwrap();
-        let conn = store.shared.as_ref().unwrap().extras_db.as_ref().unwrap();
+        let conn = store.shared.extras_db.as_ref().unwrap();
         conn.execute_batch("PRAGMA query_only=ON").unwrap();
         assert!(store.save_setting("workspace", "new").is_err());
         assert_eq!(store.setting("workspace").unwrap().as_deref(), Some("old"));
@@ -209,9 +209,9 @@ mod tests {
     fn read_only_reopen_sees_current_settings_and_refuses_writes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("monocode.db");
-        let store = Store::open_monocode(&path).unwrap();
+        let store = Store::open(&path).unwrap();
         store.save_setting("workspace", "current").unwrap();
-        let reader = Store::read_monocode(&path).unwrap();
+        let reader = Store::open_read_only(&path).unwrap();
         assert_eq!(
             reader.setting("workspace").unwrap().as_deref(),
             Some("current")

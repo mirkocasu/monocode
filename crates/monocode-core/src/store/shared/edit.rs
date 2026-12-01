@@ -14,7 +14,7 @@ impl Store {
         }
         Ok(())
     }
-    pub(in crate::store) fn shared_edit_queue_empty(&self, id: i64) -> Result<(), String> {
+    pub(in crate::store) fn edit_queue_empty(&self, id: i64) -> Result<(), String> {
         // Validation must not refresh the optimistic queue/history revision:
         // a failed edit leaves the visible revision old and still guarded.
         let field = self.shared_field("queued_messages_json", "'[]'");
@@ -159,7 +159,7 @@ impl Store {
             account_id: settings.account.id,
             cwd: settings.worktree_cwd.unwrap_or(session.cwd),
             rows,
-            blocks: Some(blocks),
+            blocks,
             block_start: first,
             provider: session.provider,
         })
@@ -173,11 +173,7 @@ impl Store {
         self.shared_writable()?;
         let tx = sql(self.conn.unchecked_transaction())?;
         self.validate_edit_last_turn(id, edit)?;
-        let blocks = edit
-            .blocks
-            .as_ref()
-            .ok_or("Missing source revision for edit")?;
-        let next = &blocks[..edit.block_start];
+        let next = &edit.blocks[..edit.block_start];
         self.shared_store_blocks(id, next)?;
         self.shared_patch(
             id,
@@ -201,8 +197,6 @@ impl Store {
         self.save_context_usage(id, &Default::default())?;
         sql(tx.commit())?;
         self.shared
-            .as_ref()
-            .unwrap()
             .snapshots
             .borrow_mut()
             .insert(id, HistoryRevision::of(next));
@@ -215,7 +209,7 @@ mod tests {
     use super::*;
 
     fn fixture(blocks: Value) -> (Store, i64) {
-        let store = Store::open_monocode(Path::new(":memory:")).unwrap();
+        let store = Store::open(Path::new(":memory:")).unwrap();
         let session = store.create("codex", "/project").unwrap();
         store.provider_id(session.id, "thread").unwrap();
         store
@@ -235,7 +229,7 @@ mod tests {
             {"id":"steer","role":"user","text":"Edited follow-up","providerTurnId":"turn","attachments":[{"id":"image","path":"/tmp/image.png","future":true}]},
             {"id":"replaced","role":"assistant","text":"Old answer"}
         ]);
-        let (mut store, id) = fixture(blocks.clone());
+        let (store, id) = fixture(blocks.clone());
         let rows = store.load(id).unwrap().rows;
         let edit = store.prepare_edit_last_turn(id, &rows, None).unwrap();
         assert_eq!(edit.start, 2);
@@ -258,7 +252,7 @@ mod tests {
     }
     #[test]
     fn hidden_metadata_changes_during_provider_rewind_preserve_every_source_block() {
-        let (mut store, id) = fixture(json!([
+        let (store, id) = fixture(json!([
             {"id":"user","role":"user","text":"Prompt","providerTurnId":"turn"},
             {"id":"answer","role":"assistant","text":"Answer","future":"first"}
         ]));
@@ -293,7 +287,7 @@ mod tests {
     }
     #[test]
     fn a_queue_added_after_preparation_is_never_removed_by_confirmed_rewind() {
-        let (mut store, id) =
+        let (store, id) =
             fixture(json!([{"role":"user","id":"u","text":"Prompt","providerTurnId":"turn"}]));
         let rows = store.load(id).unwrap().rows;
         let edit = store.prepare_edit_last_turn(id, &rows, None).unwrap();
