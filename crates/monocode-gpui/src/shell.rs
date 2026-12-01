@@ -728,6 +728,9 @@ pub(crate) struct Shell {
     skip_session_click: bool,
     /// Live terminals of each project's dock, in the dock's tab order.
     terminals: HashMap<String, Vec<Entity<Terminal>>>,
+    /// The project, app view and terminals the docks last showed, see
+    /// `with_dock`.
+    terminals_shown: Option<(String, bool, Vec<gpui::EntityId>)>,
     /// Live shells of `workspace.terminal_panes`, spawned when first shown.
     terminal_pane_views: HashMap<i64, Entity<Terminal>>,
     /// A project's dock sliding open (toward 1) or shut (toward 0).
@@ -1071,6 +1074,7 @@ impl Shell {
             sidebar_auto_hidden: false,
             sidebar_fitted_room: None,
             terminals: HashMap::new(),
+            terminals_shown: None,
             terminal_pane_views: HashMap::new(),
             dock_slide: None,
             dock_resize: None,
@@ -3062,11 +3066,25 @@ impl Shell {
         let project = self.workspace.project.clone();
         // Other projects' docks stop polling for their foreground commands.
         // A hidden dock keeps polling for the footer's running-terminal chip.
-        for (path, live) in &self.terminals {
-            let shown = *path == project && !self.app_view_open();
-            for terminal in live {
-                terminal.update(cx, |t, _| t.visible = shown);
+        // Touching a terminal in render redraws the window on its output, so
+        // they are only touched when what they show changes.
+        let shown = (
+            project.clone(),
+            self.app_view_open(),
+            self.terminals
+                .values()
+                .flatten()
+                .map(|terminal| terminal.entity_id())
+                .collect::<Vec<_>>(),
+        );
+        if self.terminals_shown.as_ref() != Some(&shown) {
+            for (path, live) in &self.terminals {
+                let shown = *path == project && !self.app_view_open();
+                for terminal in live {
+                    terminal.update(cx, |t, _| t.visible = shown);
+                }
             }
+            self.terminals_shown = Some(shown);
         }
         // The right panel's Terminal tab hosts the shells instead.
         if self.terminal_in_panel(cx) {
@@ -13208,6 +13226,42 @@ mod tests {
             })
             .unwrap();
     }
+    #[gpui::test]
+    fn another_projects_terminal_output_does_not_redraw_the_window(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        let terminal = window
+            .update(cx, |shell, _, cx| {
+                let terminal = cx.new(|cx| crate::terminal::Terminal::new("/tmp".into(), cx));
+                shell
+                    .terminals
+                    .entry("/work/another-project".into())
+                    .or_default()
+                    .push(terminal.clone());
+                cx.notify();
+                terminal
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(!shell.terminals["/work/another-project"][0].read(cx).visible);
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let passes = window
+            .read_with(cx, |shell, _| shell.render_passes)
+            .unwrap();
+        terminal.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(
+            window
+                .read_with(cx, |shell, _| shell.render_passes)
+                .unwrap(),
+            passes
+        );
+    }
+
     #[gpui::test]
     fn typing_and_streaming_do_not_rebuild_sidebar_or_tabs(cx: &mut TestAppContext) {
         let (window, _, b) = window(cx);
