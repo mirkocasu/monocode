@@ -19,7 +19,8 @@ impl AccessMode {
         Self::Auto,
         Self::FullAccess,
     ];
-    /// The modes the composer offers. Read-only is for Monos and the Operator.
+    /// The modes a quick launch, an automation or the phone can pick; only
+    /// the conversation's own access menu also offers Read-only.
     pub const CHOOSABLE: [Self; 4] = [
         Self::Supervised,
         Self::AutoAcceptEdits,
@@ -173,15 +174,25 @@ pub mod control {
     pub fn is_service_tier(key: &str) -> bool {
         SERVICE_TIER_KEYS.contains(&key)
     }
-    /// The effort stored under any of the effort keys; every such key is removed
-    /// so one level never survives under another name. The first of
-    /// [`EFFORT_KEYS`] that was present wins.
-    pub fn take_effort(settings: &mut HashMap<String, String>) -> Option<String> {
-        let effort = EFFORT_KEYS
+    /// The effort kept under any of the effort keys, the first of
+    /// [`EFFORT_KEYS`] that is present.
+    pub fn stored_effort(controls: &HashMap<String, String>) -> Option<&str> {
+        EFFORT_KEYS
             .iter()
-            .find_map(|key| settings.get(*key).cloned());
-        settings.retain(|key, _| !is_effort(key));
-        effort
+            .find_map(|key| controls.get(*key).map(String::as_str))
+    }
+    /// Moves `controls` to `effort`. A control the provider's catalog keeps
+    /// its effort under takes the new level, since some providers read it only
+    /// there (OpenCode's variant); every other spelling is dropped so no stale
+    /// level survives under another name.
+    pub fn replace_effort(kind: Kind, controls: &mut HashMap<String, String>, effort: &str) {
+        let own = kind.facts().catalog_effort_keys;
+        controls.retain(|key, _| !is_effort(key) || own.contains(&key.as_str()));
+        for (key, value) in controls.iter_mut() {
+            if is_effort(key) {
+                effort.clone_into(value);
+            }
+        }
     }
     /// How an effort level reads in menus. A level the app has no name for
     /// shows as the provider spelled it.
@@ -652,17 +663,31 @@ mod tests {
     }
 
     #[test]
-    fn take_effort_clears_every_spelling_of_the_level() {
-        let mut settings: HashMap<String, String> = [
-            ("variant", "max"),
+    fn a_replaced_effort_stays_where_the_provider_reads_it_and_nowhere_stale() {
+        let stored = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect()
+        };
+        let mut opencode = stored(&[("variant", "low"), ("reasoning", "low"), ("agent", "build")]);
+        assert_eq!(control::stored_effort(&opencode), Some("low"));
+        control::replace_effort(Kind::OpenCode, &mut opencode, "max");
+        assert_eq!(opencode, stored(&[("variant", "max"), ("agent", "build")]));
+
+        let mut claude = stored(&[
+            ("variant", "low"),
             ("reasoning_effort", "low"),
             ("fast", "true"),
-        ]
-        .map(|(key, value)| (key.to_owned(), value.to_owned()))
-        .into();
-        assert_eq!(control::take_effort(&mut settings).as_deref(), Some("low"));
-        assert_eq!(settings.len(), 1);
-        assert_eq!(control::take_effort(&mut settings), None);
+        ]);
+        control::replace_effort(Kind::Claude, &mut claude, "high");
+        assert_eq!(claude, stored(&[("fast", "true")]));
+        assert_eq!(control::stored_effort(&claude), None);
+
+        let mut pi = stored(&[("thinking", "low")]);
+        control::replace_effort(Kind::Pi, &mut pi, "high");
+        assert_eq!(pi, stored(&[("thinking", "low")]));
+
         assert!(control::is_effort_control("thinking") && !control::is_effort("thinking"));
         assert!(control::is_service_tier("service_tier"));
     }

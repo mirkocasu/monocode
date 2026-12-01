@@ -110,11 +110,26 @@ pub(super) fn new_session_settings(
     settings
 }
 
-/// Starts the session at `effort`, replacing the defaults' effort under
-/// whichever key they kept it.
-pub(super) fn start_effort(settings: &mut monocode_core::agent::Settings, effort: Option<String>) {
+/// The effort picked among a caller's controls under any key. The common
+/// `effort` key is taken out, since the session holds it; a provider's own
+/// control stays with the other controls.
+pub(super) fn chosen_effort(
+    controls: &mut std::collections::HashMap<String, String>,
+) -> Option<String> {
+    let effort = monocode_core::agent::control::stored_effort(controls).map(str::to_owned);
+    controls.remove("effort");
+    effort
+}
+
+/// Starts the session at `effort`, replacing the level the defaults kept
+/// under any effort key.
+pub(super) fn start_effort(
+    kind: Kind,
+    settings: &mut monocode_core::agent::Settings,
+    effort: Option<String>,
+) {
     if let Some(effort) = effort {
-        monocode_core::agent::control::take_effort(&mut settings.model_settings);
+        monocode_core::agent::control::replace_effort(kind, &mut settings.model_settings, &effort);
         settings.effort = Some(effort);
     }
 }
@@ -164,7 +179,7 @@ impl NewSessionDefaults {
             model,
         );
         settings.access = access;
-        start_effort(&mut settings, effort);
+        start_effort(kind, &mut settings, effort);
         settings.account = account;
         settings.worktree_cwd = worktree_cwd;
         if settings.model.is_some()
@@ -310,20 +325,45 @@ mod tests {
         let defaults = Settings {
             effort: Some("low".into()),
             model_settings: [
+                ("reasoning".to_owned(), "low".to_owned()),
                 ("variant".to_owned(), "low".to_owned()),
                 ("context".to_owned(), "1m".to_owned()),
             ]
             .into(),
             ..Default::default()
         };
-        let mut started = defaults.clone();
-        start_effort(&mut started, Some("high".into()));
-        assert_eq!(started.effort.as_deref(), Some("high"));
-        assert_eq!(started.model_settings.len(), 1);
-        assert_eq!(started.model_settings["context"], "1m");
+        let mut claude = defaults.clone();
+        start_effort(Kind::Claude, &mut claude, Some("high".into()));
+        assert_eq!(claude.effort.as_deref(), Some("high"));
+        assert_eq!(claude.model_settings.len(), 1);
+        assert_eq!(claude.model_settings["context"], "1m");
+        // OpenCode reads its level only from the variant control.
+        let mut opencode = defaults.clone();
+        start_effort(Kind::OpenCode, &mut opencode, Some("high".into()));
+        assert_eq!(opencode.effort.as_deref(), Some("high"));
+        assert_eq!(opencode.model_settings.len(), 2);
+        assert_eq!(opencode.model_settings["variant"], "high");
         let mut untouched = defaults;
-        start_effort(&mut untouched, None);
+        start_effort(Kind::OpenCode, &mut untouched, None);
         assert_eq!(untouched.model_settings["variant"], "low");
+        assert_eq!(untouched.model_settings["reasoning"], "low");
+    }
+
+    #[test]
+    fn a_phone_picked_effort_starts_the_session_and_keeps_the_providers_control() {
+        let mut chosen: std::collections::HashMap<String, String> =
+            [("variant", "max"), ("agent", "plan")]
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .into();
+        assert_eq!(chosen_effort(&mut chosen).as_deref(), Some("max"));
+        assert_eq!(chosen.len(), 2);
+        let mut codex: std::collections::HashMap<String, String> =
+            [("effort", "low"), ("reasoningEffort", "low")]
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .into();
+        assert_eq!(chosen_effort(&mut codex).as_deref(), Some("low"));
+        assert_eq!(codex.keys().collect::<Vec<_>>(), ["reasoningEffort"]);
+        assert_eq!(chosen_effort(&mut codex).as_deref(), Some("low"));
     }
 
     #[gpui::test]

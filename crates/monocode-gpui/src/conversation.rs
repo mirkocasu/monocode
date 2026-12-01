@@ -1950,11 +1950,7 @@ impl Conversation {
         self.settings
             .effort
             .as_deref()
-            .or_else(|| {
-                control::EFFORT_KEYS
-                    .into_iter()
-                    .find_map(|key| self.settings.model_settings.get(key).map(String::as_str))
-            })
+            .or_else(|| control::stored_effort(&self.settings.model_settings))
             .or_else(|| self.model_info().and_then(|m| m.default_effort.as_deref()))
             .or_else(|| {
                 self.model_info()
