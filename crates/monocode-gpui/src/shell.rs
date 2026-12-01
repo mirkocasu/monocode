@@ -631,7 +631,7 @@ pub(crate) struct Shell {
     automation_state: automation_runs::State,
     settings: Option<Entity<crate::settings::SettingsView>>,
     settings_events: Option<Subscription>,
-    settings_overlay_watch: Option<Subscription>,
+    settings_nav: Option<Entity<settings::SettingsNav>>,
     app_search: Option<search::Open>,
     saved_search: Option<(String, monocode_core::search::Scope)>,
     order: Vec<i64>,
@@ -760,6 +760,8 @@ pub(crate) struct Shell {
     generation: Arc<AtomicU64>,
     latest_state: Arc<Mutex<String>>,
     pub(crate) render_passes: usize,
+    #[cfg(test)]
+    scoped_tab_walks: std::cell::Cell<usize>,
 }
 impl Shell {
     #[cfg(test)]
@@ -998,7 +1000,7 @@ impl Shell {
             automation_state: Default::default(),
             settings: None,
             settings_events: None,
-            settings_overlay_watch: None,
+            settings_nav: None,
             app_search: None,
             saved_search: None,
             order: Vec::new(),
@@ -1101,6 +1103,8 @@ impl Shell {
             generation: Arc::new(AtomicU64::new(0)),
             latest_state,
             render_passes: 0,
+            #[cfg(test)]
+            scoped_tab_walks: std::cell::Cell::new(0),
         };
         if !cfg!(test) {
             this.scan_external_editors(cx);
@@ -6432,21 +6436,8 @@ impl Shell {
         }
     }
     fn sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(settings) = self.settings.clone() {
-            let section = settings.read(cx).section;
-            let search = settings.update(cx, |v, cx| v.search_field(true, cx));
-            let select = cx.weak_entity();
-            let back = select.clone();
-            return crate::settings::nav(
-                section,
-                search,
-                move |section, _, cx| {
-                    let _ = select.update(cx, |this, cx| this.select_settings(section, cx));
-                },
-                move |window, cx| {
-                    let _ = back.update(cx, |this, cx| this.close_settings(window, cx));
-                },
-            );
+        if let Some(nav) = &self.settings_nav {
+            return nav.clone().into_any_element();
         }
         if self.workspace.classic_layout {
             return self.classic_sidebar(cx);
@@ -7245,14 +7236,22 @@ impl Shell {
         let Some(tab) = self.workspace.tab_of(id) else {
             return false;
         };
-        let layout = self.workspace.layout(tab);
         // Beside the pins, the strip's last tab counts as the only one.
         let tabs = if self.tab_pinned(&TitleTab::Session(tab)) {
             self.visible_tabs(cx)
         } else {
             self.strip_tabs(cx)
         };
-        tabs.len() > 1
+        self.tab_closes_beside(id, tabs.len(), cx)
+    }
+    /// [`Self::tab_can_close`] for a tab drawn with `tabs` tabs in its part
+    /// of the strip, the pins or the rest.
+    fn tab_closes_beside(&self, id: i64, tabs: usize, cx: &App) -> bool {
+        let Some(tab) = self.workspace.tab_of(id) else {
+            return false;
+        };
+        let layout = self.workspace.layout(tab);
+        tabs > 1
             || layout.is_split()
             || layout.leaf_ids().iter().any(|id| {
                 self.session_summaries.contains_key(id) && {
@@ -7425,6 +7424,7 @@ impl Shell {
         let strip_width = self.tabs_width(window, cx);
         let tabs = self.strip_tabs(cx);
         let count = tabs.len();
+        let visible = self.visible_tabs(cx).len();
         let insert = self.pane_drag.as_ref().and_then(|d| d.insert);
         let reduced = cx.reduce_motion();
         let pane_motion = !reduced && !self.tab_drag.as_ref().is_some_and(|d| d.reorder.active);
@@ -7627,7 +7627,12 @@ impl Shell {
                     });
                 // A collapsed tab drops its close button, so a click anywhere
                 // on it selects it; selected, it is wide enough to show it again.
-                let close = self.tab_can_close(id, cx)
+                let beside = if self.tab_pinned(&TitleTab::Session(id)) {
+                    visible
+                } else {
+                    count
+                };
+                let close = self.tab_closes_beside(id, beside, cx)
                     && (active || tab_width(&TitleTab::Session(id)) >= TAB_CLOSE_MIN_WIDTH);
                 let dragging = self
                     .tab_drag
@@ -13226,6 +13231,47 @@ mod tests {
             })
             .unwrap();
     }
+    #[gpui::test]
+    fn the_tab_strip_lists_its_tabs_a_fixed_number_of_times(cx: &mut TestAppContext) {
+        let (window, _, _) = same_project_window(cx);
+        let tabs = window
+            .read_with(cx, |shell, _| shell.tabs_frame.clone())
+            .unwrap();
+        let mut walks = Vec::new();
+        for extra in [0, 4] {
+            window
+                .update(cx, |shell, _, cx| {
+                    for _ in 0..extra {
+                        let summary = locked(&shell.store)
+                            .unwrap()
+                            .create("codex", &shell.workspace.project)
+                            .unwrap();
+                        let id = summary.id;
+                        shell.add(summary, cx);
+                        shell.workspace.open(id);
+                    }
+                    shell.invalidate_chrome(cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let renders = tabs.read_with(cx, |view, _| view.renders);
+            window
+                .update(cx, |shell, _, cx| {
+                    shell.scoped_tab_walks.set(0);
+                    shell.tabs_frame.update(cx, |_, cx| cx.notify());
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(tabs.read_with(cx, |view, _| view.renders), renders + 1);
+            walks.push(
+                window
+                    .read_with(cx, |shell, _| shell.scoped_tab_walks.get())
+                    .unwrap(),
+            );
+        }
+        assert_eq!(walks[0], walks[1], "more tabs, no more walks of the order");
+    }
+
     #[gpui::test]
     fn another_projects_terminal_output_does_not_redraw_the_window(cx: &mut TestAppContext) {
         let (window, _, _) = window(cx);

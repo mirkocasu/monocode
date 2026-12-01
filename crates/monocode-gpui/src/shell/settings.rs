@@ -3,6 +3,52 @@
 use super::*;
 use crate::settings::{ArchivedSession, Section, SettingsContext, SettingsEvent, SettingsView};
 use std::path::Path;
+
+/// The settings nav in the sidebar's place. Settings changes draw it again
+/// on their own; the sidebar around it keeps what it drew.
+pub(super) struct SettingsNav {
+    shell: gpui::WeakEntity<Shell>,
+    settings: Entity<SettingsView>,
+    _changes: Subscription,
+    #[cfg(test)]
+    shown: Option<Section>,
+}
+impl SettingsNav {
+    fn new(
+        shell: gpui::WeakEntity<Shell>,
+        settings: Entity<SettingsView>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            shell,
+            _changes: cx.observe(&settings, |_, _, cx| cx.notify()),
+            settings,
+            #[cfg(test)]
+            shown: None,
+        }
+    }
+}
+impl Render for SettingsNav {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let section = self.settings.read(cx).section;
+        #[cfg(test)]
+        {
+            self.shown = Some(section);
+        }
+        let search = self.settings.update(cx, |v, cx| v.search_field(true, cx));
+        let (select, back) = (self.shell.clone(), self.shell.clone());
+        crate::settings::nav(
+            section,
+            search,
+            move |section, _, cx| {
+                let _ = select.update(cx, |this, cx| this.select_settings(section, cx));
+            },
+            move |window, cx| {
+                let _ = back.update(cx, |this, cx| this.close_settings(window, cx));
+            },
+        )
+    }
+}
 impl Shell {
     fn settings_context(&self, cx: &App) -> SettingsContext {
         let mut archived: Vec<_> = self
@@ -251,26 +297,8 @@ impl Shell {
                 SettingsEvent::MobileRevoke(id) => this.mobile_revoke(id, cx),
             },
         ));
-        // This dialog is painted at the window root, like React's portal.
-        // Redraw it for countdown/copy/close changes even when only the
-        // Settings entity was notified, without rebuilding the shell for
-        // ordinary settings edits.
-        let mut overlay_was_open = false;
-        // The search lives in the cached rail, so redraw it as the query moves.
-        let mut search_was = view.read(cx).search_state();
-        self.settings_overlay_watch = Some(cx.observe(&view, move |this, view, cx| {
-            let open = view.read(cx).mobile_overlay_open();
-            if open || overlay_was_open {
-                cx.notify();
-            }
-            overlay_was_open = open;
-            let search = view.read(cx).search_state();
-            if search != search_was {
-                search_was = search;
-                this.invalidate_chrome(cx);
-                cx.notify();
-            }
-        }));
+        let shell = cx.weak_entity();
+        self.settings_nav = Some(cx.new(|cx| SettingsNav::new(shell, view.clone(), cx)));
         self.settings = Some(view.clone());
         // Settings has its own complete rail, even when the project rail was hidden.
         self.settings_nav_visible = true;
@@ -298,7 +326,7 @@ impl Shell {
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings = None;
         self.settings_events = None;
-        self.settings_overlay_watch = None;
+        self.settings_nav = None;
         // A code nobody can see should not stay usable.
         if self.mobile.invite.is_some() {
             self.mobile_cancel_invite(cx);
@@ -795,6 +823,36 @@ mod tests {
         window
             .update(visual, |shell, _, _| assert!(shell.settings.is_none()))
             .unwrap();
+    }
+    #[gpui::test]
+    fn the_settings_nav_follows_a_page_change_settings_made_itself(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        window
+            .update(cx, |shell, w, cx| {
+                shell.open_settings(Section::General, w, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let (settings, nav) = window
+            .read_with(cx, |shell, _| {
+                (
+                    shell.settings.clone().unwrap(),
+                    shell.settings_nav.clone().unwrap(),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            nav.read_with(cx, |nav, _| nav.shown),
+            Some(Section::General)
+        );
+        settings.update(cx, |settings, cx| {
+            settings.select_section(Section::Appearance, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            nav.read_with(cx, |nav, _| nav.shown),
+            Some(Section::Appearance)
+        );
     }
     #[gpui::test]
     fn settings_nav_search_steps_through_results_with_arrows(cx: &mut TestAppContext) {
