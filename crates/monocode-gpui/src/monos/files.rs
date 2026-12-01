@@ -313,6 +313,12 @@ impl Monos {
         if self.active.as_deref() == Some(id) {
             self.active = None;
         }
+        let store = self.store.clone();
+        let mono = id.to_owned();
+        let work = cx
+            .background_executor()
+            .spawn(async move { locked(&store)?.forget_mono_bodies(&mono) });
+        self.surface(work, cx);
         self.save(cx);
     }
 }

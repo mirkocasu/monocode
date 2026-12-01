@@ -971,6 +971,7 @@ impl Monos {
                         .child(relative(doc.created_at, now)),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_document(&id, cx);
                     this.route = Some(Route::Document(id.clone()));
                     cx.notify();
                 }))

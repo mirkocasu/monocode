@@ -1490,10 +1490,9 @@ impl Monos {
                     .documents
                     .get(&id)
                     .or_else(|| {
-                        mono.documents.iter().find(|d| {
-                            d.id == id
-                                && (d.kind == "visual" || !mono.desktop_document_ids.contains(&id))
-                        })
+                        mono.documents
+                            .iter()
+                            .find(|d| d.id == id && d.kind == "visual")
                     })
                     .cloned()
                 else {

@@ -8,6 +8,8 @@ pub const STARTED_BY: &str = "started-by:";
 pub const ORCHESTRATION: &str = "orchestration:";
 pub const EDIT_RECOVERY: &str = "edit-recovery:";
 pub const MONO_CONTEXT: &str = "mono-context:";
+/// A body a Mono wrote; one row per Mono and document, kept out of the roster.
+pub const MONO_DOCUMENT: &str = "mono-document:";
 pub const APP_RECEIPT: &str = "mono-app-receipt:";
 pub const OPERATOR_RECEIPT: &str = "operator-app-receipt:";
 pub const APP_LAUNCH: &str = "operator-app-launch:";
@@ -52,6 +54,9 @@ pub fn edit_recovery(session: i64) -> String {
 }
 pub fn mono_context(session: i64) -> String {
     format!("{MONO_CONTEXT}{session}")
+}
+pub fn mono_document(mono: &str, id: &str) -> String {
+    format!("{MONO_DOCUMENT}{mono}:{id}")
 }
 /// The saved result of a Mono's app request, found again by its request id.
 pub fn app_receipt(session: i64, request: &str) -> String {

@@ -324,3 +324,75 @@ fn a_launch_origin_keeps_a_53_bit_session_id_and_reads_the_packed_form() {
     done.completed = true;
     assert!(!done.awaits(shared_schema_session));
 }
+
+fn written(id: &str, body: &str) -> Document {
+    Document {
+        id: id.into(),
+        kind: "document".into(),
+        title: "Plan".into(),
+        summary: String::new(),
+        body: body.into(),
+        created_at: 1,
+        updated_at: 2,
+    }
+}
+
+#[test]
+fn document_bodies_are_not_part_of_the_saved_roster() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Store::open(&temp.path().join("native.sqlite")).unwrap();
+    let mut roster = Roster::default();
+    let id = roster.create(vec!["/app".into()]).id.clone();
+    let body = "x".repeat(200_000);
+    let mono = roster.get_mut(&id).unwrap();
+    mono.documents.push(written("plan", &body));
+    roster.save(&db).unwrap();
+    assert!(db.setting("mono-roster").unwrap().unwrap().len() < 10_000);
+    let loaded = Roster::load(&db).unwrap();
+    let document = &loaded.get(&id).unwrap().documents[0];
+    assert_eq!((document.title.as_str(), document.updated_at), ("Plan", 2));
+    assert!(document.body.is_empty());
+}
+
+#[test]
+fn bodies_saved_in_the_roster_by_an_earlier_build_move_to_their_own_rows() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Store::open(&temp.path().join("native.sqlite")).unwrap();
+    let mut roster = Roster::default();
+    let id = roster.create(vec!["/app".into()]).id.clone();
+    let mono = roster.get_mut(&id).unwrap();
+    mono.documents.push(written("plan", "Step one"));
+    let mut legacy = serde_json::to_value(&roster).unwrap();
+    legacy["monos"][0]["documents"][0]["body"] = "Step one".into();
+    db.save_setting("mono-roster", &legacy.to_string()).unwrap();
+    let loaded = Roster::load(&db).unwrap();
+    assert!(loaded.get(&id).unwrap().documents[0].body.is_empty());
+    assert_eq!(
+        db.mono_body(&id, "plan").unwrap().as_deref(),
+        Some("Step one")
+    );
+    loaded.save(&db).unwrap();
+    assert_eq!(
+        db.mono_body(&id, "plan").unwrap().as_deref(),
+        Some("Step one")
+    );
+}
+
+#[test]
+fn refreshing_unchanged_work_reports_no_change_and_keeps_native_documents() {
+    let mut mono = Mono::default();
+    mono.documents.push(written("native", "kept"));
+    let work = || (vec![written("from-chat", "")], Vec::new());
+    let (documents, launches) = work();
+    assert!(mono.apply_work(documents, launches).unwrap());
+    let (documents, launches) = work();
+    assert!(!mono.apply_work(documents, launches).unwrap());
+    assert_eq!(
+        mono.documents
+            .iter()
+            .map(|d| d.id.as_str())
+            .collect::<Vec<_>>(),
+        ["native", "from-chat"]
+    );
+    assert_eq!(mono.documents[0].body, "kept");
+}

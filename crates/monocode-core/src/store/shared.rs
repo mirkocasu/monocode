@@ -596,6 +596,10 @@ impl Store {
         self.writer()?;
         settings::put(&self.shared.sidecar, key, value)
     }
+    pub(super) fn forget_settings(&self, exact: &str, prefix: &str) -> Result<(), String> {
+        self.writer()?;
+        settings::remove(&self.shared.sidecar, exact, prefix)
+    }
     /// Replaces a key's value from its current stored one, atomically, so two
     /// processes sharing the sidecar never overwrite each other's change.
     pub(super) fn update_setting(

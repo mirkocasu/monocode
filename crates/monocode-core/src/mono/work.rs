@@ -261,8 +261,6 @@ impl super::Mono {
         documents: Vec<super::Document>,
         mut launches: Vec<super::Launch>,
     ) -> Result<bool, String> {
-        let before = serde_json::to_string(&(self.documents.clone(), self.launches.clone()))
-            .map_err(|e| e.to_string())?;
         for launch in &mut launches {
             if let Some(previous) = self
                 .launches
@@ -275,21 +273,46 @@ impl super::Mono {
                 launch.dismissed = previous.dismissed;
             }
         }
-        self.documents.retain(|d| {
+        let kept_document = |d: &&super::Document| {
             !self.desktop_document_ids.contains(&d.id)
                 && !documents.iter().any(|new| new.id == d.id)
-        });
-        self.launches.retain(|l| {
+        };
+        let kept_launch = |l: &&super::Launch| {
             !self.desktop_launch_ids.contains(&l.session_id)
                 && !launches.iter().any(|new| new.session_id == l.session_id)
-        });
-        self.desktop_document_ids = documents.iter().map(|d| d.id.clone()).collect();
-        self.desktop_launch_ids = launches.iter().map(|l| l.session_id).collect();
-        self.documents.extend(documents);
-        self.launches.extend(launches);
-        Ok(before
-            != serde_json::to_string(&(self.documents.clone(), self.launches.clone()))
-                .map_err(|e| e.to_string())?)
+        };
+        let changed = !self
+            .documents
+            .iter()
+            .filter(kept_document)
+            .chain(&documents)
+            .eq(&self.documents)
+            || !self
+                .launches
+                .iter()
+                .filter(kept_launch)
+                .chain(&launches)
+                .eq(&self.launches);
+        let old_documents = std::mem::replace(
+            &mut self.desktop_document_ids,
+            documents.iter().map(|d| d.id.clone()).collect(),
+        );
+        let old_launches = std::mem::replace(
+            &mut self.desktop_launch_ids,
+            launches.iter().map(|l| l.session_id).collect(),
+        );
+        if changed {
+            self.documents.retain(|d| {
+                !old_documents.contains(&d.id) && !documents.iter().any(|new| new.id == d.id)
+            });
+            self.launches.retain(|l| {
+                !old_launches.contains(&l.session_id)
+                    && !launches.iter().any(|new| new.session_id == l.session_id)
+            });
+            self.documents.extend(documents);
+            self.launches.extend(launches);
+        }
+        Ok(changed)
     }
 }
 

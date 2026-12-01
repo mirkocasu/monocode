@@ -3,6 +3,19 @@ use crate::transcript::Row;
 use rusqlite::OptionalExtension;
 
 impl Store {
+    pub fn save_mono_body(&self, mono: &str, id: &str, body: &str) -> Result<(), String> {
+        self.save_setting(&super::keys::mono_document(mono, id), body)
+    }
+    pub fn mono_body(&self, mono: &str, id: &str) -> Result<Option<String>, String> {
+        self.setting(&super::keys::mono_document(mono, id))
+    }
+    /// Removes every body a Mono wrote, when the Mono itself is deleted.
+    pub fn forget_mono_bodies(&self, mono: &str) -> Result<(), String> {
+        self.forget_settings(
+            &format!("{}{mono}", super::keys::MONO_DOCUMENT),
+            &format!("{}{mono}:", super::keys::MONO_DOCUMENT),
+        )
+    }
     /// Look up an existing Mono conversation independently of the sidebar.
     /// Hidden sessions are valid conversations and must never be replaced.
     pub fn mono_session(&self, id: i64) -> Result<Option<Session>, String> {

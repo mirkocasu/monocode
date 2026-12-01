@@ -17,6 +17,7 @@ enum Effect {
         Option<(i64, crate::pane_layout::Edge)>,
     ),
     Groups(String, Groups),
+    Document(Document),
 }
 fn text(v: &Value, key: &str, max: usize) -> Result<String, String> {
     v.get(key)
@@ -99,6 +100,18 @@ impl Monos {
                         Effect::None => (),
                         Effect::Card(value) => {
                             this.hold_card(call.session, &mono_id, value);
+                            this.save(cx);
+                        }
+                        Effect::Document(document) => {
+                            let id = document.id.clone();
+                            if let Some(m) = this.roster.get_mut(&mono_id) {
+                                match m.documents.iter_mut().find(|d| d.id == id) {
+                                    Some(old) => *old = document.clone(),
+                                    None => m.documents.push(document.clone()),
+                                }
+                            }
+                            this.forget_document(&id);
+                            this.hold_card(call.session, &mono_id, json!({"id":monocode_core::util::ids::new_id(),"type":"document","documentId":id,"title":document.title,"summary":document.summary}));
                             this.save(cx);
                         }
                         Effect::Groups(project, groups) => {
@@ -558,12 +571,40 @@ impl Monos {
                     }))
                     .collect::<Vec<_>>()
             )),
-            Action::ArtifactsRead => input
-                .get("id")
-                .and_then(Value::as_str)
-                .and_then(|id| mono.documents.iter().find(|d| d.id == id))
-                .map(|d| json!(d))
-                .ok_or("Document not found".into()),
+            Action::ArtifactsRead => {
+                let Some(id) = input.get("id").and_then(Value::as_str).map(str::to_owned) else {
+                    self.finish_call(call, Err("Document not found".into()), cx);
+                    return;
+                };
+                let Some(document) = mono.documents.iter().find(|d| d.id == id).cloned() else {
+                    self.finish_call(call, Err("Document not found".into()), cx);
+                    return;
+                };
+                let native = mono.native_document(&id).is_some();
+                if document.kind == "visual" {
+                    Ok(json!(document))
+                } else {
+                    let mono_id = mono.id.clone();
+                    self.call_work(
+                        call,
+                        target,
+                        move |store| {
+                            let db = locked(&store)?;
+                            let document = if native {
+                                Document {
+                                    body: db.mono_body(&mono_id, &id)?.unwrap_or_default(),
+                                    ..document
+                                }
+                            } else {
+                                db.mono_document(&id)?.ok_or("Document not found")?
+                            };
+                            Ok((json!(document), Effect::None))
+                        },
+                        cx,
+                    );
+                    return;
+                }
+            }
             Action::ChatCard => {
                 let mut card = match mono::cards::parse(&input) {
                     Ok(c) => c,
@@ -665,17 +706,28 @@ impl Monos {
                                     .unwrap_or(now),
                                 updated_at: now,
                             };
-                            if let Some(m) = self.roster.get_mut(&mono.id) {
-                                if let Some(old) = m.documents.iter_mut().find(|d| d.id == id) {
-                                    *old = document.clone();
-                                } else {
-                                    m.documents.push(document.clone());
-                                }
-                            }
-                            self.forget_document(&id);
-                            self.hold_card(call.session,&mono.id,json!({"id":monocode_core::util::ids::new_id(),"type":"document","documentId":id,"title":document.title,"summary":document.summary}));
-                            self.save(cx);
-                            Ok(json!(document))
+                            let mono_id = mono.id.clone();
+                            self.call_work(
+                                call,
+                                target,
+                                move |store| {
+                                    locked(&store)?.save_mono_body(
+                                        &mono_id,
+                                        &document.id,
+                                        &document.body,
+                                    )?;
+                                    let reply = json!(document);
+                                    Ok((
+                                        reply,
+                                        Effect::Document(Document {
+                                            body: String::new(),
+                                            ..document
+                                        }),
+                                    ))
+                                },
+                                cx,
+                            );
+                            return;
                         }
                     }
                 }

@@ -52,6 +52,7 @@ pub struct Mono {
     pub sidebar_folders: BTreeMap<String, String>,
     pub background: Option<Background>,
     pub launches: Vec<Launch>,
+    #[serde(serialize_with = "without_bodies")]
     pub documents: Vec<Document>,
     /// References last projected from desktop blocks, to reconcile deletions.
     #[serde(default)]
@@ -180,6 +181,12 @@ impl Mono {
         })
         .map(|f| f.id.clone())
     }
+    /// A document this Mono wrote itself: its body is a store row.
+    pub fn native_document(&self, id: &str) -> Option<&Document> {
+        self.documents.iter().find(|d| {
+            d.id == id && d.kind != "visual" && !self.desktop_document_ids.iter().any(|s| s == id)
+        })
+    }
     pub fn works_on(&self, project: &str) -> bool {
         self.projects
             .iter()
@@ -254,7 +261,7 @@ impl From<OriginWire> for Origin {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Launch {
     pub session_id: i64,
@@ -276,18 +283,44 @@ impl Launch {
         self.origin.session == session && !self.completed && !self.dismissed
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// A note or visual a Mono wrote. The roster saves it without its body: a
+/// native document's body is its own store row, a desktop one stays in the
+/// notes table and a visual is rebuilt from the chat.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Document {
     pub id: String,
     pub kind: String,
     pub title: String,
     pub summary: String,
+    #[serde(default)]
     pub body: String,
     pub created_at: u64,
     pub updated_at: u64,
 }
 pub type Work = (Vec<Document>, Vec<Launch>);
+fn without_bodies<S: serde::Serializer>(documents: &[Document], out: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::{SerializeSeq, SerializeStruct};
+    struct Meta<'a>(&'a Document);
+    impl Serialize for Meta<'_> {
+        fn serialize<S: serde::Serializer>(&self, out: S) -> Result<S::Ok, S::Error> {
+            let d = self.0;
+            let mut s = out.serialize_struct("Document", 6)?;
+            s.serialize_field("id", &d.id)?;
+            s.serialize_field("kind", &d.kind)?;
+            s.serialize_field("title", &d.title)?;
+            s.serialize_field("summary", &d.summary)?;
+            s.serialize_field("createdAt", &d.created_at)?;
+            s.serialize_field("updatedAt", &d.updated_at)?;
+            s.end()
+        }
+    }
+    let mut seq = out.serialize_seq(Some(documents.len()))?;
+    for document in documents {
+        seq.serialize_element(&Meta(document))?;
+    }
+    seq.end()
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
@@ -331,7 +364,30 @@ impl Roster {
         for mono in &mut roster.monos {
             mono.normalize();
         }
+        roster.move_bodies(store);
         Ok(roster)
+    }
+    /// Bodies an earlier build saved inside the roster get their own rows. A
+    /// body whose row can't be written stays in memory.
+    fn move_bodies(&mut self, store: &Store) {
+        for mono in &mut self.monos {
+            for ix in 0..mono.documents.len() {
+                let document = &mono.documents[ix];
+                if document.body.is_empty() || mono.native_document(&document.id).is_none() {
+                    continue;
+                }
+                let stored = match store.mono_body(&mono.id, &document.id) {
+                    Ok(Some(_)) => true,
+                    Ok(None) => store
+                        .save_mono_body(&mono.id, &document.id, &document.body)
+                        .is_ok(),
+                    Err(_) => false,
+                };
+                if stored {
+                    mono.documents[ix].body.clear();
+                }
+            }
+        }
     }
     pub fn save(&self, store: &Store) -> Result<(), String> {
         store.save_setting(

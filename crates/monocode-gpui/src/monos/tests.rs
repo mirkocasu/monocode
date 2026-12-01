@@ -172,10 +172,19 @@ fn detail_pages_slide_over_the_overview_and_back_without_recreating_content(
                             kind: kind.into(),
                             title: "Slide document".into(),
                             summary: String::new(),
-                            body: "# Document\n\nKeep this reader alive.".into(),
+                            body: String::new(),
                             created_at: 1,
                             updated_at: 1,
                         });
+                    locked(&s.store)
+                        .unwrap()
+                        .save_mono_body(
+                            &s.id,
+                            "slide-document",
+                            "# Document\n\nKeep this reader alive.",
+                        )
+                        .unwrap();
+                    m.open_document("slide-document", cx);
                     cx.notify();
                 });
             })
@@ -2754,4 +2763,37 @@ fn read_only_calls_leave_no_receipt_and_documents_list_without_bodies(cx: &mut T
     }
     let key = monocode_core::store::keys::app_receipt(s.session, "write");
     assert!(store.setting(&key).unwrap().is_some());
+}
+
+#[gpui::test]
+fn a_written_document_body_lives_in_its_own_row_not_in_the_roster(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let body = "Steps ".repeat(5000);
+    call(
+        &s,
+        "write",
+        "artifacts.write",
+        json!({"id":"plan","title":"Plan","body":body}),
+        cx,
+    )
+    .try_recv()
+    .unwrap()
+    .unwrap();
+    s.manager.read_with(cx, |m, _| {
+        let held = &m.roster.get(&s.id).unwrap().documents;
+        assert!(held.iter().all(|d| d.body.is_empty()));
+    });
+    let store = locked(&s.store).unwrap();
+    assert_eq!(
+        store.mono_body(&s.id, "plan").unwrap().as_deref(),
+        Some(body.as_str())
+    );
+    let roster = store.setting("mono-roster").unwrap().unwrap();
+    assert!(roster.contains("\"Plan\"") && !roster.contains("Steps Steps"));
+    drop(store);
+    let read = call(&s, "read", "artifacts.read", json!({"id":"plan"}), cx)
+        .try_recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(read["body"], body);
 }
