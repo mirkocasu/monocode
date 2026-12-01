@@ -314,7 +314,7 @@ impl Protocol {
                 let interrupted = matches!(status, "interrupted" | "cancelled" | "canceled")
                     || v["method"] == "turn/aborted";
                 for item in p["turn"]["items"].as_array().into_iter().flatten() {
-                    if interrupted && item["type"] == "contextCompaction" {
+                    if interrupted && item["type"] == crate::tool::COMPACTION {
                         // An aborted turn can include its unfinished
                         // compaction item in the final snapshot.
                         continue;
@@ -389,7 +389,7 @@ impl Protocol {
 
     pub(super) fn codex_tool(&mut self, item: &Value, completed: bool, events: &mut Vec<Event>) {
         let name = item["type"].as_str().unwrap_or("");
-        if name == "contextCompaction" {
+        if name == crate::tool::COMPACTION {
             self.compaction(
                 item["id"].as_str(),
                 if completed {

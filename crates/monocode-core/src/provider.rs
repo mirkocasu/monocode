@@ -757,7 +757,11 @@ fn run_operation(
             crate::visual_bridge::configure_codex(&mut command, &request.turn.environment);
             crate::mono::bridge::configure_codex(
                 &mut command,
-                request.turn.mono.as_ref(),
+                request
+                    .turn
+                    .mono
+                    .as_ref()
+                    .map(|mono| mono.executable.as_path()),
                 &request.turn.environment,
             );
             codex::use_mono_home(&mut command, &request)?;
@@ -802,7 +806,12 @@ fn run_operation(
                 allowed.push("Read,Glob,Grep,Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git show *),Bash(pwd),Bash(ls *),Bash(rg *)");
             }
             let app_server = (!turn.text_only)
-                .then(|| crate::mono::bridge::mcp_server(turn.mono.as_ref(), &turn.environment))
+                .then(|| {
+                    crate::mono::bridge::mcp_server(
+                        turn.mono.as_ref().map(|mono| mono.executable.as_path()),
+                        &turn.environment,
+                    )
+                })
                 .flatten();
             let mut servers = serde_json::Map::new();
             if let Some(server) = app_server {
@@ -814,7 +823,7 @@ fn run_operation(
                 system.push(crate::mono::instructions(&mono.mono, &mono.executable));
             }
             if let Some(server) = visual_server {
-                servers.insert("monocode_visual".into(), server);
+                servers.insert(crate::visual_bridge::SERVER_NAME.into(), server);
                 allowed.push(crate::visual_bridge::CLAUDE_ALLOWED_TOOLS);
                 if let Some(instructions) =
                     crate::visual_bridge::instructions(&turn.environment, true)

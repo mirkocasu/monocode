@@ -19,13 +19,17 @@ impl Cache {
 impl Monos {
     pub(super) fn open_document(&mut self, id: &str, cx: &mut Context<Self>) {
         // Visual documents carry their whole body from the chat projection.
-        if self.current().is_some_and(|mono| {
-            mono.documents.iter().any(|d| {
-                d.id == id
-                    && (d.kind == "visual"
-                        || !mono.desktop_document_ids.iter().any(|source| source == id))
-            })
-        }) {
+        let (mono, written, visual) = self.current().map_or_else(Default::default, |mono| {
+            (
+                mono.id.clone(),
+                mono.native_document(id).cloned(),
+                mono.documents
+                    .iter()
+                    .any(|d| d.id == id && d.kind == "visual"),
+            )
+        });
+        // A native body changes only through artifacts.write, which drops its copy.
+        if visual || (written.is_some() && self.work.documents.contains_key(id)) {
             return;
         }
         if !self.work.loading_documents.insert(id.into()) {
@@ -34,9 +38,16 @@ impl Monos {
         let store = self.store.clone();
         let id = id.to_owned();
         let target = id.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { locked(&store)?.mono_document(&target) });
+        let task = cx.background_executor().spawn(async move {
+            let db = locked(&store)?;
+            match written {
+                Some(mut document) => {
+                    document.body = db.mono_body(&mono, &target)?.unwrap_or_default();
+                    Ok(Some(document))
+                }
+                None => db.mono_document(&target),
+            }
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {

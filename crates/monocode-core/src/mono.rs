@@ -21,7 +21,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -46,8 +46,13 @@ pub struct Mono {
     pub projects: Vec<String>,
     pub show_started_sessions_in_sidebar: bool,
     pub use_sidebar_folders: bool,
+    /// The sidebar folder this Mono made for each project, by path key. Found
+    /// by id: a folder the user named like the Mono is not its own.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub sidebar_folders: BTreeMap<String, String>,
     pub background: Option<Background>,
     pub launches: Vec<Launch>,
+    #[serde(serialize_with = "without_bodies")]
     pub documents: Vec<Document>,
     /// References last projected from desktop blocks, to reconcile deletions.
     #[serde(default)]
@@ -121,6 +126,7 @@ impl Default for Mono {
             projects: Vec::new(),
             show_started_sessions_in_sidebar: false,
             use_sidebar_folders: false,
+            sidebar_folders: BTreeMap::new(),
             background: None,
             launches: Vec::new(),
             documents: Vec::new(),
@@ -150,6 +156,36 @@ impl Mono {
                 .unwrap_or_default()
         };
         format!("Mono{name}")
+    }
+    /// Where this Mono's sessions in `project` are grouped. Folders from
+    /// before the ids were kept are adopted by name only once they hold a
+    /// session this Mono started.
+    pub fn sidebar_folder(
+        &self,
+        groups: &crate::session_groups::Groups,
+        project: &str,
+    ) -> Option<String> {
+        let own = self
+            .sidebar_folders
+            .get(&crate::util::paths::path_key(project))
+            .and_then(|id| groups.folder(id));
+        own.or_else(|| {
+            let name = self.label();
+            groups.folders.iter().find(|f| {
+                f.name == name
+                    && self
+                        .launches
+                        .iter()
+                        .any(|l| f.session_ids.contains(&l.session_id))
+            })
+        })
+        .map(|f| f.id.clone())
+    }
+    /// A document this Mono wrote itself: its body is a store row.
+    pub fn native_document(&self, id: &str) -> Option<&Document> {
+        self.documents.iter().find(|d| {
+            d.id == id && d.kind != "visual" && !self.desktop_document_ids.iter().any(|s| s == id)
+        })
     }
     pub fn works_on(&self, project: &str) -> bool {
         self.projects
@@ -196,33 +232,142 @@ impl Mono {
             .retain(|p| !p.trim().is_empty() && seen.insert(crate::util::paths::path_key(p)));
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// The turn of a Mono's chat or habit run that started a launch: the session
+/// that ran it and the Mono's turn counter then. Launches of one origin are
+/// reported back together once all of them stop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Origin {
+    pub session: i64,
+    pub turn: u64,
+}
+impl Origin {
+    /// Launches saved before an origin had parts hold both in one number: the
+    /// session in the high 32 bits, the turn in the low ones.
+    fn unpack(packed: u64) -> Self {
+        Self {
+            session: (packed >> 32) as i64,
+            turn: packed & 0xffff_ffff,
+        }
+    }
+    fn pack(self) -> u64 {
+        ((self.session as u64) << 32) | (self.turn & 0xffff_ffff)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "LaunchWire", into = "LaunchWire")]
 pub struct Launch {
     pub session_id: i64,
     pub cwd: String,
     pub title: String,
     pub harness: String,
     pub model: Option<String>,
-    pub origin_turn: u64,
+    pub origin: Origin,
     pub notify_on_complete: bool,
-    #[serde(default)]
     pub completed: bool,
-    #[serde(default)]
     pub dismissed: bool,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Builds from before origins had parts share the database and refuse a
+/// roster whose launches lack `originTurn`, so it is still written beside
+/// `origin`, which wins when both are read.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LaunchWire {
+    session_id: i64,
+    cwd: String,
+    title: String,
+    harness: String,
+    model: Option<String>,
+    #[serde(default)]
+    origin: Option<Origin>,
+    #[serde(default)]
+    origin_turn: Option<u64>,
+    notify_on_complete: bool,
+    #[serde(default)]
+    completed: bool,
+    #[serde(default)]
+    dismissed: bool,
+}
+impl From<LaunchWire> for Launch {
+    fn from(wire: LaunchWire) -> Self {
+        Self {
+            session_id: wire.session_id,
+            cwd: wire.cwd,
+            title: wire.title,
+            harness: wire.harness,
+            model: wire.model,
+            origin: wire
+                .origin
+                .or(wire.origin_turn.map(Origin::unpack))
+                .unwrap_or_default(),
+            notify_on_complete: wire.notify_on_complete,
+            completed: wire.completed,
+            dismissed: wire.dismissed,
+        }
+    }
+}
+impl From<Launch> for LaunchWire {
+    fn from(launch: Launch) -> Self {
+        Self {
+            session_id: launch.session_id,
+            cwd: launch.cwd,
+            title: launch.title,
+            harness: launch.harness,
+            model: launch.model,
+            origin: Some(launch.origin),
+            origin_turn: Some(launch.origin.pack()),
+            notify_on_complete: launch.notify_on_complete,
+            completed: launch.completed,
+            dismissed: launch.dismissed,
+        }
+    }
+}
+impl Launch {
+    /// Started by `session`'s turn and not yet reported back or dismissed.
+    pub fn awaits(&self, session: i64) -> bool {
+        self.origin.session == session && !self.completed && !self.dismissed
+    }
+}
+/// A note or visual a Mono wrote. The roster saves it without its body: a
+/// native document's body is its own store row, a desktop one stays in the
+/// notes table and a visual is rebuilt from the chat.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Document {
     pub id: String,
     pub kind: String,
     pub title: String,
     pub summary: String,
+    #[serde(default)]
     pub body: String,
     pub created_at: u64,
     pub updated_at: u64,
 }
 pub type Work = (Vec<Document>, Vec<Launch>);
+fn without_bodies<S: serde::Serializer>(documents: &[Document], out: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::{SerializeSeq, SerializeStruct};
+    struct Meta<'a>(&'a Document);
+    impl Serialize for Meta<'_> {
+        fn serialize<S: serde::Serializer>(&self, out: S) -> Result<S::Ok, S::Error> {
+            let d = self.0;
+            let mut s = out.serialize_struct("Document", 7)?;
+            s.serialize_field("id", &d.id)?;
+            s.serialize_field("kind", &d.kind)?;
+            s.serialize_field("title", &d.title)?;
+            s.serialize_field("summary", &d.summary)?;
+            // Earlier builds sharing the database require the field.
+            s.serialize_field("body", "")?;
+            s.serialize_field("createdAt", &d.created_at)?;
+            s.serialize_field("updatedAt", &d.updated_at)?;
+            s.end()
+        }
+    }
+    let mut seq = out.serialize_seq(Some(documents.len()))?;
+    for document in documents {
+        seq.serialize_element(&Meta(document))?;
+    }
+    seq.end()
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
@@ -256,6 +401,8 @@ impl Roster {
             })
             .transpose()?
             .unwrap_or_default();
+        // Before the desktop merge, which copies Monos without their bodies.
+        roster.move_bodies(store);
         roster.reconcile_desktop(store, store.desktop_preferences())?;
         let mut ids = HashSet::new();
         roster.monos.retain(|m| {
@@ -267,6 +414,25 @@ impl Roster {
             mono.normalize();
         }
         Ok(roster)
+    }
+    /// Bodies an earlier build saved inside the roster get their own rows.
+    /// This build never writes one there, so a body found there is the latest
+    /// and replaces its row. A body whose row can't be written stays in memory.
+    fn move_bodies(&mut self, store: &Store) {
+        for mono in &mut self.monos {
+            for ix in 0..mono.documents.len() {
+                let document = &mono.documents[ix];
+                if document.body.is_empty() || mono.native_document(&document.id).is_none() {
+                    continue;
+                }
+                if store
+                    .save_mono_body(&mono.id, &document.id, &document.body)
+                    .is_ok()
+                {
+                    mono.documents[ix].body.clear();
+                }
+            }
+        }
     }
     pub fn save(&self, store: &Store) -> Result<(), String> {
         store.save_setting(

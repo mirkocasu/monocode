@@ -1448,6 +1448,7 @@ fn every_session_key(id: i64) -> Vec<String> {
         keys::side_questions(id),
         keys::visual_discovery(id, "pi", "account"),
         keys::contributions_scanned(id),
+        keys::work_stamp(id),
     ]
 }
 

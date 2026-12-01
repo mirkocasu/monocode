@@ -179,6 +179,34 @@ pub(crate) fn candidates_query(source: &str) -> String {
     )
 }
 
+/// Whether [`candidates_query`] would keep `block`. It may say yes where the
+/// query says no, never the reverse: a Mono's work is stamped from these.
+pub(crate) fn is_candidate(block: &Value) -> bool {
+    if block["artifactCards"].is_array() || block["monoSpawnedSessions"].is_array() {
+        return true;
+    }
+    match block["role"].as_str() {
+        Some("visual") => true,
+        Some("tool") => {
+            matches!(
+                block["tool"]["status"].as_str(),
+                Some("completed" | "success")
+            ) && [
+                &block["tool"]["preview"]["title"],
+                &block["tool"]["title"],
+                &block["text"],
+            ]
+            .iter()
+            .filter_map(|v| v.as_str())
+            .any(|title| {
+                let title = title.to_ascii_lowercase();
+                title.contains("monocode") && title.contains("sessions.")
+            })
+        }
+        _ => false,
+    }
+}
+
 /// One receipt list per source block. Listings supply details for accepted sends
 /// but never create launch cards by themselves (monoSpawnedSessions.ts).
 pub(crate) fn block_launches(blocks: &[Value]) -> Vec<Vec<Value>> {
@@ -261,35 +289,58 @@ impl super::Mono {
         documents: Vec<super::Document>,
         mut launches: Vec<super::Launch>,
     ) -> Result<bool, String> {
-        let before = serde_json::to_string(&(self.documents.clone(), self.launches.clone()))
-            .map_err(|e| e.to_string())?;
         for launch in &mut launches {
             if let Some(previous) = self
                 .launches
                 .iter()
                 .find(|old| old.session_id == launch.session_id)
             {
-                launch.origin_turn = previous.origin_turn;
+                launch.origin = previous.origin;
                 launch.notify_on_complete = previous.notify_on_complete;
                 launch.completed = previous.completed;
                 launch.dismissed = previous.dismissed;
             }
         }
-        self.documents.retain(|d| {
+        let kept_document = |d: &&super::Document| {
             !self.desktop_document_ids.contains(&d.id)
                 && !documents.iter().any(|new| new.id == d.id)
-        });
-        self.launches.retain(|l| {
+        };
+        let kept_launch = |l: &&super::Launch| {
             !self.desktop_launch_ids.contains(&l.session_id)
                 && !launches.iter().any(|new| new.session_id == l.session_id)
-        });
-        self.desktop_document_ids = documents.iter().map(|d| d.id.clone()).collect();
-        self.desktop_launch_ids = launches.iter().map(|l| l.session_id).collect();
-        self.documents.extend(documents);
-        self.launches.extend(launches);
-        Ok(before
-            != serde_json::to_string(&(self.documents.clone(), self.launches.clone()))
-                .map_err(|e| e.to_string())?)
+        };
+        let changed = !self
+            .documents
+            .iter()
+            .filter(kept_document)
+            .chain(&documents)
+            .eq(&self.documents)
+            || !self
+                .launches
+                .iter()
+                .filter(kept_launch)
+                .chain(&launches)
+                .eq(&self.launches);
+        let old_documents = std::mem::replace(
+            &mut self.desktop_document_ids,
+            documents.iter().map(|d| d.id.clone()).collect(),
+        );
+        let old_launches = std::mem::replace(
+            &mut self.desktop_launch_ids,
+            launches.iter().map(|l| l.session_id).collect(),
+        );
+        if changed {
+            self.documents.retain(|d| {
+                !old_documents.contains(&d.id) && !documents.iter().any(|new| new.id == d.id)
+            });
+            self.launches.retain(|l| {
+                !old_launches.contains(&l.session_id)
+                    && !launches.iter().any(|new| new.session_id == l.session_id)
+            });
+            self.documents.extend(documents);
+            self.launches.extend(launches);
+        }
+        Ok(changed)
     }
 }
 
@@ -400,6 +451,12 @@ mod tests {
             .map(|v| serde_json::from_str(&v.unwrap()).unwrap())
             .collect();
         assert_eq!(kept.len(), accepted.len());
+        for block in &accepted {
+            assert!(is_candidate(block), "{block}");
+        }
+        for block in &rejected {
+            assert!(!is_candidate(block), "{block}");
+        }
         let launches = block_launches(&kept);
         assert_eq!(launches[0][0]["sessionId"], "app-child");
         assert_eq!(action(&kept[1]).as_deref(), Some("sessions.send"));

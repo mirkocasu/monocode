@@ -1,6 +1,7 @@
 use super::*;
 use crate::ui::{icon, provider_icon};
 use gpui::{Div, ElementId, Stateful};
+use monocode_core::mono::cards::LaunchState;
 use monocode_core::transcript::Role as RowRole;
 use serde_json::{Value, json};
 pub(crate) struct CardAction(pub Value);
@@ -141,6 +142,17 @@ fn artifact(value: &Value, cx: &mut Context<crate::transcript::TranscriptView>) 
         )
         .into_any_element()
 }
+fn state_label(state: LaunchState) -> &'static str {
+    match state {
+        LaunchState::Working => "Working",
+        LaunchState::Input => "Needs input",
+        LaunchState::Draft => "Draft",
+        LaunchState::Failed => "Failed",
+        LaunchState::Stopped => "Stopped",
+        LaunchState::Done => "Done",
+        LaunchState::Unavailable => "Unavailable",
+    }
+}
 /// LaunchedSessionCard: its status, title and the provider and project it
 /// runs in. Without a known state it shows the plain chat mark.
 pub(crate) fn launch(
@@ -149,14 +161,20 @@ pub(crate) fn launch(
     cx: &mut Context<crate::transcript::TranscriptView>,
 ) -> AnyElement {
     let title = view.map_or("Agent session".to_string(), |v| v.title.clone());
-    let (label, glyph, color) = match view.map(|v| v.state) {
-        Some("working") => ("Working", "loader-03", content(0.55)),
-        Some("input") => ("Needs input", "clock", rgb(crate::ui::WARNING).into()),
-        Some("draft") => ("Draft", "circle-dashed-hi", content(0.45)),
-        Some("failed") => ("Failed", "alert-circle", rgb(crate::ui::DANGER).into()),
-        Some("stopped") => ("Stopped", "circle-x", content(0.45)),
-        Some("unavailable") => ("Unavailable", "chatting", content(0.45)),
-        Some(_) => ("Done", "check-circle", {
+    let (label, glyph, color) = match view.map(|v| LaunchState::parse(v.state)) {
+        Some(state @ LaunchState::Working) => (state_label(state), "loader-03", content(0.55)),
+        Some(state @ LaunchState::Input) => {
+            (state_label(state), "clock", rgb(crate::ui::WARNING).into())
+        }
+        Some(state @ LaunchState::Draft) => (state_label(state), "circle-dashed-hi", content(0.45)),
+        Some(state @ LaunchState::Failed) => (
+            state_label(state),
+            "alert-circle",
+            rgb(crate::ui::DANGER).into(),
+        ),
+        Some(state @ LaunchState::Stopped) => (state_label(state), "circle-x", content(0.45)),
+        Some(state @ LaunchState::Unavailable) => (state_label(state), "chatting", content(0.45)),
+        Some(state @ LaunchState::Done) => (state_label(state), "check-circle", {
             let mut c: gpui::Hsla = rgb(crate::ui::SUCCESS).into();
             c.a = 0.9;
             c
@@ -239,14 +257,7 @@ pub(crate) fn render(
                 .as_str()
                 .map(|state| crate::transcript::LaunchView {
                     title: value["title"].as_str().unwrap_or("Agent session").into(),
-                    state: match state {
-                        "working" => "working",
-                        "input" => "input",
-                        "draft" => "draft",
-                        "failed" => "failed",
-                        "stopped" => "stopped",
-                        _ => "done",
-                    },
+                    state: LaunchState::parse(state).as_str(),
                     harness: value["harness"].as_str().unwrap_or_default().into(),
                     cwd: value["cwd"].as_str().unwrap_or_default().into(),
                 });
@@ -304,10 +315,12 @@ pub(crate) fn render(
         )
         .when(kind == "session", |d| {
             d.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(content(0.5))
-                    .child(value["state"].as_str().unwrap_or("Saved").to_string()),
+                div().text_size(px(12.)).text_color(content(0.5)).child(
+                    state_label(LaunchState::parse(
+                        value["state"].as_str().unwrap_or_default(),
+                    ))
+                    .to_string(),
+                ),
             )
         })
         .when(kind == "pr", |d| {
@@ -347,18 +360,18 @@ pub(crate) fn render(
         .into_any_element()
 }
 /// launchedSessionState: where a session the Mono started stands.
-fn launched_state(session: &Conversation, cx: &App) -> &'static str {
+fn launched_state(session: &Conversation, cx: &App) -> LaunchState {
     if session.needs_approval() {
-        "input"
+        LaunchState::Input
     } else if session.busy {
-        "working"
+        LaunchState::Working
     } else if !session.summary.has_messages {
-        "draft"
+        LaunchState::Draft
     } else {
         match session.external_outcome(cx) {
-            (false, status) if status.starts_with("Stopped") => "stopped",
-            (false, _) => "failed",
-            _ => "done",
+            (false, status) if status.starts_with("Stopped") => LaunchState::Stopped,
+            (false, _) => LaunchState::Failed,
+            _ => LaunchState::Done,
         }
     }
 }
@@ -379,7 +392,7 @@ pub(crate) fn launch_views(
                     let session = session.read(cx);
                     crate::transcript::LaunchView {
                         title: session.summary.title.clone(),
-                        state: launched_state(session, cx),
+                        state: launched_state(session, cx).as_str(),
                         harness: session.summary.provider.clone(),
                         cwd: session.summary.cwd.clone(),
                     }
@@ -392,17 +405,11 @@ pub(crate) fn launch_views(
                         title: summary
                             .map(|s| s.title.clone())
                             .unwrap_or_else(|| launch.title.clone()),
-                        state: summary.map_or("unavailable", |s| {
-                            if s.needs_input {
-                                "input"
-                            } else if s.busy {
-                                "working"
-                            } else if !s.has_messages {
-                                "draft"
-                            } else {
-                                "done"
-                            }
-                        }),
+                        state: summary
+                            .map_or(LaunchState::Unavailable, |s| {
+                                LaunchState::of_summary(s.needs_input, s.busy, s.has_messages)
+                            })
+                            .as_str(),
                         harness: launch.harness.clone(),
                         cwd: summary
                             .map(|s| s.cwd.clone())
@@ -456,7 +463,7 @@ impl Monos {
                 }) {
                     let session = session.read(cx);
                     value["title"] = json!(session.summary.title);
-                    value["state"] = json!(launched_state(session, cx));
+                    value["state"] = json!(launched_state(session, cx).as_str());
                     value["harness"] = json!(session.summary.provider);
                     value["cwd"] = json!(session.summary.cwd);
                 }

@@ -356,9 +356,7 @@ impl Monos {
                     .monos
                     .iter()
                     .flat_map(|m| m.launches.iter())
-                    .filter(|l| {
-                        (l.origin_turn >> 32) as i64 == session && !l.completed && !l.dismissed
-                    })
+                    .filter(|l| l.awaits(session))
                 {
                     if let Some(view) = owner
                         .read(cx)
@@ -1515,7 +1513,7 @@ impl Monos {
                 .monos
                 .iter_mut()
                 .flat_map(|m| m.launches.iter_mut())
-                .filter(|l| (l.origin_turn >> 32) as i64 == id && !l.completed && !l.dismissed)
+                .filter(|l| l.awaits(id))
                 .map(|l| {
                     l.dismissed = true;
                     l.session_id
@@ -1754,12 +1752,7 @@ impl Monos {
             .monos
             .iter()
             .flat_map(|m| m.launches.iter())
-            .any(|l| {
-                (l.origin_turn >> 32) as i64 == session
-                    && l.notify_on_complete
-                    && !l.completed
-                    && !l.dismissed
-            })
+            .any(|l| l.notify_on_complete && l.awaits(session))
         {
             self.changed(cx);
             return;

@@ -27,7 +27,7 @@ impl Protocol {
         let tool = self
             .tools
             .entry(id.clone())
-            .or_insert_with(|| ToolCall::new(&id, "contextCompaction"));
+            .or_insert_with(|| ToolCall::new(&id, crate::tool::COMPACTION));
         tool.state = state;
         tool.output = match tool.state {
             ToolState::Running => {

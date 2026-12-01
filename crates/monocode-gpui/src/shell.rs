@@ -520,8 +520,7 @@ pub(crate) struct Shell {
     image_lightbox: Option<(Entity<crate::image_lightbox::ImageLightbox>, Subscription)>,
     app_bridge: Option<monocode_core::mono::bridge::Server>,
     mobile: mobile_host::Mobile,
-    app_results: HashMap<(i64, String), (String, Result<serde_json::Value, String>)>,
-    app_pending: HashSet<(i64, String)>,
+    app_ledger: monocode_core::app_access::ledger::Ledger,
     orchestrations: HashMap<i64, orchestration::Run>,
     /// Each lead's last orchestration, whose agents hang under it in the sidebar.
     orchestration_summaries: HashMap<i64, monocode_core::orchestration::Summary>,
@@ -901,8 +900,10 @@ impl Shell {
             image_lightbox: None,
             app_bridge: None,
             mobile: mobile_host::Mobile::default(),
-            app_results: HashMap::new(),
-            app_pending: HashSet::new(),
+            app_ledger: monocode_core::app_access::ledger::Ledger::new(
+                256,
+                monocode_core::store::keys::operator_receipt,
+            ),
             orchestrations: HashMap::new(),
             orchestration_summaries: sidebar_metadata.orchestrations,
             started_by: sidebar_metadata.started_by,

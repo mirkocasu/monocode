@@ -3,35 +3,19 @@
 use crate::{
     agent::{control, AccessMode, Settings},
     catalog::{Model, ModelControl},
+    mono::api::Action,
     provider::Kind,
     store::Store,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
+pub mod ledger;
 #[cfg(test)]
 mod tests;
 
 pub fn validate_operator(action: &str, input: &Value) -> Result<(), String> {
-    if !matches!(
-        action,
-        "models.list"
-            | "sessions.list"
-            | "sessions.read"
-            | "sessions.start"
-            | "sessions.send"
-            | "sessions.draft"
-            | "sessions.stop"
-            | "sessions.archive"
-            | "sessions.delete"
-            | "folders.list"
-            | "folders.move"
-            | "notes.list"
-            | "notes.read"
-            | "notes.write"
-            | "worktrees.list"
-            | "worktrees.create"
-    ) {
+    if !Action::parse(action).is_some_and(|action| action.spec().operator) {
         return Err("Unknown Operator action. Run app help for project actions; memory, habits and artifacts require a Mono.".into());
     }
     crate::mono::api::validate(action, input)?;
@@ -39,6 +23,14 @@ pub fn validate_operator(action: &str, input: &Value) -> Result<(), String> {
         return Err("Completion notifications are only available in a Mono's chat".into());
     }
     Ok(())
+}
+
+/// What an Operator thread is told about the app CLI, ahead of its prompt.
+pub fn operator_instructions(cli: &str) -> String {
+    let actions = crate::mono::api::action_lines(|spec| spec.operator).join(", ");
+    format!(
+        "You have MonoCode app access for this project. Use the CLI: {cli} app ACTION --json JSON. Supported actions: {actions}. Scope is this thread's project. App credentials are in the environment; never print them. Respect the user’s request and selected access policy."
+    )
 }
 
 pub fn text(input: &Value, key: &str, max: usize) -> Result<String, String> {
@@ -59,13 +51,6 @@ pub fn prompt(input: &Value) -> Result<String, String> {
     }
     Ok(prompt)
 }
-pub fn fingerprint(action: &str, input: &Value) -> String {
-    crate::util::ids::content_hash(&format!("{action}:{input}"))
-}
-pub fn receipt_key(caller: i64, request: &str) -> String {
-    crate::store::keys::operator_receipt(caller, request)
-}
-
 /// Advertise precisely the IDs and values accepted by launch_settings.
 pub fn model_controls(kind: Kind, model: &Model) -> Vec<ModelControl> {
     let mut controls = model.controls.clone();
@@ -347,6 +332,100 @@ pub fn launch_checkout(
         );
     }
     Ok(())
+}
+
+/// A `sessions.start` request, after its caller checked who may start it.
+pub struct Start<'a> {
+    pub input: &'a Value,
+    pub prompt: &'a str,
+    pub project: &'a str,
+    pub kind: Kind,
+    /// The provider of the session that asks, whose settings `settings` are.
+    pub source_provider: &'a str,
+    pub settings: Settings,
+    pub caller: i64,
+    pub request: &'a str,
+    pub fingerprint: &'a str,
+    /// Remember `caller` as the session that started the new one.
+    pub link_caller: bool,
+}
+pub struct Started {
+    pub summary: crate::store::Session,
+    pub settings: Settings,
+    /// False when an earlier call with this request id already created it.
+    pub fresh: bool,
+}
+
+/// Runs on a worker. Validates everything before the session exists, and
+/// deletes it again if its checkout or configuration fails, so a rejected
+/// request leaves nothing behind.
+pub fn start_session(store: &std::sync::Mutex<Store>, request: Start) -> Result<Started, String> {
+    let Start {
+        input,
+        prompt,
+        project,
+        kind,
+        source_provider,
+        settings,
+        caller,
+        request: request_id,
+        fingerprint,
+        link_caller,
+    } = request;
+    let lock = || {
+        store
+            .lock()
+            .map_err(|_| "The store is unavailable".to_owned())
+    };
+    let wants_models = ["model", "modelSettings", "effort"]
+        .iter()
+        .any(|key| input.get(*key).is_some());
+    let models = if wants_models {
+        crate::catalog::models_for_blocking(kind, &settings.account)?
+    } else {
+        crate::catalog::cached_models_for(kind, &settings.account)
+            .map(|models| models.to_vec())
+            .unwrap_or_default()
+    };
+    let mut settings = launch_settings(input, source_provider, settings, kind, &models)?;
+    settings.revision = 0;
+    let title =
+        optional_text(input, "title", 160)?.unwrap_or_else(|| prompt.chars().take(160).collect());
+    let (mut summary, fresh) =
+        lock()?.create_app_session(caller, request_id, fingerprint, kind.id(), project)?;
+    if !fresh {
+        return Ok(Started {
+            summary,
+            settings,
+            fresh,
+        });
+    }
+    let configure = |summary: &mut crate::store::Session, settings: &mut Settings| {
+        // Worktree creation runs git, so the store is not held meanwhile.
+        launch_checkout(input, project, summary.id, settings)?;
+        let db = lock()?;
+        db.title(summary.id, &title)?;
+        summary.title = title.clone();
+        db.configure_agent(summary.id, kind.id(), settings)?;
+        if link_caller {
+            db.save_started_link(summary.id, caller)?;
+        }
+        db.prepare_app_prompt(summary.id, request_id, prompt)?;
+        summary.has_messages = true;
+        Ok::<_, String>(())
+    };
+    if let Err(error) = configure(&mut summary, &mut settings) {
+        let deleted = lock()?.delete(summary.id);
+        if let Ok(recordings) = deleted {
+            recordings.forget();
+        }
+        return Err(error);
+    }
+    Ok(Started {
+        summary,
+        settings,
+        fresh,
+    })
 }
 
 fn bounded(

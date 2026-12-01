@@ -3,6 +3,57 @@ use crate::transcript::Row;
 use rusqlite::OptionalExtension;
 
 impl Store {
+    /// Counts a write of `blocks` only when its work blocks differ from the
+    /// last one's. Called by every history write; a session that never had
+    /// work blocks keeps no stamp.
+    pub(super) fn stamp_work(&self, id: i64, blocks: &[serde_json::Value]) -> Result<(), String> {
+        let work: String = blocks
+            .iter()
+            .filter(|block| crate::mono::work::is_candidate(block))
+            .map(|block| block.to_string())
+            .collect();
+        let key = super::keys::work_stamp(id);
+        let previous = self.setting(&key)?;
+        if work.is_empty() && previous.is_none() {
+            return Ok(());
+        }
+        let fingerprint = crate::util::ids::content_hash(&work);
+        let (count, last) = previous
+            .as_deref()
+            .and_then(|text| text.split_once(':'))
+            .unwrap_or(("0", ""));
+        if last == fingerprint {
+            return Ok(());
+        }
+        let count = count.parse::<u64>().unwrap_or(0) + 1;
+        self.save_setting(&key, &format!("{count}:{fingerprint}"))
+    }
+    pub fn save_mono_body(&self, mono: &str, id: &str, body: &str) -> Result<(), String> {
+        self.save_setting(&super::keys::mono_document(mono, id), body)
+    }
+    pub fn mono_body(&self, mono: &str, id: &str) -> Result<Option<String>, String> {
+        self.setting(&super::keys::mono_document(mono, id))
+    }
+    /// A visual a Mono published in its chat `session`, with its body. The
+    /// roster keeps visuals without one until the Mono's work is next read.
+    pub fn mono_visual(
+        &self,
+        session: i64,
+        id: &str,
+    ) -> Result<Option<crate::mono::Document>, String> {
+        Ok(self.mono_work(session)?.and_then(|(documents, _)| {
+            documents
+                .into_iter()
+                .find(|d| d.id == id && d.kind == "visual")
+        }))
+    }
+    /// Removes every body a Mono wrote, when the Mono itself is deleted.
+    pub fn forget_mono_bodies(&self, mono: &str) -> Result<(), String> {
+        self.forget_settings(
+            &format!("{}{mono}", super::keys::MONO_DOCUMENT),
+            &format!("{}{mono}:", super::keys::MONO_DOCUMENT),
+        )
+    }
     /// Look up an existing Mono conversation independently of the sidebar.
     /// Hidden sessions are valid conversations and must never be replaced.
     pub fn mono_session(&self, id: i64) -> Result<Option<Session>, String> {
@@ -53,16 +104,25 @@ impl Store {
         Ok(rows.into_iter().skip(skip).collect())
     }
     /// Cheap freshness token; the blocks themselves are loaded only on change.
+    /// Streaming flushes bump `updated_at` constantly, so the first part is
+    /// the stamp of the writes that touched cards, launches or visuals.
     pub fn mono_work_revision(&self, id: i64) -> Result<Option<(u64, u64, u64)>, String> {
         let original = self.persisted_session_id(id)?;
-        let updated: i64 = self
+        let exists: bool = self
             .conn
             .query_row(
-                "SELECT updated_at FROM sessions WHERE id=?1",
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
                 [original],
                 |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
+        if !exists {
+            return Err("Session not found".into());
+        }
+        let updated = self
+            .setting(&super::keys::work_stamp(id))?
+            .and_then(|text| text.split(':').next()?.parse::<u64>().ok())
+            .unwrap_or(0) as i64;
         let notes = if self.has_table("notes")? {
             self.conn
                 .query_row(
@@ -218,7 +278,10 @@ impl Store {
                     title: value["title"].as_str().unwrap().into(),
                     harness: value["harness"].as_str().unwrap().into(),
                     model: value["model"].as_str().map(str::to_owned),
-                    origin_turn: index as u64,
+                    origin: crate::mono::Origin {
+                        session: 0,
+                        turn: index as u64,
+                    },
                     notify_on_complete: false,
                     completed: true,
                     dismissed: false,
@@ -291,6 +354,30 @@ mod tests {
         );
     }
     #[test]
+    fn streaming_text_does_not_change_the_work_revision_but_a_visual_does() {
+        use serde_json::json;
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mono = store.create("claude", "/mono").unwrap();
+        let stamp = |store: &Store| store.mono_work_revision(mono.id).unwrap().unwrap().0;
+        let visual = json!({"id":"v","title":"Chart","source":"x"}).to_string();
+        let mut blocks = vec![json!({"id":"a","role":"assistant","text":"Working"})];
+        store.store_blocks(mono.id, &blocks).unwrap();
+        assert!(
+            store
+                .setting(&crate::store::keys::work_stamp(mono.id))
+                .unwrap()
+                .is_none(),
+            "a session without work blocks keeps no stamp row"
+        );
+        let before = stamp(&store);
+        blocks[0]["text"] = json!("Working on it, and more");
+        store.store_blocks(mono.id, &blocks).unwrap();
+        assert_eq!(stamp(&store), before);
+        blocks.push(json!({"id":"b","role":"visual","text":visual,"sentAt":3}));
+        store.store_blocks(mono.id, &blocks).unwrap();
+        assert_ne!(stamp(&store), before);
+    }
+    #[test]
     fn published_visuals_become_mono_visual_documents() {
         use serde_json::json;
         let store = Store::open(Path::new(":memory:")).unwrap();
@@ -323,6 +410,9 @@ mod tests {
         let loaded: crate::visual::VisualDocument =
             serde_json::from_str(&documents[0].body).unwrap();
         assert_eq!(loaded.title, "Deploys per week");
+        let one = store.mono_visual(mono.id, "visual:deploys").unwrap();
+        assert_eq!(one.as_ref(), Some(&documents[0]));
+        assert!(store.mono_visual(mono.id, "deploys").unwrap().is_none());
     }
     #[test]
     fn desktop_work_uses_saved_block_references_and_note_bodies_without_mutation() {

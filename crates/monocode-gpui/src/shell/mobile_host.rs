@@ -1992,11 +1992,13 @@ impl Shell {
         let listed = self.monos.as_ref().and_then(|monos| {
             monos.read(cx).roster.monos.iter().find_map(|mono| {
                 let document = mono.documents.iter().find(|d| d.id == id);
-                (document.is_some() || mono.desktop_document_ids.contains(&id))
-                    .then(|| document.cloned())
+                (document.is_some() || mono.desktop_document_ids.contains(&id)).then(|| {
+                    let native = mono.native_document(&id).is_some();
+                    (mono.id.clone(), mono.session_id, native, document.cloned())
+                })
             })
         });
-        let Some(document) = listed else {
+        let Some((mono, session, native, document)) = listed else {
             return request.reply(Err("This document is no longer available".into()));
         };
         // A visual runs here and goes as its rendered tree, which the phone
@@ -2012,13 +2014,24 @@ impl Shell {
             }
             value
         };
-        if let Some(document) = document.filter(|d| !d.body.is_empty()) {
+        if let Some(document) = document.clone().filter(|d| !d.body.is_empty()) {
             return request.reply(Ok(reply(document)));
         }
         let store = self.store.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { locked(&store)?.mono_document(&id) });
+        let work = cx.background_executor().spawn(async move {
+            let db = locked(&store)?;
+            match document {
+                Some(mut written) if native => {
+                    written.body = db.mono_body(&mono, &id)?.unwrap_or_default();
+                    Ok(Some(written))
+                }
+                Some(visual) if visual.kind == "visual" => match session {
+                    Some(session) => db.mono_visual(session, &id),
+                    None => Ok(None),
+                },
+                _ => db.mono_document(&id),
+            }
+        });
         cx.spawn(async move |_, _| {
             request.reply(work.await.and_then(|document| {
                 document
