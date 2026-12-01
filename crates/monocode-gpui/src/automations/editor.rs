@@ -187,7 +187,7 @@ impl Automations {
                     }
                 }
             }
-            Choice::TriggerEvent(id) | Choice::Schedule(id) => {
+            Choice::TriggerEvent(id) => {
                 if let Some(trigger) = editor
                     .draft
                     .triggers
@@ -217,12 +217,7 @@ impl Automations {
                     .as_mut()
                     .and_then(|ts| ts.iter_mut().find(|t| t.id == id))
                 {
-                    trigger.time = value.clone();
-                }
-                if let Some(fields) = editor.fields.iter().find(|f| f.id == id) {
-                    fields
-                        .time
-                        .update(cx, |input, cx| input.set_text(value, cx));
+                    trigger.time = value;
                 }
             }
             Choice::Weekday(id) => {
@@ -236,7 +231,7 @@ impl Automations {
                 }
             }
         }
-        editor.dirty = true;
+        editor.edit();
         self.choice = None;
         self.rebuild_trigger_fields(cx);
         cx.notify();
@@ -328,7 +323,7 @@ impl Automations {
                     .child(prefix)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.choice = Some(ChoiceMenu {
-                            field: Choice::Schedule(schedule_id.clone()),
+                            field: Choice::TriggerEvent(schedule_id.clone()),
                             options: events("time"),
                             anchor: captured.clone(),
                         });
@@ -355,10 +350,6 @@ impl Automations {
                     )
                     .child("at");
             }
-            let mut preview_trigger = trigger.clone();
-            if let Some(fields) = fields {
-                preview_trigger.time = fields.time.read(cx).text().to_string();
-            }
             if trigger.schedule_kind == "hourly" {
                 sentence = sentence.child(
                     self.select_control(
@@ -372,7 +363,7 @@ impl Automations {
                     ),
                 );
             } else {
-                let time = preview_trigger.time.clone();
+                let time = trigger.time.clone();
                 let mut times = (0..24)
                     .flat_map(|hour| {
                         [0, 30].map(move |minute| {
@@ -399,7 +390,7 @@ impl Automations {
                         .ml(px(4.))
                         .text_color(content(0.35))
                         .child(next_run_preview(
-                            preview_trigger.next_at(monocode_core::time::now_ms() as i64),
+                            trigger.next_at(monocode_core::time::now_ms() as i64),
                         )),
                 );
         } else {
@@ -458,7 +449,7 @@ impl Automations {
                                 .triggers
                                 .get_or_insert_with(Vec::new)
                                 .retain(|t| t.id != id);
-                            editor.dirty = true;
+                            editor.edit();
                         }
                         this.rebuild_trigger_fields(cx);
                         cx.notify();
@@ -595,7 +586,7 @@ impl Automations {
                                 cx.listener(|this, _, _, cx| {
                                     if let Some(e) = &mut this.editor {
                                         e.draft.enabled = !e.draft.enabled;
-                                        e.dirty = true;
+                                        e.edit();
                                     }
                                     cx.notify();
                                 }),
