@@ -325,6 +325,19 @@ impl Inbox {
             cx.new(|cx| Input::field("API token", "Personal access token", content(0.4), cx));
         let diff_view = cx.new(DiffView::new);
         let subscriptions = vec![
+            // A write still waiting out its delay is made now: quitting would
+            // drop it with the read marks it carries.
+            cx.on_app_quit(|this, _| {
+                let pending = this
+                    .save_task
+                    .take()
+                    .map(|_| (this.state.clone(), this.store.clone()));
+                async move {
+                    if let Some((state, store)) = pending {
+                        let _ = locked(&store).and_then(|db| state.save(&db));
+                    }
+                }
+            }),
             cx.subscribe(&search, |_, _, _: &input::Changed, cx| cx.notify()),
             cx.subscribe(&comment, |this, _, _: &input::Changed, cx| {
                 let count = this.summary_scroll.item_count();
@@ -624,7 +637,7 @@ impl Inbox {
                 }
                 this.state
                     .seen
-                    .prune(&this.snapshot.items, monocode_core::time::now_ms() as i64);
+                    .prune(&this.snapshot, monocode_core::time::now_ms() as i64);
                 this.recount_unread();
                 if let Some(source) = fallback_source(&this.snapshot, this.state.source) {
                     this.state.source = source;
@@ -1427,6 +1440,43 @@ mod tests {
         let state: ViewState =
             serde_json::from_str(&saved().expect("written after the delay")).unwrap();
         assert_eq!(state.seen.items.len(), 3, "the run went out in one write");
+    }
+
+    #[gpui::test]
+    fn quitting_writes_the_view_state_that_was_waiting(cx: &mut TestAppContext) {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let store: crate::runtime::Database = Arc::new(Mutex::new(store));
+        let shared = store.clone();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| {
+                    Inbox::new_inner(
+                        store,
+                        cx.new(|_| InboxService::default()),
+                        vec![],
+                        PathBuf::from("/private/tmp/inbox-p48-quit"),
+                        false,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |inbox, _, cx| {
+                inbox.mark_seen(&item("github", 1, "2026-01-01T00:00:00Z"), cx);
+            })
+            .unwrap();
+        cx.update(|cx| cx.shutdown());
+        let saved = shared
+            .lock()
+            .unwrap()
+            .setting("native-inbox-state")
+            .unwrap()
+            .expect("written on quit");
+        let state: ViewState = serde_json::from_str(&saved).unwrap();
+        assert_eq!(state.seen.items.len(), 1);
     }
 
     #[gpui::test]

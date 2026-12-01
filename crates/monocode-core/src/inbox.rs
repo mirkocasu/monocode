@@ -464,12 +464,24 @@ impl Seen {
             self.seeded = true;
         }
     }
-    /// Whether anything was dropped.
-    pub fn prune(&mut self, listed: &[Item], now_ms: i64) -> bool {
+    /// Whether anything was dropped. Only the providers that answered `fetched`
+    /// lose marks: one that failed or is signed out listed nothing, and its
+    /// old items come back read once it answers again.
+    pub fn prune(&mut self, fetched: &Snapshot, now_ms: i64) -> bool {
         let before = self.items.len();
-        let listed: HashSet<String> = listed.iter().map(Item::key).collect();
-        self.items
-            .retain(|key, at| *at >= now_ms - SEEN_RETENTION_MS || listed.contains(key));
+        let listed: HashSet<String> = fetched.items.iter().map(Item::key).collect();
+        let answered = Provider::ALL
+            .into_iter()
+            .filter(|provider| fetched.answered(*provider))
+            .map(Provider::id)
+            .collect::<Vec<_>>();
+        self.items.retain(|key, at| {
+            *at >= now_ms - SEEN_RETENTION_MS
+                || listed.contains(key)
+                || !key
+                    .split_once(':')
+                    .is_some_and(|(provider, _)| answered.contains(&provider))
+        });
         self.items.len() != before
     }
 }
@@ -601,6 +613,16 @@ pub struct Snapshot {
     pub linear_teams: Vec<OptionRow>,
     pub jira_projects: Vec<OptionRow>,
 }
+impl Snapshot {
+    /// Whether `provider` was connected and answered without an error.
+    pub fn answered(&self, provider: Provider) -> bool {
+        !self.errors.contains_key(&provider)
+            && self
+                .connections
+                .get(&provider)
+                .is_some_and(|status| status.connected)
+    }
+}
 
 /// The Tauri InboxNotificationTracker: provider baselines and revisions are
 /// separate from the user's read state. Startup and query changes never
@@ -620,16 +642,9 @@ impl NotificationTracker {
             self.primed.clear();
         }
         self.scope = Some(scope);
-        let fetched = |provider: Provider| {
-            !snapshot.errors.contains_key(&provider)
-                && snapshot
-                    .connections
-                    .get(&provider)
-                    .is_some_and(|status| status.connected)
-        };
         let mut appeared = vec![];
         for item in &snapshot.items {
-            if !fetched(item.provider) {
+            if !snapshot.answered(item.provider) {
                 continue;
             }
             let at = item.updated_ms();
@@ -644,7 +659,7 @@ impl NotificationTracker {
             self.revisions.insert(key, previous.unwrap_or(0).max(at));
         }
         for provider in Provider::ALL {
-            if fetched(provider) {
+            if snapshot.answered(provider) {
                 self.primed.insert(provider);
             } else if !snapshot.errors.contains_key(&provider) {
                 self.primed.remove(&provider);
@@ -980,11 +995,36 @@ mod notification_tests {
             seen.mark(each);
         }
         seen.seeded = true;
-        assert!(seen.prune(std::slice::from_ref(&old_listed), now));
+        assert!(seen.prune(&snapshot(vec![old_listed.clone()]), now));
         assert!(!seen.items.contains_key(&old_gone.key()));
         assert!(seen.items.contains_key(&old_listed.key()), "still listed");
         assert!(seen.items.contains_key(&recent_gone.key()), "recent");
-        assert!(!seen.prune(&[old_listed], now), "nothing more to drop");
+        assert!(
+            !seen.prune(&snapshot(vec![old_listed]), now),
+            "nothing more to drop"
+        );
+    }
+
+    #[test]
+    fn a_provider_that_did_not_answer_keeps_its_read_marks() {
+        let now = timestamp_ms("2026-10-21T10:00:00Z");
+        let mut old = item(1, LINEAR);
+        old.updated_at = "2025-01-01T00:00:00Z".into();
+        let mut seen = Seen {
+            seeded: true,
+            ..Seen::default()
+        };
+        seen.mark(&old);
+
+        let mut offline = snapshot(vec![]);
+        offline.errors.insert(LINEAR, "offline".into());
+        assert!(!seen.prune(&offline, now));
+        let mut signed_out = snapshot(vec![]);
+        signed_out.connections.insert(LINEAR, Status::default());
+        assert!(!seen.prune(&signed_out, now));
+        assert!(!seen.unseen(&old), "it is read when Linear lists it again");
+
+        assert!(seen.prune(&snapshot(vec![]), now), "Linear answered");
     }
 
     #[test]
