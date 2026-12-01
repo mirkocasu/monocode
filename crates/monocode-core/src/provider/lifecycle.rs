@@ -2,7 +2,6 @@
 use super::*;
 static CONTROL_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// What the turn loop does after asking the provider to stop.
 impl Kind {
     /// Whether a process can serve another turn after a Stop. Antigravity's
     /// is always replaced.
@@ -11,6 +10,7 @@ impl Kind {
     }
 }
 
+/// What the turn loop does after asking the provider to stop.
 pub(super) enum Stop {
     /// Return at once. A turn still settling drains in the background.
     Return,

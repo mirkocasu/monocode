@@ -17,6 +17,12 @@ pub(super) const ACP_BACKGROUND_POLL: Duration = Duration::from_millis(500);
 /// connection each get this long.
 pub(super) const OPENCODE_STARTUP: Duration = Duration::from_secs(30);
 pub(super) const OPENCODE_COMPACTION: Duration = Duration::from_secs(30 * 60);
+/// Pi keeps adding models while its providers load; the catalog probe keeps
+/// what it has after this, and fails only if it has nothing.
+pub(super) const PI_MODEL_CATALOG: Duration = Duration::from_secs(45);
+/// Devin's catalog probe asks each model for its thought levels until this
+/// budget runs out.
+pub(super) const DEVIN_THOUGHT_PROBES: Duration = Duration::from_secs(20);
 
 /// A model catalog probe gives up after this; Antigravity's has no limit.
 pub(super) fn model_discovery(kind: Kind) -> Option<Duration> {

@@ -825,7 +825,8 @@ impl Protocol {
                                 .map(|(value, _)| value)
                                 .filter(|value| !value.starts_with("fusion-"))
                                 .collect();
-                            self.acp.probe_budget = Some(Instant::now() + Duration::from_secs(20));
+                            self.acp.probe_budget =
+                                Some(Instant::now() + deadlines::DEVIN_THOUGHT_PROBES);
                         }
                         self.acp_probe_next(stdin)?;
                     } else {

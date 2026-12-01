@@ -112,7 +112,7 @@ impl Protocol {
             if self
                 .pi
                 .catalog_started
-                .is_some_and(|started| started.elapsed() >= Duration::from_secs(45))
+                .is_some_and(|started| started.elapsed() >= deadlines::PI_MODEL_CATALOG)
             {
                 if self.pi.catalog_models.is_empty() {
                     return Err("Pi model discovery timed out".into());
