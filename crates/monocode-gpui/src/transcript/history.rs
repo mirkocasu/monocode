@@ -270,6 +270,7 @@ impl TranscriptView {
             }
         };
         map(&mut self.visuals, f);
+        self.fence_highlights.shift(f);
         map(&mut self.prepared_parsers, f);
         map(&mut self.entrances, f);
         map(&mut self.reactions, f);
@@ -383,12 +384,7 @@ impl TranscriptView {
         self.follow = Default::default();
         self.history_generation = self.history_generation.wrapping_add(1);
         self.highlight_epoch = self.highlight_epoch.wrapping_add(1);
-        self.highlights.clear();
-        self.highlighting.clear();
-        self.highlight_queue.clear();
-        self.highlight_active = false;
-        self.highlight_order.clear();
-        self.highlight_bytes = 0;
+        self.fence_highlights.clear();
         self.restore_history(rows, cx);
     }
     /// A conservative payload estimate, including the source, parsed markdown
@@ -401,7 +397,7 @@ impl TranscriptView {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<Row>()),
             )
-            .saturating_add(self.highlight_bytes)
+            .saturating_add(self.fence_highlights.bytes())
             .saturating_add(self.markdown_cache.retained_bytes())
             // Charge each retained interpreter's cap to the inactive cache.
             .saturating_add(
@@ -469,12 +465,7 @@ impl TranscriptView {
         // A running syntax task owns its input until completion; its old epoch
         // cannot repopulate this cache after suspension or after a quick reopen.
         self.highlight_epoch = self.highlight_epoch.wrapping_add(1);
-        self.highlights = HashMap::new();
-        self.highlighting = HashSet::new();
-        self.highlight_queue = VecDeque::new();
-        self.highlight_active = false;
-        self.highlight_order = VecDeque::new();
-        self.highlight_bytes = 0;
+        self.fence_highlights.clear();
         self.list.reset(1);
         cx.notify();
         true

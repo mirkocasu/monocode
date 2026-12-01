@@ -2,6 +2,7 @@ pub(crate) mod attachments;
 pub(crate) mod burst;
 pub(crate) mod dates;
 mod drafts;
+mod fence_highlights;
 #[cfg(test)]
 mod follow_tests;
 pub(crate) mod git_turns;
@@ -29,7 +30,7 @@ pub(crate) use visuals::placements;
 
 use crate::markdown_model::MarkdownParser;
 use crate::popover::{Anchor, Side, popover};
-use crate::syntax::{HighlightRequest, HighlightedDocument};
+use crate::syntax::{HighlightRequest, Syntax};
 use crate::ui::{AnchorSlot, Feedback};
 use crate::ui::{icon, icon_button};
 use crate::{conversation::ResponseRequest, response_actions};
@@ -49,7 +50,7 @@ use monocode_core::transcript::{
 };
 use monocode_core::user_links::{UserMessageLink, link_in_chunks};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::Instant,
 };
@@ -779,16 +780,11 @@ pub(crate) struct TranscriptView {
     /// Finished replies fold their work under "worked for".
     fold_work: bool,
     search_match: Option<(usize, String)>,
-    highlights: HashMap<u64, Option<Arc<HighlightedDocument>>>,
-    highlighting: HashSet<u64>,
-    highlight_queue: VecDeque<Arc<Fence>>,
-    highlight_active: bool,
+    fence_highlights: fence_highlights::FenceHighlights,
     highlight_epoch: u64,
     /// Advances when the loaded rows are replaced or released, so a page of
     /// older turns read for the previous rows is dropped.
     history_generation: u64,
-    highlight_order: VecDeque<(u64, usize)>,
-    highlight_bytes: usize,
     copied: Feedback<Copied>,
     /// Each settled reply's prose by turn, with the end of the rows it reads.
     response_prose: HashMap<usize, (usize, SharedString)>,
@@ -2558,14 +2554,9 @@ impl TranscriptView {
             collapse_groups: false,
             fold_work: true,
             search_match: None,
-            highlights: HashMap::new(),
-            highlighting: HashSet::new(),
-            highlight_queue: VecDeque::new(),
-            highlight_active: false,
+            fence_highlights: Default::default(),
             highlight_epoch: 0,
             history_generation: 0,
-            highlight_order: VecDeque::new(),
-            highlight_bytes: 0,
             copied: Feedback::single(),
             response_prose: HashMap::new(),
             #[cfg(test)]
@@ -4433,44 +4424,17 @@ impl TranscriptView {
         }
         self.index_messages();
     }
-    fn highlight(&mut self, fence: &Arc<Fence>, cx: &mut Context<Self>) {
-        if self.highlights.contains_key(&fence.key) || self.highlighting.contains(&fence.key) {
-            return;
-        }
-        // Replace an obsolete queued version of a growing fence before it starts.
-        self.highlight_queue.retain(|queued| {
-            let obsolete =
-                fence.language == queued.language && fence.code.starts_with(queued.code.as_ref());
-            if obsolete {
-                self.highlighting.remove(&queued.key);
-            }
-            !obsolete
-        });
-        if self.highlight_queue.len() >= 8 {
-            return;
-        }
-        self.highlighting.insert(fence.key);
-        self.highlight_queue.push_back(fence.clone());
-        self.pump_highlights(cx);
-    }
     fn pump_highlights(&mut self, cx: &mut Context<Self>) {
-        if self.highlight_active {
-            return;
-        }
-        let Some(fence) = self.highlight_queue.pop_front() else {
+        let Some(fence) = self.fence_highlights.start() else {
             return;
         };
-        self.highlight_active = true;
         let epoch = self.highlight_epoch;
-        let key = fence.key;
-        let bytes = fence.code.len();
         let code = fence.code.to_string();
-        let language = fence.language.clone();
+        let syntax = Syntax::for_fence(&fence.language);
         let task = cx.background_executor().spawn(async move {
             crate::syntax::highlight(HighlightRequest {
                 source: &code,
-                path: None,
-                fence_tag: Some(&language),
+                syntax: &syntax,
             })
             .ok()
             .map(Arc::new)
@@ -4481,21 +4445,7 @@ impl TranscriptView {
                 if this.highlight_epoch != epoch {
                     return;
                 }
-                this.highlighting.remove(&key);
-                this.highlight_active = false;
-                let bytes = if result.is_some() { bytes } else { 0 };
-                while this.highlight_order.len() >= 100 || this.highlight_bytes + bytes > 500_000 {
-                    let Some((key, bytes)) = this.highlight_order.pop_front() else {
-                        break;
-                    };
-                    this.highlights.remove(&key);
-                    this.highlight_bytes -= bytes;
-                }
-                // Oversized fences stay readable without retaining their tokens.
-                this.highlight_order.push_back((key, bytes.min(500_000)));
-                this.highlight_bytes += bytes.min(500_000);
-                this.highlights
-                    .insert(key, if bytes <= 500_000 { result } else { None });
+                this.fence_highlights.finish(result);
                 this.pump_highlights(cx);
                 cx.notify();
             });
@@ -4510,12 +4460,14 @@ impl TranscriptView {
         prepared: Option<&markdown::PreparedRow>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        self.highlight(&fence, cx);
+        let row_key = self.rows[ix].key;
+        let chunk = lines.start / markdown::PART_LINES;
+        let fence_id = (row_key.0, row_key.1.saturating_sub(chunk));
+        self.fence_highlights.want(fence_id, &fence);
+        self.pump_highlights(cx);
         let first = lines.start == 0;
         let last = lines.end == fence.lines.len();
-        let key = fence.key;
         let code = fence.code.clone();
-        let row_key = self.rows[ix].key;
         let copied = self.copied.is_shown(&Copied::Fence(row_key));
         let file_link = fence.path.as_ref().map(|raw| {
             markdown::file_target(
@@ -4560,19 +4512,10 @@ impl TranscriptView {
                         .text_size(px(12.))
                         .text_color(content(0.65))
                         .when(!fence.label.is_empty(), |d| {
-                            let extension = match fence.language.as_str() {
-                                "rust" => "rs",
-                                "javascript" => "js",
-                                "typescript" => "ts",
-                                "python" => "py",
-                                "bash" | "shell" => "sh",
-                                "markdown" => "md",
-                                other => other,
-                            };
                             let file = if fence.label.contains('.') {
                                 fence.label.clone()
                             } else {
-                                format!("code.{extension}")
+                                format!("code.{}", Syntax::for_fence(&fence.language).extension)
                             };
                             d.child(crate::activity::file_icon(&file, 16.))
                         })
@@ -4654,7 +4597,7 @@ impl TranscriptView {
                     .child(markdown::code_lines(
                         &fence,
                         lines,
-                        self.highlights.get(&key).and_then(|v| v.as_deref()),
+                        self.fence_highlights.get(fence_id, &fence),
                         self.markdown_cache.search_for(row_key.0),
                         selection,
                     )),

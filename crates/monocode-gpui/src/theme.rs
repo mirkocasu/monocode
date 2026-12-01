@@ -1,4 +1,5 @@
 use crate::settings::SliderKind;
+use crate::syntax::SyntaxKind;
 use gpui::{Hsla, px, rgb, rgba};
 // Shared appearance tokens. Interaction fills use translucent content ink
 // rather than opaque replacement greys.
@@ -404,10 +405,6 @@ pub(crate) fn black(alpha: f32) -> Hsla {
     gpui::hsla(0., 0., 0., alpha)
 }
 
-const SYNTAX_KEYS: [&str; 11] = [
-    "keyword", "callable", "string", "type", "tag", "number", "comment", "property", "meta",
-    "invalid", "heading",
-];
 /// The editor colors of every workspace preset, by preset id, mode and key.
 fn editor_palettes() -> &'static serde_json::Value {
     static PALETTES: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
@@ -420,31 +417,36 @@ fn syntax_palette(theme: &str, light: bool) -> [u32; 11] {
     let palettes = editor_palettes();
     let palette = palettes.get(theme).unwrap_or(&palettes["default"]);
     let palette = &palette[if light { "light" } else { "dark" }];
-    SYNTAX_KEYS.map(|key| {
-        palette[key]
+    SyntaxKind::PAINTED.map(|kind| {
+        palette[kind.key()]
             .as_str()
             .and_then(parse_hex)
             .unwrap_or(0xebebeb)
     })
 }
-pub(crate) fn syntax_color(kind: &str) -> Hsla {
-    let name = kind
-        .strip_prefix("var(--syntax-")
-        .and_then(|s| s.strip_suffix(')'));
-    let index = if kind == "var(--color-markdown-heading)" {
-        Some(10)
-    } else {
-        name.and_then(|name| SYNTAX_KEYS.iter().position(|key| *key == name))
+/// The colour of a syntax kind in the theme on screen; plain code is the ink.
+pub(crate) fn syntax_color(kind: SyntaxKind) -> Hsla {
+    let Some(index) = kind.painted() else {
+        return content(1.);
     };
-    index.map_or_else(
-        || content(1.),
-        |index| {
-            let color = TOKENS
-                .with(|t| t.borrow().as_ref().map(|t| t.syntax[index]))
-                .unwrap_or_else(|| syntax_palette("default", false)[index]);
-            rgb(color).into()
-        },
-    )
+    let color = TOKENS
+        .with(|t| t.borrow().as_ref().map(|t| t.syntax[index]))
+        .unwrap_or_else(|| default_dark_syntax()[index]);
+    rgb(color).into()
+}
+fn default_dark_syntax() -> &'static [u32; 11] {
+    static PALETTE: std::sync::OnceLock<[u32; 11]> = std::sync::OnceLock::new();
+    PALETTE.get_or_init(|| syntax_palette("default", false))
+}
+/// A kind's colour in the default dark palette, for surfaces that colour code
+/// away from the main thread and its theme, such as the phone's viewer.
+pub(crate) fn default_dark_syntax_rgb(kind: SyntaxKind) -> Option<u32> {
+    Some(default_dark_syntax()[kind.painted()?])
+}
+/// Every kind's colour in the theme on screen, to tell when painted lines
+/// that cached them have gone stale.
+pub(crate) fn syntax_colors() -> [Hsla; 11] {
+    SyntaxKind::PAINTED.map(syntax_color)
 }
 
 fn diff_palette(name: &str, light: bool) -> [u32; 4] {
@@ -497,7 +499,7 @@ mod composer_tests {
     fn every_preset_has_every_editor_color() {
         for &(id, ..) in crate::settings::PALETTES {
             for mode in ["dark", "light"] {
-                for key in SYNTAX_KEYS {
+                for key in SyntaxKind::PAINTED.map(SyntaxKind::key) {
                     let color = editor_palettes()[id][mode][key].as_str();
                     assert!(
                         color.is_some_and(|c| c.len() == 7

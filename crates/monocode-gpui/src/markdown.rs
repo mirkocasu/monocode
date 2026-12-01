@@ -3,7 +3,7 @@ mod cache;
 pub(crate) mod mermaid;
 mod search;
 use crate::markdown_model::{Block, InlineRun, TableAlign};
-use crate::syntax::HighlightedDocument;
+use crate::syntax::{HighlightedDocument, SyntaxKind};
 use crate::theme::*;
 use crate::transcript::selection::TextSelection;
 pub(crate) use cache::{PreparedRow, RenderCache};
@@ -67,7 +67,7 @@ impl Tone {
     }
 }
 const PART_BYTES: usize = 2048;
-const PART_LINES: usize = 24;
+pub(crate) const PART_LINES: usize = 24;
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct Fence {
@@ -83,7 +83,7 @@ pub(crate) struct Fence {
     pub key: u64,
 }
 impl Fence {
-    fn new(info: &str, code: &str) -> Self {
+    pub(crate) fn new(info: &str, code: &str) -> Self {
         let mut words = info.split_whitespace();
         let first = words.next().unwrap_or("");
         let mut language = first.to_owned();
@@ -1045,11 +1045,12 @@ pub(crate) fn code_lines(
                 .and_then(|h| h.lines.get(ix))
                 .into_iter()
                 .flatten()
+                .filter(|span| span.kind != SyntaxKind::Plain)
                 .map(|span| {
                     (
                         span.range.clone(),
                         HighlightStyle {
-                            color: Some(rgb(span.color).into()),
+                            color: Some(crate::theme::syntax_color(span.kind)),
                             ..Default::default()
                         },
                     )
@@ -1174,7 +1175,7 @@ mod file_link_tests {
 #[cfg(test)]
 mod fence_highlight_tests {
     use super::Fence;
-    use crate::syntax::{HighlightRequest, highlight};
+    use crate::syntax::{HighlightRequest, Syntax, SyntaxKind, highlight};
 
     #[test]
     fn prose_fences_do_not_carry_regex_or_string_colors_after_paths() {
@@ -1184,14 +1185,13 @@ mod fence_highlight_tests {
             assert_eq!(fence.language, "text");
             let result = highlight(HighlightRequest {
                 source,
-                path: None,
-                fence_tag: Some(&fence.language),
+                syntax: &Syntax::for_fence(&fence.language),
             })
             .unwrap();
             assert_eq!(result.lines.len(), 2);
             for line in result.lines {
                 assert!(!line.is_empty());
-                assert!(line.iter().all(|span| span.color == 0xD4D4D4));
+                assert!(line.iter().all(|span| span.kind == SyntaxKind::Plain));
             }
         }
         assert_eq!(Fence::new("javascript", source).language, "javascript");

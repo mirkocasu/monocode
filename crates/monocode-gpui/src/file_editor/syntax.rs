@@ -5,7 +5,7 @@
 use crate::file_editor::analysis::{
     Analysis, Change, ChangeKind, Diagnostic, Edit, Fold, Severity, Token,
 };
-use gpui::SharedString;
+use crate::syntax::{Lang, Syntax, SyntaxKind};
 use std::{
     collections::HashMap,
     ops::Range,
@@ -20,87 +20,6 @@ use tree_sitter_language::LanguageFn;
 const MAX_DIAGNOSTICS: usize = 50;
 const MAX_TOKEN_CHARS: usize = 24;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum Lang {
-    JavaScript,
-    TypeScript,
-    Tsx,
-    Json,
-    Css,
-    Html,
-    Python,
-    Rust,
-    Go,
-    Bash,
-    C,
-    Cpp,
-    Java,
-    Yaml,
-    Toml,
-    Ruby,
-    Zig,
-}
-
-/// The same file → language decisions as `languageForPath` in editorLanguage.ts,
-/// for the languages that have a Tree-sitter grammar here.
-fn language_for_path(path: &str) -> Option<Lang> {
-    let name = path
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(path)
-        .to_lowercase();
-    let extension = name.rfind('.').map_or("", |at| &name[at..]);
-    Some(match extension {
-        ".js" | ".jsx" | ".mjs" | ".cjs" => Lang::JavaScript,
-        ".ts" | ".mts" | ".cts" => Lang::TypeScript,
-        ".tsx" => Lang::Tsx,
-        ".json" | ".jsonc" => Lang::Json,
-        ".css" => Lang::Css,
-        ".html" | ".htm" => Lang::Html,
-        ".py" => Lang::Python,
-        ".rs" => Lang::Rust,
-        ".go" => Lang::Go,
-        ".sh" | ".bash" | ".zsh" => Lang::Bash,
-        ".c" => Lang::C,
-        ".h" | ".cc" | ".cpp" | ".cxx" | ".hh" | ".hpp" | ".hxx" => Lang::Cpp,
-        ".java" => Lang::Java,
-        ".yaml" | ".yml" => Lang::Yaml,
-        ".toml" => Lang::Toml,
-        ".rb" | ".rake" => Lang::Ruby,
-        ".zig" => Lang::Zig,
-        _ => match name.as_str() {
-            ".bashrc" | ".bash_profile" | ".zshrc" | ".zprofile" => Lang::Bash,
-            "gemfile" | "rakefile" => Lang::Ruby,
-            _ => return None,
-        },
-    })
-}
-
-/// Same list as LINTABLE_EXTENSIONS in editorLint.ts.
-/// Zig is excluded: its pinned grammar rejects valid modern asm clobbers.
-fn lintable(path: &str) -> bool {
-    let name = path
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(path)
-        .to_lowercase();
-    let extension = name.rfind('.').map_or("", |at| &name[at..]);
-    matches!(
-        extension,
-        ".js"
-            | ".jsx"
-            | ".mjs"
-            | ".cjs"
-            | ".ts"
-            | ".tsx"
-            | ".json"
-            | ".css"
-            | ".html"
-            | ".htm"
-            | ".py"
-    )
-}
-
 #[derive(Clone, Copy)]
 enum Capture {
     /// Captures that keep the default colour (variables, operators, …) do not
@@ -109,34 +28,34 @@ enum Capture {
     /// Template substitutions and the like: the default colour inside an
     /// otherwise coloured node.
     Reset,
-    Color(&'static str),
+    Color(SyntaxKind),
 }
 
-/// Tree-sitter capture names → the editor's `--syntax-*` groups, matching the
-/// Lezer tag groups in editorLanguage.ts.
+/// Tree-sitter capture names → the editor's syntax kinds, matching the Lezer
+/// tag groups in editorLanguage.ts.
 fn capture(name: &str, attribute_is_property: bool) -> Capture {
     let group = |name: &str| name.split('.').next().unwrap_or(name).to_owned();
     Capture::Color(match name {
         "embedded" => return Capture::Reset,
-        "boolean" | "constant.builtin" | "variable.builtin" => "var(--syntax-keyword)",
-        "label" => "var(--syntax-callable)",
-        "escape" | "character" => "var(--syntax-string)",
-        "constructor" | "namespace" | "module" => "var(--syntax-type)",
-        "tag.error" => "var(--syntax-invalid)",
-        "number" | "float" | "constant.numeric" => "var(--syntax-number)",
-        "text.title" => "var(--color-markdown-heading)",
-        "string.special.key" | "variable.member" => "var(--syntax-property)",
+        "boolean" | "constant.builtin" | "variable.builtin" => SyntaxKind::Keyword,
+        "label" => SyntaxKind::Callable,
+        "escape" | "character" => SyntaxKind::String,
+        "constructor" | "namespace" | "module" => SyntaxKind::Type,
+        "tag.error" => SyntaxKind::Invalid,
+        "number" | "float" | "constant.numeric" => SyntaxKind::Number,
+        "text.title" => SyntaxKind::Heading,
+        "string.special.key" | "variable.member" => SyntaxKind::Property,
         _ => match group(name).as_str() {
-            "keyword" => "var(--syntax-keyword)",
-            "function" => "var(--syntax-callable)",
-            "string" => "var(--syntax-string)",
-            "type" => "var(--syntax-type)",
-            "tag" => "var(--syntax-tag)",
-            "comment" => "var(--syntax-comment)",
-            "property" => "var(--syntax-property)",
-            "attribute" if attribute_is_property => "var(--syntax-property)",
-            "attribute" => "var(--syntax-meta)",
-            _ if name.starts_with("markup.heading") => "var(--color-markdown-heading)",
+            "keyword" => SyntaxKind::Keyword,
+            "function" => SyntaxKind::Callable,
+            "string" => SyntaxKind::String,
+            "type" => SyntaxKind::Type,
+            "tag" => SyntaxKind::Tag,
+            "comment" => SyntaxKind::Comment,
+            "property" => SyntaxKind::Property,
+            "attribute" if attribute_is_property => SyntaxKind::Property,
+            "attribute" => SyntaxKind::Meta,
+            _ if name.starts_with("markup.heading") => SyntaxKind::Heading,
             _ => return Capture::Ignore,
         },
     })
@@ -256,10 +175,11 @@ impl Grammar {
             ),
         };
         let language = Language::new(language);
-        // Neovim-style queries (Zig's) use `#lua-match?`, which tree-sitter
-        // does not evaluate; their patterns are plain regexes, so run them as
-        // `#match?` rather than letting them match every node.
-        let source = sources.join("\n").replace("#lua-match?", "#match?");
+        let config = lang.config();
+        let mut source = sources.join("\n");
+        if config.lua_match_queries {
+            source = source.replace("#lua-match?", "#match?");
+        }
         let query = Query::new(&language, &source).map_err(|e| format!("{lang:?}: {e}"))?;
         let captures = query
             .capture_names()
@@ -274,7 +194,7 @@ impl Grammar {
             query,
             captures,
             skipped,
-            later_patterns_win: lang == Lang::Zig,
+            later_patterns_win: config.later_patterns_win,
         })
     }
 }
@@ -346,11 +266,7 @@ fn highlight(grammar: &Grammar, tree: &Tree, text: &str, range: Range<usize>) ->
         {
             last.to = to;
         } else {
-            tokens.push(Token {
-                from,
-                to,
-                kind: SharedString::new_static(kind),
-            });
+            tokens.push(Token { from, to, kind });
         }
     };
     let mut stack: Vec<(usize, Capture)> = Vec::new();
@@ -696,7 +612,7 @@ fn changes(original: &str, current: &str, original_tokens: &[Token]) -> Vec<Chan
                     .map(|t| Token {
                         from: t.from.max(from_a) - from_a,
                         to: t.to.min(to_a) - from_a,
-                        kind: t.kind.clone(),
+                        kind: t.kind,
                     })
                     .collect(),
             }
@@ -746,7 +662,7 @@ fn splice(tokens: Vec<Token>, dirty: &[Range<usize>], fresh: Vec<Token>) -> Vec<
                 out.push(Token {
                     from,
                     to: range.start,
-                    kind: token.kind.clone(),
+                    kind: token.kind,
                 });
             }
             from = from.max(range.end);
@@ -774,7 +690,7 @@ pub(crate) struct Session {
 
 impl Session {
     pub(crate) fn new(path: &str) -> Option<Self> {
-        let lang = language_for_path(path)?;
+        let lang = Syntax::for_path(path)?.grammar?;
         let grammar = grammar(lang)?;
         let mut parser = Parser::new();
         parser.set_language(&grammar.language).ok()?;
@@ -874,7 +790,7 @@ impl Session {
         let Some(tree) = self.update(text).cloned() else {
             return Analysis::default();
         };
-        let diagnostics = if lintable(&self.path) {
+        let diagnostics = if Syntax::lints(&self.path) {
             diagnostics(&tree, text)
         } else {
             Vec::new()
@@ -949,21 +865,21 @@ export function Counter({ start }: { start: number }) {
 }
 "#;
 
-    fn kind_at<'a>(tokens: &'a [Token], text: &str, needle: &str) -> Option<&'a str> {
+    fn kind_at(tokens: &[Token], text: &str, needle: &str) -> Option<SyntaxKind> {
         let at = text.find(needle).unwrap();
         tokens
             .iter()
             .find(|t| t.from <= at && at < t.to)
-            .map(|t| t.kind.as_ref())
+            .map(|t| t.kind)
     }
 
     /// Adjacent same-kind tokens are equivalent to one longer token.
-    fn normalized(tokens: &[Token]) -> Vec<(usize, usize, String)> {
-        let mut out: Vec<(usize, usize, String)> = Vec::new();
+    fn normalized(tokens: &[Token]) -> Vec<(usize, usize, SyntaxKind)> {
+        let mut out: Vec<(usize, usize, SyntaxKind)> = Vec::new();
         for t in tokens {
             match out.last_mut() {
-                Some(last) if last.1 == t.from && last.2 == t.kind.as_ref() => last.1 = t.to,
-                _ => out.push((t.from, t.to, t.kind.to_string())),
+                Some(last) if last.1 == t.from && last.2 == t.kind => last.1 = t.to,
+                _ => out.push((t.from, t.to, t.kind)),
             }
         }
         out
@@ -972,7 +888,7 @@ export function Counter({ start }: { start: number }) {
     #[test]
     fn every_grammar_and_highlight_query_loads() {
         for (lang, path) in LANGS {
-            assert_eq!(language_for_path(path), Some(lang));
+            assert_eq!(Syntax::for_path(path).and_then(|s| s.grammar), Some(lang));
             assert!(grammar(lang).is_some(), "{lang:?} query must compile");
         }
         let session = Mutex::new(None);
@@ -989,25 +905,16 @@ export function Counter({ start }: { start: number }) {
         let mut session = Session::new("a.tsx").unwrap();
         let analysis = session.analyze(TSX, None);
         let tokens = &analysis.tokens;
-        assert_eq!(
-            kind_at(tokens, TSX, "import"),
-            Some("var(--syntax-keyword)")
-        );
-        assert_eq!(
-            kind_at(tokens, TSX, "\"react\""),
-            Some("var(--syntax-string)")
-        );
-        assert_eq!(
-            kind_at(tokens, TSX, "// Counts"),
-            Some("var(--syntax-comment)")
-        );
+        assert_eq!(kind_at(tokens, TSX, "import"), Some(SyntaxKind::Keyword));
+        assert_eq!(kind_at(tokens, TSX, "\"react\""), Some(SyntaxKind::String));
+        assert_eq!(kind_at(tokens, TSX, "// Counts"), Some(SyntaxKind::Comment));
         assert_eq!(
             kind_at(tokens, TSX, "useState(start)"),
-            Some("var(--syntax-callable)")
+            Some(SyntaxKind::Callable)
         );
-        assert_eq!(kind_at(tokens, TSX, "number }"), Some("var(--syntax-type)"));
-        assert_eq!(kind_at(tokens, TSX, "button"), Some("var(--syntax-tag)"));
-        assert_eq!(kind_at(tokens, TSX, "1)"), Some("var(--syntax-number)"));
+        assert_eq!(kind_at(tokens, TSX, "number }"), Some(SyntaxKind::Type));
+        assert_eq!(kind_at(tokens, TSX, "button"), Some(SyntaxKind::Tag));
+        assert_eq!(kind_at(tokens, TSX, "1)"), Some(SyntaxKind::Number));
         // Template substitutions are not string-coloured.
         assert_eq!(kind_at(tokens, TSX, "error}`"), None);
         assert!(
@@ -1074,19 +981,10 @@ export function Counter({ start }: { start: number }) {
     fn html_highlights_its_script_and_style_bodies() {
         let html = "<div class=\"a\">\n<script>const x = 1;</script>\n<style>a { color: red; }</style>\n</div>\n";
         let tokens = Session::new("a.html").unwrap().analyze(html, None).tokens;
-        assert_eq!(kind_at(&tokens, html, "div"), Some("var(--syntax-tag)"));
-        assert_eq!(
-            kind_at(&tokens, html, "class"),
-            Some("var(--syntax-property)")
-        );
-        assert_eq!(
-            kind_at(&tokens, html, "const"),
-            Some("var(--syntax-keyword)")
-        );
-        assert_eq!(
-            kind_at(&tokens, html, "color"),
-            Some("var(--syntax-property)")
-        );
+        assert_eq!(kind_at(&tokens, html, "div"), Some(SyntaxKind::Tag));
+        assert_eq!(kind_at(&tokens, html, "class"), Some(SyntaxKind::Property));
+        assert_eq!(kind_at(&tokens, html, "const"), Some(SyntaxKind::Keyword));
+        assert_eq!(kind_at(&tokens, html, "color"), Some(SyntaxKind::Property));
     }
 
     #[test]
@@ -1094,29 +992,17 @@ export function Counter({ start }: { start: number }) {
         let zig = "const std = @import(\"std\");\nconst Point = struct { x: u32 };\n// Adds one.\npub fn bump(value: u32) u32 {\n    std.debug.print(\"{}\", .{value});\n    return value + 1;\n}\n";
         let analysis = Session::new("a.zig").unwrap().analyze(zig, None);
         let tokens = &analysis.tokens;
-        assert_eq!(kind_at(tokens, zig, "pub"), Some("var(--syntax-keyword)"));
-        assert_eq!(kind_at(tokens, zig, "bump"), Some("var(--syntax-callable)"));
-        assert_eq!(kind_at(tokens, zig, "u32)"), Some("var(--syntax-type)"));
-        assert_eq!(kind_at(tokens, zig, "Point"), Some("var(--syntax-type)"));
-        assert_eq!(kind_at(tokens, zig, "x:"), Some("var(--syntax-property)"));
+        assert_eq!(kind_at(tokens, zig, "pub"), Some(SyntaxKind::Keyword));
+        assert_eq!(kind_at(tokens, zig, "bump"), Some(SyntaxKind::Callable));
+        assert_eq!(kind_at(tokens, zig, "u32)"), Some(SyntaxKind::Type));
+        assert_eq!(kind_at(tokens, zig, "Point"), Some(SyntaxKind::Type));
+        assert_eq!(kind_at(tokens, zig, "x:"), Some(SyntaxKind::Property));
         // A called member is a call; a member that is only accessed is a field.
-        assert_eq!(
-            kind_at(tokens, zig, "print"),
-            Some("var(--syntax-callable)")
-        );
-        assert_eq!(
-            kind_at(tokens, zig, "debug"),
-            Some("var(--syntax-property)")
-        );
-        assert_eq!(
-            kind_at(tokens, zig, "\"std\""),
-            Some("var(--syntax-string)")
-        );
-        assert_eq!(
-            kind_at(tokens, zig, "// Adds"),
-            Some("var(--syntax-comment)")
-        );
-        assert_eq!(kind_at(tokens, zig, "1;"), Some("var(--syntax-number)"));
+        assert_eq!(kind_at(tokens, zig, "print"), Some(SyntaxKind::Callable));
+        assert_eq!(kind_at(tokens, zig, "debug"), Some(SyntaxKind::Property));
+        assert_eq!(kind_at(tokens, zig, "\"std\""), Some(SyntaxKind::String));
+        assert_eq!(kind_at(tokens, zig, "// Adds"), Some(SyntaxKind::Comment));
+        assert_eq!(kind_at(tokens, zig, "1;"), Some(SyntaxKind::Number));
         // Lowercase names fail `^[A-Z_]…`, so they keep the default colour.
         assert_eq!(kind_at(tokens, zig, "value +"), None);
         assert!(
@@ -1178,7 +1064,7 @@ pub fn fence() void {
             );
             assert_eq!(
                 kind_at(&analysis.tokens, source, "fence"),
-                Some("var(--syntax-callable)")
+                Some(SyntaxKind::Callable)
             );
             assert!(
                 analysis
@@ -1266,8 +1152,75 @@ pub fn fence() void {
         let string = change
             .tokens
             .iter()
-            .find(|t| t.kind == "var(--syntax-string)")
+            .find(|t| t.kind == SyntaxKind::String)
             .unwrap();
         assert_eq!(&change.original[string.from..string.to], "\"x\"");
+    }
+
+    /// The kind the line highlighter gives the byte at `at`.
+    fn diff_kind_at(syntax: &Syntax, text: &str, at: usize) -> SyntaxKind {
+        let doc = crate::syntax::highlight(crate::syntax::HighlightRequest {
+            source: text,
+            syntax,
+        })
+        .unwrap();
+        let line = text[..at].matches('\n').count();
+        let column = at - text[..at].rfind('\n').map_or(0, |nl| nl + 1);
+        doc.lines[line]
+            .iter()
+            .find(|span| span.range.contains(&column))
+            .map_or(SyntaxKind::Plain, |span| span.kind)
+    }
+
+    #[test]
+    fn the_editor_and_the_diff_give_a_file_the_same_token_kinds() {
+        let samples: [(&str, &str, &[&str]); 4] = [
+            (
+                "a.rs",
+                "// note\nfn main() {\n    let n = 42;\n    let s = \"hi\";\n}\n",
+                &["// note", "fn ", "\"hi\"", "main"],
+            ),
+            (
+                "a.py",
+                "# note\ndef run(x):\n    y = 42\n    return \"hi\"\n",
+                &["# note", "def ", "42", "\"hi\"", "run"],
+            ),
+            (
+                "a.js",
+                "// note\nfunction run() {\n  const n = 42;\n  return \"hi\";\n}\n",
+                &["// note", "function", "42", "\"hi\"", "run"],
+            ),
+            (
+                "a.go",
+                "// note\nfunc run() int {\n\tn := 42\n\ts := \"hi\"\n\treturn n\n}\n",
+                &["// note", "func", "42", "\"hi\"", "run"],
+            ),
+        ];
+        for (path, text, probes) in samples {
+            let syntax = Syntax::for_path(path).unwrap();
+            let tokens = Session::new(path).unwrap().analyze(text, None).tokens;
+            for probe in probes {
+                let at = text.find(probe).unwrap();
+                let editor = tokens
+                    .iter()
+                    .find(|t| t.from <= at && at < t.to)
+                    .map_or(SyntaxKind::Plain, |t| t.kind);
+                assert_ne!(editor, SyntaxKind::Plain, "{path}: {probe:?}");
+                assert_eq!(diff_kind_at(&syntax, text, at), editor, "{path}: {probe:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn zig_keeps_its_special_cases_in_its_config() {
+        let zig = Lang::Zig.config();
+        assert!(zig.later_patterns_win && zig.lua_match_queries && !zig.lint);
+        for lang in [Lang::Rust, Lang::TypeScript, Lang::Python] {
+            let config = lang.config();
+            assert!(!config.later_patterns_win && !config.lua_match_queries);
+        }
+        assert!(!Syntax::lints("main.zig"));
+        assert!(Syntax::lints("main.py") && Syntax::lints("page.HTM"));
+        assert!(!Syntax::lints("tsconfig.jsonc") && !Syntax::lints("main.rs"));
     }
 }

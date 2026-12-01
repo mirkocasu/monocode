@@ -499,12 +499,7 @@ impl Input {
         // service is used here, and stale results never replace newer typing.
         let source = self.content.clone();
         let at = self.cursor();
-        if !matches!(
-            std::path::Path::new(&path)
-                .extension()
-                .and_then(|s| s.to_str()),
-            Some("html" | "htm" | "jsx" | "tsx" | "md" | "mdx" | "markdown")
-        ) {
+        if !crate::syntax::is_expandable_markup(&path) {
             return false;
         }
         let token = source[..at].split_whitespace().last().unwrap_or("");
@@ -1529,7 +1524,7 @@ fn token_line(
         }
         runs.push(TextRun {
             len: token.to - token.from,
-            color: crate::theme::syntax_color(&token.kind),
+            color: crate::theme::syntax_color(token.kind),
             ..base.clone()
         });
         at = token.to;
@@ -1573,7 +1568,7 @@ fn shape(i: &Input, code: &Code, row: usize, width: Option<Pixels>, w: &mut Wind
     for token in tokens.iter().skip(first).take_while(|t| t.from < end) {
         let from = token.from.max(start);
         let to = token.to.min(end);
-        let color = crate::theme::syntax_color(&token.kind);
+        let color = crate::theme::syntax_color(token.kind);
         if let Some(fold) = code.fold_at(row) {
             if from < fold.from {
                 spans.push((from - start, to.min(fold.from) - start, color));
@@ -1801,7 +1796,7 @@ impl Element for CodeElement {
                                     .map(|t| crate::file_editor::analysis::Token {
                                         from: t.from.saturating_sub(offset),
                                         to: t.to.min(offset + text.len()) - offset,
-                                        kind: t.kind.clone(),
+                                        kind: t.kind,
                                     })
                                     .collect();
                                 offset += text.len() + 1;

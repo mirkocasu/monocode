@@ -10,7 +10,7 @@ use crate::{
     file_icons::file_type_icon,
     input::{self, Input},
     popover::{Side, popover},
-    syntax::{HighlightRequest, HighlightSpan},
+    syntax::{HighlightRequest, HighlightSpan, Syntax, SyntaxKind},
     theme::*,
     ui::{format_integer, stroke, tabular},
 };
@@ -236,6 +236,27 @@ fn expand_tabs(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Plain spans keep the line's own colour, which follows the theme.
+fn line_styles(
+    spans: Option<&[HighlightSpan]>,
+    len: usize,
+) -> Arc<[(std::ops::Range<usize>, HighlightStyle)]> {
+    spans
+        .unwrap_or(&[])
+        .iter()
+        .filter(|span| span.kind != SyntaxKind::Plain && span.range.end <= len)
+        .map(|span| {
+            (
+                span.range.clone(),
+                HighlightStyle {
+                    color: Some(crate::theme::syntax_color(span.kind)),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect()
+}
+
 type Tokens = Arc<Vec<Vec<Vec<HighlightSpan>>>>;
 type DrawnLine = (
     SharedString,
@@ -271,7 +292,9 @@ fn highlight_file(path: &str, blocks: &[Block]) -> Option<Vec<Vec<Vec<HighlightS
         .iter()
         .map(|b| (0..b.lines().len()).map(|_| Vec::new()).collect())
         .collect();
-    let ext = path.rsplit('.').next().unwrap_or("");
+    let Some(syntax) = Syntax::for_path(path) else {
+        return Some(out);
+    };
     for (side, take_del) in [(old, true), (new, false)] {
         let source = side
             .iter()
@@ -280,8 +303,7 @@ fn highlight_file(path: &str, blocks: &[Block]) -> Option<Vec<Vec<Vec<HighlightS
             .join("\n");
         let Ok(doc) = crate::syntax::highlight(HighlightRequest {
             source: &source,
-            path: Some(ext),
-            fence_tag: None,
+            syntax: &syntax,
         }) else {
             continue;
         };
@@ -341,6 +363,8 @@ pub(crate) struct DiffView {
     /// or their highlights change or it scrolls far away: a hover re-renders
     /// every visible row.
     lines: HashMap<usize, DrawnLine>,
+    /// The syntax colours `lines` were drawn with.
+    syntax_colors: [Hsla; 11],
     focus: FocusHandle,
 }
 impl EventEmitter<DiffEvent> for DiffView {}
@@ -394,6 +418,7 @@ impl DiffView {
             comment: None,
             action_slots: HashMap::new(),
             lines: HashMap::new(),
+            syntax_colors: crate::theme::syntax_colors(),
             focus: cx.focus_handle(),
         }
     }
@@ -784,6 +809,13 @@ impl DiffView {
         true
     }
 
+    fn drop_lines_drawn_in_other_colours(&mut self) {
+        let syntax_colors = crate::theme::syntax_colors();
+        if syntax_colors != self.syntax_colors {
+            self.syntax_colors = syntax_colors;
+            self.lines.clear();
+        }
+    }
     /// Highlights files on screen that have no tokens yet, one at a time.
     fn request_highlights(&mut self, visible: &[usize], cx: &mut Context<Self>) {
         if self.highlighting.is_some() {
@@ -1157,21 +1189,7 @@ impl DiffView {
                     Some(drawn) => drawn.clone(),
                     None => {
                         let text: SharedString = expand_tabs(&l.text).into_owned().into();
-                        let styles: Arc<[_]> = self
-                            .tokens(file, block, line)
-                            .unwrap_or(&[])
-                            .iter()
-                            .filter(|span| span.range.end <= text.len())
-                            .map(|span| {
-                                (
-                                    span.range.clone(),
-                                    HighlightStyle {
-                                        color: Some(rgb(span.color).into()),
-                                        ..Default::default()
-                                    },
-                                )
-                            })
-                            .collect();
+                        let styles = line_styles(self.tokens(file, block, line), text.len());
                         self.lines.insert(ix, (text.clone(), styles.clone()));
                         (text, styles)
                     }
@@ -1526,6 +1544,7 @@ impl Render for DiffView {
             .collect();
         visible.dedup();
         self.request_highlights(&visible, cx);
+        self.drop_lines_drawn_in_other_colours();
         let entity = cx.entity();
         let viewport = self.viewport.clone();
         let weak = cx.weak_entity();
@@ -1764,6 +1783,76 @@ impl Render for DiffView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn syntax_colours_follow_the_theme_and_plain_code_keeps_its_ink() {
+        let original = "fn main() {\n    let name = \"a\";\n}\n";
+        let current = "fn main() {\n    let name = \"b\";\n}\n";
+        let unified = diff::build_unified_file(original, current, usize::MAX);
+        let tokens = highlight_file("src/main.rs", &unified.blocks).unwrap();
+        let (block, line) = unified
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(b, block)| {
+                let line = block
+                    .lines()
+                    .iter()
+                    .position(|l| l.text.contains("\"b\""))?;
+                Some((b, line))
+            })
+            .unwrap();
+        let spans = &tokens[block][line];
+        let text = &unified.blocks[block].lines()[line].text;
+        assert!(spans.iter().any(|span| span.kind == SyntaxKind::Keyword));
+        assert!(spans.iter().any(|span| span.kind == SyntaxKind::Plain));
+
+        let painted = |theme: &str| {
+            let mut preferences = crate::settings::Preferences::default();
+            preferences.theme = theme.into();
+            crate::theme::configure(&preferences, false);
+            line_styles(Some(spans), text.len())
+        };
+        let dark = painted("dark");
+        let light = painted("light");
+        assert_eq!(
+            dark.len(),
+            spans.iter().filter(|s| s.kind != SyntaxKind::Plain).count()
+        );
+        let keyword = |styles: &[(std::ops::Range<usize>, HighlightStyle)]| styles[0].1.color;
+        assert_eq!(
+            keyword(&light),
+            Some(crate::theme::syntax_color(SyntaxKind::Keyword))
+        );
+        assert_ne!(keyword(&dark), keyword(&light));
+        for (_, style) in light.iter().chain(dark.iter()) {
+            assert_ne!(
+                style.color,
+                Some(rgb(0xD4D4D4).into()),
+                "the fixed Dark+ foreground is gone"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn drawn_lines_are_dropped_when_the_syntax_colours_change(cx: &mut gpui::TestAppContext) {
+        let configure = |theme: &str| {
+            let mut preferences = crate::settings::Preferences::default();
+            preferences.theme = theme.into();
+            crate::theme::configure(&preferences, false);
+        };
+        configure("dark");
+        let view = cx.new(DiffView::new);
+        view.update(cx, |view, _| {
+            view.lines.insert(0, ("fn".into(), Arc::from([])));
+            view.drop_lines_drawn_in_other_colours();
+            assert!(!view.lines.is_empty(), "the same colours keep the lines");
+            configure("light");
+            view.drop_lines_drawn_in_other_colours();
+            assert!(view.lines.is_empty());
+        });
+    }
+
     #[gpui::test]
     fn review_overview_has_no_change_markers_and_supports_scrolling_and_dragging(
         cx: &mut gpui::TestAppContext,
