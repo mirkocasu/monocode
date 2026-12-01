@@ -270,6 +270,7 @@ impl TranscriptView {
             }
         };
         map(&mut self.visuals, f);
+        self.fence_highlights.shift(f);
         map(&mut self.prepared_parsers, f);
         map(&mut self.entrances, f);
         map(&mut self.reactions, f);

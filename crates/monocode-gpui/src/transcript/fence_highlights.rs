@@ -18,6 +18,7 @@ const MAX_QUEUED: usize = 8;
 
 struct Ready {
     key: u64,
+    language: String,
     code: SharedString,
     doc: Option<Arc<HighlightedDocument>>,
     bytes: usize,
@@ -31,7 +32,16 @@ pub(super) struct FenceHighlights {
     /// The latest version of each fence waiting for its turn.
     wanted: HashMap<FenceId, Arc<Fence>>,
     queue: VecDeque<FenceId>,
-    running: Option<(FenceId, Arc<Fence>)>,
+    /// The fence being highlighted; its id is gone when its row was dropped.
+    running: Option<(Option<FenceId>, Arc<Fence>)>,
+}
+
+impl Ready {
+    /// Whether these colours are right for `fence`, as far as its code goes.
+    fn fits(&self, fence: &Fence) -> bool {
+        self.key == fence.key
+            || (self.language == fence.language && fence.code.starts_with(self.code.as_ref()))
+    }
 }
 
 impl FenceHighlights {
@@ -39,9 +49,7 @@ impl FenceHighlights {
     /// earlier part of it while its latest code is being highlighted.
     pub(super) fn get(&self, id: FenceId, fence: &Fence) -> Option<&HighlightedDocument> {
         let ready = self.ready.get(&id)?;
-        (ready.key == fence.key || fence.code.starts_with(ready.code.as_ref()))
-            .then_some(ready.doc.as_deref())
-            .flatten()
+        ready.fits(fence).then_some(ready.doc.as_deref()).flatten()
     }
 
     /// Asks for `fence` to be highlighted unless it already is, or is being.
@@ -54,7 +62,7 @@ impl FenceHighlights {
             || self
                 .running
                 .as_ref()
-                .is_some_and(|(running, job)| *running == id && job.key == fence.key)
+                .is_some_and(|(running, job)| *running == Some(id) && job.key == fence.key)
         {
             return;
         }
@@ -73,18 +81,18 @@ impl FenceHighlights {
         }
         let id = self.queue.pop_front()?;
         let fence = self.wanted.remove(&id)?;
-        self.running = Some((id, fence.clone()));
+        self.running = Some((Some(id), fence.clone()));
         Some(fence)
     }
 
     /// Takes the result of the fence that `start` returned. It is kept unless
     /// the fence has since changed in a way that makes it wrong.
     pub(super) fn finish(&mut self, doc: Option<Arc<HighlightedDocument>>) {
-        let Some((id, fence)) = self.running.take() else {
+        let Some((Some(id), fence)) = self.running.take() else {
             return;
         };
         let current = self.wanted.get(&id).map_or(&fence, |newer| newer);
-        if !current.code.starts_with(fence.code.as_ref()) {
+        if current.language != fence.language || !current.code.starts_with(fence.code.as_ref()) {
             return;
         }
         let bytes = if doc.is_some() { fence.code.len() } else { 0 };
@@ -106,6 +114,7 @@ impl FenceHighlights {
             id,
             Ready {
                 key: fence.key,
+                language: fence.language.clone(),
                 code: fence.code.clone(),
                 doc,
                 bytes,
@@ -119,6 +128,38 @@ impl FenceHighlights {
 
     pub(super) fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// Follows the rows to their new numbers; `None` drops a row's fences.
+    pub(super) fn shift(&mut self, f: &dyn Fn(usize) -> Option<usize>) {
+        let id = |(row, part): FenceId| Some((f(row)?, part));
+        let mut dropped = 0;
+        self.ready = std::mem::take(&mut self.ready)
+            .into_iter()
+            .filter_map(|(fence, ready)| match id(fence) {
+                Some(fence) => Some((fence, ready)),
+                None => {
+                    dropped += ready.bytes;
+                    None
+                }
+            })
+            .collect();
+        self.bytes -= dropped;
+        self.order = std::mem::take(&mut self.order)
+            .into_iter()
+            .filter_map(id)
+            .collect();
+        self.wanted = std::mem::take(&mut self.wanted)
+            .into_iter()
+            .filter_map(|(fence, wanted)| Some((id(fence)?, wanted)))
+            .collect();
+        self.queue = std::mem::take(&mut self.queue)
+            .into_iter()
+            .filter_map(id)
+            .collect();
+        if let Some((running, _)) = &mut self.running {
+            *running = running.and_then(id);
+        }
     }
 }
 
@@ -206,6 +247,49 @@ mod tests {
         let replaced = run(&mut highlights).unwrap();
         assert!(highlights.get(id, &replaced).is_some());
         assert!(highlights.get(id, &fence("let a = 1;\n")).is_none());
+    }
+
+    #[test]
+    fn fences_keep_their_colours_when_older_rows_are_put_above_them() {
+        let mut highlights = FenceHighlights::default();
+        let settled = fence("let a = 1;\n");
+        highlights.want((5, 16), &settled);
+        run(&mut highlights);
+        let streaming = fence("let b = 2;\n");
+        highlights.want((5, 17), &streaming);
+        let job = highlights.start().unwrap();
+        highlights.want((6, 16), &fence("let c = 3;\n"));
+
+        highlights.shift(&|row| Some(row + 3));
+        highlights.finish(highlighted(&job));
+        assert!(highlights.get((8, 16), &settled).is_some());
+        assert!(highlights.get((8, 17), &streaming).is_some());
+        assert!(highlights.get((5, 16), &settled).is_none());
+        let job = highlights.start().unwrap();
+        assert_eq!(job.code.as_ref(), "let c = 3;\n", "the queue moved too");
+
+        highlights.shift(&|row| row.checked_sub(10));
+        highlights.finish(highlighted(&job));
+        assert!(highlights.ready.is_empty() && highlights.order.is_empty());
+        assert_eq!(highlights.bytes(), 0);
+    }
+
+    #[test]
+    fn colours_of_another_language_are_not_borrowed() {
+        let id = (7, 16);
+        let mut highlights = FenceHighlights::default();
+        highlights.want(id, &fence("x = 1\n"));
+        run(&mut highlights);
+        let python = Arc::new(Fence::new("python", "x = 1\ny = 2\n"));
+        assert!(highlights.get(id, &python).is_none());
+        highlights.want(id, &python);
+        let job = highlights.start().unwrap();
+        highlights.want(id, &Arc::new(Fence::new("rust", "x = 1\ny = 2\nz\n")));
+        highlights.finish(highlighted(&job));
+        assert!(
+            highlights.get(id, &python).is_none(),
+            "a result for a fence that changed language is dropped"
+        );
     }
 
     #[test]
