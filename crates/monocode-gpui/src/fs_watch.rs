@@ -121,6 +121,21 @@ impl Ignored {
         }
         found
     }
+    fn is_empty(&self) -> bool {
+        self.anywhere.is_empty() && self.top.is_empty()
+    }
+    /// Git reports edits to a tracked file whatever ignores it, so a name
+    /// that covers one stays watched. `tracked` is `ls-files -z` output.
+    fn keep_tracked(&mut self, tracked: &str) {
+        for path in tracked.split('\0').filter(|path| !path.is_empty()) {
+            for (depth, part) in path.split('/').enumerate() {
+                self.anywhere.remove(part);
+                if depth == 0 {
+                    self.top.remove(part);
+                }
+            }
+        }
+    }
     fn names(&self, name: &str, top: bool) -> bool {
         IGNORED_DIRS.contains(&name)
             || self.anywhere.contains(name)
@@ -150,12 +165,23 @@ impl Filter {
         filter
     }
     fn reload_ignored(&self) {
-        let text = self
-            .roots
-            .iter()
-            .find_map(|root| std::fs::read_to_string(root.join(".gitignore")).ok())
-            .unwrap_or_default();
-        *self.ignored.write().unwrap_or_else(|e| e.into_inner()) = Ignored::parse(&text);
+        let Some((root, text)) = self.roots.iter().find_map(|root| {
+            std::fs::read_to_string(root.join(".gitignore"))
+                .ok()
+                .map(|text| (root, text))
+        }) else {
+            *self.ignored.write().unwrap_or_else(|e| e.into_inner()) = Ignored::default();
+            return;
+        };
+        let mut ignored = Ignored::parse(&text);
+        if !ignored.is_empty() {
+            let tracked = monocode_core::util::git::git(root)
+                .args(["ls-files", "-c", "-i", "--exclude-standard", "-z"])
+                .text()
+                .unwrap_or_default();
+            ignored.keep_tracked(&tracked);
+        }
+        *self.ignored.write().unwrap_or_else(|e| e.into_inner()) = ignored;
     }
     /// What an event at `path` touched, or `None` when no reader cares.
     fn classify(&self, path: &Path, kind: &EventKind) -> Option<Touched> {
@@ -498,6 +524,35 @@ mod tests {
             "a negated name stays watched"
         );
         assert!(touch(&filter, &format!("{root}/src/lib.rs"), edit()).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_ignored_folder_holding_a_tracked_file_stays_watched() {
+        let dir = std::env::temp_dir().join(format!("monocode-fs-tracked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".idea")).unwrap();
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        std::fs::write(dir.join(".gitignore"), ".idea\n/out\n").unwrap();
+        std::fs::write(dir.join(".idea/shared.xml"), "<x/>").unwrap();
+        std::fs::write(dir.join("out/app"), "build").unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "-f", ".gitignore", ".idea/shared.xml"]);
+        let root = dir.to_string_lossy().into_owned();
+        let filter = Filter::new(&dir, &[]);
+        assert!(
+            touch(&filter, &format!("{root}/.idea/shared.xml"), edit()).is_some(),
+            "Git lists edits to a tracked file in an ignored folder"
+        );
+        assert!(touch(&filter, &format!("{root}/out/app"), edit()).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
