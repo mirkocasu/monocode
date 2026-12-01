@@ -90,7 +90,7 @@ fn face_path(points: &[[f32; 2]]) -> Path<Pixels> {
     }
     path
 }
-fn stroke_path(points: &[[f32; 2]], width: f32) -> Path<Pixels> {
+fn stroke_path(points: &[[f32; 2]], width: f32) -> Option<Path<Pixels>> {
     let mut path = PathBuilder::stroke(px(width));
     for (i, p) in points.iter().enumerate() {
         let p = point(px(p[0]), px(p[1]));
@@ -100,7 +100,7 @@ fn stroke_path(points: &[[f32; 2]], width: f32) -> Path<Pixels> {
             path.line_to(p);
         }
     }
-    path.build().unwrap_or_else(|_| Path::new(Point::default()))
+    path.build().ok()
 }
 pub(super) struct Projection {
     pub faces: Vec<Face>,
@@ -303,12 +303,14 @@ pub(super) fn project(
                 if points.len() >= 2 {
                     let ends: Vec<[f32; 2]> =
                         points.iter().take(2).map(|p| lens.project(*p)).collect();
-                    strokes.push(Stroke {
-                        depth: points.iter().map(|p| lens.depth(*p)).sum::<f32>()
-                            / points.len() as f32,
-                        path: stroke_path(&ends, *width),
-                        color: object.color,
-                    });
+                    if let Some(path) = stroke_path(&ends, *width) {
+                        strokes.push(Stroke {
+                            depth: points.iter().map(|p| lens.depth(*p)).sum::<f32>()
+                                / points.len() as f32,
+                            path,
+                            color: object.color,
+                        });
+                    }
                 }
             }
             continue;

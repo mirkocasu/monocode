@@ -216,8 +216,12 @@ impl Render for Arcade {
                 canvas(
                     |_, _, _| {},
                     move |bounds, _, window, _| {
-                        let Grid { cols, rows } = frame.grid;
+                        let cols = frame.grid.cols;
                         let h = bounds.size.height.as_f32();
+                        // The resting dots cover the board as it is now; the
+                        // engine's cells keep the grid it stepped on.
+                        let dot_cols = (bounds.size.width.as_f32() / CELL).ceil().max(7.) as usize;
+                        let dot_rows = (h / CELL).ceil() as usize;
                         let opacity = |y: f32| {
                             if playing {
                                 1.
@@ -225,8 +229,8 @@ impl Render for Arcade {
                                 (1. - ((y / h - 0.65) / 0.35).clamp(0., 1.)).max(0.)
                             }
                         };
-                        for y in 0..rows {
-                            for x in 0..cols {
+                        for y in 0..dot_rows {
+                            for x in 0..dot_cols {
                                 let a = 0.06 * frame.fade * opacity(y as f32 * CELL);
                                 if a > 0.005 {
                                     window.paint_quad(fill(

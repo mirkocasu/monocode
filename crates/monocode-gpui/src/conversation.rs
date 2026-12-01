@@ -3260,6 +3260,9 @@ impl Conversation {
     ) {
         if arcade && let Some(arcade) = self.arcade.take() {
             arcade.update(cx, |arcade, cx| arcade.release(window, cx));
+            if arcade.focus_handle(cx).is_focused(window) {
+                window.focus(&self.input.focus_handle(cx), cx);
+            }
         }
         if ink {
             self.ink = None;
@@ -3722,6 +3725,34 @@ mod composer_motion_tests {
         window
             .update(cx, |c, w, cx| {
                 assert!(c.arcade.is_none() && c.ink.is_none());
+                assert!(c.input.focus_handle(cx).is_focused(w));
+            })
+            .unwrap();
+    }
+    #[gpui::test]
+    fn a_game_started_with_nothing_focused_hands_the_keyboard_to_the_composer(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::settings::Preferences {
+                empty_session: "games".into(),
+                ..Default::default()
+            })
+        });
+        let window = window(cx, 1000.);
+        window
+            .update(cx, |c, w, cx| {
+                w.blur(cx);
+                let arcade = c.arcade.clone().expect("the games canvas is shown");
+                arcade.update(cx, |arcade, cx| arcade.take_control(w, cx));
+                c.summary.has_messages = true;
+                cx.notify();
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |c, w, cx| {
                 assert!(c.input.focus_handle(cx).is_focused(w));
             })
             .unwrap();
