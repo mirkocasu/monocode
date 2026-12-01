@@ -20,6 +20,9 @@ pub(super) struct State {
     catalog_poll: Option<Instant>,
     catalog_signature: String,
     catalog_models: HashMap<String, Value>,
+    /// Each tool's arguments as merged so far, so an update that repeats
+    /// them does not parse and print the input again.
+    args: HashMap<String, Value>,
 }
 
 pub(super) fn configure(command: &mut Command, request: &Request, operation: Operation) {
@@ -545,14 +548,21 @@ impl Protocol {
                         .as_str()
                         .and_then(|s| serde_json::from_str::<Value>(s).ok())
                         .unwrap_or_else(|| input.clone());
-                    let mut previous: Value =
-                        serde_json::from_str(&tool.input).unwrap_or_else(|_| json!({}));
+                    let previous = self.pi.args.entry(id.into()).or_insert_with(|| json!({}));
+                    let mut changed = tool.input.is_empty();
                     if let (Some(previous), Some(next)) =
                         (previous.as_object_mut(), input.as_object())
                     {
-                        previous.extend(next.clone());
+                        for (key, value) in next {
+                            if previous.get(key) != Some(value) {
+                                previous.insert(key.clone(), value.clone());
+                                changed = true;
+                            }
+                        }
                     }
-                    tool.input = serde_json::to_string_pretty(&previous).unwrap_or_default();
+                    if changed {
+                        tool.input = serde_json::to_string_pretty(previous).unwrap_or_default();
+                    }
                 }
                 let output = acp::content_text(
                     &v[if kind == "tool_execution_end" {
@@ -810,6 +820,18 @@ mod tests {
         assert_eq!(p.metrics.input_tokens, 100);
     }
     #[test]
+    fn a_tool_update_that_repeats_the_args_leaves_the_input_text_alone() {
+        let mut p = protocol(Kind::Pi);
+        let mut out = Vec::new();
+        p.frame(json!({"type":"tool_execution_start","toolCallId":"t","toolName":"bash","args":{"command":"make"}}),&mut out).unwrap();
+        let built = p.tools["t"].input.as_ptr();
+        for chunk in ["a", "b", "c"] {
+            p.frame(json!({"type":"tool_execution_update","toolCallId":"t","args":{"command":"make"},"partialResult":{"content":[{"text":chunk}]}}),&mut out).unwrap();
+        }
+        assert_eq!(p.tools["t"].input.as_ptr(), built);
+        assert_eq!(p.tools["t"].output, "c");
+    }
+    #[test]
     fn tool_events_merge_input_and_keep_terminal_errors() {
         let mut p = protocol(Kind::Omp);
         let mut out = Vec::new();
@@ -818,6 +840,7 @@ mod tests {
         p.frame(json!({"type":"tool_execution_end","toolCallId":"t","isError":true,"result":{"content":[{"text":"failed"}]}}),&mut out).unwrap();
         let tool = &p.tools["t"];
         assert!(tool.input.contains("file") && tool.input.contains("offset"));
+        assert_eq!(p.pi.args["t"], json!({"path":"file","offset":2}));
         assert_eq!(tool.output, "failed");
         assert_eq!(tool.state, ToolState::Failed);
         p.frame(json!({"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"Unauthorized"}}),&mut out).unwrap();

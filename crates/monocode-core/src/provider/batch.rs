@@ -146,7 +146,7 @@ mod tests {
             tool.output = format!("{}{round}", "x".repeat(64 * 1024 - 8)).into();
             batch.push(Event::Tool(tool.clone()));
             batch.push(Event::Tool(tool.clone()));
-            assert!(!batch.due());
+            assert!(batch.bytes < BATCH_BYTES, "{}", batch.bytes);
             batch.take();
         }
     }

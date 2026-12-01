@@ -17,8 +17,7 @@ pub(super) const ACP_BACKGROUND_POLL: Duration = Duration::from_millis(500);
 /// connection each get this long.
 pub(super) const OPENCODE_STARTUP: Duration = Duration::from_secs(30);
 /// How often the OpenCode event reader looks up from a quiet stream to see
-/// whether the turn has stopped. It is also how long the stream's response
-/// head may take.
+/// whether the turn has stopped.
 pub(super) const OPENCODE_STREAM_POLL: Duration = Duration::from_secs(3);
 pub(super) const OPENCODE_COMPACTION: Duration = Duration::from_secs(30 * 60);
 /// Pi keeps adding models while its providers load; the catalog probe keeps

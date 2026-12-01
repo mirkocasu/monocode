@@ -144,22 +144,34 @@ impl Client {
             }
         });
     }
-    /// The open event stream. A quiet stream stays open; the response head
-    /// must arrive within one poll.
+    /// The open event stream. A quiet stream stays open. A response head
+    /// that takes longer than one poll is asked for again, until the stream's
+    /// startup deadline.
     fn event_body(&self, stop: &AtomicBool) -> Result<Box<dyn Read + Send + Sync>, String> {
-        if stop.load(Ordering::Relaxed) {
-            return Err("Stopped".into());
-        }
-        match self
-            .wire_on(&self.stream_agent, "GET", &self.path("/event"))
-            .set("Accept", "text/event-stream")
-            .call()
-        {
-            Ok(response) => Ok(response.into_reader()),
-            Err(ureq::Error::Status(code, _)) => {
-                Err(format!("OpenCode event stream failed: HTTP {code}"))
+        let started = Instant::now();
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Err("Stopped".into());
             }
-            Err(error) => Err(format!("OpenCode event stream failed: {error}")),
+            match self
+                .wire_on(&self.stream_agent, "GET", &self.path("/event"))
+                .set("Accept", "text/event-stream")
+                // A read that times out inside a gzip decoder could lose part
+                // of an event, so the stream comes uncompressed.
+                .set("Accept-Encoding", "identity")
+                .call()
+            {
+                Ok(response) => return Ok(response.into_reader()),
+                Err(ureq::Error::Status(code, _)) => {
+                    return Err(format!("OpenCode event stream failed: HTTP {code}"))
+                }
+                Err(ureq::Error::Transport(error))
+                    if std::error::Error::source(&error)
+                        .and_then(|source| source.downcast_ref::<std::io::Error>())
+                        .is_some_and(is_timeout)
+                        && started.elapsed() < deadlines::OPENCODE_STARTUP => {}
+                Err(error) => return Err(format!("OpenCode event stream failed: {error}")),
+            }
         }
     }
     pub fn session(&self, request: &Request) -> Result<String, String> {
@@ -702,9 +714,31 @@ mod tests {
         assert!(head.contains("accept: text/event-stream"));
         assert!(head.contains("x-opencode-directory: %2fwork%20tree"));
         assert!(head.contains("authorization: basic "));
+        assert!(head.contains("accept-encoding: identity"));
         stop.store(true, Ordering::Relaxed);
         assert_eq!(closed_at.recv_timeout(Duration::from_secs(8)).unwrap(), 0);
         assert!(receive.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_stream_whose_head_is_slow_is_asked_for_again() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            let (mut slow, _) = listener.accept().unwrap();
+            read_head(&mut slow);
+            let (mut socket, _) = listener.accept().unwrap();
+            read_head(&mut socket);
+            socket
+                .write_all(b"HTTP/1.0 200 OK\r\n\r\ndata: {\"n\":1}\r\n\r\n")
+                .unwrap();
+            drop(slow);
+        });
+        let client = quick_polls(Client::new(url, String::new(), false, None));
+        let (send, receive) = mpsc::channel();
+        client.events(send, Arc::new(AtomicBool::new(false)));
+        assert!(matches!(receive.recv().unwrap(), Wire::Connected));
+        assert_eq!(frame(receive.recv().unwrap())["n"], 1);
     }
 
     #[test]

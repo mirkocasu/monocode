@@ -209,7 +209,10 @@ impl State {
                     // conversation's. A broken connection says nothing, so
                     // that one is asked again next time.
                     Err(error) => {
-                        if error.starts_with("OpenCode HTTP ") {
+                        let answered = error
+                            .strip_prefix("OpenCode HTTP ")
+                            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+                        if answered {
                             self.parents.insert(id, None);
                         }
                         return false;
@@ -1067,5 +1070,17 @@ mod tests {
             "id":"p1","sessionID":"foreign","permission":"edit","patterns":["*"]}});
         assert!(state.frame(&client, asked, true).unwrap().is_empty());
         assert!(state.approvals.is_empty());
+        assert_eq!(state.parents.get("foreign"), Some(&None));
+    }
+
+    #[test]
+    fn a_session_lookup_that_never_reached_the_server_is_asked_again() {
+        let closed = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let (mut state, _) = state();
+        let client = Client::new(url, "/work".into(), false, None);
+        assert!(!state.descendant(&client, "foreign"));
+        assert!(!state.parents.contains_key("foreign"));
     }
 }
