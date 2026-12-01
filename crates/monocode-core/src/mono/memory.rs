@@ -3,7 +3,7 @@ use super::files;
 use chrono::{Local, NaiveDate};
 use regex::Regex;
 use serde::Serialize;
-use std::{path::Path, sync::LazyLock};
+use std::{collections::HashSet, path::Path, sync::LazyLock};
 pub const MAX_LINES: usize = 200;
 pub const MAX_BYTES: usize = 24 * 1024;
 static SECRETS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
@@ -215,9 +215,14 @@ pub fn edit(
         .unwrap_or_else(|| "MEMORY.md".into());
     for _ in 0..5 {
         let file = files::read(root, id, None, &path)?;
-        let changed = change(file.text.as_deref().unwrap_or_default())?;
+        let old = file.text.as_deref().unwrap_or_default();
+        let changed = change(old)?;
         let (text, moved) = if topic_name.is_none() {
-            fit(&changed, changed.lines().last(), &date())
+            // The entry this change wrote, wherever it landed: a replacement
+            // takes the place of the entry it supersedes.
+            let old: HashSet<&str> = old.lines().collect();
+            let written = changed.lines().filter(|line| !old.contains(line)).last();
+            fit(&changed, written.or(changed.lines().last()), &date())
         } else {
             (changed, Vec::new())
         };
