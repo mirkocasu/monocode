@@ -2073,7 +2073,7 @@ fn habit_detail_preserves_long_content_history_and_actions_without_edit_fields(
     h.runs.push(habits::Run {
         at: monocode_core::time::now_ms() - 60_000,
         duration_ms: 72_000,
-        outcome: "posted".into(),
+        outcome: habits::Outcome::Posted,
         report: Some("**Result**\n\nThe project is ready to review.".into()),
         error: None,
     });
@@ -2152,7 +2152,7 @@ fn an_open_run_report_is_parsed_once_and_dropped_when_closed(cx: &mut TestAppCon
     h.runs.push(habits::Run {
         at,
         duration_ms: 1_000,
-        outcome: "posted".into(),
+        outcome: habits::Outcome::Posted,
         report: Some("**Result**\n\nAll good.\n\n- one\n- two".into()),
         error: None,
     });

@@ -88,7 +88,7 @@ pub fn validate(action: &str, input: &Value) -> Result<(), String> {
         .get("workspaceMode")
         .is_some_and(|v| !matches!(v.as_str(), Some("current" | "checkout" | "worktree")))
     {
-        return Err("workspaceMode must be current or worktree".into());
+        return Err("workspaceMode must be current, checkout or worktree".into());
     }
     if input
         .get("placement")
@@ -110,7 +110,10 @@ pub fn validate(action: &str, input: &Value) -> Result<(), String> {
                 })
         })
     }) {
-        return Err("tags must be an array of up to 20 short strings".into());
+        return Err(format!(
+            "tags must be an array of up to {} short strings",
+            crate::notes::MAX_TAGS
+        ));
     }
     Ok(())
 }

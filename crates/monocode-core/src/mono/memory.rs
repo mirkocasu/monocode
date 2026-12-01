@@ -244,8 +244,8 @@ pub fn edit(
         }
         match files::save(root, id, None, &path, &text, Some(&file.hash)) {
             Ok(hash) => return Ok(hash),
-            Err(e) if e == files::CONFLICT => continue,
-            Err(e) => return Err(e),
+            Err(files::SaveError::Conflict) => continue,
+            Err(e) => return Err(e.into()),
         }
     }
     Err("Memory kept changing; try again".into())

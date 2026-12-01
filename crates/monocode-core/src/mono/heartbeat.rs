@@ -52,8 +52,8 @@ pub fn update<T>(root: &Path, id: &str, change: impl Fn(&mut State) -> T) -> Res
         let text = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())? + "\n";
         match files::save(root, id, None, "heartbeat.json", &text, Some(&file.hash)) {
             Ok(_) => return Ok(result),
-            Err(e) if e == files::CONFLICT => continue,
-            Err(e) => return Err(e),
+            Err(files::SaveError::Conflict) => continue,
+            Err(e) => return Err(e.into()),
         }
     }
     Err("Heartbeat state kept changing; try again".into())

@@ -34,7 +34,32 @@ const HEARTBEAT_FILE: &str = "heartbeat.json";
 /// Larger than anything that would load: the soul and memory both have far
 /// smaller prompt budgets, this only stops a runaway write.
 const FILE_MAX: usize = 256 * 1024;
-pub const CONFLICT: &str = "conflict";
+
+/// Why [`save`] did not write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveError {
+    /// The file is no longer the version the caller read.
+    Conflict,
+    Failed(String),
+}
+impl std::fmt::Display for SaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflict => f.write_str("conflict"),
+            Self::Failed(error) => f.write_str(error),
+        }
+    }
+}
+impl From<SaveError> for String {
+    fn from(error: SaveError) -> Self {
+        error.to_string()
+    }
+}
+impl From<String> for SaveError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
 
 /// Serializes index updates, so two Monos opening at once cannot both read
 /// the old index and drop each other's entry.
@@ -235,9 +260,9 @@ pub fn save(
     relative: &str,
     text: &str,
     expected_hash: Option<&str>,
-) -> Result<String, String> {
+) -> Result<String, SaveError> {
     if text.len() > FILE_MAX {
-        return Err(format!("{relative} is too large"));
+        return Err(format!("{relative} is too large").into());
     }
     let _guard = FILES_LOCK.lock().map_err(|e| e.to_string())?;
     let dir = agent_dir(root, mono, legacy_project)?;
@@ -245,7 +270,7 @@ pub fn save(
     if let Some(expected) = expected_hash {
         let current = read_optional(&path)?.unwrap_or_default();
         if content_hash(&current) != expected {
-            return Err(CONFLICT.into());
+            return Err(SaveError::Conflict);
         }
     }
     write_private(&path, text)?;
@@ -320,7 +345,7 @@ mod tests {
                 "- b",
                 Some(&files.memory_hash)
             ),
-            Err(CONFLICT.into())
+            Err(SaveError::Conflict)
         );
         save(&root, "m", None, MEMORY_FILE, "- c", Some(&hash)).unwrap();
         save(&root, "m", None, SOUL_FILE, "soul", None).unwrap();
@@ -380,7 +405,7 @@ mod tests {
             .collect();
         assert_eq!(winners.len(), 1);
         for (_, result) in results.iter().filter(|(_, result)| result.is_err()) {
-            assert_eq!(result.as_ref().unwrap_err(), CONFLICT);
+            assert_eq!(result.as_ref().unwrap_err(), &SaveError::Conflict);
         }
         let saved = read(&root, "m", None, HABITS_FILE).unwrap();
         assert_eq!(saved.text.as_ref(), Some(&winners[0].0));

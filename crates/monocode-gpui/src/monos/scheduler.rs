@@ -1,6 +1,6 @@
 use super::panels::{button, empty_note, empty_state, matches_query, search_bar, section_title};
 use super::*;
-use monocode_core::mono::habits::{Run, Schedule};
+use monocode_core::mono::habits::{Outcome, Run, Schedule};
 use monocode_core::mono::heartbeat;
 use monocode_core::time::now_ms;
 
@@ -32,10 +32,10 @@ fn schedule_pass(all: &mut [Habit], now: u64) -> Result<Pass, String> {
             h.finish(Run {
                 at: start,
                 duration_ms: now.saturating_sub(start),
-                outcome: "interrupted".into(),
+                outcome: Outcome::Interrupted,
                 report: None,
                 error: Some("The app closed before this run finished".into()),
-            })?;
+            });
             changed = true;
         }
         if h.enabled && h.next_run_at < now && now - h.next_run_at > habits::GRACE_MS {
@@ -755,10 +755,10 @@ impl Monos {
             .as_ref()
             .or(run.error.as_ref())
             .is_some_and(|text| !text.is_empty());
-        let (label, color) = match run.outcome.as_str() {
-            "posted" => ("Messaged you", rgb(mono.color).into()),
-            "quiet" => ("Nothing to report", content(0.25)),
-            _ => ("Couldn't finish", rgb(0xf87171).into()),
+        let (label, color) = match run.outcome {
+            Outcome::Posted => ("Messaged you", rgb(mono.color).into()),
+            Outcome::Quiet => ("Nothing to report", content(0.25)),
+            Outcome::Failed | Outcome::Interrupted => ("Couldn't finish", rgb(0xf87171).into()),
         };
         let time = format!(
             "{}{}",
@@ -1788,12 +1788,11 @@ impl Monos {
         let result = Run {
             at,
             duration_ms: duration,
-            outcome: if ok {
-                if report.is_some() { "posted" } else { "quiet" }
-            } else {
-                "failed"
-            }
-            .into(),
+            outcome: match (ok, report.is_some()) {
+                (false, _) => Outcome::Failed,
+                (true, true) => Outcome::Posted,
+                (true, false) => Outcome::Quiet,
+            },
             report: stored,
             error,
         };
@@ -1840,22 +1839,14 @@ impl Monos {
     }
     /// A run that never started gives its habit back to the schedule.
     fn release_habit(&mut self, mono: String, habit: String, cx: &mut Context<Self>) {
-        self.finish_habit(
-            mono,
-            habit,
-            |h| {
-                h.running_since = None;
-                Ok(())
-            },
-            cx,
-        );
+        self.finish_habit(mono, habit, |h| h.running_since = None, cx);
     }
     /// Settles a claimed habit in habits.json. Scheduling waits for the write.
     fn finish_habit(
         &mut self,
         mono: String,
         habit: String,
-        settle: impl Fn(&mut Habit) -> Result<(), String> + Send + 'static,
+        settle: impl Fn(&mut Habit) + Send + 'static,
         cx: &mut Context<Self>,
     ) {
         let root = self.root.clone();
@@ -1865,7 +1856,7 @@ impl Monos {
             async move {
                 habits::update(&root, &mono, |all| {
                     if let Some(h) = all.iter_mut().find(|h| h.id == habit) {
-                        settle(h)?;
+                        settle(h);
                     }
                     Ok(())
                 })

@@ -170,7 +170,7 @@ impl Monos {
                 files::save(&root, &target, None, &path, &content, Some(&hash)).map_err(|e| {
                     // What is on disk now becomes the version the next save
                     // goes over, so saving again keeps the editor's text.
-                    let current = (e == files::CONFLICT)
+                    let current = (e == files::SaveError::Conflict)
                         .then(|| files::read(&root, &target, None, &path).ok())
                         .flatten()
                         .map(|file| (file.text.unwrap_or_default(), file.hash));

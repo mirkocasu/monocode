@@ -345,8 +345,8 @@ pub fn load_files(root: &Path, mono: &Mono) -> Result<files::AgentFiles, String>
                 files.soul = Some(soul.into());
                 files.soul_hash = hash;
             }
-            Err(error) if error == files::CONFLICT => files = files::load(root, &mono.id, None)?,
-            Err(error) => return Err(error),
+            Err(files::SaveError::Conflict) => files = files::load(root, &mono.id, None)?,
+            Err(error) => return Err(error.into()),
         }
     }
     Ok(files)

@@ -75,7 +75,7 @@ pub fn parse(v: &Value) -> Result<Value, String> {
                 serde_json::from_value(v.get("schedule").cloned().ok_or("Provide schedule")?)
                     .map_err(|e| e.to_string())?;
             schedule.validate()?;
-            json!({"type":"habit","name":text(v,"name",80)?,"instructions":text(v,"instructions",4000)?,"schedule":schedule})
+            json!({"type":"habit","name":text(v,"name",super::habits::CARD_NAME_MAX)?,"instructions":text(v,"instructions",super::habits::CARD_INSTRUCTIONS_MAX)?,"schedule":schedule})
         }
         _ => unreachable!(),
     };
