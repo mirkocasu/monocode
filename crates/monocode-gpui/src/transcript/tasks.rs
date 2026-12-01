@@ -110,7 +110,9 @@ fn task_list(list: &TaskList, start: usize) -> AnyElement {
                         .enumerate()
                         .map(|(index, task)| {
                             let (glyph, color) = match task.status {
-                                TaskStatus::Completed => ("check", rgb(0x6ee7b7).into()),
+                                TaskStatus::Completed => {
+                                    ("check", rgb(crate::ui::SUCCESS_TEXT).into())
+                                }
                                 TaskStatus::InProgress => ("circle-dashed", rgb(0x7dd3fc).into()),
                                 TaskStatus::Cancelled => ("minus", content(0.35)),
                                 TaskStatus::Pending => ("context-ring", content(0.35)),

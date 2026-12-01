@@ -2803,7 +2803,7 @@ impl Inbox {
                         .text_color(if action_name == "close" {
                             rgb(0xfda4af).into()
                         } else if matches!(action_name.as_str(), "merge" | "squash" | "rebase") {
-                            rgb(0x6ee7b7).into()
+                            rgb(crate::ui::SUCCESS_TEXT).into()
                         } else {
                             shell_fill()
                         })

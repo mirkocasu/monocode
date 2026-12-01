@@ -421,14 +421,10 @@ fn syntax_palette(theme: &str, light: bool) -> [u32; 11] {
     let palette = palettes.get(theme).unwrap_or(&palettes["default"]);
     let palette = &palette[if light { "light" } else { "dark" }];
     SYNTAX_KEYS.map(|key| {
-        u32::from_str_radix(
-            palette[key]
-                .as_str()
-                .unwrap_or("#ebebeb")
-                .trim_start_matches('#'),
-            16,
-        )
-        .unwrap_or(0xebebeb)
+        palette[key]
+            .as_str()
+            .and_then(parse_hex)
+            .unwrap_or(0xebebeb)
     })
 }
 pub(crate) fn syntax_color(kind: &str) -> Hsla {

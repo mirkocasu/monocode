@@ -1094,7 +1094,7 @@ fn status_color(status: &str) -> Option<Hsla> {
         "draft" => None,
         "running" => Some(rgb(crate::ui::WARNING_TEXT).into()),
         "error" => Some(rgb(crate::ui::DANGER_TEXT).into()),
-        _ => Some(rgb(0x6ee7b7).into()),
+        _ => Some(rgb(crate::ui::SUCCESS_TEXT).into()),
     }
 }
 fn header_button(

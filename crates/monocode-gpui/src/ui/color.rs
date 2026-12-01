@@ -12,9 +12,11 @@ pub(crate) const DONE: u32 = 0x2dd4bf;
 /// The working spinner's slate, peach and pink, top row to bottom, which also
 /// tint the ink field.
 pub(crate) const WORKING_INK: [u32; 3] = [0x6f84a3, 0xe8b583, 0xe47fa6];
-/// Lighter inks for text that sits on a tinted `DANGER` or `WARNING` fill.
+/// Lighter inks for text that sits on a tinted `DANGER`, `WARNING` or
+/// `SUCCESS` fill, and for small status marks.
 pub(crate) const DANGER_TEXT: u32 = 0xfca5a5;
 pub(crate) const WARNING_TEXT: u32 = 0xfcd34d;
+pub(crate) const SUCCESS_TEXT: u32 = 0x6ee7b7;
 
 /// `hex` at `alpha`.
 pub(crate) fn tinted(hex: u32, alpha: f32) -> Hsla {

@@ -1,4 +1,5 @@
-//! Number formatting shared by every surface that shows a count.
+//! Text formatting shared across surfaces: counts, sizes, shortcut
+//! modifiers and file names.
 
 /// The modifier labels shortcut hints are spelled with.
 pub(crate) const MOD: &str = if cfg!(target_os = "macos") {
