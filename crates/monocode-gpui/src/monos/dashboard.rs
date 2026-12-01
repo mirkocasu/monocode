@@ -5,8 +5,9 @@ use super::*;
 use crate::right_panel::{DIFF_ADD, DIFF_DEL, format_integer, tabular};
 use crate::runtime::{Database, locked};
 use crate::shell::monos::MonoSession;
-use crate::visuals::dither::{
-    Align, CELL, Grid, Label, Motion, glow, hoverable, inked, pointer, readout,
+use crate::visuals::{
+    dither::{Align, Label, Motion, hoverable, pointer, readout},
+    halftone::{CELL, Grid, glow, inked},
 };
 use chrono::{DateTime, Datelike, Duration as Days, Local, NaiveDate};
 use gpui::{Bounds, Div, FontWeight, Hsla, canvas, point, size};
@@ -769,7 +770,7 @@ impl Monos {
                         )
                     }),
             )
-            .child(graph(days, accent_color(), Motion(shown)));
+            .child(graph(days, accent_color(), Motion::since(shown)));
 
         // Today's numbers: code from contributions, work from the Mono.
         let lines = div()

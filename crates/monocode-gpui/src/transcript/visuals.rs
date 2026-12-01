@@ -75,7 +75,12 @@ impl TranscriptView {
             {
                 self.visuals.remove(&oldest);
             }
-            let view = cx.new(|cx| VisualView::new((*document).clone(), cx));
+            let motion = self
+                .visual_entrances
+                .entry(document.id.clone())
+                .or_default()
+                .clone();
+            let view = cx.new(|cx| VisualView::entering((*document).clone(), motion, cx));
             let changes = cx.subscribe(&view, |this, _, _: &VisualChanged, cx| {
                 this.remeasure_visual_rows();
                 this.list
@@ -327,6 +332,27 @@ mod tests {
             );
             view.replace_history(Vec::new(), cx);
             assert!(view.visuals.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn an_evicted_visual_comes_back_without_replaying_its_entrance(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |view, cx| {
+            let first = view.visual_view(0, Arc::new(document("visual-0")), cx);
+            for index in 1..=RETAINED_VISUALS {
+                let document = Arc::new(document(&format!("visual-{index}")));
+                let _ = view.visual_view(index, document, cx);
+            }
+            assert!(!view.visuals.contains_key(&0));
+            let again = view.visual_view(0, Arc::new(document("visual-0")), cx);
+            assert_ne!(first, again);
+            assert!(
+                first
+                    .read(cx)
+                    .entrance()
+                    .same_clock(again.read(cx).entrance())
+            );
         });
     }
 

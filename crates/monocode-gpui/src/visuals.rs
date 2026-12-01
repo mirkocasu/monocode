@@ -17,6 +17,7 @@ use std::{
 
 mod charts;
 pub(crate) mod dither;
+pub(crate) mod halftone;
 mod scene;
 #[cfg(test)]
 mod tests;
@@ -37,7 +38,7 @@ pub(crate) struct VisualView {
     active: HashSet<String>,
     revision: u64,
     scene_cache: HashMap<String, Rc<RefCell<Option<SceneCache>>>>,
-    /// When the visual first appeared, for its charts' entrances.
+    /// Starts when the charts first paint, for their entrances.
     motion: dither::Motion,
 }
 impl EventEmitter<VisualChanged> for VisualView {}
@@ -160,7 +161,15 @@ fn activated(event: &gpui::KeyDownEvent) -> bool {
 }
 
 impl VisualView {
-    pub(crate) fn new(document: VisualDocument, _cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(document: VisualDocument, cx: &mut Context<Self>) -> Self {
+        Self::entering(document, dither::Motion::default(), cx)
+    }
+    /// A visual whose entrance runs on `motion`, which outlives the view.
+    pub(crate) fn entering(
+        document: VisualDocument,
+        motion: dither::Motion,
+        _cx: &mut Context<Self>,
+    ) -> Self {
         let mut this = Self {
             document,
             runtime: None,
@@ -175,10 +184,14 @@ impl VisualView {
             active: HashSet::new(),
             revision: 0,
             scene_cache: HashMap::new(),
-            motion: dither::Motion(std::time::Instant::now()),
+            motion,
         };
         this.initialize();
         this
+    }
+    #[cfg(test)]
+    pub(crate) fn entrance(&self) -> &dither::Motion {
+        &self.motion
     }
     fn initialize(&mut self) {
         self.revision = self.revision.wrapping_add(1);
@@ -415,11 +428,11 @@ impl VisualView {
                         )
                     })
                     .when(trend.len() > 1, |d| {
-                        d.child(
-                            div()
-                                .pt_2()
-                                .child(charts::trend(trend.clone(), tint, self.motion)),
-                        )
+                        d.child(div().pt_2().child(charts::trend(
+                            trend.clone(),
+                            tint,
+                            self.motion.clone(),
+                        )))
                     })
                     .into_any_element()
             }
@@ -813,7 +826,7 @@ impl VisualView {
                 series.clone(),
                 labels.clone(),
                 *height,
-                self.motion,
+                self.motion.clone(),
                 format!("visual-chart-{key}").into(),
             ),
             Node::Gauge {
@@ -830,7 +843,7 @@ impl VisualView {
                 *max,
                 unit.clone(),
                 *token,
-                self.motion,
+                self.motion.clone(),
             ),
             Node::Donut {
                 slices,
@@ -840,7 +853,7 @@ impl VisualView {
                 slices.clone(),
                 label.clone(),
                 value.clone(),
-                self.motion,
+                self.motion.clone(),
                 format!("visual-donut-{key}").into(),
             ),
             Node::Heatmap {
@@ -853,7 +866,7 @@ impl VisualView {
                 rows.clone(),
                 columns.clone(),
                 *token,
-                self.motion,
+                self.motion.clone(),
                 format!("visual-heatmap-{key}").into(),
             ),
             Node::Progress {
@@ -868,7 +881,7 @@ impl VisualView {
                 *max,
                 detail.clone(),
                 *token,
-                self.motion,
+                self.motion.clone(),
             ),
             Node::Canvas {
                 width,
@@ -958,26 +971,16 @@ impl VisualView {
                                                     let face = &projection.faces[*index];
                                                     let mut fill = color(&face.color);
                                                     fill.l *= face.light;
-                                                    paint_path(
-                                                        &face.points,
-                                                        bounds.origin,
-                                                        1.,
-                                                        0.,
-                                                        true,
+                                                    window.paint_path(
+                                                        scene::placed(&face.path, bounds.origin),
                                                         fill,
-                                                        window,
                                                     );
                                                 }
                                                 scene::Surface::Stroke(index) => {
                                                     let stroke = &projection.strokes[*index];
-                                                    paint_path(
-                                                        &stroke.points,
-                                                        bounds.origin,
-                                                        1.,
-                                                        stroke.width,
-                                                        false,
+                                                    window.paint_path(
+                                                        scene::placed(&stroke.path, bounds.origin),
                                                         color(&stroke.color),
-                                                        window,
                                                     );
                                                 }
                                             }

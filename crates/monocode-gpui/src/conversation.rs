@@ -3248,21 +3248,44 @@ impl Conversation {
                 }
             }))
     }
+    /// The empty session's canvases hold a game engine and ink grids, so they
+    /// go once the session or its preference no longer shows them. A game in
+    /// play hands the keyboard back first.
+    fn retire_empty_canvases(
+        &mut self,
+        arcade: bool,
+        ink: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if arcade && let Some(arcade) = self.arcade.take() {
+            arcade.update(cx, |arcade, cx| arcade.release(window, cx));
+        }
+        if ink {
+            self.ink = None;
+        }
+    }
     // EmptySession.tsx: the composer centred under its question, or resting
     // where it will dock once a neighbouring pane squeezes it narrower than
     // the column. A narrow window alone keeps it centred.
-    fn empty(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn empty(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // A chat background replaces the canvas; the ink only lives in motion.
         let fill = cx
             .try_global::<crate::settings::Preferences>()
-            .map_or("ink", |p| {
+            .map_or("ink".to_owned(), |p| {
                 if p.chat_background.is_some() {
-                    "none"
+                    "none".to_owned()
                 } else {
-                    p.empty_session.as_str()
+                    p.empty_session.clone()
                 }
             });
-        let canvas_fill: Option<AnyElement> = match fill {
+        self.retire_empty_canvases(
+            fill != "games",
+            fill != "ink" || cx.reduce_motion(),
+            window,
+            cx,
+        );
+        let canvas_fill: Option<AnyElement> = match fill.as_str() {
             "games" => Some(
                 self.arcade
                     .get_or_insert_with(|| cx.new(crate::arcade::Arcade::new))
@@ -3675,6 +3698,35 @@ mod composer_motion_tests {
             .unwrap();
     }
     #[gpui::test]
+    fn leaving_the_empty_state_frees_its_canvases_and_hands_back_the_keyboard(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::settings::Preferences {
+                empty_session: "games".into(),
+                ..Default::default()
+            })
+        });
+        let window = window(cx, 1000.);
+        window
+            .update(cx, |c, w, cx| {
+                let arcade = c.arcade.clone().expect("the games canvas is shown");
+                arcade.update(cx, |arcade, cx| arcade.take_control(w, cx));
+                assert!(arcade.focus_handle(cx).is_focused(w));
+                c.summary.has_messages = true;
+                cx.notify();
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |c, w, cx| {
+                assert!(c.arcade.is_none() && c.ink.is_none());
+                assert!(c.input.focus_handle(cx).is_focused(w));
+            })
+            .unwrap();
+    }
+    #[gpui::test]
     fn reduced_motion_docks_the_first_submit_immediately(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
         let window = window(cx, 1000.);
@@ -3705,11 +3757,13 @@ impl Render for Conversation {
             ));
         }
         if self.settings.mono.is_some() {
+            self.retire_empty_canvases(true, true, window, cx);
             return self.render_mono(window, cx);
         }
         if !self.summary.has_messages {
             return self.empty(window, cx);
         }
+        self.retire_empty_canvases(true, true, window, cx);
         self.attachment_drop_target("session-chat", cx)
             .relative()
             .capture_action(

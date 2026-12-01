@@ -701,6 +701,8 @@ pub(crate) struct TranscriptView {
     source_bytes: usize,
     attachment_images: HashMap<String, gpui::Entity<attachments::Photo>>,
     visuals: HashMap<usize, visuals::CachedVisual>,
+    /// Entrance clocks by visual id, which outlive an evicted view.
+    visual_entrances: HashMap<String, crate::visuals::dither::Motion>,
     /// Visual ids the answers place in their prose.
     placed: HashSet<String>,
     /// Placed visuals by id: their message's start and document.
@@ -2520,6 +2522,7 @@ impl TranscriptView {
             source_bytes: 0,
             attachment_images: HashMap::new(),
             visuals: HashMap::new(),
+            visual_entrances: HashMap::new(),
             placed: HashSet::new(),
             published: Default::default(),
             history_position: None,
@@ -5167,7 +5170,7 @@ impl TranscriptView {
                     .w_full()
                     .when(group.is_some(), |d| {
                         d.pl(px(crate::activity::TILE_RAIL_INDENT))
-                            .child(crate::activity::tile_rail(tail))
+                            .child(crate::activity::tile_rail_branch(tail, true))
                     })
                     // A lone step leads with a tile like a group's, coloured by
                     // the kind of work; while it runs, its spinner sits there.

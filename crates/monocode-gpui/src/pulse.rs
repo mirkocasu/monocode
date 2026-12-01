@@ -64,7 +64,13 @@ impl Global for Clock {}
 /// or painting a loop, every time the loop is drawn. Returns false, and
 /// leases nothing, under reduced motion: draw the loop's resting frame.
 pub(crate) fn request(rate: Rate, window: &Window, cx: &mut App) -> bool {
-    request_inner(rate, window, cx, None)
+    request_inner(rate, window, cx, None, true)
+}
+
+/// [`request`] for motion the user drives, such as a game being played, which
+/// keeps its pace under reduced motion.
+pub(crate) fn request_unreduced(rate: Rate, window: &Window, cx: &mut App) {
+    request_inner(rate, window, cx, None, false);
 }
 
 /// Stream presentation uses the same coalesced 30Hz wakeup as decorative
@@ -75,7 +81,7 @@ pub(crate) fn request_frame(
     cx: &mut App,
     on_tick: impl FnOnce(&mut App) + 'static,
 ) -> bool {
-    request_inner(rate, window, cx, Some(Box::new(on_tick)))
+    request_inner(rate, window, cx, Some(Box::new(on_tick)), true)
 }
 
 fn request_inner(
@@ -83,8 +89,9 @@ fn request_inner(
     window: &Window,
     cx: &mut App,
     mut on_tick: Option<FrameCallback>,
+    reducible: bool,
 ) -> bool {
-    if cx.reduce_motion() {
+    if reducible && cx.reduce_motion() {
         return false;
     }
     let view = window.current_view();
