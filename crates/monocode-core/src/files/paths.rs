@@ -1,6 +1,44 @@
-//! Explorer helpers for the folders a create or move touches.
+//! Explorer helpers for the folders a create or move touches, and links
+//! resolved against a workspace.
 use super::name::path_segments;
 use crate::util::paths::{join_path, parent_path};
+use std::path::{Component, Path, PathBuf};
+
+/// Resolve an editor link against its workspace without touching disk.
+pub fn resolve_path(path: &Path, cwd: &Path) -> PathBuf {
+    if super::remote::is_remote(path) {
+        return path.to_path_buf();
+    }
+    if super::remote::is_remote(cwd) {
+        if let Some(remote) = crate::util::paths::parse_remote_path(&cwd.to_string_lossy()) {
+            let path = path.to_string_lossy();
+            let host = if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') {
+                path.into_owned()
+            } else {
+                join_path(&remote.host_path, &path)
+            };
+            return PathBuf::from(crate::util::paths::remote_path(
+                &remote.environment_id,
+                &host,
+            ));
+        }
+    }
+    let path = crate::util::env::expand_home(path);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        cwd.join(path)
+    };
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        if component == Component::ParentDir {
+            clean.pop();
+        } else if component != Component::CurDir {
+            clean.push(component);
+        }
+    }
+    clean
+}
 
 /// Folder to create into, given the explorer selection. `is_dir_at` reports
 /// whether a path is known to be a folder.

@@ -94,6 +94,11 @@ impl<'a> Git<'a> {
         self
     }
 
+    pub fn truncate_at_deadline(mut self) -> Self {
+        self.run = self.run.truncate_at_deadline();
+        self
+    }
+
     pub fn stdout(mut self, keep: Keep) -> Self {
         self.run = self.run.stdout(keep);
         self

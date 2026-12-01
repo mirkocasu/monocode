@@ -19,6 +19,7 @@ pub(crate) mod analysis;
 mod chrome;
 mod diff;
 mod file_actions;
+pub(crate) use file_actions::reveal;
 pub(crate) mod limits;
 mod media;
 #[cfg(test)]
@@ -119,7 +120,8 @@ pub(crate) fn file_location(raw: &str, cwd: &str) -> (String, Option<(usize, usi
         }
         path = String::from_utf8_lossy(&decoded).into_owned();
     }
-    let path = document::resolve_path(std::path::Path::new(&path), std::path::Path::new(cwd));
+    let path =
+        monocode_core::files::resolve_path(std::path::Path::new(&path), std::path::Path::new(cwd));
     (path.to_string_lossy().into_owned(), location)
 }
 
@@ -878,7 +880,7 @@ impl FileEditor {
         .detach();
     }
     fn reveal(&mut self, cx: &mut Context<Self>) {
-        let reveal = file_actions::reveal(&self.path, cx);
+        let reveal = file_actions::reveal(std::path::Path::new(&self.path), cx);
         cx.spawn(async move |this, cx| {
             if let Err(error) = reveal.await {
                 let _ = this.update(cx, |this, cx| {

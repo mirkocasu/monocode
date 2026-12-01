@@ -145,7 +145,7 @@ impl GitAction {
 impl Conversation {
     pub(super) fn remember_session_edits(&mut self, paths: Vec<String>) {
         for path in paths {
-            let path = monocode_core::files::document::resolve_path(
+            let path = monocode_core::files::resolve_path(
                 Path::new(&path),
                 Path::new(self.execution_cwd()),
             )

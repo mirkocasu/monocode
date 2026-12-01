@@ -126,7 +126,7 @@ pub fn session_changes(cwd: &Path, paths: &[String]) -> SessionChanges {
     let inside: Vec<String> = paths
         .iter()
         .filter(|path| !path.is_empty())
-        .map(|path| crate::files::document::resolve_path(Path::new(path), cwd))
+        .map(|path| crate::files::resolve_path(Path::new(path), cwd))
         // Resolve directory aliases even for deleted files, without following
         // a final symlink that Git tracks as a file in its own right.
         .map(|path| {

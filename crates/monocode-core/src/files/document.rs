@@ -52,8 +52,25 @@ pub struct TextDocument {
     pub text: String,
     pub line_ending: LineEnding,
     pub bom: bool,
-    /// Original bytes are retained to detect an external edit before saving.
-    pub disk: Vec<u8>,
+    /// What was read, to detect an external edit before saving.
+    pub disk: DiskStamp,
+}
+
+/// The length and hash of a file's bytes: enough to tell whether they
+/// changed, without keeping them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskStamp {
+    len: u64,
+    hash: [u8; 32],
+}
+impl DiskStamp {
+    pub fn of(bytes: &[u8]) -> Self {
+        use sha2::{Digest, Sha256};
+        Self {
+            len: bytes.len() as u64,
+            hash: Sha256::digest(bytes).into(),
+        }
+    }
 }
 #[derive(Debug)]
 pub enum Document {
@@ -96,42 +113,6 @@ impl Drop for TemporaryMedia {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
-}
-
-/// Resolve an editor link against its workspace without touching disk.
-pub fn resolve_path(path: &Path, cwd: &Path) -> PathBuf {
-    if super::remote::is_remote(path) {
-        return path.to_path_buf();
-    }
-    if super::remote::is_remote(cwd) {
-        if let Some(remote) = crate::util::paths::parse_remote_path(&cwd.to_string_lossy()) {
-            let path = path.to_string_lossy();
-            let host = if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') {
-                path.into_owned()
-            } else {
-                crate::util::paths::join_path(&remote.host_path, &path)
-            };
-            return PathBuf::from(crate::util::paths::remote_path(
-                &remote.environment_id,
-                &host,
-            ));
-        }
-    }
-    let path = expand_home(path);
-    let path = if path.is_absolute() {
-        path
-    } else {
-        cwd.join(path)
-    };
-    let mut clean = PathBuf::new();
-    for component in path.components() {
-        if component == std::path::Component::ParentDir {
-            clean.pop();
-        } else if component != std::path::Component::CurDir {
-            clean.push(component);
-        }
-    }
-    clean
 }
 
 pub fn read_document(path: &Path) -> Result<Document, String> {
@@ -256,7 +237,7 @@ fn temporary_media(bytes: &[u8], pdf: bool, path: &Path) -> Result<TemporaryMedi
 
 fn read_local_document(path: &Path) -> Result<Document, String> {
     let path = expand_home(path);
-    let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let mut file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err("Not a regular file".into());
@@ -281,9 +262,18 @@ fn read_local_document(path: &Path) -> Result<Document, String> {
         ));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_PREVIEW_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
+    // Only an image or PDF may be larger than text: the start says which.
+    let head = read_up_to(&mut file, HEAD_BYTES, &mut bytes)?;
+    if meta.len() > MAX_TEXT_BYTES as u64
+        && image_format(&bytes).is_none()
+        && !bytes.starts_with(PDF_MAGIC)
+        && !has_image_extension(&path)
+    {
+        return Ok(too_large_to_edit(MAX_TEXT_BYTES));
+    }
+    if head == HEAD_BYTES {
+        read_up_to(&mut file, MAX_PREVIEW_BYTES + 1 - HEAD_BYTES, &mut bytes)?;
+    }
     if bytes.len() as u64 > MAX_PREVIEW_BYTES {
         return Ok(Document::Unsupported(
             "File is too large to preview (maximum 32 MB).".into(),
@@ -297,6 +287,32 @@ fn read_local_document(path: &Path) -> Result<Document, String> {
         });
     }
     document_from_bytes(&path, bytes, MAX_TEXT_BYTES)
+}
+
+/// Enough of a file to recognise an image or PDF by its signature.
+const HEAD_BYTES: u64 = 16;
+
+/// Appends at most `limit` more bytes of `file` to `bytes`; how many it read.
+fn read_up_to(file: &mut std::fs::File, limit: u64, bytes: &mut Vec<u8>) -> Result<u64, String> {
+    let read = file
+        .take(limit)
+        .read_to_end(bytes)
+        .map_err(|e| e.to_string())? as u64;
+    #[cfg(test)]
+    READ.with(|total| total.set(total.get() + read));
+    Ok(read)
+}
+
+#[cfg(test)]
+thread_local! {
+    static READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn too_large_to_edit(max_text_bytes: usize) -> Document {
+    Document::Unsupported(format!(
+        "File is too large to edit (maximum {} MB).",
+        max_text_bytes / 1024 / 1024
+    ))
 }
 
 fn read_remote_bytes(path: &Path, run: &RemoteRunner<'_>) -> Result<Vec<u8>, String> {
@@ -319,26 +335,7 @@ fn document_from_bytes(
     bytes: Vec<u8>,
     max_text_bytes: usize,
 ) -> Result<Document, String> {
-    let format = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("png")
-    } else if bytes.starts_with(b"\xff\xd8\xff") {
-        Some("jpeg")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some("gif")
-    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        Some("webp")
-    } else if bytes.starts_with(b"\x00\x00\x01\x00") {
-        Some("ico")
-    } else if bytes.get(4..8) == Some(b"ftyp")
-        && matches!(bytes.get(8..12), Some(b"avif" | b"avis"))
-    {
-        Some("avif")
-    } else if bytes.starts_with(b"BM") {
-        Some("bmp")
-    } else {
-        None
-    };
-    if let Some(format) = format {
+    if let Some(format) = image_format(&bytes) {
         let (width, height) = image::ImageReader::new(std::io::Cursor::new(&bytes))
             .with_guessed_format()
             .ok()
@@ -355,23 +352,11 @@ fn document_from_bytes(
             height,
         });
     }
-    if path
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "bmp" | "ico"
-            )
-        })
-    {
+    if has_image_extension(path) {
         return Ok(Document::Unsupported("Not a readable image.".into()));
     }
     if bytes.len() > max_text_bytes {
-        return Ok(Document::Unsupported(format!(
-            "File is too large to edit (maximum {} MB).",
-            max_text_bytes / 1024 / 1024
-        )));
+        return Ok(too_large_to_edit(max_text_bytes));
     }
     if bytes.contains(&0) {
         return Ok(Document::Unsupported(
@@ -392,8 +377,42 @@ fn document_from_bytes(
         text,
         line_ending,
         bom,
-        disk: bytes,
+        disk: DiskStamp::of(&bytes),
     }))
+}
+
+/// The image format a file's first bytes announce.
+fn image_format(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some("webp")
+    } else if bytes.starts_with(b"\x00\x00\x01\x00") {
+        Some("ico")
+    } else if bytes.get(4..8) == Some(b"ftyp")
+        && matches!(bytes.get(8..12), Some(b"avif" | b"avis"))
+    {
+        Some("avif")
+    } else if bytes.starts_with(b"BM") {
+        Some("bmp")
+    } else {
+        None
+    }
+}
+
+fn has_image_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "bmp" | "ico"
+            )
+        })
 }
 
 const PDF_MAGIC: &[u8] = b"%PDF-";
@@ -438,12 +457,17 @@ impl TextDocument {
 }
 
 /// Preserve permissions and symlinks, and refuse to overwrite a changed file.
-pub fn save_document(path: &Path, document: &TextDocument, text: &str) -> Result<Vec<u8>, String> {
+pub fn save_document(
+    path: &Path,
+    document: &TextDocument,
+    text: &str,
+) -> Result<DiskStamp, String> {
     if text.len() > MAX_TEXT_BYTES || text.split('\n').any(|line| line.len() > MAX_LINE_BYTES) {
         return Err("Text exceeds the editor size limit.".into());
     }
     if super::remote::is_remote(path) {
-        if read_remote_bytes(path, &super::remote::run_remote_command)? != document.disk {
+        let disk = read_remote_bytes(path, &super::remote::run_remote_command)?;
+        if DiskStamp::of(&disk) != document.disk {
             return Err("The file changed on disk. Reload it before saving your edits.".into());
         }
         let bytes = document.encode(text);
@@ -452,7 +476,7 @@ pub fn save_document(path: &Path, document: &TextDocument, text: &str) -> Result
             "write_text_file",
             serde_json::json!({"path":path,"content":content}),
         )?;
-        return Ok(bytes);
+        return Ok(DiskStamp::of(&bytes));
     }
     let destination = std::fs::canonicalize(expand_home(path)).map_err(|e| e.to_string())?;
     if !matches_disk(&destination, &document.disk)? {
@@ -470,24 +494,25 @@ pub fn save_document(path: &Path, document: &TextDocument, text: &str) -> Result
         return Err("The file changed on disk. Reload it before saving your edits.".into());
     }
     staged.commit().map_err(|e| e.to_string())?;
-    Ok(bytes)
+    Ok(DiskStamp::of(&bytes))
 }
 
-fn matches_disk(path: &Path, expected: &[u8]) -> Result<bool, String> {
+fn matches_disk(path: &Path, expected: &DiskStamp) -> Result<bool, String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    if file.metadata().map_err(|e| e.to_string())?.len() != expected.len() as u64 {
+    if file.metadata().map_err(|e| e.to_string())?.len() != expected.len {
         return Ok(false);
     }
-    let mut bytes = Vec::with_capacity(expected.len());
-    file.take(expected.len() as u64 + 1)
+    let mut bytes = Vec::with_capacity(expected.len as usize);
+    file.take(expected.len + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    Ok(bytes == expected)
+    Ok(DiskStamp::of(&bytes) == *expected)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::resolve_path;
     #[test]
     fn remote_links_resolve_inside_the_host_and_text_keeps_host_limits() {
         let cwd = Path::new("remote://linux/home/code");
@@ -636,6 +661,39 @@ mod tests {
             Some(Document::Text(_))
         ));
         assert_eq!(*commands.borrow(), ["read_binary_file"]);
+    }
+    #[test]
+    fn text_over_the_edit_limit_is_refused_without_reading_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("server.log");
+        std::fs::write(&log, vec![b'x'; 30 * 1024 * 1024]).unwrap();
+        let before = READ.with(std::cell::Cell::get);
+        let Document::Unsupported(reason) = read_document(&log).unwrap() else {
+            panic!("expected a refusal")
+        };
+        assert_eq!(reason, "File is too large to edit (maximum 2 MB).");
+        assert_eq!(READ.with(std::cell::Cell::get) - before, HEAD_BYTES);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(3 * 1024 * 1024, 0);
+        std::fs::write(dir.path().join("large"), &png).unwrap();
+        assert!(matches!(
+            read_document(&dir.path().join("large")).unwrap(),
+            Document::Unsupported(reason) if reason == "Not a readable image."
+        ));
+    }
+    #[test]
+    fn a_text_document_keeps_a_stamp_of_its_bytes_not_a_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "line\n".repeat(100_000)).unwrap();
+        let Document::Text(doc) = read_document(&path).unwrap() else {
+            panic!("expected text")
+        };
+        assert_eq!(doc.disk, DiskStamp::of(&std::fs::read(&path).unwrap()));
+        std::fs::write(&path, "line\n".repeat(99_999) + "LINE\n").unwrap();
+        assert!(save_document(&path, &doc, "draft\n")
+            .unwrap_err()
+            .contains("changed on disk"));
     }
     #[test]
     fn one_line_ending_is_detected_and_written_back() {

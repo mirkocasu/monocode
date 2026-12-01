@@ -459,7 +459,7 @@ impl TranscriptView {
             let path = base.as_deref().map_or_else(
                 || file.path.clone(),
                 |base| {
-                    monocode_core::files::document::resolve_path(
+                    monocode_core::files::resolve_path(
                         std::path::Path::new(&file.path),
                         std::path::Path::new(base),
                     )

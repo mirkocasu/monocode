@@ -170,7 +170,9 @@ impl SettingsView {
                                 .debug_selector(move || format!("settings-reveal-tree-{ix}"))
                                 .child(icon("folder-open", 16.))
                                 .when(!t.missing, |d| {
-                                    d.on_click(move |_, _, cx| cx.reveal_path(&path))
+                                    d.on_click(move |_, _, cx| {
+                                        crate::file_editor::reveal(&path, cx).detach()
+                                    })
                                 }),
                             )
                             .child(

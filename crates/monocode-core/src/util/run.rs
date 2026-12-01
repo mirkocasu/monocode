@@ -82,6 +82,7 @@ pub struct Run<'a> {
     stdout: Keep,
     stderr: Keep,
     supervised: bool,
+    truncate_at_deadline: bool,
 }
 
 impl<'a> Run<'a> {
@@ -94,6 +95,7 @@ impl<'a> Run<'a> {
             stdout: Keep::All,
             stderr: Keep::All,
             supervised: false,
+            truncate_at_deadline: false,
         }
     }
 
@@ -152,6 +154,13 @@ impl<'a> Run<'a> {
 
     pub fn cancel(mut self, cancel: Option<&'a AtomicBool>) -> Self {
         self.cancel = cancel;
+        self
+    }
+
+    /// At the deadline, stop the child and return what it printed so far,
+    /// marked truncated, instead of failing.
+    pub fn truncate_at_deadline(mut self) -> Self {
+        self.truncate_at_deadline = true;
         self
     }
 
@@ -304,6 +313,30 @@ impl<'a> Run<'a> {
             Some(stop) => {
                 crate::process::terminate(&mut child);
                 match stop {
+                    Stop::TimedOut if self.truncate_at_deadline => {
+                        truncated = true;
+                        // The readers reach the end of what was printed once
+                        // the child is gone, unless something it started
+                        // still holds a pipe.
+                        let grace = Instant::now() + Duration::from_secs(1);
+                        while open > 0 {
+                            let left = grace.saturating_duration_since(Instant::now());
+                            match received.recv_timeout(left) {
+                                Ok(Event::Closed(stream)) => match stream {
+                                    Stream::Stdout => stdout.as_mut().map(Reader::close),
+                                    Stream::Stderr => stderr.as_mut().map(Reader::close),
+                                },
+                                Ok(Event::Overflowed(stream, kept)) => match stream {
+                                    Stream::Stdout => stdout.as_mut(),
+                                    Stream::Stderr => stderr.as_mut(),
+                                }
+                                .map(|reader| reader.kept = Some(kept)),
+                                Err(_) => break,
+                            };
+                            open -= 1;
+                        }
+                        child.try_wait().map_err(Failure::Wait)?
+                    }
                     Stop::TimedOut => return Err(Failure::TimedOut),
                     Stop::Cancelled => return Err(Failure::Cancelled),
                     Stop::Truncated => child.try_wait().map_err(Failure::Wait)?,
@@ -555,6 +588,19 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(!alive(pid), "{pid} outlived the run");
+    }
+
+    #[test]
+    fn a_child_truncated_at_its_deadline_keeps_what_it_printed() {
+        let started = Instant::now();
+        let output = sh("echo early; exec sleep 30")
+            .deadline(Duration::from_millis(300))
+            .truncate_at_deadline()
+            .run_blocking()
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(output.truncated);
+        assert_eq!(output.stdout, b"early\n");
     }
 
     #[test]

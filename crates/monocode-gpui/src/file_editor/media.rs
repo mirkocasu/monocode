@@ -659,7 +659,8 @@ impl MediaPreview {
                             file_actions::button("reveal-video", "Reveal")
                                 .bg(content(0.1))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    let reveal = file_actions::reveal(&this.path, cx);
+                                    let reveal =
+                                        file_actions::reveal(std::path::Path::new(&this.path), cx);
                                     cx.spawn(async move |this, cx| {
                                         if let Err(error) = reveal.await {
                                             let _ = this.update(cx, |_, cx| {

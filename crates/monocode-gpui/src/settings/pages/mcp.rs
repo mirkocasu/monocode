@@ -311,7 +311,9 @@ impl SettingsView {
                                     false,
                                 )
                                 .child("Show config")
-                                .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                                .on_click(move |_, _, cx| {
+                                    crate::file_editor::reveal(&path, cx).detach()
+                                }),
                             );
                         }
                         row
