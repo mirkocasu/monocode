@@ -1,4 +1,4 @@
-use super::*;
+use super::{app_views::SurfaceTab, *};
 use crate::search::{Event, SearchView, Sources};
 use monocode_core::search::Target;
 
@@ -62,103 +62,20 @@ impl Shell {
         width: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let active = self.app_search.is_some();
-        let close = active || width >= TAB_CLOSE_MIN_WIDTH;
-        div()
-            .id("search-title-tab")
-            .debug_selector(|| "search-title-tab".into())
-            .group("search-title-tab")
-            .role(Role::Tab)
-            .aria_label("Search")
-            .aria_selected(active)
-            .cursor_pointer()
-            .w(px(width))
-            .h(px(TITLE_BAR_HEIGHT))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .relative()
-            .child(
-                title_tab_plate(active, false)
-                    .text_color(content(if active { 1. } else { 0.5 }))
-                    .w_full()
-                    .min_w_0()
-                    .when(close && width >= TAB_CLOSE_MIN_WIDTH, |d| d.pr_7())
-                    .when(width < NARROW_TAB, |d| {
-                        d.px(px(((width - TAB_TILE.w) / 2.).max(0.)))
-                    })
-                    .gap(px(TAB_TILE_GAP))
-                    .group_hover("search-title-tab", |s| {
-                        s.text_color(content(1.)).bg(title_tab_fill(active, true))
-                    })
-                    .child(mark_tile(
-                        &TAB_TILE,
-                        Face::Neutral,
-                        icon("search", 14.).text_color(crate::tab_tile::tile_ink()),
-                    ))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .text_size(px(TITLE_TAB_TEXT_SIZE))
-                            .child("Search"),
-                    ),
-            )
-            .when(close, |d| {
-                d.child(
-                    div()
-                        .id("close-search-tab")
-                        .debug_selector(|| "close-search-tab".into())
-                        .role(Role::Button)
-                        .aria_label("Close Search")
-                        .absolute()
-                        .right_1()
-                        .top(px(10.))
-                        .size(px(20.))
-                        .rounded_sm()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .opacity(0.)
-                        .group_hover("search-title-tab", |s| s.opacity(1.))
-                        .hover(|s| s.bg(content(0.1)))
-                        .child(icon("close", 12.))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.close_search_tab(window, cx);
-                        })),
-                )
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event, _, cx| this.start_tab_drag(TitleTab::Search, event, cx)),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    this.open_menu(
-                        MenuTarget::SearchTab,
-                        Anchor::Point(event.position),
-                        window,
-                        cx,
-                    )
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Middle,
-                cx.listener(|this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.close_search_tab(window, cx);
-                }),
-            )
-            .on_click(cx.listener(|this, _, window, cx| {
-                if std::mem::take(&mut this.skip_tab_click) {
-                    return;
-                }
-                this.open_app_search(window, cx);
-            }))
+        self.surface_title_tab(
+            SurfaceTab {
+                tab: TitleTab::Search,
+                menu: MenuTarget::SearchTab,
+                label: "Search",
+                icon: "search",
+                id: "search-title-tab".into(),
+                group: "search-title-tab",
+                close_id: "close-search-tab".into(),
+                active: self.app_search.is_some(),
+            },
+            width,
+            cx,
+        )
     }
     pub(super) fn close_app_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(search) = self.app_search.take() {

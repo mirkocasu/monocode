@@ -14,10 +14,11 @@ impl Shell {
         !self.classic_surface_open(cx)
     }
 
-    pub(super) fn classic_app_surface_header(&self, cx: &App) -> AnyElement {
-        let view = self
-            .active_app_view
-            .expect("an application destination is open");
+    pub(super) fn classic_app_surface_header(
+        &self,
+        view: app_views::AppView,
+        cx: &App,
+    ) -> AnyElement {
         let inset = if !self.workspace.project_rail_open {
             self.strip_lead(cx) + 6.
         } else {
@@ -61,8 +62,11 @@ impl Shell {
             .into_any_element()
     }
 
-    pub(super) fn classic_mono_header(&self, cx: &mut Context<Self>) -> AnyElement {
-        let monos = self.monos.as_ref().expect("a Mono is open").clone();
+    pub(super) fn classic_mono_header(
+        &self,
+        monos: Entity<crate::monos::Monos>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let open = self.workspace.right_panel_open;
         let compact = !self.workspace.project_rail_open;
         let title = monos
