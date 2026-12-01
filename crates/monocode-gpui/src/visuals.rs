@@ -5,9 +5,7 @@ use gpui::{
     MouseButton, MouseMoveEvent, PathBuilder, Pixels, Point, Render, Role, SharedString, Stateful,
     Window, canvas, div, fill, point, prelude::*, px, relative, size,
 };
-use monocode_core::visual::{
-    Camera, Node, SceneObject, Shape, TextSize, ThemeColor, VisualDocument, VisualRuntime,
-};
+use monocode_core::visual::{Node, Shape, TextSize, ThemeColor, VisualDocument, VisualRuntime};
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
@@ -902,22 +900,14 @@ impl VisualView {
                 height,
                 shapes,
             } => drawing(*width, *height, shapes.clone()),
-            Node::Scene {
-                width: _,
-                height,
-                objects,
-                camera,
-            } => self.scene(key, *height, objects.clone(), camera.clone(), cx),
+            Node::Scene { height, .. } => self.scene(key, *height, cx),
         }
     }
-    fn scene(
-        &mut self,
-        key: String,
-        height: f32,
-        objects: Vec<SceneObject>,
-        camera: Camera,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// The scene reads its objects from the shared tree, and only when its
+    /// projection is stale, so an orbit drag copies none of its geometry.
+    fn scene(&mut self, key: String, height: f32, cx: &mut Context<Self>) -> AnyElement {
+        let tree = self.tree.clone();
+        let at = key.clone();
         let orbit = *self.orbits.entry(key.clone()).or_default();
         let wheel_key = key.clone();
         let reset_key = key.clone();
@@ -961,13 +951,19 @@ impl VisualView {
                                         || c.dimensions != dimensions
                                         || c.orbit != orbit
                                 }) {
+                                    let Some(Node::Scene {
+                                        objects, camera, ..
+                                    }) = tree.as_deref().and_then(|tree| node_at(tree, &at))
+                                    else {
+                                        return;
+                                    };
                                     *cached = Some(SceneCache {
                                         revision,
                                         dimensions,
                                         orbit,
                                         projection: Rc::new(scene::project(
-                                            &objects,
-                                            &camera,
+                                            objects,
+                                            camera,
                                             orbit,
                                             dimensions[0],
                                             dimensions[1],
