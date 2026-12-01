@@ -58,7 +58,7 @@ pub fn rewind_last_turn(
         .ok_or("The conversation has no saved provider session to rewind")?;
     // Remove the previous warm process before reverting its underlying session.
     // It must not later resume with a pre-revert in-memory context.
-    parked::discard_session(&request);
+    parked::forget(&parked::Binding::request(&request));
     let mut command = Command::new(&request.binary);
     crate::util::env::apply_gui_env(&mut command);
     command.envs(&request.settings.environment);

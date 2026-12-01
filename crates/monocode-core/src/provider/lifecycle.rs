@@ -2,6 +2,14 @@
 use super::*;
 static CONTROL_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// What the turn loop does after asking the provider to stop.
+pub(super) enum Stop {
+    /// Return at once. A turn still settling drains in the background.
+    Return,
+    /// Keep reading until the provider acknowledges the stop.
+    Await,
+}
+
 impl Protocol {
     pub(super) fn codex_elicitation(
         &mut self,
@@ -89,9 +97,10 @@ impl Protocol {
         Ok(events)
     }
 
-    /// A user Stop uses the provider's cancellation API before transport teardown.
-    /// Returns whether there is an active request whose acknowledgement can settle.
-    pub(super) fn interrupt(&mut self, stdin: &mut impl Write) -> Result<bool, String> {
+    /// A user Stop uses the provider's cancellation API before transport
+    /// teardown. A cancelled turn that still has to settle before its process
+    /// can be reused leaves `done` unset.
+    pub(super) fn interrupt(&mut self, stdin: &mut impl Write) -> Result<Stop, String> {
         let interrupt_id = format!(
             "native-interrupt-{}",
             CONTROL_SEQUENCE.fetch_add(1, Ordering::Relaxed)
@@ -106,9 +115,9 @@ impl Protocol {
                         stdin,
                         json!({"id":interrupt_id,"method":"turn/interrupt","params":{"threadId":thread,"turnId":turn}}),
                     )?;
-                    return Ok(true);
+                    return Ok(Stop::Await);
                 }
-                Ok(false)
+                Ok(Stop::Return)
             }
             Kind::Claude => {
                 // Deny outstanding permissions and skip questions before interrupt,
@@ -142,16 +151,19 @@ impl Protocol {
                     stdin,
                     json!({"type":"control_request","request_id":interrupt_id,"request":{"subtype":"interrupt"}}),
                 )?;
-                Ok(self.claude_prompt_sent)
+                Ok(Stop::Return)
             }
             kind if kind.is_pi() => {
                 self.pi_cancel(stdin)?;
-                Ok(self.follow_up_ready)
+                Ok(if self.follow_up_ready {
+                    Stop::Await
+                } else {
+                    Stop::Return
+                })
             }
             _ => {
-                let active = self.acp_active_session().is_some();
                 self.acp_cancel(stdin)?;
-                Ok(active)
+                Ok(Stop::Return)
             }
         }
     }

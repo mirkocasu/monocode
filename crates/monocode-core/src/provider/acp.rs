@@ -136,10 +136,11 @@ impl Protocol {
                 stdin,
             )?;
         }
-        // Tauri rejects the local prompt promise immediately after notifying;
-        // ACP does not promise a response to a cancelled prompt.
-        self.done = true;
+        // A cancelled prompt keeps streaming updates until the agent answers
+        // the prompt request, so that turn settles before its process is reused.
+        self.done = self.acp.stage != Stage::Prompt;
         if self.acp.session.is_empty() {
+            self.done = true;
             return Ok(());
         }
         write_json(

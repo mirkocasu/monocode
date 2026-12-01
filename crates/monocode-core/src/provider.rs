@@ -35,19 +35,23 @@ mod parked;
 mod pi;
 pub fn configure_idle_agents(limit: usize) {
     parked::configure(limit);
-    opencode::configure(limit);
 }
 pub fn keep_idle_agents(ids: Vec<i64>) {
     parked::keep(ids);
 }
 pub fn discard_worktree(path: &Path) {
     parked::discard_worktree(path);
-    opencode::discard_worktree(path);
 }
 pub fn forget_session(kind: Kind, provider_id: &str, account_id: &str, cwd: &Path) {
-    parked::forget_session(kind, provider_id, account_id, cwd);
     if kind == Kind::OpenCode {
         opencode::forget_session(provider_id, account_id, cwd);
+    } else {
+        parked::forget(&parked::Binding::session(
+            kind,
+            provider_id,
+            account_id,
+            cwd,
+        ));
     }
 }
 mod questions;
@@ -1609,17 +1613,17 @@ fn run_operation(
     let cached = eligible
         .then(|| parked::take(&parked::key(&request)))
         .flatten();
-    let (mut wire, mut protocol, warm) = if let Some(cached) = cached {
+    let (mut wire, mut protocol, warm) = if let Some(parked::Warm::Stdio(wire, cached)) = cached {
         let mut protocol = Protocol::new(request);
-        protocol.acp = cached.protocol.acp;
-        protocol.pi = cached.protocol.pi;
-        protocol.previous_turn = cached.protocol.active_turn;
-        (cached.wire, protocol, true)
+        protocol.acp = cached.acp;
+        protocol.pi = cached.pi;
+        protocol.previous_turn = cached.active_turn;
+        (wire, protocol, true)
     } else {
         if eligible {
             // A new process supersedes older warm launch configurations and
             // any cancelled process still draining for this provider binding.
-            parked::discard_session(&request);
+            parked::forget(&parked::Binding::request(&request));
         }
         (
             parked::Wire::spawn(&mut command, &request)?,
@@ -1678,10 +1682,7 @@ fn run_operation(
         loop {
             if cancel.load(Ordering::Relaxed) && !interrupted {
                 interrupted = true;
-                if !protocol.interrupt(&mut stdin)? {
-                    return Err("Stopped".into());
-                }
-                if protocol.request.kind == Kind::Claude {
+                if let lifecycle::Stop::Return = protocol.interrupt(&mut stdin)? {
                     return Err("Stopped".into());
                 }
             }
@@ -1898,7 +1899,7 @@ fn run_operation(
         && ((result.is_ok() && !cancel.load(Ordering::Relaxed))
             || (stop_confirmed && protocol.request.kind != Kind::Antigravity))
     {
-        parked::put(wire, protocol);
+        parked::park(wire, protocol);
     }
     result
 }

@@ -2,7 +2,7 @@
 //! v1 owns a local `serve` child; v2 connects to OpenCode's managed service.
 use super::*;
 use std::collections::VecDeque;
-use std::sync::{atomic::AtomicUsize, OnceLock};
+use std::sync::OnceLock;
 mod client;
 mod events;
 use client::Client;
@@ -26,8 +26,8 @@ impl Drop for StreamStop {
         }
     }
 }
-struct Server {
-    child: std::process::Child,
+pub(super) struct Server {
+    pub(super) child: std::process::Child,
     url: String,
     _registration: process::Registration,
     _account: crate::accounts::Tracked,
@@ -37,122 +37,14 @@ impl Drop for Server {
         process::terminate(&mut self.child);
     }
 }
-struct Idle {
-    server: Server,
-    session: String,
-    account_id: String,
-    cwd: PathBuf,
-    key: String,
-    at: Instant,
-    owner: Option<i64>,
-}
-static IDLE_LIMIT: AtomicUsize = AtomicUsize::new(0);
-fn idle() -> &'static Mutex<Vec<Idle>> {
-    static IDLE: OnceLock<Mutex<Vec<Idle>>> = OnceLock::new();
-    IDLE.get_or_init(Default::default)
-}
-pub(super) fn configure(limit: usize) {
-    IDLE_LIMIT.store(limit.min(5), Ordering::Relaxed);
-    thread::spawn(parked::enforce_idle_limit);
-}
-pub(super) fn idle_entries() -> Vec<(u32, Instant, Option<i64>)> {
-    idle()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .map(|entry| (entry.server.child.id(), entry.at, entry.owner))
-        .collect()
-}
-pub(super) fn retire_idle(pids: &std::collections::HashSet<u32>) {
-    let retired = {
-        let mut pool = idle().lock().unwrap_or_else(|e| e.into_inner());
-        let mut retired = Vec::new();
-        let mut index = 0;
-        while index < pool.len() {
-            if pids.contains(&pool[index].server.child.id()) {
-                retired.push(pool.remove(index));
-            } else {
-                index += 1;
-            }
-        }
-        retired
-    };
-    drop(retired);
-}
-pub(super) fn discard_worktree(cwd: &Path) {
-    let retired = {
-        let mut pool = idle().lock().unwrap_or_else(|e| e.into_inner());
-        let mut retired = Vec::new();
-        let mut index = 0;
-        while index < pool.len() {
-            if crate::util::paths::is_equal_or_inside(
-                &pool[index].cwd.to_string_lossy(),
-                &cwd.to_string_lossy(),
-            ) {
-                retired.push(pool.remove(index));
-            } else {
-                index += 1;
-            }
-        }
-        retired
-    };
-    drop(retired);
-}
 pub(super) fn forget_session(provider_id: &str, account_id: &str, cwd: &Path) {
     events::forget_session(provider_id, account_id, cwd);
-    let retired = {
-        let mut pool = idle().lock().unwrap_or_else(|e| e.into_inner());
-        let mut retired = Vec::new();
-        let mut index = 0;
-        while index < pool.len() {
-            if pool[index].session == provider_id
-                && pool[index].account_id == account_id
-                && pool[index].cwd == cwd
-            {
-                retired.push(pool.remove(index));
-            } else {
-                index += 1;
-            }
-        }
-        retired
-    };
-    drop(retired);
-}
-fn park(server: Server, request: &Request, session: String) {
-    if IDLE_LIMIT.load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    process::attribute(server.child.id(), None);
-    {
-        let mut pool = idle().lock().unwrap_or_else(|e| e.into_inner());
-        pool.push(Idle {
-            server,
-            session,
-            account_id: request.settings.account.id.clone(),
-            cwd: request.cwd.clone(),
-            key: parked::key(request),
-            at: Instant::now(),
-            owner: request.owner,
-        });
-    }
-    parked::enforce_idle_limit();
-    thread::spawn(|| {
-        thread::sleep(Duration::from_secs(3 * 60));
-        let retired = {
-            let mut pool = idle().lock().unwrap_or_else(|e| e.into_inner());
-            let mut retired = Vec::new();
-            let mut index = 0;
-            while index < pool.len() {
-                if pool[index].at.elapsed() >= Duration::from_secs(3 * 60) {
-                    retired.push(pool.remove(index));
-                } else {
-                    index += 1;
-                }
-            }
-            retired
-        };
-        drop(retired);
-    });
+    parked::forget(&parked::Binding::session(
+        Kind::OpenCode,
+        provider_id,
+        account_id,
+        cwd,
+    ));
 }
 fn command(request: &Request) -> Result<Command, String> {
     let mut command = Command::new(&request.binary);
@@ -287,24 +179,12 @@ fn connect(
         }
         return Ok((Client::new(url, directory, true, Some(password)), None));
     }
-    if let Some(id) = request.provider_id.as_deref() {
-        let found = {
-            let mut pool = idle().lock().unwrap_or_else(|e| e.into_inner());
-            let key = parked::key(request);
-            pool.iter()
-                .position(|idle| idle.session == id && idle.key == key)
-                .map(|index| pool.remove(index))
-        };
-        if let Some(mut found) = found {
-            if found.at.elapsed() < Duration::from_secs(3 * 60)
-                && matches!(found.server.child.try_wait(), Ok(None))
-            {
-                process::attribute(found.server.child.id(), request.owner);
-                return Ok((
-                    Client::new(found.server.url.clone(), directory, false, None),
-                    Some(found.server),
-                ));
-            }
+    if request.provider_id.is_some() {
+        if let Some(parked::Warm::OpenCode(server)) = parked::take(&parked::key(request)) {
+            return Ok((
+                Client::new(server.url.clone(), directory, false, None),
+                Some(server),
+            ));
         }
     }
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
@@ -533,7 +413,7 @@ pub(super) fn run(
     // cancelOpenCodeTurn does. A transport failure still retires its server.
     if result.is_ok() || (aborted && cancel.load(Ordering::Relaxed)) {
         if let Some(server) = server.take() {
-            park(server, &request, session);
+            parked::park_server(server, &request, &session);
         }
     }
     result.map(|_| None)
