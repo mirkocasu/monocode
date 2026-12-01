@@ -319,7 +319,7 @@ impl Inbox {
                     .is_some_and(|s| s.connected)
             })
             .collect::<Vec<_>>();
-        let items = self.visible_items(cx);
+        let visible = self.visible_indices(cx);
         let sources = div()
             .h(px(PANE_HEADER_HEIGHT))
             .px(px(8.))
@@ -465,124 +465,6 @@ impl Inbox {
         } else {
             "No matching issues or pull requests".into()
         };
-        let rows = items
-            .into_iter()
-            .map(|item| {
-                let key = item.key();
-                let active = self.selected.as_ref() == Some(&key);
-                let unread = self.state.seen.unseen(&item);
-                let sessions = self.related_sessions(&item).len();
-                let tracker = model::is_tracker(&item.provider);
-                let kind = if item.kind == "pr" {
-                    if item.provider == "gitlab" {
-                        "Merge request"
-                    } else {
-                        "Pull request"
-                    }
-                } else {
-                    "Issue"
-                };
-                let source = if tracker && !item.team_name.is_empty() {
-                    item.team_name.clone()
-                } else if !item.repo.is_empty() {
-                    item.repo.clone()
-                } else {
-                    self.project_label(&item.project_path)
-                };
-                let attention = attention_label(&item.attention_reason);
-                div()
-                    .id(SharedString::from(format!("inbox-item-{key}")))
-                    .role(Role::Button)
-                    .aria_label(item.title.clone())
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(content(0.))
-                    .cursor_pointer()
-                    .when(active, |d| d.bg(content(0.1)))
-                    .when(!active, |d| d.hover(|s| s.bg(content(0.05))))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_size(px(11.))
-                            .text_color(content(0.5))
-                            .child(provider_mark(&item.provider))
-                            .child(icon(status_icon(&item), 12.).text_color(status_color(&item)))
-                            .child(div().min_w_0().flex_1().truncate().child(format!(
-                                "{kind} · {}{}",
-                                item.reference(),
-                                if attention.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(" · {attention}")
-                                }
-                            )))
-                            .when(sessions > 0, |d| {
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(2.))
-                                        .text_color(accent_color())
-                                        .child(
-                                            icon("message-multiple", 12.)
-                                                .text_color(accent_color()),
-                                        )
-                                        .child(sessions.to_string()),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .text_color(content(0.45))
-                                    .child(relative_time(&item.updated_at)),
-                            )
-                            .when(unread, |d| {
-                                d.child(div().size(px(6.)).rounded_full().bg(accent_color()))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .mt(px(4.))
-                            .truncate()
-                            .text_size(px(13.))
-                            .line_height(px(18.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(content(1.))
-                            .child(item.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .mt(px(4.))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .text_size(px(11.))
-                                    .text_color(content(0.45))
-                                    .when(!tracker && !item.project_path.is_empty(), |d| {
-                                        d.child(self.project_mark(&item.project_path, 12.))
-                                    })
-                                    .child(div().min_w_0().truncate().child(source)),
-                            )
-                            .children(
-                                item.labels
-                                    .iter()
-                                    .take(2)
-                                    .map(|label| label_badge(label, true)),
-                            ),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| this.select(key.clone(), cx)))
-            })
-            .collect::<Vec<_>>();
         div()
             .relative()
             .w(px(self.state.list_width.clamp(240., 420.)))
@@ -594,7 +476,7 @@ impl Inbox {
             .flex_col()
             .child(sources)
             .when(!connected.is_empty(), |d| d.child(tools))
-            .child(
+            .child(if visible.is_empty() {
                 div()
                     .id("inbox-list-scroll")
                     .role(Role::ListBox)
@@ -605,10 +487,40 @@ impl Inbox {
                     .p(px(6.))
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
-                    .when(rows.is_empty(), |d| d.child(message(empty)))
-                    .children(rows),
-            )
+                    .child(message(empty))
+                    .into_any_element()
+            } else {
+                div()
+                    .id("inbox-list")
+                    .role(Role::ListBox)
+                    .aria_label("Inbox items")
+                    .min_h_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        gpui::uniform_list(
+                            "inbox-list-scroll",
+                            visible.len(),
+                            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                                visible[range]
+                                    .iter()
+                                    .filter_map(|&ix| this.snapshot.items.get(ix))
+                                    // The gap between rows, under each row: rows keep one height.
+                                    .map(|item| {
+                                        div().w_full().pb(px(2.)).child(this.list_row(item, cx))
+                                    })
+                                    .collect()
+                            }),
+                        )
+                        .min_h_0()
+                        .flex_1()
+                        .px(px(6.))
+                        .pt(px(6.))
+                        .pb(px(4.)),
+                    )
+                    .into_any_element()
+            })
             .child(
                 div()
                     .id("inbox-list-resize")
@@ -629,6 +541,121 @@ impl Inbox {
                         }),
                     ),
             )
+            .into_any_element()
+    }
+
+    fn list_row(&self, item: &Item, cx: &mut Context<Self>) -> AnyElement {
+        let key = item.key();
+        let active = self.selected.as_ref() == Some(&key);
+        let unread = self.state.seen.unseen(item);
+        let sessions = self.related_sessions(item).len();
+        let tracker = model::is_tracker(&item.provider);
+        let kind = if item.kind == "pr" {
+            if item.provider == "gitlab" {
+                "Merge request"
+            } else {
+                "Pull request"
+            }
+        } else {
+            "Issue"
+        };
+        let source = if tracker && !item.team_name.is_empty() {
+            item.team_name.clone()
+        } else if !item.repo.is_empty() {
+            item.repo.clone()
+        } else {
+            self.project_label(&item.project_path)
+        };
+        let attention = attention_label(&item.attention_reason);
+        div()
+            .id(SharedString::from(format!("inbox-item-{key}")))
+            .debug_selector(|| format!("inbox-item-{key}"))
+            .role(Role::Button)
+            .aria_label(item.title.clone())
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(content(0.))
+            .cursor_pointer()
+            .when(active, |d| d.bg(content(0.1)))
+            .when(!active, |d| d.hover(|s| s.bg(content(0.05))))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(11.))
+                    .text_color(content(0.5))
+                    .child(provider_mark(&item.provider))
+                    .child(icon(status_icon(item), 12.).text_color(status_color(item)))
+                    .child(div().min_w_0().flex_1().truncate().child(format!(
+                        "{kind} · {}{}",
+                        item.reference(),
+                        if attention.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {attention}")
+                        }
+                    )))
+                    .when(sessions > 0, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.))
+                                .text_color(accent_color())
+                                .child(icon("message-multiple", 12.).text_color(accent_color()))
+                                .child(sessions.to_string()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_color(content(0.45))
+                            .child(relative_time(&item.updated_at)),
+                    )
+                    .when(unread, |d| {
+                        d.child(div().size(px(6.)).rounded_full().bg(accent_color()))
+                    }),
+            )
+            .child(
+                div()
+                    .mt(px(4.))
+                    .truncate()
+                    .text_size(px(13.))
+                    .line_height(px(18.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(content(1.))
+                    .child(item.title.clone()),
+            )
+            .child(
+                div()
+                    .mt(px(4.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(11.))
+                            .text_color(content(0.45))
+                            .when(!tracker && !item.project_path.is_empty(), |d| {
+                                d.child(self.project_mark(&item.project_path, 12.))
+                            })
+                            .child(div().min_w_0().truncate().child(source)),
+                    )
+                    .children(
+                        item.labels
+                            .iter()
+                            .take(2)
+                            .map(|label| label_badge(label, true)),
+                    ),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.select(key.clone(), cx)))
             .into_any_element()
     }
 
@@ -3133,6 +3160,75 @@ mod tests {
                 });
             })
             .unwrap();
+    }
+    #[gpui::test]
+    fn a_long_inbox_builds_only_the_rows_in_view(cx: &mut TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(1100.), px(700.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|cx| {
+                        let store = Arc::new(Mutex::new(
+                            monocode_core::store::Store::open(std::path::Path::new(":memory:"))
+                                .unwrap(),
+                        ));
+                        let mut inbox = Inbox::new_inner(
+                            store,
+                            vec![],
+                            PathBuf::from("/private/tmp/inbox-regression"),
+                            false,
+                            cx,
+                        );
+                        let source = inbox.state.source.clone();
+                        inbox.snapshot.items = (1..=300)
+                            .map(|number| Item {
+                                provider: source.clone(),
+                                kind: "issue".into(),
+                                state: "open".into(),
+                                repo: "acme/app".into(),
+                                number,
+                                title: format!("Issue {number}"),
+                                ..Default::default()
+                            })
+                            .collect();
+                        inbox
+                    })
+                },
+            )
+            .unwrap()
+        });
+        let keys = window
+            .update(cx, |inbox, _, cx| {
+                assert_eq!(inbox.visible_indices(cx).len(), 300);
+                inbox
+                    .snapshot
+                    .items
+                    .iter()
+                    .map(Item::key)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let first = visual
+            .debug_bounds(format!("inbox-item-{}", keys[0]).leak())
+            .expect("the first row is in view");
+        let second = visual
+            .debug_bounds(format!("inbox-item-{}", keys[1]).leak())
+            .unwrap();
+        assert_eq!(second.top() - first.bottom(), px(2.), "rows keep their gap");
+        assert!(
+            visual
+                .debug_bounds(format!("inbox-item-{}", keys[299]).leak())
+                .is_none()
+        );
     }
     #[gpui::test]
     fn arriving_comment_preserves_the_readers_item_and_offset(cx: &mut TestAppContext) {
