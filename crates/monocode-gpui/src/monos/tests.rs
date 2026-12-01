@@ -483,7 +483,7 @@ fn checking_a_session_for_a_folder_or_card_does_not_load_it(cx: &mut TestAppCont
         json!({"type": "session", "sessionId": session}),
         cx,
     );
-    assert_eq!(card.recv().unwrap().unwrap()["state"], "Saved");
+    assert_eq!(card.recv().unwrap().unwrap()["state"], "draft");
     let stopped = call(
         &s,
         "stop",
@@ -682,7 +682,7 @@ fn session_search_ignores_surrounding_spaces(cx: &mut TestAppContext) {
                 title: "Fix the parser".into(),
                 harness: "codex".into(),
                 model: None,
-                origin_turn: 0,
+                origin: Default::default(),
                 notify_on_complete: false,
                 completed: false,
                 dismissed: false,

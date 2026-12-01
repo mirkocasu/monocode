@@ -196,6 +196,35 @@ impl Mono {
             .retain(|p| !p.trim().is_empty() && seen.insert(crate::util::paths::path_key(p)));
     }
 }
+/// The turn of a Mono's chat or habit run that started a launch: the session
+/// that ran it and the Mono's turn counter then. Launches of one origin are
+/// reported back together once all of them stop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "OriginWire")]
+pub struct Origin {
+    pub session: i64,
+    pub turn: u64,
+}
+/// Launches saved before an origin had parts hold both in one number: the
+/// session in the high 32 bits, the turn in the low ones.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OriginWire {
+    Packed(u64),
+    Parts { session: i64, turn: u64 },
+}
+impl From<OriginWire> for Origin {
+    fn from(wire: OriginWire) -> Self {
+        match wire {
+            OriginWire::Packed(packed) => Self {
+                session: (packed >> 32) as i64,
+                turn: packed & 0xffff_ffff,
+            },
+            OriginWire::Parts { session, turn } => Self { session, turn },
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Launch {
@@ -204,12 +233,19 @@ pub struct Launch {
     pub title: String,
     pub harness: String,
     pub model: Option<String>,
-    pub origin_turn: u64,
+    #[serde(alias = "originTurn")]
+    pub origin: Origin,
     pub notify_on_complete: bool,
     #[serde(default)]
     pub completed: bool,
     #[serde(default)]
     pub dismissed: bool,
+}
+impl Launch {
+    /// Started by `session`'s turn and not yet reported back or dismissed.
+    pub fn awaits(&self, session: i64) -> bool {
+        self.origin.session == session && !self.completed && !self.dismissed
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

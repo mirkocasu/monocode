@@ -215,7 +215,7 @@ pub(crate) struct Monos {
     run_hooks: scheduler::RunHooks,
     /// The minute the clock labels were last drawn for.
     clock_minute: u64,
-    completion_work: HashSet<(String, u64)>,
+    completion_work: HashSet<(String, mono::Origin)>,
     /// The open background dialog, centred in the window it opened in.
     background: Option<(
         Entity<crate::project_settings::BackgroundDialog>,

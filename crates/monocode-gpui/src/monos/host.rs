@@ -1,6 +1,7 @@
 //! Capability-checked app actions used by Mono provider subprocesses.
 use super::*;
 use crate::app_calls;
+use monocode_core::mono::cards::{Card, LaunchState};
 use monocode_core::mono::{Document, Launch, api::Action, bridge::Call, files, memory};
 use monocode_core::{app_access as app, session_groups::Groups, time::now_ms};
 use serde_json::{Value, json};
@@ -122,7 +123,10 @@ impl Monos {
                                     title: summary.title.clone(),
                                     harness: summary.provider.clone(),
                                     model: settings.model.clone(),
-                                    origin_turn: ((caller as u64) << 32) | origin,
+                                    origin: mono::Origin {
+                                        session: caller,
+                                        turn: origin,
+                                    },
                                     notify_on_complete: flag(
                                         &call.input,
                                         "notifyOnComplete",
@@ -417,7 +421,10 @@ impl Monos {
                                         launch.completed = false;
                                         launch.dismissed = false;
                                         launch.notify_on_complete = true;
-                                        launch.origin_turn = ((call.session as u64) << 32) | origin;
+                                        launch.origin = mono::Origin {
+                                            session: call.session,
+                                            turn: origin,
+                                        };
                                     } else {
                                         let summary = &view.read(cx).summary;
                                         m.launches.push(Launch {
@@ -426,7 +433,10 @@ impl Monos {
                                             title: summary.title.clone(),
                                             harness: summary.provider.clone(),
                                             model: view.read(cx).mono_model(),
-                                            origin_turn: ((call.session as u64) << 32) | origin,
+                                            origin: mono::Origin {
+                                                session: call.session,
+                                                turn: origin,
+                                            },
                                             notify_on_complete: true,
                                             completed: false,
                                             dismissed: false,
@@ -562,13 +572,18 @@ impl Monos {
                         return;
                     }
                 };
-                card["id"] = json!(monocode_core::util::ids::new_id());
-                if card["type"] == "session" {
-                    let session = card["sessionId"].as_i64().unwrap();
+                card.set_id(monocode_core::util::ids::new_id());
+                if let Card::Session {
+                    session_id,
+                    title,
+                    state,
+                    ..
+                } = &mut card
+                {
                     let view = self
                         .owner
                         .upgrade()
-                        .and_then(|o| o.read(cx).mono_session_view(session, cx))
+                        .and_then(|o| o.read(cx).mono_session_view(*session_id, cx))
                         .filter(|v| mono.works_on(&v.cwd));
                     let Some(view) = view else {
                         self.finish_call(
@@ -578,34 +593,33 @@ impl Monos {
                         );
                         return;
                     };
-                    card["title"] = json!(view.title);
-                    card["state"] = json!(if view.busy { "Working" } else { "Saved" });
+                    *title = Some(view.title);
+                    *state = Some(LaunchState::of_summary(
+                        view.needs_input,
+                        view.busy,
+                        view.has_messages,
+                    ));
                 }
-                if card["type"] == "pr" {
+                if let Card::Pr { repo, number, .. } = &card {
                     let cwd = mono.projects.first().cloned().unwrap_or_else(|| {
                         monocode_core::util::env::home()
                             .map_or(".".into(), |home| home.display().to_string())
                     });
+                    let (repo, number) = (repo.clone(), *number);
                     self.call_work(
                         call,
                         target,
                         move |_| {
-                            let metadata = mono::cards::pull_request(
-                                &cwd,
-                                card["repo"].as_str(),
-                                card["number"].as_u64().unwrap(),
-                            )?;
-                            for key in
-                                ["title", "state", "url", "isDraft", "additions", "deletions"]
-                            {
-                                card[key] = metadata[key].clone();
-                            }
-                            Ok((card.clone(), Effect::Card(card)))
+                            let details = mono::cards::pull_request(&cwd, repo.as_deref(), number)?;
+                            card.set_pull_request(&details);
+                            let value = card.to_value();
+                            Ok((value.clone(), Effect::Card(value)))
                         },
                         cx,
                     );
                     return;
                 }
+                let card = card.to_value();
                 self.hold_card(call.session, &mono.id, card.clone());
                 self.save(cx);
                 Ok(card)
@@ -756,10 +770,10 @@ if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=ena
                 .launches
                 .iter()
                 .filter(|l| l.notify_on_complete && !l.completed && !l.dismissed)
-                .map(|l| l.origin_turn)
+                .map(|l| l.origin)
                 .collect();
             for group in groups {
-                let source = (group >> 32) as i64;
+                let source = group.session;
                 if self
                     .chats
                     .values()
@@ -772,10 +786,7 @@ if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=ena
                     .launches
                     .iter()
                     .filter(|l| {
-                        l.origin_turn == group
-                            && l.notify_on_complete
-                            && !l.completed
-                            && !l.dismissed
+                        l.origin == group && l.notify_on_complete && !l.completed && !l.dismissed
                     })
                     .collect();
                 if !children.is_empty()
@@ -821,9 +832,9 @@ if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=ena
                 let report=work.await;
                 let _=this.update(cx,|this,cx|{
                     this.completion_work.remove(&(id.clone(),group));
-                    if let Some(mono)=this.roster.get_mut(&id){for launch in &mut mono.launches{if launch.origin_turn==group{launch.completed=true;}}}
+                    if let Some(mono)=this.roster.get_mut(&id){for launch in &mut mono.launches{if launch.origin==group{launch.completed=true;}}}
                     let message=format!("[Delegated work completed]\nAll sessions in this group have stopped. Inspect their results and give an integrated update.\n\n{report}");
-                    let source=(group>>32) as i64;
+                    let source=group.session;
                     if let Some(run)=this.running.get_mut(&source){run.mailbox.push(message);this.save(cx);this.habit_changed(source,cx);}else{this.enqueue(&id,message,Vec::new(),true,cx);this.ensure_chat(&id,cx);}
                 });
             }).detach();

@@ -269,7 +269,7 @@ impl super::Mono {
                 .iter()
                 .find(|old| old.session_id == launch.session_id)
             {
-                launch.origin_turn = previous.origin_turn;
+                launch.origin = previous.origin;
                 launch.notify_on_complete = previous.notify_on_complete;
                 launch.completed = previous.completed;
                 launch.dismissed = previous.dismissed;

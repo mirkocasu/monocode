@@ -280,3 +280,47 @@ fn subsessions_normalize_away_when_everything_is_inherited() {
     };
     assert_eq!(orphan.normalized(), None);
 }
+
+#[test]
+fn a_launch_origin_keeps_a_53_bit_session_id_and_reads_the_packed_form() {
+    let shared_schema_session = (1_i64 << 52) + 12_345;
+    let launch = |origin: Origin| Launch {
+        session_id: 9,
+        cwd: "/project".into(),
+        title: "Review".into(),
+        harness: "codex".into(),
+        model: None,
+        origin,
+        notify_on_complete: true,
+        completed: false,
+        dismissed: false,
+    };
+    let origin = Origin {
+        session: shared_schema_session,
+        turn: 7,
+    };
+    let saved = serde_json::to_string(&launch(origin)).unwrap();
+    let back: Launch = serde_json::from_str(&saved).unwrap();
+    assert_eq!(back.origin, origin);
+    assert!(back.awaits(shared_schema_session));
+    assert!(
+        !back.awaits(12_345),
+        "the low bits alone are not the session"
+    );
+
+    let mut legacy: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    legacy.as_object_mut().unwrap().remove("origin");
+    legacy["originTurn"] = ((3_u64 << 32) | 9).into();
+    let migrated: Launch = serde_json::from_value(legacy).unwrap();
+    assert_eq!(
+        migrated.origin,
+        Origin {
+            session: 3,
+            turn: 9
+        }
+    );
+
+    let mut done = back;
+    done.completed = true;
+    assert!(!done.awaits(shared_schema_session));
+}
