@@ -667,11 +667,8 @@ impl Service {
         ensure_tables(&conn).map_err(|e| e.to_string())?;
         Ok(Self { conn })
     }
-    fn lock_conn(&mut self) -> Result<&mut Connection, String> {
-        Ok(&mut self.conn)
-    }
     pub fn list(&mut self) -> Result<Vec<Automation>, String> {
-        let conn = self.lock_conn()?;
+        let conn = &mut self.conn;
         list(conn)
     }
 
@@ -679,7 +676,7 @@ impl Service {
         let now = crate::time::now_ms() as i64;
         validate_upsert(&automation, now)?;
         let triggers = Some(normalize_triggers(&automation));
-        let conn = self.lock_conn()?;
+        let conn = &mut self.conn;
         let previous = get(conn, &automation.id)?;
         let created_at = previous
             .as_ref()
@@ -730,7 +727,7 @@ impl Service {
 
     pub fn delete(&mut self, id: &str) -> Result<(), String> {
         validate_id(id, "automation")?;
-        let conn = self.lock_conn()?;
+        let conn = &mut self.conn;
         conn.execute("DELETE FROM automations WHERE id = ?1", [id])
             .map_err(|error| error.to_string())?;
         Ok(())
@@ -738,7 +735,7 @@ impl Service {
 
     pub fn runs(&mut self, automation_id: &str) -> Result<Vec<AutomationRun>, String> {
         validate_id(automation_id, "automation")?;
-        let conn = self.lock_conn()?;
+        let conn = &mut self.conn;
         let mut runs = list_runs(conn, automation_id)?;
         // Launch prompts can be large and are only needed by restart recovery, not
         // by the run-history surface.
@@ -753,7 +750,7 @@ impl Service {
         started_before: i64,
         now: i64,
     ) -> Result<Vec<DueAutomationRun>, String> {
-        let conn = self.lock_conn()?;
+        let conn = &mut self.conn;
         let tx = conn.transaction().map_err(|error| error.to_string())?;
         let mut statement = tx
             .prepare(
@@ -820,7 +817,7 @@ impl Service {
 
     pub fn run_now(&mut self, automation_id: &str, now: i64) -> Result<AutomationRun, String> {
         validate_id(automation_id, "automation")?;
-        let conn = self.lock_conn()?;
+        let conn = &mut self.conn;
         let tx = conn.transaction().map_err(|error| error.to_string())?;
         let mut automation =
             get(&tx, automation_id)?.ok_or_else(|| "Automation not found.".to_string())?;
@@ -846,7 +843,7 @@ impl Service {
         if next_run_at <= expected_next_run_at {
             return Err("The following automation occurrence must advance the schedule.".into());
         }
-        let conn = self.lock_conn()?;
+        let conn = &mut self.conn;
         let tx = conn.transaction().map_err(|error| error.to_string())?;
         let current =
             get(&tx, automation_id)?.ok_or_else(|| "Automation not found.".to_string())?;
@@ -918,7 +915,7 @@ impl Service {
         } else {
             now
         };
-        let conn = self.lock_conn()?;
+        let conn = &mut self.conn;
         let tx = conn.transaction().map_err(|error| error.to_string())?;
         let mut automation =
             get(&tx, automation_id)?.ok_or_else(|| "Automation not found.".to_string())?;
@@ -974,7 +971,7 @@ impl Service {
         ) {
             return Err("Invalid automation run status.".into());
         }
-        let conn = self.lock_conn()?;
+        let conn = &mut self.conn;
         let tx = conn.transaction().map_err(|error| error.to_string())?;
         let raw = tx
             .query_row(
@@ -1275,16 +1272,8 @@ impl Service {
 }
 
 /// Matches the original Inbox appeared-event filters before using the durable
-/// claim ledger. Polling, restarting and overlapping refreshes cannot rerun an item.
-pub fn claim_inbox_events(
-    service: &mut Service,
-    items: &[crate::inbox::Item],
-    now: i64,
-) -> Result<Vec<DueAutomationRun>, String> {
-    claim_inbox_events_retry(service, items, now).map(|(runs, _)| runs)
-}
-
-/// A failed match leaves its Inbox item retryable while successful claims are
+/// claim ledger. Polling, restarting and overlapping refreshes cannot rerun an
+/// item. A failed match leaves its Inbox item retryable while successful claims are
 /// still returned for dispatch. The ledger makes retries of partial batches safe.
 pub fn claim_inbox_events_retry(
     service: &mut Service,
@@ -1437,6 +1426,14 @@ pub fn claim_inbox_events_retry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn claim_inbox_events(
+        service: &mut Service,
+        items: &[crate::inbox::Item],
+        now: i64,
+    ) -> Result<Vec<DueAutomationRun>, String> {
+        claim_inbox_events_retry(service, items, now).map(|(runs, _)| runs)
+    }
 
     fn local_at(value: &str) -> i64 {
         let naive = chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S").unwrap();

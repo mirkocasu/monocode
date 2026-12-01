@@ -178,7 +178,6 @@ pub fn azure_devops_list_work_items(
     app: PathBuf,
     cwd: String,
     kind: String,
-    assigned_to_me: bool,
     state: String,
     limit: Option<u32>,
 ) -> Result<Vec<AzureDevOpsWorkItem>, String> {
@@ -188,7 +187,6 @@ pub fn azure_devops_list_work_items(
         &config,
         &repo,
         &kind,
-        assigned_to_me,
         &state,
         limit.unwrap_or(DEFAULT_LIMIT),
     )
@@ -250,7 +248,6 @@ fn azure_devops_list_work_items_for(
     config: &AzureDevOpsConfig,
     repo: &str,
     kind: &str,
-    assigned_to_me: bool,
     state: &str,
     limit: u32,
 ) -> Result<Vec<AzureDevOpsWorkItem>, String> {
@@ -258,14 +255,9 @@ fn azure_devops_list_work_items_for(
     let (project, repo_name) = split_repo(repo)?;
     let limit = limit.clamp(1, 100);
     if kind == "pr" {
-        let me = if assigned_to_me {
-            Some(azure_current_user_id(config)?)
-        } else {
-            None
-        };
-        return azure_list_prs_for(config, &project, &repo_name, me.as_deref(), state, limit);
+        return azure_list_prs_for(config, &project, &repo_name, state, limit);
     }
-    azure_list_wit_for(config, Some(&project), assigned_to_me, state, limit)
+    azure_list_wit_for(config, Some(&project), false, state, limit)
 }
 
 fn azure_devops_list_todos_for(
@@ -483,41 +475,17 @@ fn azure_list_prs_for(
     config: &AzureDevOpsConfig,
     project: &str,
     repo_name: &str,
-    assigned_user_id: Option<&str>,
     state: &str,
     limit: u32,
 ) -> Result<Vec<AzureDevOpsWorkItem>, String> {
     let repo = format!("{project}/{repo_name}");
-    let reviewer = assigned_user_id.map(str::trim).filter(|id| !id.is_empty());
     if state.trim().eq_ignore_ascii_case("all") {
-        let mut active = azure_fetch_prs(
-            config,
-            project,
-            repo_name,
-            &repo,
-            "active",
-            limit * 2,
-            reviewer,
-        )?;
-        let mut completed = azure_fetch_prs(
-            config,
-            project,
-            repo_name,
-            &repo,
-            "completed",
-            limit * 2,
-            reviewer,
-        )?;
+        let mut active = azure_fetch_prs(config, project, repo_name, &repo, "active", limit * 2)?;
+        let mut completed =
+            azure_fetch_prs(config, project, repo_name, &repo, "completed", limit * 2)?;
         // Abandoned PRs surface through the "all" view too, like closed GitHub PRs.
-        let mut abandoned = azure_fetch_prs(
-            config,
-            project,
-            repo_name,
-            &repo,
-            "abandoned",
-            limit * 2,
-            reviewer,
-        )?;
+        let mut abandoned =
+            azure_fetch_prs(config, project, repo_name, &repo, "abandoned", limit * 2)?;
         let mut items = Vec::new();
         items.append(&mut active);
         items.append(&mut completed);
@@ -526,7 +494,7 @@ fn azure_list_prs_for(
         items.truncate(limit as usize);
         return Ok(items);
     }
-    azure_fetch_prs(config, project, repo_name, &repo, "active", limit, reviewer)
+    azure_fetch_prs(config, project, repo_name, &repo, "active", limit)
 }
 
 fn azure_fetch_prs(
@@ -536,17 +504,12 @@ fn azure_fetch_prs(
     repo: &str,
     status: &str,
     limit: u32,
-    reviewer_id: Option<&str>,
 ) -> Result<Vec<AzureDevOpsWorkItem>, String> {
-    let reviewer = reviewer_id
-        .map(|id| format!("&searchCriteria.reviewerId={}", encode_segment(id)))
-        .unwrap_or_default();
     let path = format!(
-        "/{}/_apis/git/repositories/{}/pullrequests?searchCriteria.status={}{}&$top={}&api-version={}",
+        "/{}/_apis/git/repositories/{}/pullrequests?searchCriteria.status={}&$top={}&api-version={}",
         encode_segment(project),
         encode_segment(repo_name),
         status,
-        reviewer,
         limit.clamp(1, 100),
         API_VERSION
     );
@@ -1949,12 +1912,12 @@ fn valid_repo_parts(project: &str, repo: &str) -> bool {
 
 // ---- Config storage ----
 
-fn config_path(app: &Path) -> Result<PathBuf, String> {
-    Ok(app.join("azure-devops-config.json"))
+fn config_path(app: &Path) -> PathBuf {
+    app.join("azure-devops-config.json")
 }
 
 fn read_config(app: &Path) -> Result<Option<AzureDevOpsConfig>, String> {
-    let path = config_path(app)?;
+    let path = config_path(app);
     match fs::read_to_string(path) {
         Ok(raw) => {
             let mut config: AzureDevOpsConfig = serde_json::from_str(&raw)
@@ -1977,7 +1940,7 @@ fn require_config(app: &Path) -> Result<AzureDevOpsConfig, String> {
 }
 
 fn write_config(app: &Path, config: &AzureDevOpsConfig) -> Result<(), String> {
-    let path = config_path(app)?;
+    let path = config_path(app);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
@@ -1986,7 +1949,7 @@ fn write_config(app: &Path, config: &AzureDevOpsConfig) -> Result<(), String> {
 }
 
 fn delete_config(app: &Path) -> Result<(), String> {
-    let path = config_path(app)?;
+    let path = config_path(app);
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),

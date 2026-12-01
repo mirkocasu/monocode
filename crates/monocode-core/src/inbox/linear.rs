@@ -625,12 +625,12 @@ fn display_name(node: Option<&Value>) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn token_path(app: &Path) -> Result<PathBuf, String> {
-    Ok(app.join("linear-token"))
+fn token_path(app: &Path) -> PathBuf {
+    app.join("linear-token")
 }
 
 fn read_token(app: &Path) -> Result<Option<String>, String> {
-    let path = token_path(app)?;
+    let path = token_path(app);
     match fs::read_to_string(&path) {
         Ok(raw) => {
             let token = raw.trim().to_string();
@@ -650,7 +650,7 @@ fn require_token(app: &Path) -> Result<String, String> {
 }
 
 fn write_token(app: &Path, token: &str) -> Result<(), String> {
-    let path = token_path(app)?;
+    let path = token_path(app);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
@@ -658,7 +658,7 @@ fn write_token(app: &Path, token: &str) -> Result<(), String> {
 }
 
 fn delete_token(app: &Path) -> Result<(), String> {
-    let path = token_path(app)?;
+    let path = token_path(app);
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -675,7 +675,7 @@ mod tests {
     fn reconnecting_makes_an_old_readable_token_file_private() {
         use std::os::unix::fs::PermissionsExt;
         let app = tempfile::tempdir().unwrap();
-        let path = token_path(app.path()).unwrap();
+        let path = token_path(app.path());
         fs::write(&path, "old-token").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         write_token(app.path(), "new-token").unwrap();

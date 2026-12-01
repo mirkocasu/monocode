@@ -762,14 +762,12 @@ impl Service {
                                 kind,
                                 state.filters.assigned_to_me,
                                 state.filters.fetch_state(),
-                                "",
                                 limit,
                             )?)?,
                             "gitlab" => convert(gitlab::gitlab_list_work_items(
                                 self.data_dir.clone(),
                                 project.to_string_lossy().into_owned(),
                                 kind.into(),
-                                false,
                                 state.filters.fetch_state().into(),
                                 Some(limit),
                             )?)?,
@@ -777,7 +775,6 @@ impl Service {
                                 self.data_dir.clone(),
                                 project.to_string_lossy().into_owned(),
                                 kind.into(),
-                                false,
                                 state.filters.fetch_state().into(),
                                 Some(limit),
                             )?)?,
@@ -907,9 +904,6 @@ impl Service {
         }
     }
     pub fn diff(&self, item: &Item) -> Result<Diff, String> {
-        self.diff_context(item, false)
-    }
-    pub fn diff_context(&self, item: &Item, full_context: bool) -> Result<Diff, String> {
         match item.provider.as_str() {
             "gitlab" => convert(gitlab::gitlab_mr_diff(
                 self.data_dir.clone(),
@@ -925,7 +919,6 @@ impl Service {
                 self.project(item),
                 &item.repo,
                 item.number,
-                full_context,
             )?),
             _ => Err("This issue has no pull request diff".into()),
         }
@@ -986,15 +979,6 @@ fn gh_root(cwd: &Path) -> PathBuf {
 /// Inbox reads must fail, not hang the list (and the Mono habits that fetch
 /// it), when git stalls.
 pub(super) const GIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
-
-pub(super) fn git_failure(failure: crate::util::run::Failure) -> String {
-    match failure {
-        crate::util::run::Failure::Start(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            "git is not installed. Install git and check again.".into()
-        }
-        failure => format!("git failed: {failure}"),
-    }
-}
 
 pub(super) fn run_gh(root: &Path, args: &[&str], allow_empty: bool) -> Result<String, String> {
     let output = crate::util::gh::gh(root)
