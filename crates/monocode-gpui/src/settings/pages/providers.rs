@@ -1,7 +1,8 @@
+use crate::ui::secondary_button;
 use crate::{
     settings::{
         ModelChoice, SettingsView,
-        widgets::{OptionIcon, note, secondary_button},
+        widgets::{OptionIcon, note},
     },
     theme::*,
 };

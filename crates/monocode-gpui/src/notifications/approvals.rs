@@ -215,10 +215,11 @@ impl Render for ApprovalNotices {
                                                     .items_center()
                                                     .gap_1()
                                                     .text_size(px(11.))
-                                                    .text_color(gpui::rgb(0xffb900))
+                                                    .text_color(gpui::rgb(crate::ui::WARNING))
                                                     .child(
-                                                        icon("circle-alert", 14.)
-                                                            .text_color(gpui::rgb(0xffb900)),
+                                                        icon("circle-alert", 14.).text_color(
+                                                            gpui::rgb(crate::ui::WARNING),
+                                                        ),
                                                     )
                                                     .child(if input.kind == InputKind::Question {
                                                         "Question"

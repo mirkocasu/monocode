@@ -774,7 +774,9 @@ impl Monos {
         let (label, color) = match run.outcome {
             Outcome::Posted => ("Messaged you", rgb(mono.color).into()),
             Outcome::Quiet => ("Nothing to report", content(0.25)),
-            Outcome::Failed | Outcome::Interrupted => ("Couldn't finish", rgb(0xf87171).into()),
+            Outcome::Failed | Outcome::Interrupted => {
+                ("Couldn't finish", rgb(crate::ui::DANGER).into())
+            }
         };
         let time = format!(
             "{}{}",
@@ -880,7 +882,11 @@ impl Monos {
                     ));
                 }
             } else if let Some(error) = &run.error {
-                body = body.child(div().text_color(rgb(0xf87171)).child(error.clone()));
+                body = body.child(
+                    div()
+                        .text_color(rgb(crate::ui::DANGER))
+                        .child(error.clone()),
+                );
             }
             card = card.child(body);
         }
@@ -1061,7 +1067,7 @@ impl Monos {
                                         .px_2()
                                         .pt_2()
                                         .text_size(px(12.))
-                                        .text_color(rgb(0xf87171))
+                                        .text_color(rgb(crate::ui::DANGER))
                                         .child(error),
                                 )
                             }),

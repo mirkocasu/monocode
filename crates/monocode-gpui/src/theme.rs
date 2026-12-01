@@ -653,6 +653,16 @@ pub(crate) fn diff_foreground(add: bool) -> Hsla {
         .unwrap_or_else(|| diff_palette("default", false)[index]);
     rgb(color).into()
 }
+/// The solid added and deleted colours: gutter marks and the scrollbar's
+/// overview, which follow the diff palette like every other diff surface.
+pub(crate) fn diff_markers() -> (u32, u32) {
+    TOKENS
+        .with(|t| t.borrow().as_ref().map(|t| (t.diff[0], t.diff[1])))
+        .unwrap_or_else(|| {
+            let palette = diff_palette("default", false);
+            (palette[0], palette[1])
+        })
+}
 pub(crate) fn diff_background(add: bool, gutter: bool) -> Hsla {
     let index = if add { 0 } else { 1 };
     let (color, strong) = TOKENS
@@ -713,6 +723,23 @@ mod composer_tests {
         assert_eq!(composer_blur(), 0.);
         assert_eq!(composer_border(false), content(0.1));
         assert_eq!(composer_border(true), content(0.2));
+    }
+
+    #[test]
+    fn diff_colours_follow_the_chosen_palette_and_theme() {
+        let mut preferences = crate::settings::Preferences::default();
+        configure(&preferences, false);
+        let green = diff_foreground(true);
+        assert_eq!(diff_markers(), (0x10b981, 0xf43f5e));
+
+        preferences.diff_palette = "colorblind".into();
+        configure(&preferences, false);
+        assert_eq!(diff_markers(), (0x388bfd, 0xdb6d28));
+        assert_ne!(diff_foreground(true), green);
+
+        preferences.theme = "light".into();
+        configure(&preferences, false);
+        assert_eq!(diff_markers(), (0x0969da, 0xbc4c00));
     }
 
     #[test]

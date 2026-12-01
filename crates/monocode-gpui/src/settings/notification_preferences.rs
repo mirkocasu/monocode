@@ -1,5 +1,6 @@
 //! Exact project identity and timestamp semantics of notificationPreferences.ts.
-use super::{Preferences, SettingsView, widgets::secondary_button};
+use super::{Preferences, SettingsView};
+use crate::ui::secondary_button;
 use crate::{
     input,
     notifications::{
@@ -971,7 +972,7 @@ impl SettingsView {
                                     .role(Role::Alert)
                                     .mt_3()
                                     .text_size(px(12.))
-                                    .text_color(gpui::rgb(0xff6467))
+                                    .text_color(gpui::rgb(crate::ui::DANGER))
                                     .child(custom.error.clone().unwrap_or_default()),
                             )
                         })

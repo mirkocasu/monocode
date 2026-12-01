@@ -80,7 +80,7 @@ impl Conversation {
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .child(icon("square-lock", 14.).text_color(gpui::rgb(0xfbbf24)))
+                    .child(icon("square-lock", 14.).text_color(gpui::rgb(crate::ui::WARNING)))
                     .child(
                         div()
                             .min_w_0()

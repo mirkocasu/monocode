@@ -3,8 +3,8 @@ use crate::{
     file_icons::file_type_icon,
     git_status::checkout,
     input::{self, Input},
-    right_panel::{RED_400, spinner, stroke, tabular},
     theme::*,
+    ui::{DANGER, spinner, stroke, tabular},
 };
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle, Role,
@@ -20,12 +20,6 @@ use std::{
     },
     time::Duration,
 };
-
-fn accent(alpha: f32) -> gpui::Hsla {
-    let mut color = accent_color();
-    color.a = alpha;
-    color
-}
 
 pub(crate) enum SearchEvent {
     Open {
@@ -375,7 +369,7 @@ impl Render for ProjectSearch {
                             .child(
                                 div()
                                     .rounded_full()
-                                    .bg(accent(0.2))
+                                    .bg(crate::ui::accent(0.2))
                                     .px(px(6.))
                                     .py(px(2.))
                                     .text_size(px(10.))
@@ -399,7 +393,7 @@ impl Render for ProjectSearch {
                                 (
                                     range,
                                     HighlightStyle {
-                                        background_color: Some(accent(0.35)),
+                                        background_color: Some(crate::ui::accent(0.35)),
                                         color: Some(content(1.)),
                                         ..Default::default()
                                     },
@@ -600,7 +594,7 @@ impl Render for ProjectSearch {
                     .py(px(6.))
                     .text_size(px(11.))
                     .text_color(if self.error.is_some() {
-                        rgb(RED_400).into()
+                        rgb(DANGER).into()
                     } else {
                         content(0.45)
                     })

@@ -1,8 +1,9 @@
+use crate::ui::{icon_action_sized as icon_action, secondary_button};
 use crate::{
     settings::{
         SettingsView,
         management::Target,
-        widgets::{icon_action, note, page_header, secondary_button},
+        widgets::{note, page_header},
     },
     theme::*,
 };
@@ -705,7 +706,7 @@ impl SettingsView {
                                 .id("skill-read-error")
                                 .role(Role::Alert)
                                 .text_size(px(12.))
-                                .text_color(gpui::rgb(0xf87171))
+                                .text_color(gpui::rgb(crate::ui::DANGER))
                                 .child(error.clone())
                                 .into_any_element()
                         } else if let Some(document) = document {

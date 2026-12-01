@@ -296,7 +296,7 @@ impl Shell {
                         .h(px(top_inset))
                         .flex_shrink_0()
                         .border_b_1()
-                        .border_color(crate::right_panel::stroke()),
+                        .border_color(crate::ui::stroke()),
                 )
             })
             .child(self.dock_header(&dock, true, window, cx))
@@ -645,7 +645,7 @@ impl Shell {
             .flex()
             .items_center()
             .border_b_1()
-            .border_color(crate::right_panel::stroke())
+            .border_color(crate::ui::stroke())
             .child(
                 div()
                     .id("terminal-tabs")
@@ -748,7 +748,7 @@ impl Shell {
                                             .text_size(px(13.))
                                             .map(|d| {
                                                 if active {
-                                                    d.bg(crate::right_panel::selection())
+                                                    d.bg(crate::ui::selection())
                                                         .text_color(content(1.))
                                                 } else if hovered {
                                                     d.bg(content(0.05)).text_color(content(1.))

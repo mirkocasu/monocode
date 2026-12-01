@@ -1,11 +1,10 @@
 //! AppearancePage, ChatBackgroundCard, workspace themes and AccentColorPicker.
 use crate::popover::{Align, Anchor, Side, popover};
 use crate::settings::{
-    SettingsEvent, SettingsView, SliderKind,
-    preferences::UI_SCALE_PERCENTS,
-    widgets::{OptionIcon, secondary_button},
+    SettingsEvent, SettingsView, SliderKind, preferences::UI_SCALE_PERCENTS, widgets::OptionIcon,
 };
 use crate::theme::*;
+use crate::ui::secondary_button;
 use gpui::{
     AnyElement, Context, Focusable, Role, SharedString, Window, div, linear_color_stop,
     linear_gradient, prelude::*, px, rgb,

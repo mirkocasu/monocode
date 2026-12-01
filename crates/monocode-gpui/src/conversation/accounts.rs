@@ -56,18 +56,15 @@ impl Conversation {
                         .child(format!("Sign in to {} to continue", kind.label())),
                 )
                 .child(
-                    crate::settings::widgets::secondary_button(
-                        "conversation-sign-in",
-                        "Sign in",
-                        true,
-                        false,
-                    )
-                    .child("Sign in")
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        if let Some(center) = crate::accounts::get(cx) {
-                            center.update(cx, |center, cx| center.begin_auth(kind, &id, None, cx));
-                        }
-                    })),
+                    crate::ui::secondary_button("conversation-sign-in", "Sign in", true, false)
+                        .child("Sign in")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            if let Some(center) = crate::accounts::get(cx) {
+                                center.update(cx, |center, cx| {
+                                    center.begin_auth(kind, &id, None, cx)
+                                });
+                            }
+                        })),
                 )
                 .into_any_element(),
         )
@@ -434,7 +431,7 @@ impl Conversation {
                 .child(
                     icon(if waiting { "clock" } else { "play" }, 14.)
                         .text_color(if waiting && armed {
-                            gpui::rgb(AMBER_400).into()
+                            gpui::rgb(crate::ui::WARNING).into()
                         } else {
                             content(if mono { 0.6 } else { 0.55 })
                         })
@@ -483,7 +480,7 @@ impl Conversation {
             .items_center()
             .gap(px(8.))
             .whitespace_nowrap()
-            .child(icon("gauge", 14.).text_color(gpui::rgb(AMBER_400)))
+            .child(icon("gauge", 14.).text_color(gpui::rgb(crate::ui::WARNING)))
             .child(
                 div()
                     .text_size(px(12.))
@@ -503,7 +500,7 @@ impl Conversation {
             .line_height(px(16.))
             .text_color(content(if mono { 0.6 } else { 0.55 }));
         Some(if mono {
-            notice.mx(px(6.)).mb(px(8.)).rounded(px(8.)).border_1().border_color(tint(AMBER_400,0.2)).bg(tint(AMBER_400,0.06))
+            notice.mx(px(6.)).mb(px(8.)).rounded(px(8.)).border_1().border_color(crate::ui::tinted(crate::ui::WARNING,0.2)).bg(crate::ui::tinted(crate::ui::WARNING,0.06))
                 .px(px(12.)).py(px(10.)).child(heading)
                 .child(div().pl(px(22.))
                     .child(div().mt(px(4.)).text_size(px(12.)).line_height(px(19.5)).text_color(content(0.6))
@@ -525,8 +522,8 @@ impl Conversation {
                         .rounded_t(px(10.))
                         .border_1()
                         .border_b_0()
-                        .border_color(tint(AMBER_400, 0.25))
-                        .bg(tint(AMBER_400, 0.1))
+                        .border_color(crate::ui::tinted(crate::ui::WARNING, 0.25))
+                        .bg(crate::ui::tinted(crate::ui::WARNING, 0.1))
                         .px(px(8.))
                         .child(heading)
                         .child(
@@ -568,7 +565,7 @@ fn usage_button(
         .line_height(px(16.))
         .whitespace_nowrap()
         .text_color(if primary {
-            gpui::rgb(AMBER_400).into()
+            gpui::rgb(crate::ui::WARNING).into()
         } else {
             content(0.55)
         })

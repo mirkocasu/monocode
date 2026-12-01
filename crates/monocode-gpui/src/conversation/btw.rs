@@ -1096,11 +1096,6 @@ fn status_color(status: &str) -> Option<Hsla> {
         _ => Some(rgb(0x6ee7b7).into()),
     }
 }
-fn red(hex: u32, alpha: f32) -> Hsla {
-    let mut color: Hsla = rgb(hex).into();
-    color.a = alpha;
-    color
-}
 fn header_button(
     id: &'static str,
     label: &'static str,
@@ -1348,9 +1343,9 @@ impl Btw {
                     .px(px(11.))
                     .py(px(10.))
                     .border_1()
-                    .border_color(red(0xf87171, 0.24))
+                    .border_color(crate::ui::danger(0.24))
                     .rounded(px(10.))
-                    .bg(red(0xf87171, 0.07))
+                    .bg(crate::ui::danger(0.07))
                     .child(
                         div()
                             .min_w_0()
@@ -1358,7 +1353,7 @@ impl Btw {
                                 div()
                                     .text_size(px(10.))
                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(red(0xfecaca, 0.7))
+                                    .text_color(crate::ui::tinted(0xfecaca, 0.7))
                                     .child("COULDN’T FINISH"),
                             )
                             .child(
@@ -1366,7 +1361,7 @@ impl Btw {
                                     .mt_1()
                                     .text_size(px(12.))
                                     .line_height(px(18.))
-                                    .text_color(red(0xfee2e2, 0.75))
+                                    .text_color(crate::ui::tinted(0xfee2e2, 0.75))
                                     .child(message),
                             ),
                     )
@@ -1386,8 +1381,11 @@ impl Btw {
                                 .rounded_md()
                                 .text_size(px(11.))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(red(0xfee2e2, 0.8))
-                                .hover(|s| s.bg(red(0xfecaca, 0.1)).text_color(red(0xfef2f2, 1.)))
+                                .text_color(crate::ui::tinted(0xfee2e2, 0.8))
+                                .hover(|s| {
+                                    s.bg(crate::ui::tinted(0xfecaca, 0.1))
+                                        .text_color(crate::ui::tinted(0xfef2f2, 1.))
+                                })
                                 .when(running, |d| d.opacity(0.5))
                                 .child(icon("refresh-cw", 12.))
                                 .child("Retry")

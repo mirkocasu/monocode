@@ -8,9 +8,9 @@ use crate::{
     file_icons::file_type_icon,
     input::{self, Input},
     popover::{AnchorSlot, Side, popover},
-    right_panel::{DIFF_ADD, DIFF_DEL, format_integer, stroke, tabular},
     syntax::{HighlightRequest, HighlightSpan},
     theme::*,
+    ui::{format_integer, stroke, tabular},
 };
 use gpui::{
     AnyElement, App, Bounds, Context, EventEmitter, FocusHandle, Focusable, FontWeight,
@@ -1143,9 +1143,9 @@ impl DiffView {
                 };
                 let (added, removed) = (l.kind == LineKind::Add, l.kind == LineKind::Del);
                 let ink: Option<Hsla> = if added {
-                    Some(rgb(DIFF_ADD).into())
+                    Some(crate::theme::diff_foreground(true))
                 } else if removed {
-                    Some(rgb(DIFF_DEL).into())
+                    Some(crate::theme::diff_foreground(false))
                 } else {
                     None
                 };
@@ -1449,14 +1449,14 @@ pub(crate) fn diff_counts(additions: u32, deletions: u32) -> AnyElement {
         .when(additions > 0, |d| {
             d.child(
                 div()
-                    .text_color(rgb(DIFF_ADD))
+                    .text_color(crate::theme::diff_foreground(true))
                     .child(format!("+{}", format_integer(additions as i64))),
             )
         })
         .when(deletions > 0, |d| {
             d.child(
                 div()
-                    .text_color(rgb(DIFF_DEL))
+                    .text_color(crate::theme::diff_foreground(false))
                     .child(format!("−{}", format_integer(deletions as i64))),
             )
         })
@@ -1795,8 +1795,8 @@ mod tests {
         let rail = visual.debug_bounds("diff-overview").unwrap();
         assert_eq!(rail.size.width, px(18.));
         window
-            .update(visual, |_, window, cx| {
-                let (add, del) = crate::editor_scrollbar::diff_colors(cx);
+            .update(visual, |_, window, _cx| {
+                let (add, del) = crate::theme::diff_markers();
                 let scale = window.scale_factor();
                 let quads = window.painted_quads();
                 let rail_quads: Vec<_> = quads

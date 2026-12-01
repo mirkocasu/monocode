@@ -97,7 +97,7 @@ const TALK: [Frame; 10] = [
 /// Activity is independent of state: a pending run can already have settled.
 pub(super) fn subagent_mascot(name: &str, state: &ToolState, active: bool) -> AnyElement {
     let color = match state {
-        ToolState::Failed | ToolState::Cancelled => rgb(0xf87171).into(),
+        ToolState::Failed | ToolState::Cancelled => rgb(crate::ui::DANGER).into(),
         ToolState::Running => content(0.70),
         ToolState::Completed => content(0.45),
     };

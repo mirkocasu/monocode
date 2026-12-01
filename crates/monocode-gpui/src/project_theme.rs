@@ -301,7 +301,7 @@ impl ThemeDialog {
                             .text_right()
                             .text_size(px(12.))
                             .line_height(px(18.))
-                            .font_features(crate::right_panel::tabular())
+                            .font_features(crate::ui::tabular())
                             .child(kind.display(value)),
                     ),
             )

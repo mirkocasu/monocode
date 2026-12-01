@@ -15,7 +15,6 @@ const HOVER_OPEN_DELAY: Duration = Duration::from_millis(220);
 const HOVER_CLOSE_DELAY: Duration = Duration::from_millis(100);
 const CARD_WIDTH: f32 = 360.;
 const VIOLET: u32 = 0xa78bfa;
-const EMERALD: u32 = 0x34d399;
 const ROSE: u32 = 0xfb7185;
 /// A looked-up item is shown this long before the next hover asks again.
 const FRESH: Duration = Duration::from_secs(300);
@@ -220,7 +219,7 @@ impl TranscriptView {
             .or_default()
             .clone();
         let pr = work.kind == "pr";
-        let ink = rgb(if pr { VIOLET } else { EMERALD });
+        let ink = rgb(if pr { VIOLET } else { crate::ui::SUCCESS });
         let title = peek_item(&key(work), cx)
             .map(|item| item.title.trim().to_owned())
             .filter(|title| !title.is_empty());
@@ -756,7 +755,7 @@ fn status(pr: bool, item: Option<&Item>) -> (&'static str, &'static str, Hsla) {
             "Closed",
             alpha(rgb(ROSE), 0.9),
         ),
-        Some(_) => (open_icon, "Open", alpha(rgb(EMERALD), 0.9)),
+        Some(_) => (open_icon, "Open", alpha(rgb(crate::ui::SUCCESS), 0.9)),
     }
 }
 

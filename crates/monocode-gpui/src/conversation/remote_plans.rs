@@ -216,7 +216,7 @@ impl Conversation {
                         .child(icon("file-text", 16.))
                         .child(div().flex_1().truncate().text_size(px(13.)).child(title))
                         .child(
-                            crate::settings::widgets::secondary_button(
+                            crate::ui::secondary_button(
                                 "remote-reader-build",
                                 "Build approved plan",
                                 false,

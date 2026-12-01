@@ -26,7 +26,7 @@ impl Monos {
             let tone = if dropped > 0 {
                 gpui::Hsla::from(rgb(0xfb2c36)).opacity(0.7)
             } else if share >= 0.8 {
-                gpui::Hsla::from(rgb(0xffb900)).opacity(0.7)
+                gpui::Hsla::from(rgb(crate::ui::WARNING)).opacity(0.7)
             } else {
                 content(0.3)
             };

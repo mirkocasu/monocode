@@ -175,7 +175,7 @@ pub(crate) fn tab_button(
                                         .text_size(px(10.))
                                         .line_height(px(16.))
                                         .font_weight(gpui::FontWeight::MEDIUM)
-                                        .font_features(crate::right_panel::tabular())
+                                        .font_features(crate::ui::tabular())
                                         .text_center()
                                         .child(label.count.to_string()),
                                 )

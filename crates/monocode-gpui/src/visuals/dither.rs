@@ -42,7 +42,7 @@ impl Label {
             font.family = crate::fonts::mono().into();
         }
         font.weight = self.weight;
-        font.features = crate::right_panel::tabular();
+        font.features = crate::ui::tabular();
         let run = TextRun {
             len: text.len(),
             font,
@@ -287,35 +287,7 @@ impl Scale {
     }
     /// A tick label: compact, with only the decimals the step needs.
     pub fn label(&self, value: f64) -> String {
-        compact(value, self.step)
-    }
-}
-
-/// 1.2K, 48K, 3.4M; plain numbers keep `step`'s decimals.
-pub(super) fn compact(value: f64, step: f64) -> String {
-    let trim = |s: String| {
-        if s.contains('.') {
-            s.trim_end_matches('0').trim_end_matches('.').to_owned()
-        } else {
-            s
-        }
-    };
-    let abs = value.abs();
-    if abs >= 1e9 {
-        format!("{}B", trim(format!("{:.1}", value / 1e9)))
-    } else if abs >= 1e6 {
-        format!("{}M", trim(format!("{:.1}", value / 1e6)))
-    } else if abs >= 1e4 {
-        format!("{}K", trim(format!("{:.1}", value / 1e3)))
-    } else {
-        // As many decimals as the step has: 0.25 needs two, 0.5 one.
-        let decimals = (0..4)
-            .find(|d| {
-                let scaled = step.abs() * 10f64.powi(*d);
-                (scaled - scaled.round()).abs() < 1e-6
-            })
-            .unwrap_or(4) as usize;
-        trim(format!("{value:.decimals$}"))
+        crate::ui::compact(value, self.step)
     }
 }
 
@@ -495,9 +467,6 @@ mod tests {
         assert_eq!(scale.ticks(), [0., 20., 40., 60., 80.]);
         let flat = Scale::nice([5., 5.], false);
         assert!(flat.max > flat.min);
-        assert_eq!(compact(48_210., 1.), "48.2K");
-        assert_eq!(compact(0.25, 0.25), "0.25");
-        assert_eq!(compact(2_500_000., 1.), "2.5M");
     }
 
     #[test]

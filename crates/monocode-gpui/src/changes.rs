@@ -9,8 +9,8 @@ use crate::{
     popover::{
         Align, Anchor, AnchorSlot, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, menu_popover,
     },
-    right_panel::*,
     theme::*,
+    ui::*,
 };
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FontWeight, Hsla, PromptLevel, Role,
@@ -178,13 +178,12 @@ fn status_letter(status: &str) -> &'static str {
     }
 }
 fn status_color(status: &str) -> Hsla {
-    rgb(match status {
-        "untracked" => SKY_400,
-        "added" => DIFF_ADD,
-        "deleted" => DIFF_DEL,
-        _ => AMBER_400,
-    })
-    .into()
+    match status {
+        "untracked" => rgb(INFO).into(),
+        "added" => diff_foreground(true),
+        "deleted" => diff_foreground(false),
+        _ => rgb(WARNING).into(),
+    }
 }
 /// `window.alert`.
 pub(crate) fn fail(error: String, window: &mut Window, cx: &mut App) {

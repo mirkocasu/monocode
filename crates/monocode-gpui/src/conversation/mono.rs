@@ -349,7 +349,7 @@ impl Conversation {
                         .description(hint)
                         .checked(self.settings.access.id() == *id);
                     MenuItem::from(if *id == "full-access" {
-                        action.icon_color(tint(AMBER_400, 0.9))
+                        action.icon_color(crate::ui::tinted(crate::ui::WARNING, 0.9))
                     } else {
                         action
                     })

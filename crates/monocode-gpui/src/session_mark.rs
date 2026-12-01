@@ -120,7 +120,7 @@ impl Render for SessionMark {
                 .id("session-attention")
                 .role(Role::Image)
                 .aria_label("Needs approval")
-                .child(icon("alert-circle", 14.).text_color(rgb(0xfbbf24)))
+                .child(icon("alert-circle", 14.).text_color(rgb(crate::ui::WARNING)))
                 .into_any_element(),
         };
         div()

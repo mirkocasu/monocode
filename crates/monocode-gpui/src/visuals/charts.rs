@@ -3,12 +3,13 @@
 use super::{
     color,
     dither::{
-        Align, Curve, Label, Motion, Scale, compact, crosshair, glowing_line, hoverable, marker,
-        pointer, readout, swatch,
+        Align, Curve, Label, Motion, Scale, crosshair, glowing_line, hoverable, marker, pointer,
+        readout, swatch,
     },
     halftone::{self, CELL, Grid, glow, inked},
 };
 use crate::theme::content;
+use crate::ui::compact;
 use gpui::{
     AnyElement, App, Bounds, FontWeight, Hsla, IntoElement, Pixels, SharedString, Window, canvas,
     div, point, prelude::*, px,

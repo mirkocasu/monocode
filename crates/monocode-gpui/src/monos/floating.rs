@@ -429,17 +429,12 @@ impl Monos {
                     .child(format!("{} is open in a floating chat.", mono.label())),
             )
             .child(
-                crate::settings::widgets::secondary_button(
-                    "floating-show-here",
-                    "Show here",
-                    false,
-                    false,
-                )
-                .child("Show here")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.hide_floating(&id, cx);
-                    this.focus_active(window, cx);
-                })),
+                crate::ui::secondary_button("floating-show-here", "Show here", false, false)
+                    .child("Show here")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.hide_floating(&id, cx);
+                        this.focus_active(window, cx);
+                    })),
             )
             .into_any_element()
     }

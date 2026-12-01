@@ -1,6 +1,7 @@
 //! React Settings forms and their asynchronous actions.
-use super::widgets::{note, secondary_button};
+use super::widgets::note;
 use super::*;
+use crate::ui::secondary_button;
 use monocode_core::{mcp, provider::Kind};
 
 #[derive(Clone)]
@@ -593,7 +594,7 @@ impl SettingsView {
                 if tree.dirty != Some(false) {
                     consequences = consequences.child(
                         div()
-                            .text_color(gpui::rgb(0xfbbf24))
+                            .text_color(gpui::rgb(crate::ui::WARNING))
                             .child("All uncommitted and untracked changes here are discarded."),
                     );
                 }
@@ -645,7 +646,7 @@ impl SettingsView {
                     .id("management-error")
                     .role(Role::Alert)
                     .text_size(px(11.))
-                    .text_color(gpui::rgb(0xf87171))
+                    .text_color(gpui::rgb(crate::ui::DANGER))
                     .child(error)
                     .into_any_element(),
             );

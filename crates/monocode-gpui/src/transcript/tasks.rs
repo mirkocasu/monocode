@@ -486,13 +486,13 @@ fn agent(
                         .min_w_0()
                         .truncate()
                         .text_color(if failed {
-                            rgb(0xf87171).into()
+                            rgb(crate::ui::DANGER).into()
                         } else {
                             content(0.75)
                         })
                         .group_hover("subagent-row", |s| {
                             s.text_color(if failed {
-                                rgb(0xf87171).into()
+                                rgb(crate::ui::DANGER).into()
                             } else {
                                 content(1.)
                             })
@@ -558,7 +558,7 @@ fn agent(
                     .text_size(px(12.))
                     .line_height(px(20.))
                     .text_color({
-                        let mut color: gpui::Hsla = rgb(0xf87171).into();
+                        let mut color: gpui::Hsla = rgb(crate::ui::DANGER).into();
                         color.a = 0.8;
                         color
                     })

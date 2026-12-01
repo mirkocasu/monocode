@@ -842,7 +842,7 @@ impl Notes {
         // mode, light text on a dark one in light mode.
         let mut ink = shell_fill();
         ink.a = 1.;
-        let danger: gpui::Hsla = gpui::rgb(0xf87171).into();
+        let danger: gpui::Hsla = gpui::rgb(crate::ui::DANGER).into();
         let actions = div()
             .flex()
             .items_center()
@@ -1251,7 +1251,7 @@ impl gpui::Render for Notes {
                         .items_center()
                         .gap_2()
                         .text_size(px(12.))
-                        .text_color(gpui::rgb(0xf87171))
+                        .text_color(gpui::rgb(crate::ui::DANGER))
                         .child(div().flex_1().child(error))
                         .child(
                             div()

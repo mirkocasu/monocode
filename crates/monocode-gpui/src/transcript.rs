@@ -4865,8 +4865,8 @@ impl TranscriptView {
                 let long = note.text.lines().count() > 4 || note.text.len() > 300;
                 let severity = note.severity.as_deref();
                 let color = match severity {
-                    Some("blocker") => rgb(0xf87171).into(),
-                    Some("concern") => rgb(0xfbbf24).into(),
+                    Some("blocker") => rgb(crate::ui::DANGER).into(),
+                    Some("concern") => rgb(crate::ui::WARNING).into(),
                     _ => content(0.55),
                 };
                 div()
@@ -5345,7 +5345,7 @@ impl TranscriptView {
                     .flex()
                     .flex_col()
                     .text_color(if error {
-                        rgb(0xf87171).into()
+                        rgb(crate::ui::DANGER).into()
                     } else {
                         content(1.)
                     })

@@ -1,10 +1,8 @@
 //! GeneralPage and UpdateRow.
 use crate::notifications::updater::{self, Action};
-use crate::settings::{
-    SettingsView,
-    widgets::{primary_button, secondary_button},
-};
+use crate::settings::SettingsView;
 use crate::theme::*;
+use crate::ui::{primary_button, secondary_button};
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
 
 impl SettingsView {

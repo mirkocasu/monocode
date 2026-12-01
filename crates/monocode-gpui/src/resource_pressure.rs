@@ -1,6 +1,6 @@
 // ResourcePressureNotice.tsx: a footer chip while the machine is under
 // pressure, opening the running work MonoCode owns so it can be stopped.
-use crate::{popover::AnchorSlot, right_panel::spinner, theme::*};
+use crate::{popover::AnchorSlot, theme::*, ui::spinner};
 use gpui::{
     AnyElement, Context, EventEmitter, FocusHandle, FontWeight, Role, ScrollHandle, SharedString,
     Task, Window, div, prelude::*, px, rgb,
@@ -15,9 +15,6 @@ const TICK: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_secs(3);
 /// How long a stop request may wait for its work to leave the listing.
 const STOP_GRACE: Duration = Duration::from_secs(15);
-const AMBER: u32 = 0xfbbf24;
-const EMERALD: u32 = 0x10b981;
-const RED: u32 = 0xf87171;
 
 /// What the dialog shows for a session that owns running work.
 pub(crate) struct SessionInfo {
@@ -306,7 +303,7 @@ impl ResourceMonitor {
                 .role(Role::Alert)
                 .mt_3()
                 .text_size(px(12.))
-                .text_color(rgb(RED))
+                .text_color(rgb(crate::ui::DANGER))
                 .child(text)
         };
         div()
@@ -369,9 +366,9 @@ impl ResourceMonitor {
                             .py(px(10.))
                             .child(
                                 div().mt(px(2.)).child(if active {
-                                    icon("circle-alert", 16.).text_color(rgb(AMBER))
+                                    icon("circle-alert", 16.).text_color(rgb(crate::ui::WARNING))
                                 } else {
-                                    icon("check", 16.).text_color(rgb(EMERALD))
+                                    icon("check", 16.).text_color(rgb(crate::ui::SUCCESS))
                                 }),
                             )
                             .child(
@@ -559,7 +556,10 @@ impl ResourceMonitor {
                                         d.opacity(0.4)
                                     } else {
                                         d.cursor_pointer()
-                                            .hover(|s| s.bg(red(0.1)).text_color(rgb(RED)))
+                                            .hover(|s| {
+                                                s.bg(crate::ui::danger(0.1))
+                                                    .text_color(rgb(crate::ui::DANGER))
+                                            })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.stop_session(id, cx)
                                             }))
@@ -704,7 +704,10 @@ impl ResourceMonitor {
                             d.opacity(0.4)
                         } else {
                             d.cursor_pointer()
-                                .hover(|s| s.bg(red(0.1)).text_color(rgb(RED)))
+                                .hover(|s| {
+                                    s.bg(crate::ui::danger(0.1))
+                                        .text_color(rgb(crate::ui::DANGER))
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if agent {
                                         this.stop_session(session, cx);
@@ -759,7 +762,7 @@ impl Render for ResourceMonitor {
                         }
                     })
                     .hover(|s| s.bg(content(0.08)).text_color(content(1.)))
-                    .child(icon("circle-alert", 14.).text_color(rgb(AMBER)))
+                    .child(icon("circle-alert", 14.).text_color(rgb(crate::ui::WARNING)))
                     .child("High usage")
                     .on_click(cx.listener(|this, _, window, cx| this.open(window, cx)))
                     .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
@@ -771,12 +774,6 @@ impl Render for ResourceMonitor {
             )
         })
     }
-}
-
-fn red(alpha: f32) -> gpui::Hsla {
-    let mut color: gpui::Hsla = rgb(RED).into();
-    color.a = alpha;
-    color
 }
 
 /// Keep controls under the pointer while CPU usage changes between polls:

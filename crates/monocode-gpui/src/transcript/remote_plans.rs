@@ -62,7 +62,7 @@ impl TranscriptView {
                             .justify_end()
                             .gap_2()
                             .child(
-                                crate::settings::widgets::secondary_button(
+                                crate::ui::secondary_button(
                                     SharedString::from(format!("open-plan-{}", plan.id)),
                                     "Open plan",
                                     false,
@@ -80,7 +80,7 @@ impl TranscriptView {
                                 )),
                             )
                             .child(
-                                crate::settings::widgets::secondary_button(
+                                crate::ui::secondary_button(
                                     SharedString::from(format!("build-plan-{}", plan.id)),
                                     "Build approved plan",
                                     false,

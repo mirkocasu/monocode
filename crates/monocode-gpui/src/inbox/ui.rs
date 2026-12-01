@@ -230,7 +230,7 @@ fn message(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 fn error(text: impl Into<SharedString>) -> Div {
-    message(text).text_color(rgb(0xf87171))
+    message(text).text_color(rgb(crate::ui::DANGER))
 }
 fn provider_mark(provider: &str) -> gpui::Svg {
     let (path, color) = match provider {
@@ -245,7 +245,7 @@ fn provider_mark(provider: &str) -> gpui::Svg {
 fn status_color(item: &Item) -> Hsla {
     match item.status() {
         ItemStatus::Merged => rgb(0xa78bfa).into(),
-        ItemStatus::Closed => rgb(0xf87171).into(),
+        ItemStatus::Closed => rgb(crate::ui::DANGER).into(),
         ItemStatus::Draft => content(0.4),
         ItemStatus::Open => rgb(0x4ade80).into(),
     }
@@ -1032,11 +1032,11 @@ impl Inbox {
                                                 d.when(failed > 0, |d| {
                                                     d.child(
                                                         icon("circle-x", 13.)
-                                                            .text_color(rgb(0xf87171)),
+                                                            .text_color(rgb(crate::ui::DANGER)),
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_color(rgb(0xf87171))
+                                                            .text_color(rgb(crate::ui::DANGER))
                                                             .child(failed.to_string()),
                                                     )
                                                 })
@@ -1247,7 +1247,7 @@ impl Inbox {
         let review_color = if state == "APPROVED" {
             rgb(0x4ade80).into()
         } else if state == "CHANGES_REQUESTED" {
-            rgb(0xf87171).into()
+            rgb(crate::ui::DANGER).into()
         } else {
             content(0.5)
         };
@@ -1545,7 +1545,7 @@ impl Inbox {
                 let color = if state == "APPROVED" {
                     rgb(0x4ade80).into()
                 } else if state == "CHANGES_REQUESTED" {
-                    rgb(0xf87171).into()
+                    rgb(crate::ui::DANGER).into()
                 } else {
                     content(0.45)
                 };
@@ -2076,8 +2076,8 @@ impl Inbox {
                     .children(checks.checks.iter().enumerate().map(|(ix, check)| {
                         let state = check.state.to_lowercase();
                         let color: Hsla = if matches!(state.as_str(), "success" | "neutral" | "skipped") { rgb(0x4ade80).into() }
-                            else if failed_check(&state) { rgb(0xf87171).into() }
-                            else { rgb(0xfbbf24).into() };
+                            else if failed_check(&state) { rgb(crate::ui::DANGER).into() }
+                            else { rgb(crate::ui::WARNING).into() };
                         let url = check.url.clone();
                         div().id(("inbox-check", ix)).py(px(12.)).border_b_1().border_color(content(0.07)).flex().items_center().gap(px(10.))
                             .child(icon(if state == "success" { "check-circle" } else { "circle-dot" }, 15.).text_color(color))
@@ -2507,7 +2507,7 @@ impl Inbox {
                             .when(connected && provider != "github", |d| {
                                 d.child(
                                     action("inbox-disconnect", "Disconnect")
-                                        .text_color(rgb(0xf87171))
+                                        .text_color(rgb(crate::ui::DANGER))
                                         .on_click(
                                             cx.listener(|this, _, _, cx| this.connect(true, cx)),
                                         ),
@@ -2767,7 +2767,7 @@ impl Inbox {
                     div()
                         .mt(px(8.))
                         .text_size(px(11.))
-                        .text_color(rgb(0xf87171))
+                        .text_color(rgb(crate::ui::DANGER))
                         .child(text),
                 )
             })
@@ -2797,7 +2797,7 @@ impl Inbox {
                         .bg(if action_name == "close" {
                             Hsla::from(rgb(0xf43f5e)).opacity(0.2)
                         } else if matches!(action_name.as_str(), "merge" | "squash" | "rebase") {
-                            Hsla::from(rgb(0x10b981)).opacity(0.2)
+                            crate::ui::success(0.2)
                         } else {
                             content(1.)
                         })

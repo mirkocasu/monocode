@@ -1,8 +1,8 @@
 use super::masked::masked_text;
 use super::*;
 use crate::{
-    settings::widgets::{primary_button, secondary_button},
     theme::*,
+    ui::{primary_button, secondary_button},
 };
 use gpui::{AnyElement, App, Div, FontWeight, MouseButton, Role, SharedString, div, px};
 fn account_button(
@@ -119,7 +119,7 @@ impl Accounts {
                         .mt_2()
                         .text_size(px(10.))
                         .line_height(px(16.))
-                        .text_color(gpui::rgb(0xf87171))
+                        .text_color(gpui::rgb(crate::ui::DANGER))
                         .child(error.clone())
                 }))
                 .into_any_element();
@@ -470,7 +470,7 @@ impl Accounts {
                     .px_4()
                     .py_2()
                     .text_size(px(11.))
-                    .text_color(gpui::rgb(0xf87171))
+                    .text_color(gpui::rgb(crate::ui::DANGER))
                     .child(error.clone())
                     .into_any_element(),
             );
@@ -523,9 +523,9 @@ impl Accounts {
                                     .w(px(64. * percent as f32 / 100.))
                                     .rounded_full()
                                     .bg(if used >= 100. {
-                                        gpui::rgb(0xf87171).into()
+                                        gpui::rgb(crate::ui::DANGER).into()
                                     } else if used >= 80. {
-                                        gpui::rgb(0xfbbf24).into()
+                                        gpui::rgb(crate::ui::WARNING).into()
                                     } else {
                                         content(0.55)
                                     }),
@@ -624,7 +624,7 @@ impl Accounts {
                 .as_ref()
                 .is_some_and(|p| p.kind == kind && p.index == index);
             let fill = if active {
-                accent(if highlighted { 0.14 } else { 0.1 })
+                crate::ui::accent(if highlighted { 0.14 } else { 0.1 })
             } else {
                 content(if highlighted { 0.075 } else { 0.035 })
             };
@@ -637,9 +637,19 @@ impl Accounts {
                     .py_2()
                     .rounded_lg()
                     .border_1()
-                    .border_color(if active { accent(0.2) } else { content(0.06) })
+                    .border_color(if active {
+                        crate::ui::accent(0.2)
+                    } else {
+                        content(0.06)
+                    })
                     .bg(fill)
-                    .hover(move |s| s.bg(if active { accent(0.14) } else { content(0.075) }))
+                    .hover(move |s| {
+                        s.bg(if active {
+                            crate::ui::accent(0.14)
+                        } else {
+                            content(0.075)
+                        })
+                    })
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -703,7 +713,7 @@ impl Accounts {
                                     }),
                             ),
                     )
-                    .children(active.then(|| icon("check", 14.).text_color(accent(1.))))
+                    .children(active.then(|| icon("check", 14.).text_color(crate::ui::accent(1.))))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.choose(kind, id.clone(), project.clone(), session, cx)
                     })),
@@ -819,31 +829,26 @@ fn organization_tag(identity: &accounts::Identity) -> Option<String> {
 /// React's barClass, shared with the footer chip and usage cards.
 pub(crate) fn bar_color(used: f64) -> gpui::Hsla {
     if used >= 90. {
-        gpui::rgb(0xf87171).into()
+        gpui::rgb(crate::ui::DANGER).into()
     } else if used >= 80. {
-        gpui::rgb(0xfbbf24).into()
+        gpui::rgb(crate::ui::WARNING).into()
     } else {
         content(0.45)
     }
 }
 
-fn accent(alpha: f32) -> gpui::Hsla {
-    let mut color = accent_color();
-    color.a = alpha;
-    color
-}
-
 /// AccountStatusLabel: "● Ready" or "● Exhausted back in 31m".
 pub(crate) fn status_label(status: &Status) -> Div {
-    let tinted = |hex: u32, alpha: f32| {
-        let mut color: gpui::Hsla = gpui::rgb(hex).into();
-        color.a = alpha;
-        color
-    };
     let (dot, ink) = match status.tone {
-        Tone::Ready => (tinted(0x34d399, 1.), content(0.6)),
-        Tone::Low => (tinted(0xfbbf24, 1.), tinted(0xfbbf24, 0.9)),
-        Tone::Exhausted => (tinted(0xf87171, 1.), tinted(0xf87171, 0.9)),
+        Tone::Ready => (crate::ui::tinted(crate::ui::SUCCESS, 1.), content(0.6)),
+        Tone::Low => (
+            crate::ui::tinted(crate::ui::WARNING, 1.),
+            crate::ui::tinted(crate::ui::WARNING, 0.9),
+        ),
+        Tone::Exhausted => (
+            crate::ui::tinted(crate::ui::DANGER, 1.),
+            crate::ui::tinted(crate::ui::DANGER, 0.9),
+        ),
         Tone::Checking | Tone::Unknown => (content(0.25), content(0.35)),
     };
     div()
@@ -908,7 +913,7 @@ fn meter(w: &usage::Window, now: i64, show_remaining: bool) -> Div {
                         .map(|d| {
                             if full {
                                 d.font_weight(FontWeight::MEDIUM)
-                                    .text_color(gpui::rgb(0xf87171))
+                                    .text_color(gpui::rgb(crate::ui::DANGER))
                             } else {
                                 d.text_color(content(0.6))
                             }
@@ -1073,7 +1078,7 @@ impl Render for Accounts {
                             .role(Role::Alert)
                             .mt_2()
                             .text_size(px(10.))
-                            .text_color(gpui::rgb(0xf87171))
+                            .text_color(gpui::rgb(crate::ui::DANGER))
                             .child(error)
                     })),
             )

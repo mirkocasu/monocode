@@ -1,9 +1,6 @@
+use crate::ui::secondary_button;
 use crate::{
-    settings::{
-        SettingsView,
-        management::Target,
-        widgets::{note, secondary_button},
-    },
+    settings::{SettingsView, management::Target, widgets::note},
     theme::*,
 };
 use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};
@@ -140,7 +137,7 @@ impl SettingsView {
                     .role(gpui::Role::Alert)
                     .mt_3()
                     .text_size(px(12.))
-                    .text_color(gpui::rgb(0xf87171))
+                    .text_color(gpui::rgb(crate::ui::DANGER))
                     .child(error.clone())
                     .into_any_element(),
             );

@@ -1452,7 +1452,7 @@ impl Monos {
                                         .size(px(6.))
                                         .rounded_full()
                                         .border_1()
-                                        .border_color(rgb(crate::right_panel::BACKGROUND_BASE))
+                                        .border_color(crate::theme::background_base())
                                         .bg(status.fill(mono.color)),
                                 )
                             }),

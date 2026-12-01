@@ -1,8 +1,6 @@
+use crate::ui::secondary_button;
 use crate::{
-    settings::{
-        SettingsEvent, SettingsView,
-        widgets::{note, secondary_button},
-    },
+    settings::{SettingsEvent, SettingsView, widgets::note},
     theme::*,
 };
 use gpui::{AnyElement, Context, Role, SharedString, div, prelude::*, px};

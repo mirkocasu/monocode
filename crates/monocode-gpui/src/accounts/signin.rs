@@ -187,7 +187,7 @@ impl Accounts {
                     .max_w(px(240.))
                     .text_size(px(10.))
                     .line_height(px(16.))
-                    .text_color(gpui::rgb(0xf87171))
+                    .text_color(gpui::rgb(crate::ui::DANGER))
                     .text_center()
                     .child(error)
             }))

@@ -168,7 +168,7 @@ fn change_stat_layout(
 ) -> ChangeStatLayout {
     let mut font = gpui::font(crate::fonts::UI);
     font.weight = FontWeight::SEMIBOLD;
-    font.features = crate::right_panel::tabular();
+    font.features = crate::ui::tabular();
     let width_at = |text: &str, size: f32| {
         if text.is_empty() {
             return 0.;
@@ -202,7 +202,7 @@ fn change_stat_layout(
     let natural = width_at(added, 11.) + width_at(deleted, 11.) + 11. * gap_em;
     // Leave half a point for fractional layout and rasterization rounding.
     let available = (available - 0.5).max(0.);
-    let scale = crate::right_panel::diff_stat_scale(available, natural);
+    let scale = crate::ui::diff_stat_scale(available, natural);
     let mut font_size = (11. * scale * 10.).floor() / 10.;
     let mut width = width_at(added, font_size) + width_at(deleted, font_size) + font_size * gap_em;
     // Shaping at the chosen size can differ slightly from a proportional
@@ -242,7 +242,7 @@ impl gpui::RenderOnce for ChangeStats {
             .text_size(px(layout.font_size))
             .font_family(crate::fonts::UI)
             .font_weight(FontWeight::SEMIBOLD)
-            .font_features(crate::right_panel::tabular())
+            .font_features(crate::ui::tabular())
             .when(!self.added.is_empty(), |d| {
                 d.child(
                     div()
@@ -460,12 +460,12 @@ impl Shell {
             stats.map_or((0, 0), |s| (s.additions.max(0), s.deletions.max(0)));
         let changes = additions > 0 || deletions > 0;
         let added = if additions > 0 {
-            format!("+{}", crate::right_panel::format_integer(additions))
+            format!("+{}", crate::ui::format_integer(additions))
         } else {
             String::new()
         };
         let deleted = if deletions > 0 {
-            format!("-{}", crate::right_panel::format_integer(deletions))
+            format!("-{}", crate::ui::format_integer(deletions))
         } else {
             String::new()
         };

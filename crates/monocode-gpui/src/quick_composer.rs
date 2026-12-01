@@ -937,10 +937,6 @@ fn pill(
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
-/// Tailwind's amber-400, which marks full access and fast mode.
-fn amber(alpha: f32) -> gpui::Hsla {
-    gpui::Hsla::from(gpui::rgb(0xfbbf24)).opacity(alpha)
-}
 impl QuickComposer {
     fn header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let new = self.workspace.new_worktree;
@@ -1250,7 +1246,7 @@ impl QuickComposer {
                     .py_1()
                     .child(icon(permission, 14.).text_color(
                         if self.access == AccessMode::FullAccess {
-                            amber(0.9)
+                            crate::ui::warning(0.9)
                         } else {
                             content(0.7)
                         },
@@ -1288,7 +1284,7 @@ impl QuickComposer {
                                 div()
                                     .max_w(px(288.))
                                     .truncate()
-                                    .text_color(gpui::rgb(0xf87171))
+                                    .text_color(gpui::rgb(crate::ui::DANGER))
                                     .child(error),
                             )
                         } else {
@@ -1450,7 +1446,7 @@ impl QuickComposer {
                             .gap_3()
                             .child(
                                 icon(glyph, 16.).text_color(if mode == AccessMode::FullAccess {
-                                    amber(0.9)
+                                    crate::ui::warning(0.9)
                                 } else {
                                     content(0.75)
                                 }),
@@ -1713,10 +1709,13 @@ impl QuickComposer {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .when(fast, |d| d.bg(amber(0.2)).hover(|s| s.bg(amber(0.3))))
+                                    .when(fast, |d| {
+                                        d.bg(crate::ui::warning(0.2))
+                                            .hover(|s| s.bg(crate::ui::warning(0.3)))
+                                    })
                                     .when(!fast, |d| d.hover(|s| s.bg(content(0.08))))
                                     .child(icon("zap", 16.).text_color(if fast {
-                                        amber(1.)
+                                        crate::ui::warning(1.)
                                     } else {
                                         content(0.4)
                                     }))
@@ -2034,7 +2033,7 @@ impl Render for QuickComposer {
                                 .px(px(20.))
                                 .pb_2()
                                 .text_size(px(12.))
-                                .text_color(amber(1.))
+                                .text_color(crate::ui::warning(1.))
                                 .child(
                                     "Choose a provider that supports attachments, or remove the attached files.",
                                 ),

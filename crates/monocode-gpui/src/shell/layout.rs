@@ -410,7 +410,7 @@ impl Shell {
                         .border_color(if original {
                             content(0.07)
                         } else {
-                            crate::right_panel::stroke()
+                            crate::ui::stroke()
                         })
                         .when(original, |d| d.bg(pane_fill()))
                         .child(
@@ -470,7 +470,7 @@ impl Shell {
                             .h(px(28.))
                             .px_3()
                             .border_t_1()
-                            .border_color(crate::right_panel::stroke())
+                            .border_color(crate::ui::stroke())
                     })),
             )
             .children(self.sidebar_resize(cx))

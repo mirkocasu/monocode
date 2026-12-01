@@ -2,7 +2,7 @@
 //! from streamed conversations; Git counters use one visible-project batch.
 use super::*;
 use crate::{
-    right_panel::{DIFF_ADD, DIFF_DEL, format_integer, tabular},
+    ui::{format_integer, tabular},
     workspace,
 };
 use gpui::{ListAlignment, ListState, list};
@@ -1217,14 +1217,14 @@ impl Shell {
                                 .when(stats.additions > 0, |d| {
                                     d.child(
                                         div()
-                                            .text_color(rgb(DIFF_ADD))
+                                            .text_color(crate::theme::diff_foreground(true))
                                             .child(format!("+{}", format_integer(stats.additions))),
                                     )
                                 })
                                 .when(stats.deletions > 0, |d| {
                                     d.child(
                                         div()
-                                            .text_color(rgb(DIFF_DEL))
+                                            .text_color(crate::theme::diff_foreground(false))
                                             .child(format!("-{}", format_integer(stats.deletions))),
                                     )
                                 }),

@@ -268,7 +268,7 @@ impl Render for View {
                             .border_color(content(0.1))
                             .px_3()
                             .py(px(10.))
-                            .child(icon("clock", 14.).text_color(gpui::rgb(0xffb900)))
+                            .child(icon("clock", 14.).text_color(gpui::rgb(crate::ui::WARNING)))
                             .child(
                                 div()
                                     .flex_1()

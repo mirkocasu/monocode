@@ -98,12 +98,6 @@ const ACCESS_MODES: &[(&str, &str, &str, &str)] = &[
 const YELLOW_300: u32 = 0xffdf20;
 const SKY_300: u32 = 0x74d4ff;
 const FUCHSIA_300: u32 = 0xf4a8ff;
-const AMBER_400: u32 = 0xffb900;
-fn tint(color: u32, alpha: f32) -> gpui::Hsla {
-    let mut c: gpui::Hsla = gpui::rgb(color).into();
-    c.a = alpha;
-    c
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ComposerMenu {
@@ -510,11 +504,11 @@ impl Conversation {
                             .flex_shrink_0()
                             .text_size(px(11.))
                             .text_color(if self.needs_approval() {
-                                gpui::rgb(0xfbbf24).into()
+                                gpui::rgb(crate::ui::WARNING).into()
                             } else if self.responding() {
                                 accent_color()
                             } else if done {
-                                gpui::rgb(0x34d399).into()
+                                gpui::rgb(crate::ui::SUCCESS).into()
                             } else {
                                 content(0.45)
                             })
@@ -2625,17 +2619,17 @@ impl Conversation {
                             .description("Attach files or images"),
                         MenuAction::new("plan", "Plan mode")
                             .icon("ai-idea")
-                            .icon_color(tint(YELLOW_300, 0.8))
+                            .icon_color(crate::ui::tinted(YELLOW_300, 0.8))
                             .description("Review a plan before building"),
                         MenuAction::new("operator", "Operator")
                             .disabled(self.is_remote())
                             .icon("cursor-magic")
-                            .icon_color(tint(SKY_300, 0.8))
+                            .icon_color(crate::ui::tinted(SKY_300, 0.8))
                             .description("Give this thread access to MonoCode"),
                         MenuAction::new("orchestrator", "Orchestrator")
                             .disabled(self.is_remote())
                             .icon("share")
-                            .icon_color(tint(FUCHSIA_300, 0.65))
+                            .icon_color(crate::ui::tinted(FUCHSIA_300, 0.65))
                             .badge("v1")
                             .description("Plan and coordinate agent work"),
                         MenuAction::new("draft", "Draft")
@@ -4816,5 +4810,5 @@ mod menu_tests {
 pub(crate) fn fast_bolt() -> gpui::Div {
     div()
         .flex_shrink_0()
-        .child(icon("zap", 12.).text_color(gpui::rgb(0xfbbf24)))
+        .child(icon("zap", 12.).text_color(gpui::rgb(crate::ui::WARNING)))
 }
