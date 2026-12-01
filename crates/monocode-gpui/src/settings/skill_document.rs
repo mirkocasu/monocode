@@ -74,7 +74,7 @@ impl SkillDocument {
                         (
                             start..offset,
                             gpui::HighlightStyle {
-                                color: Some(syntax_color("var(--color-markdown-heading)")),
+                                color: Some(syntax_color(crate::syntax::SyntaxKind::Heading)),
                                 ..Default::default()
                             },
                         )

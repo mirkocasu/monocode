@@ -262,7 +262,7 @@ impl Notes {
                 analysis.tokens.push(crate::file_editor::analysis::Token {
                     from: start,
                     to: at - usize::from(line.ends_with('\n')),
-                    kind: "var(--color-markdown-heading)".into(),
+                    kind: crate::syntax::SyntaxKind::Heading,
                 });
             }
         }

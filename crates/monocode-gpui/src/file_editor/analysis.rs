@@ -3,7 +3,7 @@
 //! the UI thread. Languages with a Tree-sitter grammar are analysed natively
 //! by `file_editor::syntax`.
 use super::limits;
-use gpui::SharedString;
+use crate::syntax::SyntaxKind;
 use rquickjs::{Context, Function, Promise, Runtime};
 use serde::Deserialize;
 use std::{ops::Range, time::Instant};
@@ -19,7 +19,7 @@ pub(crate) struct Analysis {
 pub(crate) struct Token {
     pub from: usize,
     pub to: usize,
-    pub kind: SharedString,
+    pub kind: SyntaxKind,
 }
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct Diagnostic {
@@ -306,7 +306,7 @@ impl Analysis {
                 Some(Token {
                     from,
                     to,
-                    kind: t.kind.clone(),
+                    kind: t.kind,
                 })
             })
             .collect();
@@ -612,12 +612,12 @@ export function Panel{i}({{ title, count }}: {{ title: string; count: number }})
         assert!(
             tail.tokens
                 .iter()
-                .any(|token| token.kind == "var(--syntax-keyword)")
+                .any(|token| token.kind == SyntaxKind::Keyword)
         );
         assert!(
             tail.tokens
                 .iter()
-                .any(|token| token.kind == "var(--syntax-string)")
+                .any(|token| token.kind == SyntaxKind::String)
         );
         assert!(
             analysis
@@ -699,7 +699,7 @@ mod edit_tests {
         let token = |from, to| Token {
             from,
             to,
-            kind: "var(--syntax-string)".into(),
+            kind: SyntaxKind::String,
         };
         let analysis = Analysis {
             tokens: vec![token(0, 3), token(4, 9), token(10, 12)],

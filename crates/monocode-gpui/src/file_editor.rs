@@ -432,12 +432,7 @@ impl FileEditor {
         }
     }
     fn is_markdown(&self) -> bool {
-        matches!(
-            PathBuf::from(&self.path)
-                .extension()
-                .and_then(|s| s.to_str()),
-            Some("md" | "mdx" | "markdown")
-        )
+        crate::syntax::is_markdown(&self.path)
     }
     fn load(&mut self, force: bool, cx: &mut Context<Self>) {
         if self.loading || self.saving {
@@ -892,9 +887,7 @@ impl FileEditor {
         .detach();
     }
     fn is_svg(&self) -> bool {
-        PathBuf::from(&self.path)
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("svg"))
+        crate::syntax::is_svg(&self.path)
     }
     fn update_preview(&mut self, cx: &mut Context<Self>) {
         if self.preview && self.is_svg() {

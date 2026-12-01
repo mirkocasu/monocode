@@ -24,7 +24,7 @@ use monocode_core::{
 };
 use serde_json::{Value, json};
 
-use crate::syntax::LineHighlighter;
+use crate::syntax::{LineHighlighter, Syntax, SyntaxKind};
 
 // ---------------------------------------------------------------------------
 // Roots and worktrees
@@ -459,7 +459,7 @@ const PROBE_LINES: usize = 400;
 const MAX_JOBS: usize = 4;
 const CACHE_ENTRIES: usize = 60;
 const CACHE_BYTES: usize = 2_000_000;
-/// The theme's plain foreground, which is all an unknown language gets.
+/// The phone's plain foreground, which is all an unknown language gets.
 const PLAIN: u32 = 0xD4D4D4;
 
 /// A line as runs of one colour: (text, index into the palette).
@@ -502,31 +502,8 @@ impl Palette {
     }
 }
 
-/// The extension `syntax::highlight` should treat a file as, or None to leave
-/// it plain (languageForFile).
-fn language_for(path: &str) -> Option<String> {
-    let name = path
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(path)
-        .to_lowercase();
-    let by_name = match name.as_str() {
-        "makefile" | "gnumakefile" => Some("makefile"),
-        "gemfile" | "rakefile" => Some("rb"),
-        "dockerfile" => Some("Dockerfile"),
-        _ => None,
-    };
-    if let Some(language) = by_name {
-        return Some(language.into());
-    }
-    let (_, extension) = name.rsplit_once('.')?;
-    match extension {
-        // `syntax::highlight` reads these as JavaScript; they are prose.
-        "" | "txt" | "text" | "plaintext" | "log" => None,
-        "zsh" => Some("sh".into()),
-        "lock" => Some("json".into()),
-        other => Some(other.into()),
-    }
+fn phone_color(kind: SyntaxKind) -> u32 {
+    crate::theme::default_dark_syntax_rgb(kind).unwrap_or(PLAIN)
 }
 
 /// Lines (split on `\n`, as the phone and the diff split them) as runs, or
@@ -567,7 +544,7 @@ fn highlight_lines(
                 continue;
             }
             push(&line[offset..start], PLAIN, palette);
-            push(&line[start..end], span.color, palette);
+            push(&line[start..end], phone_color(span.kind), palette);
             offset = end;
         }
         push(&line[offset..], PLAIN, palette);
@@ -580,30 +557,90 @@ fn colourful(palette: &Palette) -> bool {
     palette.index.keys().any(|color| *color != PLAIN)
 }
 
-type HighlightCache = VecDeque<(String, Option<Arc<Highlighted>>)>;
+#[derive(PartialEq, Eq)]
+struct CacheKey {
+    language: String,
+    len: usize,
+    hash: u64,
+}
+impl CacheKey {
+    fn new(syntax: &Syntax, text: &str) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut hasher);
+        Self {
+            language: syntax.extension.clone(),
+            len: text.len(),
+            hash: hasher.finish(),
+        }
+    }
+}
+
+impl Highlighted {
+    /// What the lines and colours hold in memory, roughly.
+    fn bytes(&self) -> usize {
+        self.palette
+            .iter()
+            .map(|color| color.len() + 24)
+            .sum::<usize>()
+            + self
+                .lines
+                .iter()
+                .map(|runs| {
+                    24 + runs
+                        .iter()
+                        .map(|(text, _)| text.len() + std::mem::size_of::<(String, usize)>())
+                        .sum::<usize>()
+                })
+                .sum::<usize>()
+    }
+}
+
+/// Recent results, which the phone asks for again, oldest dropped first and
+/// bounded by what the highlighted lines take, not by the files they came from.
+#[derive(Default)]
+struct HighlightCache {
+    entries: VecDeque<(CacheKey, Option<Arc<Highlighted>>, usize)>,
+    bytes: usize,
+}
+impl HighlightCache {
+    fn get(&mut self, key: &CacheKey) -> Option<Option<Arc<Highlighted>>> {
+        let at = self.entries.iter().position(|(cached, ..)| cached == key)?;
+        let entry = self.entries.remove(at)?;
+        let value = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(value)
+    }
+    fn insert(&mut self, key: CacheKey, value: Option<Arc<Highlighted>>) {
+        let bytes = value.as_ref().map_or(0, |value| value.bytes());
+        self.bytes += bytes;
+        self.entries.push_back((key, value, bytes));
+        while self.entries.len() > CACHE_ENTRIES || self.bytes > CACHE_BYTES {
+            let Some((.., dropped)) = self.entries.pop_front() else {
+                break;
+            };
+            self.bytes -= dropped;
+        }
+    }
+}
+
 static CACHE: LazyLock<Mutex<HighlightCache>> = LazyLock::new(Default::default);
 
 /// A file highlighted whole for the phone's viewer, or None when it is too
 /// large, in a language the desktop doesn't colour, or highlighting fails.
 /// Recent results are kept, since the phone asks for the same files again.
 fn highlight_file(path: &str, text: &str) -> Option<Arc<Highlighted>> {
-    let language = language_for(path)?;
+    let syntax = Syntax::for_path(path)?;
     if text.len() > MAX_HIGHLIGHT_BYTES {
         return None;
     }
-    let key = format!("{language}\0{text}");
-    {
-        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(at) = cache.iter().position(|(cached, _)| *cached == key) {
-            let entry = cache.remove(at)?;
-            let value = entry.1.clone();
-            cache.push_back(entry);
-            return value;
-        }
+    let key = CacheKey::new(&syntax, text);
+    if let Some(value) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return value;
     }
     let mut palette = Palette::default();
     let lines: Vec<&str> = text.split('\n').collect();
-    let mut highlighter = LineHighlighter::new(Some(&language), None);
+    let mut highlighter = LineHighlighter::new(&syntax);
     let value = highlight_lines(&mut highlighter, &lines, &mut palette)
         .filter(|_| colourful(&palette))
         .map(|lines| {
@@ -612,15 +649,10 @@ fn highlight_file(path: &str, text: &str) -> Option<Arc<Highlighted>> {
                 lines,
             })
         });
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.push_back((key, value.clone()));
-    while cache.len() > CACHE_ENTRIES
-        || cache.iter().map(|(key, _)| key.len()).sum::<usize>() > CACHE_BYTES
-    {
-        if cache.pop_front().is_none() {
-            break;
-        }
-    }
+    CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, value.clone());
     value
 }
 
@@ -706,14 +738,10 @@ fn jobs() -> std::sync::MutexGuard<'static, Jobs> {
 /// thread, a chunk at a time, for the phone to collect with `file_highlight`.
 /// None for a file without colours (judged by its first lines).
 fn highlight_in_background(path: &str, text: String) -> Option<String> {
-    let language = language_for(path)?;
+    let syntax = Syntax::for_path(path)?;
     let mut probe = Palette::default();
     let head: Vec<&str> = text.split('\n').take(PROBE_LINES).collect();
-    highlight_lines(
-        &mut LineHighlighter::new(Some(&language), None),
-        &head,
-        &mut probe,
-    )?;
+    highlight_lines(&mut LineHighlighter::new(&syntax), &head, &mut probe)?;
     if !colourful(&probe) {
         return None;
     }
@@ -737,7 +765,7 @@ fn highlight_in_background(path: &str, text: String) -> Option<String> {
             let mut palette = Palette::default();
             // One highlighter for the whole file: a comment or string that
             // spans a chunk boundary keeps its colour.
-            let mut highlighter = LineHighlighter::new(Some(&language), None);
+            let mut highlighter = LineHighlighter::new(&syntax);
             let lines: Vec<&str> = text.split('\n').collect();
             let mut start = 0;
             while start < lines.len() {
@@ -981,18 +1009,57 @@ mod tests {
         let text = "/* opens here\nstill a comment\n*/ const x = 1;\nlet y = \"s\";";
         let lines: Vec<&str> = text.split('\n').collect();
         let mut palette = Palette::default();
-        let whole = highlight_lines(
-            &mut LineHighlighter::new(Some("js"), None),
-            &lines,
-            &mut palette,
-        )
-        .unwrap();
-        let mut highlighter = LineHighlighter::new(Some("js"), None);
+        let js = Syntax::for_path("a.js").unwrap();
+        let whole = highlight_lines(&mut LineHighlighter::new(&js), &lines, &mut palette).unwrap();
+        let mut highlighter = LineHighlighter::new(&js);
         let mut pieces = highlight_lines(&mut highlighter, &lines[..1], &mut palette).unwrap();
         pieces.extend(highlight_lines(&mut highlighter, &lines[1..], &mut palette).unwrap());
         assert_eq!(pieces, whole);
         let comment = whole[0][0].1;
         assert_eq!(whole[1], vec![("still a comment".to_string(), comment)]);
+    }
+
+    #[test]
+    fn the_highlight_cache_is_keyed_by_a_digest_and_bounded_by_what_it_holds() {
+        let syntax = Syntax::for_path("a.rs").unwrap();
+        let key = |text: &str| CacheKey::new(&syntax, text);
+        assert!(key("fn a() {}") == key("fn a() {}"));
+        assert!(
+            key("fn a() {}") != key("fn b() {}"),
+            "same length, other text"
+        );
+        assert!(key("let a;") != CacheKey::new(&Syntax::for_path("a.py").unwrap(), "let a;"));
+
+        let value = |bytes: usize| {
+            Some(Arc::new(Highlighted {
+                palette: Vec::new(),
+                lines: vec![vec![("x".repeat(bytes), 0)]],
+            }))
+        };
+        let mut cache = HighlightCache::default();
+        cache.insert(key("one"), value(CACHE_BYTES / 2));
+        cache.insert(key("two"), value(CACHE_BYTES / 2));
+        assert!(
+            cache.get(&key("one")).is_none(),
+            "values count against the budget, whatever the keys weigh"
+        );
+        assert!(cache.get(&key("two")).is_some());
+        assert!(cache.bytes <= CACHE_BYTES);
+        assert_eq!(
+            cache.bytes,
+            cache.entries.iter().map(|(.., bytes)| bytes).sum::<usize>()
+        );
+
+        let mut cache = HighlightCache::default();
+        for n in 0..CACHE_ENTRIES + 5 {
+            cache.insert(key(&n.to_string()), None);
+        }
+        assert_eq!(cache.entries.len(), CACHE_ENTRIES);
+        assert!(cache.get(&key("0")).is_none());
+        assert!(
+            matches!(cache.get(&key("64")), Some(None)),
+            "a file without colours is remembered"
+        );
     }
 
     #[test]
