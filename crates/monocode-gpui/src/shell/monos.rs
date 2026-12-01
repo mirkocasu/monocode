@@ -148,13 +148,6 @@ impl Shell {
     pub(crate) fn mono_session_entity(&self, id: i64) -> Option<Entity<Conversation>> {
         self.sessions.get(&id).cloned()
     }
-    pub(crate) fn mono_ensure_session(
-        &mut self,
-        id: i64,
-        cx: &mut Context<Self>,
-    ) -> Option<Entity<Conversation>> {
-        self.ensure_session(id, cx)
-    }
     pub(crate) fn mono_groups(&self, project: &str) -> monocode_core::session_groups::Groups {
         self.groups.get(project).cloned().unwrap_or_default()
     }

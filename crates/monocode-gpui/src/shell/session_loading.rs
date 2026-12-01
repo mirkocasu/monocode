@@ -38,7 +38,7 @@ impl Shell {
     }
     /// Opening and explicit previews materialize chats; enumerating or scrolling
     /// history only reads summaries. Restored background tabs stay metadata-only.
-    pub(super) fn ensure_session(
+    pub(crate) fn ensure_session(
         &mut self,
         id: i64,
         cx: &mut Context<Self>,
