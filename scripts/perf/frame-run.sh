@@ -63,6 +63,7 @@ cp "$log" "$work/window.log"
 cat "$work/window.log"
 awk '
     { for (i = 1; i <= NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] }
+      if (v["fps"] == 0) next
       n++; fps += v["fps"]; layout += v["layout"]; paint += v["paint"]
       busy += v["busy"] + 0; main += v["main"] + 0
       split(v["draw"], d, "/"); draw += d[1] + 0 }
