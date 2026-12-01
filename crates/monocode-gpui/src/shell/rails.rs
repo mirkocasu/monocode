@@ -211,7 +211,7 @@ impl Shell {
             return if nested {
                 self.session_row_with(id, true, None, cx)
             } else {
-                self.session_row(id, cx)
+                self.session_row_with(id, false, None, cx)
             };
         };
         let now = Instant::now();

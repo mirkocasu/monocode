@@ -82,7 +82,7 @@ impl Shell {
         if projects.len() < 2 {
             return;
         }
-        let count = projects.len().min(5) as f32;
+        let count = projects.len().min(VISIBLE_SPACES) as f32;
         let width = (strip.size.width.as_f32() - SPACE_GAP * (count - 1.)) / count;
         let step = width + SPACE_GAP;
         let left = strip.left().as_f32() + (from as f32 - self.spaces_start as f32) * step;
@@ -171,7 +171,7 @@ impl Shell {
             drag.paging = false;
             return false;
         }
-        let last = self.workspace.projects.len().saturating_sub(5);
+        let last = self.workspace.projects.len().saturating_sub(VISIBLE_SPACES);
         let next = self.spaces_start.saturating_add_signed(edge).min(last);
         if next != self.spaces_start {
             self.spaces_start = next;
@@ -188,7 +188,7 @@ impl Shell {
         let Some(drag) = self.space_reorder.drag.as_mut() else {
             return;
         };
-        let count = len.min(5);
+        let count = len.min(VISIBLE_SPACES);
         let left = (drag.pointer - drag.grab - drag.strip.left()).as_f32();
         let slot = (left / drag.step).round().clamp(0., count as f32 - 1.) as usize;
         drag.to = (first + slot).min(len - 1);

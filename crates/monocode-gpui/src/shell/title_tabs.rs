@@ -349,7 +349,6 @@ impl Shell {
         self.tab_drag = None;
         self.tab_shifts.clear();
         self.tab_hover = None;
-        self.tab_scroll_task = None;
         self.cancel_pane_drag(cx);
         let session_active = self.workspace.active;
         for tab in &closing {

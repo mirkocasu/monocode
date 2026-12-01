@@ -149,7 +149,11 @@ actions!(
     ]
 );
 
-#[derive(Clone, Copy)]
+/// Spaces shown at once by the project spaces bar.
+const VISIBLE_SPACES: usize = 5;
+const SPACES_NUDGE: std::time::Duration = std::time::Duration::from_millis(200);
+
+#[derive(Clone, Copy, Debug)]
 enum ChromeKind {
     Sidebar,
     Projects,
@@ -168,7 +172,7 @@ impl Render for Chrome {
             .update(cx, |shell, cx| match kind {
                 ChromeKind::Sidebar => {
                     let sidebar = shell.sidebar(cx);
-                    if shell.spaces_nudge.is_some() || shell.classic_tabs.animating() {
+                    if shell.spaces_nudging() || shell.classic_tabs.animating() {
                         window.request_animation_frame();
                     }
                     sidebar
@@ -182,7 +186,10 @@ impl Render for Chrome {
                     rail
                 }
             })
-            .unwrap_or_else(|_| div().into_any())
+            .unwrap_or_else(|error| {
+                log::warn!("{kind:?} chrome rendered without its shell: {error}");
+                div().into_any()
+            })
     }
 }
 
@@ -511,12 +518,10 @@ enum ResizeTarget {
     Projects,
     RightPanel,
     Dock(String),
-    /// A pane sash, with its group's length in pixels.
     Sash {
         tab: i64,
         path: Vec<usize>,
         index: usize,
-        span: f32,
     },
 }
 /// A pane split into the tree pushes in from its edge while its neighbours
@@ -783,7 +788,6 @@ pub(crate) struct Shell {
     space_anchor: AnchorSlot,
     error: Option<String>,
     tab_scroll: ScrollHandle,
-    tab_scroll_task: Option<gpui::Task<()>>,
     resize: Option<(Pixels, f32)>,
     pub(crate) git: Entity<crate::git_status::ProjectGit>,
     pub(crate) right_panel: Option<Entity<RightPanel>>,
@@ -1161,7 +1165,6 @@ impl Shell {
             space_anchor: AnchorSlot::default(),
             error: None,
             tab_scroll: ScrollHandle::new(),
-            tab_scroll_task: None,
             resize: None,
             git,
             right_panel: None,
@@ -3140,7 +3143,7 @@ impl Shell {
             .get(&project)
             .is_some_and(|d| d.open && !d.terminals.is_empty());
         self.ensure_terminals(&project, cx);
-        let viewport = self.viewport();
+        let viewport = (self.viewport_width, self.viewport_height);
         let dock = self.workspace.docks.entry(project.clone()).or_default();
         dock.size = dock.side.clamp(dock.size, viewport);
         let added = dock.add(cwd.clone());
@@ -3308,7 +3311,7 @@ impl Shell {
         cx.notify();
     }
     fn set_dock_side(&mut self, side: DockSide, cx: &mut Context<Self>) {
-        let viewport = self.viewport();
+        let viewport = (self.viewport_width, self.viewport_height);
         if let Some(dock) = self.workspace.docks.get_mut(&self.workspace.project) {
             dock.set_side(side);
             dock.size = side.clamp(dock.size, viewport);
@@ -3317,9 +3320,6 @@ impl Shell {
         self.fit_sidebar(cx);
         self.persist(cx);
         cx.notify();
-    }
-    fn viewport(&self) -> (f32, f32) {
-        (self.viewport_width, self.viewport_height)
     }
     fn drag_dock(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         let Some((start, size)) = self.dock_resize else {
@@ -3951,66 +3951,49 @@ impl Shell {
             self.release_resizes(cx);
             return;
         }
-        let Some(target) = self.sash_target() else {
-            return;
-        };
         let Some(bounds) = self.pane_bounds.get() else {
             return;
         };
         let g = sash.group;
-        let (at, origin) = if sash.dir == SplitDir::Right {
-            let origin = bounds.left().as_f32() + g.x * bounds.size.width.as_f32();
-            (event.position.x.as_f32(), origin)
+        let (at, origin, span) = if sash.dir == SplitDir::Right {
+            let width = bounds.size.width.as_f32();
+            (
+                event.position.x.as_f32(),
+                bounds.left().as_f32() + g.x * width,
+                g.w * width,
+            )
         } else {
-            let origin = bounds.top().as_f32() + g.y * bounds.size.height.as_f32();
-            (event.position.y.as_f32(), origin)
+            let height = bounds.size.height.as_f32();
+            (
+                event.position.y.as_f32(),
+                bounds.top().as_f32() + g.y * height,
+                g.h * height,
+            )
         };
-        let ResizeTarget::Sash { span, .. } = target else {
-            return;
-        };
-        self.drag_resize(target, (at - origin) / span.max(1.), cx);
-    }
-    fn sash_target(&self) -> Option<ResizeTarget> {
-        let sash = self.pane_sash.as_ref()?;
-        let bounds = self.pane_bounds.get()?;
-        let span = if sash.dir == SplitDir::Right {
-            sash.group.w * bounds.size.width.as_f32()
-        } else {
-            sash.group.h * bounds.size.height.as_f32()
-        };
-        Some(ResizeTarget::Sash {
+        let target = ResizeTarget::Sash {
             tab: sash.tab,
             path: sash.path.clone(),
             index: sash.index,
-            span,
-        })
+        };
+        self.drag_resize(target, (at - origin) / span.max(1.), cx);
     }
-    /// The target's current size, the range it rests in, and pixels per unit.
-    fn resize_extent(&self, target: &ResizeTarget) -> Option<(f32, f32, f32, f32)> {
+    /// The range the target rests in.
+    fn resize_limits(&self, target: &ResizeTarget) -> Option<(f32, f32)> {
         Some(match target {
-            ResizeTarget::Projects => (self.workspace.project_rail_width, 176., 360., 1.),
-            ResizeTarget::Sidebar => {
-                let max = (self.viewport_width * 0.5).clamp(200., 560.);
-                (self.workspace.sidebar_width, 200., max, 1.)
-            }
+            ResizeTarget::Projects => (176., 360.),
+            ResizeTarget::Sidebar => (200., (self.viewport_width * 0.5).clamp(200., 560.)),
             ResizeTarget::RightPanel => {
                 let (min, max) = (self.right_panel_min, crate::right_panel::WIDTH_MAX);
-                let max = max.min((self.viewport_width * 0.5).floor()).max(min);
-                (self.right_panel_width(), min, max, 1.)
+                (min, max.min((self.viewport_width * 0.5).floor()).max(min))
             }
             ResizeTarget::Dock(project) => {
                 let dock = self.workspace.docks.get(project)?;
-                let (min, max) = dock.side.limits(self.viewport());
-                (dock.size, min, max, 1.)
+                dock.side
+                    .limits((self.viewport_width, self.viewport_height))
             }
-            ResizeTarget::Sash {
-                tab,
-                path,
-                index,
-                span,
-            } => {
-                let (at, min, max) = self.workspace.sash_range(*tab, path, *index)?;
-                (at, min, max, span.max(1.))
+            ResizeTarget::Sash { tab, path, index } => {
+                let (_, min, max) = self.workspace.sash_range(*tab, path, *index)?;
+                (min, max)
             }
         })
     }
@@ -4024,14 +4007,14 @@ impl Shell {
                     dock.size = value;
                 }
             }
-            ResizeTarget::Sash {
-                tab, path, index, ..
-            } => self.workspace.place_sash(*tab, path, *index, value),
+            ResizeTarget::Sash { tab, path, index } => {
+                self.workspace.place_sash(*tab, path, *index, value)
+            }
         }
     }
     /// Follows the pointer to `value`, stopping at the target's limits.
     fn drag_resize(&mut self, target: ResizeTarget, value: f32, cx: &mut Context<Self>) {
-        let Some((_, min, max, _)) = self.resize_extent(&target) else {
+        let Some((min, max)) = self.resize_limits(&target) else {
             return;
         };
         let clamped = value.clamp(min, max);
@@ -4395,9 +4378,6 @@ impl Shell {
         self.resize = None;
         self.drop_peek();
     }
-    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_app_search(window, cx);
-    }
 
     pub(super) fn select_project(
         &mut self,
@@ -4417,13 +4397,7 @@ impl Shell {
         }
         self.workspace.project = path.clone();
         self.workspace.active = None;
-        if let Some(ix) = self.workspace.projects.iter().position(|p| p == &path) {
-            if ix < self.spaces_start {
-                self.spaces_start = ix;
-            } else if ix >= self.spaces_start + 5 {
-                self.spaces_start = ix - 4;
-            }
-        }
+        self.reveal_space(&path);
         self.workspace.collapsed.remove(&path);
         // Original-layout project buttons leave the standalone Mono/app view.
         // The new layout restores each project's selected tab, including Monos.
@@ -4512,7 +4486,7 @@ impl Shell {
         }) {
             self.activate_session(id, window, cx);
         } else {
-            self.create_session(self.default_choice(), true, cx);
+            self.create_session_target(self.default_choice(), true, None, cx);
         }
     }
     fn open_project(&mut self, cx: &mut Context<Self>) {
@@ -4543,18 +4517,10 @@ impl Shell {
         .detach();
     }
     pub(super) fn new_chat(&mut self, cx: &mut Context<Self>) {
-        self.create_session(self.default_choice(), false, cx);
+        self.create_session_target(self.default_choice(), false, None, cx);
     }
     fn create(&mut self, kind: Kind, cx: &mut Context<Self>) {
-        self.create_session(self.explicit_choice(kind), false, cx);
-    }
-    fn create_session(
-        &mut self,
-        choice: new_chat_choice::NewChatChoice,
-        only_if_empty: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.create_session_target(choice, only_if_empty, None, cx);
+        self.create_session_target(self.explicit_choice(kind), false, None, cx);
     }
     fn create_in_folder(&mut self, folder: String, cx: &mut Context<Self>) {
         self.create_session_target(self.default_choice(), false, Some(folder), cx);
@@ -6077,9 +6043,6 @@ impl Shell {
             let _ = this.update(cx, |this, cx| this.close_preview(cx));
         }));
     }
-    fn session_row(&self, id: i64, cx: &mut Context<Self>) -> AnyElement {
-        self.session_row_with(id, false, None, cx)
-    }
     /// SessionCard, dense: `nested` for a session on another's rail; `rail`
     /// for a thread with one under it, and whether it is open.
     fn session_row_with(
@@ -6683,13 +6646,7 @@ impl Shell {
     }
     /// Saves a new project order and keeps the moved project in view.
     fn project_order_changed(&mut self, path: &str, cx: &mut Context<Self>) {
-        if let Some(ix) = self.workspace.projects.iter().position(|p| p == path) {
-            if ix < self.spaces_start {
-                self.spaces_start = ix;
-            } else if ix >= self.spaces_start + 5 {
-                self.spaces_start = ix - 4;
-            }
-        }
+        self.reveal_space(path);
         self.persist(cx);
         self.invalidate_chrome(cx);
         self.projects_frame.update(cx, |_, cx| cx.notify());
@@ -6875,7 +6832,7 @@ impl Shell {
                                                 if this.app_search.is_some() {
                                                     this.close_app_search(window, cx)
                                                 } else {
-                                                    this.focus_search(window, cx)
+                                                    this.open_app_search(window, cx)
                                                 }
                                             })),
                                     )
@@ -6971,9 +6928,32 @@ impl Shell {
             .into_any()
     }
 
+    /// Pages the spaces bar just far enough to show `path`.
+    fn reveal_space(&mut self, path: &str) {
+        if let Some(ix) = self.workspace.projects.iter().position(|p| p == path) {
+            if ix < self.spaces_start {
+                self.spaces_start = ix;
+            } else if ix >= self.spaces_start + VISIBLE_SPACES {
+                self.spaces_start = ix + 1 - VISIBLE_SPACES;
+            }
+        }
+    }
+
+    /// True while the spaces bar is sliding; an expired nudge is dropped here,
+    /// so a sidebar that no longer draws the bar cannot keep asking for frames.
+    fn spaces_nudging(&mut self) -> bool {
+        if self
+            .spaces_nudge
+            .is_some_and(|(_, start)| start.elapsed() >= SPACES_NUDGE)
+        {
+            self.spaces_nudge = None;
+        }
+        self.spaces_nudge.is_some()
+    }
+
     fn project_spaces(&mut self, cx: &mut Context<Self>) -> AnyElement {
         // Sidebar.tsx's ProjectSpacesBar: five equal spaces, paged by chevrons.
-        let shown = self.workspace.projects.len().min(5);
+        let shown = self.workspace.projects.len().min(VISIBLE_SPACES);
         let last = self.workspace.projects.len().saturating_sub(shown);
         self.spaces_start = self.spaces_start.min(last);
         let first = self.spaces_start;
@@ -6999,16 +6979,16 @@ impl Shell {
             .collect::<Vec<_>>()
             .join(" / ");
         // A short slide in from the side the new spaces come from.
-        let (nudge_x, nudge_opacity) = match self.spaces_nudge {
+        let (nudge_x, nudge_opacity) = match self.spaces_nudge.filter(|_| self.spaces_nudging()) {
             Some((direction, start)) => {
-                let t = start.elapsed().as_secs_f32() / 0.2;
-                if t >= 1. {
-                    self.spaces_nudge = None;
-                    (0., 1.)
-                } else {
-                    let eased = crate::reveal::bezier(t, 0.32, 0.72, 0., 1.);
-                    (direction * 12. * (1. - eased), 0.4 + 0.6 * eased)
-                }
+                let eased = crate::reveal::bezier(
+                    start.elapsed().as_secs_f32() / SPACES_NUDGE.as_secs_f32(),
+                    0.32,
+                    0.72,
+                    0.,
+                    1.,
+                );
+                (direction * 12. * (1. - eased), 0.4 + 0.6 * eased)
             }
             None => (0., 1.),
         };
@@ -8570,6 +8550,13 @@ impl Shell {
                 self.invalidate_chrome(cx);
             }
         }
+        // A pane that left the screen mid-slide would keep its review alive.
+        if self.review_slide.as_ref().is_some_and(|(id, _, _)| {
+            let tab = self.workspace.tab_of(*id);
+            tab.is_none() || tab != self.workspace.active_tab()
+        }) {
+            self.review_slide = None;
+        }
         if cx.reduce_motion()
             && (self.sidebar_slide.is_some()
                 || self.right_slide.is_some()
@@ -9114,7 +9101,7 @@ impl Shell {
                 }
             }))
             .on_action(
-                cx.listener(|this, _: &FocusSearch, window, cx| this.focus_search(window, cx)),
+                cx.listener(|this, _: &FocusSearch, window, cx| this.open_app_search(window, cx)),
             )
             .on_action(cx.listener(|this, _: &ToggleTerminal, window, cx| {
                 // Title bar terminals open a new tab each time.
@@ -10455,7 +10442,7 @@ mod tests {
             bind_keys(cx);
         });
         window
-            .update(cx, |shell, w, cx| shell.focus_search(w, cx))
+            .update(cx, |shell, w, cx| shell.open_app_search(w, cx))
             .unwrap();
         cx.refresh().unwrap();
         let m = if cfg!(target_os = "macos") {
@@ -12170,6 +12157,75 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[gpui::test]
+    fn leaving_a_sliding_review_releases_its_pane(cx: &mut TestAppContext) {
+        let (window, a, b) = window(cx);
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let review = window
+            .update(cx, |shell, w, cx| {
+                shell.open(b, w, cx);
+                shell.open_review(
+                    crate::review::ReviewTab::Changes {
+                        cwd: "/work/monocode".into(),
+                        path: None,
+                        staged: None,
+                    },
+                    w,
+                    cx,
+                );
+                shell.close_review(b, cx);
+                let review = shell
+                    .review_slide
+                    .as_ref()
+                    .expect("the review slides out")
+                    .2
+                    .downgrade();
+                shell.open(a, w, cx);
+                review
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| assert!(shell.review_slide.is_none()))
+            .unwrap();
+        assert!(review.upgrade().is_none());
+    }
+
+    #[gpui::test]
+    fn an_expired_spaces_nudge_stops_the_sidebar_frames(cx: &mut TestAppContext) {
+        let (window, _, id) = window(cx);
+        cx.update(|cx| cx.set_reduce_motion(false));
+        window
+            .update(cx, |shell, w, cx| {
+                shell.open(id, w, cx);
+                shell.workspace.classic_layout = true;
+                shell.spaces_nudge = Some((
+                    1.,
+                    std::time::Instant::now() - std::time::Duration::from_secs(1),
+                ));
+                shell.invalidate_chrome(cx);
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            assert_eq!(
+                window.simulate_next_frame(cx),
+                0,
+                "the sidebar asked for another frame after the nudge ended"
+            );
+        })
+        .unwrap();
+        window
+            .update(cx, |shell, _, _| assert!(shell.spaces_nudge.is_none()))
+            .unwrap();
     }
 
     #[gpui::test]

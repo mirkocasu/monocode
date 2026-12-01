@@ -356,7 +356,7 @@ mod tests {
                 w.focus(&input.focus_handle(cx), cx);
                 shell.sessions[&a]
                     .update(cx, |v, _| v.summary.title = "Needle conversation".into());
-                shell.focus_search(w, cx);
+                shell.open_app_search(w, cx);
             })
             .unwrap();
         cx.run_until_parked();
@@ -375,7 +375,7 @@ mod tests {
                 let input = &shell.sessions[&b].read(cx).input;
                 assert_eq!(input.read(cx).text(), "preserve this draft");
                 assert!(input.focus_handle(cx).is_focused(w));
-                shell.focus_search(w, cx);
+                shell.open_app_search(w, cx);
             })
             .unwrap();
         cx.run_until_parked();

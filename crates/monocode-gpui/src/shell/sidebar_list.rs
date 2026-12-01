@@ -682,7 +682,7 @@ impl Shell {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
-                                this.focus_search(window, cx);
+                                this.open_app_search(window, cx);
                             }),
                         )
                         .flex()

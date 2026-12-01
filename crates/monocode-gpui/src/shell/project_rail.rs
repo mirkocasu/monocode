@@ -611,7 +611,7 @@ impl Shell {
                                     "Ctrl K"
                                 }),
                         )
-                        .on_click(cx.listener(|this, _, w, cx| this.focus_search(w, cx))),
+                        .on_click(cx.listener(|this, _, w, cx| this.open_app_search(w, cx))),
                 )
             })
             .children(
@@ -827,7 +827,7 @@ impl Shell {
                         if this.app_search.is_some() {
                             this.close_app_search(w, cx)
                         } else {
-                            this.focus_search(w, cx)
+                            this.open_app_search(w, cx)
                         }
                     })),
             )
