@@ -376,6 +376,100 @@ fn bodies_saved_in_the_roster_by_an_earlier_build_move_to_their_own_rows() {
         db.mono_body(&id, "plan").unwrap().as_deref(),
         Some("Step one")
     );
+
+    // An earlier build sharing the database edits the document again.
+    legacy["monos"][0]["documents"][0]["body"] = "Step two".into();
+    db.save_setting("mono-roster", &legacy.to_string()).unwrap();
+    Roster::load(&db).unwrap();
+    assert_eq!(
+        db.mono_body(&id, "plan").unwrap().as_deref(),
+        Some("Step two")
+    );
+}
+
+#[test]
+fn a_body_moves_to_its_row_even_when_the_desktop_also_lists_the_mono() {
+    let temp = tempfile::tempdir().unwrap();
+    let id = "desktop-mono";
+    let preferences = crate::desktop_preferences::DesktopPreferences::from_values(&[(
+        "monocode:mono-roster",
+        serde_json::json!([{"id": id, "name": "Atlas"}]),
+    )]);
+    let db = Store::open_with_preferences(
+        &temp.path().join("native.sqlite"),
+        false,
+        std::sync::Arc::new(preferences),
+    )
+    .unwrap();
+    let legacy = serde_json::json!({"monos":[{"id":id,"documents":[{
+        "id":"plan","kind":"document","title":"Plan","summary":"",
+        "body":"Step one","createdAt":1,"updatedAt":2
+    }]}],"hiddenSessions":[]});
+    db.save_setting("mono-roster", &legacy.to_string()).unwrap();
+    let loaded = Roster::load(&db).unwrap();
+    assert_eq!(loaded.get(id).unwrap().name, "Atlas");
+    assert_eq!(
+        db.mono_body(id, "plan").unwrap().as_deref(),
+        Some("Step one")
+    );
+}
+
+/// The roster as builds from before document bodies had rows read it.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+struct EarlierLaunch {
+    session_id: i64,
+    cwd: String,
+    title: String,
+    harness: String,
+    model: Option<String>,
+    origin_turn: u64,
+    notify_on_complete: bool,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+struct EarlierDocument {
+    id: String,
+    kind: String,
+    title: String,
+    summary: String,
+    body: String,
+    created_at: u64,
+    updated_at: u64,
+}
+#[derive(serde::Deserialize)]
+#[allow(dead_code)]
+struct EarlierMono {
+    launches: Vec<EarlierLaunch>,
+    documents: Vec<EarlierDocument>,
+}
+
+#[test]
+fn an_earlier_build_sharing_the_database_still_reads_the_roster() {
+    let mut mono = Mono::default();
+    mono.documents.push(written("plan", "Step one"));
+    mono.launches.push(Launch {
+        session_id: 9,
+        cwd: "/project".into(),
+        title: "Review".into(),
+        harness: "codex".into(),
+        model: None,
+        origin: Origin {
+            session: 3,
+            turn: 9,
+        },
+        notify_on_complete: true,
+        completed: false,
+        dismissed: false,
+    });
+    let saved = serde_json::to_string(&mono).unwrap();
+    let earlier: EarlierMono = serde_json::from_str(&saved).unwrap();
+    assert_eq!(earlier.launches[0].origin_turn, (3 << 32) | 9);
+    assert!(earlier.documents[0].body.is_empty());
+    let back: Mono = serde_json::from_str(&saved).unwrap();
+    assert_eq!(back.launches, mono.launches);
 }
 
 #[test]

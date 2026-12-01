@@ -236,46 +236,91 @@ impl Mono {
 /// that ran it and the Mono's turn counter then. Launches of one origin are
 /// reported back together once all of them stop.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(from = "OriginWire")]
 pub struct Origin {
     pub session: i64,
     pub turn: u64,
 }
-/// Launches saved before an origin had parts hold both in one number: the
-/// session in the high 32 bits, the turn in the low ones.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum OriginWire {
-    Packed(u64),
-    Parts { session: i64, turn: u64 },
-}
-impl From<OriginWire> for Origin {
-    fn from(wire: OriginWire) -> Self {
-        match wire {
-            OriginWire::Packed(packed) => Self {
-                session: (packed >> 32) as i64,
-                turn: packed & 0xffff_ffff,
-            },
-            OriginWire::Parts { session, turn } => Self { session, turn },
+impl Origin {
+    /// Launches saved before an origin had parts hold both in one number: the
+    /// session in the high 32 bits, the turn in the low ones.
+    fn unpack(packed: u64) -> Self {
+        Self {
+            session: (packed >> 32) as i64,
+            turn: packed & 0xffff_ffff,
         }
+    }
+    fn pack(self) -> u64 {
+        ((self.session as u64) << 32) | (self.turn & 0xffff_ffff)
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(from = "LaunchWire", into = "LaunchWire")]
 pub struct Launch {
     pub session_id: i64,
     pub cwd: String,
     pub title: String,
     pub harness: String,
     pub model: Option<String>,
-    #[serde(alias = "originTurn")]
     pub origin: Origin,
     pub notify_on_complete: bool,
-    #[serde(default)]
     pub completed: bool,
-    #[serde(default)]
     pub dismissed: bool,
+}
+/// Builds from before origins had parts share the database and refuse a
+/// roster whose launches lack `originTurn`, so it is still written beside
+/// `origin`, which wins when both are read.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LaunchWire {
+    session_id: i64,
+    cwd: String,
+    title: String,
+    harness: String,
+    model: Option<String>,
+    #[serde(default)]
+    origin: Option<Origin>,
+    #[serde(default)]
+    origin_turn: Option<u64>,
+    notify_on_complete: bool,
+    #[serde(default)]
+    completed: bool,
+    #[serde(default)]
+    dismissed: bool,
+}
+impl From<LaunchWire> for Launch {
+    fn from(wire: LaunchWire) -> Self {
+        Self {
+            session_id: wire.session_id,
+            cwd: wire.cwd,
+            title: wire.title,
+            harness: wire.harness,
+            model: wire.model,
+            origin: wire
+                .origin
+                .or(wire.origin_turn.map(Origin::unpack))
+                .unwrap_or_default(),
+            notify_on_complete: wire.notify_on_complete,
+            completed: wire.completed,
+            dismissed: wire.dismissed,
+        }
+    }
+}
+impl From<Launch> for LaunchWire {
+    fn from(launch: Launch) -> Self {
+        Self {
+            session_id: launch.session_id,
+            cwd: launch.cwd,
+            title: launch.title,
+            harness: launch.harness,
+            model: launch.model,
+            origin: Some(launch.origin),
+            origin_turn: Some(launch.origin.pack()),
+            notify_on_complete: launch.notify_on_complete,
+            completed: launch.completed,
+            dismissed: launch.dismissed,
+        }
+    }
 }
 impl Launch {
     /// Started by `session`'s turn and not yet reported back or dismissed.
@@ -305,11 +350,13 @@ fn without_bodies<S: serde::Serializer>(documents: &[Document], out: S) -> Resul
     impl Serialize for Meta<'_> {
         fn serialize<S: serde::Serializer>(&self, out: S) -> Result<S::Ok, S::Error> {
             let d = self.0;
-            let mut s = out.serialize_struct("Document", 6)?;
+            let mut s = out.serialize_struct("Document", 7)?;
             s.serialize_field("id", &d.id)?;
             s.serialize_field("kind", &d.kind)?;
             s.serialize_field("title", &d.title)?;
             s.serialize_field("summary", &d.summary)?;
+            // Earlier builds sharing the database require the field.
+            s.serialize_field("body", "")?;
             s.serialize_field("createdAt", &d.created_at)?;
             s.serialize_field("updatedAt", &d.updated_at)?;
             s.end()
@@ -354,6 +401,8 @@ impl Roster {
             })
             .transpose()?
             .unwrap_or_default();
+        // Before the desktop merge, which copies Monos without their bodies.
+        roster.move_bodies(store);
         roster.reconcile_desktop(store, store.desktop_preferences())?;
         let mut ids = HashSet::new();
         roster.monos.retain(|m| {
@@ -364,11 +413,11 @@ impl Roster {
         for mono in &mut roster.monos {
             mono.normalize();
         }
-        roster.move_bodies(store);
         Ok(roster)
     }
-    /// Bodies an earlier build saved inside the roster get their own rows. A
-    /// body whose row can't be written stays in memory.
+    /// Bodies an earlier build saved inside the roster get their own rows.
+    /// This build never writes one there, so a body found there is the latest
+    /// and replaces its row. A body whose row can't be written stays in memory.
     fn move_bodies(&mut self, store: &Store) {
         for mono in &mut self.monos {
             for ix in 0..mono.documents.len() {
@@ -376,14 +425,10 @@ impl Roster {
                 if document.body.is_empty() || mono.native_document(&document.id).is_none() {
                     continue;
                 }
-                let stored = match store.mono_body(&mono.id, &document.id) {
-                    Ok(Some(_)) => true,
-                    Ok(None) => store
-                        .save_mono_body(&mono.id, &document.id, &document.body)
-                        .is_ok(),
-                    Err(_) => false,
-                };
-                if stored {
+                if store
+                    .save_mono_body(&mono.id, &document.id, &document.body)
+                    .is_ok()
+                {
                     mono.documents[ix].body.clear();
                 }
             }

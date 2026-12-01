@@ -4,16 +4,20 @@ use rusqlite::OptionalExtension;
 
 impl Store {
     /// Counts a write of `blocks` only when its work blocks differ from the
-    /// last one's. Called by every history write.
+    /// last one's. Called by every history write; a session that never had
+    /// work blocks keeps no stamp.
     pub(super) fn stamp_work(&self, id: i64, blocks: &[serde_json::Value]) -> Result<(), String> {
         let work: String = blocks
             .iter()
             .filter(|block| crate::mono::work::is_candidate(block))
             .map(|block| block.to_string())
             .collect();
-        let fingerprint = crate::util::ids::content_hash(&work);
         let key = super::keys::work_stamp(id);
         let previous = self.setting(&key)?;
+        if work.is_empty() && previous.is_none() {
+            return Ok(());
+        }
+        let fingerprint = crate::util::ids::content_hash(&work);
         let (count, last) = previous
             .as_deref()
             .and_then(|text| text.split_once(':'))
@@ -29,6 +33,19 @@ impl Store {
     }
     pub fn mono_body(&self, mono: &str, id: &str) -> Result<Option<String>, String> {
         self.setting(&super::keys::mono_document(mono, id))
+    }
+    /// A visual a Mono published in its chat `session`, with its body. The
+    /// roster keeps visuals without one until the Mono's work is next read.
+    pub fn mono_visual(
+        &self,
+        session: i64,
+        id: &str,
+    ) -> Result<Option<crate::mono::Document>, String> {
+        Ok(self.mono_work(session)?.and_then(|(documents, _)| {
+            documents
+                .into_iter()
+                .find(|d| d.id == id && d.kind == "visual")
+        }))
     }
     /// Removes every body a Mono wrote, when the Mono itself is deleted.
     pub fn forget_mono_bodies(&self, mono: &str) -> Result<(), String> {
@@ -345,6 +362,13 @@ mod tests {
         let visual = json!({"id":"v","title":"Chart","source":"x"}).to_string();
         let mut blocks = vec![json!({"id":"a","role":"assistant","text":"Working"})];
         store.store_blocks(mono.id, &blocks).unwrap();
+        assert!(
+            store
+                .setting(&crate::store::keys::work_stamp(mono.id))
+                .unwrap()
+                .is_none(),
+            "a session without work blocks keeps no stamp row"
+        );
         let before = stamp(&store);
         blocks[0]["text"] = json!("Working on it, and more");
         store.store_blocks(mono.id, &blocks).unwrap();
@@ -386,6 +410,9 @@ mod tests {
         let loaded: crate::visual::VisualDocument =
             serde_json::from_str(&documents[0].body).unwrap();
         assert_eq!(loaded.title, "Deploys per week");
+        let one = store.mono_visual(mono.id, "visual:deploys").unwrap();
+        assert_eq!(one.as_ref(), Some(&documents[0]));
+        assert!(store.mono_visual(mono.id, "deploys").unwrap().is_none());
     }
     #[test]
     fn desktop_work_uses_saved_block_references_and_note_bodies_without_mutation() {

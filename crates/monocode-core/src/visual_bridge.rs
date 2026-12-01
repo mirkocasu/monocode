@@ -874,14 +874,18 @@ mod tests {
 
     #[test]
     fn wrong_session_and_expired_capabilities_cannot_publish() {
-        let server = session();
+        // The hub outlives the turn, so its own checks are what refuse.
+        let hub = Hub::new().unwrap();
+        let server = Server::start_in(hub.clone(), 1).unwrap();
         let mut environment = server.environment(std::path::Path::new("/test/app"));
         environment.insert(ENV_SESSION.into(), "2".into());
         assert!(publish_with_environment(input(), &environment).is_err());
         assert!(server.drain().is_empty());
         environment.insert(ENV_SESSION.into(), "1".into());
         drop(server);
-        assert!(publish_with_environment(input(), &environment).is_err());
+        let error = publish_with_environment(input(), &environment).unwrap_err();
+        assert!(error.contains("active session turn"), "{error}");
+        drop(hub);
     }
 
     #[test]
