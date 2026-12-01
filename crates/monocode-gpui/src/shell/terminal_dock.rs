@@ -1217,20 +1217,29 @@ mod tests {
         assert!(visual.debug_bounds("footer-terminal").is_some());
     }
 
-    #[test]
-    fn the_close_others_prompt_names_the_folder_not_the_process() {
-        let running = |process: &str, label: &str| Running {
-            ix: 0,
-            process: process.into(),
-            label: label.into(),
-        };
-        assert_eq!(close_others_message(&[]), None);
+    #[gpui::test]
+    fn the_close_others_prompt_names_the_folder_not_the_process(cx: &mut gpui::TestAppContext) {
+        let (window, _, _) = crate::shell::tests::window(cx);
+        let folder = window
+            .update(cx, |shell, window, cx| {
+                shell.new_terminal(window, cx);
+                shell.new_terminal(window, cx);
+                let busy = shell.terminals[&shell.workspace.project][1].clone();
+                // A running command is also the terminal's title.
+                busy.update(cx, |t, _| {
+                    t.foreground = Some("vite".into());
+                    t.title = "vite".into();
+                });
+                shell.close_other_terminals(0, window, cx);
+                project_name(&busy.read(cx).cwd)
+            })
+            .unwrap();
+        assert_ne!(folder, "vite");
+        let (message, _) = cx.pending_prompt().unwrap();
         assert_eq!(
-            close_others_message(&[running("vite", "web")]).unwrap(),
-            "\"vite\" is still running in web. Close this terminal anyway?"
+            message,
+            format!("\"vite\" is still running in {folder}. Close this terminal anyway?")
         );
-        let many = close_others_message(&[running("vite", "web"), running("jest", "api")]);
-        assert!(many.unwrap().contains("• web (vite)\n• api (jest)"));
     }
 
     #[gpui::test]
