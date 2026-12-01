@@ -101,7 +101,7 @@ impl Protocol {
             let Some(list) = TaskList::from_value(p) else {
                 return true;
             };
-            let Some(turn) = text(&p["turnId"]).or(self.active_turn.as_deref()) else {
+            let Some(turn) = text(&p["turnId"]).or(self.codex.active_turn.as_deref()) else {
                 return true;
             };
             let id = format!("plan:{turn}");
@@ -480,10 +480,10 @@ impl Protocol {
                 if subtype == "task_notification" {
                     let background = self.activities.claude_background.remove(id).is_some();
                     self.activities.claude_pending.remove(id);
-                    if background && self.claude_result_seen {
+                    if background && self.claude.result_seen {
                         // Claude may wake itself after a background result. The
                         // desktop adapter leaves a 15s window for that follow-up.
-                        self.claude_resume_at = Some(Instant::now() + Duration::from_secs(15));
+                        self.claude.resume_at = Some(Instant::now() + deadlines::CLAUDE_SELF_WAKE);
                     }
                 }
             }
@@ -630,7 +630,7 @@ impl Protocol {
     /// Once Claude has yielded, tell the UI which tasks the turn still waits
     /// on, and clear the list when Claude picks the thread back up.
     pub(super) fn sync_background(&mut self, events: &mut Vec<Event>) {
-        let waiting = if self.claude_result_seen && !self.done {
+        let waiting = if self.claude.result_seen && !self.done {
             self.activities.claude_tasks.clone()
         } else {
             Vec::new()
@@ -795,7 +795,7 @@ mod tests {
         let mut p = protocol(Kind::Codex);
         spawn(&mut p);
         assert_eq!(p.tools["spawn-id"].state, ToolState::Running);
-        p.active_turn = Some("parent-turn".into());
+        p.codex.active_turn = Some("parent-turn".into());
         let child = p.frame(json!({"method":"item/completed","params":{"threadId":"child","item":{"id":"child-answer","type":"agentMessage","text":"Only the child said this"}}}), &mut Vec::new()).unwrap();
         assert_eq!(child.len(), 1);
         assert_eq!(tool(&child).id, "spawn-id");
@@ -809,7 +809,7 @@ mod tests {
         assert_eq!(run.steps[0].text, "Only the child said this");
         let completed = p.frame(json!({"method":"turn/completed","params":{"threadId":"child","turn":{"id":"child-turn","status":"completed"}}}), &mut Vec::new()).unwrap();
         assert_eq!(tool(&completed).state, ToolState::Completed);
-        assert_eq!(p.active_turn.as_deref(), Some("parent-turn"));
+        assert_eq!(p.codex.active_turn.as_deref(), Some("parent-turn"));
         assert!(!p.done);
         let settled = p.frame(json!({"method":"item/completed","params":{"threadId":"main","item":{"id":"wait-id","type":"collabAgentToolCall","tool":"wait","agentsStates":{"child":{"status":"failed","message":"Provider failure"}}}}}), &mut Vec::new()).unwrap();
         assert_eq!(tool(&settled).id, "spawn-id");

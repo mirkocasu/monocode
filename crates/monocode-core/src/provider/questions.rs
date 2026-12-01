@@ -5,13 +5,13 @@ impl Protocol {
     pub(super) fn question(
         &mut self,
         wire: Value,
-        kind: &str,
+        reply: QuestionReply,
         request: Value,
         events: &mut Vec<Event>,
         stdin: &mut impl Write,
     ) -> Result<(), String> {
         if let Err(error) =
-            self.collect_question(wire.clone(), kind, request.clone(), events, stdin)
+            self.collect_question(wire.clone(), reply, request.clone(), events, stdin)
         {
             events.push(Event::Status(error));
             let question = Question {
@@ -20,7 +20,7 @@ impl Protocol {
                 items: Vec::new(),
                 auto_resolve_at: None,
             };
-            respond(stdin, wire, kind, &request, &question, Decision::Deny)?;
+            respond(stdin, wire, reply, &request, &question, Decision::Deny)?;
         }
         Ok(())
     }
@@ -28,12 +28,13 @@ impl Protocol {
     fn collect_question(
         &mut self,
         wire: Value,
-        kind: &str,
+        reply: QuestionReply,
         request: Value,
         events: &mut Vec<Event>,
         stdin: &mut impl Write,
     ) -> Result<(), String> {
         let id = wire.to_string();
+        let codex = matches!(reply, QuestionReply::Codex | QuestionReply::CodexAsync);
         let raw = if request["questions"].is_array() {
             &request
         } else {
@@ -43,7 +44,7 @@ impl Protocol {
                 .or_else(|| request.get("question"))
                 .unwrap_or(&request)
         };
-        let rows: Vec<Value> = if kind == "pi" {
+        let rows: Vec<Value> = if reply == QuestionReply::Pi {
             vec![
                 json!({"id":request["id"],"question":request["title"],"options":request["options"],"allowCustom":request["method"] != "select"}),
             ]
@@ -52,14 +53,14 @@ impl Protocol {
         };
         let mut items = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        if kind == "codex" && rows.is_empty() {
+        if reply == QuestionReply::Codex && rows.is_empty() {
             return Err("Codex sent an unsupported user-input request.".into());
         }
         for (ix, row) in rows.iter().enumerate() {
             if row["isSecret"] == true {
                 return Err("The provider requested secret input, which cannot be collected in the conversation.".into());
             }
-            if kind == "codex"
+            if reply == QuestionReply::Codex
                 && (row["id"]
                     .as_str()
                     .is_none_or(|id| id.is_empty() || id.trim() != id)
@@ -87,7 +88,7 @@ impl Protocol {
                 continue;
             };
             let id = row["id"].as_str().map(str::to_owned).unwrap_or_else(|| {
-                if kind == "codex" {
+                if reply == QuestionReply::Codex {
                     format!("q{}", ix + 1)
                 } else {
                     prompt.to_owned()
@@ -123,13 +124,13 @@ impl Protocol {
                     })
                 })
                 .collect();
-            let allow_custom = if kind == "codex" || kind == "codex-async" {
+            let allow_custom = if codex {
                 options.is_empty() || row["isOther"] == true
             } else {
                 row["custom"]
                     .as_bool()
                     .or_else(|| row["allowCustom"].as_bool())
-                    .unwrap_or(kind != "cursor" && kind != "pi")
+                    .unwrap_or(!matches!(reply, QuestionReply::Cursor | QuestionReply::Pi))
                     || options.is_empty()
             };
             items.push(QuestionItem {
@@ -152,10 +153,10 @@ impl Protocol {
             auto_resolve_at: None,
         };
         if question.items.is_empty() {
-            return respond(stdin, wire, kind, &request, &question, Decision::Deny);
+            return respond(stdin, wire, reply, &request, &question, Decision::Deny);
         }
         self.questions
-            .insert(id.clone(), (wire, kind.into(), request, question));
+            .insert(id.clone(), (wire, reply, request, question));
         self.question_order.push_back(id);
         events.extend(self.show_next_question());
         Ok(())
@@ -171,10 +172,10 @@ impl Protocol {
         }
         self.visible_question = None;
         while let Some(id) = self.question_order.pop_front() {
-            let Some((_, kind, request, question)) = self.questions.get_mut(&id) else {
+            let Some((_, reply, request, question)) = self.questions.get_mut(&id) else {
                 continue;
             };
-            if request["isBlocking"] == false || kind == "codex-async" {
+            if request["isBlocking"] == false || *reply == QuestionReply::CodexAsync {
                 question.auto_resolve_at = Some(crate::time::now_ms().saturating_add(120_000));
             }
             self.visible_question = Some(id);
@@ -255,15 +256,15 @@ impl Protocol {
             }
             questions.push(json!({"id":format!("q{}", ix+1),"question":row["title"],"options":row["options"],"isOther":true}));
         }
-        self.question(json!(format!("native-async-{id}")), "codex-async",
-            json!({"questions":questions,"threadId":self.request.provider_id,"turnId":self.active_turn,"isBlocking":false}), events, stdin)
+        self.question(json!(format!("native-async-{id}")), QuestionReply::CodexAsync,
+            json!({"questions":questions,"threadId":self.request.provider_id,"turnId":self.codex.active_turn,"isBlocking":false}), events, stdin)
     }
 }
 
 pub(super) fn respond(
     stdin: &mut impl Write,
     wire: Value,
-    kind: &str,
+    reply: QuestionReply,
     request: &Value,
     question: &Question,
     decision: Decision,
@@ -279,12 +280,13 @@ pub(super) fn respond(
         .iter()
         .enumerate()
         .map(|(ix, q)| (q, answers.get(ix).cloned().unwrap_or_default()));
-    let result = match kind {
-        "codex" => {
+    let result = match reply {
+        QuestionReply::Codex => {
             json!({"answers":pairs.filter(|(_,a)|!a.is_empty()).map(|(q,a)|(q.id.clone(),json!({"answers":a}))).collect::<serde_json::Map<_,_>>()})
         }
-        "codex-async" => return Ok(()), // Answers are sent through turn/steer by Protocol::respond.
-        "claude" => {
+        // Protocol::respond sends these answers through turn/steer.
+        QuestionReply::CodexAsync => return Ok(()),
+        QuestionReply::Claude => {
             let mut input = request["input"].clone();
             input["answers"] = pairs
                 .map(|(q, a)| (q.prompt.clone(), json!(a.join(", "))))
@@ -295,21 +297,21 @@ pub(super) fn respond(
                 json!({"type":"control_response","response":{"subtype":"success","request_id":wire,"response":if answered {json!({"behavior":"allow","updatedInput":input})} else {json!({"behavior":"deny","message":"User skipped the question"})}}}),
             );
         }
-        "cursor" => {
+        QuestionReply::Cursor => {
             if !answered {
                 json!({"outcome":{"outcome":"skipped","reason":"User skipped"}})
             } else {
                 json!({"outcome":{"outcome":"answered","answers":pairs.map(|(q,a)|json!({"questionId":q.id,"selectedOptionIds":q.options.iter().filter(|o|a.contains(&o.label)).map(|o|&o.id).collect::<Vec<_>>()})).collect::<Vec<_>>()}})
             }
         }
-        "grok" => {
+        QuestionReply::Grok => {
             if !answered {
                 json!({"outcome":"skip_interview"})
             } else {
                 json!({"outcome":"accepted","answers":pairs.map(|(q,a)|(q.prompt.clone(),if q.multiple {json!(a)} else {json!(a.first().cloned().unwrap_or_default())})).collect::<serde_json::Map<_,_>>()})
             }
         }
-        "pi" => {
+        QuestionReply::Pi => {
             return write_json(
                 stdin,
                 if let Some(value) = answers.first().and_then(|a| a.first()) {
@@ -319,7 +321,6 @@ pub(super) fn respond(
                 },
             );
         }
-        _ => json!({}),
     };
     write_json(stdin, json!({"jsonrpc":"2.0","id":wire,"result":result}))
 }

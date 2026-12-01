@@ -22,9 +22,9 @@ pub(super) struct State {
     catalog_models: HashMap<String, Value>,
 }
 
-pub(super) fn configure(command: &mut Command, request: &Request, probe: bool) {
+pub(super) fn configure(command: &mut Command, request: &Request, operation: Operation) {
     command.args(["--mode", "rpc"]);
-    if probe || request.settings.text_only {
+    if matches!(operation, Operation::Models | Operation::Commands) || request.settings.text_only {
         command.arg("--no-session");
     }
     if request.settings.text_only {
@@ -34,7 +34,7 @@ pub(super) fn configure(command: &mut Command, request: &Request, probe: bool) {
         } else {
             "--no-context-files"
         });
-    } else if request.settings.plan || request.settings.access == AccessMode::ReadOnly {
+    } else if access::planning(&request.settings) {
         command.args([
             "--tools",
             if request.kind == Kind::Omp {
@@ -67,7 +67,6 @@ impl Protocol {
         &mut self,
         id: &'static str,
         mut request: Value,
-        seconds: u64,
         stdin: &mut impl Write,
     ) -> Result<(), String> {
         let wire = if self.pi.generation <= 1 {
@@ -81,9 +80,10 @@ impl Protocol {
         if id == "native-prompt" {
             self.pi.prompt_id = wire;
         }
-        self.pi
-            .deadlines
-            .insert(id, Instant::now() + Duration::from_secs(seconds));
+        self.pi.deadlines.insert(
+            id,
+            Instant::now() + deadlines::pi_request(self.request.kind, id),
+        );
         write_json(stdin, request)
     }
     pub(super) fn pi_cancel(&mut self, stdin: &mut impl Write) -> Result<(), String> {
@@ -105,14 +105,14 @@ impl Protocol {
                 stdin,
             )?;
         }
-        self.pi_send("native-abort", json!({"type":"abort"}), 5, stdin)
+        self.pi_send("native-abort", json!({"type":"abort"}), stdin)
     }
     pub(super) fn pi_tick(&mut self, stdin: &mut impl Write) -> Result<Vec<Event>, String> {
-        if self.probe && self.request.kind == Kind::Pi {
+        if self.operation == Operation::Models && self.request.kind == Kind::Pi {
             if self
                 .pi
                 .catalog_started
-                .is_some_and(|started| started.elapsed() >= Duration::from_secs(45))
+                .is_some_and(|started| started.elapsed() >= deadlines::PI_MODEL_CATALOG)
             {
                 if self.pi.catalog_models.is_empty() {
                     return Err("Pi model discovery timed out".into());
@@ -129,7 +129,6 @@ impl Protocol {
                 self.pi_send(
                     "native-models",
                     json!({"type":"get_available_models"}),
-                    45,
                     stdin,
                 )?;
             }
@@ -170,7 +169,7 @@ impl Protocol {
         stdin: &mut impl Write,
     ) -> Result<Vec<Event>, String> {
         match id {
-            "native-commands" if !self.command_probe => Ok(Vec::new()),
+            "native-commands" if self.operation != Operation::Commands => Ok(Vec::new()),
             "native-thinking" => {
                 self.pi_fast(stdin)?;
                 Ok(Vec::new())
@@ -194,21 +193,20 @@ impl Protocol {
             generation,
             ..State::default()
         };
-        if self.command_probe {
+        if self.operation == Operation::Commands {
             self.pi_send(
-                "native-commands", json!({"type":if self.request.kind == Kind::Omp { "get_available_commands" } else { "get_commands" }}), 15, stdin,
+                "native-commands", json!({"type":if self.request.kind == Kind::Omp { "get_available_commands" } else { "get_commands" }}), stdin,
             )
-        } else if self.probe {
+        } else if self.operation == Operation::Models {
             self.pi.catalog_started = Some(Instant::now());
             self.pi.catalog_changed = self.pi.catalog_started;
             self.pi_send(
                 "native-models",
                 json!({"type":"get_available_models"}),
-                45,
                 stdin,
             )
         } else {
-            self.pi_send("native-state", json!({"type":"get_state"}), 45, stdin)
+            self.pi_send("native-state", json!({"type":"get_state"}), stdin)
         }
     }
     fn pi_catalog_finish(&mut self) {
@@ -219,12 +217,12 @@ impl Protocol {
         self.done = true;
     }
     fn pi_prompt(&mut self, stdin: &mut impl Write) -> Result<(), String> {
-        if self.compact {
-            return self.pi_send("native-compact", json!({"type":"compact"}), 30 * 60, stdin);
+        if self.operation == Operation::Compact {
+            return self.pi_send("native-compact", json!({"type":"compact"}), stdin);
         }
         self.pi_send(
             "native-prompt", json!({"type":"prompt","message":self.request.prompt,"images":self.request.pi_images()?}),
-            if self.request.kind == Kind::Omp {30 * 60} else {15}, stdin,
+            stdin,
         )
     }
     fn pi_fast(&mut self, stdin: &mut impl Write) -> Result<(), String> {
@@ -232,7 +230,6 @@ impl Protocol {
             self.pi_send(
                 "native-fast",
                 json!({"type":"set_fast_mode","enabled":self.request.settings.fast}),
-                15,
                 stdin,
             )
         } else {
@@ -251,7 +248,6 @@ impl Protocol {
             self.pi_send(
                 "native-thinking",
                 json!({"type":"set_thinking_level","level":level}),
-                15,
                 stdin,
             )
         } else {
@@ -262,12 +258,7 @@ impl Protocol {
         self.pi.finishing = true;
         // A provider may finish before its prompt acknowledgement arrives.
         self.pi.deadlines.remove("native-prompt");
-        self.pi_send(
-            "native-stats",
-            json!({"type":"get_session_stats"}),
-            4,
-            stdin,
-        )
+        self.pi_send("native-stats", json!({"type":"get_session_stats"}), stdin)
     }
     pub(super) fn pi_frame(
         &mut self,
@@ -341,7 +332,7 @@ impl Protocol {
                     }
                 }
                 "native-commands" => {
-                    if self.command_probe {
+                    if self.operation == Operation::Commands {
                         if !v["data"]["commands"].is_array() {
                             return Err(
                                 "Provider command catalog returned no commands array".into()
@@ -363,9 +354,9 @@ impl Protocol {
                     self.done = true;
                 }
                 "native-state" => {
-                    if !self.compact && !self.request.settings.text_only {
+                    if self.operation != Operation::Compact && !self.request.settings.text_only {
                         self.pi_send(
-                            "native-commands", json!({"type":if self.request.kind == Kind::Omp {"get_available_commands"} else {"get_commands"}}), 15, stdin,
+                            "native-commands", json!({"type":if self.request.kind == Kind::Omp {"get_available_commands"} else {"get_commands"}}), stdin,
                         )?;
                     }
                     if let Some(id) = v["data"]["sessionId"]
@@ -398,7 +389,6 @@ impl Protocol {
                         self.pi_send(
                             "native-model",
                             json!({"type":"set_model","provider":provider,"modelId":id}),
-                            15,
                             stdin,
                         )?;
                     } else {
@@ -432,7 +422,7 @@ impl Protocol {
             }
             return Ok(events);
         }
-        if self.probe {
+        if self.operation == Operation::Models {
             return Ok(events);
         }
         match kind {
@@ -469,12 +459,11 @@ impl Protocol {
                             text = notes.join("\n\n");
                         }
                     }
-                    events.push(Event::Interjection {
+                    events.push(self.between_answers(Event::Interjection {
                         text,
                         custom_type: custom_type.into(),
                         severity,
-                    });
-                    self.text_key = None;
+                    }));
                 }
             }
             "message_start" if v["message"]["role"] == "assistant" => self.pi.message += 1,
@@ -602,7 +591,7 @@ impl Protocol {
                     }
                 } else if method == "confirm" {
                     self.approvals
-                        .insert(id.clone(), (v["id"].clone(), "pi".into(), v.clone()));
+                        .insert(id.clone(), (v["id"].clone(), ApprovalReply::Pi, v.clone()));
                     if self.pi.cancelling {
                         self.respond(
                             Control {
@@ -623,7 +612,13 @@ impl Protocol {
                         can_remember: false,
                     }));
                 } else if matches!(method, "select" | "input" | "editor") {
-                    self.question(v["id"].clone(), "pi", v.clone(), &mut events, stdin)?;
+                    self.question(
+                        v["id"].clone(),
+                        QuestionReply::Pi,
+                        v.clone(),
+                        &mut events,
+                        stdin,
+                    )?;
                     if self.pi.cancelling {
                         self.respond(
                             Control {

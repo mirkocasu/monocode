@@ -2,6 +2,22 @@
 use super::*;
 static CONTROL_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+impl Kind {
+    /// Whether a process can serve another turn after a Stop. Antigravity's
+    /// is always replaced.
+    pub(super) fn reusable_after_stop(self) -> bool {
+        self != Kind::Antigravity
+    }
+}
+
+/// What the turn loop does after asking the provider to stop.
+pub(super) enum Stop {
+    /// Return at once. A turn still settling drains in the background.
+    Return,
+    /// Keep reading until the provider acknowledges the stop.
+    Await,
+}
+
 impl Protocol {
     pub(super) fn codex_elicitation(
         &mut self,
@@ -18,7 +34,8 @@ impl Protocol {
                 json!({"id":wire,"result":{"action":"cancel","content":null,"_meta":null}}),
             );
         };
-        if !self.request.settings.plan && self.request.settings.access == AccessMode::FullAccess {
+        let asked = access::Asked::CodexMcp;
+        if access::decide(self.request.kind, &self.request.settings, asked).is_some() {
             return write_json(
                 stdin,
                 json!({"id":wire,"result":{"action":"accept","content":content,"_meta":null}}),
@@ -27,7 +44,7 @@ impl Protocol {
         request["nativeContent"] = content;
         let id = wire.to_string();
         self.approvals
-            .insert(id.clone(), (wire, "codex-mcp".into(), request));
+            .insert(id.clone(), (wire, ApprovalReply::CodexMcp, request));
         events.push(Event::Approval(Approval {
             id,
             title,
@@ -38,24 +55,15 @@ impl Protocol {
     }
 
     pub(super) fn claude_prompt(&mut self, stdin: &mut impl Write) -> Result<(), String> {
-        if self.claude_prompt_sent {
+        if self.claude.prompt_sent {
             return Ok(());
         }
-        let prompt = if self.request.settings.effort.as_deref() == Some("ultrathink") {
-            if self.request.prompt.is_empty() {
-                "Ultrathink:".into()
-            } else {
-                format!("Ultrathink:\n{}", self.request.prompt)
-            }
-        } else {
-            self.request.prompt.clone()
-        };
         write_json(
             stdin,
             json!({"type":"user","session_id":"","parent_tool_use_id":null,
-                "message":{"role":"user","content":self.request.claude_content(&prompt)?}}),
+                "message":{"role":"user","content":self.request.claude_content()?}}),
         )?;
-        self.claude_prompt_sent = true;
+        self.claude.prompt_sent = true;
         self.follow_up_ready = true;
         Ok(())
     }
@@ -71,16 +79,14 @@ impl Protocol {
         } else if self.request.kind.is_pi() {
             events.extend(self.pi_tick(stdin)?);
         } else if self.request.kind == Kind::Claude {
-            // The desktop adapter proceeds after eight seconds even when older
-            // CLIs never acknowledge the initialize control request.
-            if !self.claude_prompt_sent && started.elapsed() >= Duration::from_secs(8) {
+            if !self.claude.prompt_sent && started.elapsed() >= deadlines::CLAUDE_INITIALIZE {
                 self.claude_prompt(stdin)?;
             }
             self.sync_background(&mut events);
-            if self.claude_result_seen
+            if self.claude.result_seen
                 && self.activities.claude_background.is_empty()
                 && self.activities.claude_pending.is_empty()
-                && self.claude_resume_at.is_none_or(|at| Instant::now() >= at)
+                && self.claude.resume_at.is_none_or(|at| Instant::now() >= at)
             {
                 self.done = true;
                 events.push(Event::Done);
@@ -89,28 +95,31 @@ impl Protocol {
         Ok(events)
     }
 
-    /// A user Stop uses the provider's cancellation API before transport teardown.
-    /// Returns whether there is an active request whose acknowledgement can settle.
-    pub(super) fn interrupt(&mut self, stdin: &mut impl Write) -> Result<bool, String> {
+    /// A user Stop uses the provider's cancellation API before transport
+    /// teardown. A cancelled turn that still has to settle before its process
+    /// can be reused leaves `done` unset.
+    pub(super) fn interrupt(&mut self, stdin: &mut impl Write) -> Result<Stop, String> {
         let interrupt_id = format!(
             "native-interrupt-{}",
             CONTROL_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         );
         self.interrupt_id = Some(interrupt_id.clone());
-        match self.request.kind {
-            Kind::Codex => {
+        match self.request.kind.wire() {
+            Wire::Codex => {
                 self.approvals.clear();
                 self.questions.clear();
-                if let (Some(thread), Some(turn)) = (&self.request.provider_id, &self.active_turn) {
+                if let (Some(thread), Some(turn)) =
+                    (&self.request.provider_id, &self.codex.active_turn)
+                {
                     write_json(
                         stdin,
                         json!({"id":interrupt_id,"method":"turn/interrupt","params":{"threadId":thread,"turnId":turn}}),
                     )?;
-                    return Ok(true);
+                    return Ok(Stop::Await);
                 }
-                Ok(false)
+                Ok(Stop::Return)
             }
-            Kind::Claude => {
+            Wire::Claude => {
                 // Deny outstanding permissions and skip questions before interrupt,
                 // exactly as cancelClaudeTurn does. Stop includes background tasks.
                 for id in self.approvals.keys().cloned().collect::<Vec<_>>() {
@@ -142,31 +151,51 @@ impl Protocol {
                     stdin,
                     json!({"type":"control_request","request_id":interrupt_id,"request":{"subtype":"interrupt"}}),
                 )?;
-                Ok(self.claude_prompt_sent)
+                Ok(Stop::Return)
             }
-            kind if kind.is_pi() => {
+            Wire::Pi => {
                 self.pi_cancel(stdin)?;
-                Ok(self.follow_up_ready)
+                Ok(if self.follow_up_ready {
+                    Stop::Await
+                } else {
+                    Stop::Return
+                })
             }
-            _ => {
-                let active = self.acp_active_session().is_some();
+            Wire::Acp | Wire::OpenCode | Wire::None => {
                 self.acp_cancel(stdin)?;
-                Ok(active)
+                Ok(Stop::Return)
             }
         }
     }
 
-    pub(super) fn codex_access(&self) -> (Value, &'static str, Value, &'static str) {
-        let (policy, sandbox, mut sandbox_policy, reviewer) =
-            super::access::codex(self.request.settings.access);
-        if (self.request.settings.operator
-            || self.request.settings.operator_enabled
-            || self.request.settings.orchestrator)
+    /// Approval policy, sandbox, sandbox policy and reviewer. A planning turn
+    /// runs read-only and never asks. An operator or orchestrator keeps the
+    /// network to reach the app bridge.
+    pub(super) fn codex_access(
+        &self,
+        planning: bool,
+    ) -> (Value, &'static str, Value, &'static str) {
+        let settings = &self.request.settings;
+        let (mut policy, sandbox, mut sandbox_policy, reviewer) =
+            super::access::codex(settings.access);
+        if planning {
+            policy = "never".into();
+            sandbox_policy = json!({"type":"readOnly"});
+        }
+        if (settings.operator || settings.operator_enabled || settings.orchestrator)
             && sandbox_policy["type"] != "dangerFullAccess"
         {
             sandbox_policy["networkAccess"] = true.into();
         }
         (policy, sandbox, sandbox_policy, reviewer)
+    }
+
+    pub(super) fn codex_service_tier(&self) -> Option<&str> {
+        self.request
+            .settings
+            .service_tier
+            .as_deref()
+            .filter(|tier| *tier != "default")
     }
 }
 

@@ -1,7 +1,7 @@
-//! Bounded, expiring provider processes. Each parked process belongs to one
+//! Bounded, expiring provider processes. Each warm process belongs to one
 //! conversation, account, directory and launch configuration.
 use super::*;
-use std::sync::{atomic::AtomicUsize, OnceLock};
+use std::sync::{atomic::AtomicUsize, Condvar, OnceLock};
 type WriteRequest = (Vec<u8>, mpsc::Sender<std::io::Result<()>>);
 pub(super) struct Input {
     sender: Option<mpsc::Sender<WriteRequest>>,
@@ -48,36 +48,13 @@ pub(super) struct Wire {
     _registration: Option<process::Registration>,
     _account: Option<crate::accounts::Tracked>,
 }
-#[cfg(unix)]
-fn spawn_process(command: &mut Command) -> std::io::Result<std::process::Child> {
-    const ATTEMPTS: u32 = 5;
-    for attempt in 1..ATTEMPTS {
-        match command.spawn() {
-            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
-                thread::sleep(Duration::from_millis(25 * attempt as u64));
-            }
-            settled => return settled,
-        }
-    }
-    command.spawn()
-}
-
-#[cfg(not(unix))]
-fn spawn_process(command: &mut Command) -> std::io::Result<std::process::Child> {
-    command.spawn()
-}
-
 impl Wire {
     pub fn spawn(command: &mut Command, request: &Request) -> Result<Self, String> {
-        let mut child = spawn_process(command).map_err(|e| {
-            format!(
-                "Cannot start {} at {}: {e}",
-                request.kind.label(),
-                request.binary.display()
-            )
-        })?;
-        let registration = process::register(child.id(), request.owner);
-        let account = crate::accounts::track(child.id(), request.kind, &request.settings.account);
+        let launch::Spawned {
+            mut child,
+            registration,
+            account,
+        } = launch::spawn(command, request)?;
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         let mut stdin = child.stdin.take().unwrap();
@@ -189,106 +166,6 @@ impl Drop for Wire {
         }
     }
 }
-pub(super) struct Parked {
-    pub wire: Wire,
-    pub protocol: Protocol,
-    pub key: String,
-    at: Instant,
-    owner: Option<i64>,
-}
-static LIMIT: AtomicUsize = AtomicUsize::new(0);
-fn selected_sessions() -> &'static Mutex<std::collections::HashSet<i64>> {
-    static SELECTED: OnceLock<Mutex<std::collections::HashSet<i64>>> = OnceLock::new();
-    SELECTED.get_or_init(Default::default)
-}
-/// Snapshot the conversations currently shown, including split panes.
-pub fn keep(ids: Vec<i64>) {
-    let next = ids.into_iter().collect();
-    let mut selected = selected_sessions()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if *selected == next {
-        return;
-    }
-    *selected = next;
-    drop(selected);
-    // Selection runs on the UI thread; child reaping belongs to a worker.
-    thread::spawn(enforce_idle_limit);
-}
-fn idle_pool() -> &'static Mutex<Vec<Parked>> {
-    static POOL: OnceLock<Mutex<Vec<Parked>>> = OnceLock::new();
-    POOL.get_or_init(Default::default)
-}
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct Binding {
-    kind: Kind,
-    session: Option<String>,
-    account: String,
-    cwd: PathBuf,
-}
-impl Binding {
-    fn request(request: &Request) -> Self {
-        Self {
-            kind: request.kind,
-            session: request.provider_id.clone(),
-            account: request.settings.account.id.clone(),
-            cwd: request.cwd.clone(),
-        }
-    }
-}
-fn epochs() -> &'static Mutex<HashMap<Binding, u64>> {
-    static EPOCHS: OnceLock<Mutex<HashMap<Binding, u64>>> = OnceLock::new();
-    EPOCHS.get_or_init(Default::default)
-}
-pub fn configure(limit: usize) {
-    LIMIT.store(limit.min(5), Ordering::Relaxed);
-    thread::spawn(enforce_idle_limit);
-}
-
-/// The desktop registry applies one idle-child budget across every provider.
-/// Serialize eviction decisions, but never hold either pool while reaping.
-pub(super) fn enforce_idle_limit() {
-    static EVICT: OnceLock<Mutex<()>> = OnceLock::new();
-    let _evict = EVICT.get_or_init(Default::default).lock().unwrap();
-    let mut entries: Vec<_> = idle_pool()
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|entry| (entry.wire.child.id(), entry.at, entry.owner))
-        .collect();
-    entries.extend(opencode::idle_entries());
-    entries.sort_by_key(|(_, at, _)| *at);
-    let limit = LIMIT.load(Ordering::Relaxed);
-    let excess = entries.len().saturating_sub(limit);
-    let selected = selected_sessions()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let retire: std::collections::HashSet<_> = entries
-        .into_iter()
-        .filter(|(_, _, owner)| limit == 0 || owner.is_none_or(|owner| !selected.contains(&owner)))
-        .take(excess)
-        .map(|(pid, _, _)| pid)
-        .collect();
-    if retire.is_empty() {
-        return;
-    }
-    let retired = {
-        let mut pool = idle_pool().lock().unwrap();
-        let mut retired = Vec::new();
-        let mut index = 0;
-        while index < pool.len() {
-            if retire.contains(&pool[index].wire.child.id()) {
-                retired.push(pool.remove(index));
-            } else {
-                index += 1;
-            }
-        }
-        retired
-    };
-    drop(retired);
-    opencode::retire_idle(&retire);
-}
 pub(super) fn key(request: &Request) -> String {
     let mut settings = request.settings.clone();
     settings.turns.clear();
@@ -315,66 +192,257 @@ pub(super) fn key(request: &Request) -> String {
     ])
     .to_string()
 }
-pub(super) fn take(key: &str) -> Option<Parked> {
-    if LIMIT.load(Ordering::Relaxed) == 0 {
-        return None;
-    }
-    let mut pool = idle_pool().lock().unwrap();
-    let ix = pool.iter().position(|p| p.key == key)?;
-    let mut parked = pool.remove(ix);
-    if parked.at.elapsed() >= Duration::from_secs(180)
-        || parked.wire.child.try_wait().ok().flatten().is_some()
-    {
-        return None;
-    }
-    process::attribute(parked.wire.child.id(), parked.owner);
-    Some(parked)
+/// How long an idle provider process stays warm, and how long a stopped one
+/// may take to settle before it is retired.
+pub(super) const IDLE_EXPIRY: Duration = Duration::from_secs(180);
+static LIMIT: AtomicUsize = AtomicUsize::new(0);
+
+/// A warm process: a stdio provider with its protocol state, or an OpenCode
+/// v1 server.
+pub(super) enum Warm {
+    Stdio(Wire, Box<Protocol>),
+    OpenCode(super::opencode::Server),
 }
-pub(super) fn put(wire: Wire, mut protocol: Protocol) {
+impl Warm {
+    fn child(&mut self) -> &mut std::process::Child {
+        match self {
+            Self::Stdio(wire, _) => &mut wire.child,
+            Self::OpenCode(server) => &mut server.child,
+        }
+    }
+}
+struct Entry {
+    warm: Warm,
+    key: String,
+    binding: Binding,
+    at: Instant,
+    owner: Option<i64>,
+}
+impl Entry {
+    fn retired(&mut self) -> bool {
+        self.at.elapsed() >= IDLE_EXPIRY || !matches!(self.warm.child().try_wait(), Ok(None))
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct Binding {
+    kind: Kind,
+    session: Option<String>,
+    account: String,
+    cwd: PathBuf,
+}
+impl Binding {
+    pub(super) fn request(request: &Request) -> Self {
+        Self {
+            kind: request.kind,
+            session: request.provider_id.clone(),
+            account: request.settings.account.id.clone(),
+            cwd: request.cwd.clone(),
+        }
+    }
+    pub(super) fn session(kind: Kind, session: &str, account: &str, cwd: &Path) -> Self {
+        Self {
+            kind,
+            session: Some(session.into()),
+            account: account.into(),
+            cwd: cwd.into(),
+        }
+    }
+}
+
+/// One idle policy for every warm process: one budget, one expiry and one
+/// timer thread, which sleeps until the next expiry and exits when the pool
+/// is empty.
+#[derive(Default)]
+struct Pool {
+    entries: Vec<Entry>,
+    /// The conversations currently shown, which the budget evicts last.
+    selected: std::collections::HashSet<i64>,
+    /// Stopped processes still draining their cancelled turn. Forgetting a
+    /// binding removes its registration, so the drain never parks it.
+    settling: Vec<(Binding, u64)>,
+    settle_sequence: u64,
+    timer: bool,
+    dirty: bool,
+}
+impl Pool {
+    fn evict(&mut self) -> Vec<Entry> {
+        let limit = LIMIT.load(Ordering::Relaxed);
+        let mut retired = Vec::new();
+        let mut index = 0;
+        while index < self.entries.len() {
+            if limit == 0 || self.entries[index].retired() {
+                retired.push(self.entries.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        // Entries are kept in parking order, so the oldest come first.
+        let mut excess = self.entries.len().saturating_sub(limit);
+        let mut index = 0;
+        while excess > 0 && index < self.entries.len() {
+            if self.entries[index]
+                .owner
+                .is_some_and(|owner| self.selected.contains(&owner))
+            {
+                index += 1;
+            } else {
+                retired.push(self.entries.remove(index));
+                excess -= 1;
+            }
+        }
+        retired
+    }
+    fn remove(&mut self, matches: impl Fn(&Binding) -> bool) -> Vec<Entry> {
+        self.settling.retain(|(binding, _)| !matches(binding));
+        let mut retired = Vec::new();
+        let mut index = 0;
+        while index < self.entries.len() {
+            if matches(&self.entries[index].binding) {
+                retired.push(self.entries.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        retired
+    }
+    fn insert(&mut self, entry: Entry) {
+        self.entries.push(entry);
+        self.wake();
+    }
+    /// Ask the timer to apply the policy now, starting it when needed.
+    fn wake(&mut self) {
+        if self.timer {
+            self.dirty = true;
+            pool().1.notify_all();
+        } else if !self.entries.is_empty() {
+            self.timer = true;
+            thread::spawn(expire);
+        }
+    }
+}
+fn pool() -> &'static (Mutex<Pool>, Condvar) {
+    static POOL: OnceLock<(Mutex<Pool>, Condvar)> = OnceLock::new();
+    POOL.get_or_init(Default::default)
+}
+fn lock() -> std::sync::MutexGuard<'static, Pool> {
+    pool().0.lock().unwrap_or_else(|e| e.into_inner())
+}
+fn expire() {
+    let condvar = &pool().1;
+    let mut pool = lock();
+    loop {
+        pool.dirty = false;
+        let retired = pool.evict();
+        if pool.entries.is_empty() {
+            pool.timer = false;
+            drop(pool);
+            drop(retired);
+            return;
+        }
+        if !retired.is_empty() {
+            // An OpenCode server waits for its child as it drops.
+            drop(pool);
+            drop(retired);
+            pool = lock();
+            continue;
+        }
+        let next = pool
+            .entries
+            .iter()
+            .map(|entry| entry.at + IDLE_EXPIRY)
+            .min()
+            .unwrap_or_else(Instant::now);
+        let wait = next.saturating_duration_since(Instant::now());
+        if !pool.dirty {
+            pool = condvar
+                .wait_timeout(pool, wait)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+}
+/// Retired processes can wait for their children as they drop, so callers on
+/// the UI thread never drop them inline.
+fn retire(entries: Vec<Entry>) {
+    if !entries.is_empty() {
+        thread::spawn(move || drop(entries));
+    }
+}
+
+pub fn configure(limit: usize) {
+    LIMIT.store(limit.min(5), Ordering::Relaxed);
+    lock().wake();
+}
+pub fn keep(ids: Vec<i64>) {
+    let next = ids.into_iter().collect();
+    let mut pool = lock();
+    if pool.selected != next {
+        pool.selected = next;
+        pool.wake();
+    }
+}
+/// A stdio provider process at the end of its turn, reusable for the next turn
+/// with the same launch `key`.
+pub(super) fn park(wire: Wire, protocol: Protocol) {
+    if let Some(entry) = parked(wire, protocol) {
+        lock().insert(entry);
+    }
+}
+fn parked(wire: Wire, mut protocol: Protocol) -> Option<Entry> {
     if LIMIT.load(Ordering::Relaxed) == 0 || protocol.request.provider_id.is_none() {
-        return;
+        return None;
     }
     let key = key(&protocol.request);
     protocol.emitted.clear();
     protocol.tools.clear();
     protocol.active_compaction = None;
-    protocol.claude_tools.clear();
+    protocol.claude.tools.clear();
     protocol.request.prompt.clear();
     protocol.request.settings.attachments.clear();
     protocol.request.settings.turns.clear();
     process::attribute(wire.child.id(), None);
-    let owner = protocol.request.owner;
-    let mut pool = idle_pool().lock().unwrap();
-    pool.push(Parked {
-        wire,
-        protocol,
+    Some(Entry {
+        binding: Binding::request(&protocol.request),
+        owner: protocol.request.owner,
+        warm: Warm::Stdio(wire, Box::new(protocol)),
         key,
         at: Instant::now(),
-        owner,
-    });
-    drop(pool);
-    enforce_idle_limit();
-    static WATCH: OnceLock<()> = OnceLock::new();
-    WATCH.get_or_init(|| {
-        thread::spawn(|| loop {
-            thread::sleep(Duration::from_secs(1));
-            let mut pool = idle_pool().lock().unwrap();
-            let limit = LIMIT.load(Ordering::Relaxed);
-            let mut ix = 0;
-            while ix < pool.len() {
-                if limit == 0
-                    || pool[ix].at.elapsed() >= Duration::from_secs(180)
-                    || pool[ix].wire.child.try_wait().ok().flatten().is_some()
-                {
-                    pool.remove(ix);
-                } else {
-                    ix += 1;
-                }
-            }
-            drop(pool);
-            enforce_idle_limit();
-        });
-    });
+    })
+}
+pub(super) fn park_server(server: super::opencode::Server, request: &Request, session: &str) {
+    if LIMIT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    process::attribute(server.child.id(), None);
+    let entry = Entry {
+        warm: Warm::OpenCode(server),
+        key: key(request),
+        binding: Binding::session(
+            request.kind,
+            session,
+            &request.settings.account.id,
+            &request.cwd,
+        ),
+        at: Instant::now(),
+        owner: request.owner,
+    };
+    lock().insert(entry);
+}
+pub(super) fn take(key: &str) -> Option<Warm> {
+    if LIMIT.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let mut entry = {
+        let mut pool = lock();
+        let index = pool.entries.iter().position(|entry| entry.key == key)?;
+        pool.entries.remove(index)
+    };
+    if entry.retired() {
+        retire(vec![entry]);
+        return None;
+    }
+    process::attribute(entry.warm.child().id(), entry.owner);
+    Some(entry.warm)
 }
 
 /// Stop settles after the provider interrupt is written/acknowledged. Keep the
@@ -382,28 +450,34 @@ pub(super) fn put(wire: Wire, mut protocol: Protocol) {
 /// that frame could complete a new user prompt on the same process.
 pub(super) fn settle_cancelled(mut wire: Wire, mut protocol: Protocol) {
     if LIMIT.load(Ordering::Relaxed) == 0
-        || (protocol.request.kind == Kind::Codex && protocol.active_turn.is_none())
-        || (protocol.request.kind == Kind::Claude && !protocol.claude_prompt_sent)
+        || (protocol.request.kind == Kind::Codex && protocol.codex.active_turn.is_none())
+        || (protocol.request.kind == Kind::Claude && !protocol.claude.prompt_sent)
+        || (protocol.request.kind.is_acp() && protocol.acp_active_session().is_none())
     {
         return;
     }
     let binding = Binding::request(&protocol.request);
-    let epoch = *epochs().lock().unwrap().entry(binding.clone()).or_default();
+    let token = {
+        let mut pool = lock();
+        pool.settle_sequence += 1;
+        let token = pool.settle_sequence;
+        pool.settling.push((binding.clone(), token));
+        token
+    };
+    let settling = move || {
+        LIMIT.load(Ordering::Relaxed) > 0
+            && lock()
+                .settling
+                .iter()
+                .any(|(_, registered)| *registered == token)
+    };
     process::attribute(wire.child.id(), None);
     thread::spawn(move || {
         let started = Instant::now();
-        // This is the existing idle-child retention period after Stop,
-        // not a deadline on an active provider conversation.
-        while started.elapsed() < Duration::from_secs(180)
-            && LIMIT.load(Ordering::Relaxed) > 0
-            && epochs()
-                .lock()
-                .unwrap()
-                .get(&binding)
-                .copied()
-                .unwrap_or_default()
-                == epoch
-        {
+        let settled = loop {
+            if started.elapsed() >= IDLE_EXPIRY || !settling() {
+                break false;
+            }
             match wire.rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(Ok(bytes)) => {
                     let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
@@ -419,16 +493,13 @@ pub(super) fn settle_cancelled(mut wire: Wire, mut protocol: Protocol) {
                             value["method"].as_str(),
                             Some("turn/completed" | "turn/aborted")
                         )
-                        && turn.is_none_or(|id| Some(id) == protocol.active_turn.as_deref())
+                        && turn.is_none_or(|id| Some(id) == protocol.codex.active_turn.as_deref())
                         && thread
                             .is_none_or(|id| Some(id) == protocol.request.provider_id.as_deref());
                     let claude_terminal = kind == Kind::Claude && super::claude_turn_result(&value);
                     if codex_terminal || claude_terminal {
-                        // Discard already-buffered trailing frames too.
-                        while wire.rx.try_recv().is_ok() {}
                         protocol.done = true;
-                        park_cancelled(wire, protocol, &binding, epoch);
-                        return;
+                        break true;
                     }
                     if kind == Kind::Codex
                         && matches!(
@@ -462,92 +533,57 @@ pub(super) fn settle_cancelled(mut wire: Wire, mut protocol: Protocol) {
                         let _ = protocol.pi_tick(&mut wire.stdin);
                     }
                     if protocol.done {
-                        while wire.rx.try_recv().is_ok() {}
-                        park_cancelled(wire, protocol, &binding, epoch);
-                        return;
+                        break true;
                     }
                 }
-                Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => break false,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if !matches!(wire.child.try_wait(), Ok(None)) {
-                        return;
+                        break false;
                     }
                     if protocol.request.kind.is_pi() {
                         let _ = protocol.pi_tick(&mut wire.stdin);
                         if protocol.done {
-                            park_cancelled(wire, protocol, &binding, epoch);
-                            return;
+                            break true;
                         }
                     }
                 }
             }
+        };
+        // Discard already-buffered trailing frames too.
+        while settled && wire.rx.try_recv().is_ok() {}
+        let entry = settled.then(|| parked(wire, protocol)).flatten();
+        // Check and insert under one lock: a binding forgotten meanwhile must
+        // not get its stopped process back.
+        let mut pool = lock();
+        let Some(index) = pool
+            .settling
+            .iter()
+            .position(|(_, registered)| *registered == token)
+        else {
+            return;
+        };
+        pool.settling.remove(index);
+        if let Some(entry) = entry {
+            pool.insert(entry);
         }
     });
-}
-
-fn park_cancelled(wire: Wire, protocol: Protocol, binding: &Binding, epoch: u64) {
-    // Hold the invalidation lock through insertion: a cold replacement or a
-    // forgotten binding must not race an old retirement back into the pool.
-    let epochs = epochs().lock().unwrap();
-    if epochs.get(binding).copied().unwrap_or_default() == epoch {
-        put(wire, protocol);
-    }
 }
 
 pub fn discard_worktree(path: &Path) {
     let root = path.to_string_lossy();
-    idle_pool().lock().unwrap().retain(|p| {
-        !crate::util::paths::is_equal_or_inside(&p.protocol.request.cwd.to_string_lossy(), &root)
+    let retired = lock().remove(|binding| {
+        crate::util::paths::is_equal_or_inside(&binding.cwd.to_string_lossy(), &root)
     });
-    for (binding, epoch) in epochs().lock().unwrap().iter_mut() {
-        if crate::util::paths::is_equal_or_inside(&binding.cwd.to_string_lossy(), &root) {
-            *epoch += 1;
-        }
-    }
+    retire(retired);
 }
 
-pub(super) fn forget_session(kind: Kind, session: &str, account: &str, cwd: &Path) {
-    let binding = Binding {
-        kind,
-        session: Some(session.into()),
-        account: account.into(),
-        cwd: cwd.into(),
-    };
-    *epochs().lock().unwrap().entry(binding.clone()).or_default() += 1;
-    let retired = {
-        let mut pool = idle_pool().lock().unwrap();
-        let mut retired = Vec::new();
-        let mut ix = 0;
-        while ix < pool.len() {
-            if Binding::request(&pool[ix].protocol.request) == binding {
-                retired.push(pool.remove(ix));
-            } else {
-                ix += 1;
-            }
-        }
-        retired
-    };
-    if !retired.is_empty() {
-        thread::spawn(move || drop(retired));
-    }
-}
-
-/// A rewind changes provider context independently of the next launch options.
-/// Evict every warm configuration for that binding, including an older model
-/// or permission mode which the exact launch-key lookup would miss.
-pub(super) fn discard_session(request: &Request) {
-    *epochs()
-        .lock()
-        .unwrap()
-        .entry(Binding::request(request))
-        .or_default() += 1;
-    idle_pool().lock().unwrap().retain(|parked| {
-        let old = &parked.protocol.request;
-        !(old.kind == request.kind
-            && old.provider_id == request.provider_id
-            && old.cwd == request.cwd
-            && old.settings.account.id == request.settings.account.id)
-    });
+/// Retire every warm process of a binding and stop any stopped one settling
+/// for it, whatever launch configuration it had. A rewind, an account change
+/// or a cold start of the same binding all supersede them.
+pub(super) fn forget(binding: &Binding) {
+    let retired = lock().remove(|entry| entry == binding);
+    retire(retired);
 }
 
 #[cfg(all(test, unix))]
@@ -585,27 +621,171 @@ mod tests {
         assert_ne!(first, key(&request));
     }
 
+    /// The idle limit and the pool are process-wide, so a test that parks
+    /// runs alone in a child test process. False in the parent, which has
+    /// run the child and checked it.
+    fn alone(test: &str) -> bool {
+        const CHILD: &str = "MONOCODE_PARKED_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("provider::parked::tests::{test}"),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        false
+    }
+
+    fn script(dir: &Path, body: &str) -> PathBuf {
+        let binary = dir.join("provider");
+        std::fs::write(&binary, body).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        binary
+    }
+
+    fn wait_until(mut done: impl FnMut() -> bool) -> bool {
+        let started = Instant::now();
+        while !done() {
+            if started.elapsed() > Duration::from_secs(10) {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    #[test]
+    fn idle_processes_expire_on_one_timer_that_stops_with_the_pool() {
+        if !alone("idle_processes_expire_on_one_timer_that_stops_with_the_pool") {
+            return;
+        }
+        configure(2);
+        let request = Request {
+            owner: None,
+            kind: Kind::Codex,
+            binary: PathBuf::from("/bin/cat"),
+            cwd: PathBuf::from("/"),
+            prompt: String::new(),
+            provider_id: Some("thread".into()),
+            model: None,
+            settings: Settings::default(),
+        };
+        let mut command = Command::new(&request.binary);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let wire = Wire::spawn(&mut command, &request).unwrap();
+        let nearly_expired = Instant::now()
+            .checked_sub(IDLE_EXPIRY - Duration::from_millis(100))
+            .unwrap();
+        lock().insert(Entry {
+            binding: Binding::request(&request),
+            owner: None,
+            key: key(&request),
+            warm: Warm::Stdio(wire, Box::new(Protocol::new(request.clone()))),
+            at: nearly_expired,
+        });
+        assert!(lock().timer);
+        assert!(wait_until(|| {
+            let pool = lock();
+            pool.entries.is_empty() && !pool.timer
+        }));
+        configure(3);
+        keep(vec![1]);
+        assert!(!lock().timer, "an empty pool keeps no timer");
+        configure(0);
+    }
+
+    #[test]
+    fn a_stopped_acp_turn_settles_before_its_process_is_reused() {
+        if !alone("a_stopped_acp_turn_settles_before_its_process_is_reused") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let trace = dir.path().join("starts");
+        let binary = script(
+            dir.path(),
+            &format!(
+                r#"#!/usr/bin/env python3
+import json,os,sys
+with open({:?},'a') as f: f.write(str(os.getpid())+'\n')
+def send(v): print(json.dumps(v),flush=True)
+def chunk(text): send({{'jsonrpc':'2.0','method':'session/update','params':{{'sessionId':'s1','update':{{'sessionUpdate':'agent_message_chunk','content':{{'type':'text','text':text}}}}}}}})
+prompts=0
+pending=None
+for line in sys.stdin:
+ v=json.loads(line)
+ m=v.get('method')
+ if m=='session/new': send({{'jsonrpc':'2.0','id':v['id'],'result':{{'sessionId':'s1'}}}})
+ elif m=='session/prompt':
+  prompts+=1
+  if prompts==1:
+   pending=v['id']
+   chunk('old')
+  else:
+   chunk('new')
+   send({{'jsonrpc':'2.0','id':v['id'],'result':{{'stopReason':'end_turn'}}}})
+ elif m=='session/cancel':
+  chunk('leftover')
+  send({{'jsonrpc':'2.0','id':pending,'result':{{'stopReason':'cancelled'}}}})
+ elif 'id' in v: send({{'jsonrpc':'2.0','id':v['id'],'result':{{}}}})
+"#,
+                trace.to_str().unwrap()
+            ),
+        );
+        configure(1);
+        let mut request = Request {
+            owner: None,
+            kind: Kind::Cursor,
+            binary,
+            cwd: dir.path().into(),
+            prompt: "first".into(),
+            provider_id: None,
+            model: None,
+            settings: Settings::default(),
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let stopped = run(request.clone(), cancel, |events| {
+            if events.iter().any(|event| matches!(event, Event::Text(_))) {
+                stop.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        });
+        assert_eq!(stopped, Err("Stopped".into()));
+        assert!(wait_until(|| lock().entries.len() == 1));
+        request.provider_id = Some("s1".into());
+        request.prompt = "second".into();
+        let mut answer = String::new();
+        run(request, Arc::new(AtomicBool::new(false)), |events| {
+            for event in events {
+                if let Event::Text(text) = event {
+                    answer.push_str(&text);
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(answer, "new");
+        assert_eq!(std::fs::read_to_string(&trace).unwrap().lines().count(), 1);
+        configure(0);
+    }
+
     #[test]
     fn reuses_only_the_same_conversation_and_launch_configuration() {
-        const CHILD: &str = "MONOCODE_PARKED_REUSE_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            // The idle limit and pool are process-wide. Other provider tests
-            // must not park competing children while this test checks reuse.
-            let output = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "provider::parked::tests::reuses_only_the_same_conversation_and_launch_configuration",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr),
-            );
+        if !alone("reuses_only_the_same_conversation_and_launch_configuration") {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -671,6 +851,6 @@ for line in sys.stdin:
         request.cwd = dir.path().join("other");
         assert_ne!(original, key(&request));
         configure(0);
-        idle_pool().lock().unwrap().clear();
+        lock().entries.clear();
     }
 }

@@ -495,7 +495,7 @@ impl Client {
             };
             return Ok(result["id"].as_str().map(str::to_owned));
         }
-        let agent = if request.settings.plan || request.settings.access == AccessMode::ReadOnly {
+        let agent = if access::planning(&request.settings) {
             "plan"
         } else {
             request

@@ -5,7 +5,7 @@ use super::*;
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Stage {
+pub(super) enum Stage {
     #[default]
     Initialize,
     Authenticate,
@@ -58,7 +58,7 @@ pub(super) fn configure(command: &mut Command, request: &Request) -> Result<(), 
         }
         Kind::Grok => {
             command.arg("--no-auto-update");
-            if settings.plan || settings.access == AccessMode::ReadOnly {
+            if access::planning(settings) {
                 command.args(["--permission-mode", "plan"]);
             }
             command.args(["agent", "--no-leader"]);
@@ -136,10 +136,11 @@ impl Protocol {
                 stdin,
             )?;
         }
-        // Tauri rejects the local prompt promise immediately after notifying;
-        // ACP does not promise a response to a cancelled prompt.
-        self.done = true;
+        // A cancelled prompt keeps streaming updates until the agent answers
+        // the prompt request, so that turn settles before its process is reused.
+        self.done = self.acp.stage != Stage::Prompt;
         if self.acp.session.is_empty() {
+            self.done = true;
             return Ok(());
         }
         write_json(
@@ -169,12 +170,18 @@ impl Protocol {
                 .background_poll
                 .is_none_or(|poll| Instant::now() >= poll)
         {
-            self.acp.background_poll = Some(Instant::now() + Duration::from_millis(500));
+            self.acp.background_poll = Some(Instant::now() + deadlines::ACP_BACKGROUND_POLL);
             let mut events = self.acp_background(stdin)?;
             events.append(&mut self.acp.notices);
             return Ok(events);
         }
         Ok(std::mem::take(&mut self.acp.notices))
+    }
+
+    #[cfg(test)]
+    pub(super) fn acp_prompting(&mut self, session: &str) {
+        self.acp.stage = Stage::Prompt;
+        self.acp.session = session.into();
     }
 
     pub(super) fn acp_active_session(&self) -> Option<&str> {
@@ -194,38 +201,14 @@ impl Protocol {
         self.acp.stage = stage;
         self.acp.pending_method = method;
         self.acp.pending_params = params.clone();
-        let seconds = if self.probe {
-            match (self.request.kind, stage) {
-                (Kind::Devin, Stage::ThoughtProbe) => Some(5),
-                (Kind::Cursor | Kind::Grok | Kind::Antigravity, _) => Some(12),
-                (Kind::Hermes, _) => Some(20),
-                (Kind::Devin, _) => Some(30),
-                _ => None,
-            }
-        } else {
-            match (self.request.kind, stage) {
-                (Kind::Cursor, _) => None,
-                (Kind::Grok | Kind::Fx | Kind::Antigravity, Stage::Initialize) => Some(12),
-                (Kind::Hermes | Kind::Devin, Stage::Initialize) => Some(20),
-                (Kind::Grok, Stage::Authenticate) => Some(15),
-                (Kind::Devin, Stage::Authenticate) => {
-                    Some(if params["_meta"]["api_key"].is_string() {
-                        20
-                    } else {
-                        300
-                    })
-                }
-                (Kind::Devin, Stage::New) if self.probe => Some(30),
-                (_, Stage::New | Stage::Load | Stage::Resume) => Some(45),
-                (Kind::Grok | Kind::Fx | Kind::Antigravity, Stage::Configure) => Some(15),
-                (Kind::Hermes | Kind::Devin, Stage::Configure) => Some(20),
-                (_, Stage::Prompt) => Some(30 * 60),
-                (Kind::Devin, Stage::ThoughtProbe) => Some(5),
-                (Kind::Devin, Stage::DeleteProbe) => Some(30),
-                _ => None,
-            }
-        };
-        self.acp.deadline = seconds.map(|seconds| Instant::now() + Duration::from_secs(seconds));
+        let api_key = params["_meta"]["api_key"].is_string();
+        self.acp.deadline = deadlines::acp_request(
+            self.request.kind,
+            stage,
+            self.operation == Operation::Models,
+            api_key,
+        )
+        .map(|after| Instant::now() + after);
         write_json(
             stdin,
             json!({"jsonrpc":"2.0","id":self.acp.sequence,"method":method,"params":params}),
@@ -310,7 +293,7 @@ impl Protocol {
                 json!({"sessionId":self.acp.session,"modeId":mode}),
                 stdin,
             )
-        } else if self.compact && self.request.kind == Kind::Grok {
+        } else if self.operation == Operation::Compact && self.request.kind == Kind::Grok {
             self.acp_send(
                 Stage::Prompt,
                 "_x.ai/compact_conversation",
@@ -329,7 +312,7 @@ impl Protocol {
     fn acp_options(&mut self, setup: &Value) -> Result<(), String> {
         let kind = self.request.kind;
         let settings = &self.request.settings;
-        let planning = settings.plan || settings.access == AccessMode::ReadOnly;
+        let planning = access::planning(settings);
         let mode = match kind {
             Kind::Antigravity => {
                 if planning {
@@ -373,7 +356,6 @@ impl Protocol {
             }
             // Cursor's Tauri adapter enforces planning in request_permission;
             // it does not require or change the server's session mode.
-            Kind::Cursor => "",
             _ => "",
         };
         let modes = setup["modes"]["availableModes"].as_array();
@@ -633,9 +615,9 @@ impl Protocol {
                     self.question(
                         v["id"].clone(),
                         if self.request.kind == Kind::Cursor {
-                            "cursor"
+                            QuestionReply::Cursor
                         } else {
-                            "grok"
+                            QuestionReply::Grok
                         },
                         v["params"].clone(),
                         &mut events,
@@ -680,25 +662,10 @@ impl Protocol {
                     {
                         permission["_monocodeOneTime"] = true.into();
                     }
-                    self.approvals
-                        .insert(id.clone(), (v["id"].clone(), "acp".into(), permission));
-                    let read = matches!(kind, Some("read" | "search"));
-                    let planning = self.probe
-                        || self.request.settings.plan
-                        || self.request.settings.access == AccessMode::ReadOnly;
-                    let access = self.request.settings.access;
-                    let auto = self.request.kind == Kind::Fx
-                        || access == AccessMode::FullAccess
-                        || (access == AccessMode::Auto
-                            && self.request.kind != Kind::Antigravity
-                            && self.request.kind != Kind::Devin)
-                        || (access == AccessMode::AutoAcceptEdits
-                            && if self.request.kind == Kind::Antigravity {
-                                kind == Some("edit")
-                            } else {
-                                self.request.kind != Kind::Devin
-                                    && !matches!(kind, Some("execute" | "other" | "fetch"))
-                            });
+                    self.approvals.insert(
+                        id.clone(),
+                        (v["id"].clone(), ApprovalReply::Acp, permission),
+                    );
                     if self.acp.stage != Stage::Prompt || self.acp.cancelling {
                         self.approvals.remove(&id);
                         write_json(
@@ -707,20 +674,13 @@ impl Protocol {
                         )?;
                         return Ok(events);
                     }
-                    if planning || auto {
-                        self.respond(
-                            Control {
-                                id,
-                                decision: if (planning && !read) || self.probe {
-                                    Decision::Deny
-                                } else if self.request.kind == Kind::Fx && !planning {
-                                    Decision::Session
-                                } else {
-                                    Decision::Allow
-                                },
-                            },
-                            stdin,
-                        )?;
+                    let asked = access::Asked::Acp {
+                        tool: kind,
+                        probe: self.operation == Operation::Models,
+                    };
+                    let decided = access::decide(self.request.kind, &self.request.settings, asked);
+                    if let Some(decision) = decided {
+                        self.respond(Control { id, decision }, stdin)?;
                     } else {
                         events.push(Event::Approval(Approval {
                             id,
@@ -772,7 +732,7 @@ impl Protocol {
         };
         match self.acp.stage {
             Stage::Initialize => {
-                if self.probe && self.request.kind == Kind::Cursor {
+                if self.operation == Operation::Models && self.request.kind == Kind::Cursor {
                     self.acp_send(
                         Stage::ListModels,
                         "cursor/list_available_models",
@@ -810,8 +770,8 @@ impl Protocol {
                             .find(|id| !id.trim().is_empty()).unwrap_or("devin-browser")});
                         if let Some(key) = super::devin::api_key() {
                             params["_meta"] = json!({"api_key":key});
-                        } else if self.probe
-                            || self.command_probe
+                        } else if self.operation == Operation::Models
+                            || self.operation == Operation::Commands
                             || self.request.settings.text_only
                         {
                             return Err("Devin is not logged in. Run devin auth login in a terminal, then retry.".into());
@@ -851,7 +811,7 @@ impl Protocol {
                     .filter(|id| !id.is_empty())
                     .ok_or("Provider returned no session id")?
                     .into();
-                if self.probe {
+                if self.operation == Operation::Models {
                     self.catalog_result = Some(result.clone());
                     if self.request.kind == Kind::Devin {
                         if result["configOptions"].as_array().is_some_and(|options| {
@@ -865,7 +825,8 @@ impl Protocol {
                                 .map(|(value, _)| value)
                                 .filter(|value| !value.starts_with("fusion-"))
                                 .collect();
-                            self.acp.probe_budget = Some(Instant::now() + Duration::from_secs(20));
+                            self.acp.probe_budget =
+                                Some(Instant::now() + deadlines::DEVIN_THOUGHT_PROBES);
                         }
                         self.acp_probe_next(stdin)?;
                     } else {
@@ -1093,8 +1054,7 @@ impl Protocol {
             serde_json::to_string_pretty(&reports).unwrap_or_default()
         );
         self.acp.message += 1;
-        self.text_key = None;
-        events.push(Event::BeginAssistant);
+        events.push(self.between_answers(Event::BeginAssistant));
         self.acp_send(
             Stage::Prompt,
             "session/prompt",

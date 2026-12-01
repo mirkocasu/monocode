@@ -2,7 +2,7 @@
 //! v1 owns a local `serve` child; v2 connects to OpenCode's managed service.
 use super::*;
 use std::collections::VecDeque;
-use std::sync::{atomic::AtomicUsize, OnceLock};
+use std::sync::OnceLock;
 mod client;
 mod events;
 use client::Client;
@@ -26,8 +26,8 @@ impl Drop for StreamStop {
         }
     }
 }
-struct Server {
-    child: std::process::Child,
+pub(super) struct Server {
+    pub(super) child: std::process::Child,
     url: String,
     _registration: process::Registration,
     _account: crate::accounts::Tracked,
@@ -37,143 +37,23 @@ impl Drop for Server {
         process::terminate(&mut self.child);
     }
 }
-struct Idle {
-    server: Server,
-    session: String,
-    account_id: String,
-    cwd: PathBuf,
-    key: String,
-    at: Instant,
-    owner: Option<i64>,
-}
-static IDLE_LIMIT: AtomicUsize = AtomicUsize::new(0);
-fn idle() -> &'static Mutex<Vec<Idle>> {
-    static IDLE: OnceLock<Mutex<Vec<Idle>>> = OnceLock::new();
-    IDLE.get_or_init(Default::default)
-}
-pub(super) fn configure(limit: usize) {
-    IDLE_LIMIT.store(limit.min(5), Ordering::Relaxed);
-    thread::spawn(parked::enforce_idle_limit);
-}
-pub(super) fn idle_entries() -> Vec<(u32, Instant, Option<i64>)> {
-    idle()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .map(|entry| (entry.server.child.id(), entry.at, entry.owner))
-        .collect()
-}
-pub(super) fn retire_idle(pids: &std::collections::HashSet<u32>) {
-    let retired = {
-        let mut pool = idle().lock().unwrap_or_else(|e| e.into_inner());
-        let mut retired = Vec::new();
-        let mut index = 0;
-        while index < pool.len() {
-            if pids.contains(&pool[index].server.child.id()) {
-                retired.push(pool.remove(index));
-            } else {
-                index += 1;
-            }
-        }
-        retired
-    };
-    drop(retired);
-}
-pub(super) fn discard_worktree(cwd: &Path) {
-    let retired = {
-        let mut pool = idle().lock().unwrap_or_else(|e| e.into_inner());
-        let mut retired = Vec::new();
-        let mut index = 0;
-        while index < pool.len() {
-            if crate::util::paths::is_equal_or_inside(
-                &pool[index].cwd.to_string_lossy(),
-                &cwd.to_string_lossy(),
-            ) {
-                retired.push(pool.remove(index));
-            } else {
-                index += 1;
-            }
-        }
-        retired
-    };
-    drop(retired);
-}
 pub(super) fn forget_session(provider_id: &str, account_id: &str, cwd: &Path) {
     events::forget_session(provider_id, account_id, cwd);
-    let retired = {
-        let mut pool = idle().lock().unwrap_or_else(|e| e.into_inner());
-        let mut retired = Vec::new();
-        let mut index = 0;
-        while index < pool.len() {
-            if pool[index].session == provider_id
-                && pool[index].account_id == account_id
-                && pool[index].cwd == cwd
-            {
-                retired.push(pool.remove(index));
-            } else {
-                index += 1;
-            }
-        }
-        retired
-    };
-    drop(retired);
-}
-fn park(server: Server, request: &Request, session: String) {
-    if IDLE_LIMIT.load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    process::attribute(server.child.id(), None);
-    {
-        let mut pool = idle().lock().unwrap_or_else(|e| e.into_inner());
-        pool.push(Idle {
-            server,
-            session,
-            account_id: request.settings.account.id.clone(),
-            cwd: request.cwd.clone(),
-            key: parked::key(request),
-            at: Instant::now(),
-            owner: request.owner,
-        });
-    }
-    parked::enforce_idle_limit();
-    thread::spawn(|| {
-        thread::sleep(Duration::from_secs(3 * 60));
-        let retired = {
-            let mut pool = idle().lock().unwrap_or_else(|e| e.into_inner());
-            let mut retired = Vec::new();
-            let mut index = 0;
-            while index < pool.len() {
-                if pool[index].at.elapsed() >= Duration::from_secs(3 * 60) {
-                    retired.push(pool.remove(index));
-                } else {
-                    index += 1;
-                }
-            }
-            retired
-        };
-        drop(retired);
-    });
-}
-fn command(request: &Request) -> Result<Command, String> {
-    let mut command = Command::new(&request.binary);
-    crate::util::env::apply_gui_env(&mut command);
-    command.envs(&request.settings.environment);
-    request.settings.account.apply(request.kind, &mut command)?;
-    command
-        .current_dir(&request.cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    process::isolate(&mut command);
-    Ok(command)
+    parked::forget(&parked::Binding::session(
+        Kind::OpenCode,
+        provider_id,
+        account_id,
+        cwd,
+    ));
 }
 fn exec(request: &Request, args: &[&str], cancel: &AtomicBool) -> Result<String, String> {
-    let mut child = command(request)?
-        .args(args)
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let _registration = process::register(child.id(), request.owner);
-    let _account = crate::accounts::track(child.id(), request.kind, &request.settings.account);
+    let mut command = launch::command(request)?;
+    command.stdin(Stdio::null()).args(args);
+    let launch::Spawned {
+        mut child,
+        registration: _registration,
+        account: _account,
+    } = launch::spawn(&mut command, request)?;
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let output = Arc::new(Mutex::new(String::new()));
@@ -207,10 +87,10 @@ fn exec(request: &Request, args: &[&str], cancel: &AtomicBool) -> Result<String,
             Err(error) => break Err(error.to_string()),
             _ => {}
         }
-        if started.elapsed() >= Duration::from_secs(30) {
+        if started.elapsed() >= deadlines::OPENCODE_STARTUP {
             break Err(format!("OpenCode {} timed out", args.join(" ")));
         }
-        thread::sleep(TICK);
+        thread::sleep(batch::POLL);
     };
     process::terminate(&mut child);
     for reader in readers {
@@ -287,35 +167,26 @@ fn connect(
         }
         return Ok((Client::new(url, directory, true, Some(password)), None));
     }
-    if let Some(id) = request.provider_id.as_deref() {
-        let found = {
-            let mut pool = idle().lock().unwrap_or_else(|e| e.into_inner());
-            let key = parked::key(request);
-            pool.iter()
-                .position(|idle| idle.session == id && idle.key == key)
-                .map(|index| pool.remove(index))
-        };
-        if let Some(mut found) = found {
-            if found.at.elapsed() < Duration::from_secs(3 * 60)
-                && matches!(found.server.child.try_wait(), Ok(None))
-            {
-                process::attribute(found.server.child.id(), request.owner);
-                return Ok((
-                    Client::new(found.server.url.clone(), directory, false, None),
-                    Some(found.server),
-                ));
-            }
+    if request.provider_id.is_some() {
+        if let Some(parked::Warm::OpenCode(server)) = parked::take(&parked::key(request)) {
+            return Ok((
+                Client::new(server.url.clone(), directory, false, None),
+                Some(server),
+            ));
         }
     }
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     drop(listener);
-    let mut child = command(request)?
-        .args(["serve", "--hostname=127.0.0.1", &format!("--port={port}")])
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let registration = process::register(child.id(), request.owner);
-    let account = crate::accounts::track(child.id(), request.kind, &request.settings.account);
+    let mut command = launch::command(request)?;
+    command
+        .stdin(Stdio::null())
+        .args(["serve", "--hostname=127.0.0.1", &format!("--port={port}")]);
+    let launch::Spawned {
+        mut child,
+        registration,
+        account,
+    } = launch::spawn(&mut command, request)?;
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let (send, receive) = mpsc::channel();
@@ -352,7 +223,7 @@ fn connect(
         if !matches!(server.child.try_wait(), Ok(None)) {
             return Err("OpenCode server exited before it was ready".into());
         }
-        match receive.recv_timeout(TICK) {
+        match receive.recv_timeout(batch::POLL) {
             Ok(url) => {
                 server.url = url.clone();
                 return Ok((Client::new(url, directory, false, None), Some(server)));
@@ -362,7 +233,7 @@ fn connect(
             }
             _ => {}
         }
-        if started.elapsed() >= Duration::from_secs(30) {
+        if started.elapsed() >= deadlines::OPENCODE_STARTUP {
             return Err("OpenCode server startup timed out".into());
         }
     }
@@ -372,12 +243,12 @@ pub(super) fn run(
     mut request: Request,
     cancel: Arc<AtomicBool>,
     controls: Option<mpsc::Receiver<Control>>,
-    probe: bool,
-    compact: bool,
+    operation: Operation,
     mut emit: impl FnMut(Vec<Event>) -> Result<(), String>,
 ) -> Result<Option<Value>, String> {
     let v2 = generation(&request, &cancel)?;
-    if probe {
+    let compact = operation == Operation::Compact;
+    if operation == Operation::Models {
         return catalog(&request, &cancel, v2).map(Some);
     }
     if cancel.load(Ordering::Relaxed) {
@@ -412,6 +283,7 @@ pub(super) fn run(
     let mut steering = false;
     let mut aborted = false;
     let mut queue = VecDeque::new();
+    let mut pending = batch::Batch::new();
     let result = (|| -> Result<(), String> {
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -429,10 +301,7 @@ pub(super) fn run(
                     if let Decision::Steer(message) = control.decision {
                         queue.push_back(message);
                     } else {
-                        let events = state.respond(&client, control)?;
-                        if !events.is_empty() {
-                            emit(events)?;
-                        }
+                        pending.extend(state.respond(&client, control)?);
                     }
                 }
             }
@@ -459,7 +328,7 @@ pub(super) fn run(
                     });
                 }
             }
-            match receive.recv_timeout(TICK) {
+            match receive.recv_timeout(pending.wait()) {
                 Ok(Wire::Connected) => {
                     connected = true;
                     let client = client.clone();
@@ -473,31 +342,31 @@ pub(super) fn run(
                     });
                 }
                 Ok(Wire::Frame(event)) => {
-                    let events = state.frame(&client, event, controls.is_some())?;
-                    if !events.is_empty() {
-                        emit(events)?;
+                    for event in state.frame(&client, event, controls.is_some())? {
+                        pending.push(event);
                     }
                 }
                 Ok(Wire::Admitted(result)) => {
                     state.admit(result?);
                     if compact && !v2 {
-                        return emit(vec![Event::Done]);
+                        pending.extend([Event::Done]);
+                        return emit(pending.take());
                     }
                     if !compact {
-                        emit(vec![Event::Ready])?;
+                        pending.extend([Event::Ready]);
                     }
                 }
                 Ok(Wire::Steered(message, result)) => {
                     steering = false;
                     match result {
                         Ok(_) => {
-                            state.protocol.text_key = None;
-                            emit(vec![Event::FollowUp(message)])?;
+                            pending
+                                .extend([state.protocol.between_answers(Event::FollowUp(message))]);
                         }
-                        Err(error) => emit(vec![Event::FollowUpFailed {
+                        Err(error) => pending.extend([Event::FollowUpFailed {
                             id: message.id,
                             error,
-                        }])?,
+                        }]),
                     }
                 }
                 Ok(Wire::Ended(error)) => return Err(error),
@@ -508,22 +377,29 @@ pub(super) fn run(
             }
             if let Some(result) = state.terminal.take() {
                 result?;
-                return emit(vec![Event::Done]);
+                pending.extend([Event::Done]);
+                return emit(pending.take());
+            }
+            if pending.due() {
+                emit(pending.take())?;
             }
             if crate::visual_bridge::configured(&request.settings.environment) {
                 emit(Vec::new())?;
             }
-            if !connected && started.elapsed() >= Duration::from_secs(30) {
+            if !connected && started.elapsed() >= deadlines::OPENCODE_STARTUP {
                 return Err("OpenCode event stream startup timed out".into());
             }
-            if compact && started.elapsed() >= Duration::from_secs(30 * 60) {
+            if compact && started.elapsed() >= deadlines::OPENCODE_COMPACTION {
                 return Err("OpenCode compaction timed out".into());
             }
-            if request.settings.text_only && started.elapsed() >= Duration::from_secs(45) {
+            if request.settings.text_only && started.elapsed() >= deadlines::TEXT_ONLY {
                 return Err("Background text request timed out".into());
             }
         }
     })();
+    if !pending.is_empty() {
+        let _ = emit(pending.take());
+    }
     drop(stop);
     if result.is_err() && !aborted {
         state.cancel(&client);
@@ -533,7 +409,7 @@ pub(super) fn run(
     // cancelOpenCodeTurn does. A transport failure still retires its server.
     if result.is_ok() || (aborted && cancel.load(Ordering::Relaxed)) {
         if let Some(server) = server.take() {
-            park(server, &request, session);
+            parked::park_server(server, &request, &session);
         }
     }
     result.map(|_| None)
