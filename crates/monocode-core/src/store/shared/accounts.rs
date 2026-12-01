@@ -8,12 +8,12 @@ impl Store {
             return None;
         }
         Book::from_desktop(
-            &preferences
+            preferences
                 .json("monocode.providerAccounts.v1")
-                .unwrap_or(json!({})),
-            &preferences
+                .unwrap_or(&json!({})),
+            preferences
                 .json("monocode.providerAccountSelections.v1")
-                .unwrap_or(json!({})),
+                .unwrap_or(&json!({})),
         )
     }
 

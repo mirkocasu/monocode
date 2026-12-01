@@ -46,7 +46,6 @@ impl DesktopPreferences {
             .and_then(|model| crate::store::native_model(model, provider));
         let controls: HashMap<String, String> = self
             .json("monocode.lastModelSettings")
-            .as_ref()
             .and_then(Value::as_object)
             .into_iter()
             .flatten()
@@ -87,13 +86,7 @@ mod tests {
     use serde_json::json;
 
     fn preferences(entries: &[(&str, Value)]) -> DesktopPreferences {
-        DesktopPreferences {
-            available: true,
-            values: entries
-                .iter()
-                .map(|(key, value)| (key.to_string(), value.to_string()))
-                .collect(),
-        }
+        DesktopPreferences::from_values(entries)
     }
 
     #[test]

@@ -241,12 +241,12 @@ impl DesktopPreferences {
                         value.is_array()
                     }
                 })
+                .cloned()
                 .unwrap_or(default);
             reconcile_preference(target, baseline, next, field, value);
         }
         let paths: Map<String, Value> = self
             .json("monocode.providerBinaryPaths.v1")
-            .as_ref()
             .and_then(Value::as_object)
             .into_iter()
             .flatten()
@@ -261,7 +261,6 @@ impl DesktopPreferences {
         reconcile_preference(target, baseline, next, "binary_paths", json!(paths));
         let disabled = self
             .json("monocode.disabledSkillPaths")
-            .as_ref()
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
@@ -281,7 +280,7 @@ impl DesktopPreferences {
             next,
             "default_models",
             json!(native_models(
-                &self.json("monocode.defaultModels").unwrap_or(Value::Null)
+                self.json("monocode.defaultModels").unwrap_or(&Value::Null)
             )),
         );
         reconcile_preference(
@@ -290,9 +289,8 @@ impl DesktopPreferences {
             next,
             "hidden_providers",
             json!(providers(
-                &self
-                    .json("monocode.hiddenPickerProviders")
-                    .unwrap_or(Value::Null)
+                self.json("monocode.hiddenPickerProviders")
+                    .unwrap_or(&Value::Null)
             )),
         );
         let filters = self.json("monocode.sessionSidebarFilters");
@@ -303,7 +301,6 @@ impl DesktopPreferences {
         reconcile_preference(target, baseline, next, "show_archived", json!(archived));
         let keys: Map<String, Value> = self
             .json("monocode.keybindingOverrides")
-            .as_ref()
             .and_then(Value::as_object)
             .into_iter()
             .flatten()
@@ -321,7 +318,6 @@ impl DesktopPreferences {
         let favorites = self.json("monocode.favoriteModels");
         let mut choices = Vec::new();
         for id in favorites
-            .as_ref()
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
@@ -339,12 +335,7 @@ impl DesktopPreferences {
         reconcile_preference(target, baseline, next, "favorite_models", json!(choices));
         let recent = self.json("monocode.recentModels");
         let mut choices = Vec::new();
-        for choice in recent
-            .as_ref()
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
+        for choice in recent.and_then(Value::as_array).into_iter().flatten() {
             let (Some(provider), Some(model)) =
                 (choice["harness"].as_str(), choice["model"].as_str())
             else {
@@ -448,7 +439,6 @@ impl DesktopPreferences {
             .or_else(|| self.json("monocode.sidebarTabOrder"));
         let mut tabs = Vec::new();
         for tab in order
-            .as_ref()
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
@@ -473,7 +463,6 @@ impl DesktopPreferences {
         );
         let collapsed = self
             .json("monocode:tab-groups:collapsed")
-            .as_ref()
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
@@ -483,7 +472,7 @@ impl DesktopPreferences {
         reconcile_preference(target, old, &mut source, "collapsed", json!(collapsed));
         let filters = self
             .json("monocode.sessionSidebarFilters")
-            .unwrap_or(Value::Null);
+            .unwrap_or(&Value::Null);
         let time = filters["time"]
             .as_str()
             .filter(|s| ["all", "today", "7d", "30d"].contains(s))
@@ -665,13 +654,13 @@ mod tests {
     use super::*;
 
     fn source(entries: &[(&str, &str)]) -> DesktopPreferences {
-        DesktopPreferences {
-            available: true,
-            values: entries
+        DesktopPreferences::new(
+            entries
                 .iter()
                 .map(|(key, value)| ((*key).into(), (*value).into()))
                 .collect(),
-        }
+            true,
+        )
     }
 
     #[test]

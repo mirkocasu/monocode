@@ -7,17 +7,35 @@ mod workspace_snapshot;
 use crate::util::paths::normalize;
 use serde_json::{json, Map, Value};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
 };
+
+/// The Tauri desktop app's bundle identifier, which names the folders its
+/// WebKit, WebView2 and app data live in.
+pub const DESKTOP_BUNDLE_ID: &str = "com.monocode.desktop";
 
 #[derive(Clone, Debug, Default)]
 pub struct DesktopPreferences {
     values: BTreeMap<String, String>,
+    /// Every value that holds JSON, parsed once when loaded.
+    parsed: HashMap<String, Value>,
     available: bool,
 }
 
 impl DesktopPreferences {
+    fn new(values: BTreeMap<String, String>, available: bool) -> Self {
+        let parsed = values
+            .iter()
+            .filter_map(|(key, value)| Some((key.clone(), serde_json::from_str(value).ok()?)))
+            .collect();
+        Self {
+            values,
+            parsed,
+            available,
+        }
+    }
+
     pub(crate) fn entries(&self) -> impl Iterator<Item = (&str, &str)> {
         self.values
             .iter()
@@ -26,13 +44,13 @@ impl DesktopPreferences {
 
     #[cfg(test)]
     pub(crate) fn from_values(values: &[(&str, Value)]) -> Self {
-        Self {
-            values: values
+        Self::new(
+            values
                 .iter()
                 .map(|(key, value)| ((*key).into(), value.to_string()))
                 .collect(),
-            available: true,
-        }
+            true,
+        )
     }
     /// Only the actual desktop data directory may read the desktop webview.
     /// Isolated development databases and copies never inherit personal settings.
@@ -57,8 +75,8 @@ impl DesktopPreferences {
     pub fn get(&self, key: &str) -> Option<&str> {
         self.values.get(key).map(String::as_str)
     }
-    pub fn json(&self, key: &str) -> Option<Value> {
-        serde_json::from_str(self.get(key)?).ok()
+    pub fn json(&self, key: &str) -> Option<&Value> {
+        self.parsed.get(key)
     }
 
     /// Reconcile current desktop project settings on every workspace read.
@@ -75,7 +93,8 @@ impl DesktopPreferences {
             .cloned()
             .unwrap_or(Value::Null);
         let mut next = Map::new();
-        if let Some(projects) = self.projects() {
+        let projects = self.projects();
+        if let Some(projects) = &projects {
             let source = json!(projects);
             let current = object.get("projects").cloned().unwrap_or(json!([]));
             let merged = merge_projects(baseline.get("projects"), &current, &source);
@@ -92,7 +111,7 @@ impl DesktopPreferences {
                 }
             }
         }
-        let source = self.appearances();
+        let source = self.appearances(projects.as_deref().unwrap_or_default());
         let previous = baseline.get("appearance").and_then(Value::as_object);
         if !source.is_empty() || previous.is_some() {
             let current = object
@@ -182,10 +201,7 @@ impl DesktopPreferences {
         let projects = self.json("monocode.projectProviderSettings.v1");
         if projects.is_some() || baseline.get("project_providers").is_some() {
             let empty = Map::new();
-            let projects = projects
-                .as_ref()
-                .and_then(Value::as_object)
-                .unwrap_or(&empty);
+            let projects = projects.and_then(Value::as_object).unwrap_or(&empty);
             let providers: Map<String, Value> = projects
                 .iter()
                 .map(|(path, settings)| {
@@ -227,47 +243,42 @@ impl DesktopPreferences {
     }
 
     fn projects(&self) -> Option<Vec<String>> {
-        let recents = self.json("monocode.recentProjects")?;
-        let recents = recents.as_array()?;
-        let archived: HashSet<String> = self
-            .json("monocode.archivedProjects")
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default()
+        let array = |key: &str| {
+            self.json(key)
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        };
+        let recents = self.json("monocode.recentProjects")?.as_array()?;
+        let archived: HashSet<String> = array("monocode.archivedProjects")
             .iter()
             .filter_map(|v| v["path"].as_str().map(crate::util::paths::path_key))
             .collect();
         let mut candidates = Vec::new();
+        let mut seen = HashSet::new();
         for item in recents {
             if let Some(path) = item["path"].as_str().filter(|p| project_path(p)) {
                 let path = normalize(path);
                 if !archived.contains(&crate::util::paths::path_key(&path))
-                    && !candidates.contains(&path)
+                    && seen.insert(path.clone())
                 {
                     candidates.push(path);
                 }
             }
         }
-        let order = self
-            .json("monocode.projectRailOrder")
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default();
-        let pinned = self
-            .json("monocode.projectRailPinned")
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default();
-        let pinned: HashSet<String> = pinned
+        let pinned: HashSet<String> = array("monocode.projectRailPinned")
             .iter()
             .filter_map(Value::as_str)
             .map(crate::util::paths::path_key)
             .collect();
         let mut ordered = Vec::new();
-        for path in order
+        for path in array("monocode.projectRailOrder")
             .iter()
             .filter_map(Value::as_str)
             .map(normalize)
-            .chain(candidates.iter().cloned())
+            .chain(candidates)
         {
-            if candidates.contains(&path) && !ordered.contains(&path) {
+            if seen.remove(&path) {
                 ordered.push(path);
             }
         }
@@ -275,9 +286,8 @@ impl DesktopPreferences {
         Some(ordered)
     }
 
-    fn appearances(&self) -> Map<String, Value> {
+    fn appearances(&self, projects: &[String]) -> Map<String, Value> {
         let mut out = Map::new();
-        let projects = self.projects().unwrap_or_default();
         for (key, field) in [
             ("labels", "name"),
             ("logos", "logo"),
@@ -506,13 +516,7 @@ mod tests {
     use rusqlite::Connection;
 
     fn prefs(entries: &[(&str, Value)]) -> DesktopPreferences {
-        DesktopPreferences {
-            available: true,
-            values: entries
-                .iter()
-                .map(|(key, value)| (key.to_string(), value.to_string()))
-                .collect(),
-        }
+        DesktopPreferences::from_values(entries)
     }
     fn origin(scheme: &str, host: &str) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -653,26 +657,23 @@ mod tests {
 
     #[test]
     fn model_control_placement_matches_desktop_and_retains_explicit_native_edits() {
-        let beside = DesktopPreferences {
-            available: true,
-            values: BTreeMap::from([("monocode.modelControls".into(), "beside".into())]),
-        };
+        let beside = DesktopPreferences::new(
+            BTreeMap::from([("monocode.modelControls".into(), "beside".into())]),
+            true,
+        );
         let mut workspace = json!({"preferences":{"model_controls":"menu"}});
         beside.apply_workspace(&mut workspace);
         assert_eq!(workspace["preferences"]["model_controls"], "beside");
         workspace["preferences"]["model_controls"] = json!("menu");
         beside.apply_workspace(&mut workspace);
         assert_eq!(workspace["preferences"]["model_controls"], "menu");
-        let defaults = DesktopPreferences {
-            available: true,
-            ..Default::default()
-        };
+        let defaults = DesktopPreferences::new(BTreeMap::new(), true);
         defaults.apply_workspace(&mut workspace);
         assert_eq!(workspace["preferences"]["model_controls"], "menu");
-        let legacy = DesktopPreferences {
-            available: true,
-            values: BTreeMap::from([("monocode.composerEffortVisible".into(), "1".into())]),
-        };
+        let legacy = DesktopPreferences::new(
+            BTreeMap::from([("monocode.composerEffortVisible".into(), "1".into())]),
+            true,
+        );
         legacy.apply_workspace(&mut workspace);
         assert_eq!(workspace["preferences"]["model_controls"], "beside");
     }
@@ -706,6 +707,25 @@ mod tests {
     }
 
     #[test]
+    fn json_values_are_parsed_once_when_loaded() {
+        let preferences = prefs(&[
+            ("monocode.recentProjects", json!([{"path": "/code/a"}])),
+            ("monocode.changesView", json!("tree")),
+        ]);
+        let first = preferences.json("monocode.recentProjects").unwrap();
+        assert!(std::ptr::eq(
+            first,
+            preferences.json("monocode.recentProjects").unwrap()
+        ));
+        assert_eq!(preferences.get("monocode.changesView"), Some("\"tree\""));
+        assert!(
+            DesktopPreferences::new(BTreeMap::from([("plain".into(), "beside".into())]), true)
+                .json("plain")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn unavailable_preferences_preserve_the_entire_workspace() {
         let mut workspace = json!({
             "projects": ["/code/native"],
@@ -731,8 +751,11 @@ mod tests {
             return;
         };
         let linux = dir.join("localstorage/tauri_localhost_0.localstorage");
-        let macos = crate::util::env::home()
-            .map(|home| home.join("Library/WebKit/com.monocode.desktop/WebsiteData/Default"));
+        let macos = crate::util::env::home().map(|home| {
+            home.join("Library/WebKit")
+                .join(DESKTOP_BUNDLE_ID)
+                .join("WebsiteData/Default")
+        });
         if !linux.is_file() && macos.as_ref().is_none_or(|root| !root.is_dir()) {
             return;
         }

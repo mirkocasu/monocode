@@ -33,7 +33,7 @@ impl Roster {
         let backgrounds = preferences.json("monocode:project-chat-backgrounds");
         let source = entries
             .iter()
-            .filter_map(|value| desktop_mono(store, value, backgrounds.as_ref()))
+            .filter_map(|value| desktop_mono(store, value, backgrounds))
             .collect();
         self.merge_desktop(source)
     }

@@ -71,8 +71,9 @@ fn safe_detail(value: &str) -> String {
         .lines()
         .rfind(|line| !line.trim().is_empty())
         .unwrap_or("");
-    let urls = regex::Regex::new(r"(?i)https?://\S+").unwrap();
-    urls.replace_all(last, "sign-in link")
+    static URLS: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)https?://\S+").unwrap());
+    URLS.replace_all(last, "sign-in link")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")

@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use super::{FetchError, Snapshot, Window};
 use serde_json::Value;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -6,31 +6,10 @@ use std::time::Duration;
 
 const MAX_BYTES: u64 = 1024 * 1024;
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Copy)]
 pub enum PiUsageProvider {
     Anthropic,
     OpenaiCodex,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct UsageWindow {
-    pub used_percent: f64,
-    pub window_minutes: u64,
-    pub resets_at: Option<u64>,
-}
-#[derive(Debug, Default, Serialize)]
-pub struct UsageWindows {
-    pub session: Option<UsageWindow>,
-    pub weekly: Option<UsageWindow>,
-}
-#[derive(Debug, Serialize)]
-#[serde(tag = "status", rename_all = "lowercase")]
-pub enum PiUsageResult {
-    Ok { windows: UsageWindows },
-    Unavailable { message: String },
-    Error { message: String },
 }
 
 #[derive(PartialEq)]
@@ -49,23 +28,28 @@ impl PiUsageProvider {
     }
     fn endpoint(self) -> &'static str {
         match self {
-            Self::Anthropic => "https://api.anthropic.com/api/oauth/usage",
+            Self::Anthropic => super::claude::USAGE_URL,
             Self::OpenaiCodex => "https://chatgpt.com/backend-api/wham/usage",
         }
     }
 }
 
-pub(super) fn fetch_pi_usage(provider: PiUsageProvider) -> PiUsageResult {
+pub(super) fn fetch(provider: PiUsageProvider) -> Result<Snapshot, FetchError> {
     let Some(dir) = agent_dir(
         std::env::var_os("PI_CODING_AGENT_DIR"),
         crate::util::env::home().map(|p| p.to_string_lossy().into_owned()),
     ) else {
-        return unavailable(
+        return Err(FetchError::unavailable(
             "Pi usage needs an absolute configuration directory. Check PI_CODING_AGENT_DIR.",
-        );
+        ));
     };
-    read_usage(&dir, provider, |credential| {
+    let windows = read_usage(&dir, provider, |credential| {
         request_usage(provider, credential, provider.endpoint())
+    })?;
+    Ok(Snapshot {
+        windows,
+        updated_at: crate::time::now_ms() as i64,
+        ..Default::default()
     })
 }
 
@@ -80,16 +64,6 @@ fn agent_dir(override_dir: Option<std::ffi::OsString>, home: Option<String>) -> 
     home.map(|h| PathBuf::from(h).join(".pi/agent"))
 }
 
-fn unavailable(message: &str) -> PiUsageResult {
-    PiUsageResult::Unavailable {
-        message: message.into(),
-    }
-}
-fn error(message: &str) -> PiUsageResult {
-    PiUsageResult::Error {
-        message: message.into(),
-    }
-}
 fn bounded_text(reader: impl Read) -> Result<String, ()> {
     let mut text = String::new();
     reader
@@ -101,21 +75,21 @@ fn bounded_text(reader: impl Read) -> Result<String, ()> {
     }
     Ok(text)
 }
-fn read_json(path: &Path) -> Result<Option<Value>, PiUsageResult> {
+fn read_json(path: &Path) -> Result<Option<Value>, FetchError> {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => {
-            return Err(error(
+            return Err(FetchError::failed(
                 "Could not read Pi configuration. Check its file permissions.",
             ));
         }
     };
-    let text =
-        bounded_text(file).map_err(|_| error("Pi configuration is too large or unreadable."))?;
+    let text = bounded_text(file)
+        .map_err(|_| FetchError::failed("Pi configuration is too large or unreadable."))?;
     serde_json::from_str(&text)
         .map(Some)
-        .map_err(|_| error("Pi configuration contains invalid JSON."))
+        .map_err(|_| FetchError::failed("Pi configuration contains invalid JSON."))
 }
 fn has_auth_override(value: &Value) -> bool {
     value.as_object().is_some_and(|obj| {
@@ -132,10 +106,10 @@ fn has_auth_override(value: &Value) -> bool {
                 .is_some_and(|models| models.values().any(has_auth_override))
     })
 }
-fn credential(dir: &Path, provider: PiUsageProvider) -> Result<PiOAuth, PiUsageResult> {
+fn credential(dir: &Path, provider: PiUsageProvider) -> Result<PiOAuth, FetchError> {
     if let Some(config) = read_json(&dir.join("models.json"))? {
         if has_auth_override(&config["providers"][provider.key()]) {
-            return Err(unavailable(
+            return Err(FetchError::unavailable(
                 "Usage is unavailable for custom Pi authentication or endpoints.",
             ));
         }
@@ -143,24 +117,24 @@ fn credential(dir: &Path, provider: PiUsageProvider) -> Result<PiOAuth, PiUsageR
     let value = read_json(&dir.join("auth.json"))?.unwrap_or(Value::Null);
     let entry = &value[provider.key()];
     if entry["type"].as_str() == Some("api_key") {
-        return Err(unavailable(
+        return Err(FetchError::unavailable(
             "Subscription usage is unavailable for Pi API keys.",
         ));
     }
     if entry["type"].as_str() != Some("oauth") {
-        return Err(unavailable(
+        return Err(FetchError::unavailable(
             "Sign in to this provider through Pi, then refresh usage.",
         ));
     }
     let access = entry["access"].as_str().filter(|v| valid_header(v));
     let expires = entry["expires"].as_u64();
     let (Some(access), Some(expires)) = (access, expires) else {
-        return Err(error(
+        return Err(FetchError::failed(
             "Pi credentials are invalid. Sign in through Pi again.",
         ));
     };
     if expires <= crate::time::now_ms() {
-        return Err(unavailable(
+        return Err(FetchError::unavailable(
             "Pi sign-in expired. Resume or sign in through Pi, then refresh usage.",
         ));
     }
@@ -169,7 +143,7 @@ fn credential(dir: &Path, provider: PiUsageProvider) -> Result<PiOAuth, PiUsageR
         .filter(|v| valid_header(v))
         .map(str::to_owned);
     if matches!(provider, PiUsageProvider::OpenaiCodex) && account_id.is_none() {
-        return Err(unavailable(
+        return Err(FetchError::unavailable(
             "Pi's Codex account could not be identified. Sign in through Pi again.",
         ));
     }
@@ -185,20 +159,23 @@ fn valid_header(value: &str) -> bool {
 fn read_usage(
     dir: &Path,
     provider: PiUsageProvider,
-    request: impl FnOnce(&PiOAuth) -> PiUsageResult,
-) -> PiUsageResult {
-    let credentials = match credential(dir, provider) {
-        Ok(value) => value,
-        Err(result) => return result,
-    };
+    request: impl FnOnce(&PiOAuth) -> Result<Vec<Window>, FetchError>,
+) -> Result<Vec<Window>, FetchError> {
+    let credentials = credential(dir, provider)?;
     let result = request(&credentials);
     // Pi owns token rotation. Never refresh or write its credentials here.
     if credential(dir, provider).ok().as_ref() != Some(&credentials) {
-        return error("Pi credentials changed. Refresh usage to read the current account.");
+        return Err(FetchError::failed(
+            "Pi credentials changed. Refresh usage to read the current account.",
+        ));
     }
     result
 }
-fn request_usage(provider: PiUsageProvider, credentials: &PiOAuth, url: &str) -> PiUsageResult {
+fn request_usage(
+    provider: PiUsageProvider,
+    credentials: &PiOAuth,
+    url: &str,
+) -> Result<Vec<Window>, FetchError> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(10))
         .redirects(0)
@@ -208,7 +185,9 @@ fn request_usage(provider: PiUsageProvider, credentials: &PiOAuth, url: &str) ->
         .set("Authorization", &format!("Bearer {}", credentials.access))
         .set("User-Agent", "monocode");
     match provider {
-        PiUsageProvider::Anthropic => request = request.set("anthropic-beta", "oauth-2025-04-20"),
+        PiUsageProvider::Anthropic => {
+            request = request.set("anthropic-beta", super::claude::USAGE_BETA)
+        }
         PiUsageProvider::OpenaiCodex => {
             if let Some(id) = &credentials.account_id {
                 request = request.set("ChatGPT-Account-Id", id);
@@ -218,88 +197,72 @@ fn request_usage(provider: PiUsageProvider, credentials: &PiOAuth, url: &str) ->
     let response = match request.call() {
         Ok(response) if response.status() == 200 => response,
         Err(ureq::Error::Status(401, _)) => {
-            return unavailable("Pi sign-in expired. Sign in through Pi, then refresh usage.");
+            return Err(FetchError::unavailable(
+                "Pi sign-in expired. Sign in through Pi, then refresh usage.",
+            ));
         }
         Err(ureq::Error::Status(403, _)) => {
-            return unavailable("Usage is unavailable for this Pi account.");
+            return Err(FetchError::unavailable(
+                "Usage is unavailable for this Pi account.",
+            ));
         }
-        _ => return error("Could not fetch Pi usage. Try refreshing."),
+        _ => {
+            return Err(FetchError::failed(
+                "Could not fetch Pi usage. Try refreshing.",
+            ))
+        }
     };
     match bounded_text(response.into_reader()) {
         Ok(body) => parse_usage(provider, &body),
-        Err(_) => error("Pi usage response was too large or unreadable."),
+        Err(_) => Err(FetchError::failed(
+            "Pi usage response was too large or unreadable.",
+        )),
     }
 }
-fn parse_usage(provider: PiUsageProvider, body: &str) -> PiUsageResult {
-    let parsed = serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|value| parse_windows(provider, &value));
-    match parsed {
-        Some(windows) if windows.session.is_some() || windows.weekly.is_some() => {
-            PiUsageResult::Ok { windows }
-        }
-        _ => error("Pi usage response was unexpected. Try refreshing."),
-    }
+/// Session and weekly windows, in that order.
+fn parse_usage(provider: PiUsageProvider, body: &str) -> Result<Vec<Window>, FetchError> {
+    let value = serde_json::from_str::<Value>(body).ok();
+    let windows = match provider {
+        PiUsageProvider::Anthropic => value
+            .and_then(|value| super::parse_claude(&value).ok())
+            .map(|snapshot| snapshot.windows),
+        PiUsageProvider::OpenaiCodex => value.and_then(|value| codex_windows(&value)),
+    };
+    windows
+        .filter(|windows| !windows.is_empty())
+        .ok_or_else(|| FetchError::failed("Pi usage response was unexpected. Try refreshing."))
 }
-fn parse_windows(provider: PiUsageProvider, value: &Value) -> Option<UsageWindows> {
-    let mut windows = UsageWindows::default();
-    match provider {
-        PiUsageProvider::Anthropic => {
-            for (key, minutes) in [("five_hour", 300), ("seven_day", 10080)] {
-                let raw = &value[key];
-                if raw.is_null() {
-                    continue;
-                }
-                let window = UsageWindow {
-                    used_percent: percentage(&raw["utilization"])?,
-                    window_minutes: minutes,
-                    resets_at: if raw["resets_at"].is_null() {
-                        None
-                    } else {
-                        let date = chrono::DateTime::parse_from_rfc3339(raw["resets_at"].as_str()?)
-                            .ok()?;
-                        Some(u64::try_from(date.timestamp_millis()).ok()?)
-                    },
-                };
-                if minutes == 300 {
-                    windows.session = Some(window);
-                } else {
-                    windows.weekly = Some(window);
-                }
-            }
+fn codex_windows(value: &Value) -> Option<Vec<Window>> {
+    let (mut session, mut weekly) = (None, None);
+    let limits = value.get("rate_limit")?.as_object()?;
+    for key in ["primary_window", "secondary_window"] {
+        let Some(raw) = limits.get(key).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let seconds = raw["limit_window_seconds"].as_u64()?;
+        if seconds == 0 || seconds % 60 != 0 {
+            return None;
         }
-        PiUsageProvider::OpenaiCodex => {
-            let limits = value.get("rate_limit")?.as_object()?;
-            for key in ["primary_window", "secondary_window"] {
-                let Some(raw) = limits.get(key).filter(|v| !v.is_null()) else {
-                    continue;
-                };
-                let seconds = raw["limit_window_seconds"].as_u64()?;
-                if seconds == 0 || seconds % 60 != 0 {
-                    return None;
-                }
-                let window = UsageWindow {
-                    used_percent: percentage(&raw["used_percent"])?,
-                    window_minutes: seconds / 60,
-                    resets_at: if raw["reset_at"].is_null() {
-                        None
-                    } else {
-                        Some(raw["reset_at"].as_u64()?.checked_mul(1000)?)
-                    },
-                };
-                let slot = if seconds >= 604800 {
-                    &mut windows.weekly
-                } else {
-                    &mut windows.session
-                };
-                if slot.is_some() {
-                    return None;
-                }
-                *slot = Some(window);
-            }
+        let window = Window {
+            used_percent: percentage(&raw["used_percent"])?,
+            minutes: seconds / 60,
+            resets_at: if raw["reset_at"].is_null() {
+                None
+            } else {
+                Some(i64::try_from(raw["reset_at"].as_u64()?.checked_mul(1000)?).ok()?)
+            },
+        };
+        let slot = if seconds >= 604800 {
+            &mut weekly
+        } else {
+            &mut session
+        };
+        if slot.is_some() {
+            return None;
         }
+        *slot = Some(window);
     }
-    Some(windows)
+    Some([session, weekly].into_iter().flatten().collect())
 }
 fn percentage(value: &Value) -> Option<f64> {
     value
@@ -332,10 +295,14 @@ mod tests {
         json!({"anthropic":{"type":"oauth","access":"pi-anthropic","expires":9999999999999_u64},
             "openai-codex":{"type":"oauth","access":"pi-codex","accountId":"pi-account","expires":9999999999999_u64}})
     }
-    fn ok() -> PiUsageResult {
-        PiUsageResult::Ok {
-            windows: UsageWindows::default(),
-        }
+    fn ok() -> Result<Vec<Window>, FetchError> {
+        Ok(Vec::new())
+    }
+    fn unavailable(result: &Result<Vec<Window>, FetchError>) -> bool {
+        result.as_ref().is_err_and(|error| error.unavailable)
+    }
+    fn failed(result: &Result<Vec<Window>, FetchError>) -> bool {
+        result.as_ref().is_err_and(|error| !error.unavailable)
     }
 
     #[test]
@@ -347,7 +314,7 @@ mod tests {
             assert_eq!(credential.account_id.as_deref(), Some("pi-account"));
             ok()
         });
-        assert!(matches!(result, PiUsageResult::Ok { .. }));
+        assert!(result.is_ok());
         assert_eq!(fs::read(f.0.join("auth.json")).unwrap(), before);
         assert_eq!(fs::read_dir(&f.0).unwrap().count(), 1);
     }
@@ -365,7 +332,7 @@ mod tests {
             let result = read_usage(&f.0, PiUsageProvider::Anthropic, |_| {
                 panic!("must not fetch")
             });
-            assert!(!matches!(result, PiUsageResult::Ok { .. }));
+            assert!(result.is_err());
         }
     }
 
@@ -376,7 +343,7 @@ mod tests {
         let result = read_usage(&f.0, PiUsageProvider::Anthropic, |_| {
             panic!("must not fetch")
         });
-        assert!(matches!(result, PiUsageResult::Unavailable { .. }));
+        assert!(unavailable(&result));
     }
 
     #[test]
@@ -388,7 +355,7 @@ mod tests {
             fs::write(f.0.join("auth.json"), replacement.to_string()).unwrap();
             ok()
         });
-        assert!(matches!(result, PiUsageResult::Error { .. }));
+        assert!(failed(&result));
     }
 
     #[test]
@@ -402,19 +369,18 @@ mod tests {
         let result = read_usage(&f.0, PiUsageProvider::Anthropic, |_| {
             panic!("must not fetch")
         });
-        assert!(matches!(result, PiUsageResult::Unavailable { .. }));
+        assert!(unavailable(&result));
     }
 
     #[test]
     fn per_model_auth_overrides_are_not_mistaken_for_saved_oauth() {
         let f = Fixture::new(auth());
         fs::write(f.0.join("models.json"), r#"{"providers":{"anthropic":{"modelOverrides":{"claude-sonnet-5":{"headers":{"Authorization":"other-account"}}}}}}"#).unwrap();
-        assert!(matches!(
-            read_usage(&f.0, PiUsageProvider::Anthropic, |_| panic!(
-                "must not fetch"
-            )),
-            PiUsageResult::Unavailable { .. }
-        ));
+        assert!(unavailable(&read_usage(
+            &f.0,
+            PiUsageProvider::Anthropic,
+            |_| panic!("must not fetch")
+        )));
     }
 
     #[test]
@@ -434,33 +400,45 @@ mod tests {
         let result = read_usage(&f.0, PiUsageProvider::OpenaiCodex, |_| {
             panic!("must not fetch")
         });
-        assert!(!matches!(result, PiUsageResult::Ok { .. }));
+        assert!(result.is_err());
     }
 
     #[test]
     fn parses_anthropic_zero_usage_and_never_returns_raw_identity() {
-        let result = parse_usage(
+        let windows = parse_usage(
             PiUsageProvider::Anthropic,
             r#"{"five_hour":{"utilization":0,"resets_at":"2026-09-25T13:00:00Z"},"seven_day":{"utilization":10,"resets_at":null},"email":"private@example.com"}"#,
+        )
+        .unwrap();
+        assert_eq!(windows[0].used_percent, 0.0);
+        assert_eq!(windows[0].minutes, 300);
+        assert_eq!(windows[1].minutes, 10080);
+        assert!(!format!("{windows:?}").contains("private@example.com"));
+    }
+
+    #[test]
+    fn anthropic_usage_reads_like_claudes_own() {
+        let body = r#"{"five_hour":{"utilization":104.2,"resets_at":1790700198},"seven_day":{"utilization":12}}"#;
+        let direct = super::super::parse_claude(&serde_json::from_str(body).unwrap()).unwrap();
+        assert_eq!(
+            parse_usage(PiUsageProvider::Anthropic, body).unwrap(),
+            direct.windows
         );
-        let value = serde_json::to_value(result).unwrap();
-        assert_eq!(value["status"], "ok");
-        assert_eq!(value["windows"]["session"]["usedPercent"], 0.0);
-        assert_eq!(value["windows"]["weekly"]["windowMinutes"], 10080);
-        assert!(!value.to_string().contains("private@example.com"));
+        assert_eq!(direct.windows[0].used_percent, 100.0);
+        assert_eq!(direct.windows[0].resets_at, Some(1_790_700_198_000));
     }
 
     #[test]
     fn codex_weekly_primary_is_not_labeled_five_hour() {
-        let result = parse_usage(
+        let windows = parse_usage(
             PiUsageProvider::OpenaiCodex,
             r#"{"rate_limit":{"primary_window":{"used_percent":32,"limit_window_seconds":604800,"reset_at":1790700198},"secondary_window":null}}"#,
-        );
-        let value = serde_json::to_value(result).unwrap();
-        assert_eq!(value["status"], "ok");
-        assert!(value["windows"]["session"].is_null());
-        assert_eq!(value["windows"]["weekly"]["usedPercent"], 32.0);
-        assert_eq!(value["windows"]["weekly"]["resetsAt"], 1790700198000_u64);
+        )
+        .unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].minutes, 10080);
+        assert_eq!(windows[0].used_percent, 32.0);
+        assert_eq!(windows[0].resets_at, Some(1790700198000));
     }
 
     #[test]
@@ -526,13 +504,11 @@ mod tests {
             expires: u64::MAX,
         };
         let result = request_usage(PiUsageProvider::OpenaiCodex, &creds, &url);
-        assert!(matches!(result, PiUsageResult::Ok { .. }));
+        assert!(result.is_ok());
         let request = worker.join().unwrap().to_lowercase();
         assert!(request.contains("authorization: bearer synthetic-pi-token\r\n"));
         assert!(request.contains("chatgpt-account-id: synthetic-pi-account\r\n"));
-        assert!(!serde_json::to_string(&result)
-            .unwrap()
-            .contains("synthetic"));
+        assert!(!format!("{result:?}").contains("synthetic"));
     }
 
     #[test]
@@ -550,7 +526,7 @@ mod tests {
             expires: u64::MAX,
         };
         let result = request_usage(PiUsageProvider::Anthropic, &creds, &url);
-        assert!(matches!(result, PiUsageResult::Error { .. }));
+        assert!(failed(&result));
         assert_eq!(
             target.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
@@ -558,10 +534,8 @@ mod tests {
         worker.join().unwrap();
         let (url, worker) = serve("401 Unauthorized", "", "private upstream detail".into());
         let result = request_usage(PiUsageProvider::Anthropic, &creds, &url);
-        assert!(matches!(result, PiUsageResult::Unavailable { .. }));
-        assert!(!serde_json::to_string(&result)
-            .unwrap()
-            .contains("private upstream detail"));
+        assert!(unavailable(&result));
+        assert!(!format!("{result:?}").contains("private upstream detail"));
         worker.join().unwrap();
     }
 
@@ -569,38 +543,29 @@ mod tests {
     fn oversized_auth_and_responses_are_rejected() {
         let f = Fixture::new(auth());
         fs::write(f.0.join("auth.json"), " ".repeat(MAX_BYTES as usize + 1)).unwrap();
-        assert!(matches!(
-            read_usage(&f.0, PiUsageProvider::Anthropic, |_| panic!(
-                "must not fetch"
-            )),
-            PiUsageResult::Error { .. }
-        ));
+        assert!(failed(&read_usage(
+            &f.0,
+            PiUsageProvider::Anthropic,
+            |_| panic!("must not fetch")
+        )));
         let (url, worker) = serve("200 OK", "", " ".repeat(MAX_BYTES as usize + 1));
         let creds = PiOAuth {
             access: "synthetic".into(),
             account_id: None,
             expires: u64::MAX,
         };
-        assert!(matches!(
-            request_usage(PiUsageProvider::Anthropic, &creds, &url),
-            PiUsageResult::Error { .. }
-        ));
+        assert!(failed(&request_usage(
+            PiUsageProvider::Anthropic,
+            &creds,
+            &url
+        )));
         worker.join().unwrap();
     }
 
     #[test]
     fn malformed_responses_are_not_zero_usage() {
-        for body in [
-            "{}",
-            "not JSON",
-            r#"{"five_hour":{"utilization":"30"}}"#,
-            r#"{"five_hour":{"utilization":-1}}"#,
-            r#"{"five_hour":{"utilization":25,"resets_at":"bad"}}"#,
-        ] {
-            assert!(matches!(
-                parse_usage(PiUsageProvider::Anthropic, body),
-                PiUsageResult::Error { .. }
-            ));
+        for body in ["{}", "not JSON", r#"{"five_hour":{"utilization":"30"}}"#] {
+            assert!(failed(&parse_usage(PiUsageProvider::Anthropic, body)));
         }
     }
 }

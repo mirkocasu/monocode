@@ -6,16 +6,17 @@ mod codex;
 use codex::*;
 pub(super) fn transfer(from: &Profile, to: &Profile, kind: Kind, id: &str) -> Result<(), String> {
     validate_thread_id(id)?;
+    let copy = match kind {
+        Kind::Claude => transfer_claude,
+        Kind::Codex => transfer_codex,
+        _ => return Err("Native transcript transfer is not supported for this provider".into()),
+    };
     let from = from.home(kind)?;
     let to = to.home(kind)?;
     if same_path(&from, &to) {
         return Ok(());
     }
-    match kind {
-        Kind::Claude => transfer_claude(&from, &to, id),
-        Kind::Codex => transfer_codex(&from, &to, id),
-        _ => Err("Provider accounts are not supported for this provider".into()),
-    }
+    copy(&from, &to, id)
 }
 fn same_path(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
@@ -78,27 +79,19 @@ fn copy_tree(source: &Path, dest: &Path) -> Result<(), String> {
 /// history live in their own rollouts, so those are carried along, and the
 /// root is copied last for the same reason as Claude's transcript.
 fn transfer_codex(from: &Path, to: &Path, id: &str) -> Result<(), String> {
-    let roots = [from.join("sessions"), from.join("archived_sessions")]
-        .into_iter()
-        .filter(|root| root.is_dir())
-        .collect::<Vec<_>>();
-    let find = |thread: &str| -> Result<Option<PathBuf>, String> {
-        for root in &roots {
-            if let Some(path) = find_thread(root, thread)? {
-                return Ok(Some(path));
-            }
-        }
-        Ok(None)
-    };
-    let root = find(id)?.ok_or("Could not find the Codex conversation to carry over")?;
+    let rollouts = Rollouts::scan(&[from.join("sessions"), from.join("archived_sessions")])?;
+    let root = rollouts
+        .find(id)
+        .ok_or("Could not find the Codex conversation to carry over")?;
     let sqlite_home = std::env::var_os("CODEX_SQLITE_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| from.to_path_buf());
+    let agents = spawned_agents(&sqlite_home, id)?;
 
-    let mut files = vec![root];
+    let mut files = vec![root.to_path_buf()];
     let mut index = 0;
-    let mut pending: Vec<String> = descendant_threads(&sqlite_home, id)?;
+    let mut pending = agents.descendants;
     loop {
         while index < files.len() {
             // Compressed rollouts can retain a plain JSONL append tail.
@@ -124,11 +117,16 @@ fn transfer_codex(from: &Path, to: &Path, id: &str) -> Result<(), String> {
             continue;
         }
         // A spawned agent that never wrote a rollout has nothing to resume.
-        if let Some(path) = find(&thread)? {
-            files.push(path);
+        if let Some(path) = rollouts.find(&thread) {
+            files.push(path.to_path_buf());
         }
     }
 
+    let edges_db = if agents.closed.is_empty() {
+        None
+    } else {
+        edges_destination(to)?
+    };
     for path in files.iter().rev() {
         let dest = rollout_dest(to, path)?;
         crate::util::fsx::copy_atomic(path, &dest)
@@ -136,48 +134,49 @@ fn transfer_codex(from: &Path, to: &Path, id: &str) -> Result<(), String> {
     }
     // Closed agents are recorded only in SQLite. Without them, resuming would
     // treat finished subagents as still open.
-    let edges = closed_agent_edges(&sqlite_home, id)?;
-    if !edges.is_empty() {
-        if let Some(db) = state_db(to)? {
-            apply_agent_edges(&db, edges)?;
-        }
+    if let Some(db) = edges_db {
+        apply_agent_edges(&db, agents.closed)?;
     }
     Ok(())
 }
 
-fn descendant_threads(sqlite_home: &Path, id: &str) -> Result<Vec<String>, String> {
-    let Some(path) = state_db(sqlite_home)? else {
-        return Ok(Vec::new());
-    };
-    let db =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| e.to_string())?;
-    db.busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(|e| e.to_string())?;
-    let exists: bool = db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_spawn_edges')",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    if !exists {
-        return Ok(Vec::new());
+/// Every file under the rollout folders, listed once for all the lookups a
+/// transfer makes.
+struct Rollouts(Vec<(String, PathBuf)>);
+
+impl Rollouts {
+    fn scan(roots: &[PathBuf]) -> Result<Self, String> {
+        let mut files = Vec::new();
+        for root in roots.iter().filter(|root| root.is_dir()) {
+            list_files(root, &mut files)?;
+        }
+        Ok(Self(files))
     }
-    let mut statement = db
-        .prepare("WITH RECURSIVE subtree(child) AS (SELECT child_thread_id FROM thread_spawn_edges WHERE parent_thread_id = ?1 UNION SELECT edge.child_thread_id FROM thread_spawn_edges edge JOIN subtree ON edge.parent_thread_id = subtree.child) SELECT child FROM subtree")
-        .map_err(|e| e.to_string())?;
-    let rows = statement
-        .query_map([id], |row| row.get::<_, String>(0))
-        .map_err(|e| e.to_string())?;
-    let mut threads = Vec::new();
-    for row in rows {
-        let thread = row.map_err(|e| e.to_string())?;
-        if validate_thread_id(&thread).is_ok() {
-            threads.push(thread);
+
+    /// The first rollout of `thread`, in the order Codex's folders list them.
+    fn find(&self, thread: &str) -> Option<&Path> {
+        let (plain, compressed) = (format!("-{thread}.jsonl"), format!("-{thread}.jsonl.zst"));
+        self.0
+            .iter()
+            .find(|(name, _)| name.ends_with(&plain) || name.ends_with(&compressed))
+            .map(|(_, path)| path.as_path())
+    }
+}
+
+fn list_files(dir: &Path, files: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if kind.is_file() {
+            files.push((
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.path(),
+            ));
+        } else if kind.is_dir() {
+            list_files(&entry.path(), files)?;
         }
     }
-    Ok(threads)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -291,5 +290,98 @@ mod tests {
         assert!(!day
             .join("rollout-2026-10-08T10-00-00-unrelated-1.jsonl")
             .exists());
+    }
+
+    fn rollout(home: &Path, id: &str) {
+        let dir = home.join("sessions/2026/10/08");
+        std::fs::create_dir_all(&dir).unwrap();
+        let meta = serde_json::json!({"type":"session_meta","payload":{"id":id}});
+        std::fs::write(
+            dir.join(format!("rollout-2026-10-08T10-00-00-{id}.jsonl")),
+            format!("{meta}\n"),
+        )
+        .unwrap();
+    }
+
+    fn edges_db(home: &Path) -> rusqlite::Connection {
+        std::fs::create_dir_all(home).unwrap();
+        let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE thread_spawn_edges(parent_thread_id TEXT NOT NULL, child_thread_id TEXT PRIMARY KEY, status TEXT NOT NULL)")
+            .unwrap();
+        db
+    }
+
+    #[test]
+    fn carries_spawned_agents_and_their_closed_state() {
+        let fixture = Fixture::new();
+        for id in ["root-1", "child-1", "grandchild-1", "open-1"] {
+            rollout(&fixture.from(), id);
+        }
+        edges_db(&fixture.from())
+            .execute_batch("INSERT INTO thread_spawn_edges VALUES ('root-1','child-1','closed'),('child-1','grandchild-1','closed'),('root-1','open-1','open')")
+            .unwrap();
+        let destination = edges_db(&fixture.to());
+
+        transfer_codex(&fixture.from(), &fixture.to(), "root-1").unwrap();
+
+        let day = fixture.to().join("sessions/2026/10/08");
+        for id in ["root-1", "child-1", "grandchild-1", "open-1"] {
+            assert!(day
+                .join(format!("rollout-2026-10-08T10-00-00-{id}.jsonl"))
+                .is_file());
+        }
+        let mut closed: Vec<String> = destination
+            .prepare("SELECT child_thread_id FROM thread_spawn_edges WHERE status = 'closed'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        closed.sort();
+        assert_eq!(closed, ["child-1", "grandchild-1"]);
+    }
+
+    #[test]
+    fn a_destination_that_cannot_record_closed_agents_is_left_untouched() {
+        let fixture = Fixture::new();
+        for id in ["root-1", "child-1"] {
+            rollout(&fixture.from(), id);
+        }
+        edges_db(&fixture.from())
+            .execute_batch("INSERT INTO thread_spawn_edges VALUES ('root-1','child-1','closed')")
+            .unwrap();
+        std::fs::create_dir_all(fixture.to()).unwrap();
+        rusqlite::Connection::open(fixture.to().join("state_5.sqlite"))
+            .unwrap()
+            .execute_batch("CREATE TABLE threads(id TEXT)")
+            .unwrap();
+
+        assert!(transfer_codex(&fixture.from(), &fixture.to(), "root-1").is_err());
+        assert!(!fixture.to().join("sessions").exists());
+    }
+
+    #[test]
+    fn only_claude_and_codex_transcripts_carry_over() {
+        let other = Profile::default();
+        assert_eq!(
+            other.transfer(&other, Kind::Cursor, "abc"),
+            Err("Native transcript transfer is not supported for this provider".into())
+        );
+        assert_eq!(
+            other.home(Kind::Cursor),
+            Err("Cursor has no account home folder".into())
+        );
+    }
+
+    #[test]
+    fn rollouts_are_listed_once_for_every_lookup() {
+        let fixture = Fixture::new();
+        rollout(&fixture.from(), "a-1");
+        rollout(&fixture.from(), "b-1");
+        let rollouts = Rollouts::scan(&[fixture.from().join("sessions")]).unwrap();
+        std::fs::remove_dir_all(fixture.from().join("sessions")).unwrap();
+        assert!(rollouts.find("a-1").is_some());
+        assert!(rollouts.find("b-1").is_some());
+        assert!(rollouts.find("c-1").is_none());
     }
 }

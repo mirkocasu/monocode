@@ -14,7 +14,10 @@ impl DesktopPreferences {
             crate::util::env::home()
                 .map(|home| {
                     Self::load_webkit(
-                        &home.join("Library/WebKit/com.monocode.desktop/WebsiteData/Default"),
+                        &home
+                            .join("Library/WebKit")
+                            .join(super::DESKTOP_BUNDLE_ID)
+                            .join("WebsiteData/Default"),
                     )
                 })
                 .unwrap_or_default()
@@ -121,10 +124,8 @@ impl DesktopPreferences {
                 values.insert(key, value);
             }
         }
-        Ok(Self {
-            available: !values.is_empty(),
-            values,
-        })
+        let available = !values.is_empty();
+        Ok(Self::new(values, available))
     }
 
     #[cfg(any(windows, test))]
@@ -132,7 +133,7 @@ impl DesktopPreferences {
         let Some(base) = std::env::var_os("LOCALAPPDATA") else {
             return Self::default();
         };
-        let root = PathBuf::from(base).join("com.monocode.desktop");
+        let root = PathBuf::from(base).join(super::DESKTOP_BUNDLE_ID);
         Self::load_webview2_from(&root)
     }
 
@@ -209,10 +210,8 @@ impl DesktopPreferences {
                 }
             }
         }
-        Ok(Self {
-            available: !values.is_empty(),
-            values,
-        })
+        let available = !values.is_empty();
+        Ok(Self::new(values, available))
     }
 }
 
@@ -426,7 +425,7 @@ mod tests {
         let loaded = DesktopPreferences::load_webkitgtk(root.path());
         assert_eq!(
             loaded.json("monocode.recentProjects"),
-            Some(serde_json::json!(projects))
+            Some(&serde_json::json!(projects))
         );
         loaded.apply_workspace(&mut workspace);
         assert_eq!(workspace["projects"].as_array().unwrap().len(), 8);

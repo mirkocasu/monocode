@@ -400,7 +400,7 @@ pub fn app_cli_action(command: &str) -> Option<&str> {
 
 /// A caption for an app action: what it is doing while running, what it did
 /// once done, and what to.
-pub fn app_activity(action: &str, running: bool) -> (&'static str, &'static str) {
+fn app_activity(action: &str, running: bool) -> (&'static str, &'static str) {
     let (doing, done, target) = match action {
         "memory.add" | "memory.replace" | "memory.remove" => ("Remembering", "Remembered", "that"),
         "memory.read" | "memory.search" => ("Checking", "Checked", "memory"),

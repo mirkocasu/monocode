@@ -179,7 +179,7 @@ pub(crate) struct SettingsView {
     management_generation: u64,
     binary_anchors: RefCell<HashMap<monocode_core::provider::Kind, AnchorSlot>>,
     mcp_show_all: bool,
-    mcp_remove_scopes: HashMap<String, String>,
+    mcp_remove_scopes: HashMap<String, monocode_core::mcp::Scope>,
     mcp_busy: bool,
     mcp_health: Option<Task<()>>,
     mcp_health_cache: Option<pages::McpHealth>,
@@ -423,10 +423,11 @@ impl SettingsView {
             return;
         }
         let cwd = self.selected_project.clone();
+        let accounts = crate::accounts::mcp_accounts(cx, &cwd);
         self.discovering = Some(part);
         let work = cx
             .background_executor()
-            .spawn(async move { data::discover(&cwd, part) });
+            .spawn(async move { data::discover(&cwd, part, &accounts) });
         self.discovery_task = Some(cx.spawn(async move |this, cx| {
             let found = work.await;
             let _ = this.update(cx, |this, cx| {
