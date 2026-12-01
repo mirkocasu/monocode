@@ -486,6 +486,7 @@ fn reply(question: &Question, answers: Vec<Vec<String>>) -> Value {
     reason = "Mirrors the turn worker inputs: the turn, its channels and its stores"
 )]
 pub(crate) fn run(
+    client: Option<Arc<monocode_core::remote::Connections>>,
     summary: Session,
     prompt: String,
     settings: Settings,
@@ -495,7 +496,7 @@ pub(crate) fn run(
     cancel: Arc<AtomicBool>,
     tx: async_channel::Sender<Update>,
 ) {
-    match monocode_core::remote::default_connections() {
+    match client.map_or_else(monocode_core::remote::default_connections, Ok) {
         Ok(client) => run_with_client(
             client, summary, prompt, settings, turn, controls, store, cancel, tx,
         ),

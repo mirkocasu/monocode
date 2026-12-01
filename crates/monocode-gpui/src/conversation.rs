@@ -1377,10 +1377,7 @@ impl Conversation {
             .as_ref()
             .and_then(|turn| turn.model_id.clone())
             .or_else(|| settings.model.clone());
-        let remote_client = self
-            .is_remote()
-            .then(|| self.remote_state.client.clone())
-            .flatten();
+        let remote = self.is_remote().then(|| self.remote_state.client.clone());
         spawn_worker(cx, move || {
             if let Some(brief) = handoff_brief
                 && let Some(handoff) = &mut settings.handoff
@@ -1388,8 +1385,8 @@ impl Conversation {
             {
                 handoff.brief = brief.text().to_owned();
             }
-            if let Some(client) = remote_client {
-                crate::runtime::remote::run_with_client(
+            if let Some(client) = remote {
+                crate::runtime::remote::run(
                     client, summary, prompt, settings, request, control_rx, store, cancel, tx,
                 );
             } else {
