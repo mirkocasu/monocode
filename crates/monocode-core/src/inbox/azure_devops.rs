@@ -1075,10 +1075,8 @@ fn azure_file_content(
         encode_segment(sha.trim()),
         API_VERSION
     );
-    let (bytes, _) = match azure_get_bytes(config, &url_path) {
-        Ok(content) => content,
-        Err(error) if error == "Azure DevOps did not find that item" => return Ok(None),
-        Err(error) => return Err(error),
+    let Some((bytes, _)) = azure_get_bytes(config, &url_path)? else {
+        return Ok(None);
     };
     if bytes.len() > MAX_DIFF_FILE_BYTES {
         // Oversized bodies stay listed without hunks; the caller marks the
@@ -1589,16 +1587,24 @@ fn read_azure_response(
 }
 
 /// Raw-bytes variant for file content, which is not necessarily UTF-8 JSON.
-fn azure_get_bytes(config: &AzureDevOpsConfig, path: &str) -> Result<(Vec<u8>, bool), String> {
+/// None when there is no such item.
+fn azure_get_bytes(
+    config: &AzureDevOpsConfig,
+    path: &str,
+) -> Result<Option<(Vec<u8>, bool)>, String> {
     let url = format!("{}{}", config.url.trim_end_matches('/'), path);
     let agent = azure_agent();
+    let result = agent
+        .get(&url)
+        .set("Authorization", &basic_auth(&config.token))
+        .set("Accept", "application/json")
+        .set("User-Agent", USER_AGENT)
+        .call();
+    if matches!(result, Err(ureq::Error::Status(404, _))) {
+        return Ok(None);
+    }
     let (bytes, status, truncated) = read_azure_bytes(
-        agent
-            .get(&url)
-            .set("Authorization", &basic_auth(&config.token))
-            .set("Accept", "application/json")
-            .set("User-Agent", USER_AGENT)
-            .call(),
+        result,
         // One byte past the cap is enough to flag the content as too large
         // without buffering an unbounded blob.
         Some(MAX_DIFF_FILE_BYTES),
@@ -1607,7 +1613,7 @@ fn azure_get_bytes(config: &AzureDevOpsConfig, path: &str) -> Result<(Vec<u8>, b
         let body = String::from_utf8_lossy(&bytes);
         return Err(azure_http_error(status, &body));
     }
-    Ok((bytes, truncated))
+    Ok(Some((bytes, truncated)))
 }
 
 fn read_azure_bytes(

@@ -1,6 +1,6 @@
 //! Runs use the same conversation lifecycle as an ordinary native submission.
 use super::*;
-use monocode_core::automations::{self, DueAutomationRun, Service};
+use monocode_core::automations::{self, DueAutomationRun, RunStatus, Service};
 
 pub(super) type ServiceHandle = Arc<Mutex<Service>>;
 
@@ -473,7 +473,7 @@ impl Shell {
                         );
                         this.update_automation_run(
                             due.run.id.clone(),
-                            "running",
+                            RunStatus::Running,
                             Some(persisted),
                             None,
                             cx,
@@ -509,7 +509,7 @@ impl Shell {
                     Err(error) => {
                         this.update_automation_run(
                             due.run.id.clone(),
-                            "failed",
+                            RunStatus::Failed,
                             None,
                             Some(error.clone()),
                             cx,
@@ -546,11 +546,11 @@ impl Shell {
             message = "The selected agent session could not start this run.".into();
         }
         let status = if cancelled {
-            "cancelled"
+            RunStatus::Cancelled
         } else if ok {
-            "succeeded"
+            RunStatus::Succeeded
         } else {
-            "failed"
+            RunStatus::Failed
         };
         let run = self.automation_state.running.remove(&id).unwrap();
         self.update_automation_run(
@@ -565,7 +565,7 @@ impl Shell {
     fn update_automation_run(
         &mut self,
         run_id: String,
-        status: &str,
+        status: RunStatus,
         session: Option<String>,
         error: Option<String>,
         cx: &mut Context<Self>,
@@ -574,7 +574,6 @@ impl Shell {
             return;
         };
         let previous = self.automation_state.writes.take();
-        let status = status.to_string();
         self.automation_state.writes = Some(cx.spawn(async move |this, cx| {
             if let Some(previous) = previous {
                 previous.await;
@@ -582,7 +581,7 @@ impl Shell {
             let work = cx.background_executor().spawn(async move {
                 service_lock(&service)?.update_run(
                     &run_id,
-                    &status,
+                    status,
                     session,
                     error,
                     monocode_core::time::now_ms() as i64,

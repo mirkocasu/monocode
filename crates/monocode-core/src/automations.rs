@@ -60,7 +60,7 @@ pub struct Automation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_run_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_run_status: Option<String>,
+    pub last_run_status: Option<RunStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_run_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -116,7 +116,7 @@ pub struct AutomationRun {
     pub started_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<i64>,
-    pub status: String,
+    pub status: RunStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -129,6 +129,22 @@ pub struct AutomationRun {
     pub event: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RunStatus {
+    Pending,
+    Running,
+    Succeeded,
+    Failed,
+    Skipped,
+    Cancelled,
+}
+impl RunStatus {
+    pub fn is_finished(self) -> bool {
+        !matches!(self, Self::Pending | Self::Running)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -535,7 +551,7 @@ fn new_run(
         created_at: now,
         started_at: None,
         completed_at: None,
-        status: "pending".into(),
+        status: RunStatus::Pending,
         session_id: None,
         error: None,
         event_key: None,
@@ -618,10 +634,7 @@ fn trim_history(conn: &Connection, automation_id: &str) -> Result<(), String> {
             continue;
         }
         let run: AutomationRun = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
-        if matches!(
-            run.status.as_str(),
-            "succeeded" | "failed" | "skipped" | "cancelled"
-        ) {
+        if run.status.is_finished() {
             delete_ids.push(id);
         }
     }
@@ -639,7 +652,7 @@ fn apply_run_summary(automation: &mut Automation, run: &AutomationRun) {
         .is_none_or(|last_run_at| run.created_at >= last_run_at)
     {
         automation.last_run_at = Some(run.created_at);
-        automation.last_run_status = Some(run.status.clone());
+        automation.last_run_status = Some(run.status);
         automation.last_run_error = run.error.clone();
         if run.session_id.is_some() {
             automation.last_session_id = run.session_id.clone();
@@ -713,7 +726,7 @@ impl Service {
             last_run_at: previous.as_ref().and_then(|value| value.last_run_at),
             last_run_status: previous
                 .as_ref()
-                .and_then(|value| value.last_run_status.clone()),
+                .and_then(|value| value.last_run_status),
             last_run_error: previous
                 .as_ref()
                 .and_then(|value| value.last_run_error.clone()),
@@ -773,14 +786,14 @@ impl Service {
         let mut due = Vec::new();
         let mut changed_automation_ids = Vec::new();
         for mut run in runs {
-            if run.status != "pending" && run.status != "running" {
+            if run.status.is_finished() {
                 continue;
             }
             let Some(mut automation) = get(&tx, &run.automation_id)? else {
                 continue;
             };
-            if run.status == "running" {
-                run.status = "cancelled".into();
+            if run.status == RunStatus::Running {
+                run.status = RunStatus::Cancelled;
                 run.completed_at = Some(now);
                 run.error = Some("Interrupted when MonoCode last stopped.".into());
                 apply_run_summary(&mut automation, &run);
@@ -795,7 +808,7 @@ impl Service {
                     .as_deref()
                     .is_none_or(|prompt| prompt.trim().is_empty())
             {
-                run.status = "failed".into();
+                run.status = RunStatus::Failed;
                 run.completed_at = Some(now);
                 run.error = Some("The Inbox event prompt was not available after restart.".into());
                 apply_run_summary(&mut automation, &run);
@@ -823,7 +836,7 @@ impl Service {
             get(&tx, automation_id)?.ok_or_else(|| "Automation not found.".to_string())?;
         let run = new_run(automation_id, "manual", now, now, &automation.prompt);
         automation.last_run_at = Some(now);
-        automation.last_run_status = Some(run.status.clone());
+        automation.last_run_status = Some(run.status);
         automation.last_run_error = None;
         write_run(&tx, &run)?;
         write_automation(&tx, &automation)?;
@@ -876,12 +889,12 @@ impl Service {
         let missed = now.saturating_sub(expected_next_run_at);
         let dispatch = missed <= grace_ms;
         if !dispatch {
-            run.status = "skipped".into();
+            run.status = RunStatus::Skipped;
             run.completed_at = Some(now);
             run.error = Some("Missed the scheduled run beyond its grace period.".into());
         }
         automation.last_run_at = Some(now);
-        automation.last_run_status = Some(run.status.clone());
+        automation.last_run_status = Some(run.status);
         automation.last_run_error = run.error.clone();
         write_run(&tx, &run)?;
         write_automation(&tx, &automation)?;
@@ -944,7 +957,7 @@ impl Service {
             &claim.prompt,
         );
         automation.last_run_at = Some(now);
-        automation.last_run_status = Some(run.status.clone());
+        automation.last_run_status = Some(run.status);
         automation.last_run_error = None;
         write_run(&tx, &run)?;
         write_automation(&tx, &automation)?;
@@ -956,7 +969,7 @@ impl Service {
     pub fn update_run(
         &mut self,
         run_id: &str,
-        status: &str,
+        status: RunStatus,
         session_id: Option<String>,
         error: Option<String>,
         now: i64,
@@ -964,12 +977,6 @@ impl Service {
         validate_id(run_id, "automation run")?;
         if let Some(session_id) = session_id.as_deref() {
             validate_id(session_id, "session")?;
-        }
-        if !matches!(
-            status,
-            "pending" | "running" | "succeeded" | "failed" | "skipped" | "cancelled"
-        ) {
-            return Err("Invalid automation run status.".into());
         }
         let conn = &mut self.conn;
         let tx = conn.transaction().map_err(|error| error.to_string())?;
@@ -984,14 +991,11 @@ impl Service {
             .ok_or_else(|| "Automation run not found.".to_string())?;
         let mut run: AutomationRun =
             serde_json::from_str(&raw).map_err(|error| error.to_string())?;
-        run.status = status.to_owned();
-        if run.status == "running" && run.started_at.is_none() {
+        run.status = status;
+        if run.status == RunStatus::Running && run.started_at.is_none() {
             run.started_at = Some(now);
         }
-        if matches!(
-            run.status.as_str(),
-            "succeeded" | "failed" | "skipped" | "cancelled"
-        ) {
+        if run.status.is_finished() {
             run.completed_at = Some(now);
         }
         if session_id.is_some() {
@@ -1262,7 +1266,7 @@ impl Service {
                     Ok(None) | Err(_) => break,
                 };
                 automation = claim.automation.clone();
-                if claim.run.status == "pending" {
+                if claim.run.status == RunStatus::Pending {
                     due.push(claim);
                 }
             }
@@ -1606,7 +1610,7 @@ mod tests {
         service
             .update_run(
                 &running.id,
-                "running",
+                RunStatus::Running,
                 Some("session-1".into()),
                 None,
                 now + 2,
@@ -1623,7 +1627,7 @@ mod tests {
         );
         let history = service.runs(&automation.id).unwrap();
         let interrupted = history.iter().find(|run| run.id == running.id).unwrap();
-        assert_eq!(interrupted.status, "cancelled");
+        assert_eq!(interrupted.status, RunStatus::Cancelled);
         assert_eq!(interrupted.session_id.as_deref(), Some("session-1"));
         assert!(interrupted
             .error
@@ -1654,7 +1658,7 @@ mod tests {
         let claimed = service.claim_due(now).unwrap();
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].automation.id, healthy.id);
-        assert_eq!(claimed[0].run.status, "pending");
+        assert_eq!(claimed[0].run.status, RunStatus::Pending);
         assert_eq!(
             get(&service.conn, &failing.id)
                 .unwrap()

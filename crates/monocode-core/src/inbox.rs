@@ -70,6 +70,28 @@ pub struct Item {
     pub project_path: String,
     pub attention_reason: String,
 }
+/// Where an item stands, across providers' own state names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemStatus {
+    Open,
+    Draft,
+    Closed,
+    Merged,
+}
+impl ItemStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Open => "Open",
+            Self::Draft => "Draft",
+            Self::Closed => "Closed",
+            Self::Merged => "Merged",
+        }
+    }
+    /// Done with: nothing more will happen to it.
+    pub fn is_done(self) -> bool {
+        matches!(self, Self::Closed | Self::Merged)
+    }
+}
 impl Item {
     pub fn key(&self) -> String {
         let identity = if self.provider == "linear" {
@@ -118,19 +140,19 @@ impl Item {
     pub fn updated_ms(&self) -> i64 {
         timestamp_ms(&self.updated_at)
     }
-    pub fn status(&self) -> &'static str {
+    pub fn status(&self) -> ItemStatus {
         if self.state.eq_ignore_ascii_case("merged") {
-            "Merged"
+            ItemStatus::Merged
         } else if matches!(
             self.state.to_lowercase().as_str(),
             "closed" | "done" | "resolved" | "removed" | "completed"
         ) || matches!(self.state_type.as_str(), "completed" | "canceled" | "done")
         {
-            "Closed"
+            ItemStatus::Closed
         } else if self.draft {
-            "Draft"
+            ItemStatus::Draft
         } else {
-            "Open"
+            ItemStatus::Open
         }
     }
     pub fn work_item(&self) -> WorkItem {
@@ -326,11 +348,10 @@ impl Filters {
         let s = &self.status;
         if (s.open || s.closed || (!tracker && (s.draft || s.merged)))
             && !match item.status() {
-                "Open" => s.open,
-                "Draft" => s.draft && !tracker,
-                "Closed" => s.closed,
-                "Merged" => s.merged && !tracker,
-                _ => true,
+                ItemStatus::Open => s.open,
+                ItemStatus::Draft => s.draft && !tracker,
+                ItemStatus::Closed => s.closed,
+                ItemStatus::Merged => s.merged && !tracker,
             }
         {
             return false;

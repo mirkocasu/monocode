@@ -277,8 +277,7 @@ pub fn changed_inbox(
         .iter()
         .filter(|i| {
             i.updated_ms() > floor
-                && i.status() != "Closed"
-                && i.status() != "Merged"
+                && !i.status().is_done()
                 && in_projects(&i.project_path, projects)
         })
         .collect();
@@ -292,7 +291,7 @@ pub fn changed_inbox(
                 if i.kind.is_empty() { "item" } else { &i.kind },
                 i.reference(),
                 clip(&i.title, 120),
-                i.status()
+                i.status().label()
             );
             if !i.repo.is_empty() {
                 line.push_str(&format!(" · {}", i.repo));
