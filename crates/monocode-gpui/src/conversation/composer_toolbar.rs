@@ -2,13 +2,6 @@
 use super::*;
 use crate::ui::{fast_bolt, icon, provider_icon};
 
-fn access_icon(mode: AccessMode) -> &'static str {
-    ACCESS_MODES
-        .iter()
-        .find(|(id, ..)| *id == mode.id())
-        .map_or("square-lock", |(.., glyph)| glyph)
-}
-
 impl Conversation {
     /// The model pill, its setting pills when they sit beside it, and the
     /// access pill.
@@ -94,7 +87,7 @@ impl Conversation {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_menu(ComposerMenu::Access, window, cx)
                     }))
-                    .child(icon(access_icon(self.settings.access), 14.).text_color(
+                    .child(icon(self.settings.access.icon(), 14.).text_color(
                         if self.settings.access == AccessMode::FullAccess {
                             crate::ui::tinted(crate::ui::WARNING, 0.9)
                         } else {

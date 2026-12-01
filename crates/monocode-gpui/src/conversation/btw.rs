@@ -34,8 +34,8 @@ const BLOCK_CHARS: usize = 8_000;
 const ANSWER_BYTES: usize = 256 * 1024;
 const TRUNCATED_NOTE: &str = "\n\n*Answer truncated at 256 KB.*";
 
-fn supported(kind: Kind) -> bool {
-    !matches!(kind, Kind::Fx | Kind::Hermes | Kind::Antigravity)
+pub(crate) fn supported(kind: Kind) -> bool {
+    kind.facts().side_threads
 }
 fn bounded(text: &str, chars: usize) -> String {
     text.chars().take(chars).collect()
@@ -903,10 +903,11 @@ impl Btw {
         let current = thread.model.as_deref();
         for model in models {
             let selected = current.is_some_and(|id| {
-                super::response_menu::model_ids_match(provider, id, &model.id)
-                    || model.alias_target.as_deref().is_some_and(|alias| {
-                        super::response_menu::model_ids_match(provider, id, alias)
-                    })
+                catalog::same_model(provider.id(), id, &model.id)
+                    || model
+                        .alias_target
+                        .as_deref()
+                        .is_some_and(|alias| catalog::same_model(provider.id(), id, alias))
             });
             let target = |effort: Option<String>| {
                 serde_json::to_string(&monocode_core::response::Target {

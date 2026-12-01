@@ -1,6 +1,7 @@
 use super::*;
 use crate::ui::{icon, icon_button, provider_icon};
 use chrono::{Local, TimeZone};
+use monocode_core::agent::{AccessMode, control};
 use monocode_core::automations::RunStatus;
 
 pub(super) fn toggle(id: impl Into<gpui::ElementId>, on: bool) -> gpui::Stateful<gpui::Div> {
@@ -22,6 +23,12 @@ pub(super) fn toggle(id: impl Into<gpui::ElementId>, on: bool) -> gpui::Stateful
         .when(on, |d| d.bg(accent_color()).justify_end())
         .when(!on, |d| d.bg(content(0.2)))
         .child(div().size(px(12.)).rounded_full().bg(rgb(0xffffff)))
+}
+/// The mode a draft runs in; a stored value the editor cannot offer reads as Auto.
+fn access_mode(id: &str) -> AccessMode {
+    AccessMode::parse(id)
+        .filter(|mode| *mode != AccessMode::ReadOnly)
+        .unwrap_or(AccessMode::Auto)
 }
 fn options(values: &[(&str, &str)]) -> Vec<(String, String)> {
     values
@@ -129,15 +136,7 @@ impl Automations {
                     .as_ref()
                     .map(|e| e.draft.runtime_mode.as_str())
                     .unwrap_or("auto");
-                d.child(icon(
-                    match mode {
-                        "supervised" => "lock",
-                        "auto-accept-edits" => "pencil",
-                        "full-access" => "shield",
-                        _ => "sparkles",
-                    },
-                    14.,
-                ))
+                d.child(icon(access_mode(mode).icon(), 14.))
             })
             .child(label)
             .child(icon("chevron-down", 12.).text_color(content(0.45)))
@@ -736,12 +735,7 @@ impl Automations {
         );
         let kind = Kind::from_id(&draft.harness);
         let model = monocode_core::store::native_model(&draft.model, &draft.harness);
-        let access = match draft.runtime_mode.as_str() {
-            "supervised" => "Supervised",
-            "auto-accept-edits" => "Auto-accept edits",
-            "full-access" => "Full access",
-            _ => "Auto",
-        };
+        let access = access_mode(&draft.runtime_mode).label();
         let beside = cx
             .try_global::<crate::settings::Preferences>()
             .is_some_and(|p| p.model_controls == "beside");
@@ -749,12 +743,7 @@ impl Automations {
             .then(|| {
                 self.model_controls
                     .iter()
-                    .find(|control| {
-                        matches!(
-                            control.id.as_str(),
-                            "effort" | "reasoning_effort" | "reasoningEffort" | "reasoning"
-                        )
-                    })
+                    .find(|control| control::is_effort(&control.id))
                     .map(|control| control_label(control, draft))
             })
             .flatten();
@@ -804,18 +793,13 @@ impl Automations {
                 .text_size(px(11.)),
             );
         }
-        if draft.harness != "fx" {
+        if kind.facts().access_modes {
             controls = controls.child(
                 self.select_control(
                     "automation-access",
                     access.into(),
                     Choice::Access,
-                    options(&[
-                        ("supervised", "Supervised"),
-                        ("auto-accept-edits", "Auto-accept edits"),
-                        ("auto", "Auto"),
-                        ("full-access", "Full access"),
-                    ]),
+                    options(&AccessMode::CHOOSABLE.map(|mode| (mode.id(), mode.label()))),
                     cx,
                 )
                 .h(px(26.))
@@ -1205,26 +1189,18 @@ fn control_label(
         .find(|(v, _)| v == value)
         .map(|(_, l)| l)
         .unwrap_or(value);
-    match label.as_str() {
-        "low" => "Low".into(),
-        "medium" => "Medium".into(),
-        "high" => "High".into(),
-        "xhigh" => "Extra high".into(),
-        "minimal" => "Minimal".into(),
-        "none" => "None".into(),
-        _ => label.clone(),
-    }
+    control::effort_label(label)
 }
 fn control_value<'a>(
     control: &'a monocode_core::catalog::ModelControl,
     draft: &'a AutomationUpsert,
 ) -> &'a String {
-    let aliases: &[&str] = match control.id.as_str() {
-        "reasoningEffort" | "reasoning_effort" | "effort" | "reasoning" => {
-            &["reasoningEffort", "reasoning_effort", "effort", "reasoning"]
-        }
-        "serviceTier" | "service_tier" => &["serviceTier", "service_tier"],
-        _ => &[],
+    let aliases: &[&str] = if control::is_effort(&control.id) {
+        &control::EFFORT_KEYS
+    } else if control::is_service_tier(&control.id) {
+        &control::SERVICE_TIER_KEYS
+    } else {
+        &[]
     };
     aliases
         .iter()
@@ -1233,13 +1209,19 @@ fn control_value<'a>(
         .unwrap_or(&control.current)
 }
 fn set_control_value(draft: &mut AutomationUpsert, key: String, value: String) {
-    let (canonical, aliases): (&str, &[&str]) = match key.as_str() {
-        "reasoningEffort" | "reasoning_effort" | "effort" | "reasoning" => (
-            "reasoningEffort",
-            &["reasoningEffort", "reasoning_effort", "effort", "reasoning"],
-        ),
-        "serviceTier" | "service_tier" => ("serviceTier", &["serviceTier", "service_tier"]),
-        _ => (key.as_str(), &[]),
+    let (canonical, aliases): (&str, &[&str]) = if control::is_effort(&key) {
+        (
+            if key == "variant" {
+                "variant"
+            } else {
+                "reasoningEffort"
+            },
+            &control::EFFORT_KEYS,
+        )
+    } else if control::is_service_tier(&key) {
+        (control::SERVICE_TIER, &control::SERVICE_TIER_KEYS)
+    } else {
+        (key.as_str(), &[])
     };
     for alias in aliases {
         draft.model_settings.remove(*alias);
@@ -1316,5 +1298,81 @@ fn duration(run: &AutomationRun) -> String {
         format!("{}h", minutes / 60)
     } else {
         format!("{}h {}m", minutes / 60, minutes % 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use monocode_core::{agent::Effort, catalog::ModelControl};
+
+    fn draft() -> AutomationUpsert {
+        AutomationUpsert::new("/work/app".into(), "codex".into(), String::new())
+    }
+    fn control(id: &str, choices: &[&str]) -> ModelControl {
+        ModelControl {
+            id: id.into(),
+            name: id.into(),
+            current: choices[0].into(),
+            choices: choices.iter().map(|c| ((*c).into(), (*c).into())).collect(),
+        }
+    }
+
+    #[test]
+    fn an_effort_reads_the_same_here_as_in_the_composer() {
+        for effort in Effort::ALL {
+            let mut draft = draft();
+            set_control_value(&mut draft, "reasoningEffort".into(), effort.id().into());
+            let shown = control_label(&control("reasoningEffort", &[effort.id()]), &draft);
+            assert_eq!(shown, crate::pickers::effort_name(effort.id()));
+        }
+        let mut draft = draft();
+        set_control_value(&mut draft, "effort".into(), "xhigh".into());
+        assert_eq!(
+            control_label(&control("effort", &["xhigh"]), &draft),
+            "Extra High"
+        );
+    }
+
+    #[test]
+    fn a_variant_effort_is_kept_under_its_own_key_and_replaces_stale_ones() {
+        let mut draft = draft();
+        draft
+            .model_settings
+            .insert("reasoning_effort".into(), "low".into());
+        set_control_value(&mut draft, "variant".into(), "max".into());
+        assert_eq!(
+            draft.model_settings,
+            [("variant".to_owned(), "max".to_owned())].into()
+        );
+        let variant = control("variant", &["low", "max"]);
+        assert_eq!(control_value(&variant, &draft), "max");
+        set_control_value(&mut draft, "effort".into(), "high".into());
+        assert_eq!(
+            draft.model_settings,
+            [("reasoningEffort".to_owned(), "high".to_owned())].into()
+        );
+        assert_eq!(control_value(&variant, &draft), "high");
+    }
+
+    #[test]
+    fn service_tier_spellings_collapse_to_one_key() {
+        let mut draft = draft();
+        draft
+            .model_settings
+            .insert("service_tier".into(), "default".into());
+        set_control_value(&mut draft, "serviceTier".into(), "priority".into());
+        assert_eq!(
+            draft.model_settings,
+            [("serviceTier".to_owned(), "priority".to_owned())].into()
+        );
+    }
+
+    #[test]
+    fn an_access_mode_the_editor_cannot_offer_reads_as_auto() {
+        assert_eq!(access_mode("full-access"), AccessMode::FullAccess);
+        for stored in ["read-only", "", "from-a-newer-build"] {
+            assert_eq!(access_mode(stored), AccessMode::Auto, "{stored:?}");
+        }
     }
 }

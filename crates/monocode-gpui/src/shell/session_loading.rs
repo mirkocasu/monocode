@@ -110,6 +110,15 @@ pub(super) fn new_session_settings(
     settings
 }
 
+/// Starts the session at `effort`, replacing the defaults' effort under
+/// whichever key they kept it.
+pub(super) fn start_effort(settings: &mut monocode_core::agent::Settings, effort: Option<String>) {
+    if let Some(effort) = effort {
+        monocode_core::agent::control::take_effort(&mut settings.model_settings);
+        settings.effort = Some(effort);
+    }
+}
+
 /// The user's defaults for a new session: provider, model, access, effort and
 /// account. Read on the UI thread, applied with the store in the background,
 /// so every way of starting a session (new tab, split) begins the same way.
@@ -155,15 +164,7 @@ impl NewSessionDefaults {
             model,
         );
         settings.access = access;
-        if let Some(effort) = effort {
-            settings.model_settings.retain(|key, _| {
-                !matches!(
-                    key.as_str(),
-                    "effort" | "reasoning" | "reasoningEffort" | "reasoning_effort"
-                )
-            });
-            settings.effort = Some(effort);
-        }
+        start_effort(&mut settings, effort);
         settings.account = account;
         settings.worktree_cwd = worktree_cwd;
         if settings.model.is_some()
@@ -302,6 +303,27 @@ mod tests {
         assert_eq!(changed.model.as_deref(), Some("model-b"));
         assert!(changed.effort.is_none());
         assert!(changed.model_settings.is_empty());
+    }
+
+    #[test]
+    fn a_chosen_effort_replaces_the_defaults_under_every_key() {
+        let defaults = Settings {
+            effort: Some("low".into()),
+            model_settings: [
+                ("variant".to_owned(), "low".to_owned()),
+                ("context".to_owned(), "1m".to_owned()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let mut started = defaults.clone();
+        start_effort(&mut started, Some("high".into()));
+        assert_eq!(started.effort.as_deref(), Some("high"));
+        assert_eq!(started.model_settings.len(), 1);
+        assert_eq!(started.model_settings["context"], "1m");
+        let mut untouched = defaults;
+        start_effort(&mut untouched, None);
+        assert_eq!(untouched.model_settings["variant"], "low");
     }
 
     #[gpui::test]

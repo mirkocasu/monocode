@@ -734,14 +734,7 @@ impl Completion {
                 if matches!(id, "stage" | "commit") && self.has_user_command(id) {
                     continue;
                 }
-                if id == "btw"
-                    && matches!(
-                        self.provider,
-                        monocode_core::provider::Kind::Fx
-                            | monocode_core::provider::Kind::Hermes
-                            | monocode_core::provider::Kind::Antigravity
-                    )
-                {
+                if id == "btw" && !crate::conversation::btw_supported(self.provider) {
                     continue;
                 }
                 if let Some(score) = composer::score(&token.query, &format!("{id} {label}")) {

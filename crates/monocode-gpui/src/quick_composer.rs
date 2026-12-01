@@ -53,30 +53,6 @@ const COMMANDS: [(Command, &str); 4] = [
         "Save this message without starting the agent.",
     ),
 ];
-/// RUNTIME_MODES, with their icons and hints.
-const PERMISSIONS: [(AccessMode, &str, &str); 4] = [
-    (
-        AccessMode::Supervised,
-        "lock",
-        "Ask before commands and file changes.",
-    ),
-    (
-        AccessMode::AutoAcceptEdits,
-        "pencil",
-        "Auto-approve edits, ask before other actions.",
-    ),
-    (
-        AccessMode::Auto,
-        "sparkles",
-        "An AI reviewer can approve or deny actions.",
-    ),
-    (
-        AccessMode::FullAccess,
-        "shield",
-        "Allow commands, edits, and supported MCP confirmations in non-plan turns without prompts.",
-    ),
-];
-
 #[derive(Clone)]
 pub(crate) struct Launch {
     pub cwd: String,
@@ -466,7 +442,7 @@ impl QuickComposer {
         .detach();
     }
     fn attachments_supported(&self) -> bool {
-        self.kind != Kind::Fx
+        self.kind.facts().attachments
     }
     fn prompt(&self, cx: &App) -> String {
         self.input.read(cx).text().trim().to_owned()
@@ -615,9 +591,9 @@ impl QuickComposer {
                 self.models = Some(list);
             }
             Picker::Permissions => {
-                self.highlight = PERMISSIONS
+                self.highlight = AccessMode::CHOOSABLE
                     .iter()
-                    .position(|(mode, ..)| *mode == self.access)
+                    .position(|mode| *mode == self.access)
                     .unwrap_or(0);
                 window.focus(&self.permissions_focus, cx);
             }
@@ -729,7 +705,7 @@ impl QuickComposer {
         let count = match self.picker {
             Some(Picker::Commands) => self.command_options(cx).len(),
             Some(Picker::Project) => self.project_options(cx).len(),
-            Some(Picker::Permissions) => PERMISSIONS.len(),
+            Some(Picker::Permissions) => AccessMode::CHOOSABLE.len(),
             _ => return,
         };
         if count > 0 {
@@ -745,7 +721,7 @@ impl QuickComposer {
         self.close_picker(window, cx);
     }
     fn choose_permission(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((mode, ..)) = PERMISSIONS.get(ix) {
+        if let Some(mode) = AccessMode::CHOOSABLE.get(ix) {
             self.access = *mode;
         }
         self.close_picker(window, cx);
@@ -1233,11 +1209,7 @@ impl QuickComposer {
                 .child(icon("chevron-down", 12.).text_color(content(0.4)))
                 .on_click(cx.listener(|this, _, window, cx| this.open(Picker::Model, window, cx))),
             )
-            .when(self.kind != Kind::Fx, |d| {
-                let permission = PERMISSIONS
-                    .iter()
-                    .find(|(mode, ..)| *mode == self.access)
-                    .map_or("lock", |(_, icon, _)| *icon);
+            .when(self.kind.facts().access_modes, |d| {
                 d.child(
                     pill(
                         "quick-permissions",
@@ -1247,7 +1219,7 @@ impl QuickComposer {
                     )
                     .px_2()
                     .py_1()
-                    .child(icon(permission, 14.).text_color(
+                    .child(icon(self.access.icon(), 14.).text_color(
                         if self.access == AccessMode::FullAccess {
                             crate::ui::warning(0.9)
                         } else {
@@ -1434,10 +1406,10 @@ impl QuickComposer {
                 cx.stop_propagation();
             }))
             .children(
-                PERMISSIONS
+                AccessMode::CHOOSABLE
                     .into_iter()
                     .enumerate()
-                    .map(|(ix, (mode, glyph, hint))| {
+                    .map(|(ix, mode)| {
                         let selected = mode == self.access;
                         self.option_row(("quick-permission", ix), ix == self.highlight, cx)
                             .aria_label(mode.label())
@@ -1447,13 +1419,13 @@ impl QuickComposer {
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(
-                                icon(glyph, 16.).text_color(if mode == AccessMode::FullAccess {
+                            .child(icon(mode.icon(), 16.).text_color(
+                                if mode == AccessMode::FullAccess {
                                     crate::ui::warning(0.9)
                                 } else {
                                     content(0.75)
-                                }),
-                            )
+                                },
+                            ))
                             .child(
                                 div()
                                     .flex_1()
@@ -1469,7 +1441,7 @@ impl QuickComposer {
                                             .mt(px(2.))
                                             .text_size(px(11.))
                                             .text_color(content(0.45))
-                                            .child(hint),
+                                            .child(mode.hint()),
                                     ),
                             )
                             .when(selected, |d| {
@@ -1770,11 +1742,7 @@ impl QuickComposer {
                     div()
                         .id("quick-effort")
                         .role(Role::Slider)
-                        .aria_label(if self.kind == Kind::Codex {
-                            "Reasoning"
-                        } else {
-                            "Effort"
-                        })
+                        .aria_label(self.kind.facts().effort_noun)
                         .aria_value(effort_label)
                         .relative()
                         .h(px(24.))

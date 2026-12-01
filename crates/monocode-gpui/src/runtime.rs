@@ -330,10 +330,7 @@ fn run_turn_using(
         // These providers parse slash arguments themselves. App context before
         // the command would turn it into an ordinary message instead.
         let prompt = launch.prepared_prompt.take().unwrap_or(prompt);
-        let raw_native_command = matches!(kind, Kind::Omp | Kind::Devin)
-            && provider::native_prompt(kind, &prompt)
-                .trim_start()
-                .starts_with('/');
+        let raw_native_command = provider::is_raw_command(kind, &prompt);
         let prompt = if raw_native_command {
             prompt
         } else if let Some(mono) = &launch.mono {

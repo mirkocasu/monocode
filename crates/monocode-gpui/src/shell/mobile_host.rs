@@ -1571,9 +1571,10 @@ impl Shell {
             );
             settings.access = access;
             settings.account = account;
-            if let Some(effort) = chosen_settings.remove("effort").or(effort) {
-                settings.effort = Some(effort);
-            }
+            session_loading::start_effort(
+                &mut settings,
+                monocode_core::agent::control::take_effort(&mut chosen_settings).or(effort),
+            );
             if let Some(fast) = chosen_settings.remove("fast") {
                 settings.fast = fast == "true";
             }
