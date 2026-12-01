@@ -705,6 +705,7 @@ pub(crate) struct Shell {
     session_row_bounds: HashMap<i64, AnchorSlot>,
     folder_bounds: HashMap<String, AnchorSlot>,
     sidebar_drop: Option<session_groups::ListDrop>,
+    drop_targets: Option<session_groups::DropTargets>,
     folder_drag: Option<session_groups::FolderDrag>,
     skip_folder_click: bool,
     filter_anchor: AnchorSlot,
@@ -1098,6 +1099,7 @@ impl Shell {
             session_row_bounds: HashMap::new(),
             folder_bounds: HashMap::new(),
             sidebar_drop: None,
+            drop_targets: None,
             folder_drag: None,
             skip_folder_click: false,
             filter_anchor: AnchorSlot::default(),
@@ -3819,8 +3821,11 @@ impl Shell {
                 })
         };
         let drag = self.pane_drag.as_mut().unwrap();
-        if !drag.active && matches!(source, DragSource::Session(_)) {
-            self.skip_session_click = true;
+        if !drag.active {
+            self.drop_targets = None;
+            if matches!(source, DragSource::Session(_)) {
+                self.skip_session_click = true;
+            }
         }
         drag.active = true;
         drag.position = event.position;
@@ -3829,9 +3834,17 @@ impl Shell {
             drag.insert = insert;
             self.tabs_frame.update(cx, |_, cx| cx.notify());
         }
-        let drop = matches!(source, DragSource::Session(_))
-            .then(|| self.sidebar_drop_at(event.position, source.session(), cx))
-            .flatten();
+        let drop = if matches!(source, DragSource::Session(_)) {
+            let targets = match self.drop_targets.take() {
+                Some(targets) => targets,
+                None => self.sidebar_drop_targets(source.session(), cx),
+            };
+            let drop = self.sidebar_drop_at(event.position, &targets);
+            self.drop_targets = Some(targets);
+            drop
+        } else {
+            None
+        };
         if self.sidebar_drop != drop {
             self.sidebar_drop = drop;
             self.notify_sidebar(cx);
@@ -3839,6 +3852,7 @@ impl Shell {
         cx.notify();
     }
     fn cancel_pane_drag(&mut self, cx: &mut Context<Self>) {
+        self.drop_targets = None;
         if self.sidebar_drop.take().is_some() {
             self.notify_sidebar(cx);
         }
@@ -3853,6 +3867,7 @@ impl Shell {
         let Some(drag) = self.pane_drag.take() else {
             return;
         };
+        self.drop_targets = None;
         self.tabs_frame.update(cx, |_, cx| cx.notify());
         cx.notify();
         if !drag.active {

@@ -141,14 +141,16 @@ impl Shell {
 
     pub(super) fn mono_panes_unsettled(&self, cx: &App) -> bool {
         self.workspace.mono_panes.keys().any(|pane| {
-            self.workspace
-                .tab_of(*pane)
-                .is_none_or(|tab| !self.workspace.layout(tab).is_split())
-                || self.mono_pane_id(*pane).is_none_or(|id| {
-                    self.monos
-                        .as_ref()
-                        .is_none_or(|m| m.read(cx).roster.get(id).is_none())
-                })
+            self.workspace.tab_of(*pane).is_none_or(|tab| {
+                self.workspace
+                    .layouts
+                    .get(&tab)
+                    .is_none_or(|layout| !layout.is_split())
+            }) || self.mono_pane_id(*pane).is_none_or(|id| {
+                self.monos
+                    .as_ref()
+                    .is_none_or(|m| m.read(cx).roster.get(id).is_none())
+            })
         })
     }
 

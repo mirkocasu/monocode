@@ -80,10 +80,15 @@ pub(super) fn reminder_caption(ms: u64) -> String {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum ListDrop {
     Folder(String),
     Session(i64),
+}
+#[derive(Default)]
+pub(super) struct DropTargets {
+    folders: Vec<String>,
+    rows: Vec<(i64, Option<String>)>,
 }
 pub(super) struct FolderDrag {
     id: String,
@@ -177,44 +182,49 @@ impl Shell {
         ids.sort_unstable();
         self.confirm_delete_sessions(ids, window, cx);
     }
+    /// What a session drag can land on: the folders and listed rows as they
+    /// are when the drag starts.
+    pub(super) fn sidebar_drop_targets(&self, source: i64, cx: &App) -> DropTargets {
+        if !self.workspace.sidebar_visible || self.reminders.iter().any(|r| r.session_id == source)
+        {
+            return DropTargets::default();
+        }
+        let groups = self.project_groups();
+        let rows = self
+            .sidebar_navigation_ids(cx)
+            .into_iter()
+            .filter(|id| *id != source && !self.reminders.iter().any(|r| r.session_id == *id))
+            .map(|id| (id, groups.folder_of(id).map(|folder| folder.id.clone())))
+            .collect();
+        DropTargets {
+            folders: groups.folders.iter().map(|f| f.id.clone()).collect(),
+            rows,
+        }
+    }
     pub(super) fn sidebar_drop_at(
         &self,
         position: Point<Pixels>,
-        source: i64,
-        cx: &App,
+        targets: &DropTargets,
     ) -> Option<ListDrop> {
-        if !self.workspace.sidebar_visible || self.reminders.iter().any(|r| r.session_id == source)
+        let over = |slot: Option<&AnchorSlot>| {
+            slot.and_then(AnchorSlot::get)
+                .is_some_and(|b| b.contains(&position))
+        };
+        if let Some(folder) = targets
+            .folders
+            .iter()
+            .find(|id| over(self.folder_bounds.get(*id)))
         {
-            return None;
+            return Some(ListDrop::Folder(folder.clone()));
         }
-        let groups = self.project_groups();
-        for folder in &groups.folders {
-            if self
-                .folder_bounds
-                .get(&folder.id)
-                .and_then(AnchorSlot::get)
-                .is_some_and(|b| b.contains(&position))
-            {
-                return Some(ListDrop::Folder(folder.id.clone()));
-            }
-        }
-        for id in self.sidebar_navigation_ids(cx) {
-            if id == source || self.reminders.iter().any(|r| r.session_id == id) {
-                continue;
-            }
-            if self
-                .session_row_bounds
-                .get(&id)
-                .and_then(AnchorSlot::get)
-                .is_some_and(|b| b.contains(&position))
-            {
-                return Some(match groups.folder_of(id) {
-                    Some(folder) => ListDrop::Folder(folder.id.clone()),
-                    None => ListDrop::Session(id),
-                });
-            }
-        }
-        None
+        targets
+            .rows
+            .iter()
+            .find(|(id, _)| over(self.session_row_bounds.get(id)))
+            .map(|(id, folder)| match folder {
+                Some(folder) => ListDrop::Folder(folder.clone()),
+                None => ListDrop::Session(*id),
+            })
     }
     pub(super) fn apply_sidebar_drop(
         &mut self,
@@ -280,11 +290,9 @@ impl Shell {
         }
         self.notify_sidebar(cx);
     }
-    pub(super) fn project_groups(&self) -> Groups {
-        self.groups
-            .get(&self.workspace.project)
-            .cloned()
-            .unwrap_or_default()
+    pub(super) fn project_groups(&self) -> &Groups {
+        static NONE: std::sync::LazyLock<Groups> = std::sync::LazyLock::new(Groups::default);
+        self.groups.get(&self.workspace.project).unwrap_or(&NONE)
     }
     pub(super) fn update_groups(
         &mut self,
@@ -335,7 +343,7 @@ impl Shell {
         build_list(
             ids,
             |id| self.session_metadata(id, cx).summary.pinned,
-            &self.project_groups(),
+            self.project_groups(),
             &reminders,
         )
     }
@@ -2421,6 +2429,59 @@ mod tests {
                         .session_ids
                         .contains(&a)
                 )
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_session_drag_hit_tests_the_rows_it_started_with(cx: &mut TestAppContext) {
+        let (window, a, b) = setup(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        let row = |cx: &mut VisualTestContext, id| {
+            cx.debug_bounds(Box::leak(format!("sidebar-session-{id}").into_boxed_str()))
+                .unwrap()
+        };
+        let (a_row, b_row) = (row(visual, a), row(visual, b));
+        visual.simulate_mouse_down(a_row.center(), MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(b_row.center(), Some(MouseButton::Left), Default::default());
+        window
+            .update(visual, |shell, _, _| {
+                assert_eq!(shell.sidebar_drop, Some(ListDrop::Session(b)));
+                shell.drop_targets = Some(DropTargets::default());
+            })
+            .unwrap();
+        visual.simulate_mouse_move(
+            b_row.center() + gpui::point(px(1.), px(0.)),
+            Some(MouseButton::Left),
+            Default::default(),
+        );
+        window
+            .update(visual, |shell, _, _| {
+                assert_eq!(shell.sidebar_drop, None, "later moves reuse the snapshot");
+            })
+            .unwrap();
+        visual.simulate_mouse_up(b_row.center(), MouseButton::Left, Default::default());
+        window
+            .update(visual, |shell, _, _| {
+                assert!(shell.drop_targets.is_none());
+                assert!(shell.project_groups().folders.is_empty());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn project_groups_are_borrowed_not_copied(cx: &mut TestAppContext) {
+        let (window, a, _) = setup(cx);
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(shell.project_groups().folders.is_empty());
+                shell.update_groups(cx, |g| {
+                    g.create_folder(&[a], "folder".into());
+                });
+                assert!(std::ptr::eq(
+                    shell.project_groups(),
+                    &shell.groups[&shell.workspace.project]
+                ));
             })
             .unwrap();
     }

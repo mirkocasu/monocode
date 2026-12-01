@@ -57,11 +57,28 @@ impl ProjectRailList {
             skip_click: false,
         }
     }
+    /// Drops the slots of projects and groups that left the rail.
+    fn prune_bounds(&mut self) {
+        let mut projects = HashSet::new();
+        let mut groups = HashSet::new();
+        for row in &self.rows {
+            match row {
+                ProjectRailRow::Project { path, .. } => projects.insert(path.as_str()),
+                ProjectRailRow::Group(name) => groups.insert(name.as_str()),
+                _ => continue,
+            };
+        }
+        self.bounds
+            .retain(|path, _| projects.contains(path.as_str()));
+        self.group_bounds
+            .retain(|name, _| groups.contains(name.as_str()));
+    }
     fn update(&mut self, rows: Vec<ProjectRailRow>, compact: bool) {
         if compact != self.compact {
             self.compact = compact;
             self.rows = rows;
             self.state.reset(self.rows.len());
+            self.prune_bounds();
         } else if self.rows != rows {
             let prefix = self
                 .rows
@@ -80,6 +97,7 @@ impl ProjectRailList {
                 rows.len() - prefix - suffix,
             );
             self.rows = rows;
+            self.prune_bounds();
         }
         // The global Mono roster is one naturally sized item, not a project
         // card. Its row count can change without the project list changing.
@@ -1864,6 +1882,30 @@ mod tests {
             })
             .unwrap();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    fn rail_slots_of_removed_projects_are_dropped(cx: &mut TestAppContext) {
+        let (window, _, _) = super::super::tests::window(cx);
+        window
+            .update(cx, |shell, _, _| {
+                shell.workspace.classic_layout = true;
+                shell.prepare_project_rail(false);
+                for path in ["/work/another-project", "/work/monocode"] {
+                    shell
+                        .project_rail_list
+                        .bounds
+                        .insert(path.into(), Default::default());
+                }
+                shell
+                    .workspace
+                    .projects
+                    .retain(|p| p != "/work/another-project");
+                shell.prepare_project_rail(false);
+                let kept: Vec<_> = shell.project_rail_list.bounds.keys().collect();
+                assert_eq!(kept, ["/work/monocode"]);
+            })
+            .unwrap();
     }
 
     #[gpui::test]
