@@ -2675,20 +2675,21 @@ mod tests {
 
     #[test]
     fn remote_projects_keep_hidden_providers_in_the_model_sheet() {
-        let prefs = crate::settings::Preferences {
+        let prefs = crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
             hidden_providers: vec!["claude".into()],
             ..Default::default()
-        };
+        });
         assert_eq!(hidden_providers(&prefs, "/work/project"), ["claude"]);
         assert!(hidden_providers(&prefs, "remote://env/work/project").is_empty());
     }
 
     #[test]
     fn a_project_hidden_provider_is_left_out_of_the_model_sheet_for_local_projects() {
-        let mut prefs = crate::settings::Preferences {
-            hidden_providers: vec!["claude".into()],
-            ..Default::default()
-        };
+        let mut prefs =
+            crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
+                hidden_providers: vec!["claude".into()],
+                ..Default::default()
+            });
         prefs
             .project_providers
             .entry("/work/project".into())
@@ -2704,10 +2705,11 @@ mod tests {
 
     #[test]
     fn an_explicit_phone_provider_without_a_model_uses_its_configured_model() {
-        let mut prefs = crate::settings::Preferences {
-            default_models: [("claude".into(), "claude-opus-5-5".into())].into(),
-            ..Default::default()
-        };
+        let mut prefs =
+            crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
+                default_models: [("claude".into(), "claude-opus-5-5".into())].into(),
+                ..Default::default()
+            });
         assert_eq!(
             explicit_model(&prefs, "/work/project", Kind::Claude).as_deref(),
             Some("claude-opus-5-5")
@@ -2726,13 +2728,14 @@ mod tests {
 
     #[test]
     fn an_explicit_phone_provider_that_is_the_default_ignores_the_recent_model() {
-        let mut prefs = crate::settings::Preferences {
-            recent_models: vec![crate::settings::ModelChoice {
-                provider: "claude".into(),
-                model: Some("claude-haiku-5-5".into()),
-            }],
-            ..Default::default()
-        };
+        let mut prefs =
+            crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
+                recent_models: vec![crate::settings::ModelChoice {
+                    provider: "claude".into(),
+                    model: Some("claude-haiku-5-5".into()),
+                }],
+                ..Default::default()
+            });
         let choice = new_chat_choice::resolve(&prefs, "/work/project");
         assert_eq!(choice.kind, Kind::Claude);
         let recent = choice

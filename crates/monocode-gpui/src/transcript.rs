@@ -7602,10 +7602,10 @@ mod scroll_tests {
             );
 
             view.apply_preferences(
-                &crate::settings::Preferences {
+                &crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
                     anchor_prompts: false,
                     ..Default::default()
-                },
+                }),
                 cx,
             );
             view.list.pause_following_tail();

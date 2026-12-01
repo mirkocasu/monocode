@@ -301,10 +301,12 @@ mod tests {
         let window = cx.update(|cx| {
             input::bind(cx);
             cx.set_reduce_motion(true);
-            cx.set_global(crate::settings::Preferences {
-                follow_up: "queue".into(),
-                ..Default::default()
-            });
+            cx.set_global(crate::settings::Preferences::from(
+                monocode_core::prefs_schema::Preferences {
+                    follow_up: "queue".into(),
+                    ..Default::default()
+                },
+            ));
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
                     let mut view = Conversation::new(summary, Arc::new(Mutex::new(store)), cx);

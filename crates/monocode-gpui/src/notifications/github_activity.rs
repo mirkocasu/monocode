@@ -130,32 +130,11 @@ pub(crate) fn load_seen(store: &Store) -> Result<HashMap<i64, i64>, String> {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default())
 }
-/// The desktop app's own record of what the user has seen: its metadata map
-/// holds `monocode.linkedSessionSeen`, a JSON object from the desktop's
-/// session id to the millisecond timestamp of the activity last seen there,
-/// stored either as an object or as that object's JSON text.
-fn desktop_seen(metadata: Option<&Value>) -> Vec<(String, i64)> {
-    let raw = metadata.and_then(|m| m.get("monocode.linkedSessionSeen"));
-    let decoded = raw
-        .and_then(Value::as_str)
-        .and_then(|s| serde_json::from_str::<Value>(s).ok());
-    decoded
-        .as_ref()
-        .or(raw)
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-        .filter_map(|(id, at)| Some((id.clone(), at.as_i64()?)))
-        .collect()
-}
 /// Merge the desktop's acknowledged UUID snapshots with the native cache.
 /// Resolve source IDs through Store rather than treating UUIDs as native IDs.
-pub(crate) fn load_seen_with_metadata(
-    store: &Store,
-    metadata: Option<&Value>,
-) -> Result<HashMap<i64, i64>, String> {
+pub(crate) fn load_seen_with_desktop(store: &Store) -> Result<HashMap<i64, i64>, String> {
     let mut seen = load_seen(store)?;
-    for (source_id, at) in desktop_seen(metadata) {
+    for (source_id, at) in store.desktop_preferences().linked_session_seen() {
         if let Some(id) = store.resolve_existing_session_id(&source_id) {
             let current = seen.entry(id).or_default();
             *current = (*current).max(at);
@@ -484,23 +463,4 @@ fn fetch(
         cards.insert(card.session, card);
     }
     (cards, details)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn the_desktops_seen_record_reads_as_text_or_as_an_object() {
-        let expected = vec![("abc".to_string(), 1_700_000_000_000)];
-        let as_text = json!({"monocode.linkedSessionSeen": r#"{"abc":1700000000000}"#});
-        let as_object = json!({"monocode.linkedSessionSeen": {"abc": 1_700_000_000_000_i64}});
-        assert_eq!(desktop_seen(Some(&as_text)), expected);
-        assert_eq!(desktop_seen(Some(&as_object)), expected);
-        let unusable = json!({"monocode.linkedSessionSeen": r#"{"abc":"yesterday"}"#});
-        assert!(desktop_seen(Some(&unusable)).is_empty());
-        assert!(desktop_seen(Some(&json!({}))).is_empty());
-        assert!(desktop_seen(None).is_empty());
-    }
 }

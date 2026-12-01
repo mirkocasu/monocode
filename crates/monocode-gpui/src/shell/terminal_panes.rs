@@ -747,17 +747,6 @@ mod tests {
             .unwrap();
     }
 
-    #[test]
-    fn terminal_placement_falls_back_to_the_legacy_panel_flag() {
-        let mut p = crate::settings::Preferences::default();
-        assert_eq!(p.terminal_placement(), "bottom");
-        p.terminal_in_panel = true;
-        assert_eq!(p.terminal_placement(), "panel");
-        p.set_terminal_placement("title");
-        assert_eq!(p.terminal_placement(), "title");
-        assert!(!p.terminal_in_panel);
-    }
-
     #[gpui::test]
     fn a_dock_tab_released_elsewhere_stays_in_the_dock(cx: &mut TestAppContext) {
         let (window, _, b) = window(cx);

@@ -85,140 +85,140 @@ impl DesktopPreferences {
             .is_some_and(|v| v == true);
         Some(groups)
     }
+}
 
-    /// Restore persisted chat split trees, title order/focus and project docks.
-    /// Keep the full source snapshot alongside supported native fields so file,
-    /// terminal-pane and explicit tab-group metadata remains available unchanged.
-    /// Only use this when no native workspace override has been saved.
-    pub fn workspace_snapshot(
-        snapshot: &Value,
-        mut resolve: impl FnMut(&str) -> Option<i64>,
-    ) -> Value {
-        let project = snapshot["projectCwd"]
-            .as_str()
-            .filter(|p| !p.trim().is_empty())
-            .unwrap_or("~");
-        let mut workspace = json!({"project":normalize(project), "projects":[normalize(project)], "desktop_workspace_snapshot":snapshot});
-        let mut tabs = Vec::new();
-        let mut layouts = Map::new();
-        let mut focused = Map::new();
-        let mut tab_keys = HashMap::new();
-        let mut leaves = HashMap::new();
-        let mut seen = HashSet::new();
-        let excluded: HashSet<_> = snapshot["sessions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|s| !s["inboxAsk"].is_null())
-            .filter_map(|s| s["id"].as_str())
-            .collect();
-        let mut cached_ids = HashMap::new();
-        let mut resolve = |original: &str| {
-            if excluded.contains(original) {
-                return None;
-            }
-            *cached_ids
-                .entry(original.to_owned())
-                .or_insert_with(|| resolve(original))
+/// Restore persisted chat split trees, title order/focus and project docks.
+/// Keep the full source snapshot alongside supported native fields so file,
+/// terminal-pane and explicit tab-group metadata remains available unchanged.
+/// Only use this when no native workspace override has been saved.
+pub fn workspace_from_snapshot(
+    snapshot: &Value,
+    mut resolve: impl FnMut(&str) -> Option<i64>,
+) -> Value {
+    let project = snapshot["projectCwd"]
+        .as_str()
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or("~");
+    let mut workspace = json!({"project":normalize(project), "projects":[normalize(project)], "desktop_workspace_snapshot":snapshot});
+    let mut tabs = Vec::new();
+    let mut layouts = Map::new();
+    let mut focused = Map::new();
+    let mut tab_keys = HashMap::new();
+    let mut leaves = HashMap::new();
+    let mut seen = HashSet::new();
+    let excluded: HashSet<_> = snapshot["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| !s["inboxAsk"].is_null())
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    let mut cached_ids = HashMap::new();
+    let mut resolve = |original: &str| {
+        if excluded.contains(original) {
+            return None;
+        }
+        *cached_ids
+            .entry(original.to_owned())
+            .or_insert_with(|| resolve(original))
+    };
+    for tab in snapshot["tabs"].as_array().into_iter().flatten() {
+        let Some(layout) = layout(&tab["layout"], &mut resolve, &mut seen, &mut leaves) else {
+            continue;
         };
-        for tab in snapshot["tabs"].as_array().into_iter().flatten() {
-            let Some(layout) = layout(&tab["layout"], &mut resolve, &mut seen, &mut leaves) else {
-                continue;
-            };
-            let key = first_leaf(&layout);
-            let focus = tab["focusedId"]
-                .as_str()
-                .and_then(|id| leaves.get(id))
-                .copied()
-                .filter(|id| contains(&layout, *id))
-                .unwrap_or(key);
-            if let Some(id) = tab["id"].as_str() {
-                tab_keys.insert(id.to_owned(), (key, focus));
-            }
-            tabs.push(key);
-            if layout["type"] == "split" {
-                layouts.insert(key.to_string(), layout);
-                focused.insert(key.to_string(), json!(focus));
-            }
-        }
-        workspace["tabs"] = json!(tabs);
-        workspace["title_order"] = json!(tabs
-            .iter()
-            .map(|id| json!({"Session":id}))
-            .collect::<Vec<_>>());
-        workspace["layouts"] = json!(layouts);
-        workspace["focused"] = json!(focused);
-        workspace["active"] = json!(snapshot["activeTabId"]
+        let key = first_leaf(&layout);
+        let focus = tab["focusedId"]
             .as_str()
-            .and_then(|id| tab_keys.get(id))
-            .map(|(_, focus)| *focus)
-            .or_else(|| tabs.first().copied()));
-        let mut project_focus = Map::new();
-        for memory in snapshot["projectReturnTargets"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            let Some(path) = memory["projectPath"].as_str() else {
-                continue;
-            };
-            let id = memory["paneId"]
-                .as_str()
-                .or_else(|| memory["tabId"].as_str());
-            if let Some(focus) = id.and_then(|id| {
-                leaves
-                    .get(id)
-                    .copied()
-                    .or_else(|| tab_keys.get(id).map(|(_, focus)| *focus))
-            }) {
-                project_focus.insert(normalize(path), json!(focus));
-            }
+            .and_then(|id| leaves.get(id))
+            .copied()
+            .filter(|id| contains(&layout, *id))
+            .unwrap_or(key);
+        if let Some(id) = tab["id"].as_str() {
+            tab_keys.insert(id.to_owned(), (key, focus));
         }
-        workspace["project_focus"] = json!(project_focus);
-        let mut docks = Map::new();
-        for dock in snapshot["projectTerminals"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            let Some(project) = dock["projectPath"].as_str() else {
-                continue;
-            };
-            let files = dock["pane"]["files"].as_array();
-            let terminals: Vec<_> = files
-                .into_iter()
-                .flatten()
-                .filter(|file| file["terminal"] == true)
-                .filter_map(|file| {
-                    file["cwd"]
-                        .as_str()
-                        .map(|cwd| (file["id"].as_str(), normalize(cwd)))
-                })
-                .collect();
-            if terminals.is_empty() {
-                continue;
-            }
-            let active = terminals
-                .iter()
-                .position(|(id, _)| *id == dock["pane"]["activeFileId"].as_str())
-                .unwrap_or(0);
-            let side = dock["side"]
-                .as_str()
-                .filter(|s| ["top", "bottom", "left", "right"].contains(s))
-                .unwrap_or("bottom");
-            let size = dock["size"]
-                .as_f64()
-                .filter(|size| size.is_finite())
-                .unwrap_or(if ["top", "bottom"].contains(&side) {
-                    220.
-                } else {
-                    360.
-                });
-            docks.insert(normalize(project), json!({"side":side, "size":size, "open":dock["open"] == true, "terminals":terminals.iter().map(|(_, cwd)| cwd).collect::<Vec<_>>(), "active":active}));
+        tabs.push(key);
+        if layout["type"] == "split" {
+            layouts.insert(key.to_string(), layout);
+            focused.insert(key.to_string(), json!(focus));
         }
-        workspace["docks"] = json!(docks);
-        workspace
     }
+    workspace["tabs"] = json!(tabs);
+    workspace["title_order"] = json!(tabs
+        .iter()
+        .map(|id| json!({"Session":id}))
+        .collect::<Vec<_>>());
+    workspace["layouts"] = json!(layouts);
+    workspace["focused"] = json!(focused);
+    workspace["active"] = json!(snapshot["activeTabId"]
+        .as_str()
+        .and_then(|id| tab_keys.get(id))
+        .map(|(_, focus)| *focus)
+        .or_else(|| tabs.first().copied()));
+    let mut project_focus = Map::new();
+    for memory in snapshot["projectReturnTargets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let Some(path) = memory["projectPath"].as_str() else {
+            continue;
+        };
+        let id = memory["paneId"]
+            .as_str()
+            .or_else(|| memory["tabId"].as_str());
+        if let Some(focus) = id.and_then(|id| {
+            leaves
+                .get(id)
+                .copied()
+                .or_else(|| tab_keys.get(id).map(|(_, focus)| *focus))
+        }) {
+            project_focus.insert(normalize(path), json!(focus));
+        }
+    }
+    workspace["project_focus"] = json!(project_focus);
+    let mut docks = Map::new();
+    for dock in snapshot["projectTerminals"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let Some(project) = dock["projectPath"].as_str() else {
+            continue;
+        };
+        let files = dock["pane"]["files"].as_array();
+        let terminals: Vec<_> = files
+            .into_iter()
+            .flatten()
+            .filter(|file| file["terminal"] == true)
+            .filter_map(|file| {
+                file["cwd"]
+                    .as_str()
+                    .map(|cwd| (file["id"].as_str(), normalize(cwd)))
+            })
+            .collect();
+        if terminals.is_empty() {
+            continue;
+        }
+        let active = terminals
+            .iter()
+            .position(|(id, _)| *id == dock["pane"]["activeFileId"].as_str())
+            .unwrap_or(0);
+        let side = dock["side"]
+            .as_str()
+            .filter(|s| ["top", "bottom", "left", "right"].contains(s))
+            .unwrap_or("bottom");
+        let size = dock["size"]
+            .as_f64()
+            .filter(|size| size.is_finite())
+            .unwrap_or(if ["top", "bottom"].contains(&side) {
+                220.
+            } else {
+                360.
+            });
+        docks.insert(normalize(project), json!({"side":side, "size":size, "open":dock["open"] == true, "terminals":terminals.iter().map(|(_, cwd)| cwd).collect::<Vec<_>>(), "active":active}));
+    }
+    workspace["docks"] = json!(docks);
+    workspace
 }
 
 fn layout(
@@ -287,7 +287,7 @@ mod tests {
     #[test]
     fn snapshot_restores_only_existing_chat_leaves_with_sizes_focus_and_docks() {
         let source = json!({"projectCwd":"/work", "activeTabId":"tab", "tabs":[{"id":"tab", "focusedId":"b", "groupId":"assigned", "layout":{"type":"split", "dir":"right", "children":[{"type":"leaf", "id":"a"}, {"type":"leaf", "id":"gone"}, {"type":"leaf", "id":"b"}], "sizes":[0.2,0.2,0.6]}}], "projectReturnTargets":[{"projectPath":"/work", "tabId":"tab"}], "projectTerminals":[{"projectPath":"/work", "side":"left", "size":370, "open":false, "pane":{"activeFileId":"t2", "files":[{"id":"t1", "terminal":true, "cwd":"/work"}, {"id":"t2", "terminal":true, "cwd":"/work/sub"}]}}]});
-        let mapped = DesktopPreferences::workspace_snapshot(&source, |id| match id {
+        let mapped = workspace_from_snapshot(&source, |id| match id {
             "a" => Some(1),
             "b" => Some(2),
             _ => None,

@@ -42,12 +42,12 @@ fn nothing_set_starts_codex() {
 
 #[test]
 fn project_provider_beats_settings_and_recents() {
-    let mut prefs = Preferences {
+    let mut prefs = Preferences::from(monocode_core::prefs_schema::Preferences {
         default_provider: Some("claude".into()),
         default_models: [("grok".into(), "grok-default".into())].into(),
         recent_models: vec![recent("pi", Some("pi-1"))],
         ..Default::default()
-    };
+    });
     project(
         &mut prefs,
         LOCAL,
@@ -68,21 +68,21 @@ fn project_provider_beats_settings_and_recents() {
 
 #[test]
 fn settings_provider_beats_recents_and_takes_its_default_model() {
-    let prefs = Preferences {
+    let prefs = Preferences::from(monocode_core::prefs_schema::Preferences {
         default_provider: Some("claude".into()),
         default_models: [("claude".into(), "opus".into())].into(),
         recent_models: vec![recent("pi", Some("pi-1"))],
         ..Default::default()
-    };
+    });
     assert_eq!(pick(&prefs, LOCAL), (Kind::Claude, Some("opus".into())));
 }
 
 #[test]
 fn last_choice_is_used_and_defaults_win_over_its_model() {
-    let mut prefs = Preferences {
+    let mut prefs = Preferences::from(monocode_core::prefs_schema::Preferences {
         recent_models: vec![recent("claude", Some("opus")), recent("pi", None)],
         ..Default::default()
-    };
+    });
     assert_eq!(pick(&prefs, LOCAL), (Kind::Claude, Some("opus".into())));
     prefs
         .default_models
@@ -92,12 +92,12 @@ fn last_choice_is_used_and_defaults_win_over_its_model() {
 
 #[test]
 fn hidden_providers_are_skipped_step_by_step() {
-    let mut prefs = Preferences {
+    let mut prefs = Preferences::from(monocode_core::prefs_schema::Preferences {
         default_provider: Some("claude".into()),
         recent_models: vec![recent("pi", Some("pi-1"))],
         hidden_providers: vec!["claude".into(), "pi".into()],
         ..Default::default()
-    };
+    });
     assert_eq!(pick(&prefs, LOCAL), (Kind::Codex, None));
     // The first provider left when Codex is hidden too.
     prefs.hidden_providers.push("codex".into());
@@ -106,10 +106,10 @@ fn hidden_providers_are_skipped_step_by_step() {
     prefs.hidden_providers = Kind::ALL.iter().map(|k| k.id().into()).collect();
     assert_eq!(pick(&prefs, LOCAL).0, Kind::Codex);
     // A project's own hidden list counts for that project.
-    let mut prefs = Preferences {
+    let mut prefs = Preferences::from(monocode_core::prefs_schema::Preferences {
         recent_models: vec![recent("pi", Some("pi-1"))],
         ..Default::default()
-    };
+    });
     project(&mut prefs, LOCAL, None, &[], &["pi"]);
     assert_eq!(pick(&prefs, LOCAL).0, Kind::Codex);
     assert_eq!(pick(&prefs, "/work/other").0, Kind::Pi);
@@ -117,21 +117,21 @@ fn hidden_providers_are_skipped_step_by_step() {
 
 #[test]
 fn remote_projects_ignore_the_hidden_list() {
-    let prefs = Preferences {
+    let prefs = Preferences::from(monocode_core::prefs_schema::Preferences {
         default_provider: Some("claude".into()),
         hidden_providers: vec!["claude".into()],
         ..Default::default()
-    };
+    });
     assert_eq!(pick(&prefs, LOCAL).0, Kind::Codex);
     assert_eq!(pick(&prefs, REMOTE).0, Kind::Claude);
 }
 
 #[test]
 fn explicit_provider_takes_the_project_then_default_model() {
-    let mut prefs = Preferences {
+    let mut prefs = Preferences::from(monocode_core::prefs_schema::Preferences {
         default_models: [("claude".into(), "sonnet".into())].into(),
         ..Default::default()
-    };
+    });
     let c = NewChatChoice::explicit(&prefs, LOCAL, Kind::Claude);
     assert_eq!((c.kind, c.model.as_deref()), (Kind::Claude, Some("sonnet")));
     project(&mut prefs, LOCAL, None, &[("claude", "opus")], &[]);

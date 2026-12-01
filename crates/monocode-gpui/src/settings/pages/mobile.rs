@@ -1293,10 +1293,10 @@ mod tests {
                         let settings = cx.new(|cx| {
                             let mut view = SettingsView::new(
                                 Section::Connections,
-                                Preferences {
+                                Preferences::from(monocode_core::prefs_schema::Preferences {
                                     notifications: false,
                                     ..Default::default()
-                                },
+                                }),
                                 SettingsContext {
                                     mobile: Some(Status::default()),
                                     mobile_invite: Some(monocode_core::mobile::Invite {

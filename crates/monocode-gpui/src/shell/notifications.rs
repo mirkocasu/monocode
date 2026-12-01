@@ -1086,10 +1086,8 @@ impl Shell {
             },
         ));
         let store = self.store.clone();
-        let metadata = self.workspace.desktop_preferences_metadata.clone();
         let work = cx.background_executor().spawn(async move {
-            locked(&store)
-                .and_then(|s| github_activity::load_seen_with_metadata(&s, metadata.as_ref()))
+            locked(&store).and_then(|s| github_activity::load_seen_with_desktop(&s))
         });
         cx.spawn(async move |this, cx| {
             let seen = work.await.unwrap_or_default();

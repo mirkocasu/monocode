@@ -1285,6 +1285,9 @@ impl Store {
     pub fn ui_state(&self) -> Result<Option<String>, String> {
         let saved = self.setting("workspace")?;
         let mut workspace = saved.as_deref().map(parse::<Value>).transpose()?;
+        if let Some(saved) = workspace.as_mut() {
+            crate::prefs_schema::migrate_workspace(saved);
+        }
         if self.has_table("workspace_snapshot")? {
             let raw: Option<String> = sql(self
                 .conn
@@ -1297,12 +1300,10 @@ impl Store {
             if let Some(raw) = raw {
                 let snapshot: Value = parse(&raw)?;
                 if workspace.is_none() {
-                    workspace = Some(
-                        crate::desktop_preferences::DesktopPreferences::workspace_snapshot(
-                            &snapshot,
-                            |id| self.resolve_existing_session_id(id),
-                        ),
-                    );
+                    workspace = Some(crate::desktop_preferences::workspace_from_snapshot(
+                        &snapshot,
+                        |id| self.resolve_existing_session_id(id),
+                    ));
                 } else if let Some(saved) = workspace.as_mut().and_then(Value::as_object_mut) {
                     // Preserve the source snapshot alongside native layouts;
                     // unsupported panes can be recovered without rewriting it.

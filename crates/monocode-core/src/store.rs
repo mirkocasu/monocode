@@ -21,6 +21,7 @@ mod shared;
 mod side_threads;
 mod thread_files;
 pub use crate::catalog::native_model;
+pub use crate::desktop_preferences::monocode_database;
 use crate::transcript::{Row, Transcript};
 pub use edit::EditSnapshot;
 use rusqlite::Connection;
@@ -72,26 +73,6 @@ impl Recordings {
             Ok(())
         });
     }
-}
-
-/// Tauri's application-data location, keyed by its bundle identifier.
-pub fn monocode_database() -> std::path::PathBuf {
-    #[cfg(target_os = "macos")]
-    let base = crate::util::env::home()
-        .unwrap_or_default()
-        .join("Library/Application Support");
-    #[cfg(windows)]
-    let base = std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default());
-    #[cfg(not(any(target_os = "macos", windows)))]
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            crate::util::env::home()
-                .unwrap_or_default()
-                .join(".local/share")
-        });
-    base.join(crate::desktop_preferences::DESKTOP_BUNDLE_ID)
-        .join("monocode.db")
 }
 
 pub struct Store {

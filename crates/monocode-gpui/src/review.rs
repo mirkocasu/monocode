@@ -2473,10 +2473,12 @@ mod tests {
     #[gpui::test]
     fn retargeting_a_tab_keeps_its_place_in_the_strip(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
-            cx.set_global(crate::settings::Preferences {
-                tab_animations: true,
-                ..Default::default()
-            })
+            cx.set_global(crate::settings::Preferences::from(
+                monocode_core::prefs_schema::Preferences {
+                    tab_animations: true,
+                    ..Default::default()
+                },
+            ))
         });
         let cwd = "/nonexistent/monocode-review-tabs";
         let window = pane_window(cwd.into(), cx);

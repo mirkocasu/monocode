@@ -1785,10 +1785,10 @@ mod tests {
 
     #[test]
     fn light_theme_palette_replies_and_inverse_fallback_follow_the_theme() {
-        let light = crate::settings::Preferences {
+        let light = crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
             theme: "light".into(),
             ..Default::default()
-        };
+        });
         crate::theme::configure(&light, false);
         let colors = Colors::default();
         let background = hex(color_rgb(257, &colors));

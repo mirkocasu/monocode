@@ -3701,10 +3701,12 @@ mod composer_motion_tests {
         cx: &mut TestAppContext,
     ) {
         cx.update(|cx| {
-            cx.set_global(crate::settings::Preferences {
-                empty_session: "games".into(),
-                ..Default::default()
-            })
+            cx.set_global(crate::settings::Preferences::from(
+                monocode_core::prefs_schema::Preferences {
+                    empty_session: "games".into(),
+                    ..Default::default()
+                },
+            ))
         });
         let window = window(cx, 1000.);
         window
@@ -3730,10 +3732,12 @@ mod composer_motion_tests {
         cx: &mut TestAppContext,
     ) {
         cx.update(|cx| {
-            cx.set_global(crate::settings::Preferences {
-                empty_session: "games".into(),
-                ..Default::default()
-            })
+            cx.set_global(crate::settings::Preferences::from(
+                monocode_core::prefs_schema::Preferences {
+                    empty_session: "games".into(),
+                    ..Default::default()
+                },
+            ))
         });
         let window = window(cx, 1000.);
         window
@@ -4648,21 +4652,22 @@ mod menu_tests {
         window
             .update(cx, |c, _, cx| {
                 c.model = Some("opus".into());
-                let prefs = crate::settings::Preferences {
-                    recent_models: [
-                        ("codex", Some("gpt-6.1-sol")),
-                        ("claude", Some("opus")),
-                        ("claude", None),
-                        ("codex", Some("gpt-6-luna")),
-                    ]
-                    .into_iter()
-                    .map(|(provider, model)| crate::settings::ModelChoice {
-                        provider: provider.into(),
-                        model: model.map(Into::into),
-                    })
-                    .collect(),
-                    ..Default::default()
-                };
+                let prefs =
+                    crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
+                        recent_models: [
+                            ("codex", Some("gpt-6.1-sol")),
+                            ("claude", Some("opus")),
+                            ("claude", None),
+                            ("codex", Some("gpt-6-luna")),
+                        ]
+                        .into_iter()
+                        .map(|(provider, model)| crate::settings::ModelChoice {
+                            provider: provider.into(),
+                            model: model.map(Into::into),
+                        })
+                        .collect(),
+                        ..Default::default()
+                    });
                 cx.set_global(prefs);
                 cx.notify();
             })

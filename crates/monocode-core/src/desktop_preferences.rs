@@ -4,6 +4,8 @@ mod webview;
 mod workspace_preferences;
 mod workspace_snapshot;
 
+pub use workspace_snapshot::workspace_from_snapshot;
+
 use crate::util::paths::normalize;
 use serde_json::{json, Map, Value};
 use std::{
@@ -14,6 +16,25 @@ use std::{
 /// The Tauri desktop app's bundle identifier, which names the folders its
 /// WebKit, WebView2 and app data live in.
 pub const DESKTOP_BUNDLE_ID: &str = "com.monocode.desktop";
+
+/// Tauri's application-data location, keyed by its bundle identifier.
+pub fn monocode_database() -> std::path::PathBuf {
+    #[cfg(target_os = "macos")]
+    let base = crate::util::env::home()
+        .unwrap_or_default()
+        .join("Library/Application Support");
+    #[cfg(windows)]
+    let base = std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default());
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            crate::util::env::home()
+                .unwrap_or_default()
+                .join(".local/share")
+        });
+    base.join(DESKTOP_BUNDLE_ID).join("monocode.db")
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct DesktopPreferences {
@@ -34,6 +55,11 @@ impl DesktopPreferences {
             parsed,
             available,
         }
+    }
+
+    /// A snapshot of the desktop's localStorage entries, as it stored them.
+    pub fn from_entries(entries: impl IntoIterator<Item = (String, String)>) -> Self {
+        Self::new(entries.into_iter().collect(), true)
     }
 
     pub(crate) fn entries(&self) -> impl Iterator<Item = (&str, &str)> {
@@ -57,7 +83,7 @@ impl DesktopPreferences {
     /// Read committed SQLite/WAL data once when opening a store. The store owns
     /// the verified snapshot so session reads never rescan WebKit directories.
     pub fn load(data_dir: &Path) -> Self {
-        let desktop = crate::store::monocode_database();
+        let desktop = monocode_database();
         if data_dir
             .canonicalize()
             .ok()
@@ -77,6 +103,25 @@ impl DesktopPreferences {
     }
     pub fn json(&self, key: &str) -> Option<&Value> {
         self.parsed.get(key)
+    }
+
+    /// The desktop app's own record of what the user has seen in linked
+    /// activity: its session ids with the millisecond timestamp of the
+    /// activity last seen there. The record is stored as a JSON object, or as
+    /// that object's JSON text.
+    pub fn linked_session_seen(&self) -> Vec<(String, i64)> {
+        let raw = self.json("monocode.linkedSessionSeen");
+        let decoded = raw
+            .and_then(Value::as_str)
+            .and_then(|text| serde_json::from_str::<Value>(text).ok());
+        decoded
+            .as_ref()
+            .or(raw)
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(id, at)| Some((id.clone(), at.as_i64()?)))
+            .collect()
     }
 
     /// Reconcile current desktop project settings on every workspace read.
@@ -161,80 +206,11 @@ impl DesktopPreferences {
             }
             next.insert("appearance".into(), Value::Object(source));
         }
-        let model_controls = json!(match self.get("monocode.modelControls") {
-            Some("beside") => "beside",
-            None if matches!(
-                self.get("monocode.composerEffortVisible"),
-                Some("1" | "true")
-            ) =>
-                "beside",
-            _ => "menu",
-        });
         let preferences = object.entry("preferences").or_insert_with(|| json!({}));
         if !preferences.is_object() {
             *preferences = json!({});
         }
         let preferences = preferences.as_object_mut().unwrap();
-        if !baseline.get("model_controls").is_some_and(|old| {
-            old == &model_controls
-                && preferences
-                    .get("model_controls")
-                    .is_some_and(|current| current != old)
-        }) {
-            preferences.insert("model_controls".into(), model_controls.clone());
-        }
-        next.insert("model_controls".into(), model_controls);
-        let provider = self
-            .json("monocode.lastModel")
-            .and_then(|last| last["harness"].as_str().map(str::to_owned))
-            .filter(|id| crate::provider::Kind::parse(id).is_some());
-        if provider.is_some() || baseline.get("default_provider").is_some() {
-            reconcile_preference(
-                preferences,
-                &baseline,
-                &mut next,
-                "default_provider",
-                json!(provider),
-            );
-        }
-        // Convert desktop model IDs before they reach native launch controls.
-        let projects = self.json("monocode.projectProviderSettings.v1");
-        if projects.is_some() || baseline.get("project_providers").is_some() {
-            let empty = Map::new();
-            let projects = projects.and_then(Value::as_object).unwrap_or(&empty);
-            let providers: Map<String, Value> = projects
-                .iter()
-                .map(|(path, settings)| {
-                    let provider = settings["defaultHarness"]
-                        .as_str()
-                        .filter(|id| crate::provider::Kind::parse(id).is_some());
-                    let mut models = workspace_preferences::native_models(&settings["models"]);
-                    if let Some(provider) = provider {
-                        if let Some(model) = settings["defaultModel"]
-                            .as_str()
-                            .and_then(|model| crate::store::native_model(model, provider))
-                        {
-                            models.entry(provider.to_owned()).or_insert(json!(model));
-                        }
-                    }
-                    (
-                        crate::util::paths::path_key(path),
-                        json!({
-                            "provider":provider,
-                            "models":models,
-                            "hidden":workspace_preferences::providers(&settings["hidden"]),
-                        }),
-                    )
-                })
-                .collect();
-            reconcile_preference(
-                preferences,
-                &baseline,
-                &mut next,
-                "project_providers",
-                Value::Object(providers),
-            );
-        }
         self.apply_preferences(preferences, &baseline, &mut next);
         self.apply_view_preferences(object, &baseline, &mut next);
         if !next.is_empty() {
@@ -367,16 +343,13 @@ impl DesktopPreferences {
                 else {
                     continue;
                 };
-                let default_empty = self
-                    .number("chatBackgroundEmptyOpacity")
-                    .or_else(|| self.number("chatBackgroundOpacity"))
-                    .unwrap_or(0.24)
-                    .clamp(0.05, 0.65);
+                let (min, max, _) = crate::prefs_schema::BACKGROUND_OPACITY;
+                let default_empty = self.chat_background_opacity("chatBackgroundEmptyOpacity");
                 let opacity = |name: &str| {
                     settings[name]
                         .as_f64()
                         .filter(|v| v.is_finite())
-                        .map(|v| v.clamp(0.05, 0.65))
+                        .map(|v| v.clamp(min, max))
                 };
                 let legacy = opacity("opacity").unwrap_or(default_empty);
                 let empty = opacity("emptyOpacity").unwrap_or(legacy);
@@ -386,33 +359,20 @@ impl DesktopPreferences {
                     } else if opacity("opacity").is_some() {
                         legacy
                     } else {
-                        self.number("chatBackgroundSessionOpacity")
-                            .or_else(|| self.number("chatBackgroundOpacity"))
-                            .unwrap_or(0.24)
-                            .clamp(0.05, 0.65)
+                        self.chat_background_opacity("chatBackgroundSessionOpacity")
                     }
                 });
                 let scope = settings["scope"]
                     .as_str()
-                    .filter(|s| ["empty", "all"].contains(s))
+                    .filter(|s| crate::prefs_schema::is_background_scope(s))
                     .or_else(|| {
                         self.get("monocode.chatBackgroundScope")
-                            .filter(|s| ["empty", "all"].contains(s))
+                            .filter(|s| crate::prefs_schema::is_background_scope(s))
                     })
                     .unwrap_or("all");
                 let effect = settings["effect"]
                     .as_str()
-                    .filter(|s| {
-                        [
-                            "none",
-                            "dither",
-                            "ascii",
-                            "halftone",
-                            "scanlines",
-                            "gradient-blur",
-                        ]
-                        .contains(s)
-                    })
+                    .filter(|s| crate::prefs_schema::is_background_effect(s))
                     .unwrap_or("none");
                 out.entry(normalize(path)).or_insert_with(|| json!({})).as_object_mut().unwrap().insert("background".into(), json!({"path":path_value, "empty_opacity":empty, "session_opacity":session, "scope":scope, "effect":effect}));
             }
@@ -587,9 +547,14 @@ mod tests {
         let mut workspace = json!({"projects":["/tmp/mono","/code/agent-terminal"],"project":"/tmp/mono","active":123,
             "project_appearance":{"/code/agent-terminal":{"name":"stale","background":{"path":"/background.png"}}}});
         preferences.apply_workspace(&mut workspace);
+        // The rail's own order, not pinned-first, until the native app saves.
         assert_eq!(
             workspace["projects"],
-            json!(["/code/agent-terminal", "/code/noodle"])
+            json!(["/code/noodle", "/code/agent-terminal"])
+        );
+        assert_eq!(
+            workspace["project_rail_pinned"],
+            json!(["/code/agent-terminal"])
         );
         assert_eq!(workspace["project"], "/code/agent-terminal");
         assert!(workspace["active"].is_null());
@@ -746,7 +711,7 @@ mod tests {
     #[test]
     #[ignore = "manual integration check: reads the installed desktop profile"]
     fn installed_desktop_dir_reads_packaged_webview_preferences_when_present() {
-        let desktop = crate::store::monocode_database();
+        let desktop = monocode_database();
         let Some(dir) = desktop.parent() else {
             return;
         };

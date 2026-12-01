@@ -52,16 +52,7 @@ impl TitleTab {
 }
 
 /// A named section of projects in the original project navigation.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(crate) struct ProjectRailGroup {
-    pub id: String,
-    pub name: String,
-    pub collapsed: bool,
-    pub color_index: Option<usize>,
-    pub custom_color: Option<String>,
-    pub mascot: Option<String>,
-}
+pub(crate) use monocode_core::prefs_schema::ProjectRailGroup;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -153,8 +144,6 @@ pub(crate) struct Workspace {
     /// Unmodified desktop viewport metadata, including pane types and explicit
     /// tab-group assignments that do not yet have a native representation.
     pub desktop_workspace_snapshot: Option<serde_json::Value>,
-    /// Exact source strings retained for preferences with no native equivalent.
-    pub desktop_preferences_metadata: Option<serde_json::Value>,
 }
 
 /// A saved command the footer runs in a terminal with one click.
@@ -363,71 +352,10 @@ impl Default for Workspace {
             project_appearance: Default::default(),
             desktop_project_preferences: None,
             desktop_workspace_snapshot: None,
-            desktop_preferences_metadata: None,
         }
     }
 }
 impl Workspace {
-    /// Seed original-rail concepts from the exact desktop preference strings.
-    /// Native edits then live in their own persisted fields.
-    pub(crate) fn restore_project_rail_metadata(&mut self) {
-        let Some(metadata) = self.desktop_preferences_metadata.as_ref() else {
-            return;
-        };
-        let read = |key: &str| -> Option<serde_json::Value> {
-            metadata
-                .get(key)?
-                .as_str()
-                .and_then(|s| serde_json::from_str(s).ok())
-        };
-        if let Some(value) = read("monocode.railMonosPinned") {
-            self.project_rail_monos_pinned = value.as_bool().unwrap_or(false);
-        }
-        if self.classic_sidebar_tab_order.is_empty()
-            && let Some(value) = read("monocode.sidebarTabOrder")
-        {
-            self.classic_sidebar_tab_order = serde_json::from_value::<Vec<String>>(value)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|tab| ["sessions", "files", "changes"].contains(&tab.as_str()))
-                .collect();
-        }
-        if self.classic_sidebar_tabs.is_empty()
-            && let Some(value) = read("monocode.projectSidebarTabs.v1")
-        {
-            self.classic_sidebar_tabs = serde_json::from_value::<HashMap<String, String>>(value)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|(_, tab)| ["sessions", "files", "changes"].contains(&tab.as_str()))
-                .collect();
-        }
-        if let Some(value) = read("monocode.projectRailPinned") {
-            self.project_rail_pinned = serde_json::from_value(value).unwrap_or_default();
-        }
-        if let Some(value) = read("monocode.projectGroups") {
-            self.project_rail_groups = serde_json::from_value(value).unwrap_or_default();
-        }
-        if let Some(value) = read("monocode.projectGroupAssignments") {
-            self.project_rail_assignments = serde_json::from_value(value).unwrap_or_default();
-        }
-        if let Some(value) = read("monocode.projectRailOrder")
-            && let Ok(order) = serde_json::from_value::<Vec<String>>(value)
-        {
-            let mut projects: Vec<_> = order
-                .into_iter()
-                .filter(|p| self.projects.contains(p))
-                .collect();
-            projects.extend(
-                self.projects
-                    .iter()
-                    .filter(|p| !projects.contains(p))
-                    .cloned()
-                    .collect::<Vec<_>>(),
-            );
-            self.projects = projects;
-        }
-    }
-
     pub fn boxy_layout(&self) -> bool {
         self.classic_layout || self.new_layout_boxy
     }
@@ -436,30 +364,6 @@ impl Workspace {
         let mut state = saved
             .and_then(|s| serde_json::from_str::<Self>(s).ok())
             .unwrap_or_default();
-        // Before the project rail returned, "classic" meant the boxy version
-        // of the single-sidebar layout. Keep that appearance for existing users.
-        if let Some(saved) = saved.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()) {
-            if saved.get("new_layout_boxy").is_none() {
-                state.new_layout_boxy = state.classic_layout;
-                state.classic_layout = false;
-            }
-            // Keep the native empty-session choice when upgrading from the
-            // old games toggle. An explicitly saved new choice always wins.
-            let preferences = &saved["preferences"];
-            if preferences.get("empty_session").is_none()
-                && let Some(games) = preferences["empty_session_games"].as_bool()
-            {
-                state.preferences.empty_session = if games { "games" } else { "none" }.into();
-            }
-        }
-        let has_rail_state = saved
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-            .is_some_and(|value| value.get("project_rail_pinned").is_some());
-        if !has_rail_state {
-            state.restore_project_rail_metadata();
-        }
-        // Hidden project navigation is retired; collapsed always means icons.
-        state.preferences.collapsed_project_rail = "compact".into();
         state.project_rail_width = if state.project_rail_width.is_finite() {
             state.project_rail_width.clamp(176., 360.)
         } else {
@@ -1213,6 +1117,12 @@ pub(crate) fn project_name(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A saved workspace as the store hands it to `restore`.
+    fn migrated(mut saved: serde_json::Value) -> String {
+        monocode_core::prefs_schema::migrate_workspace(&mut saved);
+        saved.to_string()
+    }
+
     #[test]
     fn legacy_empty_session_choices_survive_upgrade_and_new_choices_take_precedence() {
         for (preferences, expected) in [
@@ -1229,7 +1139,7 @@ mod tests {
             ),
         ] {
             let saved =
-                serde_json::json!({"preferences": preferences, "sidebar_width": 280.}).to_string();
+                migrated(serde_json::json!({"preferences": preferences, "sidebar_width": 280.}));
             let state = super::Workspace::restore(Some(&saved), &[], "/project");
             assert_eq!(state.preferences.empty_session, expected);
             assert_eq!(state.sidebar_width, 280.);
@@ -1280,15 +1190,18 @@ mod tests {
 
     #[test]
     fn legacy_boxy_layout_and_hidden_rail_migrate_without_changing_appearance() {
-        let state = super::Workspace::restore(
-            Some(r#"{"classic_layout":true,"preferences":{"collapsed_project_rail":"hidden"}}"#),
-            &[],
-            "/work",
+        let saved = migrated(
+            serde_json::json!({"classic_layout":true,"preferences":{"collapsed_project_rail":"hidden"}}),
         );
+        let state = super::Workspace::restore(Some(&saved), &[], "/work");
         assert!(!state.classic_layout);
         assert!(state.new_layout_boxy);
         assert!(state.boxy_layout());
-        assert_eq!(state.preferences.collapsed_project_rail, "compact");
+        assert!(
+            !serde_json::to_string(&state)
+                .unwrap()
+                .contains("collapsed_project_rail")
+        );
         let saved = serde_json::to_string(&state).unwrap();
         let mut state = super::Workspace::restore(Some(&saved), &[], "/work");
         state.classic_layout = true;
@@ -1637,14 +1550,12 @@ mod tests {
             "tabs":[{"id":"tab", "focusedId":"b", "groupId":"assigned", "editorPanes":[], "layout":{"type":"split", "dir":"down", "children":[{"type":"leaf","id":"a"},{"type":"leaf","id":"b"}], "sizes":[0.4,0.6]}}],
             "projectTerminals":[{"projectPath":"/work", "side":"bottom", "size":240, "open":false, "pane":{"activeFileId":"term", "files":[{"id":"term", "terminal":true, "cwd":"/work/sub"}]}}]
         });
-        let mapped = monocode_core::desktop_preferences::DesktopPreferences::workspace_snapshot(
-            &source,
-            |id| match id {
+        let mapped =
+            monocode_core::desktop_preferences::workspace_from_snapshot(&source, |id| match id {
                 "a" => Some(1),
                 "b" => Some(2),
                 _ => None,
-            },
-        );
+            });
         let saved = mapped.to_string();
         let restored = Workspace::restore(
             Some(&saved),
@@ -1658,5 +1569,113 @@ mod tests {
         assert_eq!(restored.docks["/work"].terminals, ["/work/sub"]);
         assert!(!restored.docks["/work"].open);
         assert_eq!(restored.desktop_workspace_snapshot.as_ref(), Some(&source));
+    }
+
+    /// Every field the import writes must come back unchanged from a restore
+    /// and a save, or the two crates have drifted apart on a name, a unit or
+    /// a serde shape.
+    fn assert_survives_restore(imported: &serde_json::Value, sessions: &[(i64, String)]) {
+        let restored = Workspace::restore(Some(&imported.to_string()), sessions, "/work");
+        let saved = serde_json::to_value(&restored).unwrap();
+        for (field, value) in imported.as_object().unwrap() {
+            if field.starts_with("desktop_") {
+                continue;
+            }
+            if field == "preferences" {
+                for (name, value) in value.as_object().unwrap() {
+                    assert_eq!(&saved["preferences"][name], value, "preferences.{name}");
+                }
+                continue;
+            }
+            assert_eq!(&saved[field], value, "{field}");
+        }
+    }
+
+    #[test]
+    fn the_desktop_import_comes_back_unchanged_from_a_restore() {
+        use monocode_core::desktop_preferences::DesktopPreferences;
+        let entries = [
+            ("sounds", "0"),
+            ("colorScheme", "light"),
+            ("workspaceTheme", "tidepool"),
+            ("sidebarOpacity", "0.42"),
+            ("uiScale", "1.4"),
+            ("chatBackgroundPath", "/images/background.png"),
+            ("chatBackgroundSessionOpacity", "0.31"),
+            ("newThreadBackgroundEffect", "ascii"),
+            ("idleAgentLimit", "5"),
+            ("modelControls", "beside"),
+            ("railMonosPinned", "true"),
+            ("insetLayout", "1"),
+            ("sessionSidebarOpen", "0"),
+            ("projectRailWidth", "248"),
+            ("rightPanelOpen", "1"),
+            ("rightPanelWidth", "300"),
+            ("rightPanelTabOrder", r#"["graph","files"]"#),
+            ("changesView", "tree"),
+            ("recentProjects", r#"[{"path":"/work"},{"path":"/other"}]"#),
+            ("projectRailPinned", r#"["/other"]"#),
+            ("projectRailOrder", r#"["/other","/work"]"#),
+            ("sidebarTabOrder", r#"["files","sessions"]"#),
+            ("projectSidebarTabs.v1", r#"{"/work":"files"}"#),
+            (
+                "projectGroups",
+                r##"[{"id":"g","name":"Group","colorIndex":2,"customColor":"#aabbcc"}]"##,
+            ),
+            ("projectGroupAssignments", r#"{"/work":"g"}"#),
+            ("defaultModels", r#"{"codex":"codex:gpt-6.1-sol"}"#),
+            ("favoriteModels", r#"["claude:opus-4.8"]"#),
+            ("hiddenPickerProviders", r#"["claude"]"#),
+            ("providerBinaryPaths.v1", r#"{"codex":"/bin/codex"}"#),
+            (
+                "keybindingOverrides",
+                r#"{"App: Search":{"shortcut":"Command+KeyJ"}}"#,
+            ),
+            (
+                "sessionSidebarFilters",
+                r#"{"showArchived":true,"hiddenHarnesses":["codex"],"time":"7d","status":{"working":true}}"#,
+            ),
+            ("lastModel", r#"{"harness":"claude"}"#),
+        ];
+        let desktop = DesktopPreferences::from_entries(
+            entries.map(|(key, value)| (format!("monocode.{key}"), value.to_owned())),
+        );
+        let mut imported = serde_json::json!({});
+        desktop.apply_workspace(&mut imported);
+        assert_eq!(imported["preferences"]["ui_scale"], 140);
+        assert_eq!(imported["project_rail_groups"][0]["name"], "Group");
+        assert_survives_restore(&imported, &[]);
+        let restored = Workspace::restore(Some(&imported.to_string()), &[], "/work");
+        assert!(!restored.preferences.sounds);
+        assert_eq!(restored.preferences.ui_scale, 140);
+        assert_eq!(
+            restored.preferences.default_provider.as_deref(),
+            Some("claude")
+        );
+        assert!(restored.project_rail_monos_pinned);
+        assert_eq!(restored.projects, ["/other", "/work"]);
+        assert_eq!(restored.right_panel_width, 300.);
+        assert_eq!(
+            restored.project_rail_groups[0].custom_color.as_deref(),
+            Some("#aabbcc")
+        );
+        assert_eq!(restored.classic_sidebar_tabs["/work"], "files");
+    }
+
+    #[test]
+    fn the_desktop_snapshot_comes_back_unchanged_from_a_restore() {
+        let source = serde_json::json!({
+            "projectCwd":"/work", "activeTabId":"tab",
+            "tabs":[{"id":"tab", "focusedId":"b", "layout":{"type":"split", "dir":"right", "children":[{"type":"leaf","id":"a"},{"type":"leaf","id":"b"}], "sizes":[0.25,0.75]}}],
+            "projectReturnTargets":[{"projectPath":"/work", "tabId":"tab"}],
+            "projectTerminals":[{"projectPath":"/work", "side":"left", "size":360, "open":true, "pane":{"activeFileId":"term", "files":[{"id":"term", "terminal":true, "cwd":"/work/sub"}]}}]
+        });
+        let mapped =
+            monocode_core::desktop_preferences::workspace_from_snapshot(&source, |id| match id {
+                "a" => Some(1),
+                "b" => Some(2),
+                _ => None,
+            });
+        assert_survives_restore(&mapped, &[(1, "/work".into()), (2, "/work".into())]);
     }
 }

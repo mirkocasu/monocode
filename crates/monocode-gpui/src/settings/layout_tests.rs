@@ -270,14 +270,9 @@ fn search_lands_only_on_rows_the_pages_draw(cx: &mut TestAppContext) {
                         .map(|(_, entry)| entry.0),
                 )
                 .collect();
-            // No page draws the collapsed rail setting any more (B7).
-            let undrawn = ["collapsed-project-rail"];
             // Rows search does not offer yet.
             let unindexed = ["mono-menu-bar-icon", "new-layout-style", "search-panel"];
-            let missing: Vec<_> = indexed
-                .difference(&drawn)
-                .filter(|id| !undrawn.contains(id))
-                .collect();
+            let missing: Vec<_> = indexed.difference(&drawn).collect();
             let hidden: Vec<_> = drawn
                 .difference(&indexed)
                 .filter(|id| !unindexed.contains(id))
