@@ -6069,13 +6069,13 @@ pub(crate) fn floating_surface() -> impl IntoElement {
 
 fn paint_edge_fade(bounds: Bounds<Pixels>, begin: bool, window: &mut Window) {
     #[cfg(target_os = "macos")]
-    window.paint_quad(gpui::fill(bounds, gpui::black()).border_color(
-        gpui_apple::metal_renderer::edge_fade_marker(
-            begin,
-            TOP_FADE * window.scale_factor(),
-            BOTTOM_INSET * window.scale_factor(),
-        ),
-    ));
+    window.paint_quad(
+        gpui_apple::metal_renderer::Marker::EdgeFade {
+            top: TOP_FADE * window.scale_factor(),
+            bottom: BOTTOM_INSET * window.scale_factor(),
+        }
+        .quad(begin, bounds),
+    );
     // A color overlay cannot mask text without tinting the pane and creating
     // a seam above the composer. Only the Metal backend supports a real mask.
     #[cfg(not(target_os = "macos"))]
@@ -7617,22 +7617,16 @@ mod scroll_tests {
             .update(cx, |view, w, cx| {
                 #[cfg(target_os = "macos")]
                 {
+                    let fade = gpui_apple::metal_renderer::Marker::EdgeFade {
+                        top: TOP_FADE * w.scale_factor(),
+                        bottom: BOTTOM_INSET * w.scale_factor(),
+                    };
                     let markers: Vec<_> = w
                         .painted_quads()
                         .into_iter()
                         .filter(|q| {
-                            q.border_color
-                                == gpui_apple::metal_renderer::edge_fade_marker(
-                                    true,
-                                    TOP_FADE * w.scale_factor(),
-                                    BOTTOM_INSET * w.scale_factor(),
-                                )
-                                || q.border_color
-                                    == gpui_apple::metal_renderer::edge_fade_marker(
-                                        false,
-                                        TOP_FADE * w.scale_factor(),
-                                        BOTTOM_INSET * w.scale_factor(),
-                                    )
+                            q.border_color == fade.color(true)
+                                || q.border_color == fade.color(false)
                         })
                         .collect();
                     assert_eq!(

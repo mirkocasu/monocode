@@ -2190,10 +2190,77 @@ const CORNER_CLIP_BEGIN: f32 = 0.316228;
 const CORNER_CLIP_END: f32 = 0.331662;
 const EDGE_FADE_MAX: f32 = 4096.;
 
+/// An effect the renderer applies to the group drawn between a begin and an
+/// end marker quad. The quads carry the effect in `border_color`, so GPUI
+/// has to keep both: give them a nontransparent fill, and keep each on its own
+/// layer apart from the group's text, since GPUI otherwise batches a layer's
+/// quads before its text. All lengths are device pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Marker {
+    /// Restore the pixels outside one rounded corner after the group. The
+    /// quad covers only the radius-sized corner square; corners run clockwise
+    /// from the top left, and only these small tiles are captured.
+    CornerClip { corner: u8 },
+    /// Fade the group's top and bottom edges to the background drawn before
+    /// it, preserving native-window transparency and overlapping contents.
+    EdgeFade { top: f32, bottom: f32 },
+    /// The same group mask with ramps on the left and right edges, either of
+    /// which may be zero. A ramp stays anchored to a label when it is clipped.
+    SideFade { left: f32, right: f32 },
+    /// CSS linear alpha mask: opaque at `start`, transparent at `end`, as
+    /// signed offsets from the label's left edge in either order.
+    TextReveal { start: f32, end: f32 },
+    /// A source-image layer with a view-local fade, four rounded corners and
+    /// optional Haze. Give the quad a 1px left border to carry the display
+    /// scale.
+    BackgroundMask {
+        empty: bool,
+        haze: bool,
+        preview: bool,
+        opacity: f32,
+    },
+}
+
+impl Marker {
+    /// The `border_color` the begin or end quad carries.
+    pub fn color(self, begin: bool) -> Hsla {
+        match self {
+            Marker::CornerClip { corner } => corner_clip_marker(begin, corner),
+            Marker::EdgeFade { top, bottom } => edge_fade_marker(begin, top, bottom),
+            Marker::SideFade { left, right } => side_fade_marker(begin, left, right),
+            Marker::TextReveal { start, end } => text_reveal_marker(begin, start, end),
+            Marker::BackgroundMask {
+                empty,
+                haze,
+                preview,
+                opacity,
+            } => background_mask_marker(begin, empty, haze, preview, opacity),
+        }
+    }
+
+    /// The begin or end quad over `bounds`.
+    pub fn quad(self, begin: bool, bounds: Bounds<gpui::Pixels>) -> gpui::PaintQuad {
+        gpui::fill(bounds, gpui::black()).border_color(self.color(begin))
+    }
+
+    /// Paint `group` between this marker's begin and end quads over `bounds`,
+    /// each on its own layer.
+    pub fn bracket(
+        self,
+        bounds: Bounds<gpui::Pixels>,
+        window: &mut gpui::Window,
+        group: impl FnOnce(&mut gpui::Window),
+    ) {
+        window.paint_layer(bounds, |window| window.paint_quad(self.quad(true, bounds)));
+        window.paint_layer(bounds, group);
+        window.paint_layer(bounds, |window| window.paint_quad(self.quad(false, bounds)));
+    }
+}
+
 /// Restore the pixels outside one rounded corner after a group's drawing.
 /// The quad covers only the radius-sized corner square. Corners run clockwise
 /// from the top left. Only these small tiles are captured, not the whole pane.
-pub fn corner_clip_marker(begin: bool, corner: u8) -> Hsla {
+fn corner_clip_marker(begin: bool, corner: u8) -> Hsla {
     Hsla {
         h: if begin {
             CORNER_CLIP_BEGIN
@@ -2210,7 +2277,7 @@ pub fn corner_clip_marker(begin: bool, corner: u8) -> Hsla {
 /// are ignored; use a nontransparent fill so GPUI retains the marker quad.
 /// Heights are device pixels. The group fades to the actual background drawn
 /// before it, preserving native-window transparency and overlapping contents.
-pub fn edge_fade_marker(begin: bool, top: f32, bottom: f32) -> Hsla {
+fn edge_fade_marker(begin: bool, top: f32, bottom: f32) -> Hsla {
     Hsla {
         h: if begin {
             EDGE_FADE_BEGIN
@@ -2222,14 +2289,9 @@ pub fn edge_fade_marker(begin: bool, top: f32, bottom: f32) -> Hsla {
         a: 0.,
     }
 }
-/// The same transparent group mask, fading only the right edge. Width is in
-/// device pixels, so the ramp stays anchored to the label when it is clipped.
-pub fn horizontal_fade_marker(begin: bool, right: f32) -> Hsla {
-    side_fade_marker(begin, 0., right)
-}
 /// The horizontal mask with both sides: `left` and `right` are ramp widths in
 /// device pixels, either of which may be zero.
-pub fn side_fade_marker(begin: bool, left: f32, right: f32) -> Hsla {
+fn side_fade_marker(begin: bool, left: f32, right: f32) -> Hsla {
     Hsla {
         h: if begin {
             HORIZONTAL_FADE_BEGIN
@@ -2243,7 +2305,7 @@ pub fn side_fade_marker(begin: bool, left: f32, right: f32) -> Hsla {
 }
 /// CSS linear alpha mask: opaque at `start`, transparent at `end`. Stops
 /// are signed device-pixel offsets from the label's left edge, in either order.
-pub fn text_reveal_marker(begin: bool, start: f32, end: f32) -> Hsla {
+fn text_reveal_marker(begin: bool, start: f32, end: f32) -> Hsla {
     Hsla {
         h: if begin {
             TEXT_REVEAL_BEGIN
@@ -2257,7 +2319,7 @@ pub fn text_reveal_marker(begin: bool, start: f32, end: f32) -> Hsla {
 }
 /// A source-image layer with a view-local fade, four rounded corners and
 /// optional Haze. Give the marker a 1px left border to carry the display scale.
-pub fn background_mask_marker(
+fn background_mask_marker(
     begin: bool,
     empty: bool,
     haze: bool,
@@ -2287,7 +2349,7 @@ pub fn background_mask_marker(
 fn is_background_marker(quad: &Quad) -> bool {
     matches!(quad.border_color.h, BACKGROUND_BEGIN | BACKGROUND_END)
 }
-fn edge_fade_kind(quad: &Quad) -> Option<bool> {
+pub(crate) fn edge_fade_kind(quad: &Quad) -> Option<bool> {
     let c = quad.border_color;
     if c.a != 0. {
         return None;

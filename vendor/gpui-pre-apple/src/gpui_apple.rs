@@ -9,6 +9,8 @@ mod dispatcher;
 pub mod keychain;
 pub mod metal_atlas;
 pub mod metal_renderer;
+#[cfg(test)]
+mod metal_tests;
 pub mod thermal;
 
 #[cfg(feature = "font-kit")]

@@ -1338,16 +1338,16 @@ impl App {
 
     /// Frames drawn and texture bytes held, summed over every window's atlas.
     pub fn sprite_atlas_usage(&self) -> crate::AtlasUsage {
-        self.windows.values().flatten().fold(
-            crate::AtlasUsage::default(),
-            |total, window| {
+        self.windows
+            .values()
+            .flatten()
+            .fold(crate::AtlasUsage::default(), |total, window| {
                 let usage = window.sprite_atlas.usage();
                 crate::AtlasUsage {
                     frames: total.frames + usage.frames,
                     bytes: total.bytes + usage.bytes,
                 }
-            },
-        )
+            })
     }
 
     #[inline(always)]

@@ -40,10 +40,12 @@ fn card_corner_mask(begin: bool) -> impl IntoElement {
             for (corner, origin) in corners.into_iter().enumerate() {
                 window.paint_quad(
                     gpui::fill(gpui::Bounds::new(origin, gpui::size(r, r)), gpui::black())
-                        .border_color(gpui_apple::metal_renderer::corner_clip_marker(
-                            begin,
-                            corner as u8,
-                        )),
+                        .border_color(
+                            gpui_apple::metal_renderer::Marker::CornerClip {
+                                corner: corner as u8,
+                            }
+                            .color(begin),
+                        ),
                 );
             }
             if !begin {

@@ -51,7 +51,6 @@ mod markdown_model;
 #[cfg(target_os = "macos")]
 mod memory_log;
 #[cfg(all(test, target_os = "macos"))]
-mod metal_tests;
 mod mobile;
 mod modal;
 mod monos;

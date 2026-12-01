@@ -549,7 +549,10 @@ mod tests {
                 width: DevicePixels(1280),
                 height: DevicePixels(MAX_ATLAS_SIDE + 1),
             };
-            Ok(Some((size, Cow::Owned(vec![0u8; 1280 * (MAX_ATLAS_SIDE as usize + 1) * 4]))))
+            Ok(Some((
+                size,
+                Cow::Owned(vec![0u8; 1280 * (MAX_ATLAS_SIDE as usize + 1) * 4]),
+            )))
         });
         assert!(result.is_err());
         assert_eq!(atlas.texture_count(), 0);
