@@ -138,8 +138,9 @@ impl Conversation {
             input.set_rows(input::LINE_HEIGHT, 144., cx);
         });
         let name = mono.label();
-        self.transcript
-            .update(cx, |t, _| t.mono_mode(&mono.mascot, mono.color, &name));
+        self.transcript.update(cx, |t, _| {
+            t.mono_mode(&mono.mascot, mono.color, &name, crate::monos::cards::CARDS)
+        });
         self.mono_environment = environment;
         self.mono_ui.pending = mono.outbox.clone();
         self.mono_ui

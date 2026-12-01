@@ -177,7 +177,7 @@ mod tests {
     ) {
         let view = cx.new(|_| {
             let mut view = TranscriptView::new();
-            view.mono_mode("cat", 0xe86b5f, "MonoCat");
+            view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
             view
         });
         view.update(cx, |view, cx| {
@@ -251,7 +251,7 @@ mod tests {
         cx.update(|cx| cx.set_reduce_motion(true));
         let view = cx.new(|_| {
             let mut view = TranscriptView::new();
-            view.mono_mode("cat", 0xe86b5f, "MonoCat");
+            view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
             view
         });
         view.update(cx, |view, cx| {
@@ -405,7 +405,7 @@ mod tests {
         }
         window
             .update(visual, |view, _, cx| {
-                view.mono_mode("cat", 0xe86b5f, "MonoCat");
+                view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
                 view.rebuild(0, cx);
             })
             .unwrap();

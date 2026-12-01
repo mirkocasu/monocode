@@ -3032,3 +3032,84 @@ fn a_long_document_list_builds_only_the_rows_in_view(cx: &mut TestAppContext) {
     assert_eq!(next.top() - newest.bottom(), px(6.), "cards keep their gap");
     assert!(visual.debug_bounds("mono-document-doc0").is_none());
 }
+
+fn chat_row(role: &str, text: &str) -> monocode_core::transcript::Row {
+    monocode_core::transcript::Row {
+        role: role.into(),
+        text: text.into(),
+        first: true,
+        sent_at: None,
+        action: None,
+    }
+}
+
+#[gpui::test]
+fn mono_document_and_session_cards_are_one_line_like_react(cx: &mut TestAppContext) {
+    use gpui::{Bounds, WindowBounds, WindowOptions, point, size};
+    use monocode_core::tool::{ToolCall, ToolState};
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let start = serde_json::to_string(&ToolCall {
+        id: "t".into(),
+        name: "Bash".into(),
+        input: r#"{"command":"monocode app sessions.start --json {}"}"#.into(),
+        output: r#"{"ok":true,"result":{"sessionId":7,"accepted":true}}"#.into(),
+        state: ToolState::Completed,
+        panel: None,
+        display: None,
+    })
+    .unwrap();
+    let window = cx.update(|cx| {
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(900.), px(600.)),
+                ))),
+                ..Default::default()
+            },
+            |_, cx| {
+                cx.new(|cx| {
+                    let mut view = crate::transcript::TranscriptView::new();
+                    view.mono_mode("cat", 0xe86b5f, "MonoCat", crate::monos::cards::CARDS);
+                    view.patch(
+                        0,
+                        vec![
+                            chat_row("user", "Start one and write it up"),
+                            chat_row("tool", &start),
+                            chat_row("assistant", "Started it."),
+                            chat_row(
+                                "mono-card",
+                                r#"{"id":"c","type":"document","documentId":"d","title":"Test Document"}"#,
+                            ),
+                        ],
+                        cx,
+                    );
+                    view.set_launches(
+                        HashMap::from([(
+                            7,
+                            crate::transcript::LaunchView {
+                                title: "Fix the composer".into(),
+                                state: "working",
+                                harness: "codex".into(),
+                                cwd: "/tmp/project".into(),
+                            },
+                        )]),
+                        cx,
+                    );
+                    view
+                })
+            },
+        )
+        .unwrap()
+    });
+    let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.run_until_parked();
+    let document = visual.debug_bounds("mono-artifact-card").unwrap();
+    let session = visual.debug_bounds("mono-launch-card-7").unwrap();
+    // ArtifactCard: min-h-[38px] and w-fit; LaunchedSessionCard: py-1.5
+    // around its project chip, both at most 24rem wide.
+    assert_eq!(document.size.height, px(38.));
+    assert!(document.size.width < px(384.));
+    assert_eq!(session.size.height, px(40.));
+    assert!(session.size.width <= px(384.));
+}

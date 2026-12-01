@@ -946,7 +946,7 @@ impl Monos {
                 let source = id.clone();
                 this.observations.push(cx.subscribe(
                     &transcript,
-                    move |this, _, event: &cards::CardAction, cx| {
+                    move |this, _, event: &crate::transcript::CardAction, cx| {
                         this.card_action(&source, &event.0, cx)
                     },
                 ));

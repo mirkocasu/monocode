@@ -1,4 +1,6 @@
 pub(crate) mod attachments;
+pub(crate) mod cards;
+pub(crate) use cards::{CardAction, Cards};
 pub(crate) mod dates;
 mod drafts;
 mod fence_highlights;
@@ -760,6 +762,7 @@ pub(crate) struct TranscriptView {
     mono_groups: std::cell::RefCell<HashMap<usize, usize>>,
     /// The Mono's mascot, colour and name, which sign its turns.
     mono_look: Option<(String, u32, SharedString)>,
+    cards: Option<Cards>,
     /// The turn whose actions show, and since when, as `.turn-actions-hover`.
     hovered_turn: Option<(usize, Instant)>,
     /// The prompt message whose copy action shows.
@@ -883,8 +886,9 @@ impl TranscriptView {
         view
     }
     /// AgentTranscript with `agentMascot`, `bottomAligned` and `inlineWork`.
-    pub(crate) fn mono_mode(&mut self, mascot: &str, color: u32, name: &str) {
+    pub(crate) fn mono_mode(&mut self, mascot: &str, color: u32, name: &str, cards: Cards) {
         self.mono_look = Some((mascot.into(), color, name.to_owned().into()));
+        self.cards = Some(cards);
         if self.mono {
             return;
         }
@@ -1307,7 +1311,8 @@ impl TranscriptView {
         label: Option<String>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let Some((mascot, color, name)) = self.mono_look.clone() else {
+        let (Some((mascot, color, name)), Some(cards)) = (self.mono_look.clone(), self.cards)
+        else {
             return div().into_any_element();
         };
         // As a model's "Worked for" line: the Mono's mascot on a tile, then
@@ -1324,7 +1329,7 @@ impl TranscriptView {
                 crate::tab_tile::mark_tile(
                     &crate::tab_tile::ACTIVITY_TILE,
                     crate::tab_tile::Face::Neutral,
-                    crate::monos::avatar::avatar(&mascot, color, "idle", 14., true),
+                    (cards.avatar)(&mascot, color),
                 )
                 .flex_shrink_0(),
             )
@@ -1977,6 +1982,9 @@ impl TranscriptView {
     fn launch_row(&mut self, ix: usize, id: i64, cx: &mut Context<Self>) -> gpui::AnyElement {
         let (top, bottom) = self.mono_card_spacing(ix);
         let view = self.launches.get(&id).cloned();
+        let card = self
+            .cards
+            .map(|cards| (cards.launch)(id, view.as_ref(), cx));
         div()
             .w_full()
             .flex()
@@ -1989,7 +1997,7 @@ impl TranscriptView {
                     .px(px(COLUMN_PAD))
                     .pt(px(top))
                     .pb(px(bottom))
-                    .child(crate::monos::cards::launch(id, view.as_ref(), cx)),
+                    .children(card),
             )
             .into_any_element()
     }
@@ -2557,6 +2565,7 @@ impl TranscriptView {
             mono: false,
             mono_groups: Default::default(),
             mono_look: None,
+            cards: None,
             hovered_turn: None,
             hovered_prompt: None,
             hovered_prompt_actions: None,
@@ -4850,7 +4859,10 @@ impl TranscriptView {
             }
             Body::MonoCard(ref value) => {
                 let chosen = row.message.and_then(|message| self.reply_after(message));
-                crate::monos::cards::render(value, chosen.as_deref(), cx)
+                match self.cards {
+                    Some(cards) => (cards.card)(value, chosen.as_deref(), cx),
+                    None => div().into_any_element(),
+                }
             }
             Body::MonoDivider => mono_divider::render(),
             Body::Pending(_) | Body::Launch(_) | Body::SavedDraft => div().into_any_element(),
@@ -6930,7 +6942,7 @@ mod scroll_tests {
     ) {
         let view = cx.new(|_| {
             let mut view = TranscriptView::new();
-            view.mono_mode("cat", 0xe86b5f, "MonoCat");
+            view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
             view
         });
         view.update(cx, |view, cx| {
@@ -6953,7 +6965,7 @@ mod scroll_tests {
     fn mono_messages_stack_past_a_reaction_and_queued_bubbles_hand_over(cx: &mut TestAppContext) {
         let view = cx.new(|_| {
             let mut view = TranscriptView::new();
-            view.mono_mode("cat", 0xe86b5f, "MonoCat");
+            view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
             view
         });
         view.update(cx, |view, cx| {
@@ -7002,7 +7014,7 @@ mod scroll_tests {
     ) {
         let view = cx.new(|_| {
             let mut view = TranscriptView::new();
-            view.mono_mode("cat", 0xe86b5f, "MonoCat");
+            view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
             view
         });
         let start = serde_json::to_string(&ToolCall {
@@ -7112,7 +7124,7 @@ mod scroll_tests {
     ) {
         let view = cx.new(|_| {
             let mut view = TranscriptView::new();
-            view.mono_mode("cat", 0xe86b5f, "MonoCat");
+            view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
             view
         });
         view.update(cx, |view,cx| {
@@ -7138,7 +7150,7 @@ mod scroll_tests {
     ) {
         let view = cx.new(|_| {
             let mut view = TranscriptView::new();
-            view.mono_mode("cat", 0xe86b5f, "MonoCat");
+            view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
             view
         });
         view.update(cx, |view, cx| {
@@ -7168,75 +7180,6 @@ mod scroll_tests {
     }
 
     #[gpui::test]
-    fn mono_document_and_session_cards_are_one_line_like_react(cx: &mut TestAppContext) {
-        cx.update(|cx| cx.set_reduce_motion(true));
-        let start = serde_json::to_string(&ToolCall {
-            id: "t".into(),
-            name: "Bash".into(),
-            input: r#"{"command":"monocode app sessions.start --json {}"}"#.into(),
-            output: r#"{"ok":true,"result":{"sessionId":7,"accepted":true}}"#.into(),
-            state: ToolState::Completed,
-            panel: None,
-            display: None,
-        })
-        .unwrap();
-        let window = cx.update(|cx| {
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        point(px(0.), px(0.)),
-                        size(px(900.), px(600.)),
-                    ))),
-                    ..Default::default()
-                },
-                |_, cx| {
-                    cx.new(|cx| {
-                        let mut view = TranscriptView::new();
-                        view.mono_mode("cat", 0xe86b5f, "MonoCat");
-                        view.patch(
-                            0,
-                            vec![
-                                row("user", "Start one and write it up"),
-                                row("tool", &start),
-                                row("assistant", "Started it."),
-                                row(
-                                    "mono-card",
-                                    r#"{"id":"c","type":"document","documentId":"d","title":"Test Document"}"#,
-                                ),
-                            ],
-                            cx,
-                        );
-                        view.set_launches(
-                            HashMap::from([(
-                                7,
-                                LaunchView {
-                                    title: "Fix the composer".into(),
-                                    state: "working",
-                                    harness: "codex".into(),
-                                    cwd: "/tmp/project".into(),
-                                },
-                            )]),
-                            cx,
-                        );
-                        view
-                    })
-                },
-            )
-            .unwrap()
-        });
-        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
-        visual.run_until_parked();
-        let document = visual.debug_bounds("mono-artifact-card").unwrap();
-        let session = visual.debug_bounds("mono-launch-card-7").unwrap();
-        // ArtifactCard: min-h-[38px] and w-fit; LaunchedSessionCard: py-1.5
-        // around its project chip, both at most 24rem wide.
-        assert_eq!(document.size.height, px(38.));
-        assert!(document.size.width < px(384.));
-        assert_eq!(session.size.height, px(40.));
-        assert!(session.size.width <= px(384.));
-    }
-
-    #[gpui::test]
     fn mono_chat_rests_on_the_composer_and_slides_sent_messages_in(cx: &mut TestAppContext) {
         let window = cx.update(|cx| {
             cx.open_window(
@@ -7250,7 +7193,7 @@ mod scroll_tests {
                 |_, cx| {
                     cx.new(|_| {
                         let mut view = TranscriptView::new();
-                        view.mono_mode("cat", 0xe86b5f, "MonoCat");
+                        view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
                         view
                     })
                 },
