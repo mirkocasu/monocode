@@ -6,7 +6,39 @@ use crate::{
     theme::*,
 };
 use gpui::{Context, EventEmitter, FontWeight, Render, Role, Window, div, img, prelude::*, px};
-use monocode_core::{app_update::INSTALLED_UPDATE_KEY as MARKER, store::Store};
+use monocode_core::{
+    app_update::{INSTALLED_UPDATE_KEY as MARKER, RELEASE_NOTES_KEY as NOTES},
+    store::Store,
+};
+
+/// Records the install about to start: the marker the relaunched app shows
+/// once, and the release notes What's New reads.
+pub(crate) fn record_install(store: &Store, version: &str, notes: &str) -> Result<(), String> {
+    store.save_setting(
+        MARKER,
+        &serde_json::json!({ "version": version }).to_string(),
+    )?;
+    store.save_setting(
+        NOTES,
+        &serde_json::json!({ "version": version, "body": notes }).to_string(),
+    )
+}
+
+/// Forgets the marker of an install that did not happen.
+pub(crate) fn clear_install_marker(store: &Store) -> Result<(), String> {
+    store.save_setting(MARKER, "")
+}
+
+/// The release notes recorded for exactly `version`.
+pub(crate) fn recorded_notes(store: &Store, version: &str) -> Result<Option<String>, String> {
+    let Some(raw) = store.setting(NOTES)? else {
+        return Ok(None);
+    };
+    let notes = serde_json::from_str::<serde_json::Value>(&raw).ok();
+    Ok(notes
+        .filter(|notes| notes["version"].as_str() == Some(version))
+        .and_then(|notes| notes["body"].as_str().map(str::to_owned)))
+}
 
 /// Show the marker once, after the expected version is actually running. The
 /// settings abstraction has no delete operation, so an empty value is cleared.
@@ -28,7 +60,7 @@ pub(crate) fn consume_installed_update(store: &Store) -> Result<Option<String>, 
     if version.as_deref() != Some(super::updater::version()) {
         return Ok(None);
     }
-    store.save_setting(MARKER, "")?;
+    clear_install_marker(store)?;
     Ok(version)
 }
 pub(crate) enum AppUpdateEvent {
@@ -347,6 +379,31 @@ impl Render for WhatsNew {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_recorded_install_shows_once_and_its_notes_match_only_its_version() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let running = super::super::updater::version();
+        record_install(&store, running, "What changed").unwrap();
+        assert_eq!(
+            recorded_notes(&store, running).unwrap().as_deref(),
+            Some("What changed")
+        );
+        assert_eq!(recorded_notes(&store, "0.0.1").unwrap(), None);
+        assert_eq!(
+            consume_installed_update(&store).unwrap().as_deref(),
+            Some(running)
+        );
+        assert_eq!(consume_installed_update(&store).unwrap(), None);
+        record_install(&store, running, "again").unwrap();
+        clear_install_marker(&store).unwrap();
+        assert_eq!(consume_installed_update(&store).unwrap(), None);
+        assert_eq!(
+            recorded_notes(&store, running).unwrap().as_deref(),
+            Some("again"),
+            "notes outlive the marker"
+        );
+    }
+
     #[test]
     fn installed_notice_requires_the_running_version_and_is_consumed_once() {
         let store = Store::open(std::path::Path::new(":memory:")).unwrap();

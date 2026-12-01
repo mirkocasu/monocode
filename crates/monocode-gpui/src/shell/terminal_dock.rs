@@ -226,7 +226,7 @@ impl Shell {
             && self
                 .right_panel
                 .as_ref()
-                .is_some_and(|p| p.read(cx).tab() == crate::right_panel::RightTab::Terminal)
+                .is_some_and(|p| p.read(cx).tab(cx) == crate::right_panel::RightTab::Terminal)
     }
     /// The panel's Terminal tab always has a shell to show.
     pub(super) fn ensure_panel_terminal(&mut self, cx: &mut Context<Self>) {
@@ -1172,9 +1172,9 @@ mod tests {
                 assert!(shell.workspace.right_panel_open);
                 assert_eq!(shell.terminals[&project].len(), 1);
                 let panel = shell.right_panel.clone().unwrap();
-                assert_eq!(panel.read(cx).tab(), RightTab::Terminal);
+                assert_eq!(panel.read(cx).tab(cx), RightTab::Terminal);
                 assert_eq!(
-                    panel.read(cx).tabs(),
+                    panel.read(cx).tabs.read(cx).tabs(),
                     [RightTab::Files, RightTab::Terminal, RightTab::Graph]
                 );
             })
@@ -1205,8 +1205,15 @@ mod tests {
                 shell.workspace.preferences.set_terminal_placement("bottom");
                 shell.apply_preferences(cx);
                 let panel = shell.right_panel.clone().unwrap();
-                assert_eq!(panel.read(cx).tab(), RightTab::Files);
-                assert!(!panel.read(cx).tabs().contains(&RightTab::Terminal));
+                assert_eq!(panel.read(cx).tab(cx), RightTab::Files);
+                assert!(
+                    !panel
+                        .read(cx)
+                        .tabs
+                        .read(cx)
+                        .tabs()
+                        .contains(&RightTab::Terminal)
+                );
                 shell.toggle_terminal(window, cx);
                 assert!(shell.workspace.docks[&shell.workspace.project].open);
                 shell.toggle_terminal(window, cx);

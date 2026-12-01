@@ -4,7 +4,7 @@
 use crate::{
     changes::Changes,
     explorer::Explorer,
-    git_status::{GitChanged, ProjectGit},
+    git_status::ProjectGit,
     history::History,
     project_tabs::{TabLabel, TabReveal, tab_button},
     theme::*,
@@ -12,7 +12,7 @@ use crate::{
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable, FontFeatures,
     FontWeight, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Role, SharedString,
-    Stateful, StyleRefinement, Subscription, WeakEntity, Window, div, prelude::*, px,
+    Stateful, StyleRefinement, Subscription, Window, div, prelude::*, px,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -230,92 +230,39 @@ struct TabDrag {
     active: bool,
 }
 
-/// The title-bar strip observes the panel so selection and drag motion
-/// repaint independently of the cached pane and session tabs.
+/// The title-bar strip. It owns the selection, the saved order and the drag,
+/// so it repaints on its own changes and not on the panel's.
 pub(crate) struct ProjectTabs {
-    panel: WeakEntity<RightPanel>,
-    _subscription: Subscription,
-}
-
-impl Render for ProjectTabs {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.panel
-            .update(cx, |panel, cx| panel.tab_strip(window, cx))
-            .unwrap_or_else(|_| div().into_any_element())
-    }
-}
-
-pub(crate) struct RightPanel {
-    pub tabs: Entity<ProjectTabs>,
-    pub explorer: Entity<Explorer>,
-    pub changes: Entity<Changes>,
-    pub history: Entity<History>,
-    focus: FocusHandle,
-    tab: RightTab,
+    pub(crate) tab: RightTab,
     order: Vec<RightTab>,
-    shown: bool,
-    sidebar_tab: Option<RightTab>,
     /// Whether the Terminal tab follows the others; the shell draws its pane.
     terminal_tab: bool,
-    /// Classic reserves the title bar's height; rounded content starts at
-    /// the card's top edge, below the window-wide title bar.
-    top_inset: f32,
     tab_width: f32,
     drag: Option<TabDrag>,
     reveal: Option<TabReveal>,
     skip_click: bool,
     tab_bounds: Vec<crate::popover::AnchorSlot>,
-    _subscriptions: Vec<Subscription>,
-}
-impl EventEmitter<PanelEvent> for RightPanel {}
-impl Focusable for RightPanel {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
-    }
 }
 
-impl RightPanel {
-    pub(crate) fn new(
-        git: Entity<ProjectGit>,
-        tab: RightTab,
-        order: Vec<RightTab>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let explorer = cx.new(|cx| Explorer::new(git.clone(), window, cx));
-        let changes = cx.new(|cx| Changes::new(git.clone(), window, cx));
-        let history = cx.new(|cx| History::new(git.clone(), window, cx));
-        let subscriptions = vec![
-            cx.observe(&git, |_, _, cx| cx.notify()),
-            cx.subscribe(&git, |_, _, _: &GitChanged, cx| cx.notify()),
-        ];
-        let panel = cx.entity();
-        let tabs = cx.new(|cx| ProjectTabs {
-            panel: panel.downgrade(),
-            _subscription: cx.observe(&panel, |_, _, cx| cx.notify()),
-        });
+pub(crate) enum StripEvent {
+    Selected(RightTab),
+    Reordered(Vec<RightTab>),
+    Clicked,
+}
+impl EventEmitter<StripEvent> for ProjectTabs {}
+
+impl ProjectTabs {
+    fn new(tab: RightTab, order: &[RightTab]) -> Self {
         Self {
-            tabs,
-            focus: cx.focus_handle(),
-            explorer,
-            changes,
-            history,
             tab,
-            order: RightTab::normalize(&order),
-            shown: false,
-            sidebar_tab: None,
+            order: RightTab::normalize(order),
             terminal_tab: false,
-            top_inset: 0.,
             tab_width: tabs_width(3),
             drag: None,
             reveal: None,
             skip_click: false,
             tab_bounds: (0..4).map(|_| Default::default()).collect(),
-            _subscriptions: subscriptions,
         }
-    }
-    pub(crate) fn tab(&self) -> RightTab {
-        self.tab
     }
     /// The tabs in strip order: the saved two, with Terminal between them
     /// when enabled.
@@ -326,8 +273,7 @@ impl RightPanel {
         }
         tabs
     }
-    /// Adds or removes the Terminal tab; Explorer takes over when it goes.
-    pub(crate) fn set_terminal_tab(&mut self, enabled: bool, cx: &mut Context<Self>) {
+    fn set_terminal_tab(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.terminal_tab == enabled {
             return;
         }
@@ -337,77 +283,20 @@ impl RightPanel {
         }
         cx.notify();
     }
-    pub(crate) fn set_show_excluded(&mut self, show: bool, cx: &mut Context<Self>) {
-        self.explorer
-            .update(cx, |explorer, cx| explorer.set_show_excluded(show, cx));
-    }
-    pub(crate) fn top_inset(&self) -> f32 {
-        self.top_inset
-    }
-    pub(crate) fn set_top_inset(&mut self, height: f32, cx: &mut Context<Self>) {
-        if self.top_inset != height {
-            self.top_inset = height;
-            cx.notify();
-        }
-    }
-    pub(crate) fn set_tab_width(&mut self, width: f32, cx: &mut Context<Self>) {
+    fn set_width(&mut self, width: f32, cx: &mut Context<Self>) {
         if self.tab_width != width {
             self.tab_width = width;
             cx.notify();
         }
     }
-    /// The panes read and poll only while their tab is on screen.
-    pub(crate) fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
-        if self.shown == shown {
-            return;
-        }
-        self.shown = shown;
-        self.sync_panes(cx);
-    }
-    pub(crate) fn select(&mut self, tab: RightTab, cx: &mut Context<Self>) {
+    fn select(&mut self, tab: RightTab, cx: &mut Context<Self>) {
         if self.tab != tab {
             self.reveal = Some(TabReveal::new(tab, self.tab));
         }
         self.tab = tab;
-        self.sync_panes(cx);
-        cx.emit(PanelEvent::Tab(tab));
+        cx.emit(StripEvent::Selected(tab));
         cx.notify();
     }
-    pub(crate) fn set_sidebar_tab(&mut self, tab: Option<RightTab>, cx: &mut Context<Self>) {
-        if self.sidebar_tab != tab {
-            self.sidebar_tab = tab;
-            self.sync_panes(cx);
-        }
-    }
-    fn sync_panes(&mut self, cx: &mut Context<Self>) {
-        let (shown, tab) = match self.sidebar_tab {
-            Some(tab) => (true, tab),
-            None => (self.shown, self.tab),
-        };
-        self.explorer.update(cx, |e, cx| {
-            e.set_enabled(shown && tab == RightTab::Files, cx)
-        });
-        self.changes.update(cx, |c, cx| {
-            c.set_enabled(shown && tab == RightTab::Changes, cx)
-        });
-        self.history.update(cx, |h, cx| {
-            h.set_enabled(shown && tab == RightTab::Graph, cx)
-        });
-    }
-    pub(crate) fn focus_pane(&self, window: &mut Window, cx: &mut App) {
-        let focus = match (self.shown, self.tab) {
-            (true, RightTab::Files) => self.explorer.focus_handle(cx),
-            (true, RightTab::Graph) => self.history.focus_handle(cx),
-            _ => self.focus.clone(),
-        };
-        window.focus(&focus, cx);
-    }
-    pub(crate) fn finish_opening(&self, window: &mut Window, cx: &mut App) {
-        if self.focus.is_focused(window) {
-            self.focus_pane(window, cx);
-        }
-    }
-
     fn start_drag(&mut self, tab: RightTab, event: &MouseDownEvent) {
         self.drag = Some(TabDrag {
             tab,
@@ -484,12 +373,14 @@ impl RightPanel {
             && drag.active
         {
             self.skip_click = true;
-            cx.emit(PanelEvent::Reordered(self.order.clone()));
+            cx.emit(StripEvent::Reordered(self.order.clone()));
             cx.notify();
         }
     }
+}
 
-    fn tab_strip(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+impl Render for ProjectTabs {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let progress = self
             .reveal
             .as_ref()
@@ -549,15 +440,13 @@ impl RightPanel {
                                 this.start_drag(tab, event)
                             }),
                         )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                if std::mem::take(&mut this.skip_click) {
-                                    return;
-                                }
-                                this.select(tab, cx);
-                                this.focus_pane(window, cx);
-                            },
-                        )),
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if std::mem::take(&mut this.skip_click) {
+                                return;
+                            }
+                            this.select(tab, cx);
+                            cx.emit(StripEvent::Clicked);
+                        })),
                     )
                     .into_any_element()
             })
@@ -589,9 +478,142 @@ impl RightPanel {
     }
 }
 
+pub(crate) struct RightPanel {
+    pub tabs: Entity<ProjectTabs>,
+    pub explorer: Entity<Explorer>,
+    pub changes: Entity<Changes>,
+    pub history: Entity<History>,
+    focus: FocusHandle,
+    shown: bool,
+    sidebar_tab: Option<RightTab>,
+    /// Classic reserves the title bar's height; rounded content starts at
+    /// the card's top edge, below the window-wide title bar.
+    top_inset: f32,
+    _subscriptions: Vec<Subscription>,
+}
+impl EventEmitter<PanelEvent> for RightPanel {}
+impl Focusable for RightPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl RightPanel {
+    pub(crate) fn new(
+        git: Entity<ProjectGit>,
+        tab: RightTab,
+        order: Vec<RightTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let explorer = cx.new(|cx| Explorer::new(git.clone(), window, cx));
+        let changes = cx.new(|cx| Changes::new(git.clone(), window, cx));
+        let history = cx.new(|cx| History::new(git.clone(), window, cx));
+        let tabs = cx.new(|_| ProjectTabs::new(tab, &order));
+        let subscriptions =
+            vec![
+                cx.subscribe_in(
+                    &tabs,
+                    window,
+                    |this, _, event: &StripEvent, window, cx| match event {
+                        StripEvent::Selected(tab) => {
+                            this.sync_panes(cx);
+                            cx.emit(PanelEvent::Tab(*tab));
+                            cx.notify();
+                        }
+                        StripEvent::Reordered(order) => {
+                            cx.emit(PanelEvent::Reordered(order.clone()))
+                        }
+                        StripEvent::Clicked => this.focus_pane(window, cx),
+                    },
+                ),
+            ];
+        Self {
+            tabs,
+            focus: cx.focus_handle(),
+            explorer,
+            changes,
+            history,
+            shown: false,
+            sidebar_tab: None,
+            top_inset: 0.,
+            _subscriptions: subscriptions,
+        }
+    }
+    pub(crate) fn tab(&self, cx: &App) -> RightTab {
+        self.tabs.read(cx).tab
+    }
+    /// Adds or removes the Terminal tab; Explorer takes over when it goes.
+    pub(crate) fn set_terminal_tab(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.tabs
+            .update(cx, |tabs, cx| tabs.set_terminal_tab(enabled, cx));
+    }
+    pub(crate) fn set_show_excluded(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.explorer
+            .update(cx, |explorer, cx| explorer.set_show_excluded(show, cx));
+    }
+    pub(crate) fn top_inset(&self) -> f32 {
+        self.top_inset
+    }
+    pub(crate) fn set_top_inset(&mut self, height: f32, cx: &mut Context<Self>) {
+        if self.top_inset != height {
+            self.top_inset = height;
+            cx.notify();
+        }
+    }
+    pub(crate) fn set_tab_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        self.tabs.update(cx, |tabs, cx| tabs.set_width(width, cx));
+    }
+    /// The panes read and poll only while their tab is on screen.
+    pub(crate) fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if self.shown == shown {
+            return;
+        }
+        self.shown = shown;
+        self.sync_panes(cx);
+    }
+    pub(crate) fn select(&mut self, tab: RightTab, cx: &mut Context<Self>) {
+        self.tabs.update(cx, |tabs, cx| tabs.select(tab, cx));
+    }
+    pub(crate) fn set_sidebar_tab(&mut self, tab: Option<RightTab>, cx: &mut Context<Self>) {
+        if self.sidebar_tab != tab {
+            self.sidebar_tab = tab;
+            self.sync_panes(cx);
+        }
+    }
+    fn sync_panes(&mut self, cx: &mut Context<Self>) {
+        let (shown, tab) = match self.sidebar_tab {
+            Some(tab) => (true, tab),
+            None => (self.shown, self.tabs.read(cx).tab),
+        };
+        self.explorer.update(cx, |e, cx| {
+            e.set_enabled(shown && tab == RightTab::Files, cx)
+        });
+        self.changes.update(cx, |c, cx| {
+            c.set_enabled(shown && tab == RightTab::Changes, cx)
+        });
+        self.history.update(cx, |h, cx| {
+            h.set_enabled(shown && tab == RightTab::Graph, cx)
+        });
+    }
+    pub(crate) fn focus_pane(&self, window: &mut Window, cx: &mut App) {
+        let focus = match (self.shown, self.tab(cx)) {
+            (true, RightTab::Files) => self.explorer.focus_handle(cx),
+            (true, RightTab::Graph) => self.history.focus_handle(cx),
+            _ => self.focus.clone(),
+        };
+        window.focus(&focus, cx);
+    }
+    pub(crate) fn finish_opening(&self, window: &mut Window, cx: &mut App) {
+        if self.focus.is_focused(window) {
+            self.focus_pane(window, cx);
+        }
+    }
+}
+
 impl Render for RightPanel {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let pane: AnyElement = match self.tab {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pane: AnyElement = match self.tabs.read(cx).tab {
             RightTab::Files => self
                 .explorer
                 .clone()
@@ -635,6 +657,7 @@ impl Render for RightPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git_status::GitChanged;
     #[test]
     fn tab_order_keeps_known_tabs_once() {
         assert_eq!(
@@ -647,5 +670,72 @@ mod tests {
         );
         assert_eq!(format_integer(1234567), "1,234,567");
         assert_eq!(format_integer(12), "12");
+    }
+
+    fn open_panel(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        Entity<ProjectGit>,
+        Entity<RightPanel>,
+        &mut gpui::VisualTestContext,
+    ) {
+        let git = cx.new(|cx| ProjectGit::new("~".into(), cx));
+        let shared = git.clone();
+        let (panel, cx) = cx.add_window_view(|window, cx| {
+            RightPanel::new(shared, RightTab::Files, Vec::new(), window, cx)
+        });
+        (git, panel, cx)
+    }
+
+    #[gpui::test]
+    fn git_changes_repaint_neither_the_panel_nor_its_tab_strip(cx: &mut gpui::TestAppContext) {
+        let (git, panel, cx) = open_panel(cx);
+        cx.run_until_parked();
+        let repaints = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (seen, strip_seen) = (repaints.clone(), repaints.clone());
+        let tabs = panel.read_with(cx, |panel, _| panel.tabs.clone());
+        let _watch = cx.update(|_, cx| {
+            (
+                cx.observe(&panel, move |_, _| seen.set(seen.get() + 1)),
+                cx.observe(&tabs, move |_, _| strip_seen.set(strip_seen.get() + 1)),
+            )
+        });
+        git.update(cx, |_, cx| {
+            cx.emit(GitChanged);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(repaints.get(), 0);
+    }
+
+    #[gpui::test]
+    fn selecting_a_tab_syncs_panes_and_tells_the_shell_once(cx: &mut gpui::TestAppContext) {
+        let (_git, panel, cx) = open_panel(cx);
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = events.clone();
+        let _watch = cx.update(|_, cx| {
+            cx.subscribe(&panel, move |_, event: &PanelEvent, _| {
+                log.borrow_mut().push(match event {
+                    PanelEvent::Tab(tab) => format!("tab {tab:?}"),
+                    PanelEvent::Reordered(_) => "reordered".to_owned(),
+                })
+            })
+        });
+        panel.update(cx, |panel, cx| {
+            panel.set_terminal_tab(true, cx);
+            panel.select(RightTab::Terminal, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            panel.read_with(cx, |panel, cx| panel.tab(cx)),
+            RightTab::Terminal
+        );
+        panel.update(cx, |panel, cx| panel.set_terminal_tab(false, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            panel.read_with(cx, |panel, cx| panel.tab(cx)),
+            RightTab::Files
+        );
+        assert_eq!(*events.borrow(), ["tab Terminal", "tab Files"]);
     }
 }

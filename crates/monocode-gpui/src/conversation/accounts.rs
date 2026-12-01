@@ -65,9 +65,7 @@ impl Conversation {
                     .child("Sign in")
                     .on_click(cx.listener(move |_, _, _, cx| {
                         if let Some(center) = crate::accounts::get(cx) {
-                            center.update(cx, |center, cx| {
-                                center.begin_auth(kind, &id, action, None, cx)
-                            });
+                            center.update(cx, |center, cx| center.begin_auth(kind, &id, None, cx));
                         }
                     })),
                 )

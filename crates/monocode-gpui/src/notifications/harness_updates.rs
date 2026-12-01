@@ -248,7 +248,7 @@ impl Render for HarnessUpdates {
                                 el.child(crate::pulse::looping(
                                     "harness-update-spinner",
                                     std::time::Duration::from_secs(1),
-                                    crate::pulse::Rate::Smooth,
+                                    crate::pulse::Rate::Half,
                                     move |delta| {
                                         icon("loader", 12.).with_transformation(
                                             gpui::Transformation::rotate(gpui::percentage(delta)),

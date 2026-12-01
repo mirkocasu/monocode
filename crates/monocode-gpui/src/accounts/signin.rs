@@ -16,7 +16,6 @@ impl Accounts {
             s.surface == Surface::Footer
                 && s.kind == kind
                 && s.profile.id == id
-                && s.action == AuthAction::SignIn
                 && s.adding.is_none()
         })
     }
@@ -133,7 +132,7 @@ impl Accounts {
                         d.child(crate::pulse::looping(
                             "footer-provider-auth-spinner",
                             std::time::Duration::from_secs(1),
-                            crate::pulse::Rate::Smooth,
+                            crate::pulse::Rate::Half,
                             move |delta| {
                                 icon("refresh-cw", 14.)
                                     .text_color(button_text)
@@ -211,7 +210,6 @@ mod tests {
             accounts.signin = Some(SignIn {
                 kind: Kind::Codex,
                 profile: Profile::default(),
-                action: AuthAction::SignIn,
                 surface: Surface::InlineSettings,
                 cancel: Arc::new(AtomicBool::new(false)),
                 complete: false,
@@ -244,7 +242,6 @@ mod tests {
                 accounts.signin = Some(SignIn {
                     kind: Kind::Codex,
                     profile: Profile::default(),
-                    action: AuthAction::SignIn,
                     surface: Surface::Footer,
                     cancel: Arc::new(AtomicBool::new(false)),
                     complete: false,
@@ -303,7 +300,6 @@ mod tests {
         let waiting = |complete| SignIn {
             kind: Kind::Claude,
             profile: Profile::default(),
-            action: AuthAction::SignIn,
             surface: Surface::Footer,
             cancel: Arc::new(AtomicBool::new(false)),
             complete,

@@ -3,9 +3,51 @@ use crate::popover::MenuOpened;
 use gpui::App;
 use monocode_core::{
     accounts::Profile,
+    agent::Settings,
     response::{Target, TransferKind},
+    transcript::Row,
 };
 use std::collections::{HashMap, HashSet};
+
+/// What the transcript's message actions ask of the conversation.
+pub(crate) enum Request {
+    RemotePlan {
+        id: String,
+        text: String,
+        build: bool,
+    },
+    QuoteSelection {
+        text: String,
+    },
+    EditLastTurn {
+        turn: usize,
+    },
+    Draft {
+        send: bool,
+    },
+    SaveNote {
+        turn: usize,
+        text: String,
+        selection: bool,
+    },
+    Target {
+        turn: usize,
+        kind: TransferKind,
+        anchor: AnchorSlot,
+    },
+}
+/// A response handed to another provider, for the shell to open as a session.
+#[derive(Clone)]
+pub(crate) struct Transfer {
+    pub kind: TransferKind,
+    pub target: Target,
+    pub from: String,
+    pub turn: Vec<Row>,
+    pub through: Vec<Row>,
+    pub cwd: String,
+    pub title: String,
+    pub settings: Settings,
+}
 
 type Catalogs = Vec<(Kind, Option<Result<Vec<Model>, String>>)>;
 
