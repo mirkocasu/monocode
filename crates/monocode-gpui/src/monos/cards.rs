@@ -166,17 +166,7 @@ pub(crate) fn launch(
     // A working session's loader turns on the shared clock, at 15fps since
     // each step repaints the transcript it sits in.
     let mark = if glyph == "loader-03" {
-        crate::pulse::looping(
-            gpui::SharedString::from(format!("launch-loader-{id}")),
-            std::time::Duration::from_secs(1),
-            crate::pulse::Rate::Half,
-            move |turn| {
-                icon(glyph, 16.)
-                    .text_color(color)
-                    .with_transformation(gpui::Transformation::rotate(gpui::percentage(turn)))
-            },
-        )
-        .into_any_element()
+        crate::ui::live::turning(glyph, 16., crate::pulse::Rate::Half, color).into_any_element()
     } else {
         icon(glyph, 16.).text_color(color).into_any_element()
     };

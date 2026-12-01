@@ -1343,9 +1343,9 @@ impl TranscriptView {
                             .child(if cx.reduce_motion() {
                                 div().child(label).into_any_element()
                             } else {
-                                crate::activity::shimmer(
+                                crate::ui::live::shimmer(
                                     label,
-                                    self.started.map_or(0., |s| s.elapsed().as_secs_f32()),
+                                    self.started.unwrap_or_else(Instant::now),
                                 )
                             })
                             .when(turn < self.source.len(), |d| {
@@ -1433,7 +1433,8 @@ impl TranscriptView {
                 } else if this.hovered_prompt_actions == Some(start) {
                     this.hovered_prompt_actions = None;
                 }
-                cx.notify();
+                // The actions hang below the row, outside its height.
+                cx.notify_paint();
             }))
             .flex()
             .items_center()
@@ -1542,7 +1543,9 @@ impl TranscriptView {
         if current != self.hovered_turn.map(|(t, _)| t) {
             self.hovered_turn = current.map(|t| (t, Instant::now()));
         }
-        cx.notify();
+        // Hover fades actions in and out and shows a prompt's hanging ones;
+        // no row changes height.
+        cx.notify_paint();
     }
     /// Measures the live turn's tail before the list lays it out, so growth
     /// the list follows is painted as an offset that eases away.
@@ -2225,7 +2228,8 @@ impl TranscriptView {
         } else if self.hovered_action == Some((turn, action)) {
             self.hovered_action = None;
         }
-        cx.notify();
+        // Only a tooltip comes and goes.
+        cx.notify_paint();
     }
     fn response_actions(
         &mut self,
@@ -2756,10 +2760,9 @@ impl TranscriptView {
                         {
                             this.working_ticks += 1;
                         }
-                        // The working time redraws the whole transcript;
-                        // skip it while the tab or the app is out of view.
+                        // Skip it while the tab or the app is out of view.
                         if this.visible && crate::pulse::app_active(cx) {
-                            cx.notify_paint();
+                            cx.notify_live();
                         }
                     });
                     if alive.is_err() {
@@ -4310,7 +4313,6 @@ impl TranscriptView {
             || self
                 .prompt_rise
                 .is_some_and(|(_, born)| born.elapsed().as_secs_f32() < 0.88)
-            || self.burst.is_some_and(|burst| burst.active(now))
             || self.chat_animating();
         if smooth {
             self.frame_scheduled = true;
@@ -4321,7 +4323,7 @@ impl TranscriptView {
             // frames reuse the parsed blocks, prepared text and measured rows.
             self.frame_scheduled = true;
             let view = cx.entity().downgrade();
-            crate::pulse::request_frame(crate::pulse::Rate::Smooth, window, cx, move |cx| {
+            crate::pulse::request_frame(crate::pulse::Rate::Smooth, cx, move |cx| {
                 let _ = view.update(cx, |this, cx| this.animate_frame(cx));
             });
         }
@@ -4939,7 +4941,7 @@ impl TranscriptView {
                 let work_tile = self
                     .work_tiles
                     .entry(turn)
-                    .or_insert_with(|| cx.new(|_| crate::phase_tile::PhaseTile::new(turn)))
+                    .or_insert_with(|| cx.new(|_| crate::phase_tile::PhaseTile::new()))
                     .clone();
                 // Only a fold that opens shows the chevron; a header that just
                 // labels unfolded work keeps the logo.
@@ -4986,13 +4988,23 @@ impl TranscriptView {
                         })
                     })
                     .child(div().min_w_0().flex_1().truncate().child(
-                        if live && !cx.reduce_motion() {
-                            crate::activity::shimmer(
-                                title,
-                                self.started.map_or(0., |s| s.elapsed().as_secs_f32()),
-                            )
-                        } else {
-                            div().child(title).into_any_element()
+                        match self.started.filter(|_| live) {
+                            // The clock and the sweep repaint only the title.
+                            Some(started) => {
+                                let model = model.map(str::to_owned);
+                                crate::ui::live::ticking_title(
+                                    started,
+                                    !cx.reduce_motion(),
+                                    move |elapsed| {
+                                        work_title(
+                                            model.as_deref(),
+                                            Some(elapsed.as_millis() as u64),
+                                            true,
+                                        )
+                                    },
+                                )
+                            }
+                            None => div().child(title).into_any_element(),
                         },
                     ))
                     .when(expandable, |d| d.hover(|s| s.text_color(content(0.8))))
@@ -5024,7 +5036,7 @@ impl TranscriptView {
                 let phase_tile = self
                     .phase_tiles
                     .entry(group)
-                    .or_insert_with(|| cx.new(|_| crate::phase_tile::PhaseTile::new(group)))
+                    .or_insert_with(|| cx.new(|_| crate::phase_tile::PhaseTile::new()))
                     .clone();
                 let spinning = active && !cx.reduce_motion();
                 // A running phase keeps its spinner unless pointed at.
@@ -5065,9 +5077,9 @@ impl TranscriptView {
                     )
                     .child(div().min_w_0().flex_1().truncate().child(
                         if active && !cx.reduce_motion() {
-                            crate::activity::shimmer(
+                            crate::ui::live::shimmer(
                                 title,
-                                self.started.map_or(0., |s| s.elapsed().as_secs_f32()),
+                                self.started.unwrap_or_else(Instant::now),
                             )
                         } else {
                             div().child(title).into_any_element()
@@ -5114,10 +5126,7 @@ impl TranscriptView {
                             crate::tab_tile::mark_tile(
                                 &tile,
                                 crate::tab_tile::Face::Neutral,
-                                crate::session_mark::spinner(
-                                    ("tool-loader", message_start),
-                                    crate::pulse::Rate::Half,
-                                ),
+                                crate::ui::live::spinner(crate::pulse::Rate::Half),
                             )
                         } else {
                             let glyph =
@@ -5254,7 +5263,6 @@ impl TranscriptView {
                 let burst = self.burst.filter(|burst| {
                     user && first && burst.prompt == message_start && burst.active(self.frame_now)
                 });
-                let now = self.frame_now;
                 // UserLinkPreview: the prompt's first link, drawn in its chunk.
                 let message_link = self.messages[row.message].user_link.clone();
                 let link = message_link
@@ -5311,7 +5319,7 @@ impl TranscriptView {
                                         if let Some(burst) =
                                             burst.filter(crate::motion::burst::Burst::behind_text)
                                         {
-                                            burst.paint(bounds, corners, now, window, cx);
+                                            burst.paint_live(bounds, corners, window, cx);
                                         }
                                     },
                                 )
@@ -5366,7 +5374,6 @@ impl TranscriptView {
                         })
                     })
                     .children(burst.filter(|burst| !burst.behind_text()).map(|burst| {
-                        let now = self.frame_now;
                         canvas(
                             |_, _, _| {},
                             move |bounds, _, window, cx| {
@@ -5379,7 +5386,7 @@ impl TranscriptView {
                                     bottom_left: bottom,
                                     bottom_right: bottom,
                                 };
-                                burst.paint(bounds, corners, now, window, cx);
+                                burst.paint_live(bounds, corners, window, cx);
                             },
                         )
                         .absolute()

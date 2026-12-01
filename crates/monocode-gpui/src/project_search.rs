@@ -5,7 +5,7 @@ use crate::{
     git_status::checkout,
     input::{self, Input},
     theme::*,
-    ui::{DANGER, spinner, stroke, tabular},
+    ui::{DANGER, stroke, tabular},
 };
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle, Role,
@@ -594,7 +594,7 @@ impl Render for ProjectSearch {
                         content(0.45)
                     })
                     .when(self.loading, |d| {
-                        d.child(spinner("project-search-spinner", "loader", 12.))
+                        d.child(crate::ui::live::loader("loader", 12.))
                     })
                     .child(div().min_w_0().flex_1().child(status)),
             )

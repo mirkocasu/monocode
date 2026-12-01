@@ -130,17 +130,11 @@ impl Accounts {
                         d.cursor_pointer().hover(|s| s.bg(content(0.85)))
                     })
                     .when(running, |d| {
-                        d.child(crate::pulse::looping(
-                            "footer-provider-auth-spinner",
-                            std::time::Duration::from_secs(1),
+                        d.child(crate::ui::live::turning(
+                            "refresh-cw",
+                            14.,
                             crate::pulse::Rate::Half,
-                            move |delta| {
-                                icon("refresh-cw", 14.)
-                                    .text_color(button_text)
-                                    .with_transformation(gpui::Transformation::rotate(
-                                        gpui::percentage(delta),
-                                    ))
-                            },
+                            button_text,
                         ))
                     })
                     .when(complete, |d| {

@@ -584,7 +584,7 @@ fn header_action(
         .when(!enabled, |d| d.opacity(0.4))
         .when(enabled, |d| d.hover(|s| s.bg(content(0.05))))
         .child(if spinning {
-            spinner(id, path, side)
+            crate::ui::live::loader(path, side).into_any_element()
         } else {
             icon(path, side)
                 .text_color(content(0.5))

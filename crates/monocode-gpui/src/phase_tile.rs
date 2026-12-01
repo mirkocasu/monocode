@@ -22,7 +22,6 @@ use std::time::{Duration, Instant};
 const MORPH: f32 = 0.3;
 
 pub(crate) struct PhaseTile {
-    group: usize,
     mark: Mark,
     /// The phase is running: its spinner stands in for the glyph.
     spinning: bool,
@@ -36,9 +35,8 @@ pub(crate) struct PhaseTile {
 }
 
 impl PhaseTile {
-    pub(crate) fn new(group: usize) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            group,
             mark: Mark::Work("terminal"),
             spinning: false,
             open: false,
@@ -118,11 +116,7 @@ impl Render for PhaseTile {
         let (face, mark, ink) = if self.spinning {
             (
                 tab_tile::Face::Neutral,
-                crate::session_mark::spinner(
-                    ("phase-loader", self.group),
-                    crate::pulse::Rate::Half,
-                )
-                .into_any_element(),
+                crate::ui::live::spinner(crate::pulse::Rate::Half).into_any_element(),
                 tab_tile::tile_ink(),
             )
         } else {
@@ -155,7 +149,7 @@ mod tests {
 
     #[test]
     fn reduced_motion_snaps_the_chevron_without_asking_for_frames() {
-        let mut tile = PhaseTile::new(0);
+        let mut tile = PhaseTile::new();
         tile.hovered = true;
         assert_eq!(tile.step(true, Instant::now()), (1., false));
         tile.hovered = false;

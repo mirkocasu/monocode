@@ -143,13 +143,48 @@ pub(crate) fn pointer(bounds: Bounds<Pixels>, window: &Window) -> Option<(f32, f
     })
 }
 
-/// A chart canvas that repaints as the pointer moves over it and leaves.
-pub(crate) fn hoverable(id: gpui::SharedString) -> gpui::Stateful<gpui::Div> {
-    use gpui::{InteractiveElement, StatefulInteractiveElement, div};
+/// A chart canvas drawn by `paint`, which repaints as the pointer moves over
+/// it and leaves. The paint is live paint, so the pointer redraws only the
+/// chart, not the view it sits in.
+pub(crate) fn hoverable(
+    id: gpui::SharedString,
+    paint: impl Fn(Bounds<Pixels>, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    use gpui::{
+        InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, canvas, div,
+    };
+    let view = Rc::new(Cell::new(None));
+    let repaint = {
+        let view = view.clone();
+        move |cx: &mut App| {
+            if let Some(view) = view.get() {
+                cx.notify_live(view);
+            }
+        }
+    };
+    let paint = Rc::new(paint);
     div()
         .id(id)
-        .on_mouse_move(|_, window, _| window.refresh())
-        .on_hover(|_, window, _| window.refresh())
+        .on_mouse_move({
+            let repaint = repaint.clone();
+            move |_, _, cx| repaint(cx)
+        })
+        .on_hover(move |_, _, cx| repaint(cx))
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| {
+                    view.set(Some(window.current_view()));
+                    let paint = paint.clone();
+                    window.paint_live(
+                        bounds,
+                        move |bounds, window, cx| paint(bounds, window, cx),
+                        cx,
+                    );
+                },
+            )
+            .size_full(),
+        )
 }
 
 /// The details card next to a hovered point: a title, then one row per
@@ -459,6 +494,44 @@ mod tests {
             0.,
             "a new clock starts over"
         );
+    }
+
+    #[gpui::test]
+    fn the_pointer_over_a_chart_repaints_only_the_chart(cx: &mut gpui::TestAppContext) {
+        use gpui::{Context, Render, div, point, prelude::*};
+        use std::cell::Cell;
+
+        struct Chart {
+            renders: Rc<Cell<usize>>,
+            hovers: Rc<Cell<usize>>,
+        }
+        impl Render for Chart {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let hovers = self.hovers.clone();
+                div().size(px(200.)).child(
+                    hoverable("chart".into(), move |bounds, window, _| {
+                        if pointer(bounds, window).is_some() {
+                            hovers.set(hovers.get() + 1);
+                        }
+                    })
+                    .size_full(),
+                )
+            }
+        }
+        let (renders, hovers) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let (_, cx) = cx.add_window_view(|_, _| Chart {
+            renders: renders.clone(),
+            hovers: hovers.clone(),
+        });
+        cx.run_until_parked();
+        let rendered = renders.get();
+        for x in [40., 60., 80.] {
+            cx.simulate_mouse_move(point(px(x), px(50.)), None, Default::default());
+            cx.run_until_parked();
+        }
+        assert_eq!(renders.get(), rendered, "nothing renders for the pointer");
+        assert!(hovers.get() >= 3, "each move repaints the hovered chart");
     }
 
     #[gpui::test]

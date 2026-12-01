@@ -10,6 +10,7 @@ pub(crate) mod dismiss;
 pub(crate) mod feedback;
 pub(crate) mod format;
 pub(crate) mod glass;
+pub(crate) mod live;
 pub(crate) mod titlebar;
 pub(crate) mod widgets;
 #[cfg(any(target_os = "linux", target_os = "windows"))]

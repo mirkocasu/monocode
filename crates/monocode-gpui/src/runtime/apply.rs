@@ -16,6 +16,10 @@ impl Conversation {
         }
         let source_selected = this.summary.provider == run.source_provider
             && this.settings.account.id == run.source_account;
+        // Rows, turn ids and metrics go to the transcript, which redraws on
+        // its own; anything else may show in the composer or the chrome.
+        let composer_changed = !carries_only_transcript(&update);
+        let (status, sending) = (this.status.clone(), this.follow_ups.sending.clone());
         if let Some(cwd) = update.worktree_cwd
             && (this.settings.worktree_cwd.as_ref() != Some(&cwd) || this.settings.new_worktree)
         {
@@ -296,6 +300,58 @@ impl Conversation {
             cx.emit(SessionChanged);
         }
         this.pump_follow_ups(cx);
-        cx.notify();
+        if composer_changed || this.status != status || this.follow_ups.sending != sending {
+            cx.notify();
+        }
     }
+}
+
+fn carries_only_transcript(update: &Update) -> bool {
+    let Update {
+        worktree_cwd,
+        commands,
+        provider_turn_id: _,
+        turn_ready,
+        follow_up_delivered,
+        follow_up_errors,
+        delivered,
+        start: _,
+        rows: _,
+        provider_id,
+        model,
+        config_model,
+        config_settings,
+        title,
+        context,
+        metrics: _,
+        usage_limit,
+        background,
+        approvals,
+        approvals_resolved,
+        questions,
+        questions_resolved,
+        handoff,
+        status: _,
+        end,
+    } = update;
+    worktree_cwd.is_none()
+        && commands.is_none()
+        && !turn_ready
+        && follow_up_delivered.is_empty()
+        && follow_up_errors.is_empty()
+        && delivered.is_none()
+        && provider_id.is_none()
+        && model.is_none()
+        && config_model.is_none()
+        && config_settings.is_none()
+        && title.is_none()
+        && context.is_none()
+        && usage_limit.is_none()
+        && background.is_none()
+        && approvals.is_empty()
+        && approvals_resolved.is_empty()
+        && questions.is_empty()
+        && questions_resolved.is_empty()
+        && handoff.is_none()
+        && end.is_none()
 }

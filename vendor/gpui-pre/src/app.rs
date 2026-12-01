@@ -3080,6 +3080,24 @@ impl App {
         self.notify_windows(entity_id, false);
     }
 
+    /// Runs the live paint of `entity_id`'s view again on the next frame,
+    /// without rendering it or any view around it, and without notifying its
+    /// observers. See [`Window::paint_live`].
+    pub fn notify_live(&mut self, entity_id: EntityId) {
+        let Some(window_invalidators) = self.window_invalidators_by_entity.get(&entity_id) else {
+            return;
+        };
+        for (window_id, invalidator) in window_invalidators {
+            if self
+                .tracked_entities
+                .get(window_id)
+                .is_some_and(|set| set.contains(&entity_id))
+            {
+                invalidator.invalidate_view_live(entity_id);
+            }
+        }
+    }
+
     fn notify_windows(&mut self, entity_id: EntityId, layout: bool) {
         let window_invalidators = mem::take(
             self.window_invalidators_by_entity

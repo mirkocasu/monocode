@@ -369,17 +369,8 @@ pub(crate) fn row(entity: Entity<Updater>, cx: &App) -> gpui::AnyElement {
         state.progress_label()
     };
     let glyph = if state.busy() {
-        crate::pulse::looping(
-            "native-update-spin",
-            Duration::from_secs(1),
-            crate::pulse::Rate::Half,
-            |turn| {
-                icon("loader", 16.)
-                    .text_color(content(0.7))
-                    .with_transformation(gpui::Transformation::rotate(gpui::percentage(turn)))
-            },
-        )
-        .into_any_element()
+        crate::ui::live::turning("loader", 16., crate::pulse::Rate::Half, content(0.7))
+            .into_any_element()
     } else {
         icon("arrow-down-circle", 16.)
             .text_color(accent_color())
@@ -531,7 +522,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_install_spinner_turns_at_half_pace(cx: &mut TestAppContext) {
+    fn the_install_spinner_turns_without_rendering_its_host(cx: &mut TestAppContext) {
         use std::{cell::Cell, rc::Rc};
         struct Host {
             updater: Entity<Updater>,
@@ -559,6 +550,7 @@ mod tests {
         cx.executor()
             .advance_clock(std::time::Duration::from_millis(33 * 4));
         cx.run_until_parked();
-        assert_eq!(renders.get() - start, 2, "a wait of minutes ticks at 15fps");
+        assert_eq!(renders.get(), start);
+        cx.update(|_, cx| assert!(crate::pulse::running(cx)));
     }
 }

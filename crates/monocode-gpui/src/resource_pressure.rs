@@ -1,8 +1,8 @@
 // ResourcePressureNotice.tsx: a footer chip while the machine is under
 // pressure, opening the running work MonoCode owns so it can be stopped.
+use crate::theme::*;
 use crate::ui::AnchorSlot;
 use crate::ui::{icon, icon_button, provider_icon};
-use crate::{theme::*, ui::spinner};
 use gpui::{
     AnyElement, Context, EventEmitter, FocusHandle, FontWeight, Role, ScrollHandle, SharedString,
     Task, Window, div, prelude::*, px, rgb,
@@ -419,7 +419,7 @@ impl ResourceMonitor {
                                 .gap_2()
                                 .text_size(px(12.))
                                 .text_color(content(0.5))
-                                .child(spinner("resource-loading", "loader", 14.))
+                                .child(crate::ui::live::loader("loader", 14.))
                                 .child("Checking running work…"),
                         )
                     })
@@ -568,11 +568,7 @@ impl ResourceMonitor {
                                     }
                                 })
                                 .when(stopping_session, |d| {
-                                    d.child(spinner(
-                                        ("stop-session-spin", id as u64),
-                                        "loader",
-                                        12.,
-                                    ))
+                                    d.child(crate::ui::live::loader("loader", 12.))
                                 })
                                 .child(if stopping_session {
                                     "Stopping…"

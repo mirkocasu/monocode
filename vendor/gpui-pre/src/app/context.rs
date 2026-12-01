@@ -228,6 +228,12 @@ impl<'a, T: 'static> Context<'a, T> {
         self.app.notify_paint(self.entity_state.entity_id);
     }
 
+    /// Runs this view's live paint again on the next frame, without rendering
+    /// it. See [`Window::paint_live`].
+    pub fn notify_live(&mut self) {
+        self.app.notify_live(self.entity_state.entity_id);
+    }
+
     /// Spawn the future returned by the given function.
     /// The function is provided a weak handle to the entity owned by this context and a context that can be held across await points.
     /// The returned task must be held or detached.
