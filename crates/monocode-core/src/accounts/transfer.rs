@@ -122,6 +122,11 @@ fn transfer_codex(from: &Path, to: &Path, id: &str) -> Result<(), String> {
         }
     }
 
+    let edges_db = if agents.closed.is_empty() {
+        None
+    } else {
+        edges_destination(to)?
+    };
     for path in files.iter().rev() {
         let dest = rollout_dest(to, path)?;
         crate::util::fsx::copy_atomic(path, &dest)
@@ -129,10 +134,8 @@ fn transfer_codex(from: &Path, to: &Path, id: &str) -> Result<(), String> {
     }
     // Closed agents are recorded only in SQLite. Without them, resuming would
     // treat finished subagents as still open.
-    if !agents.closed.is_empty() {
-        if let Some(db) = state_db(to)? {
-            apply_agent_edges(&db, agents.closed)?;
-        }
+    if let Some(db) = edges_db {
+        apply_agent_edges(&db, agents.closed)?;
     }
     Ok(())
 }
@@ -336,6 +339,25 @@ mod tests {
             .unwrap();
         closed.sort();
         assert_eq!(closed, ["child-1", "grandchild-1"]);
+    }
+
+    #[test]
+    fn a_destination_that_cannot_record_closed_agents_is_left_untouched() {
+        let fixture = Fixture::new();
+        for id in ["root-1", "child-1"] {
+            rollout(&fixture.from(), id);
+        }
+        edges_db(&fixture.from())
+            .execute_batch("INSERT INTO thread_spawn_edges VALUES ('root-1','child-1','closed')")
+            .unwrap();
+        std::fs::create_dir_all(fixture.to()).unwrap();
+        rusqlite::Connection::open(fixture.to().join("state_5.sqlite"))
+            .unwrap()
+            .execute_batch("CREATE TABLE threads(id TEXT)")
+            .unwrap();
+
+        assert!(transfer_codex(&fixture.from(), &fixture.to(), "root-1").is_err());
+        assert!(!fixture.to().join("sessions").exists());
     }
 
     #[test]

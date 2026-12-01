@@ -92,8 +92,7 @@ pub(crate) fn spawned_agents(home: &Path, thread_id: &str) -> Result<SpawnedAgen
             .map_err(|e| e.to_string())?;
     db.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(|e| e.to_string())?;
-    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_spawn_edges')", [], |row| row.get(0)).map_err(|e| e.to_string())?;
-    if !exists {
+    if !has_edges_table(&db)? {
         return Ok(SpawnedAgents::default());
     }
     let mut statement = db.prepare("WITH RECURSIVE subtree(child) AS (SELECT child_thread_id FROM thread_spawn_edges WHERE parent_thread_id = ?1 UNION SELECT edge.child_thread_id FROM thread_spawn_edges edge JOIN subtree ON edge.parent_thread_id = subtree.child) SELECT parent_thread_id, child_thread_id, status FROM thread_spawn_edges WHERE child_thread_id IN subtree").map_err(|e| e.to_string())?;
@@ -121,6 +120,30 @@ pub(crate) fn spawned_agents(home: &Path, thread_id: &str) -> Result<SpawnedAgen
         }
     }
     Ok(agents)
+}
+
+fn has_edges_table(db: &rusqlite::Connection) -> Result<bool, String> {
+    db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_spawn_edges')", [], |row| row.get(0)).map_err(|e| e.to_string())
+}
+
+/// The destination's state database, once it is known to take spawn edges,
+/// so a transfer that cannot record them fails before copying anything.
+pub(crate) fn edges_destination(home: &Path) -> Result<Option<PathBuf>, String> {
+    let Some(path) = state_db(home)? else {
+        return Ok(None);
+    };
+    let db =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| e.to_string())?;
+    db.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|e| e.to_string())?;
+    if !has_edges_table(&db)? {
+        return Err(
+            "The selected Codex account cannot record this conversation's spawned agents yet. Open Codex with it once, then try again."
+                .into(),
+        );
+    }
+    Ok(Some(path))
 }
 
 pub(crate) fn apply_agent_edges(path: &Path, edges: Vec<AgentEdge>) -> Result<(), String> {
