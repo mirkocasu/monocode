@@ -47,7 +47,7 @@ pub(in crate::settings) struct ConnectionsState {
     answering: bool,
     generation: u64,
     poll: Option<Task<()>>,
-    timer: Option<Task<()>>,
+    timer: Option<crate::schedule::JobId>,
     refresh: Option<Task<()>>,
     progress: AnchorSlot,
     reveal_prompt: bool,
@@ -230,25 +230,23 @@ impl SettingsView {
         }
         self.initialize_connection_fields(cx);
         self.refresh_connections(cx);
-        self.connections.timer = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(10))
-                    .await;
-                if this
-                    .update(cx, |this, cx| this.refresh_connections(cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        }));
+        self.connections.timer = Some(crate::schedule::every(
+            cx,
+            Duration::from_secs(10),
+            crate::schedule::Rule::Visible,
+            |this: &mut Self, _, cx| {
+                this.refresh_connections(cx);
+                crate::schedule::Next::Every
+            },
+        ));
     }
 
     /// Another page takes over: stop checking the machines, but let a
     /// connection in progress run on, so its progress is there on return.
     pub(in crate::settings) fn pause_connections(&mut self, cx: &mut Context<Self>) {
-        self.connections.timer = None;
+        if let Some(timer) = self.connections.timer.take() {
+            crate::schedule::cancel(timer, cx);
+        }
         self.connections.refresh = None;
         self.connections.removing = None;
         self.clear_connection_field(ANSWER, cx);
@@ -368,6 +366,18 @@ impl SettingsView {
                 match result {
                     Ok((machines, statuses)) => {
                         this.connections.machines = machines;
+                        let listed: HashSet<&str> = this
+                            .connections
+                            .machines
+                            .iter()
+                            .map(|m| m.id.as_str())
+                            .collect();
+                        this.connections
+                            .status
+                            .retain(|id, _| listed.contains(id.as_str()));
+                        this.connections
+                            .needs_update
+                            .retain(|id| listed.contains(id.as_str()));
                         for (id, health) in statuses {
                             match health {
                                 Ok(health) => {

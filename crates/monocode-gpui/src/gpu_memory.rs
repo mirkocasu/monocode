@@ -4,6 +4,7 @@
 //! no recent frame drew are evicted once the atlas passes its budget; once the
 //! app has been in the background a while, everything is dropped and only what
 //! is on screen comes back.
+use crate::schedule::{self, Next, Rule, Visibility};
 use gpui::{App, AtlasUsage};
 use std::time::{Duration, Instant};
 
@@ -59,24 +60,31 @@ impl Governor {
             Step::Wait
         }
     }
+
+    /// Nothing is left to do until a window is shown again: it cannot draw
+    /// into the atlas while hidden, and this stretch's clear has run.
+    fn settled(&self, visibility: Visibility, usage: AtlasUsage) -> bool {
+        !visibility.is_visible()
+            && self.cleared_frames == Some(usage.frames)
+            && usage.bytes <= ATLAS_BUDGET
+    }
 }
 
 pub(crate) fn start(cx: &mut App) {
-    cx.spawn(async move |cx| {
-        let mut governor = Governor::default();
-        loop {
-            cx.background_executor().timer(CHECK).await;
-            cx.update(|cx| {
-                let usage = cx.sprite_atlas_usage();
-                match governor.step(Instant::now(), crate::pulse::app_active(cx), usage) {
-                    Step::Wait => {}
-                    Step::Evict => evict(cx),
-                    Step::Clear => clear(cx),
-                }
-            });
+    let mut governor = Governor::default();
+    schedule::every_app(cx, CHECK, Rule::Always, move |cx, tick| {
+        let usage = cx.sprite_atlas_usage();
+        match governor.step(Instant::now(), tick.visibility.is_active(), usage) {
+            Step::Wait => {}
+            Step::Evict => evict(cx),
+            Step::Clear => clear(cx),
         }
-    })
-    .detach();
+        if governor.settled(tick.visibility, usage) {
+            Next::Idle
+        } else {
+            Next::Every
+        }
+    });
 }
 
 fn evict(cx: &mut App) {
@@ -156,6 +164,29 @@ mod tests {
         assert_eq!(clears, 1);
         let at = start + AGAIN_AFTER + BACKGROUND_AFTER;
         assert_eq!(governor.step(at, false, usage(1 << 20, 1)), Step::Clear);
+    }
+
+    #[test]
+    fn a_hidden_app_stops_checking_once_its_clear_has_run() {
+        let mut governor = Governor::default();
+        let start = Instant::now();
+        let later = |seconds| start + Duration::from_secs(seconds);
+        let state = usage(5, 1);
+        governor.step(start, false, state);
+        assert!(
+            !governor.settled(Visibility::Hidden, state),
+            "the clear is still to come"
+        );
+        assert_eq!(governor.step(later(10), false, state), Step::Clear);
+        assert!(governor.settled(Visibility::Hidden, state));
+        assert!(
+            !governor.settled(Visibility::Inactive, state),
+            "a window in view can still draw"
+        );
+        assert!(
+            !governor.settled(Visibility::Hidden, usage(6, 1)),
+            "something drew since"
+        );
     }
 
     fn pixel() -> Arc<RenderImage> {

@@ -109,27 +109,22 @@ impl Shell {
             .min()
             .unwrap_or(1000);
         if !ticking {
-            self.live_tick = None;
+            if let Some(tick) = self.live_tick.take() {
+                schedule::cancel(tick, cx);
+            }
         } else if self.live_tick.is_none() {
-            self.live_tick = Some(cx.spawn(async move |this, cx| {
-                loop {
-                    let Ok(wait) = this.update(cx, |this, _| this.live_next_change) else {
-                        break;
-                    };
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(wait.max(50)))
-                        .await;
-                    // The card only matters while someone is looking at the app.
-                    let result = this.update(cx, |this, cx| {
-                        if crate::pulse::app_active(cx) {
-                            this.repaint_sidebar(cx);
-                        }
-                    });
-                    if result.is_err() {
-                        break;
-                    }
-                }
-            }));
+            // The card only matters while someone is looking at the app.
+            self.live_tick = Some(schedule::every(
+                cx,
+                std::time::Duration::from_millis(self.live_next_change.max(50)),
+                Rule::Visible,
+                |this: &mut Shell, _, cx| {
+                    this.repaint_sidebar(cx);
+                    Next::After(std::time::Duration::from_millis(
+                        this.live_next_change.max(50),
+                    ))
+                },
+            ));
         }
         if !shown {
             self.live_agents_expanded = false;

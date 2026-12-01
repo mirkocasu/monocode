@@ -40,8 +40,11 @@ impl Render for SettingsNav {
         crate::settings::nav(
             section,
             search,
-            move |section, _, cx| {
-                let _ = select.update(cx, |this, cx| this.select_settings(section, cx));
+            move |section, window, cx| {
+                let _ = select.update(cx, |this, cx| {
+                    this.settings_section_needs(section, window, cx);
+                    this.select_settings(section, cx)
+                });
             },
             move |window, cx| {
                 let _ = back.update(cx, |this, cx| this.close_settings(window, cx));
@@ -184,6 +187,7 @@ impl Shell {
         self.leave_app_search(cx);
         self.close_preview(cx);
         self.menu = None;
+        self.settings_section_needs(section, window, cx);
         if self.settings.is_some() {
             self.select_settings(section, cx);
             return;
@@ -196,7 +200,10 @@ impl Shell {
             &view,
             window,
             |this, _, event: &SettingsEvent, window, cx| match event {
-                SettingsEvent::Section(section) => this.select_settings(*section, cx),
+                SettingsEvent::Section(section) => {
+                    this.settings_section_needs(*section, window, cx);
+                    this.select_settings(*section, cx)
+                }
                 SettingsEvent::ManageInboxProvider(provider) => {
                     this.open_inbox(window, cx);
                     if let Some(inbox) = &this.inbox {
@@ -311,6 +318,18 @@ impl Shell {
         window.focus(&view.focus_handle(cx), cx);
         this_update(self, cx);
     }
+    /// The Inbox exists once something needs it: its page shows each
+    /// provider's connection, which only the Inbox knows.
+    fn settings_section_needs(
+        &mut self,
+        section: Section,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if section == Section::Inbox && !cfg!(test) {
+            self.ensure_background_inbox(window, cx);
+        }
+    }
     pub(super) fn select_settings(&mut self, section: Section, cx: &mut Context<Self>) {
         if let Some(view) = &self.settings {
             view.update(cx, |v, cx| v.select_section(section, cx));
@@ -366,7 +385,7 @@ impl Shell {
         .detach();
     }
     pub(super) fn apply_preferences(&mut self, cx: &mut Context<Self>) {
-        self.refresh_notification_permission();
+        self.refresh_notification_permission(cx);
         self.configure_quick_composer(cx);
         // Switching search styles closes an open search of the other style.
         if self

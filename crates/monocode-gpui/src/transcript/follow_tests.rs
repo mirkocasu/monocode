@@ -2920,7 +2920,7 @@ fn a_saved_draft_survives_a_rebuild_beside_a_cancelled_agent_run(cx: &mut TestAp
 
 #[gpui::test]
 fn a_quick_stop_and_restart_leaves_one_working_clock(cx: &mut TestAppContext) {
-    let view = cx.new(|_| TranscriptView::new());
+    let (view, cx) = cx.add_window_view(|_, _| TranscriptView::new());
     view.update(cx, |view, cx| {
         view.patch(0, vec![row("user", "Question")], cx);
         for _ in 0..3 {

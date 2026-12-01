@@ -14,7 +14,7 @@ use crate::notifications::{
     updater::{self, Event as UpdaterEvent, Updater},
 };
 use crate::ui::icon_button;
-use std::{sync::mpsc::Receiver, time::Duration};
+use std::time::Duration;
 
 pub(super) struct State {
     pub region: AnchorSlot,
@@ -37,14 +37,14 @@ pub(super) struct State {
     linked_seen_writes: Option<gpui::Task<()>>,
     pub(super) whats_new: Option<(Entity<WhatsNew>, Subscription, FocusHandle)>,
     permission: Permission,
-    permission_probe: Option<Receiver<Permission>>,
+    permission_probe: Option<gpui::Task<()>>,
+    clicks: Option<gpui::Task<()>>,
     announcements: approvals::InputAnnouncements,
     responding: HashSet<i64>,
     sequence: u64,
     badge: usize,
     sounds_enabled: bool,
     sounds_enabled_at: u64,
-    poll: Option<gpui::Task<()>>,
     /// How many notification mute and resume times had passed at the last poll.
     rule_times_passed: usize,
 }
@@ -79,16 +79,25 @@ impl State {
             whats_new: None,
             permission: Permission::Unsupported,
             permission_probe: None,
+            clicks: None,
             announcements: Default::default(),
             responding: HashSet::new(),
             sequence: 0,
             badge: 0,
             sounds_enabled: workspace.preferences.sounds,
             sounds_enabled_at: 0,
-            poll: None,
             rule_times_passed: 0,
         }
     }
+}
+
+/// How long a hidden app waits to look at reminders again: until the next
+/// one is due, but never long.
+fn reminder_wait(due: impl Iterator<Item = u64>, now: u64) -> Duration {
+    const HIDDEN: Duration = Duration::from_secs(10);
+    due.map(|at| Duration::from_millis(at.saturating_sub(now)))
+        .min()
+        .map_or(HIDDEN, |wait| wait.clamp(Duration::from_secs(1), HIDDEN))
 }
 
 impl Shell {
@@ -111,8 +120,16 @@ impl Shell {
             })
             .into_any_element()
     }
-    pub(super) fn refresh_notification_permission(&mut self) {
-        self.notification_state.permission_probe = Some(platform::permission());
+    pub(super) fn refresh_notification_permission(&mut self, cx: &mut Context<Self>) {
+        let answer = platform::permission();
+        self.notification_state.permission_probe = Some(cx.spawn(async move |this, cx| {
+            if let Ok(permission) = answer.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    this.notification_state.permission = permission;
+                    cx.notify();
+                });
+            }
+        }));
     }
 
     /// Call from SessionChanged, so a turn beginning and ending between render
@@ -323,54 +340,65 @@ impl Shell {
         platform::set_dock_badge(0);
         if platform::initialize() {
             self.notification_state.permission = Permission::Prompt;
-            self.notification_state.permission_probe = Some(platform::permission());
+            self.refresh_notification_permission(cx);
         }
         self.notification_state.badge = 0;
         self.process_notification_inputs(cx);
-        self.notification_state.poll = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
+        let clicks = platform::clicks_received();
+        self.notification_state.clicks = Some(cx.spawn(async move |this, cx| {
+            while let Ok(target) = clicks.recv().await {
                 if this
-                    .update(cx, |this, cx| {
-                        let permission = this
-                            .notification_state
-                            .permission_probe
-                            .as_ref()
-                            .and_then(|rx| rx.try_recv().ok());
-                        if let Some(permission) = permission {
-                            this.notification_state.permission = permission;
-                            this.notification_state.permission_probe = None;
-                            cx.notify();
-                        }
-                        for target in platform::drain_clicks() {
-                            this.open_notice_target(target, cx);
-                        }
-                        this.poll_reminders(cx);
-                        this.poll_linked_activity(cx);
-                        // Scheduled mutes expire without a preference change;
-                        // redraw when one does, not on every tick.
-                        let passed = this
-                            .workspace
-                            .preferences
-                            .notification_times_passed(monocode_core::time::now_ms());
-                        if passed != this.notification_state.rule_times_passed {
-                            this.notification_state.rule_times_passed = passed;
-                            if !this.notification_state.approvals.read(cx).is_empty()
-                                || this
-                                    .notification_chats(cx)
-                                    .iter()
-                                    .any(|v| v.read(cx).needs_approval())
-                            {
-                                cx.notify();
-                            }
-                        }
-                    })
+                    .update(cx, |this, cx| this.open_notice_target(target, cx))
                     .is_err()
                 {
                     break;
                 }
             }
         }));
+        // Reminders and linked activity are checked every second while the
+        // app is in view; hidden, no later than every few seconds, and
+        // sooner for a reminder that falls due.
+        schedule::every(
+            cx,
+            Duration::from_secs(1),
+            Rule::Always,
+            |this: &mut Self, tick, cx| {
+                this.poll_reminders(cx);
+                this.poll_linked_activity(cx);
+                // Scheduled mutes expire without a preference change;
+                // redraw when one does, not on every tick.
+                let passed = this
+                    .workspace
+                    .preferences
+                    .notification_times_passed(monocode_core::time::now_ms());
+                if passed != this.notification_state.rule_times_passed {
+                    this.notification_state.rule_times_passed = passed;
+                    if !this.notification_state.approvals.read(cx).is_empty()
+                        || this
+                            .notification_chats(cx)
+                            .iter()
+                            .any(|v| v.read(cx).needs_approval())
+                    {
+                        cx.notify();
+                    }
+                }
+                if tick.visibility.is_visible() {
+                    Next::Every
+                } else {
+                    Next::After(this.hidden_notification_wait())
+                }
+            },
+        );
+    }
+
+    fn hidden_notification_wait(&self) -> Duration {
+        reminder_wait(
+            self.reminders
+                .iter()
+                .filter(|reminder| reminder.fired_at.is_none())
+                .map(|reminder| reminder.due_at),
+            monocode_core::time::now_ms(),
+        )
     }
 
     fn notification_chats(&self, cx: &App) -> Vec<Entity<Conversation>> {
@@ -1366,6 +1394,23 @@ impl Shell {
 mod tests {
     use super::*;
     use gpui::{TestAppContext, VisualTestContext};
+
+    #[test]
+    fn a_hidden_app_looks_at_reminders_when_one_falls_due_and_never_later_than_ten_seconds() {
+        let now = 1_000_000;
+        let wait = |due: Vec<u64>| reminder_wait(due.into_iter(), now);
+        assert_eq!(wait(vec![]), Duration::from_secs(10));
+        assert_eq!(
+            wait(vec![now + 3_000, now + 60_000]),
+            Duration::from_secs(3)
+        );
+        assert_eq!(wait(vec![now + 600_000]), Duration::from_secs(10));
+        assert_eq!(
+            wait(vec![now - 5_000]),
+            Duration::from_secs(1),
+            "a reminder already due is not retried in a tight loop"
+        );
+    }
 
     #[gpui::test]
     fn error_cards_share_top_right_stack_and_dismiss_independently(cx: &mut TestAppContext) {

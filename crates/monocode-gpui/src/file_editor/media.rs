@@ -5,6 +5,7 @@ use super::file_actions;
 use super::*;
 use crate::motion::zoom;
 use crate::popover::{Anchor, Menu, MenuAction, MenuEvent, menu_popover};
+use crate::schedule;
 use crate::ui::{AnchorSlot, Feedback};
 use gpui::{
     Bounds, ClipboardEntry, ClipboardItem, ExternalPaths, ImageSource, MouseButton, Point,
@@ -141,7 +142,13 @@ pub(super) struct MediaPreview {
     pointer: Option<Point<gpui::Pixels>>,
     visible: bool,
     failed: bool,
+    /// Closes a hidden PDF's document after a while.
     _poll: Option<Task<()>>,
+    /// The job watching a local PDF's file, while it is shown.
+    pdf_watch: Option<schedule::JobId>,
+    stating: bool,
+    /// The job waiting for a video's metadata.
+    metadata: Option<schedule::JobId>,
     _source: Option<Arc<document::TemporaryMedia>>,
 }
 enum Kind {
@@ -211,6 +218,9 @@ impl MediaPreview {
             visible: true,
             failed: false,
             _poll: None,
+            pdf_watch: None,
+            stating: false,
+            metadata: None,
             _source: None,
         }
     }
@@ -322,36 +332,44 @@ impl MediaPreview {
         this._source = source;
         #[cfg(target_os = "macos")]
         {
-            this._poll = Some(cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(250))
-                        .await;
-                    if this
-                        .update(cx, |this, cx| {
-                            if this.visible
-                                && let Kind::Video { player, duration } = &mut this.kind
-                                && let Some((width, height, length, failed)) = player.metadata()
-                                && (this.width != width
-                                    || this.height != height
-                                    || *duration != Some(length)
-                                    || this.failed != failed)
-                            {
-                                this.width = width;
-                                this.height = height;
-                                *duration = Some(length);
-                                this.failed = failed;
-                                cx.notify();
-                            }
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }));
+            this.metadata = Some(schedule::every(
+                cx,
+                Duration::from_millis(250),
+                schedule::Rule::Visible,
+                Self::poll_metadata,
+            ));
         }
         this
+    }
+    /// The player's size, length and whether it failed, until it knows them.
+    #[cfg(target_os = "macos")]
+    fn poll_metadata(&mut self, _: schedule::Tick, cx: &mut Context<Self>) -> schedule::Next {
+        if !self.visible {
+            return schedule::Next::Idle;
+        }
+        let Kind::Video { player, duration } = &mut self.kind else {
+            return schedule::Next::Done;
+        };
+        let Some((width, height, length, failed)) = player.metadata() else {
+            return schedule::Next::Every;
+        };
+        if self.width != width
+            || self.height != height
+            || *duration != Some(length)
+            || self.failed != failed
+        {
+            self.width = width;
+            self.height = height;
+            *duration = Some(length);
+            self.failed = failed;
+            cx.notify();
+        }
+        self.metadata = None;
+        schedule::Next::Done
+    }
+    /// A local PDF is watched by its own reader.
+    pub(super) fn watches_itself(&self) -> bool {
+        self.pdf_watch.is_some()
     }
     /// Whether `document` is the video or PDF on screen, by size and time.
     pub(super) fn shows(&self, document: &Document) -> bool {
@@ -379,6 +397,9 @@ impl MediaPreview {
             self.pdf_shown(visible, cx);
             if visible {
                 self.restore_decode(cx);
+                if let Some(job) = self.metadata {
+                    schedule::wake(job, cx);
+                }
             }
         }
         #[cfg(target_os = "macos")]

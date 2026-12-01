@@ -3,6 +3,7 @@
 use crate::{
     git_status::{GitChanged, ProjectGit},
     input::{self, Input},
+    schedule,
     theme::*,
     transcript::TranscriptView,
     ui::{icon_action, stroke},
@@ -12,7 +13,7 @@ use gpui::{
     ImageFormat, ImageSource, KeyBinding, ObjectFit, PromptLevel, RenderImage, Role, SharedString,
     Subscription, Task, Window, actions, div, img, prelude::*, px, rgb,
 };
-use monocode_core::files::document::{self, Document, LineEnding, TextDocument};
+use monocode_core::files::document::{self, Document, FileStat, LineEnding, TextDocument};
 use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 pub(crate) mod analysis;
@@ -208,7 +209,10 @@ pub(crate) struct FileEditor {
     markdown_source: SharedString,
     navigation: Option<(usize, usize)>,
     _subscriptions: Vec<Subscription>,
-    _poll: Task<()>,
+    /// What the file looked like when it was last read, so a poll that finds
+    /// the same reads nothing.
+    stat: Option<FileStat>,
+    poll: schedule::JobId,
 }
 impl EventEmitter<FileEvent> for FileEditor {}
 impl Focusable for FileEditor {
@@ -286,22 +290,20 @@ impl FileEditor {
                 cx.notify();
             }),
         ];
-        let poll = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(2)).await;
-                if this
-                    .update(cx, |this, cx| {
-                        if this.visible && !this.saving {
-                            this.load(false, cx);
-                            this.refresh_git(cx);
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
+        let poll = schedule::every(
+            cx,
+            Duration::from_secs(2),
+            schedule::Rule::Visible,
+            |this: &mut Self, _, cx| {
+                if !this.visible {
+                    return schedule::Next::Idle;
                 }
-            }
-        });
+                if !this.saving && !this.watches_itself(cx) {
+                    this.load(false, cx);
+                }
+                schedule::Next::Every
+            },
+        );
         cx.on_release(|this, cx| {
             if let Some(image) = this.svg_preview.take() {
                 crate::image_memory::release([image], cx);
@@ -361,7 +363,8 @@ impl FileEditor {
             markdown_source: "".into(),
             navigation: None,
             _subscriptions: subscriptions,
-            _poll: poll,
+            stat: None,
+            poll,
         }
     }
     pub(crate) fn navigate(&mut self, line: usize, column: usize, cx: &mut Context<Self>) {
@@ -416,6 +419,9 @@ impl FileEditor {
     }
     pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         let was = self.visible;
+        if was == visible {
+            return;
+        }
         self.visible = visible;
         if !visible {
             self.selection.dismiss();
@@ -435,10 +441,17 @@ impl FileEditor {
         if let Some(media) = self.media() {
             media.update(cx, |m, cx| m.set_visible(visible, cx));
         }
-        if visible && !was {
+        if visible {
+            schedule::wake(self.poll, cx);
             self.load(false, cx);
             self.refresh_git(cx);
         }
+    }
+    /// A local PDF is watched by its own reader, which settles a rebuild
+    /// before showing it.
+    fn watches_itself(&self, cx: &App) -> bool {
+        self.media()
+            .is_some_and(|media| media.read(cx).watches_itself())
     }
     fn is_markdown(&self) -> bool {
         crate::syntax::is_markdown(&self.path)
@@ -453,18 +466,26 @@ impl FileEditor {
             .media()
             .filter(|_| !force)
             .and_then(|media| media.read(cx).modified());
+        let seen = self.stat.filter(|_| !force);
         let work = cx.background_executor().spawn(async move {
-            document::read_document_if_changed(&path, shown)?
-                .map(media::prepare)
-                .transpose()
+            let (stat, document) = document::read_document_if_changed(&path, shown, seen)?;
+            Ok::<_, String>((stat, document.map(media::prepare).transpose()?))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;
                 match result {
-                    Ok(Some(loaded)) => this.show(loaded, force, cx),
-                    Ok(None) => {}
+                    Ok((stat, Some(loaded))) => {
+                        this.stat = stat;
+                        this.show(loaded, force, cx);
+                        // A changed file has a new gutter; one that did not
+                        // change is covered by `GitChanged`.
+                        if !force && this.visible {
+                            this.refresh_git(cx);
+                        }
+                    }
+                    Ok((_, None)) => {}
                     Err(error) => this.load_failed(error, cx),
                 }
             });

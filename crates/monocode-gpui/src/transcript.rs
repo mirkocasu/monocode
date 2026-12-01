@@ -789,7 +789,7 @@ pub(crate) struct TranscriptView {
     rows: Vec<UiRow>,
     streaming: bool,
     /// Redraws the working time each second of a run.
-    working_clock: Option<gpui::Task<()>>,
+    working_clock: Option<crate::schedule::JobId>,
     #[cfg(test)]
     working_ticks: usize,
     perf_scroll: perf_scroll::PerfScroll,
@@ -2771,28 +2771,29 @@ impl TranscriptView {
                 self.list.set_follow_mode(FollowMode::Tail);
             }
             self.started = Some(std::time::Instant::now());
-            self.working_clock = Some(cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_secs(1))
-                        .await;
-                    let alive = this.update(cx, |this, cx| {
-                        #[cfg(test)]
-                        {
-                            this.working_ticks += 1;
-                        }
-                        // Skip it while the tab or the app is out of view.
-                        if this.visible && crate::pulse::app_active(cx) {
-                            cx.notify_live();
-                        }
-                    });
-                    if alive.is_err() {
-                        break;
+            if let Some(clock) = self.working_clock.take() {
+                crate::schedule::cancel(clock, cx);
+            }
+            // The title's clock only matters while the tab is in view.
+            self.working_clock = Some(crate::schedule::every(
+                cx,
+                std::time::Duration::from_secs(1),
+                crate::schedule::Rule::Visible,
+                |this: &mut Self, _, cx| {
+                    #[cfg(test)]
+                    {
+                        this.working_ticks += 1;
                     }
-                }
-            }));
+                    if this.visible {
+                        cx.notify_live();
+                    }
+                    crate::schedule::Next::Every
+                },
+            ));
         } else {
-            self.working_clock = None;
+            if let Some(clock) = self.working_clock.take() {
+                crate::schedule::cancel(clock, cx);
+            }
             self.follow.until = Some(Instant::now() + std::time::Duration::from_millis(1200));
             if let Some(started) = self.started.take()
                 && let Some(turn) = self.active_turn()

@@ -403,6 +403,10 @@ impl Shell {
             return;
         };
         self.prepare_app_view(window, cx);
+        // The trigger menu offers the providers the Inbox has connected.
+        if !cfg!(test) {
+            self.ensure_background_inbox(window, cx);
+        }
         let fresh = self.automations.is_none();
         if fresh {
             let cwd = self.workspace.project.clone();

@@ -156,7 +156,6 @@ pub(crate) struct Monos {
     bridge: Option<mono::bridge::Server>,
     observations: Vec<Subscription>,
     _bridge_task: Option<gpui::Task<()>>,
-    _clock: Option<gpui::Task<()>>,
     writes: Writes,
     loading_chats: HashSet<String>,
     /// Bumped when a Mono's chat is replaced, so a load begun before is dropped.
@@ -412,7 +411,6 @@ impl Monos {
             bridge,
             observations: Vec::new(),
             _bridge_task: None,
-            _clock: None,
             writes: Writes::default(),
             loading_chats: HashSet::new(),
             chat_loads: HashMap::new(),
@@ -493,16 +491,16 @@ impl Monos {
                 }
             }));
         }
-        this._clock = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(10))
-                    .await;
-                if this.update(cx, |this, cx| this.tick(cx)).is_err() {
-                    break;
-                }
-            }
-        }));
+        // Habits run on schedule, hidden or not.
+        crate::schedule::every(
+            cx,
+            Duration::from_secs(10),
+            crate::schedule::Rule::Always,
+            |this: &mut Self, _, cx| {
+                this.tick(cx);
+                crate::schedule::Next::Every
+            },
+        );
         if this.prefs.monos
             && let Some(id) = active.filter(|id| this.roster.get(id).is_some())
         {

@@ -9,8 +9,8 @@ use crate::{
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, ClipboardItem, Context, Div, Entity, FontWeight,
-    HighlightStyle, MouseButton, Role, SharedString, Stateful, StyledText, Subscription, Task,
-    Window, canvas, div, prelude::*, px, relative, rgb,
+    HighlightStyle, MouseButton, Role, SharedString, Stateful, StyledText, Subscription, Window,
+    canvas, div, prelude::*, px, relative, rgb,
 };
 use monocode_core::mobile::Status;
 use std::{
@@ -23,6 +23,8 @@ use std::{
 const TESTFLIGHT_URL: &str = "https://testflight.apple.com/join/xdwX38bB";
 /// How long Pair phone waits for the desktop to listen and make a code.
 const PAIRING_WAIT: Duration = Duration::from_secs(15);
+/// Seconds between status reads while no code is involved.
+const STATUS_EVERY: u32 = 5;
 /// PairPhoneDialog.tsx's LINEUP: mascots fanning out from the middle,
 /// nearest first, each side in turn, in TAB_GROUP_COLORS after the wash.
 const LINEUP: [(&str, u32); 9] = [
@@ -57,7 +59,7 @@ pub(in crate::settings) struct MobileState {
     away: bool,
     remote: Option<Entity<Input>>,
     qr: Option<(String, Arc<Qr>)>,
-    poll: Option<Task<()>>,
+    poll: Option<crate::schedule::JobId>,
     _remote_events: Vec<Subscription>,
 }
 
@@ -103,37 +105,44 @@ pub(super) fn short_fingerprint(fingerprint: &str) -> String {
 
 impl SettingsView {
     /// Status and the router change on their own, and the code counts down:
-    /// read them every second while the page is open.
+    /// the page checks them while it is in view, every second while a code is
+    /// showing or being made and every few seconds otherwise.
     pub(in crate::settings) fn watch_mobile(&mut self, cx: &mut Context<Self>) {
         cx.emit(SettingsEvent::MobileRefresh);
-        self.mobile.poll = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let alive = this.update(cx, |this, cx| {
-                    if this
-                        .mobile
-                        .pairing
-                        .is_some_and(|since| since.elapsed() > PAIRING_WAIT)
-                    {
-                        this.mobile.pairing = None;
-                        this.mobile.known = None;
-                        cx.notify();
-                    }
-                    if this.ctx.mobile_invite.is_some() {
-                        cx.notify();
-                    }
-                    cx.emit(SettingsEvent::MobileRefresh);
-                });
-                if alive.is_err() {
-                    break;
+        let mut idle = 0;
+        self.mobile.poll = Some(crate::schedule::every(
+            cx,
+            Duration::from_secs(1),
+            crate::schedule::Rule::Visible,
+            move |this: &mut Self, _, cx| {
+                if this
+                    .mobile
+                    .pairing
+                    .is_some_and(|since| since.elapsed() > PAIRING_WAIT)
+                {
+                    this.mobile.pairing = None;
+                    this.mobile.known = None;
+                    cx.notify();
                 }
-            }
-        }));
+                let showing = this.ctx.mobile_invite.is_some();
+                if showing {
+                    cx.notify();
+                }
+                idle += 1;
+                if showing || this.mobile.pairing.is_some() || idle >= STATUS_EVERY {
+                    idle = 0;
+                    cx.emit(SettingsEvent::MobileRefresh);
+                }
+                crate::schedule::Next::Every
+            },
+        ));
     }
 
     /// Leaving the page closes its code, as unmounting MobileSettings did.
     pub(in crate::settings) fn leave_mobile(&mut self, cx: &mut Context<Self>) {
-        self.mobile.poll = None;
+        if let Some(poll) = self.mobile.poll.take() {
+            crate::schedule::cancel(poll, cx);
+        }
         if self.ctx.mobile_invite.is_some() {
             cx.emit(SettingsEvent::MobileCancelInvite);
         }
@@ -1303,7 +1312,9 @@ mod tests {
                             );
                             view.discovery_task = None;
                             view.discovering = None;
-                            view.mobile.poll = None;
+                            if let Some(poll) = view.mobile.poll.take() {
+                                crate::schedule::cancel(poll, cx);
+                            }
                             view
                         });
                         let changes = cx.observe(&settings, |_, _, cx| cx.notify());

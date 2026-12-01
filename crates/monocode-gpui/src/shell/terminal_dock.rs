@@ -3,6 +3,7 @@
 // RunningTerminalChip).
 use super::{DragSource, MenuTarget, PaneDrag, Shell};
 use crate::motion::reorder::Reorder;
+use crate::schedule::{self, Next, Rule};
 use crate::ui::{icon, icon_button};
 use crate::{
     popover::{Anchor, MenuAction, MenuItem, MenuStyle},
@@ -12,8 +13,7 @@ use crate::{
 };
 use gpui::{
     AnyElement, App, Context, Entity, EntityId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    Pixels, Point, Role, SharedString, StyleRefinement, Task, Window, div, point, prelude::*, px,
-    rgb,
+    Pixels, Point, Role, SharedString, StyleRefinement, Window, div, point, prelude::*, px, rgb,
 };
 use monocode_core::util::paths::is_remote_path;
 use std::{
@@ -69,38 +69,31 @@ pub(super) struct LiveMark {
     painted: Rc<Cell<bool>>,
     #[cfg(test)]
     steps: usize,
-    _tick: Task<()>,
 }
 const LIVE_CYCLE: f32 = 3.2;
 const LIVE_COLOR: u32 = 0xe39b4a;
 impl LiveMark {
     fn new(cx: &mut Context<Self>) -> Self {
-        let tick = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs_f32(LIVE_CYCLE / 4.))
-                    .await;
-                let still = cx.update(|cx| cx.reduce_motion() || !crate::pulse::app_active(cx));
-                let step = |mark: &mut Self, cx: &mut Context<Self>| {
-                    if mark.painted.take() {
-                        #[cfg(test)]
-                        {
-                            mark.steps += 1;
-                        }
-                        cx.notify_live();
+        schedule::every(
+            cx,
+            Duration::from_secs_f32(LIVE_CYCLE / 4.),
+            Rule::Visible,
+            |mark: &mut Self, _, cx| {
+                if !cx.reduce_motion() && mark.painted.take() {
+                    #[cfg(test)]
+                    {
+                        mark.steps += 1;
                     }
-                };
-                if !still && this.update(cx, step).is_err() {
-                    break;
+                    cx.notify_live();
                 }
-            }
-        });
+                Next::Every
+            },
+        );
         Self {
             epoch: Instant::now(),
             painted: Rc::default(),
             #[cfg(test)]
             steps: 0,
-            _tick: tick,
         }
     }
 }

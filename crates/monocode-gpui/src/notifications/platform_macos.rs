@@ -1,9 +1,8 @@
 use std::{
     cell::RefCell,
-    collections::VecDeque,
     ptr::NonNull,
     sync::{
-        Mutex,
+        OnceLock,
         mpsc::{self, Receiver},
     },
 };
@@ -18,11 +17,14 @@ use objc2_app_kit::NSApplication;
 use objc2_foundation::{NSArray, NSBundle, NSError, NSSet, NSString};
 use objc2_user_notifications::*;
 
-use super::{Notification, Permission, Target, resolved};
+use super::{Notification, Permission, Target, resolved, resolved_async};
 
 const CATEGORY: &str = "monocode.session";
 const SHOW: &str = "monocode.session.show";
-static CLICKS: Mutex<VecDeque<Target>> = Mutex::new(VecDeque::new());
+static CLICKS: OnceLock<(
+    async_channel::Sender<Target>,
+    async_channel::Receiver<Target>,
+)> = OnceLock::new();
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -53,9 +55,8 @@ define_class!(
                 || action.isEqualToString(unsafe { UNNotificationDefaultActionIdentifier }))
                 && let Some(target) =
                     Target::from_tag(&response.notification().request().identifier().to_string())
-                && let Ok(mut queue) = CLICKS.lock()
             {
-                queue.push_back(target);
+                let _ = clicks().0.try_send(target);
             }
             completion.call(());
         }
@@ -117,32 +118,32 @@ fn map_settings(settings: &UNNotificationSettings) -> Permission {
     }
 }
 
-pub fn permission() -> Receiver<Permission> {
+pub fn permission() -> async_channel::Receiver<Permission> {
     let Some(center) = center() else {
-        return resolved(Permission::Unsupported);
+        return resolved_async(Permission::Unsupported);
     };
-    let (sender, receiver) = mpsc::channel();
+    let (sender, receiver) = async_channel::unbounded();
     let block = RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
-        let _ = sender.send(map_settings(unsafe { settings.as_ref() }));
+        let _ = sender.try_send(map_settings(unsafe { settings.as_ref() }));
     });
     center.getNotificationSettingsWithCompletionHandler(&block);
     receiver
 }
 
 /// Only call from an explicit opt-in in Settings. Sending never requests permission.
-pub fn request_permission() -> Receiver<Permission> {
+pub fn request_permission() -> async_channel::Receiver<Permission> {
     let Some(center) = center() else {
-        return resolved(Permission::Unsupported);
+        return resolved_async(Permission::Unsupported);
     };
-    let (sender, receiver) = mpsc::channel();
+    let (sender, receiver) = async_channel::unbounded();
     let block = RcBlock::new(move |_granted: Bool, _error: *mut NSError| {
         let Some(center) = self::center() else {
-            let _ = sender.send(Permission::Unsupported);
+            let _ = sender.try_send(Permission::Unsupported);
             return;
         };
         let sender = sender.clone();
         let query = RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
-            let _ = sender.send(map_settings(unsafe { settings.as_ref() }));
+            let _ = sender.try_send(map_settings(unsafe { settings.as_ref() }));
         });
         center.getNotificationSettingsWithCompletionHandler(&query);
     });
@@ -195,11 +196,16 @@ pub fn show(notification: Notification) -> Receiver<Result<(), String>> {
     receiver
 }
 
-pub fn drain_clicks() -> Vec<Target> {
-    CLICKS
-        .lock()
-        .map(|mut queue| queue.drain(..).collect())
-        .unwrap_or_default()
+fn clicks() -> &'static (
+    async_channel::Sender<Target>,
+    async_channel::Receiver<Target>,
+) {
+    CLICKS.get_or_init(async_channel::unbounded)
+}
+
+/// The notifications the user clicked, in order, until the app quits.
+pub fn clicks_received() -> async_channel::Receiver<Target> {
+    clicks().1.clone()
 }
 
 pub fn set_dock_badge(count: usize) {

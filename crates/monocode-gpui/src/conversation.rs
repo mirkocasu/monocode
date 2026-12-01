@@ -171,7 +171,6 @@ pub(crate) struct Conversation {
     catalog: Vec<Model>,
     catalog_epoch: u64,
     account_switching: bool,
-    _usage_clock: gpui::Task<()>,
     _account_usage: Option<Subscription>,
     approvals: std::collections::VecDeque<Approval>,
     approval_ui: approvals::State,
@@ -675,16 +674,16 @@ impl Conversation {
                     .selected(Kind::from_id(&summary.provider), &summary.cwd)
             })
             .unwrap_or_default();
-        let usage_clock = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(30))
-                    .await;
-                if this.update(cx, |this, cx| this.tick_usage(cx)).is_err() {
-                    break;
-                }
-            }
-        });
+        // A usage limit resumes the session when it resets, hidden or not.
+        crate::schedule::every(
+            cx,
+            std::time::Duration::from_secs(30),
+            crate::schedule::Rule::Always,
+            |this: &mut Self, _, cx| {
+                this.tick_usage(cx);
+                crate::schedule::Next::Every
+            },
+        );
         let account_usage = crate::accounts::get(cx).map(|center| {
             cx.observe(&center, |this, _, cx| {
                 if this.settings.usage_limit.is_some() {
@@ -756,7 +755,6 @@ impl Conversation {
             catalog: Vec::new(),
             catalog_epoch: 0,
             account_switching: false,
-            _usage_clock: usage_clock,
             _account_usage: account_usage,
             approvals: Default::default(),
             approval_ui: Default::default(),
@@ -3235,6 +3233,9 @@ mod composer_motion_tests {
                 from
             })
             .unwrap();
+        // The turn's new scheduler jobs wake the scheduler, which flushes a
+        // frame. Let that happen before the frame these tests measure.
+        cx.run_until_parked();
         cx.refresh().unwrap();
         cx.run_until_parked();
         from

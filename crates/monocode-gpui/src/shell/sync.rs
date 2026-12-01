@@ -29,11 +29,13 @@ impl Shell {
                     .unwrap_or_else(|| this.focus.clone());
                 window.focus(&target, cx);
             }));
+        self.observations
+            .extend(crate::schedule::follow_window(window, cx));
         self.window_active = window.is_window_active();
         self.observations
             .push(cx.observe_window_activation(window, |this, window, cx| {
                 this.window_active = window.is_window_active();
-                this.refresh_notification_permission();
+                this.refresh_notification_permission(cx);
                 if !this.window_active {
                     this.close_preview(cx);
                     this.peek_leave(cx);
@@ -281,7 +283,7 @@ impl Shell {
             for (path, live) in &self.terminals {
                 let shown = *path == project && !self.app_view_open();
                 for terminal in live {
-                    terminal.update(cx, |t, _| t.visible = shown);
+                    terminal.update(cx, |t, cx| t.set_visible(shown, cx));
                 }
             }
             self.terminals_shown = Some(shown);

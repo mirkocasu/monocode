@@ -1,5 +1,6 @@
 //! OS bridge. Call initialization and Dock updates on the UI thread. All other
-//! results are channels so authorization/dispatch never block the UI thread.
+//! results are channels so authorization/dispatch never block the UI thread;
+//! the UI awaits them.
 
 use std::sync::mpsc::{self, Receiver};
 
@@ -24,11 +25,11 @@ pub fn initialize() -> bool {
     false
 }
 #[cfg(not(target_os = "macos"))]
-pub fn permission() -> Receiver<Permission> {
-    resolved(Permission::Unsupported)
+pub fn permission() -> async_channel::Receiver<Permission> {
+    resolved_async(Permission::Unsupported)
 }
 #[cfg(not(target_os = "macos"))]
-pub fn request_permission() -> Receiver<Permission> {
+pub fn request_permission() -> async_channel::Receiver<Permission> {
     permission()
 }
 #[cfg(not(target_os = "macos"))]
@@ -38,8 +39,8 @@ pub fn show(_: Notification) -> Receiver<Result<(), String>> {
     ))
 }
 #[cfg(not(target_os = "macos"))]
-pub fn drain_clicks() -> Vec<Target> {
-    Vec::new()
+pub fn clicks_received() -> async_channel::Receiver<Target> {
+    async_channel::unbounded().1
 }
 #[cfg(not(target_os = "macos"))]
 pub fn set_dock_badge(_: usize) {}
@@ -48,6 +49,12 @@ pub fn dismiss(_: &str) {}
 #[cfg(not(target_os = "macos"))]
 pub fn open_settings() -> Result<(), String> {
     Err("Notification settings are unavailable on this platform".into())
+}
+
+fn resolved_async<T>(value: T) -> async_channel::Receiver<T> {
+    let (sender, receiver) = async_channel::unbounded();
+    let _ = sender.try_send(value);
+    receiver
 }
 
 fn resolved<T>(value: T) -> Receiver<T> {

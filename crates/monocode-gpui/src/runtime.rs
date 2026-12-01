@@ -57,19 +57,12 @@ pub(crate) const WINDOW_CLOSED: &str = "Window closed";
 fn publish(
     tx: &async_channel::Sender<Update>,
     cancel: &AtomicBool,
-    mut update: Update,
+    update: Update,
 ) -> Result<(), String> {
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(provider::STOPPED.into());
-        }
-        match tx.try_send(update) {
-            Ok(()) => return Ok(()),
-            Err(async_channel::TrySendError::Closed(_)) => return Err(WINDOW_CLOSED.into()),
-            Err(async_channel::TrySendError::Full(value)) => update = value,
-        }
-        std::thread::sleep(Duration::from_millis(4));
+    if cancel.load(Ordering::Relaxed) {
+        return Err(provider::STOPPED.into());
     }
+    tx.send_blocking(update).map_err(|_| WINDOW_CLOSED.into())
 }
 pub(crate) fn locked(store: &Database) -> Result<std::sync::MutexGuard<'_, Store>, String> {
     store
@@ -1049,5 +1042,53 @@ mod history_tests {
         assert!(history.ends_with("user: newest\n\n"));
         assert!(!history.contains("old old"));
         assert!(history.len() <= 32_000);
+    }
+}
+
+#[cfg(test)]
+mod publish_tests {
+    use super::*;
+
+    fn titled(title: &str) -> Update {
+        Update {
+            title: Some(title.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_full_channel_holds_the_update_until_the_window_reads() {
+        let (tx, rx) = async_channel::bounded(1);
+        let cancel = AtomicBool::new(false);
+        publish(&tx, &cancel, titled("first")).unwrap();
+        std::thread::scope(|scope| {
+            let blocked = scope.spawn(|| publish(&tx, &cancel, titled("second")));
+            assert_eq!(rx.recv_blocking().unwrap().title.as_deref(), Some("first"));
+            assert!(blocked.join().unwrap().is_ok());
+        });
+        assert_eq!(rx.try_recv().unwrap().title.as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn a_window_that_closes_while_the_channel_is_full_fails_the_publish() {
+        let (tx, rx) = async_channel::bounded(1);
+        let cancel = AtomicBool::new(false);
+        publish(&tx, &cancel, titled("first")).unwrap();
+        std::thread::scope(|scope| {
+            let blocked = scope.spawn(|| publish(&tx, &cancel, titled("second")));
+            drop(rx);
+            assert_eq!(blocked.join().unwrap(), Err(WINDOW_CLOSED.to_string()));
+        });
+    }
+
+    #[test]
+    fn a_cancelled_turn_publishes_nothing() {
+        let (tx, rx) = async_channel::bounded(1);
+        let cancel = AtomicBool::new(true);
+        assert_eq!(
+            publish(&tx, &cancel, titled("late")),
+            Err(provider::STOPPED.to_string())
+        );
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -37,7 +37,6 @@ mod git_graph;
 mod git_picker;
 mod git_status;
 mod gpu_memory;
-#[cfg(target_os = "macos")]
 mod hang_watchdog;
 mod history;
 mod image_lightbox;
@@ -78,6 +77,7 @@ mod reveal;
 mod review;
 mod right_panel;
 mod runtime;
+mod schedule;
 mod search;
 mod send_morph;
 mod services;
@@ -447,7 +447,6 @@ fn main() {
             memory_log::start(cx);
             frame_log::start(cx);
             gpu_memory::start(cx);
-            #[cfg(target_os = "macos")]
             hang_watchdog::start(database.with_file_name("gpui-hangs"), cx);
             input::bind(cx);
             image_lightbox::bind(cx);
