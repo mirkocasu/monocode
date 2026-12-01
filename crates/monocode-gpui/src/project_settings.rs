@@ -16,6 +16,7 @@ use gpui::{
 use monocode_core::project_appearance::{
     Background, COLORS, Effect, MASCOTS, ProjectAppearance, Scope, import_image,
 };
+use monocode_core::util::paths::is_remote_path;
 use std::path::PathBuf;
 
 pub(crate) enum Event {
@@ -125,7 +126,7 @@ fn mascot(name: &str, side: f32, color: gpui::Hsla) -> AnyElement {
     .into_any_element()
 }
 pub(crate) fn project_icon(appearance: &ProjectAppearance, project: &str, side: f32) -> AnyElement {
-    if project.starts_with("remote://") && appearance.logo.is_none() {
+    if is_remote_path(project) && appearance.logo.is_none() {
         return icon("internet", side)
             .text_color(content(0.7))
             .into_any_element();
@@ -145,7 +146,7 @@ pub(crate) fn project_icon(appearance: &ProjectAppearance, project: &str, side: 
 }
 /// Sidebar.tsx's CurrentProjectIcon: a 10px mascot inside a 20px tile.
 pub(crate) fn header_project_icon(appearance: &ProjectAppearance, project: &str) -> AnyElement {
-    if project.starts_with("remote://") && appearance.logo.is_none() {
+    if is_remote_path(project) && appearance.logo.is_none() {
         return div()
             .size(px(20.))
             .flex()

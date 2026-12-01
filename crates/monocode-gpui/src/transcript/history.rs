@@ -341,6 +341,16 @@ impl TranscriptView {
         }
     }
 
+    /// Drops the rows after the first `len` of the store's, which the host
+    /// has removed.
+    pub(crate) fn truncate_source(&mut self, len: usize, cx: &mut Context<Self>) {
+        let keep = self.base + len;
+        if self.source.len() > keep {
+            let rows = self.source[self.base..keep].to_vec();
+            self.replace_history(rows, cx);
+        }
+    }
+
     pub(crate) fn replace_history(&mut self, rows: Vec<Row>, cx: &mut Context<Self>) {
         let len = rows.len();
         self.drop_older_history();
@@ -732,6 +742,20 @@ mod tests {
             assert_eq!(view.history_rows(), &full[50..]);
             assert_eq!(view.turns.len(), 1);
             assert_eq!(view.turns[&1].model, "Window");
+        });
+    }
+
+    #[gpui::test]
+    fn rows_a_host_removed_leave_the_transcript(cx: &mut TestAppContext) {
+        let view = cx.new(|_| TranscriptView::new());
+        let rows = long_chat(3);
+        let all = rows.len();
+        view.update(cx, |view, cx| {
+            view.install_prepared_history(PreparedHistory::new(rows.clone(), false), cx);
+            view.truncate_source(all, cx);
+            assert_eq!(view.source_rows().len(), all, "nothing was removed");
+            view.truncate_source(2, cx);
+            assert_eq!(view.source_rows(), &rows[..2]);
         });
     }
 

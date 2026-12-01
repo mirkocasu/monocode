@@ -69,62 +69,90 @@ pub const MAX_SESSION_SYNC_UNITS: usize = 256 * 1024 * 1024;
 const MAX_SESSION_SYNC_BYTES: usize = 512 * 1024 * 1024;
 const MAX_SESSION_SYNC_CHUNKS: usize = 4096;
 
-/// Applies a delta only to its exact base revision. Callers can recover by loading
-/// a snapshot when a revision or block is missing.
-pub fn apply_session_sync(known: Option<&Value>, sync: &Value) -> Result<Value, String> {
+/// What a sync did to the snapshot a caller keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Synced {
+    /// The host still has the revision the caller holds.
+    Unchanged,
+    /// The caller's snapshot was replaced or patched.
+    Changed,
+}
+
+/// Applies `sync` to `known` in place. A delta applies only to its exact base
+/// revision; callers recover from an error by loading a full snapshot. An
+/// unchanged answer touches nothing, and a delta moves the blocks it keeps
+/// instead of copying them, so a poll costs nothing like the whole session.
+/// After an error `known` is not to be used.
+pub fn merge_session_sync(known: &mut Option<Value>, mut sync: Value) -> Result<Synced, String> {
     match sync.get("kind").and_then(Value::as_str) {
-        Some("snapshot") => sync
-            .get("value")
-            .filter(|value| value.is_object())
-            .cloned()
-            .ok_or_else(|| "Invalid session snapshot".into()),
-        Some("unchanged" | "delta") => {
-            let known = known.ok_or("Session sync base does not match")?;
-            let delta = sync["kind"] == "delta";
+        Some("snapshot") => {
+            let value = sync
+                .get_mut("value")
+                .filter(|value| value.is_object())
+                .map(Value::take)
+                .ok_or("Invalid session snapshot")?;
+            *known = Some(value);
+            Ok(Synced::Changed)
+        }
+        Some(kind @ ("unchanged" | "delta")) => {
+            let held = known.as_mut().ok_or("Session sync base does not match")?;
+            let delta = kind == "delta";
             let base = sync
                 .get(if delta { "base" } else { "revision" })
                 .and_then(Value::as_u64);
-            if base.is_none() || known.get("revision").and_then(Value::as_u64) != base {
+            if base.is_none() || held.get("revision").and_then(Value::as_u64) != base {
                 return Err("Session sync base does not match".into());
             }
             if !delta {
-                return Ok(known.clone());
-            }
-            let previous = known
-                .pointer("/session/blocks")
-                .and_then(Value::as_array)
-                .ok_or("Session sync is missing its blocks")?;
-            let changed = sync
-                .get("blocks")
-                .and_then(Value::as_array)
-                .ok_or("Session sync is missing its blocks")?;
-            let mut blocks = HashMap::new();
-            for block in previous.iter().chain(changed) {
-                let id = block
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .ok_or("Session sync has an invalid block")?;
-                blocks.insert(id, block);
+                return Ok(Synced::Unchanged);
             }
             let ids = sync
                 .get("blockIds")
                 .and_then(Value::as_array)
                 .ok_or("Session sync is missing its block order")?;
-            let mut ordered = Vec::with_capacity(ids.len());
+            let changed = sync
+                .get("blocks")
+                .and_then(Value::as_array)
+                .ok_or("Session sync is missing its blocks")?;
+            if !sync.get("value").is_some_and(Value::is_object) {
+                return Err("Session sync is missing its session".into());
+            }
+            let previous = held
+                .pointer_mut("/session/blocks")
+                .and_then(Value::as_array_mut)
+                .ok_or("Session sync is missing its blocks")?;
+            let id_of = |block: &Value| {
+                block
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or("Session sync has an invalid block")
+            };
+            let mut blocks = HashMap::new();
+            for block in std::mem::take(previous) {
+                blocks.insert(id_of(&block)?, block);
+            }
+            for block in changed {
+                blocks.insert(id_of(block)?, block.clone());
+            }
+            let mut ordered: Vec<Value> = Vec::with_capacity(ids.len());
+            let mut placed: HashMap<&str, usize> = HashMap::new();
             for id in ids {
                 let id = id.as_str().ok_or("Session sync has an invalid block ID")?;
-                ordered.push((*blocks.get(id).ok_or("Session sync is missing a block")?).clone());
+                let block = match placed.get(id) {
+                    Some(at) => ordered[*at].clone(),
+                    None => blocks.remove(id).ok_or("Session sync is missing a block")?,
+                };
+                placed.insert(id, ordered.len());
+                ordered.push(block);
             }
-            let mut next = sync
-                .get("value")
-                .filter(|value| value.is_object())
-                .cloned()
-                .ok_or("Session sync is missing its session")?;
+            let mut next = sync["value"].take();
             next.get_mut("session")
                 .and_then(Value::as_object_mut)
                 .ok_or("Session sync is missing its session")?
                 .insert("blocks".into(), Value::Array(ordered));
-            Ok(next)
+            *known = Some(next);
+            Ok(Synced::Changed)
         }
         _ => Err("Invalid session sync response".into()),
     }
@@ -189,25 +217,37 @@ pub fn read_session_sync(
 }
 
 impl Connections {
-    pub fn load_session(
+    /// The whole session, as the host has it now.
+    pub fn load_session(&self, machine_id: &str, session_id: &str) -> Result<Value, String> {
+        let mut snapshot = None;
+        self.sync_session(machine_id, session_id, &mut snapshot)?;
+        snapshot.ok_or_else(|| "Invalid session snapshot".into())
+    }
+
+    /// Brings `known` up to date with the host's session. A base the host can no
+    /// longer patch from is replaced by a full snapshot; if that fails too,
+    /// `known` is left empty so the next call starts clean.
+    pub fn sync_session(
         &self,
         machine_id: &str,
         session_id: &str,
-        known: Option<&Value>,
-    ) -> Result<Value, String> {
+        known: &mut Option<Value>,
+    ) -> Result<Synced, String> {
         let sync = |revision| {
             read_session_sync(session_id, revision, |method, params| {
                 self.request(machine_id, method, params)
             })
         };
-        let update = sync(
-            known
-                .and_then(|value| value.get("revision"))
-                .and_then(Value::as_u64),
-        )?;
-        match apply_session_sync(known, &update) {
-            Ok(value) => Ok(value),
-            Err(_) => apply_session_sync(None, &sync(None)?),
+        let revision = known
+            .as_ref()
+            .and_then(|value| value.get("revision"))
+            .and_then(Value::as_u64);
+        match merge_session_sync(known, sync(revision)?) {
+            Ok(synced) => Ok(synced),
+            Err(_) => {
+                *known = None;
+                merge_session_sync(known, sync(None)?)
+            }
         }
     }
 }
@@ -244,44 +284,64 @@ mod tests {
 
     #[test]
     fn delta_keeps_unchanged_blocks_and_host_order() {
-        let known = known();
+        let before = known();
+        let mut held = Some(before.clone());
         let sync = json!({ "kind": "delta", "base": 4,
             "value": { "revision": 6, "status": "idle", "session": { "id": "session", "busy": false } },
             "blockIds": ["user", "reply", "done"],
             "blocks": [ { "id": "reply", "role": "assistant", "text": "Work done" },
                 { "id": "done", "role": "system", "text": "Finished" } ]
         });
-        let next = apply_session_sync(Some(&known), &sync).unwrap();
+        assert_eq!(merge_session_sync(&mut held, sync), Ok(Synced::Changed));
+        let next = held.unwrap();
         assert_eq!(next["revision"], 6);
         assert_eq!(next["session"]["busy"], false);
-        assert_eq!(next["session"]["blocks"][0], known["session"]["blocks"][0]);
+        assert_eq!(next["session"]["blocks"][0], before["session"]["blocks"][0]);
         assert_eq!(next["session"]["blocks"][1]["text"], "Work done");
         assert_eq!(next["session"]["blocks"][2]["id"], "done");
     }
 
     #[test]
+    fn an_unchanged_answer_leaves_the_held_snapshot_alone() {
+        let mut held = Some(known());
+        assert_eq!(
+            merge_session_sync(&mut held, json!({ "kind": "unchanged", "revision": 4 })),
+            Ok(Synced::Unchanged)
+        );
+        assert_eq!(held, Some(known()));
+    }
+
+    #[test]
+    fn a_delta_repeating_a_block_id_places_it_twice() {
+        let mut held = Some(known());
+        let sync = json!({ "kind": "delta", "base": 4,
+            "value": { "revision": 5, "session": {} },
+            "blockIds": ["user", "user"], "blocks": [] });
+        assert_eq!(merge_session_sync(&mut held, sync), Ok(Synced::Changed));
+        let blocks = held.unwrap()["session"]["blocks"].clone();
+        assert_eq!(blocks[0], blocks[1]);
+    }
+
+    #[test]
     fn incompatible_deltas_and_unchanged_revisions_require_snapshot() {
-        let known = known();
+        for (held, sync) in [
+            (Some(known()), json!({ "kind": "unchanged", "revision": 3 })),
+            (None, json!({ "kind": "unchanged", "revision": 4 })),
+            (
+                Some(known()),
+                json!({ "kind": "delta", "base": 4,
+                "value": { "revision": 5, "session": {} }, "blockIds": ["unknown"], "blocks": [] }),
+            ),
+        ] {
+            let mut held = held;
+            assert!(merge_session_sync(&mut held, sync).is_err());
+        }
+        let mut held = None;
         assert_eq!(
-            apply_session_sync(Some(&known), &json!({ "kind": "unchanged", "revision": 4 }))
-                .unwrap(),
-            known
+            merge_session_sync(&mut held, json!({ "kind": "snapshot", "value": known() })),
+            Ok(Synced::Changed)
         );
-        assert!(
-            apply_session_sync(Some(&known), &json!({ "kind": "unchanged", "revision": 3 }))
-                .is_err()
-        );
-        assert!(apply_session_sync(None, &json!({ "kind": "unchanged", "revision": 4 })).is_err());
-        assert!(apply_session_sync(
-            Some(&known),
-            &json!({ "kind": "delta", "base": 4,
-            "value": { "revision": 5, "session": {} }, "blockIds": ["unknown"], "blocks": [] })
-        )
-        .is_err());
-        assert_eq!(
-            apply_session_sync(None, &json!({ "kind": "snapshot", "value": known })).unwrap(),
-            known
-        );
+        assert_eq!(held, Some(known()));
     }
 
     #[test]

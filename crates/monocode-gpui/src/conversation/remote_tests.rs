@@ -143,6 +143,8 @@ struct HostFixture {
     idle_after: Arc<std::sync::atomic::AtomicUsize>,
     /// From this sync on (0: never) the host reports a title it chose itself.
     rename_at: Arc<std::sync::atomic::AtomicUsize>,
+    /// While set, the host refuses every sync.
+    refusing: Arc<AtomicBool>,
 }
 impl HostFixture {
     fn new(running: bool, saved_draft: bool) -> Self {
@@ -151,7 +153,10 @@ impl HostFixture {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let environment = format!("remote-ui-{}-{nonce}", std::process::id());
+        // The clock ticks in microseconds; hosts made together need distinct identities.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let environment = format!("remote-ui-{}-{nonce}-{serial}", std::process::id());
         let directory = std::env::temp_dir().join(&environment);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -169,6 +174,8 @@ impl HostFixture {
         let idles = idle_after.clone();
         let rename_at = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let renames = rename_at.clone();
+        let refusing = Arc::new(AtomicBool::new(false));
+        let refuses = refusing.clone();
         let server = std::thread::spawn(move || {
             let mut snapshot = snapshot;
             let mut syncs = 0;
@@ -220,11 +227,19 @@ impl HostFixture {
                     }
                     "commands.dispatch" => {
                         let command = &request["params"];
+                        // A host's snapshot reaches the revision it receipted.
+                        snapshot["revision"] = json!(2);
                         json!({"commandId": command["commandId"], "sessionId": "host-session", "revision": 2})
                     }
                     _ => json!({}),
                 };
-                let body = json!({"result": result}).to_string();
+                let body =
+                    if request["method"] == "sessions.sync" && refuses.load(Ordering::Relaxed) {
+                        json!({"error": "The host is busy"})
+                    } else {
+                        json!({"result": result})
+                    }
+                    .to_string();
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
             }
         });
@@ -248,6 +263,7 @@ impl HostFixture {
             directory,
             idle_after,
             rename_at,
+            refusing,
         }
     }
     fn conversation(&self, cx: &mut TestAppContext) -> Entity<Conversation> {
@@ -371,6 +387,117 @@ fn a_host_title_change_reaches_the_busy_view_without_a_rename_request(cx: &mut T
             .title,
         "Named by the host"
     );
+}
+
+impl HostFixture {
+    fn syncs(&self) -> usize {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["method"] == "sessions.sync")
+            .count()
+    }
+    /// One beat of the shell's remote clock for this conversation.
+    fn poll(&self, view: &Entity<Conversation>, cx: &mut TestAppContext) {
+        cx.update(|cx| view.update(cx, |view, cx| view.poll_remote(cx)));
+        self.wait(view, cx, true);
+    }
+}
+
+#[gpui::test]
+fn a_poll_of_an_unchanged_host_wakes_nobody(cx: &mut TestAppContext) {
+    let host = HostFixture::new(false, false);
+    let view = host.conversation(cx);
+    host.wait(&view, cx, true);
+    let changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let redraws = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (counted, drawn) = (changes.clone(), redraws.clone());
+    let _subscriptions = cx.update(|cx| {
+        (
+            cx.subscribe(&view, move |_, _: &SessionChanged, _| {
+                counted.fetch_add(1, Ordering::Relaxed);
+            }),
+            cx.observe(&view, move |_, _| {
+                drawn.fetch_add(1, Ordering::Relaxed);
+            }),
+        )
+    });
+    let before = host.syncs();
+    host.poll(&view, cx);
+    assert!(host.syncs() > before, "the host was asked");
+    assert_eq!(changes.load(Ordering::Relaxed), 0);
+    assert_eq!(redraws.load(Ordering::Relaxed), 0);
+
+    host.rename_at.store(1, Ordering::Relaxed);
+    host.poll(&view, cx);
+    assert_eq!(changes.load(Ordering::Relaxed), 1);
+    cx.update(|cx| assert_eq!(view.read(cx).summary.title, "Named by the host"));
+}
+
+#[gpui::test]
+fn a_poll_keeps_a_message_the_user_is_reading_and_an_edit_the_host_has_not_echoed(
+    cx: &mut TestAppContext,
+) {
+    let host = HostFixture::new(false, false);
+    let view = host.conversation(cx);
+    host.wait(&view, cx, true);
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            view.status = "Wait for the current turn and queued messages before /visualize.".into();
+            view.summary.pinned = true;
+        })
+    });
+    host.poll(&view, cx);
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(
+            view.status.starts_with("Wait for the current turn"),
+            "{}",
+            view.status
+        );
+        assert!(view.summary.pinned, "the host has not echoed the pin yet");
+    });
+}
+
+#[gpui::test]
+fn a_failed_poll_keeps_the_held_session_so_the_next_asks_only_for_changes(cx: &mut TestAppContext) {
+    let host = HostFixture::new(false, false);
+    let view = host.conversation(cx);
+    host.wait(&view, cx, true);
+    host.refusing.store(true, Ordering::Relaxed);
+    host.poll(&view, cx);
+    cx.update(|cx| assert!(!view.read(cx).remote_state.online));
+    host.refusing.store(false, Ordering::Relaxed);
+    host.poll(&view, cx);
+    let asked = host
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .rfind(|r| r["method"] == "sessions.sync")
+        .map(|r| r["params"]["revision"].clone());
+    assert_eq!(asked, Some(json!(1)), "the held revision, not a fresh copy");
+    cx.update(|cx| assert!(view.read(cx).remote_state.online));
+}
+
+#[gpui::test]
+fn a_poll_clears_only_the_status_the_connection_error_set(cx: &mut TestAppContext) {
+    let host = HostFixture::new(false, false);
+    let view = host.conversation(cx);
+    host.wait(&view, cx, true);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.remote_connection_error("The machine is unreachable", cx)
+        })
+    });
+    cx.update(|cx| assert!(!view.read(cx).remote_state.online));
+    host.poll(&view, cx);
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(view.remote_state.online);
+        assert_eq!(view.status, "Ready");
+    });
 }
 
 #[gpui::test]

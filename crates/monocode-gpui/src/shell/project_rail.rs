@@ -9,6 +9,7 @@ use crate::{
 };
 use gpui::{ListAlignment, ListState, list};
 use monocode_core::scm::DiffStats;
+use monocode_core::util::paths::is_remote_path;
 use std::time::Instant;
 
 const ICON_RAIL_WIDTH: f32 = 48.;
@@ -1649,9 +1650,7 @@ impl Shell {
         true
     }
     fn queue_project_rail_stats(&mut self, path: &str, cx: &mut Context<Self>) {
-        if self.project_rail_stats.values.contains_key(path)
-            || path == "~"
-            || path.starts_with("remote://")
+        if self.project_rail_stats.values.contains_key(path) || path == "~" || is_remote_path(path)
         {
             return;
         }

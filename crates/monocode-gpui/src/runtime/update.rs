@@ -30,6 +30,8 @@ pub(crate) struct Update {
     /// The first row of `rows`, which run to the end of the transcript.
     pub(crate) start: usize,
     pub(crate) rows: Vec<Row>,
+    /// Rows the host removed: the transcript ends after this many rows.
+    pub(crate) truncate: Option<usize>,
     pub(crate) provider_id: Option<String>,
     pub(crate) model: Option<String>,
     pub(crate) config_model: Option<String>,
@@ -76,6 +78,11 @@ impl Update {
     /// applying the result equals applying both in order. An update whose rows
     /// do not continue these (one was dropped in between) is handed back.
     pub(crate) fn absorb(&mut self, next: Update) -> Option<Update> {
+        // Rows were dropped in between, so the ones after them are not a
+        // continuation of these.
+        if self.truncate.is_some() || next.truncate.is_some() {
+            return Some(next);
+        }
         let (held, incoming) = (
             self.start..self.start + self.rows.len(),
             next.start..next.start + next.rows.len(),
@@ -96,6 +103,7 @@ impl Update {
             delivered,
             start,
             rows,
+            truncate: _,
             provider_id,
             model,
             config_model,
@@ -280,6 +288,21 @@ mod tests {
         let mut held = Update::rows(0, &rows(&["a"]), "Streaming…");
         let gap = held.absorb(Update::rows(4, &rows(&["e"]), "Streaming…"));
         assert_eq!(gap.map(|update| update.start), Some(4));
+        assert_eq!(texts(&held), ["a"]);
+    }
+
+    #[test]
+    fn rows_the_host_removed_are_never_folded_into_the_ones_around_them() {
+        let shrunk = || Update {
+            truncate: Some(1),
+            ..Update::rows(0, &rows(&["a"]), "Working…")
+        };
+        let mut held = Update::rows(0, &rows(&["a", "b"]), "Working…");
+        assert!(held.absorb(shrunk()).is_some());
+        let mut held = shrunk();
+        let after = held.absorb(Update::rows(1, &rows(&["c"]), "Working…"));
+        assert_eq!(after.map(|update| update.start), Some(1));
+        assert_eq!(held.truncate, Some(1));
         assert_eq!(texts(&held), ["a"]);
     }
 

@@ -45,7 +45,10 @@ pub fn list_project_files_sync_cancellable(
         return Ok(Vec::new());
     }
     if super::remote::is_remote(Path::new(cwd)) {
-        let files = super::remote::command("list_project_files", serde_json::json!({"cwd":cwd}))?;
+        let files = super::remote::command(
+            super::remote::Command::ListProjectFiles,
+            serde_json::json!({"cwd":cwd}),
+        )?;
         return Ok(
             if cancel.is_some_and(|token| token.load(Ordering::Acquire)) {
                 Vec::new()

@@ -22,7 +22,10 @@ pub struct FileDiff {
 /// Changed files and counts, without the branch and upstream reads.
 pub fn diff_files(cwd: &Path) -> Result<DiffIndex, String> {
     if remote_workspace::is_remote(cwd) {
-        return remote_workspace::command("git_diff_files", json!({"cwd":cwd}));
+        return remote_workspace::command(
+            remote_workspace::Command::GitDiffFiles,
+            json!({"cwd":cwd}),
+        );
     }
     Ok(list_changes(&expand_home(cwd)).unwrap_or_default())
 }
@@ -167,7 +170,7 @@ pub fn file_diff_versions(
 pub fn file_diff(cwd: &Path, relative: &str, staged: bool) -> Result<FileDiff, String> {
     if remote_workspace::is_remote(cwd) {
         return remote_workspace::command(
-            "git_file_diff",
+            remote_workspace::Command::GitFileDiff,
             json!({"cwd":cwd,"relative":relative,"staged":staged}),
         );
     }
@@ -201,7 +204,10 @@ pub fn file_diff(cwd: &Path, relative: &str, staged: bool) -> Result<FileDiff, S
 /// The files a commit changed, against its first parent (or nothing).
 pub fn commit_files(cwd: &Path, sha: &str) -> Result<Vec<ChangedFile>, String> {
     if remote_workspace::is_remote(cwd) {
-        return remote_workspace::command("git_commit_files", json!({"cwd":cwd,"sha":sha}));
+        return remote_workspace::command(
+            remote_workspace::Command::GitCommitFiles,
+            json!({"cwd":cwd,"sha":sha}),
+        );
     }
     let root = expand_home(cwd);
     if !git_is_work_tree(&root) {
@@ -246,7 +252,7 @@ pub fn commit_files(cwd: &Path, sha: &str) -> Result<Vec<ChangedFile>, String> {
 pub fn commit_file_diff(cwd: &Path, sha: &str, relative: &str) -> Result<FileDiff, String> {
     if remote_workspace::is_remote(cwd) {
         return remote_workspace::command(
-            "git_commit_file_diff",
+            remote_workspace::Command::GitCommitFileDiff,
             json!({"cwd":cwd,"sha":sha,"relative":relative}),
         );
     }
@@ -280,7 +286,7 @@ pub fn stage_contents(cwd: &Path, relative: &str, contents: &[u8]) -> Result<(),
     if remote_workspace::is_remote(cwd) {
         let contents = std::str::from_utf8(contents).map_err(|_| "File is not valid UTF-8.")?;
         return remote_workspace::command(
-            "git_stage_contents",
+            remote_workspace::Command::GitStageContents,
             json!({"cwd":cwd,"relative":relative,"contents":contents}),
         );
     }

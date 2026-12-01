@@ -9,6 +9,7 @@ use crate::{
     pickers,
 };
 use gpui::{EntityId, Task};
+use monocode_core::util::paths::is_remote_path;
 use monocode_core::{
     agent::{AccessMode, Settings, TurnInfo},
     mobile::{Event, Invite, MobileHost, Push, Request, Status, WatchStart, notify, watch},
@@ -1048,8 +1049,8 @@ impl Shell {
                     launches,
                 }));
             };
+            let rows = RemoteSessions::new(store.clone()).load(id)?.rows;
             let store = locked(&store)?;
-            let rows = store.load(id)?.rows;
             let history = store.history_before(id)?;
             let settings = store.agent_settings(id)?.unwrap_or_default();
             let receipts = store.turn_receipts(id)?;
@@ -1412,7 +1413,7 @@ impl Shell {
                 if let Some(view) = self.sessions.get(&id) {
                     view.update(cx, |v, cx| v.rename(title.clone(), cx));
                 }
-                self.store_write("rename the session", cx, move |s| s.title(id, &title));
+                self.remote_write("rename the session", cx, move |s| s.set_title(id, &title));
                 self.invalidate_chrome(cx);
                 cx.notify();
                 Ok(reply)
@@ -2307,7 +2308,7 @@ fn saved_snapshot(saved: &Saved) -> Snapshot<'_> {
                 settings: &saved.settings,
                 receipts: &saved.receipts,
                 busy: false,
-                remote: saved.cwd.starts_with("remote://"),
+                remote: is_remote_path(&saved.cwd),
             },
             saved.settings.usage_limit.as_ref(),
         ),

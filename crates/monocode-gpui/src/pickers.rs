@@ -11,6 +11,7 @@ use monocode_core::agent::AccessMode;
 use monocode_core::catalog::{self, Model};
 use monocode_core::provider::{self, Kind};
 use monocode_core::util::paths::basename;
+use monocode_core::util::paths::is_remote_path;
 
 /// Friendly names used before a provider's live catalog arrives.
 pub(crate) const CLAUDE_MODELS: &[(&str, &str)] = &[
@@ -1774,7 +1775,7 @@ impl Render for ProjectPicker {
                                 .text_color(content(1.))
                                 .into_any_element()
                         } else {
-                            if path.starts_with("remote://") {
+                            if is_remote_path(&path) {
                                 icon("globe", 14.)
                                     .text_color(content(0.6))
                                     .into_any_element()

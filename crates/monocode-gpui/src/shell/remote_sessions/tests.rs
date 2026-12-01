@@ -3,12 +3,13 @@ use super::*;
 use gpui::TestAppContext;
 use monocode_core::store::Store;
 use serde_json::{Value, json};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 #[derive(Default)]
 struct HostState {
     rows: Vec<Value>,
     requests: Vec<Value>,
+    refusing: bool,
 }
 
 struct FakeHost {
@@ -85,6 +86,7 @@ impl FakeHost {
                         json!({"result":{"protocolVersion":1,"environmentId":env,
                         "name":"Fake","providers":["codex"],"capabilities":["sessions.sync"]}})
                     }
+                    "sessions.list" if state.refusing => json!({"error":"The host is busy"}),
                     "sessions.list" => json!({"result":state.rows.clone()}),
                     other => json!({"error":format!("not served: {other}")}),
                 }
@@ -110,6 +112,9 @@ impl FakeHost {
                 row[key] = value.clone();
             }
         }
+    }
+    fn refuse_lists(&self, refusing: bool) {
+        self.state.lock().unwrap().refusing = refusing;
     }
     fn sent(&self, method: &str) -> usize {
         self.state
@@ -289,4 +294,110 @@ fn a_busy_view_keeps_its_title_when_the_host_has_not_changed_it(cx: &mut TestApp
         assert_eq!(view.summary.updated_at, 5555);
     });
     assert_eq!(host.sent("sessions.update"), 0);
+}
+
+fn redraws(ui: &Ui, cx: &mut TestAppContext) -> (Arc<AtomicUsize>, gpui::Subscription) {
+    let count = Arc::new(AtomicUsize::new(0));
+    let counted = count.clone();
+    let shell = ui.window.root(cx).unwrap();
+    let subscription = cx.update(|cx| {
+        cx.observe(&shell, move |_, _| {
+            counted.fetch_add(1, Ordering::Relaxed);
+        })
+    });
+    (count, subscription)
+}
+
+#[gpui::test]
+fn a_refresh_that_finds_nothing_new_redraws_nothing(cx: &mut TestAppContext) {
+    let host = FakeHost::new(vec![host_row("chat", "New chat")]);
+    let ui = open(cx, &host);
+    refresh(&ui, cx);
+    let (shell_draws, _shell) = redraws(&ui, cx);
+    let view_draws = Arc::new(AtomicUsize::new(0));
+    let counted = view_draws.clone();
+    let _view = read(&ui, cx, |shell, cx| {
+        cx.observe(&shell.sessions[&ui.chat], move |_, _, _| {
+            counted.fetch_add(1, Ordering::Relaxed);
+        })
+    });
+    let asked = host.sent("sessions.list");
+    refresh(&ui, cx);
+    assert_eq!(host.sent("sessions.list"), asked + 1, "the host was asked");
+    assert_eq!(shell_draws.load(Ordering::Relaxed), 0);
+    assert_eq!(view_draws.load(Ordering::Relaxed), 0);
+
+    host.set("chat", "title", json!("Named by the host"));
+    refresh(&ui, cx);
+    assert!(shell_draws.load(Ordering::Relaxed) > 0);
+    assert_eq!(surfaces(&ui, cx), ["Named by the host"; 3]);
+}
+
+#[gpui::test]
+fn a_window_nobody_can_see_is_not_polled(cx: &mut TestAppContext) {
+    let host = FakeHost::new(vec![host_row("chat", "New chat")]);
+    let ui = open(cx, &host);
+    let asked = host.sent("sessions.list");
+    read(&ui, cx, |shell, cx| shell.remote_poll(false, cx));
+    cx.run_until_parked();
+    assert_eq!(host.sent("sessions.list"), asked);
+    read(&ui, cx, |shell, cx| shell.remote_poll(true, cx));
+    wait(cx, |cx| !read(&ui, cx, |shell, _| shell.remote_refreshing));
+    assert_eq!(host.sent("sessions.list"), asked + 1);
+}
+
+#[gpui::test]
+fn a_failed_refresh_blames_only_the_project_it_was_for(cx: &mut TestAppContext) {
+    let host = FakeHost::new(vec![host_row("chat", "New chat")]);
+    let ui = open(cx, &host);
+    // A chat of another project is the one on screen when the refresh fails.
+    let other = read(&ui, cx, |shell, cx| {
+        let other = {
+            let store = locked(&shell.store).unwrap();
+            let project = store
+                .remember_remote_project(
+                    &host.environment,
+                    &json!({"id":"q","cwd":"/host/else","name":"Else"}),
+                )
+                .unwrap();
+            store.create("codex", &project.key).unwrap()
+        };
+        let id = other.id;
+        shell.add(other, cx);
+        shell.workspace.open(id);
+        shell.ensure_session(id, cx);
+        id
+    });
+    cx.run_until_parked();
+    read(&ui, cx, |shell, cx| {
+        shell.sessions[&other].update(cx, |view, _| view.status = "Composing".into());
+    });
+    host.refuse_lists(true);
+    refresh(&ui, cx);
+    read(&ui, cx, |shell, cx| {
+        assert_eq!(shell.sessions[&other].read(cx).status, "Composing");
+    });
+}
+
+#[gpui::test]
+fn a_window_nobody_can_see_gets_no_display_work_from_the_session_clock(cx: &mut TestAppContext) {
+    let host = FakeHost::new(vec![host_row("chat", "New chat")]);
+    let ui = open(cx, &host);
+    let frame = read(&ui, cx, |shell, _| {
+        shell.workspace.sidebar_visible = true;
+        shell.sidebar_frame.clone()
+    });
+    let redrawn = Arc::new(AtomicUsize::new(0));
+    let counted = redrawn.clone();
+    let _frame = cx.update(|cx| {
+        cx.observe(&frame, move |_, _| {
+            counted.fetch_add(1, Ordering::Relaxed);
+        })
+    });
+    read(&ui, cx, |shell, cx| shell.session_tick(false, cx));
+    cx.run_until_parked();
+    assert_eq!(redrawn.load(Ordering::Relaxed), 0);
+    read(&ui, cx, |shell, cx| shell.session_tick(true, cx));
+    cx.run_until_parked();
+    assert!(redrawn.load(Ordering::Relaxed) > 0);
 }

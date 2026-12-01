@@ -52,6 +52,9 @@ impl Conversation {
                 || !update.follow_up_errors.is_empty());
         this.transcript.update(cx, |v, cx| {
             v.patch(update.start, update.rows, cx);
+            if let Some(len) = update.truncate {
+                v.truncate_source(len, cx);
+            }
             if stopping {
                 v.stop_streaming(cx);
             }

@@ -81,7 +81,7 @@ pub fn search_project(
         let mut options = serde_json::to_value(options).map_err(|error| error.to_string())?;
         options["cwd"] = serde_json::json!(root);
         let result = crate::files::remote::command(
-            "search_project",
+            crate::files::remote::Command::SearchProject,
             serde_json::json!({"options":options}),
         )?;
         return Ok(if cancel.load(Ordering::Acquire) {

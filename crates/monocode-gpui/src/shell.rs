@@ -49,6 +49,7 @@ use crate::ui::AnchorSlot;
 use crate::ui::MOD;
 use crate::ui::{DismissMenu, client_controls_width, corner_controls_width, titlebar_drag_area};
 use crate::ui::{icon, icon_button, icon_button_enabled, provider_icon};
+use monocode_core::util::paths::is_remote_path;
 use terminal_panes::terminal_drag_ghost;
 mod title_tabs;
 mod worktrees;
@@ -83,6 +84,7 @@ use gpui::{
     MouseUpEvent, PathPromptOptions, Pixels, Point, Role, ScrollHandle, SharedString,
     StyleRefinement, Subscription, Window, actions, canvas, div, prelude::*, px, rgb, rgba,
 };
+use monocode_core::remote::sessions::RemoteSessions;
 use monocode_core::util::paths::basename;
 use monocode_core::{provider::Kind, store::Session};
 use session_groups::local_reminder_label;
@@ -787,8 +789,9 @@ impl Shell {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(3))
                     .await;
+                let visible = cx.update(crate::pulse::app_visible);
                 if this
-                    .update(cx, |this, cx| this.refresh_remote_projects(cx))
+                    .update(cx, |this, cx| this.remote_poll(visible, cx))
                     .is_err()
                 {
                     break;
@@ -834,16 +837,9 @@ impl Shell {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(30))
                     .await;
+                let visible = cx.update(crate::pulse::app_visible);
                 if this
-                    .update(cx, |this, cx| {
-                        this.poll_reminders(cx);
-                        this.poll_automations(cx);
-                        this.update_chat_visibility(cx);
-                        this.refresh_project_rail_stats(cx);
-                        if this.workspace.sidebar_visible {
-                            this.notify_sidebar(cx);
-                        }
-                    })
+                    .update(cx, |this, cx| this.session_tick(visible, cx))
                     .is_err()
                 {
                     break;
@@ -1420,7 +1416,7 @@ impl Shell {
         let store = self.store.clone();
         let work = cx
             .background_executor()
-            .spawn(async move { locked(&store)?.set_archived(id, archived) });
+            .spawn(async move { RemoteSessions::new(store).set_archived(id, archived) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -1519,6 +1515,20 @@ impl Shell {
             });
         })
         .detach();
+    }
+    /// Reminders and automations are due whether or not anyone is looking;
+    /// the display work waits for a window that can be seen.
+    fn session_tick(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.poll_reminders(cx);
+        self.poll_automations(cx);
+        if !visible {
+            return;
+        }
+        self.update_chat_visibility(cx);
+        self.refresh_project_rail_stats(cx);
+        if self.workspace.sidebar_visible {
+            self.notify_sidebar(cx);
+        }
     }
     fn notify_sidebar(&self, cx: &mut Context<Self>) {
         self.sidebar_list.invalidate_structure();
@@ -2749,7 +2759,7 @@ impl Shell {
     }
     /// A restored dock reopens its tabs as fresh shells once it is shown.
     fn ensure_terminals(&mut self, project: &str, cx: &mut Context<Self>) {
-        if project.starts_with("remote://") {
+        if is_remote_path(project) {
             return;
         }
         let Some(dock) = self.workspace.docks.get(project) else {
@@ -2804,7 +2814,7 @@ impl Shell {
     /// Terminal: New (cmd-`): another terminal in the project's dock, which
     /// opens if it was hidden.
     fn new_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.project.starts_with("remote://") {
+        if is_remote_path(&self.workspace.project) {
             self.error = Some("Terminals are not available on remote projects.".into());
             cx.notify();
             return;
@@ -2845,7 +2855,7 @@ impl Shell {
     }
     /// Terminal: Toggle (cmd-j).
     fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.project.starts_with("remote://") {
+        if is_remote_path(&self.workspace.project) {
             self.error = Some("Terminals are not available on remote projects.".into());
             cx.notify();
             return;
@@ -5573,7 +5583,7 @@ impl Shell {
                         self.project_order_changed(&path, cx);
                     }
                 } else if action == "reveal" {
-                    if path.starts_with("remote://") {
+                    if is_remote_path(&path) {
                         self.error = Some("Remote folders stay on their host machine.".into());
                         cx.notify();
                     } else {

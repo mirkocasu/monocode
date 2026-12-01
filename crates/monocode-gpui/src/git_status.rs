@@ -13,11 +13,22 @@ use std::{
 
 /// Without a file watcher, visible status polls on this interval.
 const POLL: Duration = Duration::from_secs(2);
+/// A remote checkout costs a host round trip per changed file each time, and
+/// has no watcher to fall back from.
+const REMOTE_POLL: Duration = Duration::from_secs(10);
 const RESUME_TTL: Duration = Duration::from_secs(30);
 /// A burst of writes settles into one read this long after the last.
 const SETTLE: Duration = Duration::from_millis(300);
 /// Watched status still reads this often, in case an event went missing.
 const REPAIR: Duration = Duration::from_secs(30);
+
+fn poll_interval(project: &str) -> Duration {
+    if monocode_core::util::paths::is_remote_path(project) {
+        REMOTE_POLL
+    } else {
+        POLL
+    }
+}
 
 /// A disk or Git change: Changes, History and the Explorer reread.
 pub(crate) struct GitChanged;
@@ -144,6 +155,7 @@ impl ProjectGit {
         }
         self.reload(cx);
         let project = PathBuf::from(&self.project);
+        let project_key = self.project.clone();
         let watched = cx.spawn(async move |this, cx| {
             let watch = cx
                 .background_executor()
@@ -158,8 +170,9 @@ impl ProjectGit {
                 })
                 .await;
             let Some((_watch, changes)) = watch else {
+                let interval = poll_interval(&project_key);
                 loop {
-                    cx.background_executor().timer(POLL).await;
+                    cx.background_executor().timer(interval).await;
                     if this.update(cx, |this, cx| this.reload(cx)).is_err() {
                         return;
                     }
@@ -300,6 +313,11 @@ fn stats_of(index: &DiffIndex) -> DiffStats {
 pub(crate) mod tests {
     use super::*;
     use monocode_core::scm::ChangedFile;
+    #[test]
+    fn a_remote_checkout_is_polled_less_often_than_a_local_one() {
+        assert_eq!(poll_interval("/work/app"), POLL);
+        assert!(poll_interval("remote://box/home/me/app") > POLL * 2);
+    }
     /// A status snapshot with `files` changed files and these line totals.
     pub(crate) fn index_with(files: usize, additions: i64, deletions: i64) -> DiffIndex {
         DiffIndex {

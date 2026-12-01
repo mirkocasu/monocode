@@ -1,6 +1,7 @@
 //! Operator's project actions. Monos share the launch/request helpers but keep
 //! their own project grants, visibility preference and completion bookkeeping.
 use super::*;
+use monocode_core::util::paths::is_remote_path;
 use monocode_core::{
     agent::Settings,
     app_access as app,
@@ -155,7 +156,7 @@ impl Shell {
             .map(|v| v.read(cx))
             .filter(|v| v.settings.operator_enabled)
             .ok_or("Operator is not enabled for this thread.")?;
-        if caller.summary.cwd.starts_with("remote://") {
+        if is_remote_path(&caller.summary.cwd) {
             return Err("Operator is not available on remote projects".into());
         }
         if call
@@ -546,7 +547,7 @@ impl Shell {
                             self.app_background(
                                 call,
                                 move |store| {
-                                    locked(&store)?.set_archived(id, true)?;
+                                    RemoteSessions::new(store).set_archived(id, true)?;
                                     Ok((
                                         json!({"sessionId":id,"archived":true}),
                                         Effect::Archive(id),

@@ -12,6 +12,7 @@ use gpui::{
     App, Context, Entity, EventEmitter, Focusable, KeyBinding, MouseButton, Role, SharedString,
     Subscription, Window, actions, div, prelude::*, px,
 };
+use monocode_core::util::paths::is_remote_path;
 use monocode_core::{
     composer::{self, Token, Trigger},
     files::ProjectFile,
@@ -330,7 +331,7 @@ impl Completion {
         cx.notify();
     }
     pub(crate) fn prepare_prompt(&self, text: &str) -> String {
-        if self.cwd.starts_with("remote://") {
+        if is_remote_path(&self.cwd) {
             return text.to_owned();
         }
         let text = self.expand_mentions(text);
@@ -406,7 +407,7 @@ impl Completion {
         cx.notify();
     }
     fn sync(&mut self, cx: &mut Context<Self>) {
-        if self.cwd.starts_with("remote://") {
+        if is_remote_path(&self.cwd) {
             self.choices.clear();
             self.token = None;
             self.input.update(cx, |input, cx| {

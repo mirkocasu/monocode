@@ -4,6 +4,7 @@
 use super::*;
 use crate::ui::icon;
 use crate::workspace::{ACTION_ICONS, ProjectAction};
+use monocode_core::util::paths::is_remote_path;
 
 pub(super) struct ActionDialog {
     /// The action being edited, or `None` for a new one.
@@ -36,7 +37,7 @@ impl Shell {
     /// sits idle at a prompt and opening a fresh one otherwise.
     pub(super) fn run_action(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let project = self.workspace.project.clone();
-        if project.starts_with("remote://") {
+        if is_remote_path(&project) {
             self.error = Some("Actions are not available on remote projects.".into());
             cx.notify();
             return;
@@ -157,7 +158,7 @@ impl Shell {
 
     /// The footer's split button: run the current action, or pick another.
     pub(super) fn actions_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.workspace.project.starts_with("remote://") {
+        if is_remote_path(&self.workspace.project) {
             return None;
         }
         let classic = self.workspace.boxy_layout();

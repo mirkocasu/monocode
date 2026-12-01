@@ -93,7 +93,7 @@ impl Store {
         rows: &[crate::transcript::Row],
         message_id: &str,
     ) -> Result<(), String> {
-        if self.remote_session(session)?.is_some() {
+        if self.is_remote_id(session)? {
             return Err("Remote transcripts are owned by the host".into());
         }
         self.write_rows_with(session, start, rows, |next| {

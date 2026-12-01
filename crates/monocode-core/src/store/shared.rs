@@ -45,6 +45,10 @@ pub(super) struct Shared {
     account_source: RefCell<Option<crate::accounts::Book>>,
     preferences: std::sync::Arc<crate::desktop_preferences::DesktopPreferences>,
     read_only: bool,
+    /// Which conversations are remote, valid while no write has touched either database.
+    pub(super) remote_index: RefCell<Option<std::sync::Arc<super::remote::RemoteIndex>>>,
+    #[cfg(test)]
+    pub(super) remote_index_builds: std::cell::Cell<usize>,
 }
 
 /// What a committed write makes current, or no longer worth keeping.
@@ -313,6 +317,9 @@ impl Store {
                     )
                 }),
                 read_only,
+                remote_index: RefCell::new(None),
+                #[cfg(test)]
+                remote_index_builds: std::cell::Cell::new(0),
             },
         };
         // Register only identities here. No blocks_json is read at startup.
@@ -561,7 +568,7 @@ impl Store {
     /// Remote sessions keep their columns on the host, so local column writes
     /// and reads do not apply to them.
     fn is_remote(&self, id: i64) -> Result<bool, String> {
-        Ok(id < 0 && self.remote_session(id)?.is_some())
+        Ok(id < 0 && self.is_remote_id(id)?)
     }
     fn update_columns(&self, id: i64, fields: &[(&str, Value)]) -> Result<(), String> {
         let conn = self.writer()?;
@@ -1159,7 +1166,7 @@ impl Store {
                 if remote.summary.title != expected {
                     return Ok(false);
                 }
-                self.patch_remote_session(id, json!({"title": title}))?;
+                self.patch_unbound(id, &json!({"title": title}))?;
                 return Ok(true);
             }
         }

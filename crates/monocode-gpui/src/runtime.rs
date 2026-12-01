@@ -1,4 +1,5 @@
 use monocode_core::agent::{Control, Landing, Settings, TurnRequest};
+use monocode_core::remote::sessions::RemoteSessions;
 use monocode_core::transcript::{Role as RowRole, set_tool_call, tool_call, tool_calls};
 use monocode_core::{
     provider::{self, Event, Kind, Request},
@@ -88,12 +89,6 @@ pub(crate) fn run_turn(
     cancel: Arc<AtomicBool>,
     tx: async_channel::Sender<Update>,
 ) {
-    if summary.cwd.starts_with("remote://") {
-        remote::run(
-            summary, prompt, settings, launch, controls, store, cancel, tx,
-        );
-        return;
-    }
     run_turn_using(
         TurnInput {
             summary,
@@ -167,7 +162,7 @@ fn run_turn_using(
                 "This provider account was removed. Choose another account to continue.".into(),
             );
         }
-        transcript = locked(&store)?.load(summary.id)?;
+        transcript = RemoteSessions::new(store.clone()).load(summary.id)?;
         history_loaded = true;
         turn_start = transcript.rows.len();
         settings.operator_enabled |= settings.operator;

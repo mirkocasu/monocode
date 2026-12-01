@@ -2,6 +2,7 @@
 use super::*;
 use std::io::Read;
 
+use super::remote::Command;
 use crate::util::limits::{HOST_PREVIEW_FILE_BYTES, HOST_TEXT_FILE_BYTES};
 
 pub const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
@@ -137,11 +138,12 @@ pub fn read_document_if_changed(
     read_local_document(path).map(Some)
 }
 
-type RemoteRunner<'a> = dyn Fn(&str, serde_json::Value) -> Result<serde_json::Value, String> + 'a;
+type RemoteRunner<'a> =
+    dyn Fn(Command, serde_json::Value) -> Result<serde_json::Value, String> + 'a;
 
 fn remote<T: serde::de::DeserializeOwned>(
     run: &RemoteRunner<'_>,
-    command: &str,
+    command: Command,
     args: serde_json::Value,
 ) -> Result<T, String> {
     serde_json::from_value(run(command, args)?)
@@ -195,7 +197,8 @@ fn remote_modified(path: &Path, run: &RemoteRunner<'_>) -> Result<Option<SystemT
     struct Modified {
         mtime_ms: Option<u64>,
     }
-    let stats: Vec<Modified> = remote(run, "stat_files", serde_json::json!({"paths":[path]}))?;
+    let stats: Vec<Modified> =
+        remote(run, Command::StatFiles, serde_json::json!({"paths":[path]}))?;
     Ok(stats
         .first()
         .and_then(|info| info.mtime_ms)
@@ -317,7 +320,11 @@ fn too_large_to_edit(max_text_bytes: usize) -> Document {
 
 fn read_remote_bytes(path: &Path, run: &RemoteRunner<'_>) -> Result<Vec<u8>, String> {
     use base64::Engine;
-    let encoded: String = remote(run, "read_binary_file", serde_json::json!({"path":path}))?;
+    let encoded: String = remote(
+        run,
+        Command::ReadBinaryFile,
+        serde_json::json!({"path":path}),
+    )?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .map_err(|error| format!("Invalid remote file content: {error}"))?;
@@ -473,7 +480,7 @@ pub fn save_document(
         let bytes = document.encode(text);
         let content = std::str::from_utf8(&bytes).map_err(|_| "File is not valid UTF-8.")?;
         super::remote::command::<()>(
-            "write_text_file",
+            Command::WriteTextFile,
             serde_json::json!({"path":path,"content":content}),
         )?;
         return Ok(DiskStamp::of(&bytes));
@@ -620,16 +627,16 @@ mod tests {
         use std::cell::{Cell, RefCell};
         let mtime = Cell::new(1_000u64);
         let commands = RefCell::new(Vec::new());
-        let run = |command: &str, args: serde_json::Value| {
-            commands.borrow_mut().push(command.to_owned());
+        let run = |command: Command, args: serde_json::Value| {
+            commands.borrow_mut().push(command.name().to_owned());
             let text = args["path"].as_str().is_some_and(|p| p.ends_with(".txt"));
             let bytes: &[u8] = if text { b"notes\n" } else { b"%PDF-1.4\n" };
             Ok(match command {
-                "stat_files" => serde_json::json!([{"path": "", "mtimeMs": mtime.get()}]),
-                "read_binary_file" => {
+                Command::StatFiles => serde_json::json!([{"path": "", "mtimeMs": mtime.get()}]),
+                Command::ReadBinaryFile => {
                     serde_json::json!(base64::engine::general_purpose::STANDARD.encode(bytes))
                 }
-                _ => unreachable!("{command}"),
+                _ => unreachable!("{}", command.name()),
             })
         };
         let path = Path::new("remote://linux/home/paper.pdf");

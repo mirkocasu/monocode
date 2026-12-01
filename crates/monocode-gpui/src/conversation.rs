@@ -55,6 +55,8 @@ pub(crate) use mobile::{
 };
 pub(crate) use mono::QueueChanged as MonoQueueChanged;
 pub(crate) use mono::Submitted as MonoSubmitted;
+use monocode_core::remote::sessions::RemoteSessions;
+use monocode_core::util::paths::is_remote_path;
 use monocode_core::{
     agent::{AccessMode, Approval, Control, Decision, Landing, Settings, TurnRequest},
     catalog::{self, Model},
@@ -165,7 +167,7 @@ pub(crate) struct Conversation {
     pub(crate) orchestration_plan: Option<monocode_core::orchestration::Plan>,
     orchestration_error: Option<String>,
     pub(crate) orchestration_progress: Option<String>,
-    status: String,
+    pub(crate) status: String,
     loaded: bool,
     history_unloaded: bool,
     history_actions: std::collections::VecDeque<history::HistoryAction>,
@@ -356,7 +358,7 @@ impl Drop for Conversation {
         if let Some(cancel) = self.worktree_name_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
-        if !self.summary.cwd.starts_with("remote://") {
+        if !is_remote_path(&self.summary.cwd) {
             self.cancel.store(true, Ordering::Relaxed);
         }
         self.cancel_title_generation();
@@ -875,10 +877,11 @@ impl Conversation {
                     }))
                 });
             let receipts = record.map(|(receipts, _)| receipts);
+            let loaded = RemoteSessions::new(store.clone()).load(id);
             (
                 locked(&store)
                     .and_then(|s| {
-                        let history = s.load(id)?;
+                        let history = loaded?;
                         let edits = if mono {
                             Vec::new()
                         } else {
@@ -1374,10 +1377,7 @@ impl Conversation {
             .as_ref()
             .and_then(|turn| turn.model_id.clone())
             .or_else(|| settings.model.clone());
-        let remote_client = self
-            .is_remote()
-            .then(|| self.remote_state.client.clone())
-            .flatten();
+        let remote = self.is_remote().then(|| self.remote_state.client.clone());
         spawn_worker(cx, move || {
             if let Some(brief) = handoff_brief
                 && let Some(handoff) = &mut settings.handoff
@@ -1385,8 +1385,8 @@ impl Conversation {
             {
                 handoff.brief = brief.text().to_owned();
             }
-            if let Some(client) = remote_client {
-                crate::runtime::remote::run_with_client(
+            if let Some(client) = remote {
+                crate::runtime::remote::run(
                     client, summary, prompt, settings, request, control_rx, store, cancel, tx,
                 );
             } else {
@@ -1843,16 +1843,21 @@ impl Conversation {
         let title = (!self.summary.has_messages).then(|| self.summary.title.clone());
         cx.background_executor()
             .spawn(async move {
-                let saved = locked(&store).and_then(|s| {
-                    s.configure_agent(id, &provider, &settings)?;
-                    if let Some(title) = title
-                        && s.agent_settings(id)?
-                            .is_some_and(|saved| saved.revision == settings.revision)
-                    {
-                        s.title(id, &title)?;
-                    }
-                    Ok(())
-                });
+                let saved = locked(&store)
+                    .and_then(|s| {
+                        s.configure_agent(id, &provider, &settings)?;
+                        let Some(title) = title else {
+                            return Ok(None);
+                        };
+                        let current = s
+                            .agent_settings(id)?
+                            .is_some_and(|saved| saved.revision == settings.revision);
+                        Ok(current.then_some(title))
+                    })
+                    .and_then(|title| match title {
+                        Some(title) => RemoteSessions::new(store.clone()).set_title(id, &title),
+                        None => Ok(()),
+                    });
                 if saved.is_ok() && remote {
                     let _ = crate::runtime::remote::configure_saved(store, id);
                 }
