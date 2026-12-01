@@ -82,7 +82,8 @@ mod tests {
         assert!(check_blocking(dir.path(), dir.path())
             .unwrap_err()
             .contains("main"));
-        let tree = crate::git::create_named_worktree(dir.path(), "settings-parity").unwrap();
+        let tree = crate::git::create_project_worktree(dir.path(), "settings-parity", None, false)
+            .unwrap();
         let path = Path::new(&tree.path);
         std::fs::write(path.join("untracked"), "discard in disposable test").unwrap();
         assert_eq!(status_blocking(dir.path(), &tree).1, Some(true));
