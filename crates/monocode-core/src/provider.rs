@@ -19,8 +19,7 @@ mod access;
 mod acp;
 mod commands;
 pub use commands::{
-    compact, discover_commands, native_invocation, native_prompt, prepare_prompt, supports_compact,
-    NativeCommand, NativeSubcommand,
+    compact, discover_commands, native_prompt, prepare_prompt, supports_compact, NativeCommand,
 };
 mod attachments;
 mod batch;
@@ -391,16 +390,19 @@ impl Protocol {
         }
     }
     fn text(&mut self, key: &str, text: &str, snapshot: bool, events: &mut Vec<Event>) {
-        let already = self.emitted.entry(key.to_owned()).or_default();
-        let text = if snapshot {
-            snapshot_remainder(already, text)
-        } else {
-            text
+        let text = match self.emitted.get(key) {
+            Some(already) if snapshot => snapshot_remainder(already, text),
+            _ => text,
         };
         if text.is_empty() {
             return;
         }
-        already.push_str(text);
+        match self.emitted.get_mut(key) {
+            Some(already) => already.push_str(text),
+            None => {
+                self.emitted.insert(key.to_owned(), text.to_owned());
+            }
+        }
         let text = text.to_owned();
         if self.text_key.as_deref() != Some(key) {
             events.push(Event::BeginAssistant);
@@ -664,8 +666,7 @@ pub fn run_text(mut request: Request, cancel: Arc<AtomicBool>) -> Result<String,
 
 pub(crate) fn catalog_for(kind: Kind, account: crate::accounts::Profile) -> Result<Value, String> {
     let binary = resolve(kind).ok_or_else(|| kind.unavailable_hint())?;
-    let cwd =
-        crate::util::env::home().unwrap_or(std::env::current_dir().map_err(|e| e.to_string())?);
+    let cwd = catalog_dir(crate::util::env::home(), std::env::current_dir)?;
     run_operation(
         Request {
             owner: None,
@@ -687,6 +688,18 @@ pub(crate) fn catalog_for(kind: Kind, account: crate::accounts::Profile) -> Resu
         |_| Ok(()),
     )?
     .ok_or_else(|| format!("{} returned no model catalog", kind.label()))
+}
+
+/// The throwaway session's directory: home, or else the working directory,
+/// which is not worth asking for (and can be gone) while home is known.
+fn catalog_dir(
+    home: Option<PathBuf>,
+    current: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> Result<PathBuf, String> {
+    match home {
+        Some(home) => Ok(home),
+        None => current().map_err(|e| e.to_string()),
+    }
 }
 
 fn run_operation(
@@ -729,17 +742,7 @@ fn run_operation(
                 request.settings.mono.as_ref(),
                 &request.settings.environment,
             );
-            if let Some(mono) = &request.settings.mono {
-                if let Some(home) =
-                    crate::mono::codex_home(&mono.root, &request.settings.account.id)?
-                {
-                    let sqlite_home = serde_json::to_string(&home).map_err(|e| e.to_string())?;
-                    command
-                        .env("CODEX_HOME", &home)
-                        .env("CODEX_SQLITE_HOME", &home)
-                        .args(["-c", &format!("sqlite_home={sqlite_home}")]);
-                }
-            }
+            codex::use_mono_home(&mut command, &request)?;
         }
         Kind::Claude => {
             command.args([
@@ -914,6 +917,7 @@ fn run_operation(
             )?;
         }
         let started = Instant::now();
+        let trace = std::env::var_os("MONOCODE_NATIVE_TRACE").is_some();
         let mut ready_emitted = false;
         let mut interrupted = false;
         loop {
@@ -970,7 +974,7 @@ fn run_operation(
                         }
                         Err(e) => return Err(format!("Invalid provider JSON: {e}")),
                     };
-                    if std::env::var_os("MONOCODE_NATIVE_TRACE").is_some() {
+                    if trace {
                         let method = value["method"].as_str().unwrap_or("");
                         let item = &value["params"]["item"];
                         if !method.is_empty()
@@ -1134,6 +1138,19 @@ mod tests {
             model: None,
             settings: Default::default(),
         })
+    }
+    #[test]
+    fn the_catalog_runs_from_home_even_when_the_working_directory_is_gone() {
+        let gone = || Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert_eq!(
+            catalog_dir(Some("/home/me".into()), gone).unwrap(),
+            PathBuf::from("/home/me")
+        );
+        assert!(catalog_dir(None, gone).is_err());
+        assert_eq!(
+            catalog_dir(None, || Ok("/work".into())).unwrap(),
+            PathBuf::from("/work")
+        );
     }
     #[test]
     fn codex_file_changes_retain_every_edited_path() {
@@ -1508,6 +1525,29 @@ mod tests {
             panic!()
         };
         assert_eq!(call.input, r#"{"command": "git status --short"}"#);
+    }
+    #[test]
+    fn claude_text_blocks_around_a_tool_are_shown_once() {
+        let mut p = protocol(Kind::Claude);
+        let mut out = Vec::new();
+        let mut shown = String::new();
+        let delta = |index: u64, text: &str| json!({"type":"stream_event","event":{"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":text}}});
+        let block = |content: Value| json!({"type":"assistant","message":{"content":[content]}});
+        for frame in [
+            json!({"type":"stream_event","event":{"type":"message_start"}}),
+            delta(0, "Looking."),
+            block(json!({"type":"text","text":"Looking."})),
+            block(json!({"type":"tool_use","id":"t","name":"Read","input":{}})),
+            delta(2, "Found it."),
+            block(json!({"type":"text","text":"Found it."})),
+        ] {
+            for event in p.frame(frame, &mut out).unwrap() {
+                if let Event::Text(text) = event {
+                    shown.push_str(&text);
+                }
+            }
+        }
+        assert_eq!(shown, "Looking.Found it.");
     }
 }
 

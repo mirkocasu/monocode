@@ -62,6 +62,7 @@ pub fn rewind_last_turn(
     let mut command = launch::command(&request)?;
     if request.kind == Kind::Codex {
         command.arg("app-server");
+        codex::use_mono_home(&mut command, &request)?;
     } else {
         pi::configure(&mut command, &request, Operation::Turn);
     }
@@ -288,6 +289,46 @@ mod tests {
             .unwrap_err();
         assert!(error.provider_may_have_changed);
         assert!(error.message.contains("did not confirm thread/revert"));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_monos_codex_rewind_starts_in_the_monos_codex_home() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("codex-monos/default");
+        std::fs::create_dir_all(&home).unwrap();
+        let seen = dir.path().join("seen");
+        let binary = dir.path().join("codex");
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\nprintf '%s' \"$CODEX_HOME\" > \"$SEEN\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut settings = Settings::default();
+        settings
+            .environment
+            .insert("SEEN".into(), seen.display().to_string());
+        settings.mono = Some(crate::agent::MonoContext {
+            mono: Default::default(),
+            root: dir.path().join("monos"),
+            executable: "monocode".into(),
+        });
+        let request = Request {
+            owner: None,
+            kind: Kind::Codex,
+            binary,
+            cwd: dir.path().into(),
+            prompt: String::new(),
+            provider_id: Some("thread".into()),
+            model: None,
+            settings,
+        };
+        assert!(rewind_last_turn(request, None).is_err());
+        assert_eq!(
+            std::fs::read_to_string(seen).unwrap(),
+            home.to_str().unwrap()
+        );
     }
     #[test]
     fn pi_fork_uses_the_last_valid_user_entry_and_rejects_missing_entries() {

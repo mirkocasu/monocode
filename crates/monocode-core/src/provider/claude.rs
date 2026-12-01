@@ -9,7 +9,46 @@ pub(super) struct State {
     pub resume_at: Option<Instant>,
     pub message: usize,
     /// Streaming tool id and its partial input JSON, by content block index.
-    pub tools: HashMap<u64, (String, String)>,
+    pub tools: HashMap<u64, (String, PartialObject)>,
+}
+
+/// A JSON object that arrives in pieces. It notices where the object closes
+/// from the pieces alone, so a large input is parsed once, not once per piece.
+#[derive(Default)]
+pub(super) struct PartialObject {
+    text: String,
+    depth: usize,
+    in_string: bool,
+    escaped: bool,
+}
+
+impl PartialObject {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    /// True when `piece` leaves the object closed.
+    fn push(&mut self, piece: &str) -> bool {
+        for byte in piece.bytes() {
+            if self.in_string {
+                match (self.escaped, byte) {
+                    (true, _) => self.escaped = false,
+                    (false, b'\\') => self.escaped = true,
+                    (false, b'"') => self.in_string = false,
+                    _ => {}
+                }
+            } else {
+                match byte {
+                    b'"' => self.in_string = true,
+                    b'{' | b'[' => self.depth += 1,
+                    b'}' | b']' => self.depth = self.depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+        }
+        self.text.push_str(piece);
+        self.depth == 0 && !self.in_string && self.text.trim_start().starts_with('{')
+    }
 }
 
 /// The `--effort` level the CLI accepts for `model`: the listed models take
@@ -129,9 +168,6 @@ impl Protocol {
                 self.claude.usage_limit =
                     crate::usage::Limit::from_claude_info(&v["rate_limit_info"]);
             }
-            "control_response" if v["response"]["request_id"] == "native-init" => {
-                self.claude_prompt(stdin)?;
-            }
             "stream_event" => {
                 let e = &v["event"];
                 if e["type"] == "message_start" {
@@ -142,9 +178,10 @@ impl Protocol {
                     let block = &e["content_block"];
                     let id = block["id"].as_str().unwrap_or("");
                     let tool = ToolCall::new(id, block["name"].as_str().unwrap_or("Tool"));
-                    self.claude
-                        .tools
-                        .insert(e["index"].as_u64().unwrap_or(0), (id.into(), String::new()));
+                    self.claude.tools.insert(
+                        e["index"].as_u64().unwrap_or(0),
+                        (id.into(), PartialObject::new()),
+                    );
                     self.tools.insert(id.into(), tool.clone());
                     events.push(Event::Tool(tool));
                 }
@@ -154,11 +191,13 @@ impl Protocol {
                     if let Some((id, partial)) =
                         self.claude.tools.get_mut(&e["index"].as_u64().unwrap_or(0))
                     {
-                        partial.push_str(e["delta"]["partial_json"].as_str().unwrap_or(""));
-                        let parsed = serde_json::from_str::<Value>(partial)
-                            .is_ok_and(|value| value.is_object());
+                        let closed =
+                            partial.push(e["delta"]["partial_json"].as_str().unwrap_or(""));
+                        let parsed = closed
+                            && serde_json::from_str::<Value>(&partial.text)
+                                .is_ok_and(|value| value.is_object());
                         if let Some(tool) = self.tools.get_mut(id.as_str()).filter(|_| parsed) {
-                            tool.input = partial.clone();
+                            tool.input = partial.text.clone();
                             events.push(Event::Tool(tool.clone()));
                         }
                     }
@@ -201,14 +240,24 @@ impl Protocol {
                         events.push(Event::Tool(tool.clone()));
                     }
                 }
-                let text = v["message"]["content"]
+                // Claude Code sends one frame per content block, so a frame's
+                // text can sit in the middle of what the stream already gave.
+                let key = self.claude.message.to_string();
+                for text in v["message"]["content"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .filter(|b| b["type"] == "text")
                     .filter_map(|b| b["text"].as_str())
-                    .collect::<String>();
-                self.text(&self.claude.message.to_string(), &text, true, &mut events);
+                {
+                    if !self
+                        .emitted
+                        .get(&key)
+                        .is_some_and(|seen| seen.contains(text))
+                    {
+                        self.text(&key, text, true, &mut events);
+                    }
+                }
             }
             "user" => {
                 for block in v["message"]["content"].as_array().into_iter().flatten() {
@@ -350,5 +399,25 @@ impl Protocol {
             _ => {}
         }
         Ok(events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_input_is_reported_closed_only_by_the_piece_that_ends_it() {
+        let pieces = [
+            r#"{"content": "a } "#,
+            r#"and a \" quote"#,
+            r#"", "nested": {"list": [1, 2"#,
+            "]}",
+            "}",
+        ];
+        let mut input = PartialObject::new();
+        let closed: Vec<bool> = pieces.iter().map(|piece| input.push(piece)).collect();
+        assert_eq!(closed, [false, false, false, false, true]);
+        assert!(serde_json::from_str::<Value>(&input.text).is_ok());
     }
 }
