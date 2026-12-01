@@ -1103,4 +1103,55 @@ mod tests {
         })
         .unwrap();
     }
+
+    #[gpui::test]
+    fn drawing_a_tool_row_again_does_not_read_its_call_again(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| TranscriptView::new())
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |view, _, cx| {
+                let row = |role: &str, text: String| Row {
+                    role: role.into(),
+                    text,
+                    first: true,
+                    sent_at: None,
+                };
+                let mut read = ToolCall::new("read", "Read");
+                read.input = r#"{"file_path":"/repo/src/lib.rs"}"#.into();
+                read.output = "pub fn main() {}\n".repeat(2_000).into();
+                read.state = ToolState::Completed;
+                view.patch(
+                    0,
+                    vec![
+                        row("user", "Inspect".into()),
+                        row("tool", serde_json::to_string(&read).unwrap()),
+                        row("tool", serde_json::to_string(&read).unwrap()),
+                        row("assistant", "Done".into()),
+                    ],
+                    cx,
+                );
+                view.work_folds.insert(1, true);
+                view.phases.insert(1, true);
+                view.rebuild(0, cx);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("tool-1").is_some(), "the tool is drawn");
+        let presented = crate::transcript::presented::PRESENTED.with(|count| count.get());
+        for _ in 0..5 {
+            window.update(visual, |_, _, cx| cx.notify()).unwrap();
+            visual.run_until_parked();
+            assert!(visual.debug_bounds("tool-1").is_some());
+        }
+        assert_eq!(
+            crate::transcript::presented::PRESENTED.with(|count| count.get()),
+            presented
+        );
+    }
 }

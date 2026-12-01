@@ -15,6 +15,12 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+#[cfg(test)]
+thread_local! {
+    /// How many calls this thread has presented.
+    pub(super) static PRESENTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) struct Presented {
     call: ToolCall,
     /// The panel the input describes, when the call stores none.
@@ -26,6 +32,8 @@ pub(crate) struct Presented {
 }
 impl Presented {
     pub(crate) fn new(call: ToolCall, cwd: Option<&str>) -> Self {
+        #[cfg(test)]
+        PRESENTED.with(|count| count.set(count.get() + 1));
         let derived = if call.panel.is_none() {
             call.panel()
         } else {
