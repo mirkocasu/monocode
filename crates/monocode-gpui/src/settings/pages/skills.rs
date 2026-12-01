@@ -22,7 +22,6 @@ impl SettingsView {
         let valid =
             monocode_core::skills::is_valid_skill_name(&monocode_core::skills::slug_name(&raw));
         let project = !self.selected_project.is_empty() && self.selected_project != "~";
-        name.update(cx, |i, _| i.set_read_only(busy));
         div()
             .px(px(10.))
             .py_2()

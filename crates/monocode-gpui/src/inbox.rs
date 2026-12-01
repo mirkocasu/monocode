@@ -15,7 +15,7 @@ use crate::{
 };
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, ListAlignment,
-    ListState, Pixels, Subscription, px,
+    ListState, Pixels, Subscription, Window, px,
 };
 use monocode_core::{
     inbox::{self as model, Checks, Details, Item, Service, Snapshot, Thread, ViewState},
@@ -82,7 +82,6 @@ pub(crate) struct Inbox {
     activity: Vec<ui::Activity>,
     activity_revision: u64,
     summary_rows: std::cell::RefCell<ui::SummaryRows>,
-    focus_comment: bool,
     selected: Option<String>,
     /// The address whose copy button shows its tick.
     copied_link: Feedback<String>,
@@ -228,9 +227,10 @@ impl Inbox {
         store: Database,
         projects: Vec<PathBuf>,
         cwd: PathBuf,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_inner(store, projects, cwd, true, cx)
+        Self::new_inner(store, projects, cwd, true, window, cx)
     }
 
     fn new_inner(
@@ -238,6 +238,7 @@ impl Inbox {
         mut projects: Vec<PathBuf>,
         cwd: PathBuf,
         poll: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         if !projects.contains(&cwd) {
@@ -281,16 +282,20 @@ impl Inbox {
             cx.subscribe(&comment, |this, _, _: &input::Submitted, cx| {
                 this.post_comment(cx)
             }),
-            cx.subscribe(&diff_view, |this, _, event: &DiffEvent, cx| {
-                if let DiffEvent::Comment(text) = event {
-                    this.comment
-                        .update(cx, |input, cx| input.set_text(text.clone(), cx));
-                    this.tab = Tab::Summary;
-                    this.summary_scroll.scroll_to_end();
-                    this.focus_comment = true;
-                    cx.notify();
-                }
-            }),
+            cx.subscribe_in(
+                &diff_view,
+                window,
+                |this, _, event: &DiffEvent, window, cx| {
+                    if let DiffEvent::Comment(text) = event {
+                        this.comment
+                            .update(cx, |input, cx| input.set_text(text.clone(), cx));
+                        this.tab = Tab::Summary;
+                        this.summary_scroll.scroll_to_end();
+                        window.focus(&this.comment.focus_handle(cx), cx);
+                        cx.notify();
+                    }
+                },
+            ),
         ];
         if poll {
             cx.spawn(async move |this, cx| {
@@ -351,7 +356,6 @@ impl Inbox {
             activity: vec![],
             activity_revision: 0,
             summary_rows: Default::default(),
-            focus_comment: false,
             selected: None,
             copied_link: Feedback::single(),
             details: None,
@@ -703,7 +707,6 @@ impl Inbox {
         self.activity.clear();
         self.activity_revision += 1;
         self.summary_rows = Default::default();
-        self.focus_comment = false;
         self.tab = Tab::Summary;
         self.diff_truncated = None;
         self.extra_request += 1;
@@ -1250,19 +1253,39 @@ mod tests {
         let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
         let store: crate::runtime::Database = Arc::new(Mutex::new(store));
         cx.update(|cx| {
-            cx.open_window(Default::default(), |_, cx| {
+            cx.open_window(Default::default(), |window, cx| {
                 cx.new(|cx| {
                     Inbox::new_inner(
                         store,
                         vec![],
                         PathBuf::from("/private/tmp/inbox-p21"),
                         false,
+                        window,
                         cx,
                     )
                 })
             })
             .unwrap()
         })
+    }
+
+    #[gpui::test]
+    fn a_diff_comment_moves_focus_to_the_composer_without_a_frame(cx: &mut TestAppContext) {
+        cx.skip_drawing();
+        let window = open(cx);
+        window
+            .update(cx, |inbox, _, cx| {
+                inbox
+                    .diff_view
+                    .update(cx, |_, cx| cx.emit(DiffEvent::Comment("Check this".into())));
+            })
+            .unwrap();
+        window
+            .update(cx, |inbox, window, cx| {
+                assert_eq!(inbox.comment.read(cx).text(), "Check this");
+                assert!(inbox.comment.focus_handle(cx).is_focused(window));
+            })
+            .unwrap();
     }
 
     #[gpui::test]

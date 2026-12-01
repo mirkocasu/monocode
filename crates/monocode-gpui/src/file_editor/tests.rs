@@ -446,3 +446,38 @@ fn find_searches_once_as_it_opens_and_only_for_a_query(cx: &mut TestAppContext) 
     assert_eq!(searches(cx), 3, "an empty query is not searched on opening");
     std::fs::remove_file(path).unwrap();
 }
+
+#[gpui::test]
+fn the_diff_state_reaches_the_input_without_a_frame(cx: &mut TestAppContext) {
+    cx.skip_drawing();
+    cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
+    let window = cx.update(|cx| {
+        cx.open_window(Default::default(), |_, cx| {
+            let git = cx
+                .new(|cx| ProjectGit::new(std::env::temp_dir().to_string_lossy().into_owned(), cx));
+            cx.new(|cx| FileEditor::new_deferred("/work/unread.rs".into(), git, cx))
+        })
+        .unwrap()
+    });
+    let diff = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |editor, _, cx| editor.input.read(cx).editor_diff())
+            .unwrap()
+    };
+    assert_eq!(diff(cx), Some((false, true)));
+    window
+        .update(cx, |editor, _, cx| editor.set_show_diff(true, cx))
+        .unwrap();
+    assert_eq!(diff(cx), Some((true, true)));
+    window
+        .update(cx, |editor, _, cx| {
+            editor.git_staged = true;
+            editor.push_diff_state(cx);
+        })
+        .unwrap();
+    assert_eq!(
+        diff(cx),
+        Some((true, false)),
+        "a staged file cannot be staged"
+    );
+}

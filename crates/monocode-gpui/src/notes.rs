@@ -51,7 +51,6 @@ pub(crate) struct Notes {
     image_drag: bool,
     list_width: f32,
     resize: Option<(f32, f32)>,
-    blurs_bound: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -133,7 +132,7 @@ impl Focusable for Notes {
 }
 
 impl Notes {
-    pub(crate) fn new(store: Database, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(store: Database, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let query = cx.new(|cx| Input::field("Filter notes", "Filter notes", content(0.4), cx));
         query.update(cx, |input, _| input.set_font_size(12.));
         let title = cx.new(|cx| {
@@ -176,6 +175,12 @@ impl Notes {
             cx.subscribe(&tag, |this, _, _: &input::Submitted, cx| this.add_tag(cx)),
             cx.subscribe(&title, |this, _, _: &input::Submitted, cx| this.flush(cx)),
             cx.subscribe(&project_query, |_, _, _: &input::Changed, cx| cx.notify()),
+            cx.on_blur(&title.focus_handle(cx), window, |this, _, cx| {
+                this.flush(cx)
+            }),
+            cx.on_blur(&tag.focus_handle(cx), window, |this, _, cx| {
+                this.add_tag(cx)
+            }),
         ];
         let mut this = Self {
             store,
@@ -204,7 +209,6 @@ impl Notes {
             image_drag: false,
             list_width: 280.,
             resize: None,
-            blurs_bound: false,
             _subscriptions: subscriptions,
         };
         this.refresh(cx);
@@ -993,13 +997,14 @@ impl Notes {
                         }))
                 }),
             );
+        let image_drag = self.image_drag && cx.has_active_drag();
         let editor = div()
             .id("note-image-drop-zone")
             .relative()
             .min_h(px(448.))
             .rounded_lg()
             .border_1()
-            .border_color(if self.image_drag {
+            .border_color(if image_drag {
                 accent_color()
             } else {
                 content(0.)
@@ -1035,7 +1040,7 @@ impl Notes {
             .when(!self.source, |d| {
                 d.when_some(self.document.clone(), |d, preview| d.child(preview))
             })
-            .when(self.image_drag || self.image_busy, |d| {
+            .when(image_drag || self.image_busy, |d| {
                 d.child(
                     div()
                         .absolute()
@@ -1109,23 +1114,7 @@ impl Notes {
 }
 
 impl gpui::Render for Notes {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.blurs_bound {
-            self.blurs_bound = true;
-            self._subscriptions.push(cx.on_blur(
-                &self.title.focus_handle(cx),
-                window,
-                |this, _, cx| this.flush(cx),
-            ));
-            self._subscriptions.push(cx.on_blur(
-                &self.tag.focus_handle(cx),
-                window,
-                |this, _, cx| this.add_tag(cx),
-            ));
-        }
-        if !cx.has_active_drag() {
-            self.image_drag = false;
-        }
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.query.read(cx).text().to_string();
         self.index.sync(&self.notes);
         let needle = query.trim().to_lowercase();
@@ -1309,8 +1298,8 @@ mod tests {
         }
         let store: Database = Arc::new(Mutex::new(store));
         let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |_, cx| {
-                cx.new(|cx| Notes::new(store, cx))
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| Notes::new(store, window, cx))
             })
             .unwrap()
         });
@@ -1341,6 +1330,17 @@ mod tests {
                     notes.error.is_none(),
                     "another note starts without the old error"
                 );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_title_and_tag_blur_handlers_exist_before_the_first_frame(cx: &mut TestAppContext) {
+        cx.skip_drawing();
+        let window = open(cx, 1);
+        window
+            .update(cx, |notes, _, _| {
+                assert_eq!(notes._subscriptions.len(), 10);
             })
             .unwrap();
     }

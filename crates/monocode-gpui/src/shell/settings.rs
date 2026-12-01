@@ -50,7 +50,11 @@ impl Render for SettingsNav {
     }
 }
 impl Shell {
-    fn settings_context(&self, cx: &App) -> SettingsContext {
+    pub(super) fn settings_context(
+        &self,
+        mobile: Option<monocode_core::mobile::Status>,
+        cx: &App,
+    ) -> SettingsContext {
         let mut archived: Vec<_> = self
             .order
             .iter()
@@ -112,7 +116,7 @@ impl Shell {
         }
         SettingsContext {
             remote: Some(self.remote.clone()),
-            mobile: self.mobile_status(),
+            mobile,
             mobile_invite: self.mobile.invite.clone(),
             quick_error: self.quick.error.clone(),
             inbox_connections: self
@@ -185,7 +189,7 @@ impl Shell {
             return;
         }
         self.navigation_revision += 1;
-        let context = self.settings_context(cx);
+        let context = self.settings_context(self.mobile_status(), cx);
         let prefs = self.workspace.preferences.clone();
         let view = cx.new(|cx| SettingsView::new(section, prefs, context, cx));
         self.settings_events = Some(cx.subscribe_in(
@@ -312,16 +316,6 @@ impl Shell {
             view.update(cx, |v, cx| v.select_section(section, cx));
         }
         this_update(self, cx);
-    }
-    pub(super) fn sync_settings(&mut self, cx: &mut Context<Self>) {
-        if let Some(view) = self.settings.clone() {
-            let context = self.settings_context(cx);
-            let prefs = self.workspace.preferences.clone();
-            view.update(cx, |v, cx| {
-                v.set_context(context, cx);
-                v.set_preferences(&prefs, cx);
-            });
-        }
     }
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings = None;

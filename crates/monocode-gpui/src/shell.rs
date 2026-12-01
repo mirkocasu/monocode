@@ -42,6 +42,7 @@ mod shortcuts;
 mod sidebar_list;
 mod sidebar_peek;
 mod space_reorder;
+mod sync;
 mod terminal_dock;
 mod terminal_panes;
 use crate::tab_tile::{provider_glyph, title_tab_plate};
@@ -655,7 +656,10 @@ pub(crate) struct Shell {
     preview_close: Option<gpui::Task<()>>,
     preview_open: Option<gpui::Task<()>>,
     sidebar_last_scroll: Option<std::time::Instant>,
-    window_observed: bool,
+    /// A colour blend is waiting for the next frame to step.
+    theme_stepping: bool,
+    #[cfg(test)]
+    probe: sync::Probe,
     shortcuts: Option<shortcuts::Shortcuts>,
     window_active: bool,
     window_glass: Option<bool>,
@@ -770,6 +774,7 @@ impl Shell {
         summaries: Vec<Session>,
         cwd: String,
         saved: Option<String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let paths = summaries
@@ -779,7 +784,7 @@ impl Shell {
         let workspace = Workspace::restore(saved.as_deref(), &paths, &cwd);
         let metadata = crate::services::sidebar_metadata(&store, &workspace);
         let services = crate::services::install(&store, &workspace.preferences, None, cx);
-        Self::new_with_metadata(store, summaries, workspace, metadata, services, cx)
+        Self::new_with_metadata(store, summaries, workspace, metadata, services, window, cx)
     }
     pub(crate) fn new_with_metadata(
         store: Database,
@@ -787,6 +792,7 @@ impl Shell {
         workspace: Workspace,
         sidebar_metadata: monocode_core::store::SessionSidebarMetadata,
         services: crate::services::Services,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let remote = services.remote;
@@ -1019,7 +1025,9 @@ impl Shell {
             preview_close: None,
             preview_open: None,
             sidebar_last_scroll: None,
-            window_observed: false,
+            theme_stepping: false,
+            #[cfg(test)]
+            probe: Default::default(),
             shortcuts: None,
             window_active: false,
             window_glass: None,
@@ -1222,6 +1230,7 @@ impl Shell {
             })
             .detach();
         }
+        this.install_window(window, cx);
         this
     }
     fn update_chat_visibility(&mut self, cx: &mut Context<Self>) {
@@ -3069,28 +3078,6 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let project = self.workspace.project.clone();
-        // Other projects' docks stop polling for their foreground commands.
-        // A hidden dock keeps polling for the footer's running-terminal chip.
-        // Touching a terminal in render redraws the window on its output, so
-        // they are only touched when what they show changes.
-        let shown = (
-            project.clone(),
-            self.app_view_open(),
-            self.terminals
-                .values()
-                .flatten()
-                .map(|terminal| terminal.entity_id())
-                .collect::<Vec<_>>(),
-        );
-        if self.terminals_shown.as_ref() != Some(&shown) {
-            for (path, live) in &self.terminals {
-                let shown = *path == project && !self.app_view_open();
-                for terminal in live {
-                    terminal.update(cx, |t, _| t.visible = shown);
-                }
-            }
-            self.terminals_shown = Some(shown);
-        }
         // The right panel's Terminal tab hosts the shells instead.
         if self.terminal_in_panel(cx) {
             return body;
@@ -3115,7 +3102,6 @@ impl Shell {
         if !shown {
             return body;
         }
-        self.ensure_terminals(&project, cx);
         let size = dock.size;
         let track = size * progress.unwrap_or(1.);
         let vertical = dock.side.vertical();
@@ -8109,14 +8095,6 @@ impl Shell {
         self.shown_reviews.clone_from(&self.mounted_reviews);
     }
     fn render_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.keep_visible_idle_agents(cx);
-        self.sync_ui_scale(window, cx);
-        if self.mono_panes_unsettled(cx) {
-            let this = cx.entity();
-            window.defer(cx, move |window, cx| {
-                this.update(cx, |this, cx| this.settle_mono_panes(window, cx));
-            });
-        }
         if let Some(id) = self.pending_composer_focus.take()
             && self
                 .workspace
@@ -8130,37 +8108,14 @@ impl Shell {
         }
         if let Some(m) = &self.monos {
             m.read(cx).hide_html(cx);
-            m.update(cx, |m, cx| m.bind_window(window, cx));
         }
         self.render_passes += 1;
+        self.read_window_facts(window, cx);
         if let Some((id, tab)) = self.pending_review.take()
             && self.workspace.tab_of(id).is_some()
         {
             self.focus_pane(id, window, cx);
             self.open_review(tab, window, cx);
-        }
-        // Native fullscreen transitions resize the window, which redraws it.
-        self.fullscreen = window.is_fullscreen();
-        self.window_controls = corner_controls_width(window);
-        // The corner's tools share the panel's header with client-drawn
-        // window controls, so the panel keeps room for both. A Mono's icon
-        // tabs need 252px (`corner_room`).
-        let tools = if self.window_controls > 0. && self.mono_active(cx) {
-            252.
-        } else {
-            crate::right_panel::WIDTH_MIN
-        };
-        self.right_panel_min = tools + self.window_controls;
-        #[cfg(target_os = "linux")]
-        {
-            let client = matches!(
-                window.window_decorations(),
-                gpui::Decorations::Client { .. }
-            );
-            if self.client_decorations != client {
-                self.client_decorations = client;
-                self.invalidate_chrome(cx);
-            }
         }
         // A pane that left the screen mid-slide would keep its review alive.
         if self.review_slide.as_ref().is_some_and(|(id, _, _)| {
@@ -8179,38 +8134,6 @@ impl Shell {
             self.review_slide = None;
             self.sync_right_panel(cx);
         }
-        let p = &self.workspace.preferences;
-        let system_light = matches!(
-            cx.window_appearance(),
-            gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight
-        );
-        let project = &self.workspace.project;
-        let animate = !cx.reduce_motion()
-            && self
-                .theme_project
-                .as_ref()
-                .is_some_and(|previous| previous != project);
-        let project_theme = self
-            .workspace
-            .project_appearance
-            .get(project)
-            .and_then(|a| a.theme.as_ref());
-        // Repainting bypasses cached views, so every surface follows the blend.
-        if configure_project(p, project_theme, system_light, animate) {
-            cx.refresh_windows();
-        }
-        if tweening() {
-            window.request_animation_frame();
-        }
-        if self.theme_project.as_ref() != Some(project) {
-            self.theme_project = Some(project.clone());
-        }
-        let glass = window_glass(p, system_light);
-        if self.window_glass != Some(glass) {
-            self.window_glass = Some(glass);
-            window.set_background_appearance(crate::theme::window_backdrop(glass));
-        }
-        self.sync_settings(cx);
         self.sidebar_fraction = match &self.sidebar_slide {
             Some(slide) => {
                 let (fraction, done) = slide.at(crate::motion::now(cx));
@@ -8235,77 +8158,6 @@ impl Shell {
             self.sidebar_fraction = 1.;
         }
         let sidebar_width = self.workspace.sidebar_width * self.sidebar_fraction;
-        if !self.window_observed {
-            self.window_observed = true;
-            self.shortcuts = Some(shortcuts::install(cx.weak_entity(), window, cx));
-            self.observations
-                .push(cx.on_focus_lost(window, |this, window, cx| {
-                    // Cached editors and previews can outlive their rendered pane.
-                    // Recover as soon as its focus node leaves the tree, including
-                    // close paths without a Window in their original event.
-                    let target = window
-                        .focus_lost_restore_target(cx)
-                        .unwrap_or_else(|| this.focus.clone());
-                    window.focus(&target, cx);
-                }));
-            self.window_active = window.is_window_active();
-            self.observations
-                .push(cx.observe_window_activation(window, |this, window, cx| {
-                    this.window_active = window.is_window_active();
-                    this.refresh_notification_permission();
-                    cx.notify();
-                }));
-            self.start_native_notifications(cx);
-            self.check_github_star(false, cx);
-            let shell = cx.entity().downgrade();
-            window.on_window_should_close(cx, move |window, cx| {
-                shell
-                    .update(cx, |shell, cx| {
-                        shell.save_window_state(window, cx);
-                        #[cfg(all(target_os = "macos", not(test)))]
-                        if shell.workspace.preferences.close_to_tray
-                            && shell.workspace.preferences.mono_menu_bar_icon
-                            && shell
-                                .monos
-                                .as_ref()
-                                .is_some_and(|m| !m.read(cx).roster.monos.is_empty())
-                            && !shell.unsaved_files(cx)
-                        {
-                            crate::appkit::hide(window);
-                            return false;
-                        }
-                        if shell.unsaved_files(cx) {
-                            shell.request_quit(window, cx);
-                            false
-                        } else {
-                            true
-                        }
-                    })
-                    .unwrap_or(true)
-            });
-            self.observations
-                .push(cx.observe_window_activation(window, |this, window, cx| {
-                    if !window.is_window_active() {
-                        this.close_preview(cx);
-                        this.peek_leave(cx);
-                    } else {
-                        this.resume_git(cx);
-                        this.check_github_star(true, cx);
-                        if let Some(center) = crate::accounts::get(cx) {
-                            center.update(cx, |center, cx| center.app_reactivated(cx));
-                        }
-                    }
-                }));
-            self.observations
-                .push(cx.observe_window_bounds(window, |this, window, cx| {
-                    this.save_window_state(window, cx);
-                    this.close_preview(cx);
-                }));
-        }
-        self.viewport_width = window.viewport_size().width.as_f32();
-        self.viewport_height = window.viewport_size().height.as_f32();
-        self.refit_sidebar_to_room(window, cx);
-        self.ensure_right_panel(window, cx);
         let full = self.right_panel_width();
         let right_width = match &self.right_slide {
             Some(slide) => {
@@ -8328,45 +8180,6 @@ impl Shell {
         };
         let right_shown = self.right_panel_shown(cx);
         self.right_drawn = if right_shown { right_width } else { 0. };
-        let poll_git = self.window_active && !self.mono_active(cx);
-        self.git.update(cx, |git, cx| {
-            git.set_polling(poll_git && git.available(), cx)
-        });
-        if let Some(panel) = &self.right_panel {
-            let classic = self.workspace.boxy_layout();
-            let tab_width = self.project_tabs_width(cx);
-            panel.update(cx, |p, cx| {
-                p.set_top_inset(if classic { TITLE_BAR_HEIGHT } else { 0. }, cx);
-                p.set_tab_width(tab_width, cx);
-                p.set_show_excluded(self.workspace.preferences.show_excluded_files, cx);
-            });
-        }
-        if let Some(search) = &self.app_search {
-            let original = self.workspace.classic_layout.then(|| {
-                if self.workspace.project_rail_open {
-                    12.
-                } else {
-                    self.strip_lead(cx) + 6.
-                }
-            });
-            search
-                .view
-                .update(cx, |search, cx| search.set_original_header(original, cx));
-        }
-        if let Some(monos) = &self.monos {
-            monos.update(cx, |monos, cx| {
-                monos.set_original_chrome(self.workspace.classic_layout, cx)
-            });
-            let details = monos.read(cx).details.clone();
-            let inset = if self.workspace.boxy_layout() && !self.workspace.classic_layout {
-                TITLE_BAR_HEIGHT
-            } else {
-                0.
-            };
-            details.update(cx, |view, cx| {
-                view.set_top_inset(inset, cx);
-            });
-        }
         self.sync_notices(window, cx);
         div()
             .id("monocode-workspace")
@@ -8853,7 +8666,7 @@ impl Shell {
             .children(self.search_modal(window, cx))
             .children(self.remote_project_modal(window, cx))
             .children(self.notice_modals(window, cx))
-            .children(self.folder_picker_popover(window, cx))
+            .children(self.folder_picker_popover(cx))
             .children(crate::accounts::get(cx))
             .children(
                 self.settings
@@ -11559,13 +11372,14 @@ mod tests {
         let saved = serde_json::to_string(&state).unwrap();
         let database = Arc::new(Mutex::new(store));
         let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |_, cx| {
+            cx.open_window(Default::default(), |window, cx| {
                 cx.new(|cx| {
                     Shell::new(
                         database,
                         summaries,
                         "/work/monocode".into(),
                         Some(saved),
+                        window,
                         cx,
                     )
                 })
@@ -11722,10 +11536,16 @@ mod tests {
         let saved = serde_json::to_string(&state).unwrap();
         let store = Arc::new(Mutex::new(store));
         let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |_, cx| {
+            cx.open_window(Default::default(), |window, cx| {
                 cx.new(|cx| {
-                    let mut shell =
-                        Shell::new(store, vec![b, a], "/work/monocode".into(), Some(saved), cx);
+                    let mut shell = Shell::new(
+                        store,
+                        vec![b, a],
+                        "/work/monocode".into(),
+                        Some(saved),
+                        window,
+                        cx,
+                    );
                     // This shared fixture intentionally exposes both entities to
                     // interaction tests; production restoration stays lazy.
                     shell.ensure_session(ids.0, cx);

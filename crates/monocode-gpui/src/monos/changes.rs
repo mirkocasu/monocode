@@ -49,6 +49,8 @@ pub(super) struct ProjectChanges {
     selected: HashMap<String, String>,
     last_roots: HashMap<(String, String), String>,
     surfaces: HashMap<(String, String), Surface>,
+    #[cfg(test)]
+    pub(super) summary_loads: usize,
 }
 impl ProjectChanges {
     pub(super) fn forget(&mut self, mono: &str) {
@@ -201,6 +203,12 @@ fn group_files(
 impl Monos {
     /// The badge reads one session recording, not the full indexes of all its
     /// assigned repositories. Coalesced, cached and always off the UI thread.
+    pub(crate) fn refresh_changes_summary(&mut self, cx: &mut Context<Self>) {
+        if let Some(mono) = self.current().cloned() {
+            self.ensure_changes_summary(&mono, cx);
+        }
+    }
+
     pub(super) fn ensure_changes_summary(&mut self, mono: &Mono, cx: &mut Context<Self>) {
         let chat = self.chats.get(&mono.id).map(|v| v.read(cx));
         let source = Source {
@@ -247,6 +255,10 @@ impl Monos {
             return;
         }
         summary.loading = true;
+        #[cfg(test)]
+        {
+            self.project_changes.summary_loads += 1;
+        }
         let revision = summary.revision;
         let previous = summary.projects.clone();
         let id = mono.id.clone();

@@ -632,3 +632,86 @@ fn the_chat_background_is_looked_up_once_per_path(cx: &mut TestAppContext) {
         .unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[gpui::test]
+fn the_providers_page_loads_usage_once_per_visit_not_per_frame(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        crate::accounts::install(std::sync::Arc::new(std::sync::Mutex::new(store)), cx)
+    });
+    let loads = |cx: &mut TestAppContext| {
+        cx.update(|cx| crate::accounts::get(cx).unwrap().read(cx).provider_loads)
+    };
+    let window = window(Section::General, cx);
+    assert_eq!(loads(cx), 0, "another page has no use for it");
+    window
+        .update(cx, |view, _, cx| {
+            view.select_section(Section::Providers, cx)
+        })
+        .unwrap();
+    let on_entry = loads(cx);
+    assert!(on_entry > 0);
+    for _ in 0..4 {
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+    }
+    assert_eq!(loads(cx), on_entry, "drawing the page loads nothing");
+}
+
+#[gpui::test]
+fn the_account_rows_follow_the_preferences_without_a_frame(cx: &mut TestAppContext) {
+    cx.skip_drawing();
+    cx.update(|cx| {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        crate::accounts::install(std::sync::Arc::new(std::sync::Mutex::new(store)), cx)
+    });
+    let window = window(Section::Providers, cx);
+    let shown = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let center = crate::accounts::get(cx).unwrap().read(cx);
+            (center.mask_emails, center.show_remaining)
+        })
+    };
+    let mut prefs = Preferences::default();
+    prefs.mask_emails = !prefs.mask_emails;
+    prefs.show_remaining_usage = !prefs.show_remaining_usage;
+    window
+        .update(cx, |view, _, cx| view.set_preferences(&prefs, cx))
+        .unwrap();
+    assert_eq!(shown(cx), (prefs.mask_emails, prefs.show_remaining_usage));
+}
+
+#[gpui::test]
+fn a_busy_form_locks_its_inputs_without_a_frame(cx: &mut TestAppContext) {
+    cx.skip_drawing();
+    let window = window(Section::Skills, cx);
+    let locked = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |view, _, cx| {
+                let editor = view.management.as_ref().unwrap();
+                (
+                    editor.name.read(cx).is_read_only(),
+                    editor.body.read(cx).is_read_only(),
+                )
+            })
+            .unwrap()
+    };
+    window
+        .update(cx, |view, window, cx| {
+            view.open_management(super::management::Target::Skill, window, cx)
+        })
+        .unwrap();
+    assert_eq!(locked(cx), (false, false));
+    window
+        .update(cx, |view, _, cx| {
+            view.management.as_mut().unwrap().set_busy(true, cx)
+        })
+        .unwrap();
+    assert_eq!(locked(cx), (true, true));
+    window
+        .update(cx, |view, _, cx| {
+            view.management.as_mut().unwrap().set_busy(false, cx)
+        })
+        .unwrap();
+    assert_eq!(locked(cx), (false, false));
+}

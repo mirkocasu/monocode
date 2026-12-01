@@ -2799,10 +2799,6 @@ impl Inbox {
 
 impl gpui::Render for Inbox {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.focus_comment {
-            self.focus_comment = false;
-            window.focus(&self.comment.focus_handle(cx), cx);
-        }
         let list = self.list_view(cx);
         let detail = self.detail_view(window, cx);
         div()
@@ -2921,11 +2917,11 @@ mod tests {
         let window = cx.update(|cx| cx.open_window(WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1100.), px(700.))))),
             ..Default::default()
-        }, |_, cx| cx.new(|cx| {
+        }, |window, cx| cx.new(|cx| {
             let item = Item { provider: "github".into(), kind: "pr".into(), state: "open".into(), number: 7, ..Default::default() };
             let inbox = cx.new(|cx| {
                 let store = Arc::new(Mutex::new(monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap()));
-                let mut view = Inbox::new_inner(store, vec![], PathBuf::from("/private/tmp/inbox-regression"), false, cx);
+                let mut view = Inbox::new_inner(store, vec![], PathBuf::from("/private/tmp/inbox-regression"), false, window, cx);
                 view.snapshot.items = vec![item.clone()]; view.selected = Some(item.key());
                 view.details = Some(Details { body: "Description".into(), ..Default::default() });
                 let comments = (0..100).map(|ix| model::Comment {
@@ -3172,7 +3168,7 @@ mod tests {
                     ))),
                     ..Default::default()
                 },
-                |_, cx| {
+                |window, cx| {
                     cx.new(|cx| {
                         let store = Arc::new(Mutex::new(
                             monocode_core::store::Store::open(std::path::Path::new(":memory:"))
@@ -3183,6 +3179,7 @@ mod tests {
                             vec![],
                             PathBuf::from("/private/tmp/inbox-regression"),
                             false,
+                            window,
                             cx,
                         );
                         let source = inbox.state.source.clone();

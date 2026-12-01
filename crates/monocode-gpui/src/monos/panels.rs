@@ -1215,7 +1215,6 @@ impl Monos {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.ensure_changes_summary(mono, cx);
         // The panel still draws while it slides closed.
         let shown = self
             .owner

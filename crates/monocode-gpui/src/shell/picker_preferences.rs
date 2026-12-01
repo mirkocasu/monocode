@@ -44,13 +44,14 @@ mod tests {
         let saved = serde_json::to_string(&state).unwrap();
         let database = Arc::new(Mutex::new(store));
         let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |_, cx| {
+            cx.open_window(Default::default(), |window, cx| {
                 cx.new(|cx| {
                     Shell::new(
                         database.clone(),
                         summaries,
                         "/work/monocode".into(),
                         Some(saved),
+                        window,
                         cx,
                     )
                 })

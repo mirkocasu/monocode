@@ -32,6 +32,13 @@ pub(super) struct Editor {
     previous: Option<FocusHandle>,
     _subscriptions: Vec<Subscription>,
 }
+impl Editor {
+    pub(super) fn set_busy(&mut self, busy: bool, cx: &mut gpui::App) {
+        self.busy = busy;
+        self.name.update(cx, |input, _| input.set_read_only(busy));
+        self.body.update(cx, |input, _| input.set_read_only(busy));
+    }
+}
 impl SettingsView {
     pub(super) fn open_management(
         &mut self,
@@ -150,7 +157,7 @@ impl SettingsView {
             return;
         };
         let draft = editor.name.read(cx).text().trim().to_owned();
-        editor.busy = true;
+        editor.set_busy(true, cx);
         editor.error = None;
         let generation = self.management_generation;
         let work = cx
@@ -163,7 +170,7 @@ impl SettingsView {
                     return;
                 }
                 if let Some(editor) = &mut this.management {
-                    editor.busy = false;
+                    editor.set_busy(false, cx);
                     match result {
                         Ok(inspection) => {
                             editor.inspection = Some(inspection);
@@ -194,7 +201,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         if let Some(editor) = &mut self.management {
-            editor.busy = false;
+            editor.set_busy(false, cx);
             match result {
                 Ok(()) => {
                     if let Some(editor) = &self.management
@@ -237,7 +244,7 @@ impl SettingsView {
         if matches!(target, Target::Worktree | Target::Skill) && name.is_empty() {
             return;
         }
-        editor.busy = true;
+        editor.set_busy(true, cx);
         editor.error = None;
         if let Target::ResetMono(mono) = target {
             cx.emit(SettingsEvent::ResetMono(mono.id));
@@ -294,8 +301,6 @@ impl SettingsView {
         let name = e.name.clone();
         let body = e.body.clone();
         let busy = e.busy;
-        name.update(cx, |input, _| input.set_read_only(busy));
-        body.update(cx, |input, _| input.set_read_only(busy));
         let error = e.error.clone();
         let provider = e.provider.clone();
         let scope = e.scope.clone();

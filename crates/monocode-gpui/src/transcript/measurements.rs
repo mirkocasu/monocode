@@ -261,7 +261,9 @@ impl TranscriptView {
             (Body::Reasoning, _) => "measure:reasoning",
             _ => "measure:other",
         };
+        self.measuring = true;
         let mut row = self.row(ix, window, cx);
+        self.measuring = false;
         let height = row
             .layout_as_root(
                 size(
@@ -837,6 +839,47 @@ mod tests {
                 Some(PROMPT_BUBBLE_MAX)
             );
             assert_eq!(view.measurements.fresh_prompt_widths, fresh + 1);
+        });
+    }
+
+    #[gpui::test]
+    fn measuring_rows_nobody_sees_leaves_nothing_behind(cx: &mut TestAppContext) {
+        use monocode_core::tool::{ToolCall, ToolState};
+        let window = chat(cx);
+        probe(window, cx, |view, window, cx| {
+            let call = ToolCall {
+                id: "0".into(),
+                name: "Bash".into(),
+                input: r#"{"command":"rg needle src"}"#.into(),
+                output: Default::default(),
+                state: ToolState::Running,
+                panel: None,
+                display: None,
+            };
+            view.patch(
+                0,
+                vec![
+                    row("user", "Search"),
+                    row("tool", &serde_json::to_string(&call).unwrap()),
+                    row("assistant", "Found it:\n\n```rust\nfn needle() {}\n```\n"),
+                ],
+                cx,
+            );
+            view.begin_measurements(window, cx);
+            let asked = view.fence_highlights.asked();
+            let (rendered, phases, works) =
+                (view.rendered, view.phase_tiles.len(), view.work_tiles.len());
+            for ix in 0..view.rows.len() {
+                view.measure_row_height(ix, window, cx);
+            }
+            assert!(view.measurements.fresh > 0, "the rows were measured");
+            assert_eq!(view.rendered, rendered, "nothing was presented");
+            assert_eq!(view.fence_highlights.asked(), asked, "no code was colored");
+            assert_eq!(
+                (view.phase_tiles.len(), view.work_tiles.len()),
+                (phases, works),
+                "no tile outlives the measuring"
+            );
         });
     }
 

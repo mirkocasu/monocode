@@ -192,6 +192,8 @@ pub(crate) struct Accounts {
     working: bool,
     pub mask_emails: bool,
     pub show_remaining: bool,
+    #[cfg(test)]
+    pub(crate) provider_loads: usize,
     revealed: std::collections::HashSet<(Kind, String)>,
     dialog_focus: gpui::FocusHandle,
     dialog_presented: bool,
@@ -237,6 +239,8 @@ impl Accounts {
             working: false,
             mask_emails: true,
             show_remaining: false,
+            #[cfg(test)]
+            provider_loads: 0,
             revealed: Default::default(),
             dialog_focus: cx.focus_handle(),
             dialog_presented: false,
@@ -442,6 +446,10 @@ impl Accounts {
         cx.notify();
     }
     pub(crate) fn load_provider(&mut self, kind: Kind, force: bool, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.provider_loads += 1;
+        }
         for account in self.book.list(kind) {
             self.refresh(Key::new(kind, self.profile(&account.id), None), force, cx);
             if force {

@@ -296,7 +296,7 @@ impl Shell {
         self.prepare_app_view(window, cx);
         let fresh = self.notes.is_none();
         if fresh {
-            let view = cx.new(|cx| notes::Notes::new(self.store.clone(), cx));
+            let view = cx.new(|cx| notes::Notes::new(self.store.clone(), window, cx));
             self.app_view_events.push(cx.subscribe_in(
                 &view,
                 window,
@@ -344,7 +344,8 @@ impl Shell {
         if self.inbox.is_none() {
             let projects = self.workspace.projects.iter().map(Into::into).collect();
             let cwd = self.workspace.project.clone().into();
-            let view = cx.new(|cx| inbox::Inbox::new(self.store.clone(), projects, cwd, cx));
+            let view =
+                cx.new(|cx| inbox::Inbox::new(self.store.clone(), projects, cwd, window, cx));
             self.app_view_events.push(cx.subscribe_in(
                 &view,
                 window,

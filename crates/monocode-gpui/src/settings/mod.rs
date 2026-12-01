@@ -169,7 +169,9 @@ pub(crate) struct SettingsView {
     search_active: usize,
     search_anchor: AnchorSlot,
     /// Where the search last drew, so its text follows the nav rows' size.
-    search_in_nav: Option<bool>,
+    search_in_nav: bool,
+    /// Keeps the provider usage fresh while the Providers page shows.
+    providers_poll: Option<gpui::Task<()>>,
     keybinding_filter: Entity<Input>,
     keybinding_query: String,
     /// The Keybindings row recording new keys.
@@ -245,7 +247,7 @@ impl SettingsView {
         }
         let search = cx.new(|cx| {
             let mut input = Input::field("Search settings", "Search settings", content(0.35), cx);
-            input.set_font_size(12.);
+            input.set_font_size(14.);
             input
         });
         let keybinding_filter = cx.new(|cx| {
@@ -339,7 +341,8 @@ impl SettingsView {
             search_results: Default::default(),
             search_active: 0,
             search_anchor: AnchorSlot::default(),
-            search_in_nav: None,
+            search_in_nav: true,
+            providers_poll: None,
             keybinding_filter,
             keybinding_query: String::new(),
             recording: None,
@@ -380,6 +383,7 @@ impl SettingsView {
             _subscriptions: subscriptions,
         };
         this.load_providers(cx);
+        this.sync_account_display(cx);
         this.enter_page(cx);
         if this.prefs.notifications {
             this.probe_notification_permission(false, cx);
@@ -460,9 +464,21 @@ impl SettingsView {
             cx.notify();
         }
     }
+    #[cfg(test)]
+    pub(crate) fn context(&self) -> &SettingsContext {
+        &self.ctx
+    }
+    #[cfg(test)]
+    pub(crate) fn search_text_size(&self, cx: &App) -> f32 {
+        self.search.read(cx).text_size()
+    }
+    pub(crate) fn mobile_status(&self) -> Option<monocode_core::mobile::Status> {
+        self.ctx.mobile.clone()
+    }
     pub(crate) fn set_preferences(&mut self, prefs: &Preferences, cx: &mut Context<Self>) {
         if &self.prefs != prefs {
             self.prefs = prefs.clone();
+            self.sync_account_display(cx);
             self.notification_deadline(cx);
             cx.notify();
         }
@@ -714,17 +730,20 @@ impl SettingsView {
 
     /// The settings search: atop the settings nav, or in the header while
     /// the nav is collapsed.
-    pub(crate) fn search_field(&mut self, in_nav: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// The search sits atop the nav, or in the header while the nav is
+    /// collapsed; its text follows the nav rows' size.
+    pub(crate) fn set_search_in_nav(&mut self, in_nav: bool, cx: &mut Context<Self>) {
+        if self.search_in_nav != in_nav {
+            self.search_in_nav = in_nav;
+            self.search
+                .update(cx, |i, _| i.set_font_size(if in_nav { 14. } else { 12. }));
+        }
+    }
+
+    pub(crate) fn search_field(&self, in_nav: bool, cx: &mut Context<Self>) -> AnyElement {
         let results = self.search_results(cx.compositor_name());
         let open = !self.search_query.trim().is_empty();
         let weak = cx.weak_entity();
-        if self.search_in_nav != Some(in_nav) {
-            self.search_in_nav = Some(in_nav);
-            self.search.update(cx, |i, cx| {
-                i.set_font_size(if in_nav { 14. } else { 12. });
-                cx.notify();
-            });
-        }
         div()
             .id("settings-search")
             .debug_selector(|| "settings-search".into())

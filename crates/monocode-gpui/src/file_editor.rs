@@ -181,7 +181,7 @@ pub(crate) struct FileEditor {
     /// An autosave came due during IME composition or a save.
     autosave_waiting: bool,
     formatting: Option<Task<()>>,
-    pub show_diff: bool,
+    show_diff: bool,
     change_index: usize,
     match_index: usize,
     body: Body,
@@ -304,6 +304,7 @@ impl FileEditor {
             }
         })
         .detach();
+        input.update(cx, |input, _| input.set_editor_diff(false, true));
         Self {
             path,
             cwd: git.read(cx).project().to_owned(),
@@ -629,6 +630,7 @@ impl FileEditor {
             let _ = this.update(cx, |this, cx| {
                 let original = result.map(|((original, line_ending), staged)| {
                     this.git_staged = staged;
+                    this.push_diff_state(cx);
                     this.git_line_ending = line_ending;
                     original
                 });
@@ -1069,6 +1071,24 @@ impl FileEditor {
         }
     }
 }
+impl FileEditor {
+    #[cfg(test)]
+    pub(crate) fn showing_diff(&self) -> bool {
+        self.show_diff
+    }
+    pub(crate) fn set_show_diff(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.show_diff != show {
+            self.show_diff = show;
+            self.push_diff_state(cx);
+            cx.notify();
+        }
+    }
+    fn push_diff_state(&self, cx: &mut Context<Self>) {
+        let (diff, can_stage) = (self.show_diff, !self.git_staged);
+        self.input
+            .update(cx, |input, _| input.set_editor_diff(diff, can_stage));
+    }
+}
 impl gpui::Render for FileEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ready = self.document().is_some();
@@ -1085,9 +1105,6 @@ impl gpui::Render for FileEditor {
                 .into_any_element()
         });
         let selection_menu = self.code_selection_menu(window, cx);
-        self.input.update(cx, |i, _| {
-            i.set_editor_diff(self.show_diff, !self.git_staged)
-        });
         if ((!ready || self.preview) && self.input.focus_handle(cx).is_focused(window))
             || (!self.search_open
                 && (self.search.focus_handle(cx).is_focused(window)

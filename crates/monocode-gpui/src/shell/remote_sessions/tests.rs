@@ -168,9 +168,16 @@ fn open(cx: &mut TestAppContext, host: &FakeHost) -> Ui {
     let store = Arc::new(Mutex::new(store));
     let client = host.client.clone();
     let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |_, cx| {
+        cx.open_window(Default::default(), |window, cx| {
             cx.new(|cx| {
-                let mut shell = Shell::new(store, summaries, project.key.clone(), Some(saved), cx);
+                let mut shell = Shell::new(
+                    store,
+                    summaries,
+                    project.key.clone(),
+                    Some(saved),
+                    window,
+                    cx,
+                );
                 shell.remote = client;
                 shell.workspace.project = project.key;
                 shell.ensure_session(chat, cx);

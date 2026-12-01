@@ -191,7 +191,7 @@ impl Render for Picker {
 }
 
 pub(super) struct Open {
-    session: i64,
+    pub(super) session: i64,
     picker: Entity<Picker>,
     anchor: AnchorSlot,
     _events: Subscription,
@@ -211,7 +211,7 @@ impl Shell {
             },
         ));
     }
-    fn open_folder_picker(
+    pub(super) fn open_folder_picker(
         &mut self,
         id: i64,
         anchor: AnchorSlot,
@@ -265,25 +265,8 @@ impl Shell {
             cx.notify();
         }
     }
-    pub(super) fn folder_picker_popover(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if let Some((id, anchor)) = self.pending_folder.take()
-            && self.workspace.active == Some(id)
-            && self.sessions.contains_key(&id)
-        {
-            self.open_folder_picker(id, anchor, window, cx);
-        }
+    pub(super) fn folder_picker_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let open = self.folder_picker.as_ref()?;
-        if self.workspace.active != Some(open.session)
-            || self.settings.is_some()
-            || self.app_view_open()
-        {
-            self.folder_picker = None;
-            return None;
-        }
         let width = open.anchor.get().map_or(400., |b| b.size.width.as_f32());
         let weak = cx.weak_entity();
         Some(

@@ -401,6 +401,18 @@ impl Input {
     pub(crate) fn set_alternate_submit(&mut self, value: bool) {
         self.alternate_submit = value;
     }
+    #[cfg(test)]
+    pub(crate) fn placeholder_text(&self) -> &SharedString {
+        &self.placeholder
+    }
+    #[cfg(test)]
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+    #[cfg(test)]
+    pub(crate) fn text_size(&self) -> f32 {
+        self.font_size
+    }
     pub(crate) fn set_read_only(&mut self, value: bool) {
         self.read_only = value;
     }

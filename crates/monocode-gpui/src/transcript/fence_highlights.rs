@@ -45,6 +45,11 @@ impl Ready {
 }
 
 impl FenceHighlights {
+    #[cfg(test)]
+    pub(super) fn asked(&self) -> usize {
+        self.queue.len() + usize::from(self.running.is_some()) + self.ready.len()
+    }
+
     /// The colours for `fence`: the ones made for exactly its code, or for an
     /// earlier part of it while its latest code is being highlighted.
     pub(super) fn get(&self, id: FenceId, fence: &Fence) -> Option<&HighlightedDocument> {

@@ -226,8 +226,17 @@ mod tests {
         summaries.push(other);
         let database = Arc::new(Mutex::new(store));
         let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |_, cx| {
-                cx.new(|cx| Shell::new(database, summaries, "/work/project".into(), None, cx))
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| {
+                    Shell::new(
+                        database,
+                        summaries,
+                        "/work/project".into(),
+                        None,
+                        window,
+                        cx,
+                    )
+                })
             })
             .unwrap()
         });
@@ -327,9 +336,16 @@ mod tests {
         let saved = serde_json::to_string(&workspace).unwrap();
         let database = Arc::new(Mutex::new(store));
         let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |_, cx| {
+            cx.open_window(Default::default(), |window, cx| {
                 cx.new(|cx| {
-                    Shell::new(database, summaries, "/work/history".into(), Some(saved), cx)
+                    Shell::new(
+                        database,
+                        summaries,
+                        "/work/history".into(),
+                        Some(saved),
+                        window,
+                        cx,
+                    )
                 })
             })
             .unwrap()
