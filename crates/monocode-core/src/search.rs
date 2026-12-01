@@ -244,6 +244,27 @@ pub fn filenames(files: &[ProjectFile], query: &str, recent: &[String]) -> Vec<H
     hits.truncate(40);
     hits
 }
+/// A search regex, counted in tests so they can see how often one is built.
+pub(crate) fn compile(pattern: &str, case_insensitive: bool) -> Option<regex::Regex> {
+    #[cfg(test)]
+    COMPILED.with(|compiled| compiled.set(compiled.get() + 1));
+    regex::RegexBuilder::new(pattern)
+        .case_insensitive(case_insensitive)
+        .build()
+        .ok()
+}
+
+#[cfg(test)]
+thread_local! {
+    static COMPILED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Regexes this thread has built.
+#[cfg(test)]
+pub(crate) fn compiled() -> usize {
+    COMPILED.with(std::cell::Cell::get)
+}
+
 /// A case-insensitive literal query, compiled once for many texts.
 pub struct LiteralMatcher(Option<regex::Regex>);
 impl LiteralMatcher {
@@ -251,10 +272,7 @@ impl LiteralMatcher {
         Self(if query.is_empty() {
             None
         } else {
-            regex::RegexBuilder::new(&regex::escape(query))
-                .case_insensitive(true)
-                .build()
-                .ok()
+            compile(&regex::escape(query), true)
         })
     }
     pub fn ranges(&self, text: &str) -> Vec<Range<usize>> {
@@ -262,18 +280,25 @@ impl LiteralMatcher {
             regex.find_iter(text).map(|m| m.range()).collect()
         })
     }
+    fn first(&self, text: &str) -> Option<Range<usize>> {
+        self.0.as_ref()?.find(text).map(|m| m.range())
+    }
+    /// An empty query is found everywhere.
+    fn is_match(&self, text: &str) -> bool {
+        self.0.as_ref().is_none_or(|regex| regex.is_match(text))
+    }
 }
 pub fn literal_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
     LiteralMatcher::new(query).ranges(text)
 }
-pub fn snippet(text: &str, query: &str) -> String {
+pub fn snippet(text: &str, matcher: &LiteralMatcher) -> String {
     let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let chars: Vec<_> = compact
         .char_indices()
         .map(|(i, _)| i)
         .chain(std::iter::once(compact.len()))
         .collect();
-    let found = literal_ranges(&compact, query).first().cloned();
+    let found = matcher.first(&compact);
     let (start, end) = if let Some(found) = found {
         let from = chars
             .partition_point(|&i| i < found.start)
@@ -295,33 +320,31 @@ pub fn message_hit(
     row: usize,
     role: &Role,
     text: &str,
-    query: &str,
+    matcher: &LiteralMatcher,
     live: bool,
 ) -> Option<Hit> {
     if !matches!(role, Role::User | Role::Assistant | Role::Tool) {
         return None;
     }
-    let text = if *role == Role::Tool {
-        crate::transcript::decode_tool(text)
-            .map(|t| {
-                let (a, b) = t.summary();
-                format!("{a}\n{b}\n{}\n{}", t.input, t.output)
-            })
-            .unwrap_or_else(|| text.to_owned())
-    } else {
-        text.to_owned()
-    };
-    if !text.to_lowercase().contains(&query.to_lowercase()) {
+    let decoded = (*role == Role::Tool)
+        .then(|| crate::transcript::decode_tool(text))
+        .flatten()
+        .map(|tool| {
+            let (a, b) = tool.summary();
+            format!("{a}\n{b}\n{}\n{}", tool.input, tool.output)
+        });
+    let text = decoded.as_deref().unwrap_or(text);
+    if !matcher.is_match(text) {
         return None;
     }
-    let title = snippet(&text, query);
+    let title = snippet(text, matcher);
     Some(Hit {
         id: format!("message:{}:{row}", session.id),
         target: Target::Message {
             session: session.id,
             row,
         },
-        highlights: literal_ranges(&title, query).into_iter().take(1).collect(),
+        highlights: matcher.first(&title).into_iter().collect(),
         title,
         meta: crate::session_title::display_title(&session.title, &session.provider).into(),
         provider: session.provider.clone(),
@@ -330,11 +353,12 @@ pub fn message_hit(
     })
 }
 pub fn messages(session: &Session, rows: &[Row], query: &str, cancel: &AtomicBool) -> Vec<Hit> {
+    let matcher = LiteralMatcher::new(query);
     let mut hits = vec![];
     let mut start = 0;
     while start < rows.len() && !cancel.load(Ordering::Acquire) {
         let text = message_text(rows, start);
-        if let Some(hit) = message_hit(session, start, &rows[start].role, &text, query, true) {
+        if let Some(hit) = message_hit(session, start, &rows[start].role, &text, &matcher, true) {
             hits.push(hit);
         }
         start = message_end(rows, start);
@@ -342,6 +366,7 @@ pub fn messages(session: &Session, rows: &[Row], query: &str, cancel: &AtomicBoo
     hits
 }
 pub fn content(matches: Vec<project::SearchMatch>, query: &str) -> Vec<Hit> {
+    let matcher = LiteralMatcher::new(query);
     matches
         .into_iter()
         .map(|m| Hit {
@@ -353,10 +378,7 @@ pub fn content(matches: Vec<project::SearchMatch>, query: &str) -> Vec<Hit> {
             title: m.preview.trim_end().to_owned(),
             meta: format!("{}:{}", m.relative, m.line),
             provider: String::new(),
-            highlights: literal_ranges(&m.preview, query)
-                .into_iter()
-                .take(1)
-                .collect(),
+            highlights: matcher.first(&m.preview).into_iter().collect(),
             score: 0,
             updated_at: 0,
         })

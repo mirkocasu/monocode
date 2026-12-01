@@ -27,7 +27,15 @@ fn desktop_title_prefixes_are_hidden_before_search_highlighting() {
         .iter()
         .all(|range| hits[0].title.get(range.clone()).is_some()));
     assert_eq!(hits[0].highlights[0].start, 0);
-    let hit = message_hit(&session, 0, &Role::User, "needle", "needle", false).unwrap();
+    let hit = message_hit(
+        &session,
+        0,
+        &Role::User,
+        "needle",
+        &LiteralMatcher::new("needle"),
+        false,
+    )
+    .unwrap();
     assert_eq!(hit.meta, "Café repair");
     assert_eq!(session.title, "codex · Café repair");
 }
@@ -139,9 +147,10 @@ fn grouping_matches_react_limits_order_and_live_deduplication() {
     let mut s = store.create("codex", "/a").unwrap();
     s.title = "Search parity".into();
     let mut hits = titles(&[s.clone()], "search");
+    let matcher = LiteralMatcher::new("search");
     for i in 0..30 {
-        hits.push(message_hit(&s, i, &Role::Assistant, "search here", "search", false).unwrap());
-        hits.push(message_hit(&s, i, &Role::Assistant, "search live", "search", true).unwrap());
+        hits.push(message_hit(&s, i, &Role::Assistant, "search here", &matcher, false).unwrap());
+        hits.push(message_hit(&s, i, &Role::Assistant, "search live", &matcher, true).unwrap());
     }
     let all = grouped(hits.clone(), Scope::All);
     assert_eq!(all.len(), 9);
@@ -172,7 +181,7 @@ fn fuzzy_tokens_filename_priority_and_utf8_ranges_match_react() {
     assert_eq!(filenames(&files, "search", &[])[0].title, "search.rs");
     let preview = snippet(
         &format!("{}café needle{}", "🙂 ".repeat(90), " end".repeat(90)),
-        "CAFÉ needle",
+        &LiteralMatcher::new("CAFÉ needle"),
     );
     assert!(preview.starts_with('…') && preview.ends_with('…'));
     assert!(preview.contains("café needle"));
@@ -207,4 +216,23 @@ fn unopened_titles_are_searchable_and_the_reader_sees_new_writes() {
             session: session.id,
             row: 1
         }));
+}
+
+#[test]
+fn saved_search_builds_its_matcher_once_for_every_message() {
+    let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    for _ in 0..3 {
+        let s = store.create("codex", "/a").unwrap();
+        let rows: Vec<_> = (0..20)
+            .map(|i| row("user", &format!("message {i} with a Needle"), true))
+            .collect();
+        store.write_rows(s.id, 0, &rows).unwrap();
+    }
+    let before = compiled();
+    let (hits, _) = store
+        .search_sessions("needle", Arc::new(AtomicBool::new(false)))
+        .unwrap();
+    assert_eq!(hits.len(), 60);
+    assert!(hits.iter().all(|hit| hit.highlights.len() == 1));
+    assert_eq!(compiled() - before, 1);
 }
