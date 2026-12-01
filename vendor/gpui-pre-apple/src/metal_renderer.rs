@@ -70,6 +70,15 @@ const INSTANCE_BUFFER_SHRINK_AFTER: Duration = Duration::from_secs(5);
 /// dropped at the next frame and made again when the effect returns.
 const SCRATCH_IDLE: Duration = Duration::from_secs(2);
 
+/// Sizes of frosted regions whose textures are kept at once.
+const BACKDROP_SCRATCH_SIZES: usize = 6;
+
+struct BackdropScratch {
+    original: metal::Texture,
+    blurred: metal::Texture,
+    used: Instant,
+}
+
 static SCRATCH_BYTES: AtomicU64 = AtomicU64::new(0);
 static INSTANCE_BUFFER_BYTES: AtomicU64 = AtomicU64::new(DEFAULT_INSTANCE_BUFFER_SIZE as u64);
 /// Bumped to make each renderer give back its spare GPU memory on its next
@@ -272,10 +281,10 @@ pub struct MetalRenderer {
     backdrop_composite_pipeline_state: metal::RenderPipelineState,
     /// `MPSImageGaussianBlur` kernels by sigma, most recently used last.
     backdrop_kernels: Vec<(f32, Retained<AnyObject>)>,
-    /// The snapshot and blurred copy of the last backdrop region, reused
-    /// while a popover keeps its size.
-    backdrop_scratch: Option<(metal::Texture, metal::Texture)>,
-    backdrop_used: Option<Instant>,
+    /// The snapshot and blurred copy of recent backdrop regions by size, so
+    /// glass of several sizes in one frame, such as a stack of toasts, keeps
+    /// its textures instead of making them again every frame.
+    backdrop_scratch: Vec<BackdropScratch>,
     edge_fade_pipeline_state: metal::RenderPipelineState,
     text_reveal_pipeline_state: metal::RenderPipelineState,
     edge_fade_scratch: Vec<(metal::Texture, metal::Texture)>,
@@ -606,8 +615,7 @@ impl MetalRenderer {
             surfaces_pipeline_state,
             backdrop_composite_pipeline_state,
             backdrop_kernels: Vec::new(),
-            backdrop_scratch: None,
-            backdrop_used: None,
+            backdrop_scratch: Vec::new(),
             edge_fade_pipeline_state,
             text_reveal_pipeline_state,
             edge_fade_scratch: Vec::new(),
@@ -998,10 +1006,7 @@ impl MetalRenderer {
         }
         self.background_blurs
             .truncate(self.background_blur_used.len());
-        if self.backdrop_used.as_ref().is_none_or(idle) {
-            self.backdrop_scratch = None;
-            self.backdrop_used = None;
-        }
+        self.backdrop_scratch.retain(|scratch| !idle(&scratch.used));
         if self.paths_used.as_ref().is_none_or(idle) {
             self.path_intermediate_texture = None;
             self.path_intermediate_msaa_texture = None;
@@ -1011,9 +1016,13 @@ impl MetalRenderer {
             .edge_fade_scratch
             .iter()
             .chain(&self.background_blurs)
-            .chain(&self.backdrop_scratch)
             .map(|(a, b)| texture_bytes(a) + texture_bytes(b))
             .sum::<u64>()
+            + self
+                .backdrop_scratch
+                .iter()
+                .map(|scratch| texture_bytes(&scratch.original) + texture_bytes(&scratch.blurred))
+                .sum::<u64>()
             + self
                 .path_intermediate_texture
                 .as_ref()
@@ -1598,12 +1607,14 @@ impl MetalRenderer {
         }
         let region = ((right - left) as u64, (bottom - top) as u64);
         let format = target.pixel_format();
-        let reusable = self.backdrop_scratch.as_ref().is_some_and(|(original, _)| {
-            original.width() == region.0
-                && original.height() == region.1
-                && original.pixel_format() == format
+        let found = self.backdrop_scratch.iter().position(|scratch| {
+            scratch.original.width() == region.0
+                && scratch.original.height() == region.1
+                && scratch.original.pixel_format() == format
         });
-        if !reusable {
+        let slot = if let Some(slot) = found {
+            slot
+        } else {
             let new_texture = || {
                 let descriptor = metal::TextureDescriptor::new();
                 descriptor.set_width(region.0);
@@ -1615,14 +1626,28 @@ impl MetalRenderer {
                 descriptor.set_storage_mode(metal::MTLStorageMode::Private);
                 self.device.new_texture(&descriptor)
             };
-            self.backdrop_scratch = Some((new_texture(), new_texture()));
-        }
-        self.backdrop_used = Some(Instant::now());
+            if self.backdrop_scratch.len() >= BACKDROP_SCRATCH_SIZES
+                && let Some(oldest) = self
+                    .backdrop_scratch
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, scratch)| scratch.used)
+                    .map(|(ix, _)| ix)
+            {
+                self.backdrop_scratch.swap_remove(oldest);
+            }
+            self.backdrop_scratch.push(BackdropScratch {
+                original: new_texture(),
+                blurred: new_texture(),
+                used: Instant::now(),
+            });
+            self.backdrop_scratch.len() - 1
+        };
+        self.backdrop_scratch[slot].used = Instant::now();
         let kernel = self.gaussian_kernel(sigma);
-        let (original, blurred) = self
-            .backdrop_scratch
-            .as_ref()
-            .expect("just ensured the backdrop scratch exists");
+        let BackdropScratch {
+            original, blurred, ..
+        } = &self.backdrop_scratch[slot];
 
         let blit = command_buffer.new_blit_command_encoder();
         blit.copy_from_texture(
@@ -1675,6 +1700,20 @@ impl MetalRenderer {
         encoder.set_fragment_texture(1, Some(original));
         encoder.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 6);
         encoder.end_encoding();
+    }
+
+    /// The backdrop scratch textures, as a size and an identity each.
+    #[cfg(test)]
+    pub(crate) fn backdrop_scratch_textures(&self) -> Vec<((u64, u64), usize)> {
+        self.backdrop_scratch
+            .iter()
+            .map(|scratch| {
+                (
+                    (scratch.original.width(), scratch.original.height()),
+                    scratch.original.as_ptr() as usize,
+                )
+            })
+            .collect()
     }
 
     /// The cached `MPSImageGaussianBlur` for `sigma` device pixels.

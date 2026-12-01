@@ -140,8 +140,8 @@ pub(crate) struct RenderCache {
     search: Option<Search>,
     scrolls: HashMap<(usize, usize), (ScrollHandle, u64)>,
 }
-const CACHE_ROWS: usize = 128;
-const CACHE_BYTES: usize = 2 * 1024 * 1024;
+const CACHE_ROWS: usize = crate::memory_policy::MARKDOWN_ROWS;
+const CACHE_BYTES: usize = crate::memory_policy::MARKDOWN_BYTES;
 fn runs_bytes(runs: &[InlineRun]) -> usize {
     std::mem::size_of_val(runs)
         + runs

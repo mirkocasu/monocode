@@ -13,7 +13,7 @@ use gpui::{
     Subscription, Task, Window, actions, div, img, prelude::*, px, rgb,
 };
 use monocode_core::files::document::{self, Document, LineEnding, TextDocument};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 pub(crate) mod analysis;
 mod chrome;
@@ -189,6 +189,10 @@ pub(crate) struct FileEditor {
     svg_preview: Option<Arc<RenderImage>>,
     svg_failed: bool,
     svg_render: Option<Task<()>>,
+    /// The raster width the pane showing the SVG asked for when last painted,
+    /// and the width the sprite was rendered at.
+    svg_wanted: Rc<Cell<u32>>,
+    svg_width: Option<u32>,
     /// A failed save, stage or edit, shown above the body.
     notice: Option<String>,
     disk_changed: bool,
@@ -342,6 +346,8 @@ impl FileEditor {
             svg_preview: None,
             svg_failed: false,
             svg_render: None,
+            svg_wanted: Rc::default(),
+            svg_width: None,
             notice: None,
             disk_changed: false,
             loading: false,
@@ -888,6 +894,14 @@ impl FileEditor {
         })
         .detach();
     }
+    /// The pane showing the SVG changed size: render it again at the width it
+    /// now shows, so a small icon is sharp and a huge drawing is not kept huge.
+    fn svg_resized(&mut self, cx: &mut Context<Self>) {
+        let wanted = Some(self.svg_wanted.get()).filter(|width| *width > 0);
+        if wanted != self.svg_width {
+            self.update_preview(cx);
+        }
+    }
     fn is_svg(&self) -> bool {
         crate::syntax::is_svg(&self.path)
     }
@@ -895,11 +909,11 @@ impl FileEditor {
         if self.preview && self.is_svg() {
             let bytes = self.input.read(cx).text().as_bytes().to_vec();
             let renderer = cx.svg_renderer();
-            let work = cx.background_executor().spawn(async move {
-                Image::from_bytes(ImageFormat::Svg, bytes)
-                    .to_image_data(renderer)
-                    .ok()
-            });
+            let width = Some(self.svg_wanted.get()).filter(|width| *width > 0);
+            self.svg_width = width;
+            let work = cx
+                .background_executor()
+                .spawn(async move { crate::image_memory::decode_svg(&bytes, &renderer, width) });
             self.svg_render = Some(cx.spawn(async move |this, cx| {
                 let image = work.await;
                 let _ = this.update(cx, |this, cx| {
@@ -1069,6 +1083,22 @@ impl FileEditor {
         }
     }
 }
+/// Reports the raster width the SVG pane needs, a multiple of 256 device
+/// pixels so a drag does not render at every width.
+fn svg_pane_probe(wanted: Rc<Cell<u32>>, editor: gpui::WeakEntity<FileEditor>) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let width = (bounds.size.width.as_f32() - 32.).max(1.) * window.scale_factor();
+            let width = ((width / 256.).ceil() as u32 * 256).clamp(256, 4096);
+            if wanted.replace(width) != width {
+                crate::frame::after_paint(&editor, window, |this, cx| this.svg_resized(cx));
+            }
+        },
+    )
+    .absolute()
+    .size_full()
+}
 impl gpui::Render for FileEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ready = self.document().is_some();
@@ -1111,11 +1141,16 @@ impl gpui::Render for FileEditor {
             Body::Media { preview: media, .. } => media.clone().into_any_element(),
             Body::Text(_) => match svg_preview {
                 Some(image) => div()
+                    .relative()
                     .size_full()
                     .p_4()
                     .flex()
                     .items_center()
                     .justify_center()
+                    .child(svg_pane_probe(
+                        self.svg_wanted.clone(),
+                        cx.entity().downgrade(),
+                    ))
                     .child(
                         img(image)
                             .size_full()

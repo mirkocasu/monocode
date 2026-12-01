@@ -51,8 +51,7 @@ impl Shell {
         self.sessions.get(&id).cloned()
     }
     pub(super) fn trim_session_histories(&mut self, shown: &HashSet<i64>, cx: &mut Context<Self>) {
-        const INACTIVE_COUNT: usize = 8;
-        const INACTIVE_BYTES: usize = 32 * 1024 * 1024;
+        use crate::memory_policy::{INACTIVE_HISTORIES, INACTIVE_HISTORY_BYTES};
         let preview = self.session_preview.as_ref().map(|p| p.id);
         let mut inactive: Vec<_> = self
             .sessions
@@ -74,7 +73,7 @@ impl Shell {
         let mut count = inactive.len();
         let mut bytes = inactive.iter().map(|(_, _, weight)| *weight).sum::<usize>();
         for (id, _, weight) in inactive {
-            if count <= INACTIVE_COUNT && bytes <= INACTIVE_BYTES {
+            if count <= INACTIVE_HISTORIES && bytes <= INACTIVE_HISTORY_BYTES {
                 break;
             }
             let view = self.sessions.get(&id).cloned();

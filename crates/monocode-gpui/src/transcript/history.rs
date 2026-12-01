@@ -404,7 +404,7 @@ impl TranscriptView {
     /// and presentation copies. The inactive cache also has a session count cap.
     pub(crate) fn history_weight(&self) -> usize {
         self.source_bytes
-            .saturating_mul(4)
+            .saturating_mul(crate::memory_policy::HISTORY_COPIES)
             .saturating_add(
                 self.source
                     .capacity()
@@ -453,7 +453,7 @@ impl TranscriptView {
         self.history_jump = None;
         self.prepared_parsers = HashMap::new();
         self.mono_groups = Default::default();
-        self.attachment_images = HashMap::new();
+        self.attachment_images = Default::default();
         self.visuals.clear();
         self.visual_entrances = HashMap::new();
         self.messages = Vec::new();

@@ -50,7 +50,7 @@ mod markdown;
 mod markdown_model;
 #[cfg(target_os = "macos")]
 mod memory_log;
-#[cfg(all(test, target_os = "macos"))]
+mod memory_policy;
 mod mobile;
 mod modal;
 mod monos;

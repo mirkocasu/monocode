@@ -12,8 +12,8 @@ use std::{
 /// A fence's row key, less the chunk it is shown in.
 pub(super) type FenceId = (usize, usize);
 
-const MAX_ENTRIES: usize = 100;
-const MAX_BYTES: usize = 500_000;
+const MAX_ENTRIES: usize = crate::memory_policy::FENCE_ITEMS;
+const MAX_BYTES: usize = crate::memory_policy::FENCE_BYTES;
 const MAX_QUEUED: usize = 8;
 
 struct Ready {

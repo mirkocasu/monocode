@@ -3,10 +3,13 @@
 //! images are evicted past a byte budget, giving their GPU sprites back too.
 //! Every image site decodes through [`decode`] or [`fit`] so no image is larger
 //! than the sprite atlas can hold, and frees sprites through [`release`].
+use crate::memory_policy::{
+    CONTENT_BYTES, CONTENT_SIDE, PREVIEW_BYTES, PREVIEW_SIDE, THUMBNAIL_BYTES, THUMBNAIL_SIDE,
+};
 use gpui::{
     App, AppContext, Asset, Context, Entity, EntityId, Image, ImageAssetLoader, ImageCache,
-    ImageCacheError, ImageSource, Img, RenderImage, Resource, SvgRenderer, Task, WeakEntity,
-    Window, img,
+    ImageCacheError, ImageSource, Img, RenderImage, Resource, SvgRenderer, SvgSize, Task,
+    WeakEntity, Window, img,
 };
 use std::{
     cell::RefCell,
@@ -32,12 +35,9 @@ thread_local! { static CACHES: RefCell<Option<Caches>> = const { RefCell::new(No
 
 pub(crate) fn init(cx: &mut App) {
     let caches = Caches {
-        // Project logos and other icon-sized artwork, drawn at 24pt or less.
-        thumbnails: BoundedImages::new(128, 8 << 20, cx),
-        // Settings previews a few hundred points across.
-        previews: BoundedImages::new(1024, 24 << 20, cx),
-        // Note and inbox images. Wider than any pane, so layouts keep their size.
-        images: BoundedImages::new(2560, 96 << 20, cx),
+        thumbnails: BoundedImages::new(THUMBNAIL_SIDE, THUMBNAIL_BYTES, cx),
+        previews: BoundedImages::new(PREVIEW_SIDE, PREVIEW_BYTES, cx),
+        images: BoundedImages::new(CONTENT_SIDE, CONTENT_BYTES, cx),
     };
     CACHES.with(|slot| *slot.borrow_mut() = Some(caches));
 }
@@ -64,11 +64,18 @@ pub(crate) fn image(source: impl Into<ImageSource>) -> Img {
 }
 /// The content cache, for images whose bytes come from somewhere GPUI cannot load.
 pub(crate) fn images(cx: &mut App) -> Entity<BoundedImages> {
-    if let Some(images) = CACHES.with(|slot| slot.borrow().as_ref().map(|c| c.images.clone())) {
-        return images;
+    cache(|c| &c.images, cx)
+}
+/// The icon-sized cache, for artwork whose bytes come from somewhere GPUI cannot load.
+pub(crate) fn thumbnails(cx: &mut App) -> Entity<BoundedImages> {
+    cache(|c| &c.thumbnails, cx)
+}
+fn cache(pick: fn(&Caches) -> &Entity<BoundedImages>, cx: &mut App) -> Entity<BoundedImages> {
+    if let Some(cache) = CACHES.with(|slot| slot.borrow().as_ref().map(|c| pick(c).clone())) {
+        return cache;
     }
     init(cx);
-    images(cx)
+    cache(pick, cx)
 }
 
 type Loaded = Result<Arc<RenderImage>, ImageCacheError>;
@@ -199,6 +206,11 @@ impl BoundedImages {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     /// Evict the least recently drawn images until at most `target` bytes are
     /// left, but never the newest. Each view that drew an evicted image is
     /// notified, so it paints again instead of replaying the dropped sprite.
@@ -307,6 +319,25 @@ pub(crate) fn decode(
         .to_image_data(renderer)
         .ok()
         .map(|decoded| fit(decoded, max_side))
+}
+
+/// Rasterise SVG source `width` device pixels wide, keeping its aspect ratio,
+/// or at twice its own size when no width is known yet. Runs off the UI thread.
+pub(crate) fn decode_svg(
+    bytes: &[u8],
+    renderer: &SvgRenderer,
+    width: Option<u32>,
+) -> Option<Arc<RenderImage>> {
+    let svg = renderer.parse_svg(bytes).ok()?;
+    let size = match width {
+        Some(width) => SvgSize::Size(gpui::size(
+            gpui::DevicePixels(width.clamp(1, ATLAS_MAX_SIDE) as i32),
+            gpui::DevicePixels(0),
+        )),
+        None => SvgSize::ScaleFactor(1.),
+    };
+    let image = renderer.render_parsed(&svg, size).ok()?;
+    Some(fit(image, ATLAS_MAX_SIDE))
 }
 
 /// Shrink a still image whose longer side exceeds `max_side`, or the atlas

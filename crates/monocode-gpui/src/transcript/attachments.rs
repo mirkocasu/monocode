@@ -1,4 +1,5 @@
 use super::*;
+use crate::memory_policy::{ATTACHMENT_BYTES, ATTACHMENT_ITEMS};
 use crate::ui::{attachment_thumbnail, icon};
 use gpui::{AnyElement, ImageSource};
 use monocode_core::transcript::Role as RowRole;
@@ -95,6 +96,56 @@ pub(crate) fn message(rows: &[Row], end: usize, text: &str) -> (Option<String>, 
         (!paths.is_empty()).then(|| body.to_owned()),
         Attachment::from_paths(&paths),
     )
+}
+
+/// The decoded photos a transcript keeps by position, bounded in count and
+/// bytes while scrolling long histories. The least recently drawn go first.
+#[derive(Default)]
+pub(super) struct PhotoCache {
+    photos: HashMap<String, (gpui::Entity<Photo>, u64)>,
+    clock: u64,
+}
+
+impl PhotoCache {
+    pub(super) fn touch(&mut self, key: &str) -> Option<gpui::Entity<Photo>> {
+        self.clock += 1;
+        let (photo, used) = self.photos.get_mut(key)?;
+        *used = self.clock;
+        Some(photo.clone())
+    }
+
+    pub(super) fn insert(&mut self, key: String, photo: gpui::Entity<Photo>, cx: &gpui::App) {
+        self.clock += 1;
+        self.photos.insert(key.clone(), (photo, self.clock));
+        while self.photos.len() > ATTACHMENT_ITEMS
+            || self
+                .photos
+                .values()
+                .map(|(photo, _)| photo.read(cx).bytes)
+                .sum::<usize>()
+                > ATTACHMENT_BYTES
+        {
+            let Some(oldest) = self
+                .photos
+                .iter()
+                .filter(|(photo, _)| **photo != key)
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(photo, _)| photo.clone())
+            else {
+                break;
+            };
+            self.photos.remove(&oldest);
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.photos.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn values(&self) -> impl Iterator<Item = &gpui::Entity<Photo>> {
+        self.photos.values().map(|(photo, _)| photo)
+    }
 }
 
 /// Where a chip's pixels come from: the transcript's embedded copy, or a file.
@@ -376,32 +427,12 @@ impl TranscriptView {
             let key = format!("{key}-{ix}");
             let cached = self
                 .attachment_images
-                .get(&key)
-                .filter(|photo| photo.update(cx, |photo, _| photo.adopt(&origin, &file.mime)))
-                .cloned();
+                .touch(&key)
+                .filter(|photo| photo.update(cx, |photo, _| photo.adopt(&origin, &file.mime)));
             let photo = cached.unwrap_or_else(|| {
                 let mime = file.mime.clone();
                 let photo = cx.new(|cx| Photo::new(origin, mime, whole, cx));
-                self.attachment_images.insert(key.clone(), photo.clone());
-                // Bound decoded image ownership while scrolling long histories.
-                while self.attachment_images.len() > 32
-                    || self
-                        .attachment_images
-                        .values()
-                        .map(|photo| photo.read(cx).bytes)
-                        .sum::<usize>()
-                        > 64 * 1024 * 1024
-                {
-                    let Some(old) = self
-                        .attachment_images
-                        .keys()
-                        .find(|old| **old != key)
-                        .cloned()
-                    else {
-                        break;
-                    };
-                    self.attachment_images.remove(&old);
-                }
+                self.attachment_images.insert(key, photo.clone(), cx);
                 photo
             });
             photo.into_any_element()
@@ -578,5 +609,29 @@ mod tests {
         assert!(!photo.read_with(cx, |photo, _| photo.failed));
         cx.run_until_parked();
         assert!(photo.read_with(cx, |photo, _| photo.failed));
+    }
+
+    #[gpui::test]
+    fn past_its_bound_the_cache_drops_the_photo_drawn_longest_ago(cx: &mut TestAppContext) {
+        let missing = std::env::temp_dir().join("photo-lru-missing.png");
+        let mut cache = super::PhotoCache::default();
+        let photo = |cx: &mut TestAppContext| {
+            let missing = missing.clone();
+            cx.new(|cx| {
+                super::Photo::new(super::Origin::Path(missing), "image/png".into(), false, cx)
+            })
+        };
+        for n in 0..super::ATTACHMENT_ITEMS {
+            let entry = photo(cx);
+            cx.update(|cx| cache.insert(format!("photo-{n}"), entry, cx));
+        }
+        // The oldest is drawn again, so the next oldest is the one to go.
+        assert!(cache.touch("photo-0").is_some());
+        let entry = photo(cx);
+        cx.update(|cx| cache.insert("photo-new".into(), entry, cx));
+        assert!(cache.touch("photo-0").is_some());
+        assert!(cache.touch("photo-1").is_none());
+        assert!(cache.touch("photo-new").is_some());
+        assert_eq!(cache.values().count(), super::ATTACHMENT_ITEMS);
     }
 }

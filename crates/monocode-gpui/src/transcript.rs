@@ -720,7 +720,7 @@ pub(crate) struct TranscriptView {
     /// snapshot is out copies the rows once.
     source: Arc<Vec<Row>>,
     source_bytes: usize,
-    attachment_images: HashMap<String, gpui::Entity<attachments::Photo>>,
+    attachment_images: attachments::PhotoCache,
     visuals: crate::visuals::pool::VisualPool<usize>,
     /// Entrance clocks by visual id, which outlive an evicted view.
     visual_entrances: HashMap<String, crate::visuals::dither::Motion>,
@@ -2537,7 +2537,7 @@ impl TranscriptView {
             work_item_cards: Default::default(),
             source: Default::default(),
             source_bytes: 0,
-            attachment_images: HashMap::new(),
+            attachment_images: Default::default(),
             visuals: crate::visuals::pool::VisualPool::new(crate::visuals::pool::RETAINED),
             visual_entrances: HashMap::new(),
             placed: HashSet::new(),
@@ -4794,7 +4794,9 @@ impl TranscriptView {
         let attachments = message.attachments.clone();
         // A Mono's chat shows sent images above the bubble, like photos in a
         // messaging app; only other files stay inside it.
-        let (photos, bubble_files) = if user && first && self.mono {
+        let (photos, bubble_files) = if !(user && first) {
+            (Vec::new(), Vec::new())
+        } else if self.mono {
             attachments::split_photos(&attachments)
         } else {
             (Vec::new(), attachments.to_vec())

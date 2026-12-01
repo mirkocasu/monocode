@@ -757,3 +757,40 @@ fn drop_shadows_paint_only_outside_their_element() {
     assert_eq!(alpha(24, 24), 0, "the box's own interior stays clear");
     assert!(alpha(24, 37) > 0, "the drop still shows below the box");
 }
+
+#[test]
+fn glass_of_different_sizes_in_one_frame_keeps_its_scratch_textures() {
+    let Some(mut renderer) = headless() else {
+        return;
+    };
+    let full = Bounds::new(
+        point(ScaledPixels(0.), ScaledPixels(0.)),
+        size(ScaledPixels(96.), ScaledPixels(64.)),
+    );
+    let glass = |order, x, width| Quad {
+        order,
+        border_style: Default::default(),
+        bounds: Bounds::new(
+            point(ScaledPixels(x), ScaledPixels(8.)),
+            size(ScaledPixels(width), ScaledPixels(24.)),
+        ),
+        content_mask: ContentMask { bounds: full },
+        background: gpui::transparent_black().into(),
+        border_color: crate::metal_renderer::backdrop_blur_marker(2.),
+        corner_radii: Corners::all(ScaledPixels(0.)),
+        border_widths: Default::default(),
+    };
+    let mut scene = Scene::default();
+    scene.insert_primitive(glass(0, 4., 30.));
+    scene.insert_primitive(glass(1, 40., 46.));
+    scene.finish();
+    let render = |renderer: &mut MetalRenderer| {
+        renderer
+            .render_scene_to_image(&scene, size(DevicePixels(96), DevicePixels(64)))
+            .unwrap();
+        renderer.backdrop_scratch_textures()
+    };
+    let first = render(&mut renderer);
+    assert_eq!(first.len(), 2, "one pair per region size");
+    assert_eq!(render(&mut renderer), first, "the next frame reuses both");
+}

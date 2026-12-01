@@ -865,7 +865,7 @@ mod tests {
         cx.run_until_parked();
         let (width, height) = preview.read_with(cx, |m, _| decoded_size(m)).unwrap();
         assert_eq!(height, limit);
-        assert!(width >= 1 && width < 40, "the aspect ratio is kept");
+        assert!((1..40).contains(&width), "the aspect ratio is kept");
     }
     #[gpui::test]
     fn an_image_that_cannot_be_decoded_shows_the_failure_and_a_rewrite_clears_it(
