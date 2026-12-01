@@ -176,8 +176,10 @@ impl Render for Chrome {
             .update(cx, |shell, cx| match kind {
                 ChromeKind::Sidebar => {
                     let sidebar = shell.sidebar(cx);
-                    if shell.spaces_nudging(crate::motion::now(cx))
-                        || shell.classic_tabs.animating(crate::motion::now(cx))
+                    let now = crate::motion::now(cx);
+                    if shell.spaces_nudging(now)
+                        || shell.classic_tabs.animating(now)
+                        || shell.rails_moving(now)
                     {
                         window.request_animation_frame();
                     }
@@ -629,7 +631,7 @@ pub(crate) struct Shell {
     automation_state: automation_runs::State,
     settings: Option<Entity<crate::settings::SettingsView>>,
     settings_events: Option<Subscription>,
-    settings_overlay_watch: Option<Subscription>,
+    settings_nav: Option<Entity<settings::SettingsNav>>,
     app_search: Option<search::Open>,
     saved_search: Option<(String, monocode_core::search::Scope)>,
     order: Vec<i64>,
@@ -726,6 +728,9 @@ pub(crate) struct Shell {
     skip_session_click: bool,
     /// Live terminals of each project's dock, in the dock's tab order.
     terminals: HashMap<String, Vec<Entity<Terminal>>>,
+    /// The project, app view and terminals the docks last showed, see
+    /// `with_dock`.
+    terminals_shown: Option<(String, bool, Vec<gpui::EntityId>)>,
     /// Live shells of `workspace.terminal_panes`, spawned when first shown.
     terminal_pane_views: HashMap<i64, Entity<Terminal>>,
     /// A project's dock sliding open (toward 1) or shut (toward 0).
@@ -755,6 +760,8 @@ pub(crate) struct Shell {
     generation: Arc<AtomicU64>,
     latest_state: Arc<Mutex<String>>,
     pub(crate) render_passes: usize,
+    #[cfg(test)]
+    scoped_tab_walks: std::cell::Cell<usize>,
 }
 impl Shell {
     #[cfg(test)]
@@ -993,7 +1000,7 @@ impl Shell {
             automation_state: Default::default(),
             settings: None,
             settings_events: None,
-            settings_overlay_watch: None,
+            settings_nav: None,
             app_search: None,
             saved_search: None,
             order: Vec::new(),
@@ -1069,6 +1076,7 @@ impl Shell {
             sidebar_auto_hidden: false,
             sidebar_fitted_room: None,
             terminals: HashMap::new(),
+            terminals_shown: None,
             terminal_pane_views: HashMap::new(),
             dock_slide: None,
             dock_resize: None,
@@ -1095,6 +1103,8 @@ impl Shell {
             generation: Arc::new(AtomicU64::new(0)),
             latest_state,
             render_passes: 0,
+            #[cfg(test)]
+            scoped_tab_walks: std::cell::Cell::new(0),
         };
         if !cfg!(test) {
             this.scan_external_editors(cx);
@@ -1527,16 +1537,31 @@ impl Shell {
         }
         self.update_chat_visibility(cx);
         self.refresh_project_rail_stats(cx);
+        // Ages and the time filter list the rows again once a minute, see
+        // `refresh_sidebar_structure`.
         if self.workspace.sidebar_visible {
-            self.notify_sidebar(cx);
+            self.repaint_sidebar(cx);
         }
+        self.tick_app_view(cx);
     }
+    /// The sidebar's sessions, folders, order or filters changed: list its
+    /// rows again before drawing it.
     fn notify_sidebar(&self, cx: &mut Context<Self>) {
         self.sidebar_list.invalidate_structure();
+        self.repaint_sidebar(cx);
+    }
+    /// Draws the sidebar again with the rows it lists, for what its cards
+    /// read as they draw: hover, menus, drags, clocks and motion.
+    fn repaint_sidebar(&self, cx: &mut Context<Self>) {
         self.sidebar_frame.update(cx, |_, cx| cx.notify());
     }
     fn invalidate_chrome(&self, cx: &mut Context<Self>) {
-        self.notify_sidebar(cx);
+        self.sidebar_list.invalidate_structure();
+        self.repaint_chrome(cx);
+    }
+    /// [`Self::repaint_sidebar`] for the sidebar, tab strip and project rail.
+    fn repaint_chrome(&self, cx: &mut Context<Self>) {
+        self.repaint_sidebar(cx);
         self.tabs_frame.update(cx, |_, cx| cx.notify());
         if self.workspace.classic_layout {
             self.projects_frame.update(cx, |_, cx| cx.notify());
@@ -3046,11 +3071,25 @@ impl Shell {
         let project = self.workspace.project.clone();
         // Other projects' docks stop polling for their foreground commands.
         // A hidden dock keeps polling for the footer's running-terminal chip.
-        for (path, live) in &self.terminals {
-            let shown = *path == project && !self.app_view_open();
-            for terminal in live {
-                terminal.update(cx, |t, _| t.visible = shown);
+        // Touching a terminal in render redraws the window on its output, so
+        // they are only touched when what they show changes.
+        let shown = (
+            project.clone(),
+            self.app_view_open(),
+            self.terminals
+                .values()
+                .flatten()
+                .map(|terminal| terminal.entity_id())
+                .collect::<Vec<_>>(),
+        );
+        if self.terminals_shown.as_ref() != Some(&shown) {
+            for (path, live) in &self.terminals {
+                let shown = *path == project && !self.app_view_open();
+                for terminal in live {
+                    terminal.update(cx, |t, _| t.visible = shown);
+                }
             }
+            self.terminals_shown = Some(shown);
         }
         // The right panel's Terminal tab hosts the shells instead.
         if self.terminal_in_panel(cx) {
@@ -3532,14 +3571,14 @@ impl Shell {
         };
         if self.sidebar_drop != drop {
             self.sidebar_drop = drop;
-            self.notify_sidebar(cx);
+            self.repaint_sidebar(cx);
         }
         cx.notify();
     }
     fn cancel_pane_drag(&mut self, cx: &mut Context<Self>) {
         self.drop_targets = None;
         if self.sidebar_drop.take().is_some() {
-            self.notify_sidebar(cx);
+            self.repaint_sidebar(cx);
         }
         if let Some(drag) = self.pane_drag.take() {
             if drag.insert.is_some() {
@@ -4971,7 +5010,7 @@ impl Shell {
     fn close_menu(&mut self, cx: &mut Context<Self>) {
         if self.menu.take().is_some() {
             self.clear_context_selection();
-            self.invalidate_chrome(cx);
+            self.repaint_chrome(cx);
             cx.notify();
         }
     }
@@ -5024,11 +5063,16 @@ impl Shell {
                     return;
                 };
                 let target = open.target.clone();
+                let picked = matches!(event, MenuEvent::Picked(..));
                 if let MenuEvent::Picked(id, row) = event {
                     this.run_menu(target, id, *row, window, cx);
                 }
                 this.clear_context_selection();
-                this.invalidate_chrome(cx);
+                if picked {
+                    this.invalidate_chrome(cx);
+                } else {
+                    this.repaint_chrome(cx);
+                }
                 cx.notify();
             }),
         );
@@ -5038,7 +5082,7 @@ impl Shell {
             menu,
             _events: events,
         });
-        self.invalidate_chrome(cx);
+        self.repaint_chrome(cx);
         cx.notify();
     }
     fn menu_items(
@@ -6116,11 +6160,7 @@ impl Shell {
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     let anchor = Anchor::Point(event.position);
-                    this.context_selection = !this.selected_sessions.contains(&id);
-                    if this.context_selection {
-                        this.selected_sessions.clear();
-                        this.selected_sessions.insert(id);
-                    }
+                    this.select_for_context(id);
                     this.open_menu(MenuTarget::Session(id), anchor, window, cx);
                 }),
             )
@@ -6254,52 +6294,58 @@ impl Shell {
             .session_filters
             .time
             .start(monocode_core::time::now_ms());
+        let monos = self.monos.as_ref().map(|m| m.read(cx));
+        let workers: HashSet<i64> = self
+            .orchestration_summaries
+            .values()
+            .flat_map(|summary| summary.tasks.iter().filter_map(|task| task.session))
+            .collect();
         // No selected worktree means the whole project, as in the desktop
         // sidebar. Tab restoration still uses the stricter execution scope.
-        let listable = |id: i64| {
-            let s = self.session_metadata(id, cx);
-            !self
-                .monos
-                .as_ref()
-                .is_some_and(|m| m.read(cx).hidden_session(id))
-                && s.summary.cwd == self.workspace.project
-                && s.summary.has_messages
-                && !self.orchestration_worker(id)
-                && self.in_sidebar_worktree_scope(id, cx)
-        };
-        let shown: HashSet<_> = self
+        // The project's own sessions are few next to the whole history, so
+        // they are found before anything that scans Monos.
+        let listed: Vec<(u64, i64)> = self
             .order
             .iter()
-            .copied()
-            .filter(|id| !self.sidebar_hidden_sessions.contains(id) && listable(*id))
+            .filter_map(|&id| {
+                #[cfg(test)]
+                self.sidebar_list.count_listable_check();
+                let summary = self.session_metadata(id, cx).summary;
+                (summary.cwd == self.workspace.project
+                    && summary.has_messages
+                    && !workers.contains(&id)
+                    && !monos.is_some_and(|m| m.hidden_session(id))
+                    && self.in_sidebar_worktree_scope(id, cx))
+                .then_some((summary.updated_at, id))
+            })
             .collect();
-        let mut ids: Vec<_> = self
-            .order
+        let shown: HashSet<_> = listed
             .iter()
-            .copied()
-            .filter(|id| {
-                let s = self.session_metadata(*id, cx);
-                listable(*id)
-                    && (!self.sidebar_hidden_sessions.contains(id)
-                        || self
-                            .started_by
-                            .get(id)
-                            .is_some_and(|caller| shown.contains(caller)))
-                    && self.filter_session(*id, start, cx)
+            .map(|&(_, id)| id)
+            .filter(|id| !self.sidebar_hidden_sessions.contains(id))
+            .collect();
+        let mut ids: Vec<_> = listed
+            .into_iter()
+            .filter(|&(_, id)| {
+                (shown.contains(&id)
+                    || self
+                        .started_by
+                        .get(&id)
+                        .is_some_and(|caller| shown.contains(caller)))
+                    && self.filter_session(id, start, cx)
                     && (self.query.is_empty()
                         || if self.workspace.classic_layout {
-                            self.classic_session_matches_query(*id, cx)
+                            self.classic_session_matches_query(id, cx)
                         } else {
-                            format!("{} {}", s.summary.title, s.summary.provider)
+                            let s = self.session_metadata(id, cx).summary;
+                            format!("{} {}", s.title, s.provider)
                                 .to_lowercase()
                                 .contains(&self.query)
                         })
             })
             .collect();
-        ids.sort_by_key(|id| {
-            std::cmp::Reverse((self.session_metadata(*id, cx).summary.updated_at, *id))
-        });
-        ids
+        ids.sort_by_key(|&(updated_at, id)| std::cmp::Reverse((updated_at, id)));
+        ids.into_iter().map(|(_, id)| id).collect()
     }
     /// `Session: Previous/Next` opens the sidebar's neighbour of the active
     /// session; `in_tab` swaps it into the current tab instead.
@@ -6387,21 +6433,8 @@ impl Shell {
         }
     }
     fn sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(settings) = self.settings.clone() {
-            let section = settings.read(cx).section;
-            let search = settings.update(cx, |v, cx| v.search_field(true, cx));
-            let select = cx.weak_entity();
-            let back = select.clone();
-            return crate::settings::nav(
-                section,
-                search,
-                move |section, _, cx| {
-                    let _ = select.update(cx, |this, cx| this.select_settings(section, cx));
-                },
-                move |window, cx| {
-                    let _ = back.update(cx, |this, cx| this.close_settings(window, cx));
-                },
-            );
+        if let Some(nav) = &self.settings_nav {
+            return nav.clone().into_any_element();
         }
         if self.workspace.classic_layout {
             return self.classic_sidebar(cx);
@@ -6741,7 +6774,7 @@ impl Shell {
                                     } else {
                                         return;
                                     }
-                                    this.invalidate_chrome(cx);
+                                    this.repaint_sidebar(cx);
                                 })
                             })
                             .on_mouse_down(MouseButton::Left, {
@@ -6803,7 +6836,7 @@ impl Shell {
                 ),
             ));
         }
-        self.invalidate_chrome(cx);
+        self.repaint_sidebar(cx);
     }
 
     /// App.tsx's toTitleTab with TitleBar's tabCopy: a split tab, or a chat
@@ -7200,14 +7233,22 @@ impl Shell {
         let Some(tab) = self.workspace.tab_of(id) else {
             return false;
         };
-        let layout = self.workspace.layout(tab);
         // Beside the pins, the strip's last tab counts as the only one.
         let tabs = if self.tab_pinned(&TitleTab::Session(tab)) {
             self.visible_tabs(cx)
         } else {
             self.strip_tabs(cx)
         };
-        tabs.len() > 1
+        self.tab_closes_beside(id, tabs.len(), cx)
+    }
+    /// [`Self::tab_can_close`] for a tab drawn with `tabs` tabs in its part
+    /// of the strip, the pins or the rest.
+    fn tab_closes_beside(&self, id: i64, tabs: usize, cx: &App) -> bool {
+        let Some(tab) = self.workspace.tab_of(id) else {
+            return false;
+        };
+        let layout = self.workspace.layout(tab);
+        tabs > 1
             || layout.is_split()
             || layout.leaf_ids().iter().any(|id| {
                 self.session_summaries.contains_key(id) && {
@@ -7380,6 +7421,7 @@ impl Shell {
         let strip_width = self.tabs_width(window, cx);
         let tabs = self.strip_tabs(cx);
         let count = tabs.len();
+        let visible = self.visible_tabs(cx).len();
         let insert = self.pane_drag.as_ref().and_then(|d| d.insert);
         let reduced = cx.reduce_motion();
         let pane_motion = !reduced && !self.tab_drag.as_ref().is_some_and(|d| d.reorder.active);
@@ -7582,7 +7624,12 @@ impl Shell {
                     });
                 // A collapsed tab drops its close button, so a click anywhere
                 // on it selects it; selected, it is wide enough to show it again.
-                let close = self.tab_can_close(id, cx)
+                let beside = if self.tab_pinned(&TitleTab::Session(id)) {
+                    visible
+                } else {
+                    count
+                };
+                let close = self.tab_closes_beside(id, beside, cx)
                     && (active || tab_width(&TitleTab::Session(id)) >= TAB_CLOSE_MIN_WIDTH);
                 let dragging = self
                     .tab_drag
@@ -13181,6 +13228,115 @@ mod tests {
             })
             .unwrap();
     }
+    #[gpui::test]
+    fn the_tab_strip_lists_its_tabs_a_fixed_number_of_times(cx: &mut TestAppContext) {
+        let (window, _, _) = same_project_window(cx);
+        let tabs = window
+            .read_with(cx, |shell, _| shell.tabs_frame.clone())
+            .unwrap();
+        let mut walks = Vec::new();
+        for extra in [0, 4] {
+            window
+                .update(cx, |shell, _, cx| {
+                    for _ in 0..extra {
+                        let summary = locked(&shell.store)
+                            .unwrap()
+                            .create("codex", &shell.workspace.project)
+                            .unwrap();
+                        let id = summary.id;
+                        shell.add(summary, cx);
+                        shell.workspace.open(id);
+                    }
+                    shell.invalidate_chrome(cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let renders = tabs.read_with(cx, |view, _| view.renders);
+            window
+                .update(cx, |shell, _, cx| {
+                    shell.scoped_tab_walks.set(0);
+                    shell.tabs_frame.update(cx, |_, cx| cx.notify());
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(tabs.read_with(cx, |view, _| view.renders), renders + 1);
+            walks.push(
+                window
+                    .read_with(cx, |shell, _| shell.scoped_tab_walks.get())
+                    .unwrap(),
+            );
+        }
+        assert_eq!(walks[0], walks[1], "more tabs, no more walks of the order");
+    }
+
+    #[gpui::test]
+    fn shell_redraws_reuse_the_open_app_view(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        window
+            .update(cx, |shell, w, cx| {
+                shell.automation_state.service = Some(Arc::new(Mutex::new(
+                    monocode_core::automations::Service::open(std::path::Path::new(":memory:"))
+                        .unwrap(),
+                )));
+                shell.open_automations(w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let automations = window
+            .read_with(cx, |shell, _| shell.automations.clone().unwrap())
+            .unwrap();
+        let renders = automations.read_with(cx, |view, _| view.renders);
+        assert!(renders > 0);
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(automations.read_with(cx, |view, _| view.renders), renders);
+        window
+            .update(cx, |shell, _, cx| shell.session_tick(true, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            automations.read_with(cx, |view, _| view.renders),
+            renders + 1,
+            "the session clock keeps its relative times current"
+        );
+    }
+
+    #[gpui::test]
+    fn another_projects_terminal_output_does_not_redraw_the_window(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        let terminal = window
+            .update(cx, |shell, _, cx| {
+                let terminal = cx.new(|cx| crate::terminal::Terminal::new("/tmp".into(), cx));
+                shell
+                    .terminals
+                    .entry("/work/another-project".into())
+                    .or_default()
+                    .push(terminal.clone());
+                cx.notify();
+                terminal
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(!shell.terminals["/work/another-project"][0].read(cx).visible);
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let passes = window
+            .read_with(cx, |shell, _| shell.render_passes)
+            .unwrap();
+        terminal.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(
+            window
+                .read_with(cx, |shell, _| shell.render_passes)
+                .unwrap(),
+            passes
+        );
+    }
+
     #[gpui::test]
     fn typing_and_streaming_do_not_rebuild_sidebar_or_tabs(cx: &mut TestAppContext) {
         let (window, _, b) = window(cx);

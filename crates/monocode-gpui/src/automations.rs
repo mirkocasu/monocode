@@ -140,6 +140,9 @@ pub(crate) struct Automations {
     filter: Entity<Input>,
     focus: FocusHandle,
     _filter_subscription: Subscription,
+    _preferences: Subscription,
+    #[cfg(test)]
+    pub(crate) renders: usize,
     history: bool,
     advanced: bool,
     folders: Vec<Folder>,
@@ -172,6 +175,8 @@ impl Automations {
         let filter =
             cx.new(|cx| Input::field("Filter automations", "Filter automations", content(0.4), cx));
         let subscription = cx.subscribe(&filter, |_, _, _: &input::Changed, cx| cx.notify());
+        // The model settings follow where Preferences place the model controls.
+        let preferences = cx.observe_global::<crate::settings::Preferences>(|_, cx| cx.notify());
         let mut this = Self {
             service,
             database: None,
@@ -193,6 +198,9 @@ impl Automations {
             filter,
             focus: cx.focus_handle(),
             _filter_subscription: subscription,
+            _preferences: preferences,
+            #[cfg(test)]
+            renders: 0,
             history: false,
             advanced: false,
             folders: Vec::new(),
@@ -975,16 +983,20 @@ fn button(
 }
 impl Render for Automations {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
         let query = self.filter.read(cx).text().to_lowercase();
-        let visible: Vec<_> = self
+        let visible: Vec<&Automation> = self
             .automations
             .iter()
             .filter(|a| {
-                format!("{} {} {}", a.name, a.prompt, a.cwd)
-                    .to_lowercase()
-                    .contains(query.trim())
+                query.trim().is_empty()
+                    || format!("{} {} {}", a.name, a.prompt, a.cwd)
+                        .to_lowercase()
+                        .contains(query.trim())
             })
-            .cloned()
             .collect();
         let mut list = div()
             .id("automations-list")
@@ -1050,7 +1062,7 @@ impl Render for Automations {
                                     .truncate()
                                     .text_size(px(13.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(automation.name),
+                                    .child(automation.name.clone()),
                             )
                             .child(
                                 div()

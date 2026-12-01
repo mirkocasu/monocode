@@ -78,6 +78,9 @@ impl Shell {
     }
 
     fn scoped_tabs(&self, cx: &App) -> Vec<TitleTab> {
+        #[cfg(test)]
+        self.scoped_tab_walks.set(self.scoped_tab_walks.get() + 1);
+        let open: HashSet<i64> = self.workspace.tabs.iter().copied().collect();
         self.workspace
             .title_order
             .iter()
@@ -88,7 +91,7 @@ impl Shell {
                         && (*view != app_views::AppView::Notes || self.workspace.preferences.notes)
                 }
                 TitleTab::Session(tab) => {
-                    self.workspace.tabs.contains(tab) && {
+                    open.contains(tab) && {
                         let id = self.workspace.scope_pane(*tab);
                         self.session_summaries
                             .contains_key(&self.workspace.session_for_pane(id))

@@ -2902,3 +2902,38 @@ fn a_start_retried_after_its_receipt_expired_does_not_launch_again(cx: &mut Test
         assert_eq!(m.roster.get(&s.id).unwrap().launches.len(), 1);
     });
 }
+
+#[gpui::test]
+fn a_long_document_list_builds_only_the_rows_in_view(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    s.window
+        .update(cx, |_, _, cx| {
+            s.manager.update(cx, |m, cx| {
+                m.settings = None;
+                m.route = None;
+                let documents = &mut m.roster.get_mut(&s.id).unwrap().documents;
+                for ix in 0..300 {
+                    documents.push(mono::Document {
+                        id: format!("doc{ix}"),
+                        kind: "markdown".into(),
+                        title: format!("Document {ix}"),
+                        summary: String::new(),
+                        body: String::new(),
+                        created_at: 1,
+                        updated_at: 1,
+                    });
+                }
+                m.select_overview(OverviewTab::Documents, cx);
+            });
+        })
+        .unwrap();
+    let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    let newest = visual
+        .debug_bounds("mono-document-doc299")
+        .expect("newest first");
+    let next = visual.debug_bounds("mono-document-doc298").unwrap();
+    assert_eq!(next.top() - newest.bottom(), px(6.), "cards keep their gap");
+    assert!(visual.debug_bounds("mono-document-doc0").is_none());
+}

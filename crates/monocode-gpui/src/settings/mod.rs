@@ -707,7 +707,7 @@ impl SettingsView {
         cache.1.clone()
     }
 
-    /// What the search field shows, so a cached rail can tell it changed.
+    #[cfg(test)]
     pub(crate) fn search_state(&self) -> (String, usize) {
         (self.search_query.clone(), self.search_active)
     }

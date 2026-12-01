@@ -46,150 +46,217 @@ pub(crate) fn avatar(name: &str, color: u32, status: &str, side: f32, still: boo
     canvas(
         |_, _, _| {},
         move |bounds, _, window, cx| {
-            // "needs-you" holds still, so it must not keep the clock running.
-            let working = status == "working";
-            let moves = working || (!still && status != "needs-you");
-            // Pixel art reads fine at a low frame rate; a working hop is faster.
-            let rate = if working {
-                crate::pulse::Rate::Half
-            } else {
-                crate::pulse::Rate::Low
-            };
-            let animate = moves && crate::pulse::request(rate, window, cx);
-            let t = crate::pulse::elapsed(cx).as_secs_f32();
-            let talk = animate && status == "working" && (t * 3.).floor() as u64 % 2 == 1;
-            let sprite = &SPRITES[index];
-            let rows = if talk { &sprite.talk } else { &sprite.rest };
-            let unit = bounds.size.width / 16.;
-            let hop = if animate {
-                if status == "working" {
-                    -(t * 9.).sin().abs() * 0.9
-                } else if status == "needs-you" {
-                    0.
-                } else {
-                    (t * 2.5).sin() * 0.25
-                }
-            } else {
-                0.
-            };
-            let draw = |x: f32, y: f32, w: f32, h: f32, color: Hsla, window: &mut gpui::Window| {
-                window.paint_quad(gpui::fill(
-                    gpui::Bounds::new(
-                        bounds.origin + gpui::point(unit * x, unit * (y + hop)),
-                        gpui::size(unit * w, unit * h),
-                    ),
-                    color,
-                ));
-            };
-            let mut base: Hsla = rgb(color).into();
-            base.s *= 0.55;
-            base.l += (0.82 - base.l) * 0.55;
-            let filled = |x: isize, y: isize| {
-                x >= 0
-                    && y >= 0
-                    && rows
-                        .get(y as usize)
-                        .and_then(|s| s.as_bytes().get(x as usize))
-                        == Some(&b'#')
-            };
-            for depth in [true, false] {
-                for (y, row) in rows.iter().enumerate() {
-                    for (x, pixel) in row.bytes().enumerate() {
-                        if pixel != b'#' {
-                            continue;
-                        }
-                        let face = tone(
-                            material(&sprite.name, x, y, base),
-                            0.04 + (7. - y as f32) * 0.009 + (3. - x as f32) * 0.006,
-                        );
-                        let offset = if depth { 0.14 } else { 0. };
-                        draw(
-                            2. + (x as f32 + offset) * 1.5,
-                            2. + (y as f32 + offset * 0.66) * 1.5,
-                            1.5,
-                            1.5,
-                            if depth { tone(face, -0.32) } else { face },
-                            window,
-                        );
-                        if !depth {
-                            if !filled(x as isize, y as isize - 1) {
-                                draw(
-                                    2. + x as f32 * 1.5,
-                                    2. + y as f32 * 1.5,
-                                    1.5,
-                                    0.12,
-                                    rgba(0xffffed3d).into(),
-                                    window,
-                                );
-                            }
-                            if !filled(x as isize - 1, y as isize) {
-                                draw(
-                                    2. + x as f32 * 1.5,
-                                    2. + y as f32 * 1.5,
-                                    0.09,
-                                    1.5,
-                                    rgba(0xffffed21).into(),
-                                    window,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            for &[x, y] in &sprite.eyes[usize::from(talk)] {
-                let x = 2. + x as f32 * 1.5;
-                let y = 2. + y as f32 * 1.5;
-                let blink =
-                    animate && status != "needs-you" && (t + index as f32 * 0.37) % 5.2 > 5.05;
-                if blink {
-                    draw(x, y + 0.825, 1.5, 0.375, rgb(0x263331).into(), window);
-                } else {
-                    draw(
-                        x,
-                        y,
-                        1.5,
-                        1.5,
-                        rgb(if sprite.name == "rocket" {
-                            0x243e51
-                        } else {
-                            0x263331
-                        })
-                        .into(),
-                        window,
-                    );
-                    draw(
-                        x + 0.225,
-                        y + 0.225,
-                        0.375,
-                        0.375,
-                        rgba(0xfffff4bf).into(),
-                        window,
-                    );
-                }
-            }
-            if sprite.name == "mushroom" {
-                for (x, y, w, h) in [
-                    (3., 0.42, 0.6, 0.35),
-                    (1.65, 1.4, 0.5, 0.38),
-                    (5.5, 1.7, 0.35, 0.4),
-                ] {
-                    draw(
-                        2. + x * 1.5,
-                        2. + (y + if talk { 1. } else { 0. }) * 1.5,
-                        w * 1.5,
-                        h * 1.5,
-                        rgba(0xfff8e2a8).into(),
-                        window,
-                    );
-                }
-            }
-            if status == "needs-you" {
-                draw(12.5, -2.5, 3., 3., rgb(0xffd24a).into(), window);
-                draw(13.25, 0.5, 1.5, 1., rgb(0x8c8680).into(), window);
-            }
+            window.paint_live(bounds, paint(index, color, status, still), cx)
         },
     )
     .size(px(side))
     .flex_shrink_0()
     .into_any_element()
+}
+
+/// Paints one pose of the sprite at `index`. A moving avatar runs again on
+/// the shared clock as live paint, so its ticks render no view.
+fn paint(
+    index: usize,
+    color: u32,
+    status: String,
+    still: bool,
+) -> impl Fn(gpui::Bounds<gpui::Pixels>, &mut gpui::Window, &mut gpui::App) + 'static {
+    move |bounds, window, cx| {
+        // "needs-you" holds still, so it must not keep the clock running.
+        let working = status == "working";
+        let moves = working || (!still && status != "needs-you");
+        // Pixel art reads fine at a low frame rate; a working hop is faster.
+        let rate = if working {
+            crate::pulse::Rate::Half
+        } else {
+            crate::pulse::Rate::Low
+        };
+        let animate = moves && crate::pulse::request_live(rate, window, cx);
+        let t = crate::pulse::elapsed(cx).as_secs_f32();
+        let talk = animate && status == "working" && (t * 3.).floor() as u64 % 2 == 1;
+        let sprite = &SPRITES[index];
+        let rows = if talk { &sprite.talk } else { &sprite.rest };
+        let unit = bounds.size.width / 16.;
+        let hop = if animate {
+            if status == "working" {
+                -(t * 9.).sin().abs() * 0.9
+            } else if status == "needs-you" {
+                0.
+            } else {
+                (t * 2.5).sin() * 0.25
+            }
+        } else {
+            0.
+        };
+        let draw = |x: f32, y: f32, w: f32, h: f32, color: Hsla, window: &mut gpui::Window| {
+            window.paint_quad(gpui::fill(
+                gpui::Bounds::new(
+                    bounds.origin + gpui::point(unit * x, unit * (y + hop)),
+                    gpui::size(unit * w, unit * h),
+                ),
+                color,
+            ));
+        };
+        let mut base: Hsla = rgb(color).into();
+        base.s *= 0.55;
+        base.l += (0.82 - base.l) * 0.55;
+        let filled = |x: isize, y: isize| {
+            x >= 0
+                && y >= 0
+                && rows
+                    .get(y as usize)
+                    .and_then(|s| s.as_bytes().get(x as usize))
+                    == Some(&b'#')
+        };
+        for depth in [true, false] {
+            for (y, row) in rows.iter().enumerate() {
+                for (x, pixel) in row.bytes().enumerate() {
+                    if pixel != b'#' {
+                        continue;
+                    }
+                    let face = tone(
+                        material(&sprite.name, x, y, base),
+                        0.04 + (7. - y as f32) * 0.009 + (3. - x as f32) * 0.006,
+                    );
+                    let offset = if depth { 0.14 } else { 0. };
+                    draw(
+                        2. + (x as f32 + offset) * 1.5,
+                        2. + (y as f32 + offset * 0.66) * 1.5,
+                        1.5,
+                        1.5,
+                        if depth { tone(face, -0.32) } else { face },
+                        window,
+                    );
+                    if !depth {
+                        if !filled(x as isize, y as isize - 1) {
+                            draw(
+                                2. + x as f32 * 1.5,
+                                2. + y as f32 * 1.5,
+                                1.5,
+                                0.12,
+                                rgba(0xffffed3d).into(),
+                                window,
+                            );
+                        }
+                        if !filled(x as isize - 1, y as isize) {
+                            draw(
+                                2. + x as f32 * 1.5,
+                                2. + y as f32 * 1.5,
+                                0.09,
+                                1.5,
+                                rgba(0xffffed21).into(),
+                                window,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for &[x, y] in &sprite.eyes[usize::from(talk)] {
+            let x = 2. + x as f32 * 1.5;
+            let y = 2. + y as f32 * 1.5;
+            let blink = animate && status != "needs-you" && (t + index as f32 * 0.37) % 5.2 > 5.05;
+            if blink {
+                draw(x, y + 0.825, 1.5, 0.375, rgb(0x263331).into(), window);
+            } else {
+                draw(
+                    x,
+                    y,
+                    1.5,
+                    1.5,
+                    rgb(if sprite.name == "rocket" {
+                        0x243e51
+                    } else {
+                        0x263331
+                    })
+                    .into(),
+                    window,
+                );
+                draw(
+                    x + 0.225,
+                    y + 0.225,
+                    0.375,
+                    0.375,
+                    rgba(0xfffff4bf).into(),
+                    window,
+                );
+            }
+        }
+        if sprite.name == "mushroom" {
+            for (x, y, w, h) in [
+                (3., 0.42, 0.6, 0.35),
+                (1.65, 1.4, 0.5, 0.38),
+                (5.5, 1.7, 0.35, 0.4),
+            ] {
+                draw(
+                    2. + x * 1.5,
+                    2. + (y + if talk { 1. } else { 0. }) * 1.5,
+                    w * 1.5,
+                    h * 1.5,
+                    rgba(0xfff8e2a8).into(),
+                    window,
+                );
+            }
+        }
+        if status == "needs-you" {
+            draw(12.5, -2.5, 3., 3., rgb(0xffd24a).into(), window);
+            draw(13.25, 0.5, 1.5, 1., rgb(0x8c8680).into(), window);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{
+        AnyView, Context, Entity, IntoElement, Render, StyleRefinement, TestAppContext, Window,
+        div, prelude::*,
+    };
+
+    struct Panel {
+        renders: usize,
+    }
+    impl Render for Panel {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            div().child(super::avatar("ghost", 0x6ca0dc, "working", 16., false))
+        }
+    }
+    struct Root {
+        panel: Entity<Panel>,
+        renders: usize,
+    }
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            div().size_full().child(
+                AnyView::from(self.panel.clone()).cached(StyleRefinement::default().size_full()),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_working_avatar_hops_without_rendering_its_view(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let panel = cx.new(|_| Panel { renders: 0 });
+        let (root, cx) = cx.add_window_view(|_, _| Root {
+            panel: panel.clone(),
+            renders: 0,
+        });
+        cx.run_until_parked();
+        let renders = (
+            root.read_with(cx, |root, _| root.renders),
+            panel.read_with(cx, |panel, _| panel.renders),
+        );
+        cx.executor().advance_clock(crate::motion::FRAME_30 * 8);
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(crate::pulse::running(cx), "the avatar keeps hopping"));
+        assert_eq!(
+            (
+                root.read_with(cx, |root, _| root.renders),
+                panel.read_with(cx, |panel, _| panel.renders),
+            ),
+            renders
+        );
+    }
 }

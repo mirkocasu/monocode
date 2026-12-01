@@ -642,15 +642,23 @@ impl Inbox {
         }
     }
     fn visible_items(&self, cx: &App) -> Vec<Item> {
+        self.visible_indices(cx)
+            .into_iter()
+            .map(|ix| self.snapshot.items[ix].clone())
+            .collect()
+    }
+    /// Positions in `snapshot.items` of the items the filters and search let through.
+    fn visible_indices(&self, cx: &App) -> Vec<usize> {
         let search = self.search.read(cx).text().as_ref();
         self.snapshot
             .items
             .iter()
-            .filter(|item| self.state.filters.matches(item, &self.state.source, search))
-            .filter(|item| {
+            .enumerate()
+            .filter(|(_, item)| self.state.filters.matches(item, &self.state.source, search))
+            .filter(|(_, item)| {
                 item.provider != "linear" || !self.state.hidden_linear_teams.contains(&item.team_id)
             })
-            .cloned()
+            .map(|(ix, _)| ix)
             .collect()
     }
     fn item(&self) -> Option<Item> {

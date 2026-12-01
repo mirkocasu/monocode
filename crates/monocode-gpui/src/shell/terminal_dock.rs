@@ -16,7 +16,11 @@ use gpui::{
     rgb,
 };
 use monocode_core::util::paths::is_remote_path;
-use std::time::{Duration, Instant};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 /// useAnimatedReorder's drag of one dock tab along the strip.
 pub(super) struct DockTabDrag {
@@ -56,9 +60,15 @@ fn close_others_message(running: &[Running]) -> Option<String> {
     }
 }
 
-/// TerminalLiveMark: three bars that light in turn over 3.2s.
+/// TerminalLiveMark: three bars that light in turn over 3.2s. A step paints
+/// the bars again and renders no view; while the footer leaves the mark
+/// off screen its steps paint nothing.
 pub(super) struct LiveMark {
     epoch: Instant,
+    /// Set by each paint of the bars, and taken by the step after it.
+    painted: Rc<Cell<bool>>,
+    #[cfg(test)]
+    steps: usize,
     _tick: Task<()>,
 }
 const LIVE_CYCLE: f32 = 3.2;
@@ -70,43 +80,64 @@ impl LiveMark {
                 cx.background_executor()
                     .timer(Duration::from_secs_f32(LIVE_CYCLE / 4.))
                     .await;
-                // Each step redraws the whole window; hold the mark while
-                // nobody is looking at it or motion is reduced.
                 let still = cx.update(|cx| cx.reduce_motion() || !crate::pulse::app_active(cx));
-                if !still && this.update(cx, |_, cx| cx.notify()).is_err() {
+                let step = |mark: &mut Self, cx: &mut Context<Self>| {
+                    if mark.painted.take() {
+                        #[cfg(test)]
+                        {
+                            mark.steps += 1;
+                        }
+                        cx.notify_live();
+                    }
+                };
+                if !still && this.update(cx, step).is_err() {
                     break;
                 }
             }
         });
         Self {
             epoch: Instant::now(),
+            painted: Rc::default(),
+            #[cfg(test)]
+            steps: 0,
             _tick: tick,
         }
     }
 }
 impl Render for LiveMark {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let phase = (self.epoch.elapsed().as_secs_f32() / LIVE_CYCLE).fract();
-        let reduced = cx.reduce_motion();
-        div()
-            .flex()
-            .items_end()
-            .gap(px(2.))
-            .h(px(10.))
-            .children((1..=3).map(|bar| {
-                let opacity = if reduced {
-                    0.7
-                } else if phase >= bar as f32 * 0.25 {
-                    0.85
-                } else {
-                    0.4
-                };
-                div()
-                    .w(px(4.))
-                    .h(px(8.))
-                    .bg(rgb(LIVE_COLOR))
-                    .opacity(opacity)
-            }))
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let (epoch, painted) = (self.epoch, self.painted.clone());
+        gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                window.paint_live(
+                    bounds,
+                    move |bounds, window, cx| {
+                        painted.set(true);
+                        let phase = (epoch.elapsed().as_secs_f32() / LIVE_CYCLE).fract();
+                        for bar in 1..=3 {
+                            let opacity = if cx.reduce_motion() {
+                                0.7
+                            } else if phase >= bar as f32 * 0.25 {
+                                0.85
+                            } else {
+                                0.4
+                            };
+                            let mut color: gpui::Hsla = rgb(LIVE_COLOR).into();
+                            color.a *= opacity;
+                            let origin = bounds.origin + point(px(6. * (bar - 1) as f32), px(2.));
+                            window.paint_quad(gpui::fill(
+                                gpui::Bounds::new(origin, gpui::size(px(4.), px(8.))),
+                                color,
+                            ));
+                        }
+                    },
+                    cx,
+                );
+            },
+        )
+        .w(px(16.))
+        .h(px(10.))
     }
 }
 
@@ -1066,6 +1097,41 @@ const HIDE_TERMINAL_LABEL: &str = if cfg!(target_os = "macos") {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn the_live_mark_steps_without_rendering_a_view(cx: &mut gpui::TestAppContext) {
+        struct Footer {
+            mark: Entity<LiveMark>,
+            renders: usize,
+        }
+        impl Render for Footer {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                div().size_full().child(
+                    gpui::AnyView::from(self.mark.clone())
+                        .cached(StyleRefinement::default().w(px(16.)).h(px(10.))),
+                )
+            }
+        }
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let (footer, cx) = cx.add_window_view(|_, cx| Footer {
+            mark: cx.new(LiveMark::new),
+            renders: 0,
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let (renders, mark) = footer.read_with(cx, |f, _| (f.renders, f.mark.clone()));
+        let painted = mark.read_with(cx, |m, _| m.painted.clone());
+        for _ in 0..3 {
+            assert!(painted.get());
+            cx.executor()
+                .advance_clock(Duration::from_secs_f32(LIVE_CYCLE / 4.));
+            cx.run_until_parked();
+        }
+        assert_eq!(mark.read_with(cx, |m, _| m.steps), 3);
+        assert!(painted.get(), "each step painted the bars again");
+        assert_eq!(footer.read_with(cx, |f, _| f.renders), renders);
+    }
 
     #[gpui::test]
     fn the_new_layout_can_host_the_terminal_as_a_right_panel_tab(cx: &mut gpui::TestAppContext) {
