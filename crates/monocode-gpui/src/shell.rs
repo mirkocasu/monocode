@@ -6896,51 +6896,7 @@ impl Shell {
             .when(!self.workspace.classic_layout, |d| {
                 d.child(self.project_spaces(cx))
             })
-            .when_some(self.session_preview.as_ref(), |d, preview| {
-                let id = preview.id;
-                d.child(
-                    popover("session-preview", Anchor::Slot(preview.anchor.clone()))
-                        .side(Side::Right)
-                        .gap(8.)
-                        .width(260.)
-                        .max_height(440.)
-                        .track(preview.surface.clone())
-                        .child(
-                            div()
-                                .id("session-preview-content")
-                                .role(Role::Tooltip)
-                                .max_h(px(438.))
-                                .overflow_y_scroll()
-                                .on_hover(cx.listener(move |this, hovered, window, cx| {
-                                    if this
-                                        .session_preview
-                                        .as_ref()
-                                        .is_none_or(|preview| preview.id != id)
-                                    {
-                                        return;
-                                    }
-                                    if *hovered {
-                                        this.preview_close = None;
-                                    } else {
-                                        this.schedule_preview_close(window, cx);
-                                    }
-                                }))
-                                .child(self.sessions.get(&preview.id).map_or_else(
-                                    || {
-                                        session_preview::render(
-                                            self.session_metadata(preview.id, cx).summary,
-                                            preview.data.as_ref(),
-                                            self.unseen_finished.contains(&preview.id),
-                                        )
-                                    },
-                                    |view| {
-                                        view.read(cx)
-                                            .preview(self.unseen_finished.contains(&preview.id))
-                                    },
-                                )),
-                        ),
-                )
-            })
+            .children(self.session_preview_popover(cx))
             .into_any()
     }
 

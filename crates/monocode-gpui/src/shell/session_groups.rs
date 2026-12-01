@@ -85,6 +85,23 @@ pub(super) enum ListDrop {
     Folder(String),
     Session(i64),
 }
+/// Which kind of group a classic member row belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum GroupKind {
+    Reminders,
+    Folder(String),
+    Pinned,
+}
+impl GroupKind {
+    pub(super) fn of(entry: &Entry) -> Option<Self> {
+        match entry {
+            Entry::Reminders { .. } => Some(Self::Reminders),
+            Entry::Folder { id, .. } => Some(Self::Folder(id.clone())),
+            Entry::Pinned { .. } => Some(Self::Pinned),
+            Entry::Session(_) => None,
+        }
+    }
+}
 #[derive(Default)]
 pub(super) struct DropTargets {
     folders: Vec<String>,
@@ -1003,10 +1020,7 @@ impl Shell {
                 row.px_2()
                     .py(px(6.))
                     .rounded_t_md()
-                    .bg(self.classic_group_fill(&Entry::Folder {
-                        id: folder.id.clone(),
-                        sessions: Vec::new(),
-                    }))
+                    .bg(self.classic_group_fill(&GroupKind::Folder(folder.id.clone())))
                     .child(
                         div()
                             .size(px(16.))
@@ -1150,7 +1164,6 @@ impl Shell {
 
     /// A virtualized group renders its header separately from its member cards.
     pub(super) fn sidebar_group_header(&self, entry: &Entry, cx: &mut Context<Self>) -> AnyElement {
-        let searching = !self.query.is_empty();
         let folders = self.project_groups();
         let (key, name, glyph, color, collapsed, sessions): (
             String,
@@ -1200,7 +1213,7 @@ impl Shell {
             ),
             Entry::Pinned { .. } | Entry::Session(_) => return div().into_any(),
         };
-        let expanded = searching || !collapsed;
+        let expanded = !collapsed;
         let folder_id = key.strip_prefix("folder:").map(str::to_string);
         folder_id
             .as_ref()
@@ -1356,9 +1369,6 @@ impl Shell {
                     .strip_prefix("folder:")
                     .map(|id| RenameTarget::Folder(id.into()));
                 window.focus(&this.sidebar_focus, cx);
-                if !this.query.is_empty() {
-                    return;
-                }
                 let key = toggle_key.clone();
                 this.update_groups(cx, |groups| match key.as_str() {
                     "reminders" => groups.reminders_collapsed = !groups.reminders_collapsed,
@@ -1567,10 +1577,10 @@ impl Shell {
             .into_any_element()
     }
 
-    fn classic_group_fill(&self, entry: &Entry) -> gpui::Hsla {
-        let color = match entry {
-            Entry::Reminders { .. } => Some(rgb(REMINDERS_COLOR).into()),
-            Entry::Folder { id, .. } => self.project_groups().folder(id).and_then(|folder| {
+    fn classic_group_fill(&self, kind: &GroupKind) -> gpui::Hsla {
+        let color = match kind {
+            GroupKind::Reminders => Some(rgb(REMINDERS_COLOR).into()),
+            GroupKind::Folder(id) => self.project_groups().folder(id).and_then(|folder| {
                 folder
                     .custom_color
                     .as_deref()
@@ -1579,7 +1589,7 @@ impl Shell {
                     .map(|color| rgb(color).into())
                     .or_else(|| folder.color_index.and_then(folder_color))
             }),
-            _ => None,
+            GroupKind::Pinned => None,
         };
         color
             .map(|mut color| {
@@ -1591,15 +1601,15 @@ impl Shell {
 
     pub(super) fn classic_group_member(
         &self,
-        entry: &Entry,
+        kind: &GroupKind,
         id: i64,
         first: bool,
         last: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let folder = matches!(entry, Entry::Folder { .. });
+        let folder = matches!(kind, GroupKind::Folder(_));
         div()
-            .bg(self.classic_group_fill(entry))
+            .bg(self.classic_group_fill(kind))
             .px_1()
             .when(first, |d| d.pt_1())
             .when(last && !folder, |d| d.pb_1().rounded_b_md())
@@ -1613,13 +1623,9 @@ impl Shell {
         id: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let entry = Entry::Folder {
-            id: id.to_owned(),
-            sessions: Vec::new(),
-        };
         let folder = id.to_owned();
         div()
-            .bg(self.classic_group_fill(&entry))
+            .bg(self.classic_group_fill(&GroupKind::Folder(folder.clone())))
             .pt_1()
             .rounded_b_md()
             .child(
@@ -2029,18 +2035,6 @@ mod tests {
         assert!(row(visual, a).is_none());
         assert!(row(visual, b).is_none());
         assert!(row(visual, child).is_none());
-        window
-            .update(visual, |shell, _, cx| {
-                shell.query = "new".into();
-                shell.notify_sidebar(cx);
-            })
-            .unwrap();
-        visual.refresh().unwrap();
-        assert_eq!(
-            row(visual, a).unwrap().size.height,
-            px(28.),
-            "search opens a collapsed folder with the same compact layout"
-        );
     }
 
     #[gpui::test]

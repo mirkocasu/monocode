@@ -37,7 +37,7 @@ impl ClassicSidebarTab {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Sessions => "Sessions",
             Self::Files => "Explorer",
@@ -53,7 +53,7 @@ impl ClassicSidebarTab {
         }
     }
 
-    fn normalize(order: &[String]) -> Vec<Self> {
+    pub(super) fn normalize(order: &[String]) -> Vec<Self> {
         let mut tabs = Vec::with_capacity(3);
         for id in order
             .iter()
@@ -917,6 +917,11 @@ impl Shell {
         if self.classic_sidebar_tab != ClassicSidebarTab::Sessions {
             return None;
         }
+        self.session_preview_popover(cx)
+    }
+
+    /// The hover preview beside a sidebar row, shared by both layouts.
+    pub(super) fn session_preview_popover(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let preview = self.session_preview.as_ref()?;
         let id = preview.id;
         Some(

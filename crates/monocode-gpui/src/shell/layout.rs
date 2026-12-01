@@ -181,6 +181,13 @@ impl Shell {
         self.layout_changed(cx);
         self.sync_settings(cx);
     }
+    fn sync_footer_layout(&mut self, cx: &mut Context<Self>) {
+        let classic = self.workspace.boxy_layout();
+        self.usage_footer
+            .update(cx, |footer, cx| footer.set_classic(classic, cx));
+        self.resources
+            .update(cx, |monitor, cx| monitor.set_classic(classic, cx));
+    }
     pub(super) fn layout_changed(&mut self, cx: &mut Context<Self>) {
         let classic = self.workspace.boxy_layout();
         if !self.workspace.classic_layout
@@ -197,10 +204,7 @@ impl Shell {
         if let Some(search) = &self.app_search {
             search.view.update(cx, |v, cx| v.set_classic(classic, cx));
         }
-        self.usage_footer
-            .update(cx, |footer, cx| footer.set_classic(classic, cx));
-        self.resources
-            .update(cx, |monitor, cx| monitor.set_classic(classic, cx));
+        self.sync_footer_layout(cx);
         self.invalidate_chrome(cx);
         self.drop_peek();
         if !self.workspace.classic_layout && !self.query.is_empty() {
@@ -222,12 +226,8 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let classic = self.workspace.boxy_layout();
-        self.usage_footer
-            .update(cx, |footer, cx| footer.set_classic(classic, cx));
-        self.resources
-            .update(cx, |monitor, cx| monitor.set_classic(classic, cx));
-        if classic {
+        self.sync_footer_layout(cx);
+        if self.workspace.boxy_layout() {
             return vec![self.classic_body(
                 sidebar_width,
                 right_shown,
@@ -664,7 +664,7 @@ impl Shell {
             )
             .into_any_element()
     }
-    fn sidebar_contents(&self) -> AnyElement {
+    pub(super) fn sidebar_contents(&self) -> AnyElement {
         // Cached paint doesn't include inherited opacity in its key. Repaint
         // during the fade, even if the clip rounds to the same pixel on
         // successive frames.

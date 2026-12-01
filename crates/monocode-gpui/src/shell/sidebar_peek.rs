@@ -6,7 +6,7 @@ use super::Shell;
 use crate::{reveal::bezier, theme::*};
 use gpui::{
     AnyElement, BoxShadow, Context, DispatchPhase, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
-    Pixels, Point, StyleRefinement, Window, canvas, div, prelude::*, px, rgba,
+    Pixels, Point, Window, canvas, div, prelude::*, px, rgba,
 };
 use std::time::{Duration, Instant};
 
@@ -269,18 +269,7 @@ impl Shell {
         // itself eases with the panel; at full strength to the last frame it
         // would vanish all at once as the peek closes.
         let blur = 24. * window.scale_factor() * progress;
-        let sidebar = if self.sidebar_uncached() {
-            self.sidebar_frame.clone().into_any_element()
-        } else {
-            self.sidebar_frame
-                .clone()
-                .cached(
-                    StyleRefinement::default()
-                        .w(px(self.workspace.sidebar_width))
-                        .h_full(),
-                )
-                .into_any_element()
-        };
+        let sidebar = self.sidebar_contents();
         div()
             .id("sidebar-peek")
             .debug_selector(|| "sidebar-peek".into())

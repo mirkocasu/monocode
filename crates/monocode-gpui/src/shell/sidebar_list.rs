@@ -23,7 +23,7 @@ enum Row {
         last: bool,
     },
     ClassicGroupMember {
-        entry: Entry,
+        kind: session_groups::GroupKind,
         id: i64,
         first: bool,
         last: bool,
@@ -321,7 +321,7 @@ impl Shell {
                 folders = true;
             }
             rows.push(Row::Group(entry.clone()));
-            if !collapsed || !self.query.is_empty() {
+            if !collapsed {
                 let members: Vec<_> = members
                     .iter()
                     .copied()
@@ -398,13 +398,13 @@ impl Shell {
             rows.push(Row::Group(entry.clone()));
             let expanded = !collapsed || !self.query.is_empty();
             if expanded {
-                let members: Vec<_> = members.to_vec();
+                let kind = session_groups::GroupKind::of(entry).expect("a group entry");
                 rows.extend(
                     members
                         .iter()
                         .enumerate()
                         .map(|(ix, id)| Row::ClassicGroupMember {
-                            entry: entry.clone(),
+                            kind: kind.clone(),
                             id: *id,
                             first: ix == 0,
                             last: ix + 1 == members.len(),
@@ -519,14 +519,14 @@ impl Shell {
                     .into_any();
             }
             Row::ClassicGroupMember {
-                entry,
+                kind,
                 id,
                 first,
                 last,
             } => {
                 return div()
                     .px(px(6.))
-                    .child(self.classic_group_member(&entry, id, first, last, cx))
+                    .child(self.classic_group_member(&kind, id, first, last, cx))
                     .into_any();
             }
             Row::ClassicFolderNew(id) => {
@@ -907,6 +907,48 @@ mod tests {
     use super::age_label;
     use chrono::TimeZone;
     use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn classic_folder_members_carry_the_folder_id_only(cx: &mut TestAppContext) {
+        let (window, a, b) = super::super::tests::window(cx);
+        window
+            .update(cx, |shell, _, cx| {
+                for id in [a, b] {
+                    shell.sessions[&id].update(cx, |session, _| {
+                        session.summary.cwd = shell.workspace.project.clone();
+                        session.summary.has_messages = true;
+                    });
+                }
+                shell.workspace.classic_layout = true;
+                shell.groups.insert(
+                    shell.workspace.project.clone(),
+                    monocode_core::session_groups::Groups {
+                        folders: vec![monocode_core::session_groups::Folder {
+                            id: "work".into(),
+                            name: "Work".into(),
+                            session_ids: vec![a, b],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                );
+                shell.invalidate_chrome(cx);
+                shell.refresh_sidebar_structure(cx);
+                let members: Vec<_> = shell
+                    .sidebar_list
+                    .rows
+                    .iter()
+                    .filter_map(|row| match row {
+                        super::Row::ClassicGroupMember { kind, id, .. } => Some((kind, *id)),
+                        _ => None,
+                    })
+                    .collect();
+                let folder = session_groups::GroupKind::Folder("work".into());
+                assert_eq!(members.len(), 2);
+                assert!(members.iter().all(|(kind, _)| **kind == folder));
+            })
+            .unwrap();
+    }
 
     #[gpui::test]
     fn focused_navigation_trailing_items_share_the_filter_axis(cx: &mut TestAppContext) {
