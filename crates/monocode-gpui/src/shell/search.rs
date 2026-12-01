@@ -231,7 +231,7 @@ impl Shell {
             .map(|s| {
                 (
                     s.read(cx).summary.id,
-                    Arc::new(s.read(cx).transcript.read(cx).history_rows().to_vec()),
+                    s.read(cx).transcript.read(cx).history_snapshot(),
                 )
             })
             .collect();
@@ -392,7 +392,7 @@ impl Shell {
             if !transcript.history_complete() {
                 continue;
             }
-            let rows = Arc::new(transcript.history_rows().to_vec());
+            let rows = transcript.history_snapshot();
             let summary = view.read(cx).summary.clone();
             search
                 .view
@@ -412,7 +412,7 @@ impl Shell {
             return;
         }
         let summary = session.summary.clone();
-        let rows = Arc::new(transcript.history_rows().to_vec());
+        let rows = transcript.history_snapshot();
         search
             .view
             .update(cx, |v, cx| v.update_session(summary, rows, cx));
@@ -474,6 +474,39 @@ mod tests {
                 assert_eq!(
                     shell.sessions[&b].read(cx).input.read(cx).content,
                     "preserve this draft"
+                );
+            })
+            .unwrap();
+    }
+    #[gpui::test]
+    fn search_shares_loaded_transcripts_instead_of_copying_them(cx: &mut TestAppContext) {
+        let (window, a, b) = crate::shell::tests::window(cx);
+        window
+            .update(cx, |shell, w, cx| {
+                shell.open(a, w, cx);
+                shell.open(b, w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, w, cx| {
+                let transcript = shell.sessions[&a].read(cx).transcript.clone();
+                assert!(!transcript.read(cx).history_rows().is_empty());
+                // The transcript and the copy in hand.
+                assert_eq!(
+                    Arc::strong_count(&transcript.read(cx).history_snapshot()),
+                    2
+                );
+                shell.open_app_search(w, cx);
+                assert_eq!(
+                    Arc::strong_count(&transcript.read(cx).history_snapshot()),
+                    3,
+                    "search holds the transcript's rows, not a copy of them"
+                );
+                shell.sync_search_session(a, cx);
+                assert_eq!(
+                    Arc::strong_count(&transcript.read(cx).history_snapshot()),
+                    3
                 );
             })
             .unwrap();

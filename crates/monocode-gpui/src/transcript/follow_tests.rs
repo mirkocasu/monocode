@@ -390,7 +390,7 @@ fn mono_steered_bubbles_align_and_stay_together_after_the_answer_and_reload(
                 view.streaming(false, cx);
                 assert_group(view);
                 (
-                    view.source.clone(),
+                    view.history_rows().to_vec(),
                     serde_json::to_string(&view.turns).unwrap(),
                 )
             })
@@ -1552,7 +1552,13 @@ fn mono_notifications_show_only_the_final_message_live_and_after_reload(cx: &mut
                     "a later report preserves the earlier final reply"
                 );
                 assert!(visible(view, report));
-                (view.source.clone(), opening, progress, answer, report)
+                (
+                    view.history_rows().to_vec(),
+                    opening,
+                    progress,
+                    answer,
+                    report,
+                )
             });
 
             let reloaded = cx.new(|_| {

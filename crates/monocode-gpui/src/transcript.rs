@@ -695,7 +695,9 @@ pub(crate) struct TranscriptView {
     selection_focus: Option<gpui::FocusHandle>,
     links: links::State,
     work_item_cards: user_links::Cards,
-    source: Vec<Row>,
+    /// Shared with search, which reads it without a copy. A change while a
+    /// snapshot is out copies the rows once.
+    source: Arc<Vec<Row>>,
     source_bytes: usize,
     attachment_images: HashMap<String, gpui::Entity<attachments::Photo>>,
     visuals: HashMap<usize, visuals::CachedVisual>,
@@ -952,6 +954,10 @@ impl TranscriptView {
     /// and response actions are.
     pub(crate) fn history_rows(&self) -> &[Row] {
         &self.source
+    }
+    /// `history_rows`, shared rather than copied.
+    pub(crate) fn history_snapshot(&self) -> Arc<Vec<Row>> {
+        self.source.clone()
     }
     /// Whether `history_rows` holds every turn, not only the newest pages.
     pub(crate) fn history_complete(&self) -> bool {
@@ -2510,7 +2516,7 @@ impl TranscriptView {
             selection_focus: None,
             links: Default::default(),
             work_item_cards: Default::default(),
-            source: Vec::new(),
+            source: Default::default(),
             source_bytes: 0,
             attachment_images: HashMap::new(),
             visuals: HashMap::new(),
@@ -2692,7 +2698,7 @@ impl TranscriptView {
                 let message = at..message_end(&self.source, at);
                 let bytes = |rows: &[Row]| rows.iter().map(|row| row.text.len()).sum::<usize>();
                 let previous_bytes = bytes(&self.source[message.clone()]);
-                set_tool_call(&mut self.source, at, &tool);
+                set_tool_call(Arc::make_mut(&mut self.source).as_mut_slice(), at, &tool);
                 self.source_bytes = self
                     .source_bytes
                     .saturating_sub(previous_bytes)
@@ -2968,15 +2974,16 @@ impl TranscriptView {
         );
         let known = self.source.len();
         let patches_visual = rows.iter().any(|row| row.role == RowRole::Visual);
+        let source = Arc::make_mut(&mut self.source);
         for (ix, row) in rows.into_iter().enumerate() {
             let ix = start + ix;
             let bytes = row.text.capacity();
-            if ix < self.source.len() {
-                let old = &self.source[ix];
+            if ix < source.len() {
+                let old = &source[ix];
                 self.source_bytes = self.source_bytes.saturating_sub(old.text.capacity());
-                self.source[ix] = row;
+                source[ix] = row;
             } else {
-                self.source.push(row);
+                source.push(row);
             }
             self.source_bytes = self.source_bytes.saturating_add(bytes);
         }
@@ -7556,7 +7563,7 @@ mod scroll_tests {
                 assert!((bounds.top() - view.viewport.top()).abs() < px(1.));
                 view.list.scroll_by(px(-100.));
                 let offset = view.list.logical_scroll_top();
-                view.patch(0, view.source.clone(), cx);
+                view.patch(0, view.history_rows().to_vec(), cx);
                 assert!(
                     !view.list.is_following_tail(),
                     "a replay must respect the reader's scroll"
