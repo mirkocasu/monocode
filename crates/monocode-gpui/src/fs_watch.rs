@@ -3,7 +3,10 @@
 //!
 //! Every relevant event collapses into one pending signal; build output,
 //! dependency folders and Git's object store never wake a reader.
-use notify::{EventKind, RecursiveMode, Watcher, event::CreateKind};
+use notify::{
+    EventKind, RecursiveMode, Watcher,
+    event::{CreateKind, ModifyKind},
+};
 use std::{
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
@@ -49,8 +52,14 @@ fn watch_with(
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let relevant = match event {
             Ok(event) => {
-                if per_directory && matches!(event.kind, EventKind::Create(CreateKind::Folder)) {
-                    for path in event.paths.iter().filter(|p| relevant(p) && p.is_dir()) {
+                // A directory made here or moved in from elsewhere; inotify's
+                // own recursive mode follows both.
+                let arrived = matches!(
+                    event.kind,
+                    EventKind::Create(CreateKind::Folder) | EventKind::Modify(ModifyKind::Name(_))
+                );
+                if per_directory && arrived {
+                    for path in event.paths.iter().filter(|p| relevant(p) && is_real_dir(p)) {
                         let _ = created_tx.send(path.clone());
                     }
                 }
@@ -109,6 +118,10 @@ fn watch_with(
         }
     }
     Some((Watch { _watcher: watcher }, rx))
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
 /// `root` and every directory below it that readers care about, without
@@ -280,6 +293,15 @@ mod tests {
         while changes.try_recv().is_ok() {}
         std::fs::write(root.join("later/new.rs"), "fn f() {}").unwrap();
         assert!(wait(&changes), "a file in the new directory signals");
+
+        let outside = root.with_extension("outside");
+        std::fs::create_dir_all(outside.join("sub")).unwrap();
+        std::fs::rename(&outside, root.join("moved")).unwrap();
+        assert!(wait(&changes), "a directory moved in signals");
+        std::thread::sleep(Duration::from_millis(500));
+        while changes.try_recv().is_ok() {}
+        std::fs::write(root.join("moved/sub/new.rs"), "fn g() {}").unwrap();
+        assert!(wait(&changes), "a file in a directory moved in signals");
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
