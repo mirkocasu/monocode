@@ -395,6 +395,7 @@ impl ForegroundExecutor {
         let foreground_runnables = self.foreground_runnables.clone();
         self.inner
             .spawn_with_dispatch(future.boxed_local(), move |runnable| {
+                crate::frame_stats::wakeup();
                 #[cfg(feature = "profiler")]
                 if let Some(foreground_runnables) = &foreground_runnables {
                     foreground_runnables.queued();

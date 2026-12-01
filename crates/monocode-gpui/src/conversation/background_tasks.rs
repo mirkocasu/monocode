@@ -3,7 +3,9 @@
 //! the message queue until they finish or the agent picks the thread back up.
 use super::*;
 use crate::ui::icon;
+use crate::ui::live::ElapsedClock;
 use monocode_core::provider::BackgroundTask;
+use std::collections::HashMap;
 
 const ROW_HEIGHT: f32 = 38.;
 /// More rows than this scroll inside the card.
@@ -15,6 +17,8 @@ pub(super) struct BackgroundTasks {
     pub tasks: Vec<BackgroundTask>,
     pub collapsed: bool,
     pub motion: composer_shelf::Motion,
+    /// Each task's clock, by task id.
+    clocks: HashMap<String, Entity<ElapsedClock>>,
 }
 
 impl Conversation {
@@ -27,12 +31,21 @@ impl Conversation {
                     .insert(&task.id, self.background.tasks.is_empty(), animate);
             }
         }
+        let clocks = &mut self.background.clocks;
+        clocks.retain(|id, _| tasks.iter().any(|task| &task.id == id));
+        for task in &tasks {
+            let started_at = task.started_at;
+            clocks
+                .entry(task.id.clone())
+                .or_insert_with(|| cx.new(|cx| ElapsedClock::new(started_at, cx)));
+        }
         self.background.tasks = tasks;
         cx.notify();
     }
 
     pub(super) fn clear_background(&mut self) {
         self.background.tasks.clear();
+        self.background.clocks.clear();
     }
 
     pub(super) fn background_shelf(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -87,10 +100,7 @@ impl Conversation {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(crate::session_mark::spinner(
-                        "background-tasks-spinner",
-                        crate::pulse::Rate::Half,
-                    )),
+                    .child(crate::ui::live::spinner(crate::pulse::Rate::Half)),
             )
             .child(
                 div()
@@ -117,7 +127,7 @@ impl Conversation {
                         format!("{agent} continues when they finish")
                     }),
             )
-            .when_some(single, |d, task| d.child(live_clock(task)))
+            .when_some(single, |d, task| d.child(self.live_clock(task)))
             .when(collapsible, |d| {
                 d.child(
                     div()
@@ -144,7 +154,7 @@ impl Conversation {
             .max_h(px(ROW_HEIGHT * VISIBLE_ROWS))
             .overflow_y_scroll()
             .children(tasks.iter().map(|task| {
-                let row = background_row(task);
+                let row = background_row(task, self.live_clock(task));
                 self.background.motion.row(&task.id, row, row_width, window)
             }));
         let card = composer_shelf::card("background-tasks-card", self.classic_layout)
@@ -159,7 +169,7 @@ impl Conversation {
     }
 }
 
-fn background_row(task: &BackgroundTask) -> gpui::Stateful<gpui::Div> {
+fn background_row(task: &BackgroundTask, clock: AnyElement) -> gpui::Stateful<gpui::Div> {
     div()
         .id(SharedString::from(format!("background-{}", task.id)))
         .debug_selector({
@@ -209,49 +219,49 @@ fn background_row(task: &BackgroundTask) -> gpui::Stateful<gpui::Div> {
                     )
                 }),
         )
-        .child(live_clock(task))
+        .child(clock)
 }
 
-/// Elapsed time beside a breathing green dot.
-fn live_clock(task: &BackgroundTask) -> impl IntoElement {
-    let started_at = task.started_at;
-    crate::pulse::looping(
-        SharedString::from(format!("background-clock-{}", task.id)),
-        std::time::Duration::from_millis(2_000),
-        crate::pulse::Rate::Low,
-        move |phase| {
-            let ms = monocode_core::time::now_ms().saturating_sub(started_at);
-            // A slow breath: the dot swells and its halo fades out.
-            let breath = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
-            let live: gpui::Hsla = gpui::rgb(LIVE).into();
-            div()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(content(0.45))
-                        .child(elapsed(ms)),
+impl Conversation {
+    /// Elapsed time beside a breathing green dot. The dot breathes by live
+    /// paint and the time is its own view, so neither renders the
+    /// conversation.
+    fn live_clock(&self, task: &BackgroundTask) -> AnyElement {
+        let live: gpui::Hsla = gpui::rgb(LIVE).into();
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(content(0.45))
+                    .children(self.background.clocks.get(&task.id).cloned()),
+            )
+            .child(
+                crate::ui::live::looping(
+                    std::time::Duration::from_millis(2_000),
+                    crate::pulse::Rate::Low,
+                    move |bounds, phase, window, _| {
+                        // A slow breath: the dot swells and its halo fades out.
+                        let breath = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
+                        window.paint_quad(
+                            gpui::fill(bounds, live.opacity(0.25 * (1. - breath)))
+                                .corner_radii(bounds.size.width / 2.),
+                        );
+                        let dot =
+                            gpui::Bounds::centered_at(bounds.center(), gpui::size(px(6.), px(6.)));
+                        window.paint_quad(
+                            gpui::fill(dot, live.opacity(0.65 + 0.35 * breath))
+                                .corner_radii(px(3.)),
+                        );
+                    },
                 )
-                .child(
-                    div()
-                        .size(px(12.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_full()
-                        .bg(live.opacity(0.25 * (1. - breath)))
-                        .child(
-                            div()
-                                .size(px(6.))
-                                .rounded_full()
-                                .bg(live.opacity(0.65 + 0.35 * breath)),
-                        ),
-                )
-        },
-    )
+                .size(px(12.)),
+            )
+            .into_any_element()
+    }
 }
 
 fn first_line(command: &str) -> &str {
@@ -260,19 +270,6 @@ fn first_line(command: &str) -> &str {
         .find(|line| !line.trim().is_empty())
         .unwrap_or(command)
         .trim()
-}
-
-/// A ticking clock, so seconds stay padded once minutes appear.
-fn elapsed(ms: u64) -> String {
-    let seconds = ms / 1000;
-    if seconds < 60 {
-        return format!("{seconds}s");
-    }
-    let (minutes, rest) = (seconds / 60, seconds % 60);
-    if minutes < 60 {
-        return format!("{minutes}m {rest:02}s");
-    }
-    format!("{}h {:02}m", minutes / 60, minutes % 60)
 }
 
 #[cfg(test)]
@@ -369,10 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn elapsed_reads_as_a_running_clock() {
-        assert_eq!(elapsed(4_200), "4s");
-        assert_eq!(elapsed(72_000), "1m 12s");
-        assert_eq!(elapsed(3_660_000), "1h 01m");
+    fn a_command_shows_its_first_line() {
         assert_eq!(first_line("\n  npm run dev\nsecond"), "npm run dev");
     }
 }

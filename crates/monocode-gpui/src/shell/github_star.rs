@@ -128,17 +128,11 @@ impl Shell {
                     .items_center()
                     .justify_center()
                     .child(if busy {
-                        crate::pulse::looping(
-                            "github-star-spin",
-                            std::time::Duration::from_secs(1),
+                        crate::ui::live::turning(
+                            "loader",
+                            13.,
                             crate::pulse::Rate::Smooth,
-                            |turn| {
-                                icon("loader", 13.)
-                                    .text_color(orange(1.))
-                                    .with_transformation(gpui::Transformation::rotate(
-                                        gpui::percentage(turn),
-                                    ))
-                            },
+                            orange(1.),
                         )
                         .into_any_element()
                     } else {

@@ -867,9 +867,7 @@ impl SearchView {
                             })
                             .child(self.input.clone()),
                     )
-                    .when(loading, |d| {
-                        d.child(crate::ui::spinner("app-search-loading", "loader", 14.))
-                    }),
+                    .when(loading, |d| d.child(crate::ui::live::loader("loader", 14.))),
             )
             .child(
                 div()
@@ -1036,9 +1034,7 @@ impl SearchView {
                             .min_w_0()
                             .child(self.input.clone()),
                     )
-                    .when(loading, |d| {
-                        d.child(crate::ui::spinner("app-search-loading", "loader", 14.))
-                    })
+                    .when(loading, |d| d.child(crate::ui::live::loader("loader", 14.)))
                     .child(keycap("esc")),
             )
             .child(

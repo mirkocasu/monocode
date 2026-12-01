@@ -246,15 +246,11 @@ impl Render for HarnessUpdates {
                             .items_center()
                             .gap(px(6.))
                             .when(updating, |el| {
-                                el.child(crate::pulse::looping(
-                                    "harness-update-spinner",
-                                    std::time::Duration::from_secs(1),
+                                el.child(crate::ui::live::turning(
+                                    "loader",
+                                    12.,
                                     crate::pulse::Rate::Half,
-                                    move |delta| {
-                                        icon("loader", 12.).with_transformation(
-                                            gpui::Transformation::rotate(gpui::percentage(delta)),
-                                        )
-                                    },
+                                    crate::theme::content(0.5),
                                 ))
                             })
                             .child(if updating {

@@ -11,7 +11,7 @@ use crate::{
     motion::{reorder::Reorder, slide::PaneReveal},
     popover::{Anchor, Menu, MenuAction, MenuEvent, menu_popover},
     theme::*,
-    ui::{DANGER, selection, spinner, stroke},
+    ui::{DANGER, selection, stroke},
 };
 use gpui::{
     AnyElement, App, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Focusable,
@@ -1898,7 +1898,7 @@ impl Render for ReviewPane {
                         .into_any_element()
                 } else if source.files.is_none() {
                     centered()
-                        .child(spinner("review-loading", "loader", 16.))
+                        .child(crate::ui::live::loader("loader", 16.))
                         .into_any_element()
                 } else {
                     if self.focus.is_focused(window) {

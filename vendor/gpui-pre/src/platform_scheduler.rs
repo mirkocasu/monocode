@@ -107,6 +107,7 @@ impl Scheduler for PlatformScheduler {
     }
 
     fn schedule_local(&self, _session_id: SessionId, runnable: Runnable<RunnableMeta>) {
+        crate::frame_stats::wakeup();
         #[cfg(feature = "profiler")]
         self.foreground_runnables.queued();
         self.dispatcher

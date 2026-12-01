@@ -3,9 +3,7 @@
 use super::format::format_integer;
 use crate::theme::*;
 use crate::ui::icon;
-use gpui::{
-    AnyElement, FontFeatures, FontWeight, Hsla, Role, SharedString, Stateful, div, prelude::*, px,
-};
+use gpui::{FontFeatures, FontWeight, Hsla, Role, SharedString, Stateful, div, prelude::*, px};
 use std::sync::Arc;
 
 // Separators inside the inset card use its 4% hairline; dark selection is 10%.
@@ -39,20 +37,6 @@ pub(crate) fn pane_header(id: &'static str, label: &'static str) -> Stateful<gpu
         .text_size(px(12.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(content(0.85))
-}
-
-/// The `animate-spin` Loader.
-pub(crate) fn spinner(id: impl Into<gpui::ElementId>, path: &'static str, side: f32) -> AnyElement {
-    use gpui::{Transformation, percentage};
-    crate::pulse::looping(
-        id,
-        std::time::Duration::from_secs(1),
-        crate::pulse::Rate::Smooth,
-        move |delta| {
-            icon(path, side).with_transformation(Transformation::rotate(percentage(delta)))
-        },
-    )
-    .into_any_element()
 }
 
 /// GitChangesPanel's `IconAction`: a 20px square, ink at 55%.

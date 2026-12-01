@@ -145,34 +145,43 @@ fn edge_mask(scroll: &LiveScroll, begin: bool, enabled: bool) -> AnyElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, cx| {
-            // Read during paint, after the scroller has clamped its offset and
-            // measured this frame's content. A live append can change both.
-            let offset = handle.offset().y;
-            let maximum = handle.max_offset().y;
-            let mut edges = edges.borrow_mut();
-            // Both markers must use the very same ramp for this frame.
-            if begin {
-                let target = if enabled {
-                    (
-                        if -offset > px(1.) { 24. } else { 0. },
-                        if maximum + offset > px(1.) { 32. } else { 0. },
-                    )
-                } else {
-                    (0., 0.)
-                };
-                let now = Instant::now();
-                edges.frame = edges.update(target, now, cx.reduce_motion());
-                if edges
-                    .changed
-                    .is_some_and(|at| now.duration_since(at).as_secs_f32() < 0.16)
-                {
-                    window.on_next_frame(|window, _| window.refresh());
-                }
-            }
-            let (top, bottom) = edges.frame;
-            if top > 0. || bottom > 0. {
-                paint_mask(bounds, begin, top, bottom, window);
-            }
+            let (handle, edges) = (handle.clone(), edges.clone());
+            // Live paint, so the ease redraws only the two masks.
+            window.paint_live(
+                bounds,
+                move |bounds, window, cx| {
+                    // Read during paint, after the scroller has clamped its offset and
+                    // measured this frame's content. A live append can change both.
+                    let offset = handle.offset().y;
+                    let maximum = handle.max_offset().y;
+                    let mut edges = edges.borrow_mut();
+                    // Both markers must use the very same ramp for this frame.
+                    if begin {
+                        let target = if enabled {
+                            (
+                                if -offset > px(1.) { 24. } else { 0. },
+                                if maximum + offset > px(1.) { 32. } else { 0. },
+                            )
+                        } else {
+                            (0., 0.)
+                        };
+                        let now = Instant::now();
+                        edges.frame = edges.update(target, now, cx.reduce_motion());
+                        if edges
+                            .changed
+                            .is_some_and(|at| now.duration_since(at).as_secs_f32() < 0.16)
+                        {
+                            let view = window.current_view();
+                            window.on_next_frame(move |_, cx| cx.notify_live(view));
+                        }
+                    }
+                    let (top, bottom) = edges.frame;
+                    if top > 0. || bottom > 0. {
+                        paint_mask(bounds, begin, top, bottom, window);
+                    }
+                },
+                cx,
+            );
         },
     )
     .absolute()
@@ -408,6 +417,65 @@ mod tests {
                     view.list.max_offset_for_scrollbar().y > px(300.),
                     "finished groups reopen at natural height"
                 );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_fade_eases_without_rendering_the_transcript(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| TranscriptView::new())
+            })
+            .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(visual, |view, _, cx| {
+                view.streaming(true, cx);
+                let mut rows = vec![row("user", "Inspect the project")];
+                rows.extend((0..24).map(tool));
+                view.patch(0, rows, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let position = window
+            .update(visual, |view, _, cx| {
+                cx.set_reduce_motion(false);
+                view.phase_scrolls[&1].handle.bounds().center()
+            })
+            .unwrap();
+        visual.simulate_event(wheel_event(position, 80.));
+        visual.run_until_parked();
+        // The wheel's own follow-up frame, which the scroll needs.
+        visual.update(|window, cx| window.simulate_next_frame(cx));
+        visual.run_until_parked();
+        let (passes, start) = window
+            .update(visual, |view, _, _| {
+                let edges = view.phase_scrolls[&1].edges.borrow();
+                assert!(edges.changed.is_some(), "the bottom fade starts easing in");
+                (view.render_passes, edges.frame)
+            })
+            .unwrap();
+        let mut frames = 0;
+        loop {
+            std::thread::sleep(Duration::from_millis(20));
+            let ran = visual.update(|window, cx| window.simulate_next_frame(cx));
+            visual.run_until_parked();
+            if ran == 0 {
+                break;
+            }
+            frames += 1;
+            assert!(frames < 100, "the ease settles");
+        }
+        window
+            .update(visual, |view, _, _| {
+                let frame = view.phase_scrolls[&1].edges.borrow().frame;
+                assert_ne!(frame, start);
+                assert_eq!(frame, (24., 32.));
+                assert!(frames > 0);
+                assert_eq!(view.render_passes, passes, "only the masks repaint");
             })
             .unwrap();
     }

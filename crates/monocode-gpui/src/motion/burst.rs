@@ -56,7 +56,34 @@ impl Burst {
         self.kind == Kind::Visualize
     }
 
-    pub(crate) fn paint(
+    /// Paints the burst by live paint, again on every frame until it ends,
+    /// so the view it sits in doesn't render for it. Reduced motion holds the
+    /// first frame.
+    pub(crate) fn paint_live(
+        self,
+        bounds: Bounds<Pixels>,
+        corners: Corners<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.paint_live(
+            bounds,
+            move |bounds, window, cx| {
+                let now = Instant::now();
+                if !self.active(now) {
+                    return;
+                }
+                self.paint(bounds, corners, now, window, cx);
+                if !cx.reduce_motion() {
+                    let view = window.current_view();
+                    window.on_next_frame(move |_, cx| cx.notify_live(view));
+                }
+            },
+            cx,
+        );
+    }
+
+    fn paint(
         &self,
         bounds: Bounds<Pixels>,
         corners: Corners<Pixels>,

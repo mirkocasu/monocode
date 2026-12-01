@@ -137,10 +137,7 @@ impl TranscriptView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(crate::session_mark::spinner(
-                            gpui::SharedString::from(format!("compaction-loader:{identity}")),
-                            crate::pulse::Rate::Half,
-                        ))
+                        .child(crate::ui::live::spinner(crate::pulse::Rate::Half))
                         .into_any_element()
                 } else {
                     let glyph = match tool.state {
@@ -157,7 +154,7 @@ impl TranscriptView {
                         .into_any_element()
                 })
                 .child(div().min_w_0().truncate().child(if running {
-                    crate::activity::shimmer(label, self.started_at.elapsed().as_secs_f32())
+                    crate::ui::live::shimmer(label, self.started_at)
                 } else {
                     div().child(label).into_any_element()
                 }))

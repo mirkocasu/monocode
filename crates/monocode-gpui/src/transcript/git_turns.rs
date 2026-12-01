@@ -581,17 +581,13 @@ impl TranscriptView {
                     .child(if still {
                         icon(action.icon(), 14.).into_any_element()
                     } else {
-                        crate::session_mark::spinner(
-                            ("git-live-loader", message_start),
-                            crate::pulse::Rate::Half,
-                        )
-                        .into_any_element()
+                        crate::ui::live::spinner(crate::pulse::Rate::Half).into_any_element()
                     }),
             )
             .child(div().min_w_0().truncate().child(if still {
                 div().child(label).into_any_element()
             } else {
-                crate::activity::shimmer(label, self.started_at.elapsed().as_secs_f32())
+                crate::ui::live::shimmer(label, self.started_at)
             }))
             .into_any_element()
     }

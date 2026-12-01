@@ -97,15 +97,11 @@ impl Accounts {
                     .gap(px(6.))
                     .text_size(px(11.))
                     .when(self.working, |d| {
-                        d.child(crate::pulse::looping(
-                            "footer-account-spinner",
-                            std::time::Duration::from_secs(1),
+                        d.child(crate::ui::live::turning(
+                            "refresh-cw",
+                            14.,
                             crate::pulse::Rate::Half,
-                            move |delta| {
-                                icon("refresh-cw", 14.).with_transformation(
-                                    gpui::Transformation::rotate(gpui::percentage(delta)),
-                                )
-                            },
+                            crate::theme::content(0.5),
                         ))
                     })
                     .child(if self.working {
@@ -196,15 +192,11 @@ impl Accounts {
                         .gap(px(6.))
                         .text_size(px(11.))
                         .when(self.working, |d| {
-                            d.child(crate::pulse::looping(
-                                "account-editor-spinner",
-                                std::time::Duration::from_secs(1),
+                            d.child(crate::ui::live::turning(
+                                "refresh-cw",
+                                12.,
                                 crate::pulse::Rate::Half,
-                                move |delta| {
-                                    icon("refresh-cw", 12.).with_transformation(
-                                        gpui::Transformation::rotate(gpui::percentage(delta)),
-                                    )
-                                },
+                                crate::theme::content(0.5),
                             ))
                         })
                         .child(if adding {

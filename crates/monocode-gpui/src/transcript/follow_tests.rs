@@ -2943,6 +2943,37 @@ fn a_quick_stop_and_restart_leaves_one_working_clock(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_working_clock_ticks_without_rendering_the_transcript(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let window = chat_mode(cx, false);
+    let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.update(|window, _| window.activate_window());
+    window
+        .update(visual, |view, _, cx| {
+            view.patch(0, vec![row("user", "Question")], cx);
+            view.streaming(true, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let passes = window
+        .update(visual, |view, _, _| view.render_passes)
+        .unwrap();
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(3100));
+    visual.run_until_parked();
+    window
+        .update(visual, |view, _, _| {
+            assert_eq!(view.working_ticks, 3);
+            assert_eq!(
+                view.render_passes, passes,
+                "only the clock's title repaints"
+            );
+        })
+        .unwrap();
+}
+
+#[gpui::test]
 fn stopping_a_run_rebuilds_its_turn_once(cx: &mut TestAppContext) {
     let view = cx.new(|_| TranscriptView::new());
     view.update(cx, |view, cx| {

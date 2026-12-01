@@ -129,6 +129,8 @@ struct WindowInvalidatorInner {
     /// Views invalidated by a change that may affect layout, as opposed to
     /// [`WindowInvalidator::invalidate_view_paint`]'s animation steps.
     pub layout_views: FxHashSet<EntityId>,
+    /// Views whose live paint runs again, see [`Window::paint_live`].
+    pub live_views: FxHashSet<EntityId>,
     pub update_count: usize,
     #[cfg(feature = "profiler")]
     pub frame_dirty: FrameDirtyAccumulator,
@@ -171,6 +173,7 @@ impl WindowInvalidator {
                 draw_phase: DrawPhase::None,
                 dirty_views: FxHashSet::default(),
                 layout_views: FxHashSet::default(),
+                live_views: FxHashSet::default(),
                 update_count: 0,
                 #[cfg(feature = "profiler")]
                 frame_dirty: FrameDirtyAccumulator::default(),
@@ -188,6 +191,33 @@ impl WindowInvalidator {
     /// with only these, see [`Window::view_layout_dirty`].
     pub fn invalidate_view_paint(&self, entity: EntityId, cx: &mut App) -> bool {
         self.invalidate(entity, false, cx)
+    }
+
+    /// Runs the live paint of `entity` again on the next frame, without
+    /// rendering it or any view around it, see [`Window::paint_live`].
+    pub fn invalidate_view_live(&self, entity: EntityId) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        if inner.draw_phase != DrawPhase::None {
+            return false;
+        }
+        inner.update_count += 1;
+        inner.live_views.insert(entity);
+        #[cfg(feature = "profiler")]
+        let dirty_at = Self::record_frame_dirty(&mut inner);
+        let became_dirty = !inner.dirty;
+        inner.dirty = true;
+        let waker = became_dirty.then(|| inner.platform_waker.clone()).flatten();
+        #[cfg(feature = "profiler")]
+        let window_id = inner.window_id;
+        drop(inner);
+        #[cfg(feature = "profiler")]
+        if became_dirty {
+            profiler::journal::record_frame_pending(window_id, dirty_at);
+        }
+        if let Some(waker) = waker {
+            waker();
+        }
+        true
     }
 
     fn invalidate(&self, entity: EntityId, layout: bool, cx: &mut App) -> bool {
@@ -300,6 +330,10 @@ impl WindowInvalidator {
 
     pub fn replace_layout_views(&self, views: FxHashSet<EntityId>) {
         self.inner.borrow_mut().layout_views = views;
+    }
+
+    pub fn take_live_views(&self) -> FxHashSet<EntityId> {
+        mem::take(&mut self.inner.borrow_mut().live_views)
     }
 
     pub fn not_drawing(&self) -> bool {
@@ -1060,6 +1094,24 @@ pub(crate) struct DeferredDraw {
     paint_range: Range<PaintIndex>,
 }
 
+/// Paint kept from an earlier frame so it can run again without rendering
+/// its view, see [`Window::paint_live`].
+pub(crate) struct LiveSegment {
+    view: EntityId,
+    bounds: Bounds<Pixels>,
+    content_mask: ContentMask<Pixels>,
+    opacity: f32,
+    paint: Rc<dyn Fn(Bounds<Pixels>, &mut Window, &mut App)>,
+    paint_range: Range<PaintIndex>,
+}
+
+/// Where the root view's output sits in the rendered frame.
+struct RootFrame {
+    size: Size<Pixels>,
+    prepaint: Range<PrepaintStateIndex>,
+    paint: Range<PaintIndex>,
+}
+
 pub(crate) struct Frame {
     pub(crate) focus: Option<FocusId>,
     pub(crate) window_active: bool,
@@ -1074,6 +1126,7 @@ pub(crate) struct Frame {
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
     pub(crate) cursor_styles: Vec<CursorStyleRequest>,
+    pub(crate) live_segments: Vec<LiveSegment>,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -1106,6 +1159,7 @@ pub(crate) struct PaintIndex {
     accessed_element_states_index: usize,
     tab_handle_index: usize,
     line_layout_index: LineLayoutIndex,
+    live_segments_index: usize,
 }
 
 impl Frame {
@@ -1130,6 +1184,7 @@ impl Frame {
             input_handlers: Vec::new(),
             tooltip_requests: Vec::new(),
             cursor_styles: Vec::new(),
+            live_segments: Vec::new(),
 
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds: FxHashMap::default(),
@@ -1157,6 +1212,7 @@ impl Frame {
         self.hitboxes.clear();
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
+        self.live_segments.clear();
         self.tab_stops.clear();
         self.focus = None;
 
@@ -1282,6 +1338,10 @@ pub struct Window {
     pub(crate) dirty_views: FxHashSet<EntityId>,
     /// The dirty views, and their ancestors, whose change may affect layout.
     pub(crate) layout_dirty_views: FxHashSet<EntityId>,
+    /// Views whose live paint runs again this frame, see [`Window::paint_live`].
+    pub(crate) live_views: FxHashSet<EntityId>,
+    painting_live: bool,
+    root_frame: Option<RootFrame>,
     focus_listeners: SubscriberSet<(), AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SubscriberSet<(), AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
@@ -2189,6 +2249,9 @@ impl Window {
             tooltip_bounds: None,
             dirty_views: FxHashSet::default(),
             layout_dirty_views: FxHashSet::default(),
+            live_views: FxHashSet::default(),
+            painting_live: false,
+            root_frame: None,
             focus_listeners: SubscriberSet::new(),
             focus_lost_listeners: SubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
@@ -3519,7 +3582,11 @@ impl Window {
             std::time::Instant::now()
         });
         self.invalidate_entities();
-        let frame_stats_kind = (!self.layout_dirty_views.is_empty(), self.refreshing);
+        let frame_stats_kind = (
+            !self.layout_dirty_views.is_empty(),
+            self.refreshing,
+            self.dirty_views.is_empty() && !self.live_views.is_empty(),
+        );
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
         self.invalidator.set_dirty(false);
@@ -3557,6 +3624,7 @@ impl Window {
         }
         self.dirty_views.clear();
         self.layout_dirty_views.clear();
+        self.live_views.clear();
         self.next_frame.window_active = self.active.get();
 
         // Register requested input handler with the platform window.
@@ -3659,8 +3727,8 @@ impl Window {
         }
 
         if let Some(start) = frame_stats_start {
-            let (layout, refresh) = frame_stats_kind;
-            crate::frame_stats::end_frame(start.elapsed(), layout, refresh);
+            let (layout, refresh, live) = frame_stats_kind;
+            crate::frame_stats::end_frame(start.elapsed(), layout, refresh, live);
         }
 
         // Exit the scope to obtain the arena-clear token this draw owes; the
@@ -3693,6 +3761,7 @@ impl Window {
             self.mark_view_layout_dirty(entity);
         }
         self.invalidator.replace_layout_views(views);
+        self.live_views = self.invalidator.take_live_views();
     }
 
     #[profiling::function]
@@ -3794,15 +3863,46 @@ impl Window {
         let scale_factor = self.scale_factor();
         #[cfg(feature = "profiler")]
         let request_layout_start = Instant::now();
-        let mut root_element = self.root.as_ref().unwrap().clone().into_any_element();
-        let root_layout_id = root_element.request_layout(self, cx);
+        // A frame that only runs live paint again keeps everything the root
+        // drew, see `Window::paint_live`.
+        let replay = self
+            .root_frame
+            .take()
+            .filter(|root| {
+                root.size == root_size
+                    && self.dirty_views.is_empty()
+                    && !self.refreshing
+                    && !self.live_views.is_empty()
+                    && self.prompt.is_none()
+                    && cx.active_drag.is_none()
+                    && !self.a11y.is_active()
+            });
+        let root_prepaint_start = self.prepaint_index();
+        let mut root_element = None;
+        if let Some(previous) = replay.as_ref() {
+            let accessed = cx
+                .tracked_entities
+                .get(&self.handle.id)
+                .cloned()
+                .unwrap_or_default();
+            cx.entities.extend_accessed(&accessed);
+            self.reuse_prepaint(previous.prepaint.clone());
+            self.next_frame
+                .window_control_hitboxes
+                .clone_from(&self.rendered_frame.window_control_hitboxes);
+        } else {
+            let mut element = self.root.as_ref().unwrap().clone().into_any_element();
+            let root_layout_id = element.request_layout(self, cx);
+            self.layout_engine
+                .as_mut()
+                .unwrap()
+                .stretch_auto_size_to_fill(root_layout_id, root_size, scale_factor);
+            element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
+            root_element = Some(element);
+        }
+        let root_prepaint = root_prepaint_start..self.prepaint_index();
         #[cfg(feature = "profiler")]
         let prepaint_start = Instant::now();
-        self.layout_engine
-            .as_mut()
-            .unwrap()
-            .stretch_auto_size_to_fill(root_layout_id, root_size, scale_factor);
-        root_element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         let inspector_element = self.prepaint_inspector(_inspector_width, cx);
@@ -3838,7 +3938,17 @@ impl Window {
         #[cfg(feature = "profiler")]
         let paint_start = Instant::now();
         self.invalidator.set_phase(DrawPhase::Paint);
-        root_element.paint(self, cx);
+        let root_paint_start = self.paint_index();
+        if let Some(mut element) = root_element {
+            element.paint(self, cx);
+        } else if let Some(previous) = replay {
+            self.reuse_paint(previous.paint, cx);
+        }
+        self.root_frame = Some(RootFrame {
+            size: root_size,
+            prepaint: root_prepaint,
+            paint: root_paint_start..self.paint_index(),
+        });
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         self.paint_inspector(inspector_element, cx);
@@ -4061,7 +4171,7 @@ impl Window {
                     })
                 })
             } else {
-                self.reuse_paint(deferred_draw.paint_range.clone());
+                self.reuse_paint(deferred_draw.paint_range.clone(), cx);
             }
             let paint_end = self.paint_index();
             deferred_draw.paint_range = paint_start..paint_end;
@@ -4150,10 +4260,114 @@ impl Window {
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             line_layout_index: self.text_system.layout_index(),
+            live_segments_index: self.next_frame.live_segments.len(),
         }
     }
 
-    pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+    /// Reuses the paint of an earlier frame, running again the live paint of
+    /// the views notified with [`App::notify_live`] in place of their old
+    /// output.
+    pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>, cx: &mut App) {
+        let mut cursor = range.start.clone();
+        for ix in range.start.live_segments_index..range.end.live_segments_index {
+            let segment = &self.rendered_frame.live_segments[ix];
+            let view = segment.view;
+            let bounds = segment.bounds;
+            let content_mask = segment.content_mask.clone();
+            let opacity = segment.opacity;
+            let paint = segment.paint.clone();
+            let old = segment.paint_range.clone();
+            self.reuse_paint_operations(cursor..old.start.clone());
+            if self.live_views.contains(&view) {
+                self.content_mask_stack.push(content_mask);
+                let outer_opacity = mem::replace(&mut self.element_opacity, opacity);
+                self.with_rendered_view(view, |window| {
+                    window.paint_live_shared(bounds, paint, cx)
+                });
+                self.element_opacity = outer_opacity;
+                self.content_mask_stack.pop();
+            } else {
+                let start = self.paint_index();
+                self.reuse_paint_operations(old.start.clone()..old.end.clone());
+                self.push_live_segment(view, bounds, content_mask, opacity, paint, start);
+            }
+            cursor = old.end;
+        }
+        self.reuse_paint_operations(cursor..range.end);
+    }
+
+    /// Paints with `paint` now, and keeps it so that [`App::notify_live`] on
+    /// the current view runs it again on a later frame in place of this
+    /// output, without rendering the view or any view around it. Every other
+    /// element keeps what it painted.
+    ///
+    /// `paint` may only paint primitives within `bounds`: no hitboxes, mouse
+    /// listeners, cursor styles or nested live paint. It runs again with the
+    /// same bounds, content mask and opacity.
+    pub fn paint_live(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        paint: impl Fn(Bounds<Pixels>, &mut Window, &mut App) + 'static,
+        cx: &mut App,
+    ) {
+        self.invalidator.debug_assert_paint();
+        self.paint_live_shared(bounds, Rc::new(paint), cx);
+    }
+
+    fn paint_live_shared(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        paint: Rc<dyn Fn(Bounds<Pixels>, &mut Window, &mut App)>,
+        cx: &mut App,
+    ) {
+        assert!(!self.painting_live, "live paint can't nest");
+        let start = self.paint_index();
+        self.painting_live = true;
+        paint(bounds, self, cx);
+        self.painting_live = false;
+        debug_assert_eq!(
+            (
+                self.next_frame.mouse_listeners.len(),
+                self.next_frame.cursor_styles.len(),
+                self.next_frame.input_handlers.len(),
+            ),
+            (
+                start.mouse_listeners_index,
+                start.cursor_styles_index,
+                start.input_handlers_index,
+            ),
+            "live paint only paints primitives",
+        );
+        let view = self.current_view();
+        let content_mask = self.content_mask();
+        let opacity = self.element_opacity;
+        self.push_live_segment(view, bounds, content_mask, opacity, paint, start);
+    }
+
+    fn push_live_segment(
+        &mut self,
+        view: EntityId,
+        bounds: Bounds<Pixels>,
+        content_mask: ContentMask<Pixels>,
+        opacity: f32,
+        paint: Rc<dyn Fn(Bounds<Pixels>, &mut Window, &mut App)>,
+        start: PaintIndex,
+    ) {
+        self.next_frame.live_segments.push(LiveSegment {
+            view,
+            bounds,
+            content_mask,
+            opacity,
+            paint,
+            paint_range: start.clone()..start,
+        });
+        let end = self.paint_index();
+        if let Some(segment) = self.next_frame.live_segments.last_mut() {
+            segment.paint_range.end = end;
+        }
+    }
+
+    fn reuse_paint_operations(&mut self, range: Range<PaintIndex>) {
         // Cached elements still exist in the frame even when their paint methods don't run.
         #[cfg(any(test, feature = "test-support"))]
         for (selector, bounds) in &self.rendered_frame.debug_bounds_records
@@ -5440,6 +5654,13 @@ impl Window {
     pub fn set_view_id(&mut self, view_id: EntityId) {
         self.invalidator.debug_assert_prepaint();
         self.next_frame.dispatch_tree.set_view_id(view_id);
+    }
+
+    /// The scene of the last frame drawn, for tests that check what it
+    /// painted.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn rendered_scene(&self) -> &Scene {
+        &self.rendered_frame.scene
     }
 
     /// Get the entity ID for the currently rendering view
