@@ -64,6 +64,12 @@ impl ProjectChanges {
         self.surfaces.values().any(|s| s.enabled)
     }
     #[cfg(test)]
+    pub(super) fn supersede(&mut self) {
+        for summary in self.summaries.values_mut() {
+            summary.revision += 1;
+        }
+    }
+    #[cfg(test)]
     pub(super) fn expire(&mut self) {
         for summary in self.summaries.values_mut() {
             summary.loaded = None;
@@ -297,6 +303,8 @@ impl Monos {
                 };
                 summary.loading = false;
                 if summary.revision != revision || summary.source.as_ref() != Some(&source) {
+                    // Its source moved on while it loaded; load what it is now.
+                    this.refresh_changes_summary(cx);
                     cx.notify();
                     return;
                 }

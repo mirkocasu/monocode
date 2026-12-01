@@ -8111,11 +8111,14 @@ impl Shell {
         }
         self.render_passes += 1;
         self.read_window_facts(window, cx);
+        // State settled while drawing gets no notify, so it syncs after the frame.
+        let mut settled = false;
         if let Some((id, tab)) = self.pending_review.take()
             && self.workspace.tab_of(id).is_some()
         {
             self.focus_pane(id, window, cx);
             self.open_review(tab, window, cx);
+            settled = true;
         }
         // A pane that left the screen mid-slide would keep its review alive.
         if self.review_slide.as_ref().is_some_and(|(id, _, _)| {
@@ -8133,12 +8136,14 @@ impl Shell {
             self.right_slide = None;
             self.review_slide = None;
             self.sync_right_panel(cx);
+            settled = true;
         }
         self.sidebar_fraction = match &self.sidebar_slide {
             Some(slide) => {
                 let (fraction, done) = slide.at(crate::motion::now(cx));
                 if done {
                     self.sidebar_slide = None;
+                    settled = true;
                 } else {
                     window.request_animation_frame();
                 }
@@ -8164,6 +8169,7 @@ impl Shell {
                 let (width, done) = slide.at(crate::motion::now(cx));
                 if done {
                     self.right_slide = None;
+                    settled = true;
                     self.sync_right_panel(cx);
                     if self.workspace.right_panel_open
                         && !self.mono_active(cx)
@@ -8180,6 +8186,9 @@ impl Shell {
         };
         let right_shown = self.right_panel_shown(cx);
         self.right_drawn = if right_shown { right_width } else { 0. };
+        if settled {
+            cx.defer_in(window, |this, window, cx| this.sync(window, cx));
+        }
         self.sync_notices(window, cx);
         div()
             .id("monocode-workspace")

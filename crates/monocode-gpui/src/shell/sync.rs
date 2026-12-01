@@ -286,11 +286,17 @@ impl Shell {
             }
             self.terminals_shown = Some(shown);
         }
-        if self.app_view_open() {
+        // Shells start only once their dock or panel tab shows, not while
+        // Settings, the search page or a Mono covers the workspace.
+        if self.app_view_open()
+            || self.settings.is_some()
+            || self.search_page()
+            || self.mono_active(cx)
+        {
             return;
         }
         if self.terminal_in_panel(cx) {
-            if self.panel_terminal_shown(cx) {
+            if self.right_panel_shown(cx) && self.panel_terminal_shown(cx) {
                 self.ensure_panel_terminal(cx);
             }
             return;
@@ -471,6 +477,35 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_sidebar_refits_once_the_right_panel_has_slid_shut(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        let slide = |cx: &mut TestAppContext, open: bool| {
+            window
+                .update(cx, |shell, window, cx| {
+                    shell.workspace.classic_layout = false;
+                    shell.set_right_panel_open(open, window, cx);
+                })
+                .unwrap();
+            frames(cx, 1);
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(2));
+            frames(cx, 2);
+            window
+                .update(cx, |shell, _, cx| {
+                    assert!(shell.right_slide.is_none());
+                    let room = shell.narrowest_chat(false, cx).round() as i32;
+                    (shell.sidebar_fitted_room.map(|(fitted, _)| fitted), room)
+                })
+                .unwrap()
+        };
+        let (fitted, room) = slide(cx, true);
+        assert_eq!(fitted, Some(room));
+        let (fitted, shut) = slide(cx, false);
+        assert!(shut > room);
+        assert_eq!(fitted, Some(shut), "the room the panel left is fitted");
+    }
+
+    #[gpui::test]
     fn a_restored_dock_starts_its_terminals_outside_frames(cx: &mut TestAppContext) {
         let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
         let summary = store.create("codex", "/work/monocode").unwrap();
@@ -515,7 +550,15 @@ mod tests {
             .unwrap();
         frames(cx, 2);
         assert_eq!(started(cx), 0, "a frame starts none");
-        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        window
+            .update(cx, |shell, window, cx| {
+                shell.open_settings(Section::General, window, cx)
+            })
+            .unwrap();
+        assert_eq!(started(cx), 0, "nor does a dock Settings covers");
+        window
+            .update(cx, |shell, window, cx| shell.close_settings(window, cx))
+            .unwrap();
         assert_eq!(started(cx), 4, "showing the dock again does");
     }
 

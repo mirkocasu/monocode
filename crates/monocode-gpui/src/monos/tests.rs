@@ -652,6 +652,24 @@ fn the_changes_summary_reloads_on_session_events_not_frames(cx: &mut TestAppCont
     assert_eq!(loads(cx), expired + 1, "its session changing does");
 }
 
+#[gpui::test]
+fn a_changes_summary_overtaken_while_loading_loads_again(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.run_until_parked();
+    let loads = |cx: &mut TestAppContext| {
+        s.manager
+            .read_with(cx, |m, _| m.project_changes.summary_loads)
+    };
+    s.manager.update(cx, |m, cx| {
+        m.project_changes.expire();
+        m.refresh_changes_summary(cx);
+        m.project_changes.supersede();
+    });
+    let started = loads(cx);
+    cx.run_until_parked();
+    assert_eq!(loads(cx), started + 1, "the stale result is loaded again");
+}
+
 fn notifications(s: &Setup, cx: &mut TestAppContext) -> (Arc<Mutex<usize>>, gpui::Subscription) {
     let count = Arc::new(Mutex::new(0));
     let counter = count.clone();

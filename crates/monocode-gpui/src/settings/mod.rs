@@ -728,18 +728,20 @@ impl SettingsView {
         (self.search_query.clone(), self.search_active)
     }
 
-    /// The settings search: atop the settings nav, or in the header while
-    /// the nav is collapsed.
     /// The search sits atop the nav, or in the header while the nav is
     /// collapsed; its text follows the nav rows' size.
     pub(crate) fn set_search_in_nav(&mut self, in_nav: bool, cx: &mut Context<Self>) {
         if self.search_in_nav != in_nav {
             self.search_in_nav = in_nav;
-            self.search
-                .update(cx, |i, _| i.set_font_size(if in_nav { 14. } else { 12. }));
+            self.search.update(cx, |i, cx| {
+                i.set_font_size(if in_nav { 14. } else { 12. });
+                cx.notify();
+            });
         }
     }
 
+    /// The settings search: atop the settings nav, or in the header while
+    /// the nav is collapsed.
     pub(crate) fn search_field(&self, in_nav: bool, cx: &mut Context<Self>) -> AnyElement {
         let results = self.search_results(cx.compositor_name());
         let open = !self.search_query.trim().is_empty();
