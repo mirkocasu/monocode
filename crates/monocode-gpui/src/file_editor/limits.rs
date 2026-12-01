@@ -7,10 +7,8 @@ use std::time::Duration;
 pub(super) const MAX_LINT_BYTES: usize = 512 * 1024;
 /// A side of a review diff longer than this is shown without colours.
 pub(crate) const MAX_DIFF_HIGHLIGHT_CHARS: usize = 250_000;
-/// The budget of a QuickJS search, completion or format.
-pub(super) const QUICKJS_MEMORY: usize = 256 * 1024 * 1024;
+/// The time budget of a QuickJS search, completion or format.
 pub(super) const QUICKJS_TIME: Duration = Duration::from_secs(3);
-pub(super) const ANALYSIS_MEMORY: usize = 64 * 1024 * 1024;
 /// A QuickJS analysis has to finish parsing the whole document (and its diff
 /// baseline), so its time grows with the input: a fixed two seconds cut
 /// large TSX files short.

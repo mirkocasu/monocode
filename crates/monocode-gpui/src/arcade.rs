@@ -1,4 +1,5 @@
 //! React's Pac-man and Snake engines, painted with GPUI rather than a web view.
+use crate::js_service::{ArcadeEngine, BoardStep};
 use crate::theme::*;
 use crate::ui::AnchorSlot;
 use crate::ui::provider_icon;
@@ -70,8 +71,7 @@ struct Bubble {
     alpha: f32,
 }
 pub(crate) struct Arcade {
-    context: rquickjs::Context,
-    _runtime: rquickjs::Runtime,
+    engine: ArcadeEngine,
     frame: Frame,
     anchor: AnchorSlot,
     focus: FocusHandle,
@@ -82,18 +82,14 @@ pub(crate) struct Arcade {
     heading: (i32, i32),
     last: Instant,
     switched: Instant,
+    /// Wakes the board when its window becomes active again.
+    activation: Option<gpui::Subscription>,
+    stepped: bool,
 }
 impl Arcade {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let runtime = rquickjs::Runtime::new().expect("arcade runtime");
-        runtime.set_memory_limit(8 * 1024 * 1024);
-        let context = rquickjs::Context::full(&runtime).expect("arcade context");
-        context
-            .with(|cx| cx.eval::<(), _>(include_str!("../assets/settings-arcade.js")))
-            .expect("arcade engines");
         Self {
-            context,
-            _runtime: runtime,
+            engine: ArcadeEngine::new().expect("arcade engines"),
             frame: Frame::default(),
             anchor: Default::default(),
             focus: cx.focus_handle(),
@@ -104,6 +100,8 @@ impl Arcade {
             heading: (0, 0),
             last: Instant::now(),
             switched: Instant::now(),
+            activation: None,
+            stepped: false,
         }
     }
     fn tick(&mut self, reduced: bool) {
@@ -123,19 +121,16 @@ impl Arcade {
         };
         self.last = now;
         let (dx, dy) = std::mem::take(&mut self.heading);
-        let result = self.context.with(|cx| {
-            let object: rquickjs::Object = cx.globals().get("NativeArcade")?;
-            let f: rquickjs::Function = object.get("frame")?;
-            f.call::<_, String>((
-                grid.cols,
-                grid.rows,
-                dt,
-                self.playing,
-                self.index,
-                self.mode,
-                vec![dx, dy],
-            ))
+        let result = self.engine.board(BoardStep {
+            cols: grid.cols,
+            rows: grid.rows,
+            dt,
+            playing: self.playing,
+            game: self.index,
+            mode: self.mode,
+            heading: (dx, dy),
         });
+        self.stepped = true;
         if let Ok(json) = result
             && let Ok(mut frame) = serde_json::from_str::<Frame>(&json)
         {
@@ -165,13 +160,20 @@ impl Focusable for Arcade {
 }
 impl Render for Arcade {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.tick(cx.reduce_motion());
-        // The engine steps at most every 33ms, so repaint on the shared 30fps
-        // clock. A game in play keeps running under reduced motion.
-        if self.playing {
-            crate::pulse::request_unreduced(crate::pulse::Rate::Smooth, window, cx);
-        } else {
-            crate::pulse::request(crate::pulse::Rate::Smooth, window, cx);
+        self.activation
+            .get_or_insert_with(|| cx.observe_window_activation(window, |_, _, cx| cx.notify()));
+        // The resting board has nothing to show to a window nobody is using,
+        // so it holds its last frame until the window is active again.
+        let resting = !self.playing && self.stepped && !window.is_window_active();
+        if !resting {
+            self.tick(cx.reduce_motion());
+            // The engine steps at most every 33ms, so repaint on the shared 30fps
+            // clock. A game in play keeps running under reduced motion.
+            if self.playing {
+                crate::pulse::request_unreduced(crate::pulse::Rate::Smooth, window, cx);
+            } else {
+                crate::pulse::request(crate::pulse::Rate::Smooth, window, cx);
+            }
         }
         let frame = self.frame.clone();
         let playing = self.playing;
@@ -480,24 +482,48 @@ mod tests {
         cx.update(|_, cx| assert!(!crate::pulse::running(cx)));
     }
     #[gpui::test]
+    fn the_resting_board_stops_stepping_in_a_window_nobody_is_using(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| super::Arcade::new(cx));
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(crate::pulse::running(cx), "the board animates"));
+        let window = cx.windows()[0];
+        cx.update(|_, cx| {
+            cx.open_window(Default::default(), |_, cx| cx.new(|_| gpui::Empty))
+                .unwrap();
+        });
+        assert!(
+            !window
+                .update(cx, |_, window, _| window.is_window_active())
+                .unwrap()
+        );
+        let before = view.read_with(cx, |a, _| a.last);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(!crate::pulse::running(cx), "nothing wakes the board"));
+        assert_eq!(view.read_with(cx, |a, _| a.last), before, "it did not step");
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(crate::pulse::running(cx), "it resumes when activated"));
+    }
+
+    #[gpui::test]
     fn original_engines_support_both_games(cx: &mut gpui::TestAppContext) {
         let view = cx.new(super::Arcade::new);
         view.update(cx, |a, _| {
             for index in [0usize, 1usize] {
                 let result = a
-                    .context
-                    .with(|cx| {
-                        let o: rquickjs::Object = cx.globals().get("NativeArcade")?;
-                        let f: rquickjs::Function = o.get("frame")?;
-                        f.call::<_, String>((
-                            120usize,
-                            50usize,
-                            33f32,
-                            true,
-                            index,
-                            "mid",
-                            vec![0, 0],
-                        ))
+                    .engine
+                    .board(crate::js_service::BoardStep {
+                        cols: 120,
+                        rows: 50,
+                        dt: 33.,
+                        playing: true,
+                        game: index,
+                        mode: "mid",
+                        heading: (0, 0),
                     })
                     .unwrap();
                 let frame: super::Frame = serde_json::from_str(&result).unwrap();
