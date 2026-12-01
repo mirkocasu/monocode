@@ -8,19 +8,29 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde_json::{json, Value};
 
 pub(crate) const ASK_EDITS_RULE: &str = "Write(**)";
 
+static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Where the supervised config copies live: the selected database's folder.
+pub(crate) fn set_data_dir(dir: PathBuf) {
+    let _ = DATA_DIR.set(dir);
+}
+
+fn config_dir(data_dir: Option<&Path>) -> Result<PathBuf, String> {
+    data_dir
+        .map(|dir| dir.join("devin"))
+        .ok_or_else(|| "No data directory for Devin's supervised config".into())
+}
+
 /// The `--config` arguments for a supervised `devin acp` child.
 pub(super) fn supervised_args() -> Result<Vec<String>, String> {
     let config = ask_before_edits(read_user_config()?.as_deref())?;
-    let dir = std::env::var_os("MONOCODE_NATIVE_DATA_DIR")
-        .map(PathBuf::from)
-        .or_else(|| crate::util::env::home().map(|home| home.join(".cache/monocode-native")))
-        .ok_or("No user data directory available for Devin's supervised config")?
-        .join("devin");
+    let dir = config_dir(DATA_DIR.get().map(PathBuf::as_path))?;
     let path = write_once(&dir, &config)?;
     Ok(vec!["--config".into(), path.to_string_lossy().into_owned()])
 }
@@ -151,6 +161,15 @@ mod tests {
             .iter()
             .map(|rule| rule.as_str().unwrap().to_string())
             .collect()
+    }
+
+    #[test]
+    fn the_supervised_config_lives_under_the_selected_data_dir() {
+        assert_eq!(
+            config_dir(Some(Path::new("/data/com.monocode.desktop"))).unwrap(),
+            Path::new("/data/com.monocode.desktop/devin")
+        );
+        assert!(config_dir(None).is_err());
     }
 
     #[test]

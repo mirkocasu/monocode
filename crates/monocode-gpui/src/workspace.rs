@@ -355,12 +355,19 @@ impl Default for Workspace {
         }
     }
 }
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RESTORES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Workspace {
     pub fn boxy_layout(&self) -> bool {
         self.classic_layout || self.new_layout_boxy
     }
 
     pub fn restore(saved: Option<&str>, sessions: &[(i64, String)], cwd: &str) -> Self {
+        #[cfg(test)]
+        RESTORES.with(|count| count.set(count.get() + 1));
         let mut state = saved
             .and_then(|s| serde_json::from_str::<Self>(s).ok())
             .unwrap_or_default();

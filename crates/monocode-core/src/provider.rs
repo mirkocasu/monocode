@@ -37,6 +37,11 @@ mod limits;
 mod opencode;
 mod parked;
 mod pi;
+/// The folder the app keeps its own files in, which Devin's supervised config
+/// copy goes under.
+pub fn set_data_dir(dir: PathBuf) {
+    devin::set_data_dir(dir);
+}
 pub fn configure_idle_agents(limit: usize) {
     parked::configure(limit);
 }

@@ -356,14 +356,8 @@ impl Shell {
             self.update_chat_visibility(cx);
             self.invalidate_chrome(cx);
         }
-        monocode_core::cli::initialize(&self.workspace.preferences.binary_paths);
         self.keep_visible_idle_agents(cx);
-        monocode_core::provider::configure_idle_agents(
-            self.workspace.preferences.idle_agents as usize,
-        );
-        monocode_core::accounts::set_claude_entrypoint(
-            self.workspace.preferences.claude_entrypoint,
-        );
+        crate::services::reconfigure(&self.workspace.preferences);
         if let Some(monos) = &self.monos {
             let prefs = self.workspace.preferences.clone();
             monos.update(cx, |m, cx| m.set_preferences(prefs, cx));
@@ -400,12 +394,12 @@ impl Shell {
             multiple: false,
             prompt: None,
         });
+        let directory = crate::services::data_dir(cx).join("backgrounds");
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = prompt.await
                 && let Some(path) = paths.first()
             {
                 let source = path.clone();
-                let directory = crate::data_dir().join("backgrounds");
                 let work = cx.background_executor().spawn(async move {
                     monocode_core::project_appearance::import_image(
                         &source, &directory, "global", false,

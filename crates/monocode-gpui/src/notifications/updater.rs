@@ -19,18 +19,49 @@ impl Global for Shared {}
 struct InstallGate {
     installing: bool,
     quitting: bool,
+    /// The exit held back by a running install, resumed once it ends.
+    deferred: Option<Exit>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Exit {
+    Quit,
+    Restart,
 }
 
 /// A normal quit can cancel a download, but must not interrupt a file swap or
 /// a privileged package install. Keep this gate outside the entity borrow so
 /// successful installation can call the regular quit path from its callback.
 pub(crate) fn defer_quit(cx: &App) -> bool {
+    defer_exit(cx, Exit::Quit)
+}
+/// The same gate for a reload, which relaunches once the install has ended.
+pub(crate) fn defer_restart(cx: &App) -> bool {
+    defer_exit(cx, Exit::Restart)
+}
+fn defer_exit(cx: &App, exit: Exit) -> bool {
     let Some(shared) = cx.try_global::<Shared>() else {
         return false;
     };
     let mut gate = shared.1.lock().unwrap_or_else(|e| e.into_inner());
     gate.quitting = true;
+    if gate.installing {
+        gate.deferred = Some(exit);
+    }
     gate.installing
+}
+/// An exit that was not held back is already under way; repeating it would
+/// relaunch twice.
+fn resume_deferred_exit(gate: &Mutex<InstallGate>, cx: &mut App) {
+    let deferred = gate
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .deferred
+        .take();
+    match deferred {
+        Some(Exit::Quit) => crate::quit(cx),
+        Some(Exit::Restart) => crate::restart(cx),
+        None => {}
+    }
 }
 pub(crate) enum Event {
     Changed,
@@ -279,9 +310,8 @@ impl Updater {
                         "Couldn’t install the update: {error}"
                     )));
                     this.changed(cx);
-                    if this.gate.lock().unwrap_or_else(|e| e.into_inner()).quitting {
-                        crate::quit(cx);
-                    }
+                    let gate = this.gate.clone();
+                    resume_deferred_exit(&gate, cx);
                 }
             });
         })
@@ -439,6 +469,42 @@ mod tests {
         assert!(gate.lock().unwrap().quitting);
         gate.lock().unwrap().installing = false;
         assert!(!cx.update(|cx| defer_quit(cx)));
+    }
+    #[gpui::test]
+    fn reload_waits_for_installation_to_finish(cx: &mut TestAppContext) {
+        let store = Arc::new(Mutex::new(
+            monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        ));
+        let updater = cx.update(|cx| shared(store, cx));
+        let gate = updater.read_with(cx, |updater, _| updater.gate.clone());
+        gate.lock().unwrap().installing = true;
+        cx.update(crate::restart);
+        {
+            let gate = gate.lock().unwrap();
+            assert!(gate.quitting, "no new install starts");
+            assert_eq!(
+                gate.deferred,
+                Some(Exit::Restart),
+                "the reload is held back"
+            );
+        }
+        assert!(cx.update(|cx| defer_quit(cx)));
+        assert_eq!(gate.lock().unwrap().deferred, Some(Exit::Quit));
+    }
+    #[gpui::test]
+    fn an_exit_that_was_not_held_back_is_not_repeated(cx: &mut TestAppContext) {
+        let store = Arc::new(Mutex::new(
+            monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        ));
+        let updater = cx.update(|cx| shared(store, cx));
+        let gate = updater.read_with(cx, |updater, _| updater.gate.clone());
+        assert!(!cx.update(|cx| defer_restart(cx)));
+        assert!(gate.lock().unwrap().quitting);
+        assert_eq!(
+            gate.lock().unwrap().deferred,
+            None,
+            "a failed install must not relaunch a second time"
+        );
     }
     #[gpui::test]
     fn windows_share_one_updater_and_busy_operations_cannot_start_again(cx: &mut TestAppContext) {

@@ -769,40 +769,19 @@ impl Shell {
             .map(|s| (s.id, s.cwd.clone()))
             .collect::<Vec<_>>();
         let workspace = Workspace::restore(saved.as_deref(), &paths, &cwd);
-        let mut projects = workspace.projects;
-        if !projects.contains(&workspace.project) {
-            projects.push(workspace.project);
-        }
-        let metadata = locked(&store)
-            .map(|db| db.session_sidebar_metadata(&projects))
-            .unwrap_or_default();
-        Self::new_with_metadata(store, summaries, cwd, saved, metadata, cx)
+        let metadata = crate::services::sidebar_metadata(&store, &workspace);
+        let services = crate::services::install(&store, &workspace.preferences, None, cx);
+        Self::new_with_metadata(store, summaries, workspace, metadata, services, cx)
     }
     pub(crate) fn new_with_metadata(
         store: Database,
         summaries: Vec<Session>,
-        cwd: String,
-        saved: Option<String>,
+        workspace: Workspace,
         sidebar_metadata: monocode_core::store::SessionSidebarMetadata,
+        services: crate::services::Services,
         cx: &mut Context<Self>,
     ) -> Self {
-        crate::accounts::install(store.clone(), cx);
-        let remote_dir = locked(&store)
-            .ok()
-            .and_then(|store| store.data_dir().map(std::path::Path::to_path_buf))
-            .unwrap_or_else(|| {
-                std::env::temp_dir().join(format!("monocode-remote-{}", std::process::id()))
-            });
-        let remote = Arc::new(monocode_core::remote::Connections::new(remote_dir));
-        monocode_core::remote::set_default_connections(remote.clone());
-        let quit_remote = remote.clone();
-        cx.on_app_quit(move |_, cx| {
-            let remote = quit_remote.clone();
-            cx.background_executor().spawn(async move {
-                remote.shutdown();
-            })
-        })
-        .detach();
+        let remote = services.remote;
         let remote_clock = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -816,9 +795,6 @@ impl Shell {
                 }
             }
         });
-        let metadata: Vec<_> = summaries.iter().map(|s| (s.id, s.cwd.clone())).collect();
-        let workspace = Workspace::restore(saved.as_deref(), &metadata, &cwd);
-        monocode_core::cli::initialize(&workspace.preferences.binary_paths);
         let latest_state = Arc::new(Mutex::new(serde_json::to_string(&workspace).unwrap()));
         let quit_state = latest_state.clone();
         let quit_store = store.clone();

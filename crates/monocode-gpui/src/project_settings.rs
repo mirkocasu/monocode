@@ -272,19 +272,14 @@ impl AppearanceControls {
             prompt: Some("Choose project logo".into()),
         });
         let project = self.project.clone();
+        let directory = crate::services::data_dir(cx).join("project-images");
         cx.spawn(async move |this, cx| {
             let result = match picker.await {
                 Ok(Ok(Some(paths))) if !paths.is_empty() => {
                     let source = paths[0].clone();
                     cx.background_executor()
                         .spawn(async move {
-                            import_image(
-                                &source,
-                                &crate::data_dir().join("project-images"),
-                                &project,
-                                true,
-                            )
-                            .map(Some)
+                            import_image(&source, &directory, &project, true).map(Some)
                         })
                         .await
                 }
@@ -596,19 +591,14 @@ impl BackgroundDialog {
             prompt: Some("Choose background image".into()),
         });
         let project = self.project.clone();
+        let directory = crate::services::data_dir(cx).join("project-images");
         cx.spawn(async move |this, cx| {
             let result = match picker.await {
                 Ok(Ok(Some(paths))) if !paths.is_empty() => {
                     let source = paths[0].clone();
                     cx.background_executor()
                         .spawn(async move {
-                            import_image(
-                                &source,
-                                &crate::data_dir().join("project-images"),
-                                &project,
-                                false,
-                            )
-                            .map(Some)
+                            import_image(&source, &directory, &project, false).map(Some)
                         })
                         .await
                 }
