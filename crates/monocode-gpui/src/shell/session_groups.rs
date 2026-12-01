@@ -173,10 +173,9 @@ impl Shell {
         }
     }
     pub(super) fn delete_sidebar_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ids: Vec<_> = self.selected_sessions.iter().copied().collect();
-        for id in ids {
-            self.delete_session(id, window, cx);
-        }
+        let mut ids: Vec<_> = self.selected_sessions.iter().copied().collect();
+        ids.sort_unstable();
+        self.confirm_delete_sessions(ids, window, cx);
     }
     pub(super) fn sidebar_drop_at(
         &self,
@@ -2547,5 +2546,41 @@ mod tests {
         window.update(visual, |shell, _, _| {
             assert!(matches!(&shell.renaming.as_ref().unwrap().target, RenameTarget::Folder(id) if id == "work"));
         }).unwrap();
+    }
+
+    #[gpui::test]
+    fn keyboard_delete_asks_before_removing_the_selection(cx: &mut TestAppContext) {
+        let (window, a, b) = setup(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(visual, |shell, window, cx| {
+                shell.selected_sessions = HashSet::from([a, b]);
+                shell.delete_sidebar_selection(window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert!(visual.has_pending_prompt());
+        visual.simulate_prompt_answer("Cancel");
+        visual.run_until_parked();
+        window
+            .read_with(visual, |shell, _| {
+                assert!(shell.session_summaries.contains_key(&a));
+                assert!(shell.session_summaries.contains_key(&b));
+            })
+            .unwrap();
+        window
+            .update(visual, |shell, window, cx| {
+                shell.delete_sidebar_selection(window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.simulate_prompt_answer("Delete");
+        visual.run_until_parked();
+        window
+            .read_with(visual, |shell, _| {
+                assert!(!shell.session_summaries.contains_key(&a));
+                assert!(!shell.session_summaries.contains_key(&b));
+            })
+            .unwrap();
     }
 }

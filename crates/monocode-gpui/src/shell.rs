@@ -957,6 +957,7 @@ impl Shell {
                         this.poll_reminders(cx);
                         this.poll_automations(cx);
                         this.update_chat_visibility(cx);
+                        this.refresh_project_rail_stats(cx);
                         if this.workspace.sidebar_visible {
                             this.notify_sidebar(cx);
                         }
@@ -5789,7 +5790,7 @@ impl Shell {
         if let MenuTarget::Tab(id) = target {
             match action {
                 "archive" => return self.toggle_archive(id, cx),
-                "delete" => return self.confirm_delete_session(id, window, cx),
+                "delete" => return self.confirm_delete_sessions(vec![id], window, cx),
                 _ => {}
             }
         }
@@ -6049,7 +6050,7 @@ impl Shell {
         &self,
         id: i64,
         nested: bool,
-        rail: Option<(&rails::Rail, bool)>,
+        rail: Option<(&rails::Rail<'_>, bool)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if let Some(row) = self.rename_row(&session_groups::RenameTarget::Session(id), cx) {
@@ -8675,6 +8676,7 @@ impl Shell {
                 .push(cx.observe_window_activation(window, |this, window, cx| {
                     if !window.is_window_active() {
                         this.close_preview(cx);
+                        this.peek_leave(cx);
                     } else {
                         this.resume_git(cx);
                         this.check_github_star(true, cx);
@@ -11067,6 +11069,41 @@ mod tests {
         cx.simulate_mouse_move(gpui::point(px(2.), px(300.)), None, Default::default());
         cx.run_until_parked();
         assert!(!open(cx));
+    }
+    #[gpui::test]
+    fn the_peek_closes_when_the_pointer_leaves_the_window_or_focus_is_lost(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _, _) = window(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, window, cx| shell.toggle_sidebar(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let open = |cx: &mut gpui::VisualTestContext| {
+            window.update(cx, |shell, _, _| shell.peek_open()).unwrap()
+        };
+        let grace = std::time::Duration::from_millis(200);
+        cx.simulate_mouse_move(gpui::point(px(2.), px(300.)), None, Default::default());
+        cx.run_until_parked();
+        assert!(open(cx));
+        cx.simulate_event(gpui::MouseExitEvent {
+            position: gpui::point(px(-4.), px(300.)),
+            ..Default::default()
+        });
+        cx.executor().advance_clock(grace);
+        cx.run_until_parked();
+        assert!(!open(cx), "no move arrives once the pointer is outside");
+        cx.simulate_mouse_move(gpui::point(px(2.), px(300.)), None, Default::default());
+        cx.run_until_parked();
+        assert!(open(cx));
+        cx.update(|window, _| window.activate_window());
+        cx.deactivate_window();
+        cx.executor().advance_clock(grace);
+        cx.run_until_parked();
+        assert!(!open(cx), "the peek does not outlive the window's focus");
     }
     #[gpui::test]
     fn boxy_collapsed_sidebar_peeks_too(cx: &mut TestAppContext) {

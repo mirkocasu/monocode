@@ -1776,14 +1776,39 @@ impl Shell {
         .detach();
     }
     pub(super) fn sync_project_rail_git_stats(&mut self, cx: &mut Context<Self>) {
-        if let Some(stats) = self.git.read(cx).stats() {
-            self.project_rail_stats
-                .values
-                .insert(self.workspace.project.clone(), Some(stats));
+        let git = self.git.read(cx);
+        if let Some(stats) = git.stats() {
+            let followed = git.project().to_owned();
+            self.project_rail_stats.values.insert(followed, Some(stats));
             if self.workspace.classic_layout {
                 self.projects_frame.update(cx, |_, cx| cx.notify());
             }
         }
+    }
+
+    /// Only the checkout the git observer follows gets change events; the
+    /// other rows are reread from here, and rows of removed projects dropped.
+    pub(super) fn refresh_project_rail_stats(&mut self, cx: &mut Context<Self>) {
+        let projects = &self.workspace.projects;
+        self.project_rail_stats
+            .values
+            .retain(|path, _| projects.contains(path));
+        if !self.workspace.classic_layout
+            || !self.workspace.project_rail_open
+            || self.settings.is_some()
+        {
+            return;
+        }
+        let followed = self.git.read(cx).project();
+        let stale: Vec<_> = self
+            .project_rail_stats
+            .values
+            .keys()
+            .filter(|path| path.as_str() != followed)
+            .cloned()
+            .collect();
+        self.project_rail_stats.queued.extend(stale);
+        self.load_project_rail_stats(cx);
     }
 }
 
@@ -1792,6 +1817,54 @@ mod tests {
     use super::*;
     use gpui::{EntityInputHandler, TestAppContext, VisualTestContext, size};
     use monocode_core::transcript::Role as RowRole;
+
+    #[gpui::test]
+    fn rail_counts_of_other_projects_follow_their_changes(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("monocode-rail-stats-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert!(init.success());
+        let other = root.to_string_lossy().to_string();
+        let (window, _, _) = super::super::tests::window(cx);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.workspace.classic_layout = true;
+                shell.workspace.project_rail_open = true;
+                shell.workspace.add_project(&other);
+                shell.queue_project_rail_stats(&other, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let additions = |cx: &mut TestAppContext| {
+            window
+                .read_with(cx, |shell, _| {
+                    shell.project_rail_stats.values[&other]
+                        .as_ref()
+                        .map(|stats| stats.additions)
+                })
+                .unwrap()
+        };
+        assert_eq!(additions(cx), Some(0));
+        std::fs::write(root.join("new.txt"), "one\ntwo\n").unwrap();
+        window
+            .update(cx, |shell, _, cx| shell.refresh_project_rail_stats(cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(additions(cx), Some(2));
+        window
+            .update(cx, |shell, _, cx| {
+                shell.workspace.projects.retain(|path| path != &other);
+                shell.refresh_project_rail_stats(cx);
+                assert!(!shell.project_rail_stats.values.contains_key(&other));
+            })
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[gpui::test]
     fn original_layout_keeps_project_icons_when_sessions_are_hidden(cx: &mut TestAppContext) {

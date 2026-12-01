@@ -10,11 +10,19 @@ use std::time::{Duration, Instant};
 const OPEN: Duration = Duration::from_millis(240);
 const CLOSE: Duration = Duration::from_millis(180);
 
+/// A lead and the task's worker and title, so details stay with their task
+/// when the lead's agents change.
+type OpenTask = (i64, Option<i64>, String);
+
+fn open_task(lead: i64, task: &monocode_core::orchestration::SummaryTask) -> OpenTask {
+    (lead, task.session, task.title.clone())
+}
+
 #[derive(Default)]
 pub(crate) struct Rails {
     motions: HashMap<i64, Motion>,
     /// Agent rows opened to their details, by lead and task.
-    open_tasks: HashSet<(i64, usize)>,
+    open_tasks: HashSet<OpenTask>,
     /// This frame's /operator groups, and the sessions they took from the list.
     pub(super) started: HashMap<i64, Vec<i64>>,
     pub(super) children: HashSet<i64>,
@@ -45,11 +53,11 @@ impl Motion {
 }
 
 /// What hangs under a sidebar row.
-pub(crate) enum Rail {
+pub(crate) enum Rail<'a> {
     /// Sessions this /operator thread started, newest first.
-    Started(Vec<i64>),
+    Started(&'a [i64]),
     /// This orchestrator's agents.
-    Agents(monocode_core::orchestration::Summary),
+    Agents(&'a monocode_core::orchestration::Summary),
 }
 
 /// `.zen-phase-step.orchestration-tree-step`: a step branching off the
@@ -107,18 +115,18 @@ impl Shell {
             .values()
             .any(|s| s.tasks.iter().any(|t| t.session == Some(id)))
     }
-    fn rail(&self, id: i64, started: &HashMap<i64, Vec<i64>>) -> Option<Rail> {
+    fn rail<'a>(&'a self, id: i64, started: &'a HashMap<i64, Vec<i64>>) -> Option<Rail<'a>> {
         if let Some(summary) = self.orchestration_summaries.get(&id)
             && !summary.tasks.is_empty()
         {
-            return Some(Rail::Agents(summary.clone()));
+            return Some(Rail::Agents(summary));
         }
         started
             .get(&id)
             .filter(|c| !c.is_empty())
-            .map(|c| Rail::Started(c.clone()))
+            .map(|c| Rail::Started(c))
     }
-    fn rail_open(&self, id: i64, rail: &Rail, cx: &App) -> bool {
+    fn rail_open(&self, id: i64, rail: &Rail<'_>, cx: &App) -> bool {
         match rail {
             // orchestrationExpanded: the lead in view, chosen or working.
             Rail::Agents(_) => self.in_play(id, cx),
@@ -178,6 +186,15 @@ impl Shell {
             animating |= !self.rails.motions[&id].settled(now);
         }
         self.rails.motions.retain(|id, _| seen.contains(id));
+        let summaries = &self.orchestration_summaries;
+        self.rails.open_tasks.retain(|(lead, session, title)| {
+            summaries.get(lead).is_some_and(|summary| {
+                summary
+                    .tasks
+                    .iter()
+                    .any(|task| task.session == *session && task.title == *title)
+            })
+        });
         self.rails.started = started;
         self.rails.children = children;
         if animating && self.rails.frames.is_none() {
@@ -288,7 +305,7 @@ impl Shell {
         id: i64,
         nested: bool,
         compact: bool,
-        rail: Option<(&Rail, bool)>,
+        rail: Option<(&Rail<'_>, bool)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if let Some(row) = self.rename_row(&session_groups::RenameTarget::Session(id), cx) {
@@ -765,7 +782,8 @@ impl Shell {
                                 .get(&s)
                                 .is_some_and(|v| v.read(cx).needs_approval())
                         });
-                        let open = self.rails.open_tasks.contains(&(lead, ix)) || needs_input;
+                        let key = open_task(lead, task);
+                        let open = self.rails.open_tasks.contains(&key) || needs_input;
                         let label = task.label(summary, needs_input);
                         let working = summary.live && task.status == "running" && !needs_input;
                         let alert =
@@ -787,7 +805,7 @@ impl Shell {
                         .to_string();
                         let group: SharedString = format!("rail-agent-{lead}-{ix}").into();
                         let header = div()
-                            .id(("rail-agent", (lead as usize) << 8 | ix))
+                            .id(("rail-agent", (lead as usize) << 32 | ix))
                             .debug_selector(move || format!("rail-agent-{lead}-{ix}"))
                             .role(Role::Button)
                             .aria_label(format!("Agent details: {}", task.title))
@@ -892,8 +910,8 @@ impl Shell {
                             )
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.rails.open_tasks.remove(&(lead, ix)) {
-                                    this.rails.open_tasks.insert((lead, ix));
+                                if !this.rails.open_tasks.remove(&key) {
+                                    this.rails.open_tasks.insert(key.clone());
                                 }
                                 this.notify_sidebar(cx);
                             }));
@@ -907,7 +925,7 @@ impl Shell {
                         });
                         let solid = |id: &'static str, label: &'static str| {
                             div()
-                                .id((id, (lead as usize) << 8 | ix))
+                                .id((id, (lead as usize) << 32 | ix))
                                 .role(Role::Button)
                                 .aria_label(label)
                                 .rounded(px(4.))
@@ -1100,7 +1118,11 @@ mod tests {
         window
             .read_with(cx, |shell, _| {
                 assert!(
-                    shell.rails.open_tasks.contains(&(other, 0)),
+                    shell.rails.open_tasks.contains(&(
+                        other,
+                        Some(worker),
+                        "Write the tests".into()
+                    )),
                     "a click opens its details"
                 )
             })
@@ -1118,5 +1140,57 @@ mod tests {
             bounds(cx, format!("sidebar-session-{child}")).is_none(),
             "the operator rail folds away once its thread leaves play"
         );
+    }
+
+    #[gpui::test]
+    fn agent_details_stay_with_their_task_when_the_run_is_replaced(cx: &mut TestAppContext) {
+        let (window, _, lead) = crate::shell::tests::window(cx);
+        let task = |session, title: &str| monocode_core::orchestration::SummaryTask {
+            session: Some(session),
+            title: title.into(),
+            provider: "codex".into(),
+            model: None,
+            status: "completed".into(),
+        };
+        window
+            .update(cx, |shell, _, cx| {
+                shell.orchestration_summaries.insert(
+                    lead,
+                    monocode_core::orchestration::Summary {
+                        live: false,
+                        tasks: vec![task(7, "Write the tests"), task(8, "Fix the bug")],
+                    },
+                );
+                shell
+                    .rails
+                    .open_tasks
+                    .insert((lead, Some(8), "Fix the bug".into()));
+                // The planner's next run starts with a task at the same index.
+                shell.orchestration_summaries.insert(
+                    lead,
+                    monocode_core::orchestration::Summary {
+                        live: false,
+                        tasks: vec![task(9, "Review the change"), task(8, "Fix the bug")],
+                    },
+                );
+                shell.sync_rails(&[lead], cx);
+                assert!(
+                    shell
+                        .rails
+                        .open_tasks
+                        .contains(&(lead, Some(8), "Fix the bug".into())),
+                    "the task keeps its details when it moves"
+                );
+                shell.orchestration_summaries.insert(
+                    lead,
+                    monocode_core::orchestration::Summary {
+                        live: false,
+                        tasks: vec![task(10, "Fix the bug")],
+                    },
+                );
+                shell.sync_rails(&[lead], cx);
+                assert!(shell.rails.open_tasks.is_empty());
+            })
+            .unwrap();
     }
 }

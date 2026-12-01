@@ -5,8 +5,8 @@
 use super::Shell;
 use crate::{reveal::bezier, theme::*};
 use gpui::{
-    AnyElement, BoxShadow, Context, DispatchPhase, MouseDownEvent, MouseMoveEvent, Pixels, Point,
-    StyleRefinement, Window, canvas, div, prelude::*, px, rgba,
+    AnyElement, BoxShadow, Context, DispatchPhase, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+    Pixels, Point, StyleRefinement, Window, canvas, div, prelude::*, px, rgba,
 };
 use std::time::{Duration, Instant};
 
@@ -167,6 +167,14 @@ impl Shell {
         }
     }
 
+    /// The pointer left the window or the window lost focus: no move event
+    /// will follow, so the grace period starts here.
+    pub(super) fn peek_leave(&mut self, cx: &mut Context<Self>) {
+        if self.peek_open() && self.menu.is_none() {
+            self.schedule_peek_close(cx);
+        }
+    }
+
     /// A click anywhere else puts the sidebar away at once.
     fn peek_press(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         if self.peek_open() && !self.peek_held(event.position) {
@@ -210,6 +218,12 @@ impl Shell {
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
                     if phase == DispatchPhase::Capture {
                         let _ = moves.update(cx, |this, cx| this.peek_pointer(event, cx));
+                    }
+                });
+                let exits = shell.clone();
+                window.on_mouse_event(move |event: &MouseExitEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture && event.pressed_button.is_none() {
+                        let _ = exits.update(cx, |this, cx| this.peek_leave(cx));
                     }
                 });
                 let presses = shell.clone();
