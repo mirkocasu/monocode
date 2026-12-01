@@ -890,3 +890,191 @@ fn observer_reports_a_host_title_change_once_and_never_writes_it_back() {
         "Named by the host"
     );
 }
+
+fn observe(
+    host: &Host,
+    store: &Database,
+    summary: monocode_core::store::Session,
+    turn: TurnRequest,
+    cancel: bool,
+) -> Vec<Update> {
+    let (tx, rx) = async_channel::unbounded();
+    let (_controls_tx, controls) = std::sync::mpsc::channel();
+    let client = host.client.clone();
+    let worker_store = store.clone();
+    let worker = thread::spawn(move || {
+        run_with_client(
+            client,
+            summary,
+            String::new(),
+            Settings::default(),
+            turn,
+            controls,
+            worker_store,
+            Arc::new(AtomicBool::new(cancel)),
+            tx,
+        )
+    });
+    let mut updates = Vec::new();
+    loop {
+        let next = receive(&rx);
+        let finished = next.finished();
+        updates.push(next);
+        if finished {
+            break;
+        }
+    }
+    worker.join().unwrap();
+    updates
+}
+fn attach() -> TurnRequest {
+    TurnRequest {
+        remote_action: Some(json!({"type":"attach"})),
+        ..Default::default()
+    }
+}
+fn bound_session(store: &Database) -> RemoteSession {
+    let mut bound = binding(store);
+    bound.session_id = Some("host-session".into());
+    journal(store, &bound).unwrap();
+    bound
+}
+fn with_blocks(mut value: Value, blocks: usize) -> Value {
+    value["session"]["blocks"] = json!(
+        (0..blocks)
+            .map(|ix| json!({"id":format!("u{ix}"),"role":"user","text":format!("Message {ix}")}))
+            .collect::<Vec<_>>()
+    );
+    value
+}
+
+#[test]
+fn polls_that_find_the_same_revision_publish_and_store_nothing() {
+    let dir = Directory::new();
+    let store = dir.store();
+    let bound = bound_session(&store);
+    let mut polls = 0;
+    let host = Host::new(move |_| {
+        polls += 1;
+        // Three polls of one running revision, then the turn ends.
+        Some(if polls < 4 {
+            json!({"kind":"snapshot","value":snapshot("running",1)})
+        } else {
+            json!({"kind":"snapshot","value":snapshot("idle",2)})
+        })
+    });
+    let updates = observe(&host, &store, bound.summary.clone(), attach(), false);
+    assert_eq!(
+        updates
+            .iter()
+            .map(|u| u.status.as_str())
+            .collect::<Vec<_>>(),
+        ["Working…", "Ready"],
+        "the quiet polls told the view nothing"
+    );
+}
+
+#[test]
+fn a_run_the_host_has_accepted_but_not_started_is_waited_for() {
+    let dir = Directory::new();
+    let store = dir.store();
+    let mut bound = bound_session(&store);
+    bound
+        .outbox
+        .push(json!({"type":"send","commandId":"queued","sessionId":"host-session","text":"go"}));
+    journal(&store, &bound).unwrap();
+    let mut polls = 0;
+    let host = Host::new(move |request| {
+        if request["method"] == "commands.dispatch" {
+            let command = &request["params"];
+            return Some(
+                json!({"commandId":command["commandId"],"sessionId":"host-session","revision":2}),
+            );
+        }
+        polls += 1;
+        // The host still shows the revision from before the command.
+        Some(match polls {
+            1 | 2 => json!({"kind":"snapshot","value":snapshot("idle",1)}),
+            3 => json!({"kind":"snapshot","value":snapshot("running",2)}),
+            _ => json!({"kind":"snapshot","value":snapshot("idle",3)}),
+        })
+    });
+    let turn = TurnRequest {
+        remote_action: Some(json!({"type":"retry"})),
+        ..Default::default()
+    };
+    let updates = observe(&host, &store, bound.summary.clone(), turn, false);
+    let finished = updates.iter().position(Update::finished).unwrap();
+    assert_eq!(finished, updates.len() - 1);
+    assert!(
+        updates[..finished].iter().all(|u| u.status == "Working…"),
+        "the turn was reported over before the run began"
+    );
+    assert!(updates.len() >= 4, "{} updates", updates.len());
+}
+
+#[test]
+fn rows_the_host_removes_during_a_run_are_dropped_from_the_view() {
+    let dir = Directory::new();
+    let store = dir.store();
+    let bound = bound_session(&store);
+    let mut polls = 0;
+    let host = Host::new(move |_| {
+        polls += 1;
+        let value = match polls {
+            1 => with_blocks(snapshot("running", 1), 3),
+            2 => with_blocks(snapshot("running", 2), 2),
+            _ => with_blocks(snapshot("idle", 3), 2),
+        };
+        Some(json!({"kind":"snapshot","value":value}))
+    });
+    let updates = observe(&host, &store, bound.summary.clone(), attach(), false);
+    let shown = |blocks| {
+        monocode_core::store::Store::project_remote_snapshot(
+            &with_blocks(snapshot("idle", 1), blocks),
+            "env",
+            Some("host-session"),
+        )
+        .unwrap()
+        .0
+        .rows
+        .len()
+    };
+    let (before, after) = (shown(3), shown(2));
+    assert!(after < before);
+    assert_eq!(updates[0].truncate, None);
+    assert_eq!(updates[0].rows.len(), before);
+    assert_eq!(updates[1].truncate, Some(after));
+    assert!(updates[2..].iter().all(|u| u.truncate.is_none()));
+}
+
+#[test]
+fn attachments_from_one_remote_conversation_load_it_once() {
+    let mut value = snapshot("idle", 1);
+    value["session"]["blocks"][0]["attachments"] = json!([
+        {"id":"a1","name":"a.png","size":3,"mimeType":"image/png","kind":"image"},
+        {"id":"a2","name":"b.png","size":4,"mimeType":"image/png","kind":"image"},
+    ]);
+    let mut qualified = value.clone();
+    monocode_core::remote::attachments::qualify_snapshot(&mut qualified, "env", "host-session");
+    let sources: Vec<PathBuf> = (0..2)
+        .map(|ix| {
+            PathBuf::from(
+                qualified["session"]["blocks"][0]["attachments"][ix]["path"]
+                    .as_str()
+                    .unwrap(),
+            )
+        })
+        .collect();
+    let loads = Arc::new(AtomicUsize::new(0));
+    let counted = loads.clone();
+    let host = Host::new(move |_| {
+        counted.fetch_add(1, Ordering::Relaxed);
+        Some(json!({"kind":"snapshot","value":value}))
+    });
+    let (references, uploads) =
+        prepare_for_session(&host.client, &host.machine.id, "env", &sources, "send").unwrap();
+    assert_eq!(references.len(), 2);
+    assert!(uploads.is_empty(), "the host already has both");
+    assert_eq!(loads.load(Ordering::Relaxed), 1);
+}

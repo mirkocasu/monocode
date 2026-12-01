@@ -6,11 +6,14 @@ use serde_json::{Value, json};
 #[derive(Default)]
 pub(super) struct State {
     pub(super) client: Option<Arc<monocode_core::remote::Connections>>,
-    clock: Option<gpui::Task<()>>,
     pub(super) refreshing: bool,
     pub(super) pending: bool,
     pub(super) online: bool,
     error: Option<String>,
+    /// The status line shows `error`, so the next good refresh may clear it.
+    error_status: bool,
+    /// The summary the host last gave, to tell its changes from local ones.
+    host_summary: Option<Session>,
     rejected: Option<Value>,
     snapshot: Option<Value>,
     pub(super) capabilities: std::collections::HashSet<String>,
@@ -26,34 +29,26 @@ impl Conversation {
         is_remote_path(&self.summary.cwd)
     }
     pub(crate) fn remote_connection_error(&mut self, error: &str, cx: &mut Context<Self>) {
-        if self.is_remote() && !self.busy {
+        if self.is_remote()
+            && !self.busy
+            && (self.remote_state.online || self.remote_state.error.as_deref() != Some(error))
+        {
             self.remote_state.online = false;
             self.remote_state.error = Some(error.into());
+            self.remote_state.error_status = true;
             self.status = error.into();
             cx.notify();
         }
     }
-    pub(super) fn load_remote(&mut self, cx: &mut Context<Self>) {
-        if self.remote_state.clock.is_none() && !cfg!(test) {
-            self.remote_state.clock = Some(cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_secs(3))
-                        .await;
-                    if this
-                        .update(cx, |this, cx| {
-                            // Live turns have their own 750 ms sync and control loop.
-                            if !this.busy && !this.stopping && !this.history_unloaded {
-                                this.refresh_remote_snapshot(cx);
-                            }
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }));
+    /// The shell's remote clock asks each open conversation for the host's
+    /// latest. A live turn has its own 750 ms sync and control loop.
+    pub(crate) fn poll_remote(&mut self, cx: &mut Context<Self>) {
+        if self.is_remote() && self.loaded && !self.busy && !self.stopping && !self.history_unloaded
+        {
+            self.refresh_remote_snapshot(cx);
         }
+    }
+    pub(super) fn load_remote(&mut self, cx: &mut Context<Self>) {
         if !self.loaded || self.history_unloaded {
             self.refresh_remote_snapshot(cx);
         }
@@ -105,20 +100,15 @@ impl Conversation {
             let changed =
                 initial || held_revision.as_ref() != snapshot.as_ref().map(|s| &s["revision"]);
             let history = if changed {
-                let qualified = snapshot.as_ref().map(|snapshot| {
-                    let mut snapshot = snapshot.clone();
-                    if let Some(id) = remote.session_id.as_deref() {
-                        monocode_core::remote::attachments::qualify_snapshot(
-                            &mut snapshot,
-                            &remote.project.environment_id,
-                            id,
-                        );
-                    }
-                    snapshot
-                });
-                let (history, turns) = qualified
+                let (history, turns) = snapshot
                     .as_ref()
-                    .map(monocode_core::store::Store::project_remote_history)
+                    .map(|snapshot| {
+                        monocode_core::store::Store::project_remote_snapshot(
+                            snapshot,
+                            &remote.project.environment_id,
+                            remote.session_id.as_deref(),
+                        )
+                    })
                     .transpose()?
                     .unwrap_or_default();
                 Some((
@@ -135,17 +125,46 @@ impl Conversation {
             let _ = this.update(cx, |this, cx| {
                 this.remote_state.refreshing = false;
                 this.loading = false;
+                let mut changed = false;
                 match result {
                     Ok((remote, settings, snapshot, history, descriptor)) => {
-                        this.remote_state.online = true;
-                        this.remote_state.error = remote
+                        changed |= initial
+                            || history.is_some()
+                            || descriptor.is_some()
+                            || !this.remote_state.online
+                            || this.remote_state.error_status;
+                        let error = remote
                             .rejected
                             .as_ref()
                             .and_then(|rejected| rejected["error"].as_str().map(str::to_owned));
+                        changed |= error != this.remote_state.error;
+                        this.remote_state.online = true;
+                        this.remote_state.error = error;
                         this.remote_state.rejected = remote.rejected;
-                        this.remote_state.pending = !remote.outbox.is_empty()
+                        let pending = !remote.outbox.is_empty()
                             || this.remote_state.legacy_recovery_error().is_some();
-                        this.summary = remote.summary;
+                        changed |= pending != this.remote_state.pending;
+                        this.remote_state.pending = pending;
+                        let mut host = remote.summary;
+                        if let Some(snapshot) = &snapshot {
+                            if let Some(title) = snapshot["session"]["title"].as_str() {
+                                host.title = title.into();
+                            }
+                            host.provider_id = snapshot["session"]["providerSessionId"]
+                                .as_str()
+                                .map(str::to_owned);
+                            host.has_messages = snapshot["session"]["blocks"]
+                                .as_array()
+                                .is_some_and(|b| !b.is_empty());
+                        }
+                        let displayed = this.summary.clone();
+                        match this.remote_state.host_summary.replace(host.clone()) {
+                            Some(before) if !initial => {
+                                this.summary.take_host_changes(&before, &host)
+                            }
+                            _ => this.summary = host,
+                        }
+                        changed |= this.summary != displayed;
                         if let Some(descriptor) = descriptor {
                             this.remote_state.capabilities = descriptor["capabilities"]
                                 .as_array()
@@ -159,6 +178,7 @@ impl Conversation {
                         {
                             this.settings = settings;
                             this.model = this.settings.model.clone();
+                            changed = true;
                         }
                         if let Some((history, turns)) = history {
                             this.receipts = turns.clone();
@@ -169,22 +189,19 @@ impl Conversation {
                         }
                         this.loaded = true;
                         this.history_unloaded = false;
-                        this.status = "Ready".into();
+                        // A guard message the user is reading is not the poll's to clear.
+                        if initial || this.remote_state.error_status {
+                            this.status = "Ready".into();
+                            this.remote_state.error_status = false;
+                        }
                         let running = snapshot.as_ref().is_some_and(|s| s["status"] == "running");
-                        if let Some(snapshot) = &snapshot {
+                        if let Some(snapshot) = &snapshot
+                            && changed
+                        {
                             this.context = snapshot["session"]
                                 .get("context")
                                 .cloned()
                                 .and_then(|context| serde_json::from_value(context).ok());
-                            if let Some(title) = snapshot["session"]["title"].as_str() {
-                                this.summary.title = title.into();
-                            }
-                            this.summary.provider_id = snapshot["session"]["providerSessionId"]
-                                .as_str()
-                                .map(str::to_owned);
-                            this.summary.has_messages = snapshot["session"]["blocks"]
-                                .as_array()
-                                .is_some_and(|b| !b.is_empty());
                             this.install_remote_draft(snapshot, cx);
                             this.install_remote_plans(snapshot, cx);
                         }
@@ -206,10 +223,15 @@ impl Conversation {
                             this.run_history_actions(cx);
                         }
                     }
-                    Err(error) => this.remote_connection_error(&error, cx),
+                    Err(error) => {
+                        this.remote_connection_error(&error, cx);
+                        changed = true;
+                    }
                 }
-                cx.emit(SessionChanged);
-                cx.notify();
+                if changed {
+                    cx.emit(SessionChanged);
+                    cx.notify();
+                }
             });
         })
         .detach();

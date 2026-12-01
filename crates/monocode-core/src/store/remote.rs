@@ -503,6 +503,20 @@ impl Store {
             needs_input,
         })
     }
+    /// A host snapshot as the desktop shows it: attachments named by the
+    /// machine they live on, blocks as transcript rows. The snapshot itself
+    /// is left as the host sent it.
+    pub fn project_remote_snapshot(
+        snapshot: &Value,
+        environment: &str,
+        session_id: Option<&str>,
+    ) -> Result<(Transcript, HashMap<usize, TurnInfo>), String> {
+        let mut projected = snapshot.clone();
+        if let Some(session_id) = session_id {
+            crate::remote::attachments::qualify_snapshot(&mut projected, environment, session_id);
+        }
+        Self::project_remote_history(&projected)
+    }
     pub fn project_remote_history(
         snapshot: &Value,
     ) -> Result<(Transcript, HashMap<usize, TurnInfo>), String> {

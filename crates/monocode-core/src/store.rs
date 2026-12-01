@@ -44,6 +44,32 @@ pub struct Session {
     pub work_item: Option<crate::session_groups::WorkItem>,
 }
 
+impl Session {
+    /// Takes what `host` changed since `before` and keeps every field the
+    /// host has not touched, so an edit made here that the host has not yet
+    /// echoed is not undone by its next listing.
+    pub fn take_host_changes(&mut self, before: &Session, host: &Session) {
+        macro_rules! take {
+            ($($field:ident),*) => {
+                $(if host.$field != before.$field {
+                    self.$field = host.$field.clone();
+                })*
+            };
+        }
+        take!(
+            title,
+            provider,
+            cwd,
+            provider_id,
+            has_messages,
+            updated_at,
+            archived,
+            pinned,
+            work_item
+        );
+    }
+}
+
 /// A session's pending or delivered reminder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reminder {
@@ -384,6 +410,25 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use crate::transcript::Role;
+    #[test]
+    fn a_host_listing_changes_only_what_the_host_changed() {
+        let store = super::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let before = store.create("codex", "/project").unwrap();
+        let mut local = before.clone();
+        local.pinned = true;
+        local.title = "Named here".into();
+        let mut host = before.clone();
+        host.updated_at = 900;
+        host.title = "Named by the host".into();
+        local.take_host_changes(&before, &host);
+        assert!(local.pinned, "the host never said anything about the pin");
+        assert_eq!(local.title, "Named by the host");
+        assert_eq!(local.updated_at, 900);
+        let again = host.clone();
+        local.title = "Renamed again here".into();
+        local.take_host_changes(&host, &again);
+        assert_eq!(local.title, "Renamed again here");
+    }
     #[test]
     fn removed_worktree_keeps_history_and_requires_reattachment() {
         let store = super::Store::open(std::path::Path::new(":memory:")).unwrap();

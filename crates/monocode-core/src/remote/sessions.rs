@@ -58,13 +58,9 @@ impl RemoteSessions {
         let session = remote.session_id.as_deref().unwrap_or_default();
         let client = self.connections()?;
         let machine = remote.machine(&client)?;
-        let mut snapshot = client.load_session(&machine.id, session)?;
-        super::attachments::qualify_snapshot(
-            &mut snapshot,
-            &remote.project.environment_id,
-            session,
-        );
-        Store::project_remote_history(&snapshot).map(|(history, _)| history)
+        let snapshot = client.load_session(&machine.id, session)?;
+        Store::project_remote_snapshot(&snapshot, &remote.project.environment_id, Some(session))
+            .map(|(history, _)| history)
     }
 
     /// Sends `patch` to the host's copy of a conversation bound to it, then

@@ -789,8 +789,9 @@ impl Shell {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(3))
                     .await;
+                let visible = cx.update(crate::pulse::app_visible);
                 if this
-                    .update(cx, |this, cx| this.refresh_remote_projects(cx))
+                    .update(cx, |this, cx| this.remote_poll(visible, cx))
                     .is_err()
                 {
                     break;
@@ -836,16 +837,9 @@ impl Shell {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(30))
                     .await;
+                let visible = cx.update(crate::pulse::app_visible);
                 if this
-                    .update(cx, |this, cx| {
-                        this.poll_reminders(cx);
-                        this.poll_automations(cx);
-                        this.update_chat_visibility(cx);
-                        this.refresh_project_rail_stats(cx);
-                        if this.workspace.sidebar_visible {
-                            this.notify_sidebar(cx);
-                        }
-                    })
+                    .update(cx, |this, cx| this.session_tick(visible, cx))
                     .is_err()
                 {
                     break;
@@ -1521,6 +1515,20 @@ impl Shell {
             });
         })
         .detach();
+    }
+    /// Reminders and automations are due whether or not anyone is looking;
+    /// the display work waits for a window that can be seen.
+    fn session_tick(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.poll_reminders(cx);
+        self.poll_automations(cx);
+        if !visible {
+            return;
+        }
+        self.update_chat_visibility(cx);
+        self.refresh_project_rail_stats(cx);
+        if self.workspace.sidebar_visible {
+            self.notify_sidebar(cx);
+        }
     }
     fn notify_sidebar(&self, cx: &mut Context<Self>) {
         self.sidebar_list.invalidate_structure();

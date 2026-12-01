@@ -4,12 +4,24 @@ use monocode_core::util::paths::is_remote_path;
 use serde_json::json;
 
 impl Shell {
+    /// One beat of the remote clock. Nothing is fetched for a window nobody can
+    /// see; the next beat after it comes back catches up.
+    pub(super) fn remote_poll(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if !visible {
+            return;
+        }
+        self.refresh_remote_projects(cx);
+        for view in self.sessions.values() {
+            view.update(cx, |view, cx| view.poll_remote(cx));
+        }
+    }
     pub(super) fn refresh_remote_projects(&mut self, cx: &mut Context<Self>) {
         if self.remote_refreshing || !is_remote_path(&self.workspace.project) {
             return;
         }
         self.remote_refreshing = true;
         let project_key = self.workspace.project.clone();
+        let failed_project = project_key.clone();
         let store = self.store.clone();
         let client = self.remote.clone();
         let work = cx.background_executor().spawn(async move {
@@ -28,30 +40,25 @@ impl Shell {
             )?;
             let values = response.as_array().ok_or("Invalid remote session list")?;
             let store = locked(&store)?;
-            let mut summaries = Vec::new();
             let host_ids: HashSet<String> = values
                 .iter()
                 .filter_map(|value| value["id"].as_str().map(str::to_owned))
                 .collect();
             store.prune_remote_sessions(&project, &host_ids)?;
-            for value in values {
-                let summary = store.register_remote_summary(&project, value)?;
-                let state = store
-                    .remote_session(summary.id)?
-                    .ok_or("Remote session identity is missing")?;
-                summaries.push((
-                    summary,
-                    state.running,
-                    state.needs_input,
-                    value["draft"] == true,
-                ));
-            }
-            let retained: HashSet<i64> = store
-                .sessions()?
-                .iter()
-                .filter(|s| s.cwd == project.key)
-                .map(|s| s.id)
+            let summaries: Vec<_> = store
+                .register_remote_summaries(&project, values)?
+                .into_iter()
+                .zip(values)
+                .map(|(registered, value)| {
+                    (
+                        registered.summary,
+                        registered.running,
+                        registered.needs_input,
+                        value["draft"] == true,
+                    )
+                })
                 .collect();
+            let retained = store.remote_session_ids(&project.key)?;
             Ok::<_, String>((project.key, summaries, retained))
         });
         cx.spawn(async move |this, cx| {
@@ -60,6 +67,7 @@ impl Shell {
                 this.remote_refreshing = false;
                 match result {
                     Ok((project, summaries, retained)) => {
+                        let mut changed = false;
                         let removed: Vec<_> = this
                             .order
                             .iter()
@@ -70,6 +78,7 @@ impl Shell {
                                     .is_some_and(|s| s.cwd == project && !retained.contains(id))
                             })
                             .collect();
+                        changed |= !removed.is_empty();
                         for id in removed {
                             this.remote_marks.remove(&id);
                             this.order.retain(|existing| *existing != id);
@@ -90,20 +99,23 @@ impl Shell {
                         }
                         for (summary, running, waiting, draft) in summaries {
                             let id = summary.id;
-                            this.remote_marks.insert(id, (running, waiting));
-                            if draft {
-                                this.draft_sessions.insert(id);
+                            changed |= this.remote_marks.insert(id, (running, waiting))
+                                != Some((running, waiting));
+                            changed |= if draft {
+                                this.draft_sessions.insert(id)
                             } else {
-                                this.draft_sessions.remove(&id);
-                            }
+                                this.draft_sessions.remove(&id)
+                            };
                             if !this.session_summaries.contains_key(&id) {
                                 this.order.push(id);
                             }
                             if let Some(view) = this.sessions.get(&id) {
                                 view.update(cx, |view, cx| {
                                     if !view.busy {
-                                        view.summary = summary.clone();
-                                        cx.notify();
+                                        if view.summary != summary {
+                                            view.summary = summary.clone();
+                                            cx.notify();
+                                        }
                                     } else if view.summary.title != summary.title {
                                         // A running turn owns the rest; a host title is metadata.
                                         view.summary.title = summary.title.clone();
@@ -112,25 +124,30 @@ impl Shell {
                                     }
                                 });
                             }
-                            this.session_summaries.insert(id, summary);
+                            changed |=
+                                this.session_summaries.insert(id, summary.clone()) != Some(summary);
                         }
-                        if this.workspace.project == project {
-                            this.refresh_sidebar_structure(cx);
-                            this.invalidate_chrome(cx);
+                        if changed {
+                            if this.workspace.project == project {
+                                this.refresh_sidebar_structure(cx);
+                                this.invalidate_chrome(cx);
+                            }
+                            cx.notify();
                         }
                     }
                     Err(error) => {
                         // A transient disconnect retains the last host index.
-                        // The active conversation exposes the error and Retry.
+                        // The active conversation exposes the error and Retry, when
+                        // it is one of the project that failed.
                         if let Some(id) = this.workspace.active
                             && let Some(view) =
                                 this.sessions.get(&this.workspace.session_for_pane(id))
+                            && view.read(cx).summary.cwd == failed_project
                         {
                             view.update(cx, |view, cx| view.remote_connection_error(&error, cx));
                         }
                     }
                 }
-                cx.notify();
             });
         })
         .detach();
