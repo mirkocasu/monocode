@@ -48,7 +48,7 @@ use gpui::{
 };
 use monocode_core::tool::{ToolAction, ToolCall, ToolState, tasks::PanelKind};
 use monocode_core::transcript::{
-    Role as RowRole, Row, decode_tool, message_end, message_text, set_tool_call, tool_call,
+    Role as RowRole, Row, message_end, message_text, set_tool_call, tool_call,
 };
 use monocode_core::user_links::{UserMessageLink, link_in_chunks};
 use std::{
@@ -2929,25 +2929,8 @@ impl TranscriptView {
         cx: &mut Context<Self>,
     ) {
         let mut submitted = monocode_core::transcript::Transcript::default();
-        submitted.begin(if turn.internal_message {
-            RowRole::MonoSystem
-        } else {
-            RowRole::User
-        });
-        submitted.rows[0].sent_at = turn
-            .mono_sent_at
-            .or_else(|| turn.turn_model.as_ref().and_then(|info| info.started_at))
-            .or(submitted.rows[0].sent_at);
-        submitted.append(prompt);
-        if !turn.attachments.is_empty() {
-            submitted.rows.push(Row {
-                role: RowRole::Attachments,
-                text: monocode_core::transcript::attachments::from_paths(&turn.attachments)
-                    .to_string(),
-                first: true,
-                sent_at: None,
-            });
-        }
+        submitted.begin_prompt(turn.prompt_role(), turn.prompt_sent_at(), prompt);
+        submitted.list_files(&turn.attachments);
         submitted.begin(RowRole::Assistant);
         if !turn.internal_message && !self.mono && self.visible && !cx.reduce_motion() {
             self.burst = burst_kind(prompt, settings)

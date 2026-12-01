@@ -200,6 +200,25 @@ pub struct TurnRequest {
     pub attachments: Vec<std::path::PathBuf>,
 }
 
+impl TurnRequest {
+    /// The role of the message that opens the turn.
+    pub fn prompt_role(&self) -> crate::transcript::Role {
+        if self.internal_message {
+            crate::transcript::Role::MonoSystem
+        } else {
+            crate::transcript::Role::User
+        }
+    }
+    /// When the prompt was sent, if the turn knows: a Mono's queued message
+    /// keeps the time it was written, else the turn's own start.
+    pub fn prompt_sent_at(&self) -> Option<u64> {
+        self.mono
+            .as_ref()
+            .and(self.mono_sent_at)
+            .or(self.turn_model.as_ref().and_then(|info| info.started_at))
+    }
+}
+
 /// Where a provider run's reported value belongs.
 pub enum Landing<'a> {
     /// The switch armed away from the run's provider and account.
@@ -376,6 +395,37 @@ mod tests {
     use super::*;
     use crate::provider::Kind;
     use std::collections::HashMap;
+
+    #[test]
+    fn a_turns_prompt_takes_its_role_and_send_time_from_the_turn() {
+        use crate::transcript::Role;
+        let mut turn = TurnRequest::default();
+        assert_eq!(
+            (turn.prompt_role(), turn.prompt_sent_at()),
+            (Role::User, None)
+        );
+        turn.turn_model = Some(TurnInfo {
+            started_at: Some(5),
+            ..Default::default()
+        });
+        assert_eq!(turn.prompt_sent_at(), Some(5));
+        turn.mono_sent_at = Some(9);
+        assert_eq!(
+            turn.prompt_sent_at(),
+            Some(5),
+            "only a Mono's turn takes it"
+        );
+        turn.mono = Some(MonoContext {
+            mono: Default::default(),
+            root: "/root".into(),
+            executable: "/bin/app".into(),
+        });
+        turn.internal_message = true;
+        assert_eq!(
+            (turn.prompt_role(), turn.prompt_sent_at()),
+            (Role::MonoSystem, Some(9))
+        );
+    }
 
     #[test]
     fn access_modes_parse_their_own_ids_and_nothing_else() {

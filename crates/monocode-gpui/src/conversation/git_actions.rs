@@ -13,9 +13,11 @@ pub(super) fn restored_session_edits(
     session: i64,
     rows: &[monocode_core::transcript::Row],
 ) -> Result<Vec<String>, String> {
-    let mut paths = crate::runtime::edited_paths(rows);
+    let mut paths = monocode_core::transcript::edited_paths(rows);
     if let Some(before) = store.history_before(session)? {
-        for path in crate::runtime::edited_paths(&store.load_before(session, before, true)?.rows) {
+        for path in
+            monocode_core::transcript::edited_paths(&store.load_before(session, before, true)?.rows)
+        {
             if !paths.contains(&path) {
                 paths.push(path);
             }
@@ -158,7 +160,7 @@ impl Conversation {
         }
     }
     pub(super) fn collect_session_edits(&mut self, cx: &mut Context<Self>) {
-        let paths = crate::runtime::edited_paths(self.transcript.read(cx).source_rows());
+        let paths = monocode_core::transcript::edited_paths(self.transcript.read(cx).source_rows());
         self.remember_session_edits(paths);
         if self.review.read(cx).session().1 != self.execution_cwd() {
             self.session_git = Default::default();

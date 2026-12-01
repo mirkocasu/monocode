@@ -1,8 +1,14 @@
 //! App.tsx / handoffTurn.ts's bounded recap from the outgoing bound provider.
 use super::*;
 use monocode_core::agent::{AccessMode, Decision, Handoff, ProviderSwitch};
-use monocode_core::transcript::tool_calls;
+use monocode_core::transcript::edited_paths;
 use std::{path::Path, sync::mpsc, time::Instant};
+
+/// The outgoing provider is asked for a recap only when its turns changed
+/// files: a failed or cancelled edit left nothing to recap.
+pub(super) fn has_edits(rows: &[Row]) -> bool {
+    !edited_paths(rows).is_empty()
+}
 
 pub(super) fn prepare(
     session: i64,
@@ -21,7 +27,7 @@ pub(super) fn prepare(
     };
     let mut brief = String::new();
     let mut binding = source.provider_id.clone();
-    let has_edits = tool_calls(rows).any(|(_, tool)| tool.summary().0.is_edit());
+    let has_edits = has_edits(rows);
     if !source.skip_outgoing_recap
         && source.provider_id.is_some()
         && has_edits

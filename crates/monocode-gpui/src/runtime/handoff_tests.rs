@@ -112,3 +112,26 @@ for line in sys.stdin:
     assert_eq!(settled.summary().0.label(), "Transferred from Opus 5.5");
     assert!(saved.rows.iter().any(|row| row.text == "Answer"));
 }
+
+#[test]
+fn only_a_finished_edit_earns_the_outgoing_recap() {
+    let edit = |state| {
+        let mut tool = ToolCall::new("edit", "Edit");
+        tool.state = state;
+        tool.input = r#"{"file_path":"/repo/a.rs"}"#.into();
+        Row {
+            role: RowRole::Tool,
+            text: serde_json::to_string(&tool).unwrap(),
+            first: true,
+            sent_at: None,
+        }
+    };
+    assert!(!handoff::has_edits(&[]));
+    assert!(!handoff::has_edits(&[edit(ToolState::Failed)]));
+    assert!(!handoff::has_edits(&[edit(ToolState::Cancelled)]));
+    assert!(!handoff::has_edits(&[edit(ToolState::Running)]));
+    assert!(handoff::has_edits(&[
+        edit(ToolState::Failed),
+        edit(ToolState::Completed)
+    ]));
+}

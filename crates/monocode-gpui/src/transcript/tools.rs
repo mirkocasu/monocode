@@ -3,7 +3,7 @@ use super::{Presented, TranscriptView, tasks};
 use crate::theme::*;
 use crate::ui::icon;
 use gpui::{AnyElement, Context, Div, Role, div, prelude::*, px, rgb};
-use monocode_core::tool::{CommandStep, ToolAction, ToolCall, ToolState};
+use monocode_core::tool::{CommandStep, ToolAction, ToolCall, ToolPresentation, ToolState};
 
 /// A step's file path as a button: it lights up on hover and opens the file
 /// without toggling the step it sits in.
@@ -43,6 +43,52 @@ fn command_label(command: &str) -> String {
         }
         _ => program.to_owned(),
     }
+}
+
+/// A chained command's chips, one per distinct step that says something, and
+/// its steps in order, each with the target a click opens.
+type Chip<'a> = (&'a ToolAction, String, Option<String>);
+type Step = (Option<&'static str>, String, Option<String>);
+fn command_parts<'a>(
+    shown: &'a ToolPresentation,
+    link: &dyn Fn(&str, Option<u64>) -> String,
+) -> (Vec<Chip<'a>>, Vec<Step>) {
+    let mut seen = std::collections::HashSet::new();
+    let chips = shown
+        .steps
+        .iter()
+        .filter(|step| !is_noise(step))
+        .filter_map(|step| {
+            let (label, path) = match step.action {
+                ToolAction::Read | ToolAction::List => (
+                    step.target
+                        .rsplit(['/', '\\'])
+                        .find(|part| !part.is_empty())
+                        .unwrap_or(&step.target)
+                        .to_owned(),
+                    step.file_path
+                        .as_deref()
+                        .map(|path| link(path, step.start_line)),
+                ),
+                ToolAction::Find => (step.target.clone(), None),
+                _ => (command_label(&step.command), None),
+            };
+            seen.insert((&step.action, label.clone()))
+                .then_some((&step.action, label, path))
+        })
+        .collect();
+    let steps = shown
+        .steps
+        .iter()
+        .map(|step| {
+            let path = step
+                .file_path
+                .as_deref()
+                .map(|path| link(path, step.start_line));
+            (step.op, step.command.clone(), path)
+        })
+        .collect();
+    (chips, steps)
 }
 
 /// A shared fixed box keeps overflow counts aligned with the pattern pills.
@@ -93,6 +139,59 @@ impl TranscriptView {
         self.tool_outside_turn = Some(id.to_owned());
     }
 
+    /// A compaction or handoff reads as a status line, not as a tool step.
+    fn milestone_line(&self, tool: &Presented, start: usize, identity: &str) -> AnyElement {
+        let running = self.running_live(tool, start);
+        let failed = tool.state == ToolState::Failed;
+        let label = tool.summary().0.to_string();
+        div()
+            .id(gpui::SharedString::from(format!("tool:{identity}")))
+            .debug_selector(move || format!("tool-{start}"))
+            .role(Role::Group)
+            .aria_label(label.clone())
+            .flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .py_1()
+            .line_height(px(20.))
+            .text_color(if failed {
+                rgb(crate::ui::DANGER).into()
+            } else {
+                content(0.55)
+            })
+            .child(if running {
+                div()
+                    .size(px(14.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(crate::ui::live::spinner(crate::pulse::Rate::Half))
+                    .into_any_element()
+            } else {
+                let glyph = match tool.state {
+                    ToolState::Completed => "check",
+                    ToolState::Failed => "close",
+                    _ => "minus",
+                };
+                icon(glyph, 14.)
+                    .text_color(if failed {
+                        rgb(crate::ui::DANGER).into()
+                    } else {
+                        content(0.45)
+                    })
+                    .into_any_element()
+            })
+            .child(div().min_w_0().truncate().child(if running {
+                crate::ui::live::shimmer(label, self.started_at)
+            } else {
+                div().child(label).into_any_element()
+            }))
+            .into_any_element()
+    }
+
     /// `scope` and `width` place a step inside an agent panel. `tiled`: the
     /// row leads with its own tile, so the line drops the inline logo a
     /// Monocode tool would otherwise carry.
@@ -110,55 +209,7 @@ impl TranscriptView {
         }
         let identity = scope.map_or_else(|| start.to_string(), |scope| format!("{start}:{scope}"));
         if tool.is_milestone() {
-            let running = self.running_live(tool, start);
-            let failed = tool.state == ToolState::Failed;
-            let label = tool.summary().0.to_string();
-            return div()
-                .id(gpui::SharedString::from(format!("tool:{identity}")))
-                .debug_selector(move || format!("tool-{start}"))
-                .role(Role::Group)
-                .aria_label(label.clone())
-                .flex()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .gap_2()
-                .py_1()
-                .line_height(px(20.))
-                .text_color(if failed {
-                    rgb(crate::ui::DANGER).into()
-                } else {
-                    content(0.55)
-                })
-                .child(if running {
-                    div()
-                        .size(px(14.))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(crate::ui::live::spinner(crate::pulse::Rate::Half))
-                        .into_any_element()
-                } else {
-                    let glyph = match tool.state {
-                        ToolState::Completed => "check",
-                        ToolState::Failed => "close",
-                        _ => "minus",
-                    };
-                    icon(glyph, 14.)
-                        .text_color(if failed {
-                            rgb(crate::ui::DANGER).into()
-                        } else {
-                            content(0.45)
-                        })
-                        .into_any_element()
-                })
-                .child(div().min_w_0().truncate().child(if running {
-                    crate::ui::live::shimmer(label, self.started_at)
-                } else {
-                    div().child(label).into_any_element()
-                }))
-                .into_any_element();
+            return self.milestone_line(tool, start, &identity);
         }
         let shown = &tool.presentation;
         let visual = tool.visual_step().is_some();
@@ -204,52 +255,10 @@ impl TranscriptView {
         let error_open = self.tool_details.is_open(start, &tool.id);
         let has_error = failed && !tool.output.trim().is_empty();
         let has_detail = has_error || chain;
-        let chips = if chain {
-            let mut seen = std::collections::HashSet::new();
-            let chips: Vec<_> = shown
-                .steps
-                .iter()
-                .filter(|step| !is_noise(step))
-                .filter_map(|step| {
-                    let (label, path) = match step.action {
-                        ToolAction::Read | ToolAction::List => (
-                            step.target
-                                .rsplit(['/', '\\'])
-                                .find(|part| !part.is_empty())
-                                .unwrap_or(&step.target)
-                                .to_owned(),
-                            step.file_path
-                                .as_deref()
-                                .map(|path| link(path, step.start_line)),
-                        ),
-                        ToolAction::Find => (step.target.clone(), None),
-                        _ => (command_label(&step.command), None),
-                    };
-                    seen.insert((&step.action, label.clone())).then_some((
-                        &step.action,
-                        label,
-                        path,
-                    ))
-                })
-                .collect();
-            chips
+        let (chips, steps) = if chain {
+            command_parts(shown, &link)
         } else {
-            Vec::new()
-        };
-        let steps = if chain {
-            shown
-                .steps
-                .iter()
-                .map(|step| {
-                    let path = step
-                        .file_path
-                        .as_deref()
-                        .map(|path| link(path, step.start_line));
-                    (step.op, step.command.clone(), path)
-                })
-                .collect()
-        } else {
-            Vec::new()
+            Default::default()
         };
         let summary = div()
             .id(gpui::SharedString::from(format!("tool:{identity}")))
