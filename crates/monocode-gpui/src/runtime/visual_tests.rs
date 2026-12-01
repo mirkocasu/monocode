@@ -98,7 +98,8 @@ for line in sys.stdin:
             TurnInput {
                 summary,
                 prompt,
-                settings: Settings {
+                settings: Settings::default(),
+                launch: TurnRequest {
                     prepared_prompt,
                     ..Default::default()
                 },
@@ -115,7 +116,7 @@ for line in sys.stdin:
         let update = receive
             .recv_blocking()
             .expect("Runtime closed before its final update");
-        if !update.finished && update.rows.iter().any(|row| row.role == RowRole::Visual) {
+        if !update.finished() && update.rows.iter().any(|row| row.role == RowRole::Visual) {
             let saved = locked(&store).unwrap().load(session).unwrap();
             let visual_rows = saved
                 .rows
@@ -141,7 +142,7 @@ for line in sys.stdin:
             live_visual = true;
             std::fs::write(fixture.0.join("saved-observed"), "saved").unwrap();
         }
-        if update.finished {
+        if update.finished() {
             break update.status;
         }
     };
@@ -178,13 +179,4 @@ for line in sys.stdin:
         .position(|row| row.text.contains("After the visual."))
         .unwrap();
     assert!(before < visual && visual < after);
-    let settings = locked(&store)
-        .unwrap()
-        .agent_settings(session)
-        .unwrap()
-        .unwrap();
-    assert!(
-        settings.environment.is_empty(),
-        "Transport capabilities must not be persisted"
-    );
 }

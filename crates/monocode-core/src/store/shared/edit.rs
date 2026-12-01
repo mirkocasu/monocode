@@ -73,6 +73,7 @@ impl Store {
             .filter(|id| !id.trim().is_empty())
             .map(str::to_owned);
         let settings = self.agent_settings(id)?.unwrap_or_default();
+        let receipts = self.read_turn_receipts(id)?;
         let mut first = latest;
         if session.provider == "codex" {
             let exact = provider_turn_id
@@ -91,7 +92,7 @@ impl Store {
             }
             if block["providerTurnId"].is_null() {
                 if let Some(row_start) =
-                    super::super::edit::codex_turn_start(&rows, &settings, exact)
+                    super::super::edit::codex_turn_start(&rows, &receipts, exact)
                 {
                     let mut offset = 0;
                     for (index, candidate) in blocks.iter().enumerate().take(latest + 1) {
@@ -173,12 +174,6 @@ impl Store {
                     ("updated_at", json!(crate::time::now_ms())),
                 ],
             )?;
-            if let Some(mut settings) = self.agent_settings(id)? {
-                settings.turns.retain(|&row, _| row < edit.start);
-                // The validated prefix already retains its original rich turn
-                // receipts. Save only the trimmed sidecar/preferences in this tx.
-                self.save_agent_preferences(id, &settings)?;
-            }
             self.save_context_usage(id, &Default::default())
         })
     }
@@ -225,10 +220,10 @@ mod tests {
             blocks.as_array().unwrap()[..3]
         );
         assert_eq!(store.load(id).unwrap().rows, rows[..2]);
-        let retained = store.agent_settings(id).unwrap().unwrap();
-        assert_eq!(retained.turns.len(), 1);
-        assert_eq!(retained.turns[&1].model, "Earlier Model");
-        assert_eq!(retained.turns[&1].duration_ms, 5000);
+        let retained = store.turn_receipts(id).unwrap();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[&1].model, "Earlier Model");
+        assert_eq!(retained[&1].duration_ms, 5000);
     }
     #[test]
     fn the_sidebar_flag_after_an_edit_matches_the_one_after_a_save() {

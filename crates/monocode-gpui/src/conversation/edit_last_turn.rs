@@ -107,8 +107,7 @@ impl Conversation {
             return;
         }
         let exact = self
-            .settings
-            .turns
+            .receipts
             .iter()
             .max_by_key(|(row, _)| **row)
             .and_then(|(_, info)| info.provider_turn_id.clone());
@@ -244,8 +243,12 @@ impl Conversation {
             return true;
         };
         self.attach_account(cx);
-        let mut settings = self.settings.clone();
-        settings.environment.extend(self.app_environment.clone());
+        let settings = self.settings.clone();
+        let mut turn = TurnRequest {
+            environment: self.mono_environment.clone(),
+            ..Default::default()
+        };
+        turn.environment.extend(self.app_environment.clone());
         let request = provider::Request {
             owner: None,
             kind,
@@ -255,6 +258,7 @@ impl Conversation {
             provider_id: Some(edit.provider_id.clone()),
             model: self.model.clone(),
             settings,
+            turn,
         };
         let prompt = self.input.read(cx).text().to_string();
         let attachments = self.attachments.paths.clone();
@@ -296,7 +300,7 @@ impl Conversation {
                     Ok((edit,binding)) => {
                         this.editing_last_turn.prepared = None;
                         this.summary.provider_id = Some(binding);
-                        this.settings.turns.retain(|&row,_| row < edit.start);
+                        this.receipts.retain(|&row,_| row < edit.start);
                         this.transcript.update(cx,|view,cx| view.replace_history(edit.rows[..edit.start].to_vec(),cx));
                         this.summary.has_messages = edit.start > 0;
                         this.context = None;

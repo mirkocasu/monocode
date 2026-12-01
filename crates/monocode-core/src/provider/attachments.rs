@@ -4,7 +4,7 @@ impl Request {
     pub(super) fn codex_input(&self) -> Value {
         let mut blocks = vec![json!({"type":"text","text":self.prompt})];
         blocks.extend(
-            self.settings
+            self.turn
                 .attachments
                 .iter()
                 .filter(|p| crate::composer::image_mime(p).is_some())
@@ -21,7 +21,7 @@ impl Request {
             _ => self.prompt.clone(),
         };
         if !self
-            .settings
+            .turn
             .attachments
             .iter()
             .any(|p| crate::composer::image_mime(p).is_some())
@@ -29,7 +29,7 @@ impl Request {
             return Ok(json!(prompt));
         }
         let mut blocks = vec![json!({"type":"text","text":prompt})];
-        for path in &self.settings.attachments {
+        for path in &self.turn.attachments {
             if let Some(mime) = crate::composer::image_mime(path) {
                 blocks.push(json!({"type":"image","source":{"type":"base64","media_type":mime,"data":crate::composer::image_data(path)?}}));
             }
@@ -38,7 +38,7 @@ impl Request {
     }
     pub(super) fn acp_content(&self) -> Result<Value, String> {
         let mut blocks = vec![json!({"type":"text","text":self.prompt})];
-        for path in &self.settings.attachments {
+        for path in &self.turn.attachments {
             if let Some(mime) = crate::composer::image_mime(path) {
                 blocks.push(json!({"type":"image","mimeType":mime,"data":crate::composer::image_data(path)?}));
             }
@@ -47,7 +47,7 @@ impl Request {
     }
     pub(super) fn pi_images(&self) -> Result<Value, String> {
         let mut blocks = Vec::new();
-        for path in &self.settings.attachments {
+        for path in &self.turn.attachments {
             if let Some(mime) = crate::composer::image_mime(path) {
                 blocks.push(json!({"type":"image","mimeType":mime,"data":crate::composer::image_data(path)?}));
             }
@@ -72,10 +72,11 @@ mod tests {
             prompt: "Look at this".into(),
             provider_id: None,
             model: None,
-            settings: Settings::default(),
+            settings: Default::default(),
+            turn: Default::default(),
         };
         assert_eq!(request.claude_content().unwrap(), json!("Look at this"));
-        request.settings.attachments.push(path.clone());
+        request.turn.attachments.push(path.clone());
         assert_eq!(
             request.codex_input()[1],
             json!({"type":"localImage","path":path})

@@ -25,13 +25,19 @@ impl Conversation {
                 .flatten()
         });
         usage_state(
-            self.summary.id,
-            &self.summary.provider,
-            self.model.as_deref(),
-            &self.settings,
+            Usage {
+                session_id: self.summary.id,
+                provider: &self.summary.provider,
+                model: self.model.as_deref(),
+                settings: &self.settings,
+                receipts: &self.receipts,
+                busy: self.busy
+                    || self.stopping
+                    || self.account_switching
+                    || self.needs_history_restore(),
+                remote: self.is_remote(),
+            },
             limit.as_ref(),
-            self.busy || self.stopping || self.account_switching || self.needs_history_restore(),
-            self.is_remote(),
         )
     }
 
@@ -407,16 +413,31 @@ pub(crate) fn mobile_access_modes()
         .map(|(id, label, hint, _)| (*id, *label, *hint))
 }
 
+/// What a usage state is read from, whether the conversation is saved or live.
+pub(crate) struct Usage<'a> {
+    pub(crate) session_id: i64,
+    pub(crate) provider: &'a str,
+    pub(crate) model: Option<&'a str>,
+    pub(crate) settings: &'a Settings,
+    pub(crate) receipts: &'a monocode_core::agent::TurnReceipts,
+    pub(crate) busy: bool,
+    pub(crate) remote: bool,
+}
+
 /// Saved and live watches use the same desktop-owned state and reset wording.
 pub(crate) fn usage_state(
-    session_id: i64,
-    provider: &str,
-    model: Option<&str>,
-    settings: &Settings,
+    conversation: Usage<'_>,
     limit: Option<&monocode_core::usage::Limit>,
-    busy: bool,
-    remote: bool,
 ) -> serde_json::Value {
+    let Usage {
+        session_id,
+        provider,
+        model,
+        settings,
+        receipts,
+        busy,
+        remote,
+    } = conversation;
     let Some(limit) = limit else {
         return serde_json::Value::Null;
     };
@@ -430,7 +451,7 @@ pub(crate) fn usage_state(
     serde_json::json!({
         "token": serde_json::json!([
             session_id, provider, model, settings.account.id,
-            settings.turns.len(), settings.turns.keys().max(), limit
+            receipts.len(), receipts.keys().max(), limit
         ]).to_string(),
         "resetsAt": limit.resets_at,
         "resumeAtReset": limit.resume_at_reset,
@@ -452,6 +473,26 @@ mod usage_tests {
     use super::*;
     use monocode_core::usage::Limit;
 
+    fn usage(
+        session_id: i64,
+        limit: Option<&Limit>,
+        busy: bool,
+        remote: bool,
+    ) -> serde_json::Value {
+        usage_state(
+            Usage {
+                session_id,
+                provider: "codex",
+                model: None,
+                settings: &Settings::default(),
+                receipts: &Default::default(),
+                busy,
+                remote,
+            },
+            limit,
+        )
+    }
+
     #[test]
     fn usage_capabilities_use_actual_reset_and_desktop_wording() {
         let reset = monocode_core::time::now_ms() as i64 + 7 * 24 * 3_600_000;
@@ -459,57 +500,25 @@ mod usage_tests {
             resets_at: Some(reset),
             resume_at_reset: false,
         };
-        let state = usage_state(
-            1,
-            "codex",
-            None,
-            &Settings::default(),
-            Some(&limit),
-            false,
-            false,
-        );
+        let state = usage(1, Some(&limit), false, false);
         assert_eq!(state["resetsAt"], reset);
         assert_eq!(state["canResume"], false);
         assert_eq!(state["canAutoResume"], true);
         assert!(state["resetLabel"].as_str().unwrap().starts_with("Resets "));
-        let unknown = usage_state(
-            1,
-            "codex",
-            None,
-            &Settings::default(),
-            Some(&Limit::default()),
-            false,
-            false,
-        );
+        let unknown = usage(1, Some(&Limit::default()), false, false);
         assert_eq!(unknown["resetLabel"], "Reset time unknown");
         assert_eq!(unknown["canResume"], true);
         assert_eq!(unknown["canAutoResume"], false);
         for (busy, remote) in [(true, false), (false, true)] {
-            let blocked = usage_state(
-                1,
-                "codex",
-                None,
-                &Settings::default(),
-                Some(&limit),
-                busy,
-                remote,
-            );
+            let blocked = usage(1, Some(&limit), busy, remote);
             assert_eq!(blocked["canResume"], false);
             assert_eq!(blocked["canAutoResume"], false);
         }
         assert_ne!(
             state["token"],
-            usage_state(
-                2,
-                "codex",
-                None,
-                &Settings::default(),
-                Some(&limit),
-                false,
-                false
-            )["token"]
+            usage(2, Some(&limit), false, false)["token"]
         );
-        assert!(usage_state(1, "codex", None, &Settings::default(), None, false, false).is_null());
+        assert!(usage(1, None, false, false).is_null());
     }
 
     #[test]
@@ -521,15 +530,7 @@ mod usage_tests {
                     resets_at: reset,
                     resume_at_reset: armed,
                 };
-                let state = usage_state(
-                    1,
-                    "codex",
-                    None,
-                    &Settings::default(),
-                    Some(&limit),
-                    false,
-                    false,
-                );
+                let state = usage(1, Some(&limit), false, false);
                 assert_eq!(state["canAutoResume"], limit.waiting(now));
                 assert_eq!(state["canResume"], !limit.waiting(now));
             }
@@ -601,7 +602,7 @@ mod usage_tests {
         });
         view.update(cx, |v, cx| {
             v.loaded = true;
-            v.settings.mono = Some(monocode_core::agent::MonoContext {
+            v.mono = Some(monocode_core::agent::MonoContext {
                 mono: Default::default(),
                 root: "/fixture".into(),
                 executable: "/fixture/binary".into(),

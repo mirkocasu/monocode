@@ -338,6 +338,7 @@ mod tests {
             provider_id: None,
             model: None,
             settings: Default::default(),
+            turn: Default::default(),
         })
     }
     fn answer(p: &mut Protocol, event: &Event, answers: Vec<Vec<String>>) -> Value {

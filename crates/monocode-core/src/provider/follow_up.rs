@@ -56,13 +56,13 @@ impl Protocol {
             return Ok(vec![not_ready(message)]);
         };
         let mut request = self.request.clone();
-        request.settings.attachments = message.attachments.clone();
+        request.turn.attachments = message.attachments.clone();
         request.prompt = super::commands::prepare_prompt(
             request.kind,
             message.prepared_prompt.as_deref().unwrap_or(&message.text),
             &request.cwd.to_string_lossy(),
             &message.attachments,
-            &request.settings.disabled_skill_paths,
+            &request.turn.disabled_skill_paths,
         )?;
         // A retained message can be retried after its acknowledgement deadline.
         // Never let a late reply from that attempt acknowledge the retry.
@@ -187,6 +187,7 @@ mod tests {
             provider_id: Some("thread".into()),
             model: None,
             settings: Default::default(),
+            turn: Default::default(),
         });
         p.codex.active_turn = Some("turn".into());
         p.follow_up_ready = true;
@@ -352,6 +353,7 @@ for line in sys.stdin:
                 provider_id: None,
                 model: None,
                 settings: Default::default(),
+                turn: Default::default(),
             },
             Arc::new(AtomicBool::new(false)),
             Some(receive),

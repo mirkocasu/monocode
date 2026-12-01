@@ -178,6 +178,7 @@ pub fn generate_for(
                 account: text.account,
                 ..Default::default()
             },
+            turn: Default::default(),
         },
         cancel,
     )

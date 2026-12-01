@@ -11,7 +11,7 @@ pub use window::{HistoryPage, PAGE_TURNS};
 
 use super::{desktop_contract, keys, sessions::started_caller, Reminder, Session, Store};
 use crate::{
-    agent::{control, Settings},
+    agent::{control, Settings, TurnReceipts},
     catalog::{desktop_model, native_model},
     context::Usage,
     provider::Kind,
@@ -169,9 +169,7 @@ fn turn_start(block: &Value) -> Option<u64> {
 }
 /// Turn keys are row offsets, including invisible document/card metadata rows.
 /// Never substitute the session's current model for missing historical provenance.
-pub(super) fn project_turns(
-    blocks: &[Value],
-) -> Result<HashMap<usize, crate::agent::TurnInfo>, String> {
+pub(super) fn project_turns(blocks: &[Value]) -> Result<TurnReceipts, String> {
     let mut turns = HashMap::new();
     let mut offset = 0;
     let mut root_turn = None;
@@ -701,10 +699,13 @@ impl Store {
         settings.worktree_cwd = cwd;
         settings.worktree_removed = removed.unwrap_or(false);
         settings.account.id = account.unwrap_or_else(|| crate::accounts::DEFAULT.into());
-        // Desktop blocks are authoritative. Native-only legacy metadata remains
-        // available, but cannot override a saved desktop turn's identity/time.
-        let blocks = self.session_blocks(id)?;
-        settings.operator_enabled |= blocks.iter().any(|block| {
+        Ok(Some(settings))
+    }
+    /// Whether a user message in the history ever opened Operator access. A
+    /// conversation imported from the desktop app has no saved grant, so the
+    /// history is the only record; the whole history is read for it.
+    pub(super) fn history_grants_operator(&self, id: i64) -> Result<bool, String> {
+        Ok(self.session_blocks(id)?.iter().any(|block| {
             block["role"] == "user"
                 && block["draft"] != true
                 && block["internal"] != true
@@ -716,46 +717,14 @@ impl Store {
                         )
                         .is_some()
                     }))
-        });
-        for (turn, source) in project_turns(&blocks)? {
-            let info = settings.turns.entry(turn).or_default();
-            if !source.provider.is_empty() {
-                info.provider = source.provider;
-            }
-            if !source.model.is_empty() {
-                info.model = source.model;
-            }
-            if source.model_id.is_some() {
-                info.model_id = source.model_id;
-            }
-            if source.provider_turn_id.is_some() {
-                info.provider_turn_id = source.provider_turn_id;
-            }
-            if source.joined_turn.is_some() {
-                info.joined_turn = source.joined_turn;
-            }
-            if source.duration_known {
-                info.duration_ms = source.duration_ms;
-                info.duration_known = true;
-            }
-            if source.started_at.is_some() {
-                info.started_at = source.started_at;
-                info.completed_at = source.completed_at;
-            }
-            if source.metrics.is_some() {
-                info.metrics = source.metrics;
-            }
-        }
-        Ok(Some(settings))
+        }))
+    }
+    /// The receipts the history carries. Desktop blocks are authoritative, so
+    /// this is the only place they are read from.
+    pub(super) fn read_turn_receipts(&self, id: i64) -> Result<TurnReceipts, String> {
+        project_turns(&self.session_blocks(id)?)
     }
     pub(super) fn save_agent(&self, id: i64, settings: &Settings) -> Result<(), String> {
-        self.save_turns(id, &settings.turns)?;
-        self.save_agent_preferences(id, settings)
-    }
-    /// Preference-only updates for validated operations which already preserve
-    /// their source transcript inside a surrounding transaction (rewind and
-    /// worktree cleanup). These must not re-save or re-index turn receipts.
-    fn save_agent_preferences(&self, id: i64, settings: &Settings) -> Result<(), String> {
         let current = self.read_agent(id)?.unwrap_or_default();
         let mut controls = current.model_settings;
         controls.extend(settings.model_settings.clone());
@@ -801,11 +770,7 @@ impl Store {
     }
     /// Add native turn receipts to their original desktop prompt objects.
     /// Unknown rich fields and existing provenance are retained verbatim.
-    fn save_turns(
-        &self,
-        id: i64,
-        turns: &HashMap<usize, crate::agent::TurnInfo>,
-    ) -> Result<(), String> {
+    pub(super) fn save_turns(&self, id: i64, turns: &TurnReceipts) -> Result<(), String> {
         if turns.is_empty() {
             return Ok(());
         }
@@ -1465,7 +1430,7 @@ impl Store {
                         ("provider_session_id", Value::Null),
                     ],
                 )?;
-                self.save_agent_preferences(session.id, &settings)?;
+                self.save_agent(session.id, &settings)?;
                 out.push((session, settings));
             }
             Ok(out)

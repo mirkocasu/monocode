@@ -27,10 +27,10 @@ pub(super) struct State {
 
 pub(super) fn configure(command: &mut Command, request: &Request, operation: Operation) {
     command.args(["--mode", "rpc"]);
-    if matches!(operation, Operation::Models | Operation::Commands) || request.settings.text_only {
+    if matches!(operation, Operation::Models | Operation::Commands) || request.turn.text_only {
         command.arg("--no-session");
     }
-    if request.settings.text_only {
+    if request.turn.text_only {
         command.args(["--no-extensions", "--no-tools", "--no-skills"]);
         command.arg(if request.kind == Kind::Omp {
             "--no-rules"
@@ -357,7 +357,7 @@ impl Protocol {
                     self.done = true;
                 }
                 "native-state" => {
-                    if self.operation != Operation::Compact && !self.request.settings.text_only {
+                    if self.operation != Operation::Compact && !self.request.turn.text_only {
                         self.pi_send(
                             "native-commands", json!({"type":if self.request.kind == Kind::Omp {"get_available_commands"} else {"get_commands"}}), stdin,
                         )?;
@@ -771,6 +771,7 @@ mod tests {
             provider_id: None,
             model: None,
             settings: Default::default(),
+            turn: Default::default(),
         })
     }
     #[test]

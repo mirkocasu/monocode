@@ -401,7 +401,6 @@ impl Shell {
         settings.plan = false;
         settings.operator = false;
         settings.orchestrator = false;
-        settings.prepared_prompt = None;
         let store = self.store.clone();
         let launch = due.clone();
         let revision = self.navigation_revision;
@@ -421,7 +420,6 @@ impl Shell {
             let mut settings = settings;
             let mut summary = if let Some(id) = reuse {
                 if let Some(previous) = store.agent_settings(id)? {
-                    settings.turns = previous.turns;
                     settings.revision = previous.revision;
                 }
                 store

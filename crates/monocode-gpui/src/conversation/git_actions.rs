@@ -171,7 +171,7 @@ impl Conversation {
     pub(crate) fn refresh_git_actions(&mut self, cx: &mut Context<Self>) {
         self.session_edits_generation = self.session_edits_generation.wrapping_add(1);
         let generation = self.session_edits_generation;
-        if !self.history_loaded() || self.busy || self.is_remote() || self.settings.mono.is_some() {
+        if !self.history_loaded() || self.busy || self.is_remote() || self.mono.is_some() {
             return;
         }
         if self.session_edits.is_empty() || self.settings.worktree_removed {
@@ -241,12 +241,13 @@ impl Conversation {
     }
     /// Everything the pill needs except work to act on: `/stage` and
     /// `/commit` may still ask, and the agent says when it changed nothing.
-    fn git_actions_ready(&self, cx: &gpui::App) -> bool {
+    pub(super) fn git_actions_ready(&self, cx: &gpui::App) -> bool {
         !self.blocked_by(
             &[
                 Blocker::HistoryUnloaded,
                 Blocker::Busy,
                 Blocker::Stopping,
+                Blocker::AccountSwitch,
                 Blocker::PreparingWorktree,
                 Blocker::QueuedMessages,
                 Blocker::Remote,
@@ -336,7 +337,7 @@ impl Conversation {
         }
         let mut message = self.message(action.message().to_owned(), Vec::new(), None, cx);
         message.prepared_prompt = Some(action.prompt());
-        self.launch_message(message, cx);
+        self.launch_message(message, None, cx);
         cx.notify();
     }
     /// The split pill: run the current action, or pick another from the
@@ -778,7 +779,6 @@ mod tests {
                 );
                 // The composer keeps its own selections for the next message.
                 assert!(view.settings.plan);
-                assert!(view.settings.prepared_prompt.is_none());
             })
             .unwrap();
         assert!(!shown(visual), "hidden while its turn runs");

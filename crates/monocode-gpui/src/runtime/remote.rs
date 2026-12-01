@@ -2,7 +2,7 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use monocode_core::{
-    agent::{Decision, Question, QuestionItem, QuestionOption},
+    agent::{Approval, Decision, Question, QuestionItem, QuestionOption},
     store::{RemoteSession, RemoteUpload},
     util::limits::{HOST_ATTACHMENT_BYTES, HOST_ATTACHMENT_CHUNK_BYTES},
 };
@@ -12,33 +12,10 @@ use std::{
     io::Read,
 };
 
-fn update(status: impl Into<String>, finished: bool) -> Update {
+fn update(status: impl Into<String>, end: Option<End>) -> Update {
     Update {
-        worktree_cwd: None,
-        commands: None,
-        provider_turn_id: None,
-        turn_ready: false,
-        follow_up_delivered: vec![],
-        follow_up_errors: vec![],
-        delivered: None,
-        start: 0,
-        rows: vec![],
-        provider_id: None,
-        model: None,
-        config_model: None,
-        config_settings: None,
-        title: None,
-        context: None,
-        metrics: None,
-        usage_limit: None,
-        background: None,
-        approvals: vec![],
-        approvals_resolved: vec![],
-        questions: vec![],
-        questions_resolved: vec![],
-        handoff: None,
-        status: status.into(),
-        finished,
+        end,
+        ..Update::status(status)
     }
 }
 fn command(kind: &str, session_id: Option<&str>) -> Value {
@@ -467,10 +444,15 @@ fn reply(question: &Question, answers: Vec<Vec<String>>) -> Value {
     }
     json!({"kind":"answered","answers":selected,"custom":custom})
 }
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Mirrors the turn worker inputs: the turn, its channels and its stores"
+)]
 pub(crate) fn run(
     summary: Session,
     prompt: String,
     settings: Settings,
+    turn: TurnRequest,
     controls: std::sync::mpsc::Receiver<Control>,
     store: Database,
     cancel: Arc<AtomicBool>,
@@ -478,10 +460,10 @@ pub(crate) fn run(
 ) {
     match monocode_core::remote::default_connections() {
         Ok(client) => run_with_client(
-            client, summary, prompt, settings, controls, store, cancel, tx,
+            client, summary, prompt, settings, turn, controls, store, cancel, tx,
         ),
         Err(error) => {
-            let _ = tx.send_blocking(update(error, true));
+            let _ = tx.send_blocking(update(error, Some(End::Failed)));
         }
     }
 }
@@ -494,6 +476,7 @@ pub(crate) fn run_with_client(
     summary: Session,
     prompt: String,
     mut settings: Settings,
+    mut turn: TurnRequest,
     controls: std::sync::mpsc::Receiver<Control>,
     store: Database,
     cancel: Arc<AtomicBool>,
@@ -511,7 +494,7 @@ pub(crate) fn run_with_client(
         let mut binding = locked(&store)?
             .remote_session(summary.id)?
             .ok_or("Remote session no longer exists")?;
-        let action = settings
+        let action = turn
             .remote_action
             .take()
             .unwrap_or_else(|| json!({"type":"send"}));
@@ -601,7 +584,7 @@ pub(crate) fn run_with_client(
                     &client,
                     &machine.id,
                     &binding.project.environment_id,
-                    &settings.attachments,
+                    &turn.attachments,
                     send["commandId"]
                         .as_str()
                         .ok_or("Remote command identity is missing")?,
@@ -662,7 +645,11 @@ pub(crate) fn run_with_client(
             let running = snapshot["status"] == "running";
             let current_approvals = approvals(&snapshot);
             let current_question = question(&snapshot);
-            let mut next = update(if running { "Working…" } else { "Ready" }, !running);
+            let mut next = if running {
+                update("Working…", None)
+            } else {
+                update("Ready", Some(End::Ready))
+            };
             next.start = latest_rows.len();
             if revision != last_revision {
                 let mut projected = snapshot.clone();
@@ -719,7 +706,7 @@ pub(crate) fn run_with_client(
                 .as_u64()
                 .unwrap_or(binding.summary.updated_at);
             journal(&store, &binding)?;
-            tx.send_blocking(next).map_err(|_| "Window closed")?;
+            tx.send_blocking(next).map_err(|_| WINDOW_CLOSED)?;
             last_revision = revision;
             if !running {
                 break;
@@ -788,7 +775,7 @@ pub(crate) fn run_with_client(
         Ok(())
     })();
     if let Err(error) = result {
-        let mut next = update(error, true);
+        let mut next = update(error, Some(End::Failed));
         // Every valid snapshot was already published. An empty error patch
         // preserves any optimistic prompt awaiting a host receipt.
         next.start = latest_rows.len();

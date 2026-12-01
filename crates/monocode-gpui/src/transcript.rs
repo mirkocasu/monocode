@@ -2905,40 +2905,36 @@ impl TranscriptView {
         &mut self,
         prompt: &str,
         settings: &monocode_core::agent::Settings,
+        turn: &monocode_core::agent::TurnRequest,
         cx: &mut Context<Self>,
     ) {
         let mut submitted = monocode_core::transcript::Transcript::default();
-        submitted.begin(if settings.internal_message {
+        submitted.begin(if turn.internal_message {
             RowRole::MonoSystem
         } else {
             RowRole::User
         });
-        submitted.rows[0].sent_at = settings
+        submitted.rows[0].sent_at = turn
             .mono_sent_at
-            .or_else(|| {
-                settings
-                    .turn_model
-                    .as_ref()
-                    .and_then(|turn| turn.started_at)
-            })
+            .or_else(|| turn.turn_model.as_ref().and_then(|info| info.started_at))
             .or(submitted.rows[0].sent_at);
         submitted.append(prompt);
-        if !settings.attachments.is_empty() {
+        if !turn.attachments.is_empty() {
             submitted.rows.push(Row {
                 role: RowRole::Attachments,
-                text: monocode_core::transcript::attachments::from_paths(&settings.attachments)
+                text: monocode_core::transcript::attachments::from_paths(&turn.attachments)
                     .to_string(),
                 first: true,
                 sent_at: None,
             });
         }
         submitted.begin(RowRole::Assistant);
-        if !settings.internal_message && !self.mono && self.visible && !cx.reduce_motion() {
+        if !turn.internal_message && !self.mono && self.visible && !cx.reduce_motion() {
             self.burst = burst::Kind::from_prompt(prompt, settings)
                 .map(|kind| burst::Burst::new(self.source.len(), kind));
         }
         if self.mono {
-            self.submitted_mono_message = settings.mono_message_id.clone();
+            self.submitted_mono_message = turn.mono_message_id.clone();
         }
         self.patch_view(self.source.len(), submitted.rows, cx);
     }

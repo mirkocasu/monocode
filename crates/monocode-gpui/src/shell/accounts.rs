@@ -120,14 +120,7 @@ impl Shell {
             }
             return;
         }
-        let mut settings = current.settings.clone();
-        settings.account = profile;
-        settings.mono = None;
-        settings.usage_limit = None;
-        settings.handoff = None;
-        settings.turns.clear();
-        settings.operator_enabled = false;
-        settings.revision = 0;
+        let settings = current.settings.for_new_session(profile);
         let cwd = current.summary.cwd.clone();
         let store = self.store.clone();
         let revision = self.navigation_revision;

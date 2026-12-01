@@ -153,7 +153,7 @@ pub fn compact(
         return Err("Send a message before compacting this chat.".into());
     }
     request.prompt = "/compact".into();
-    request.settings.attachments.clear();
+    request.turn.attachments.clear();
     run_operation(request, cancel, None, Operation::Compact, emit).map(|_| ())
 }
 
@@ -168,7 +168,7 @@ pub fn discover_commands(
     }
     request.provider_id = None;
     request.prompt.clear();
-    request.settings.attachments.clear();
+    request.turn.attachments.clear();
     let mut commands = Vec::new();
     run_operation(request, cancel, None, Operation::Commands, |events| {
         for event in events {
@@ -278,7 +278,8 @@ mod tests {
                 prompt: String::new(),
                 provider_id: None,
                 model: None,
-                settings: Settings::default(),
+                settings: Default::default(),
+                turn: Default::default(),
             });
             protocol.operation = Operation::Commands;
             let mut output = Vec::new();
@@ -307,7 +308,8 @@ mod tests {
                 prompt: "/compact".into(),
                 provider_id: Some("session".into()),
                 model: None,
-                settings: Settings::default(),
+                settings: Default::default(),
+                turn: Default::default(),
             });
             protocol.operation = Operation::Compact;
             let mut output = Vec::new();
@@ -347,7 +349,8 @@ mod tests {
             prompt: "/compact".into(),
             provider_id: Some("thread".into()),
             model: None,
-            settings: Settings::default(),
+            settings: Default::default(),
+            turn: Default::default(),
         });
         protocol.operation = Operation::Compact;
         let mut output = Vec::new();

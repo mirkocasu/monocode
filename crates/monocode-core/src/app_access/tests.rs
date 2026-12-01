@@ -24,7 +24,7 @@ fn model() -> Model {
 
 #[test]
 fn operator_launch_applies_validated_overrides_without_transferring_app_access() {
-    let mut inherited = Settings {
+    let inherited = Settings {
         model: Some("test-model".into()),
         effort: Some("low".into()),
         operator: true,
@@ -34,9 +34,6 @@ fn operator_launch_applies_validated_overrides_without_transferring_app_access()
         worktree_cwd: Some("/existing".into()),
         ..Default::default()
     };
-    inherited
-        .environment
-        .insert("MONOCODE_APP_TOKEN".into(), "private".into());
     let input = json!({"prompt":"Review","model":"test-model","runtimeMode":"read-only","effort":"high","modelSettings":{"fast":"true","custom":"b","serviceTier":"fast"}});
     let settings = launch_settings(&input, "codex", inherited, Kind::Codex, &[model()]).unwrap();
     assert_eq!(settings.access, AccessMode::ReadOnly);
@@ -47,7 +44,6 @@ fn operator_launch_applies_validated_overrides_without_transferring_app_access()
     assert_eq!(settings.worktree_cwd.as_deref(), Some("/existing"));
     assert!(!settings.operator && !settings.orchestrator && !settings.plan);
     assert!(!settings.operator_enabled);
-    assert!(settings.environment.is_empty());
     for bad in [
         json!({"model":"unknown"}),
         json!({"modelSettings":{"custom":"invalid"}}),
@@ -65,6 +61,75 @@ fn operator_launch_applies_validated_overrides_without_transferring_app_access()
         .unwrap()
         .iter()
         .any(|s| s["id"] == "reasoningEffort"));
+}
+
+#[test]
+fn a_child_session_inherits_only_the_named_choices_of_its_caller() {
+    use crate::agent::{Handoff, ProviderSwitch};
+    // Every field is spelled out, so a field added to `Settings` cannot be
+    // forgotten here: the child must not get it unless `inherited` names it.
+    let caller = Settings {
+        account: crate::accounts::Profile {
+            id: "work".into(),
+            ..Default::default()
+        },
+        usage_limit: Some(Default::default()),
+        revision: 4,
+        model: Some("test-model".into()),
+        effort: Some("low".into()),
+        access: AccessMode::Auto,
+        fast: true,
+        service_tier: Some("fast".into()),
+        thinking: Some(true),
+        model_settings: HashMap::from([("custom".into(), "a".into())]),
+        plan: true,
+        operator: true,
+        operator_enabled: true,
+        orchestrator: true,
+        new_worktree: true,
+        worktree_base: Some("main".into()),
+        worktree_cwd: Some("/existing".into()),
+        worktree_removed: true,
+        handoff: Some(Handoff {
+            from: "claude".into(),
+            brief: "carry on".into(),
+        }),
+        pending_provider_switch: Some(ProviderSwitch::default()),
+    };
+    let child = launch_settings(
+        &json!({"prompt":"Review"}),
+        "codex",
+        caller,
+        Kind::Codex,
+        &[model()],
+    )
+    .unwrap();
+    let kept = serde_json::to_value(&child).unwrap();
+    let defaults = serde_json::to_value(Settings::default()).unwrap();
+    let mut inherited: Vec<_> = kept
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(key, value)| defaults[key.as_str()] != **value)
+        .map(|(key, _)| key.as_str())
+        .collect();
+    inherited.sort_unstable();
+    assert_eq!(
+        inherited,
+        [
+            "access",
+            "account",
+            "effort",
+            "fast",
+            "model",
+            "model_settings",
+            "revision",
+            "service_tier",
+            "thinking",
+            "worktree_base",
+            "worktree_cwd"
+        ]
+    );
 }
 
 #[test]

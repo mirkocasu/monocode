@@ -49,6 +49,9 @@ for line in sys.stdin:
         model: None,
         settings: Settings {
             access: AccessMode::FullAccess,
+            ..Default::default()
+        },
+        turn: TurnRequest {
             environment: [("MONOCODE_TEST_CAPABILITY".into(), "private".into())].into(),
             attachments: vec![dir.path().join("private-file")],
             ..Default::default()

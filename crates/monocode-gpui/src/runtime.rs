@@ -1,4 +1,4 @@
-use monocode_core::agent::{Approval, Control, Settings};
+use monocode_core::agent::{Control, Landing, Settings, TurnRequest};
 use monocode_core::transcript::{Role as RowRole, set_tool_call, tool_call, tool_calls};
 use monocode_core::{
     provider::{self, Event, Kind, Request},
@@ -18,45 +18,39 @@ mod handoff;
 mod handoff_tests;
 mod persistence;
 pub(crate) mod remote;
+mod update;
 mod visual_discovery;
 #[cfg(all(test, unix))]
 mod visual_tests;
 use persistence::PendingSave;
+pub(crate) use update::{End, Update, coalesce};
 pub(crate) type Database = Arc<Mutex<Store>>;
+
+/// Runs a turn's worker, which blocks for the whole turn, on a thread of its
+/// own: a fixed-size background pool would otherwise starve behind long turns.
+/// The test executor drives its tasks deterministically, so tests keep it.
+pub(crate) fn spawn_worker(cx: &gpui::App, work: impl FnOnce() + Send + 'static) {
+    #[cfg(test)]
+    cx.background_executor()
+        .spawn(async move { work() })
+        .detach();
+    #[cfg(not(test))]
+    {
+        let _ = cx;
+        std::thread::Builder::new()
+            .name("monocode-turn".into())
+            .spawn(work)
+            .expect("the turn worker thread starts");
+    }
+}
 struct TurnInput {
     summary: Session,
     prompt: String,
     settings: Settings,
+    launch: TurnRequest,
 }
-pub(crate) struct Update {
-    pub(crate) worktree_cwd: Option<String>,
-    pub(crate) commands: Option<Vec<provider::NativeCommand>>,
-    pub(crate) provider_turn_id: Option<String>,
-    pub(crate) turn_ready: bool,
-    pub(crate) follow_up_delivered: Vec<String>,
-    pub(crate) follow_up_errors: Vec<(String, String)>,
-    pub(crate) delivered: Option<String>,
-    pub(crate) start: usize,
-    pub(crate) rows: Vec<Row>,
-    pub(crate) provider_id: Option<String>,
-    pub(crate) model: Option<String>,
-    pub(crate) config_model: Option<String>,
-    pub(crate) config_settings: Option<std::collections::HashMap<String, String>>,
-    /// A title the host changed since the last update; never written back.
-    pub(crate) title: Option<String>,
-    pub(crate) context: Option<monocode_core::context::Usage>,
-    pub(crate) metrics: Option<monocode_core::agent::TurnMetrics>,
-    pub(crate) usage_limit: Option<monocode_core::usage::Limit>,
-    /// The tasks a yielded turn still waits on, when that changed.
-    pub(crate) background: Option<Vec<provider::BackgroundTask>>,
-    pub(crate) approvals: Vec<Approval>,
-    pub(crate) approvals_resolved: Vec<String>,
-    pub(crate) questions: Vec<monocode_core::agent::Question>,
-    pub(crate) questions_resolved: Vec<String>,
-    pub(crate) handoff: Option<Option<monocode_core::agent::Handoff>>,
-    pub(crate) status: String,
-    pub(crate) finished: bool,
-}
+/// What `publish` fails with when the conversation's window is gone.
+pub(crate) const WINDOW_CLOSED: &str = "Window closed";
 fn publish(
     tx: &async_channel::Sender<Update>,
     cancel: &AtomicBool,
@@ -64,11 +58,11 @@ fn publish(
 ) -> Result<(), String> {
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return Err("Stopped".into());
+            return Err(provider::STOPPED.into());
         }
         match tx.try_send(update) {
             Ok(()) => return Ok(()),
-            Err(async_channel::TrySendError::Closed(_)) => return Err("Window closed".into()),
+            Err(async_channel::TrySendError::Closed(_)) => return Err(WINDOW_CLOSED.into()),
             Err(async_channel::TrySendError::Full(value)) => update = value,
         }
         std::thread::sleep(Duration::from_millis(4));
@@ -80,17 +74,24 @@ pub(crate) fn locked(store: &Database) -> Result<std::sync::MutexGuard<'_, Store
         .map_err(|_| "Native session store unavailable".into())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Mirrors the turn worker inputs: the turn, its channels and its stores"
+)]
 pub(crate) fn run_turn(
     summary: Session,
     prompt: String,
     settings: Settings,
+    launch: TurnRequest,
     controls: std::sync::mpsc::Receiver<Control>,
     store: Database,
     cancel: Arc<AtomicBool>,
     tx: async_channel::Sender<Update>,
 ) {
     if summary.cwd.starts_with("remote://") {
-        remote::run(summary, prompt, settings, controls, store, cancel, tx);
+        remote::run(
+            summary, prompt, settings, launch, controls, store, cancel, tx,
+        );
         return;
     }
     run_turn_using(
@@ -98,6 +99,7 @@ pub(crate) fn run_turn(
             summary,
             prompt,
             settings,
+            launch,
         },
         controls,
         store,
@@ -119,6 +121,7 @@ fn run_turn_using(
         summary,
         prompt,
         mut settings,
+        mut launch,
     } = input;
     if settings.account.root.is_none() && settings.account.id != monocode_core::accounts::DEFAULT {
         settings.account.root = locked(&store)
@@ -174,26 +177,22 @@ fn run_turn_using(
         persisted.plan = false;
         persisted.operator = false;
         persisted.orchestrator = false;
-        let start = transcript.begin(if settings.internal_message {
+        let start = transcript.begin(if launch.internal_message {
             RowRole::MonoSystem
         } else {
             RowRole::User
         });
-        if let Some(at) = settings
-            .turn_model
-            .as_ref()
-            .and_then(|turn| turn.started_at)
-        {
+        if let Some(at) = launch.turn_model.as_ref().and_then(|info| info.started_at) {
             transcript.rows[start].sent_at = Some(at);
         }
-        if settings.mono.is_some()
-            && let Some(at) = settings.mono_sent_at
+        if launch.mono.is_some()
+            && let Some(at) = launch.mono_sent_at
         {
             transcript.rows[start].sent_at = Some(at);
         }
         let started_at = transcript.rows[start].sent_at;
         transcript.append(&prompt);
-        transcript.attach_files(&settings.attachments);
+        transcript.attach_files(&launch.attachments);
         // Show the working receipt while connecting, before the first token.
         transcript.begin(RowRole::Assistant);
         // Keep the already painted prompt in the failure replay even if saving
@@ -202,13 +201,13 @@ fn run_turn_using(
         {
             let rows = &transcript.rows[start..];
             let store = locked(&store)?;
-            match settings.mono_message_id.as_deref() {
+            match launch.mono_message_id.as_deref() {
                 Some(message) => store.deliver_follow_up(summary.id, start, rows, message)?,
                 None => store.write_rows(summary.id, start, rows)?,
             }
         }
         let mut info =
-            settings
+            launch
                 .turn_model
                 .clone()
                 .unwrap_or_else(|| monocode_core::agent::TurnInfo {
@@ -225,44 +224,24 @@ fn run_turn_using(
             .map_or(0, |at| at + 1);
         persistence::save_turn_receipt(&store, summary.id, turn, info.clone())?;
         turn_receipt = Some((turn, info));
-        initial_delivery = settings.mono_message_id.clone();
+        initial_delivery = launch.mono_message_id.clone();
         let creating_worktree = settings.new_worktree && settings.worktree_cwd.is_none();
         publish(
             &tx,
             &cancel,
             Update {
-                worktree_cwd: None,
-                commands: None,
-                provider_turn_id: None,
-                turn_ready: false,
-                follow_up_delivered: Vec::new(),
-                follow_up_errors: Vec::new(),
-                delivered: settings.mono_message_id.clone(),
-                start,
-                rows: transcript.rows[start..].to_vec(),
-                provider_id: None,
-                model: None,
-                config_model: None,
-                config_settings: None,
-                title: None,
-                context: None,
-                metrics: None,
-                usage_limit: None,
-                background: None,
-                approvals: Vec::new(),
-                approvals_resolved: Vec::new(),
-                questions: Vec::new(),
-                questions_resolved: Vec::new(),
-                handoff: None,
-                status: if creating_worktree {
-                    "Creating worktree…"
-                } else if settings.pending_provider_switch.is_some() {
-                    "Preparing handoff…"
-                } else {
-                    "Connecting…"
-                }
-                .into(),
-                finished: false,
+                delivered: launch.mono_message_id.clone(),
+                ..Update::rows(
+                    start,
+                    &transcript.rows[start..],
+                    if creating_worktree {
+                        "Creating worktree…"
+                    } else if settings.pending_provider_switch.is_some() {
+                        "Preparing handoff…"
+                    } else {
+                        "Connecting…"
+                    },
+                )
             },
         )?;
         if creating_worktree {
@@ -287,30 +266,7 @@ fn run_turn_using(
                 &cancel,
                 Update {
                     worktree_cwd: Some(cwd),
-                    commands: None,
-                    provider_turn_id: None,
-                    turn_ready: false,
-                    follow_up_delivered: Vec::new(),
-                    follow_up_errors: Vec::new(),
-                    delivered: None,
-                    start: transcript.rows.len(),
-                    rows: Vec::new(),
-                    provider_id: None,
-                    model: None,
-                    config_model: None,
-                    config_settings: None,
-                    title: None,
-                    context: None,
-                    metrics: None,
-                    usage_limit: None,
-                    background: None,
-                    approvals: Vec::new(),
-                    approvals_resolved: Vec::new(),
-                    questions: Vec::new(),
-                    questions_resolved: Vec::new(),
-                    handoff: None,
-                    status: "Connecting…".into(),
-                    finished: false,
+                    ..Update::rows(transcript.rows.len(), &[], "Connecting…")
                 },
             )?;
         }
@@ -331,33 +287,11 @@ fn run_turn_using(
             publish(
                 &tx,
                 &cancel,
-                Update {
-                    worktree_cwd: None,
-                    commands: None,
-                    provider_turn_id: None,
-                    turn_ready: false,
-                    follow_up_delivered: Vec::new(),
-                    follow_up_errors: Vec::new(),
-                    delivered: None,
-                    start: transfer_row,
-                    rows: transcript.rows[transfer_row..].to_vec(),
-                    provider_id: None,
-                    model: None,
-                    config_model: None,
-                    config_settings: None,
-                    title: None,
-                    context: None,
-                    metrics: None,
-                    usage_limit: None,
-                    background: None,
-                    approvals: Vec::new(),
-                    approvals_resolved: Vec::new(),
-                    questions: Vec::new(),
-                    questions_resolved: Vec::new(),
-                    handoff: None,
-                    status: "Preparing handoff…".into(),
-                    finished: false,
-                },
+                Update::rows(
+                    transfer_row,
+                    &transcript.rows[transfer_row..],
+                    "Preparing handoff…",
+                ),
             )?;
             let root = locked(&store)?.data_dir().map(std::path::Path::to_path_buf);
             let prepared = handoff::prepare(
@@ -392,31 +326,12 @@ fn run_turn_using(
                 &tx,
                 &cancel,
                 Update {
-                    worktree_cwd: None,
-                    commands: None,
-                    provider_turn_id: None,
-                    turn_ready: false,
-                    follow_up_delivered: Vec::new(),
-                    follow_up_errors: Vec::new(),
-                    delivered: None,
-                    start: transfer_row,
-                    rows: transcript.rows[transfer_row..].to_vec(),
-                    provider_id: None,
-                    model: None,
-                    config_model: None,
-                    config_settings: None,
-                    title: None,
-                    context: None,
-                    metrics: None,
-                    usage_limit: None,
-                    background: None,
-                    approvals: Vec::new(),
-                    approvals_resolved: Vec::new(),
-                    questions: Vec::new(),
-                    questions_resolved: Vec::new(),
                     handoff: Some(Some(prepared)),
-                    status: "Connecting…".into(),
-                    finished: false,
+                    ..Update::rows(
+                        transfer_row,
+                        &transcript.rows[transfer_row..],
+                        "Connecting…",
+                    )
                 },
             )?;
         }
@@ -431,14 +346,14 @@ fn run_turn_using(
         })?;
         // These providers parse slash arguments themselves. App context before
         // the command would turn it into an ordinary message instead.
-        let prompt = settings.prepared_prompt.take().unwrap_or(prompt);
+        let prompt = launch.prepared_prompt.take().unwrap_or(prompt);
         let raw_native_command = matches!(kind, Kind::Omp | Kind::Devin)
             && provider::native_prompt(kind, &prompt)
                 .trim_start()
                 .starts_with('/');
         let prompt = if raw_native_command {
             prompt
-        } else if let Some(mono) = &settings.mono {
+        } else if let Some(mono) = &launch.mono {
             let files = monocode_core::mono::load_files(&mono.root, &mono.mono)?;
             let rotated = provider_id.is_some() && context.ratio().is_some_and(|r| r >= 0.8);
             if rotated {
@@ -510,7 +425,7 @@ fn run_turn_using(
             prompt
         };
         let cwd = settings.worktree_cwd.as_deref().unwrap_or(&summary.cwd);
-        if settings.mono.is_none()
+        if launch.mono.is_none()
             && cwd != "~"
             && let Some(store) = monocode_core::checkpoint::store()
         {
@@ -528,8 +443,8 @@ fn run_turn_using(
             kind,
             &prompt,
             cwd,
-            &settings.attachments,
-            &settings.disabled_skill_paths,
+            &launch.attachments,
+            &launch.disabled_skill_paths,
         )?;
         if !raw_native_command && prompt.contains("@note:") {
             let notes = locked(&store)?.notes()?;
@@ -561,16 +476,16 @@ fn run_turn_using(
             );
         }
         // Every foreground session receives an independent visual capability.
-        // This happens after configuration was persisted, and Settings' env is
+        // This happens after configuration was persisted, and the turn's env is
         // transport-only, so credentials never enter saved conversation settings.
-        let visual_bridge = if !settings.text_only && !raw_native_command {
+        let visual_bridge = if !launch.text_only && !raw_native_command {
             Some(monocode_core::visual_bridge::Server::start(summary.id)?)
         } else {
             None
         };
         if let Some(visual_bridge) = &visual_bridge {
             let executable = std::env::current_exe().map_err(|e| e.to_string())?;
-            settings
+            launch
                 .environment
                 .extend(visual_bridge.environment(&executable));
             visual_introduction = visual_discovery::Discovery::prepare(
@@ -598,6 +513,7 @@ fn run_turn_using(
             provider_id: provider_id.clone(),
             model: settings.model.clone(),
             settings,
+            turn: launch,
         };
         let mut tool_rows = std::collections::HashMap::new();
         let result = provider::run_with_controls(
@@ -608,7 +524,7 @@ fn run_turn_using(
                 // Cancellation freezes the transcript, even while the native
                 // provider drains its interrupt acknowledgement.
                 if cancel.load(Ordering::Relaxed) {
-                    return Err("Stopped".into());
+                    return Err(provider::STOPPED.into());
                 }
                 let publications = visual_bridge
                     .as_ref()
@@ -759,18 +675,18 @@ fn run_turn_using(
                                 let store = locked(&store)?;
                                 let mut settings =
                                     store.agent_settings(summary.id)?.unwrap_or_default();
-                                if let Some(pending) = settings.pending_provider_switch.as_mut()
-                                    && pending.from == summary.provider
-                                    && pending.account.id == source_account
+                                let current = store
+                                    .session(summary.id)?
+                                    .map(|session| session.provider)
+                                    .unwrap_or_default();
+                                match settings.landing(&current, &summary.provider, &source_account)
                                 {
-                                    pending.provider_id = Some(id.clone());
-                                    store.save_agent_settings(summary.id, &settings)?;
-                                } else if settings.account.id == source_account
-                                    && store
-                                        .session(summary.id)?
-                                        .is_some_and(|session| session.provider == summary.provider)
-                                {
-                                    store.provider_id(summary.id, &id)?;
+                                    Landing::Outgoing(pending) => {
+                                        pending.provider_id = Some(id.clone());
+                                        store.save_agent_settings(summary.id, &settings)?;
+                                    }
+                                    Landing::Selected => store.provider_id(summary.id, &id)?,
+                                    Landing::Elsewhere => {}
                                 }
                                 provider_id = Some(id.clone());
                                 changed_id = Some(id);
@@ -784,23 +700,24 @@ fn run_turn_using(
                             let store = locked(&store)?;
                             let mut settings =
                                 store.agent_settings(summary.id)?.unwrap_or_default();
-                            if let Some(pending) = settings.pending_provider_switch.as_mut()
-                                && pending.from == summary.provider
-                                && pending.account.id == source_account
-                            {
-                                if let Some(id) = &changed_model {
-                                    pending.model = Some(id.clone());
+                            let current = store
+                                .session(summary.id)?
+                                .map(|session| session.provider)
+                                .unwrap_or_default();
+                            match settings.landing(&current, &summary.provider, &source_account) {
+                                Landing::Outgoing(pending) => {
+                                    if let Some(id) = &changed_model {
+                                        pending.model = Some(id.clone());
+                                    }
+                                    pending.model_settings.extend(model_settings.clone());
                                 }
-                                pending.model_settings.extend(model_settings.clone());
-                            } else if settings.account.id == source_account
-                                && store
-                                    .session(summary.id)?
-                                    .is_some_and(|session| session.provider == summary.provider)
-                            {
-                                if let Some(id) = &changed_model {
-                                    settings.model = Some(id.clone());
+                                Landing::Selected => {
+                                    if let Some(id) = &changed_model {
+                                        settings.model = Some(id.clone());
+                                    }
+                                    settings.model_settings.extend(model_settings.clone());
                                 }
-                                settings.model_settings.extend(model_settings.clone());
+                                Landing::Elsewhere => {}
                             }
                             store.save_agent_settings(summary.id, &settings)?;
                             if changed_model.is_some() {
@@ -884,31 +801,24 @@ fn run_turn_using(
                         &tx,
                         &cancel,
                         Update {
-                            worktree_cwd: None,
                             commands,
                             provider_turn_id,
                             turn_ready,
                             follow_up_delivered,
                             follow_up_errors,
-                            delivered: None,
-                            start,
-                            rows: transcript.rows[start..].to_vec(),
                             provider_id: changed_id,
                             model,
                             config_model,
                             config_settings,
-                            title: None,
                             context: context_changed.then_some(context),
                             metrics,
-                            usage_limit: None,
                             background,
                             approvals,
                             approvals_resolved,
                             questions,
                             questions_resolved,
                             handoff,
-                            status,
-                            finished: false,
+                            ..Update::rows(start, &transcript.rows[start..], status)
                         },
                     )
                 })();
@@ -940,8 +850,10 @@ fn run_turn_using(
         }
         result
     })();
-    let cancelled =
-        cancel.load(Ordering::Relaxed) || result.as_ref().is_err_and(|error| error == "Stopped");
+    let cancelled = cancel.load(Ordering::Relaxed)
+        || result
+            .as_ref()
+            .is_err_and(|error| provider::is_stopped(error));
     let handoff = prepared_handoff.map(|mut ready| {
         if handoff_accepted {
             None
@@ -1012,20 +924,17 @@ fn run_turn_using(
             store.finish_turn(&session, cwd, id)
         });
     }
-    let (start, rows, mut status) = if !history_loaded {
+    let (start, rows, mut status, mut end) = if !history_loaded {
         // A rejected preflight has no row baseline. Writing an error at row 0
         // would replace a real conversation's first saved message.
-        (
-            0,
-            Vec::new(),
-            if cancelled {
-                "Ready".into()
-            } else {
-                result
-                    .err()
-                    .unwrap_or_else(|| "Conversation was not loaded".into())
-            },
-        )
+        if cancelled {
+            (0, Vec::new(), "Ready".into(), End::Ready)
+        } else {
+            let error = result
+                .err()
+                .unwrap_or_else(|| "Conversation was not loaded".into());
+            (0, Vec::new(), error, End::Failed)
+        }
     } else if let Err(error) = result
         && !cancelled
     {
@@ -1042,22 +951,28 @@ fn run_turn_using(
             Ok(()) => error,
             Err(storage) => format!("{error} · Saving failed: {storage}"),
         };
-        (start, transcript.rows[start..].to_vec(), error)
+        (start, transcript.rows[start..].to_vec(), error, End::Failed)
     } else {
         if final_start < transcript.rows.len() {
             pending.changed(final_start);
         }
-        let status = pending
-            .flush(
-                &store,
-                summary.id,
-                &transcript,
-                &context,
-                std::time::Instant::now(),
-            )
-            .map(|_| "Ready".into())
-            .unwrap_or_else(|error| format!("Saving failed: {error}"));
-        (final_start, transcript.rows[final_start..].to_vec(), status)
+        let saved = pending.flush(
+            &store,
+            summary.id,
+            &transcript,
+            &context,
+            std::time::Instant::now(),
+        );
+        let (status, end) = match saved {
+            Ok(()) => ("Ready".into(), End::Ready),
+            Err(error) => (format!("Saving failed: {error}"), End::Failed),
+        };
+        (
+            final_start,
+            transcript.rows[final_start..].to_vec(),
+            status,
+            end,
+        )
     };
     // Settle provenance in storage before notifying the view, including when
     // its window has closed or the provider was cancelled.
@@ -1068,10 +983,12 @@ fn run_turn_using(
         info.completed_at = info.started_at.map(|_| completed);
         if let Err(error) = persistence::save_turn_receipt(&store, summary.id, turn, info) {
             status = format!("{status} · Saving turn metadata failed: {error}");
+            end = End::Failed;
         }
     }
     if let Err(error) = handoff_save {
         status = format!("{status} · Saving handoff failed: {error}");
+        end = End::Failed;
     }
     // Final status must still arrive after cancellation. Dropping a window closes
     // the receiver, so the worker never keeps a closed viewport alive.
@@ -1079,30 +996,13 @@ fn run_turn_using(
         // A stop can make the UI skip intermediate updates. Keep the created
         // checkout in the final receipt so the next Send cannot create it twice.
         worktree_cwd: created_worktree,
-        commands: None,
-        provider_turn_id: None,
-        turn_ready: false,
         follow_up_delivered: accepted_messages,
-        follow_up_errors: Vec::new(),
         delivered: initial_delivery,
-        start,
-        rows,
         provider_id,
-        model: None,
-        config_model: None,
-        config_settings: None,
-        title: None,
-        context: None,
-        metrics: None,
         usage_limit: if cancelled { None } else { usage_limit },
-        background: None,
-        approvals: Vec::new(),
-        approvals_resolved: Vec::new(),
-        questions: Vec::new(),
-        questions_resolved: Vec::new(),
         handoff,
-        status,
-        finished: true,
+        end: Some(end),
+        ..Update::rows(start, &rows, status)
     });
 }
 

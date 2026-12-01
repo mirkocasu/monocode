@@ -67,8 +67,8 @@ impl Conversation {
                 .btw
                 .as_ref()
                 .is_some_and(|sheet| sheet.read(cx).is_open() || sheet.read(cx).is_running()),
-            Blocker::Status => self.status != "Ready",
-            Blocker::Mono => self.settings.mono.is_some(),
+            Blocker::Status => !self.is_ready(),
+            Blocker::Mono => self.mono.is_some(),
             Blocker::Remote => self.is_remote(),
             Blocker::AccountSwitch => self.account_switching,
             Blocker::PreparingWorktree => self.preparing_worktree,

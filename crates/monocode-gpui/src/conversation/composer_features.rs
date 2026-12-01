@@ -32,7 +32,7 @@ pub(super) fn set_turn_mode(settings: &mut Settings, mode: Option<input::Command
 
 impl Conversation {
     pub(crate) fn request_folder(&mut self, cx: &mut Context<Self>) {
-        if self.settings.mono.is_none() {
+        if self.mono.is_none() {
             self.completion
                 .update(cx, |completion, cx| completion.dismiss(cx));
             cx.emit(ChooseFolder(self.composer_anchor.clone()));
@@ -329,7 +329,7 @@ impl Conversation {
             .unwrap_or(0);
         let text = monocode_core::response::prose(&rows[start..]);
         (
-            self.status == "Ready",
+            self.is_ready(),
             monocode_core::util::text::limit(&format!("{}\n{}", self.status, text), 12_000),
         )
     }
@@ -343,6 +343,7 @@ impl Conversation {
                 Blocker::Stopping,
                 Blocker::PreparingWorktree,
                 Blocker::Attaching,
+                Blocker::AccountSwitch,
                 Blocker::ComposerText,
                 Blocker::Attachments,
             ],
@@ -392,10 +393,14 @@ impl Conversation {
             self.defer_history_action(move |this, cx| this.send_coordinator_report(prompt, cx), cx);
             return;
         }
-        let internal = self.settings.internal_message;
-        self.settings.internal_message = true;
-        self.launch_prompt(prompt, cx);
-        self.settings.internal_message = internal;
+        let launch = Launch {
+            request: TurnRequest {
+                internal_message: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        self.launch_prompt(prompt, launch, cx);
     }
     pub(super) fn orchestration_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.orchestration_plan.is_none()

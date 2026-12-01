@@ -1,11 +1,13 @@
 //! UI batches stay responsive while the shared JSON transcript is saved at a
 //! bounded cadence. Delivery receipts and settled turns always flush immediately.
 use super::*;
+use monocode_core::agent::TurnReceipts;
 use std::time::Instant;
 
-// Match the desktop's routine-save window. Accepted messages and settled turns
-// still commit immediately, independently of this streaming debounce.
-const SHARED_SAVE_INTERVAL: Duration = Duration::from_millis(650);
+// Match the desktop's routine-save window, for every schema. Accepted messages
+// and settled turns still commit immediately, independently of this streaming
+// debounce.
+const SAVE_INTERVAL: Duration = Duration::from_millis(650);
 
 pub(super) struct PendingSave {
     from: Option<usize>,
@@ -38,7 +40,7 @@ impl PendingSave {
 
     pub(super) fn due(&self, boundary: bool, now: Instant) -> bool {
         (self.from.is_some() || self.context_dirty)
-            && (boundary || now.saturating_duration_since(self.last_flush) >= SHARED_SAVE_INTERVAL)
+            && (boundary || now.saturating_duration_since(self.last_flush) >= SAVE_INTERVAL)
     }
 
     pub(super) fn flush(
@@ -101,12 +103,9 @@ pub(super) fn save_turn_receipt(
     turn: usize,
     info: monocode_core::agent::TurnInfo,
 ) -> Result<(), String> {
-    let store = locked(store)?;
-    // The picker/composer may have changed during the run. Update only its
-    // immutable turn receipts, using the latest settings revision.
-    let mut settings = store.agent_settings(session)?.unwrap_or_default();
-    settings.turns.insert(turn, info);
-    store.save_agent_settings(session, &settings)
+    // The picker and composer may change during the run, so a receipt goes
+    // straight to the history it describes and never through the settings.
+    locked(store)?.save_turn_receipts(session, &TurnReceipts::from([(turn, info)]))
 }
 
 #[cfg(test)]
@@ -137,7 +136,7 @@ mod tests {
         assert!(!pending.due(false, now + Duration::from_millis(200)));
         assert!(!pending.due(false, now + Duration::from_millis(600)));
         assert!(pending.due(true, now + Duration::from_millis(200)));
-        assert!(pending.due(false, now + SHARED_SAVE_INTERVAL));
+        assert!(pending.due(false, now + SAVE_INTERVAL));
         assert!(
             locked(&store).unwrap().load(id).unwrap().rows[1]
                 .text
@@ -225,11 +224,12 @@ mod tests {
         .unwrap();
         let store = locked(&store).unwrap();
         let saved = store.agent_settings(id).unwrap().unwrap();
+        let receipts = store.turn_receipts(id).unwrap();
         assert_eq!(saved.revision, 42);
         assert_eq!(saved.model.as_deref(), Some("next-turn-model"));
-        assert_eq!(saved.turns[&1].model, "Turn Model");
-        assert_eq!(saved.turns[&1].duration_ms, 9000);
-        assert_eq!(saved.turns[&1].provider_turn_id.as_deref(), Some("turn-id"));
+        assert_eq!(receipts[&1].model, "Turn Model");
+        assert_eq!(receipts[&1].duration_ms, 9000);
+        assert_eq!(receipts[&1].provider_turn_id.as_deref(), Some("turn-id"));
         assert_eq!(store.load(id).unwrap().rows, transcript.rows);
     }
 
@@ -245,13 +245,14 @@ mod tests {
             summary,
             "Accepted before stopping".into(),
             Settings::default(),
+            TurnRequest::default(),
             controls,
             store.clone(),
             Arc::new(AtomicBool::new(true)),
             tx,
         );
         let result = rx.try_recv().unwrap();
-        assert!(result.finished);
+        assert!(result.finished());
         assert_eq!(result.status, "Ready");
         assert_eq!(result.start, history.rows.len());
         assert_eq!(result.rows.len(), 2);
@@ -274,6 +275,9 @@ mod tests {
             "Unsent".into(),
             Settings {
                 worktree_removed: true,
+                ..Default::default()
+            },
+            TurnRequest {
                 mono_message_id: Some("not-accepted".into()),
                 ..Default::default()
             },
@@ -283,7 +287,7 @@ mod tests {
             tx,
         );
         let result = rx.try_recv().unwrap();
-        assert!(result.finished);
+        assert!(result.finished());
         assert!(result.status.contains("worktree"));
         assert!(result.rows.is_empty());
         assert!(
@@ -342,13 +346,14 @@ mod tests {
                 new_worktree: true,
                 ..Default::default()
             },
+            TurnRequest::default(),
             controls,
             store.clone(),
             Arc::new(AtomicBool::new(false)),
             tx,
         );
         let first = rx.try_recv().unwrap();
-        assert!(!first.finished);
+        assert!(!first.finished());
         assert_eq!(first.status, "Creating worktree…");
         assert_eq!(first.rows[0].text, "Create the checkout");
         assert!(first.worktree_cwd.is_none());
@@ -356,7 +361,7 @@ mod tests {
         let cwd = created.worktree_cwd.unwrap();
         assert!(std::path::Path::new(&cwd).is_dir());
         let finished = rx.try_recv().unwrap();
-        assert!(finished.finished);
+        assert!(finished.finished());
         assert_eq!(finished.worktree_cwd.as_deref(), Some(cwd.as_str()));
         let store = locked(&store).unwrap();
         let settings = store.agent_settings(id).unwrap().unwrap();

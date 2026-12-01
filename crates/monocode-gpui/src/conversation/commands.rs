@@ -75,7 +75,7 @@ impl Conversation {
         });
         self.completion
             .update(cx, |completion, cx| completion.dismiss(cx));
-        self.launch_message(message, cx);
+        self.launch_message(message, None, cx);
     }
 
     pub(super) fn compact_context(&mut self, cx: &mut Context<Self>) {
@@ -134,9 +134,13 @@ impl Conversation {
             Ok(None) => {}
         }
         self.attach_account(cx);
-        let mut settings = self.settings.clone();
-        settings.environment.extend(self.app_environment.clone());
-        settings.disable_claude_hooks = cx
+        let settings = self.settings.clone();
+        let mut turn = TurnRequest {
+            environment: self.mono_environment.clone(),
+            ..Default::default()
+        };
+        turn.environment.extend(self.app_environment.clone());
+        turn.disable_claude_hooks = cx
             .try_global::<crate::settings::Preferences>()
             .is_some_and(|preferences| !preferences.claude_hooks);
         let cwd = self.execution_cwd().to_owned();
@@ -192,6 +196,7 @@ impl Conversation {
                     provider_id,
                     model,
                     settings,
+                    turn,
                 };
                 provider::compact(request, cancel, |events| {
                     for event in events {
@@ -258,10 +263,10 @@ impl Conversation {
                         }
                         "Ready".into()
                     }
-                    Err(error) if error == "Stopped" => "Ready".into(),
+                    Err(error) if monocode_core::provider::is_stopped(&error) => "Ready".into(),
                     Err(error) => error,
                 };
-                if this.status == "Ready" {
+                if this.is_ready() {
                     this.run_history_actions(cx);
                     this.pump_follow_ups(cx);
                 }

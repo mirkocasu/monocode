@@ -94,6 +94,7 @@ enum Target {
 struct Saved {
     id: i64,
     settings: Settings,
+    receipts: monocode_core::agent::TurnReceipts,
     rows: Vec<Row>,
     harness: String,
     cwd: String,
@@ -1001,7 +1002,7 @@ impl Shell {
         let snapshot = Snapshot {
             usage_limit: chat.mobile_usage_limit(cx),
             rows: chat.transcript.read(cx).source_rows(),
-            turns: &chat.settings.turns,
+            turns: &chat.receipts,
             cwd: &chat.summary.cwd,
             harness: &chat.summary.provider,
             model: chat.mobile_model().map(str::to_owned),
@@ -1038,6 +1039,7 @@ impl Shell {
                 return Ok(Arc::new(Saved {
                     id: 0,
                     settings: Settings::default(),
+                    receipts: Default::default(),
                     rows: Vec::new(),
                     harness: String::new(),
                     cwd: String::new(),
@@ -1050,6 +1052,7 @@ impl Shell {
             let rows = store.load(id)?.rows;
             let history = store.history_before(id)?;
             let settings = store.agent_settings(id)?.unwrap_or_default();
+            let receipts = store.turn_receipts(id)?;
             let (harness, cwd) = match summary {
                 Some(summary) => (summary.provider, summary.cwd),
                 None => store
@@ -1060,6 +1063,7 @@ impl Shell {
             Ok(Arc::new(Saved {
                 id,
                 settings,
+                receipts,
                 rows,
                 harness,
                 cwd,
@@ -2296,16 +2300,19 @@ fn older_page(
 fn saved_snapshot(saved: &Saved) -> Snapshot<'_> {
     Snapshot {
         usage_limit: crate::conversation::mobile_usage_state(
-            saved.id,
-            &saved.harness,
-            saved.settings.model.as_deref(),
-            &saved.settings,
+            crate::conversation::MobileUsage {
+                session_id: saved.id,
+                provider: &saved.harness,
+                model: saved.settings.model.as_deref(),
+                settings: &saved.settings,
+                receipts: &saved.receipts,
+                busy: false,
+                remote: saved.cwd.starts_with("remote://"),
+            },
             saved.settings.usage_limit.as_ref(),
-            false,
-            saved.cwd.starts_with("remote://"),
         ),
         rows: &saved.rows,
-        turns: &saved.settings.turns,
+        turns: &saved.receipts,
         cwd: &saved.cwd,
         harness: &saved.harness,
         model: saved.settings.model.clone(),
@@ -2578,7 +2585,7 @@ mod tests {
         window.update(cx, |shell, window, cx| {
             let store = locked(&shell.store).unwrap();
             let summary = shell.session_summaries[&id].clone();
-            let saved = Saved { id, settings: store.agent_settings(id).unwrap().unwrap(), rows: store.load(id).unwrap().rows, harness: summary.provider, cwd: summary.cwd, history: None, mono: None, launches: HashMap::new() };
+            let saved = Saved { id, settings: store.agent_settings(id).unwrap().unwrap(), receipts: Default::default(), rows: store.load(id).unwrap().rows, harness: summary.provider, cwd: summary.cwd, history: None, mono: None, launches: HashMap::new() };
             drop(store);
             let from_disk = saved_snapshot(&saved).usage_limit;
             let live = shell.with_live_snapshot(&Target::Session(id), cx, |s| s.usage_limit.clone()).unwrap();
@@ -2589,7 +2596,7 @@ mod tests {
             assert!(shell.mobile_session_command("session.resumeUsageAtReset", &params, window, cx).unwrap_err().contains("changed"));
             shell.sessions[&id].update(cx, |v, _| {
                 v.settings.usage_limit.as_mut().unwrap().resets_at = None;
-                v.settings.mono = Some(monocode_core::agent::MonoContext { mono: Default::default(), root: "/fixture".into(), executable: "/fixture/binary".into() });
+                v.mono = Some(monocode_core::agent::MonoContext { mono: Default::default(), root: "/fixture".into(), executable: "/fixture/binary".into() });
             });
             let token = shell.sessions[&id].read(cx).mobile_usage_limit(cx)["token"].clone();
             let params = json!({"conversationId":conversation, "token":token});
@@ -2613,6 +2620,7 @@ mod tests {
                 }),
                 ..Default::default()
             },
+            receipts: Default::default(),
             rows: Vec::new(),
             harness: "codex".into(),
             cwd: "/fixture".into(),

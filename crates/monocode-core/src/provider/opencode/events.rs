@@ -992,6 +992,7 @@ mod tests {
             provider_id: None,
             model: None,
             settings: Default::default(),
+            turn: Default::default(),
         };
         (
             State::new(request, "ours".into(), false),
@@ -1064,6 +1065,7 @@ mod tests {
             provider_id: None,
             model: None,
             settings: Default::default(),
+            turn: Default::default(),
         };
         let mut state = State::new(request, "ours".into(), false);
         let asked = json!({"type":"permission.asked","properties":{

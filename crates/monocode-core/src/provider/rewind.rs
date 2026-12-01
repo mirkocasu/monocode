@@ -45,7 +45,7 @@ pub fn rewind_last_turn(
     request: Request,
     before_turn: Option<&str>,
 ) -> Result<String, RewindError> {
-    if !supports_rewind(request.kind) || request.settings.text_only {
+    if !supports_rewind(request.kind) || request.turn.text_only {
         return Err("This provider does not support editing the last turn".into());
     }
     if request.kind == Kind::OpenCode {
@@ -270,6 +270,7 @@ mod tests {
             provider_id: Some("thread".into()),
             model: None,
             settings: Default::default(),
+            turn: Default::default(),
         };
         let (done, result) = mpsc::channel();
         thread::spawn(move || {
@@ -305,11 +306,10 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut settings = Settings::default();
-        settings
-            .environment
+        let mut turn = TurnRequest::default();
+        turn.environment
             .insert("SEEN".into(), seen.display().to_string());
-        settings.mono = Some(crate::agent::MonoContext {
+        turn.mono = Some(crate::agent::MonoContext {
             mono: Default::default(),
             root: dir.path().join("monos"),
             executable: "monocode".into(),
@@ -322,7 +322,8 @@ mod tests {
             prompt: String::new(),
             provider_id: Some("thread".into()),
             model: None,
-            settings,
+            settings: Settings::default(),
+            turn,
         };
         assert!(rewind_last_turn(request, None).is_err());
         assert_eq!(

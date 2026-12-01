@@ -471,7 +471,7 @@ impl Completion {
         let cancel = self.cancel.clone();
         let work = cx.background_executor().spawn(async move {
             if cancel.load(Ordering::Relaxed) {
-                return Err("Stopped".into());
+                return Err(monocode_core::provider::STOPPED.into());
             }
             let Some(binary) = monocode_core::provider::resolve(provider) else {
                 return Ok(Vec::new());
@@ -486,6 +486,7 @@ impl Completion {
                     provider_id: None,
                     model: None,
                     settings: Default::default(),
+                    turn: Default::default(),
                 },
                 cancel,
             )

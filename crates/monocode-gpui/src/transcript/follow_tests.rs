@@ -145,7 +145,8 @@ fn mono_new_turn_keeps_its_pending_message_below_the_previous_answer(cx: &mut Te
             let entrance = view.pending_entrances.get("next").copied();
             view.submit_prompt(
                 "Next prompt",
-                &monocode_core::agent::Settings {
+                &Default::default(),
+                &monocode_core::agent::TurnRequest {
                     mono_message_id: Some("next".into()),
                     ..Default::default()
                 },
@@ -244,7 +245,8 @@ fn mono_pending_messages_show_thinking_and_keep_the_same_height_on_delivery(
                     view.streaming(true, cx);
                     view.submit_prompt(
                         "Next prompt",
-                        &monocode_core::agent::Settings {
+                        &Default::default(),
+                        &monocode_core::agent::TurnRequest {
                             mono_message_id: Some("next".into()),
                             ..Default::default()
                         },
@@ -575,11 +577,7 @@ fn optimistic_prompt_anchors_once_and_worker_acceptance_keeps_its_entrance(
             );
             view.visible = true;
             view.streaming(true, cx);
-            view.submit_prompt(
-                "New question",
-                &monocode_core::agent::Settings::default(),
-                cx,
-            );
+            view.submit_prompt("New question", &Default::default(), &Default::default(), cx);
             assert_eq!(view.anchor_turn, Some(2));
             assert_eq!(view.introduced_prompt, Some(2));
             assert!(
