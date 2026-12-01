@@ -7,7 +7,7 @@ mod monos;
 mod notes;
 mod remote;
 mod remote_legacy;
-pub use remote::{RemoteProject, RemoteSession, RemoteUpload};
+pub use remote::{Registered, RemoteProject, RemoteSession, RemoteUpload, HOST_OWNED};
 pub(crate) use shared::handle as desktop_session_handle;
 mod session_metadata;
 mod sessions;
@@ -29,7 +29,7 @@ pub use shared::{HistoryPage, PAGE_TURNS};
 pub use side_threads::DesktopSideThread;
 use std::path::Path;
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Session {
     pub id: i64,
     pub title: String,
@@ -90,7 +90,7 @@ impl Store {
             .flatten()
     }
     pub fn agent_settings(&self, id: i64) -> Result<Option<crate::agent::Settings>, String> {
-        let remote = id < 0 || self.remote_session(id)?.is_some();
+        let remote = id < 0 || self.is_remote_id(id)?;
         if remote {
             if let Some(raw) = self.setting(&keys::remote_agent(id))? {
                 return serde_json::from_str(&raw)
@@ -114,7 +114,7 @@ impl Store {
     /// What each finished turn of a local conversation recorded about itself.
     /// A remote host keeps its own, so there is none to read here.
     pub fn turn_receipts(&self, id: i64) -> Result<crate::agent::TurnReceipts, String> {
-        if id < 0 || self.remote_session(id)?.is_some() {
+        if id < 0 || self.is_remote_id(id)? {
             return Ok(Default::default());
         }
         self.read_turn_receipts(id)
@@ -126,7 +126,7 @@ impl Store {
         id: i64,
         receipts: &crate::agent::TurnReceipts,
     ) -> Result<(), String> {
-        if id < 0 || self.remote_session(id)?.is_some() {
+        if id < 0 || self.is_remote_id(id)? {
             return Ok(());
         }
         self.save_turns(id, receipts)
@@ -135,7 +135,7 @@ impl Store {
     /// Operator access, which only imported desktop conversations record
     /// nowhere else. Both come from one read of the history.
     pub fn history_record(&self, id: i64) -> Result<(crate::agent::TurnReceipts, bool), String> {
-        if id < 0 || self.remote_session(id)?.is_some() {
+        if id < 0 || self.is_remote_id(id)? {
             return Ok(Default::default());
         }
         self.read_history_record(id)
@@ -172,7 +172,7 @@ impl Store {
         id: i64,
         settings: &crate::agent::Settings,
     ) -> Result<(), String> {
-        if id < 0 || self.remote_session(id)?.is_some() {
+        if id < 0 || self.is_remote_id(id)? {
             return self.save_setting(
                 &keys::remote_agent(id),
                 &serde_json::to_string(settings).map_err(|e| e.to_string())?,
@@ -246,38 +246,30 @@ impl Store {
     /// The cursor for the turns before `load`'s rows, when a Mono's history
     /// is paged rather than loaded whole.
     pub fn history_before(&self, session: i64) -> Result<Option<i64>, String> {
-        if self.remote_session(session)?.is_some() {
+        if self.is_remote_id(session)? {
             return Ok(None);
         }
         self.history_cursor(session)
     }
     pub fn load(&self, session: i64) -> Result<Transcript, String> {
         if let Some(remote) = self.remote_session(session)? {
-            let Some(id) = remote.session_id.as_deref() else {
-                return Ok(Transcript::default());
+            return match remote.session_id {
+                Some(_) => Err(HOST_OWNED.into()),
+                None => Ok(Transcript::default()),
             };
-            let client = crate::remote::default_connections()?;
-            let machine = remote.machine(&client)?;
-            let mut snapshot = client.load_session(&machine.id, id)?;
-            crate::remote::attachments::qualify_snapshot(
-                &mut snapshot,
-                &remote.project.environment_id,
-                id,
-            );
-            return Self::project_remote_history(&snapshot).map(|(history, _)| history);
         }
         self.load_local(session)
     }
     pub fn write_rows(&self, session: i64, start: usize, rows: &[Row]) -> Result<(), String> {
-        if self.remote_session(session)?.is_some() {
+        if self.is_remote_id(session)? {
             return Err("Remote transcripts are owned by the host".into());
         }
         self.write_local_rows(session, start, rows)
     }
     /// Archiving preserves the transcript, provider context and configuration.
     pub fn set_archived(&self, id: i64, archived: bool) -> Result<(), String> {
-        if self.remote_session(id)?.is_some() {
-            return self.patch_remote_session(id, serde_json::json!({"archived": archived}));
+        if self.is_remote_id(id)? {
+            return self.patch_unbound(id, &serde_json::json!({"archived": archived}));
         }
         self.patch(id, &[("archived", serde_json::json!(archived))])
     }
@@ -290,8 +282,8 @@ impl Store {
             .any(|remote| remote);
         if any_remote {
             for id in ids {
-                if self.remote_session(*id)?.is_some() {
-                    self.patch_remote_session(*id, serde_json::json!({"pinned": pinned}))?;
+                if self.is_remote_id(*id)? {
+                    self.patch_unbound(*id, &serde_json::json!({"pinned": pinned}))?;
                 } else {
                     self.set_pinned(&[*id], pinned)?;
                 }
@@ -305,8 +297,8 @@ impl Store {
         id: i64,
         item: Option<&crate::session_groups::WorkItem>,
     ) -> Result<(), String> {
-        if self.remote_session(id)?.is_some() {
-            return self.patch_remote_session(id, serde_json::json!({"linkedWorkItem": item}));
+        if self.is_remote_id(id)? {
+            return self.patch_unbound(id, &serde_json::json!({"linkedWorkItem": item}));
         }
         self.patch(
             id,
@@ -339,10 +331,17 @@ impl Store {
     /// settings, reminder, queued-message copies and folder. Its recorded
     /// checkpoints are returned, to be forgotten once the store is released.
     pub fn delete(&self, id: i64) -> Result<Recordings, String> {
+        self.delete_after(id, false)
+    }
+    /// `delete` for a conversation whose host has already deleted its own.
+    pub fn delete_host_released(&self, id: i64) -> Result<Recordings, String> {
+        self.delete_after(id, true)
+    }
+    fn delete_after(&self, id: i64, host_released: bool) -> Result<Recordings, String> {
         // Resolve the names first; the persisted id is gone after deletion.
         let persisted = self.persisted_session_id(id).ok();
         let dir = self.thread_dir(id).ok().flatten();
-        self.delete_rows(id)?;
+        self.delete_rows(id, host_released)?;
         self.forget_session_keys(id)?;
         thread_files::remove_dir(dir);
         if let Some(data_dir) = self.data_dir() {
@@ -356,9 +355,12 @@ impl Store {
                 .collect(),
         ))
     }
-    fn delete_rows(&self, id: i64) -> Result<(), String> {
-        if self.remote_session(id)?.is_some() {
-            return self.delete_remote_session(id);
+    fn delete_rows(&self, id: i64, host_released: bool) -> Result<(), String> {
+        if self.is_remote_id(id)? {
+            if !host_released && self.host_binding(id)?.is_some() {
+                return Err(HOST_OWNED.into());
+            }
+            return self.drop_remote_session(id);
         }
         self.delete_local(id)
     }
@@ -372,8 +374,8 @@ impl Store {
         self.patch(id, &[("provider_session_id", serde_json::Value::Null)])
     }
     pub fn title(&self, id: i64, title: &str) -> Result<(), String> {
-        if self.remote_session(id)?.is_some() {
-            return self.patch_remote_session(id, serde_json::json!({"title": title}));
+        if self.is_remote_id(id)? {
+            return self.patch_unbound(id, &serde_json::json!({"title": title}));
         }
         self.patch(id, &[("title", serde_json::json!(title))])
     }

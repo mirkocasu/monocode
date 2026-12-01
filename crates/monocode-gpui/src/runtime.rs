@@ -1,4 +1,5 @@
 use monocode_core::agent::{Control, Landing, Settings, TurnRequest};
+use monocode_core::remote::sessions::RemoteSessions;
 use monocode_core::transcript::{Role as RowRole, set_tool_call, tool_call, tool_calls};
 use monocode_core::util::paths::is_remote_path;
 use monocode_core::{
@@ -168,7 +169,7 @@ fn run_turn_using(
                 "This provider account was removed. Choose another account to continue.".into(),
             );
         }
-        transcript = locked(&store)?.load(summary.id)?;
+        transcript = RemoteSessions::new(store.clone()).load(summary.id)?;
         history_loaded = true;
         turn_start = transcript.rows.len();
         settings.operator_enabled |= settings.operator;

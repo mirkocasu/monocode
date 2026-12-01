@@ -91,3 +91,32 @@ pub(crate) fn keep_alive_host(responses: Vec<Value>) -> (String, Arc<AtomicUsize
     });
     (endpoint, connections, server)
 }
+
+/// Reads one request, hands it to the test, and answers only once the test
+/// releases it, so the test can act while a call is in flight.
+pub(crate) fn gated_host(
+    response: Value,
+) -> (
+    String,
+    mpsc::Receiver<ReceivedRequest>,
+    mpsc::Sender<()>,
+    JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (sender, receiver) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let request = read_request(&mut reader).unwrap();
+        let _ = sender.send(request);
+        let _ = released.recv_timeout(Duration::from_secs(5));
+        let body = response.to_string();
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+    });
+    (endpoint, receiver, release, server)
+}

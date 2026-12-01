@@ -55,6 +55,7 @@ pub(crate) use mobile::{
 };
 pub(crate) use mono::QueueChanged as MonoQueueChanged;
 pub(crate) use mono::Submitted as MonoSubmitted;
+use monocode_core::remote::sessions::RemoteSessions;
 use monocode_core::util::paths::is_remote_path;
 use monocode_core::{
     agent::{AccessMode, Approval, Control, Decision, Landing, Settings, TurnRequest},
@@ -876,10 +877,11 @@ impl Conversation {
                     }))
                 });
             let receipts = record.map(|(receipts, _)| receipts);
+            let loaded = RemoteSessions::new(store.clone()).load(id);
             (
                 locked(&store)
                     .and_then(|s| {
-                        let history = s.load(id)?;
+                        let history = loaded?;
                         let edits = if mono {
                             Vec::new()
                         } else {
@@ -1844,16 +1846,21 @@ impl Conversation {
         let title = (!self.summary.has_messages).then(|| self.summary.title.clone());
         cx.background_executor()
             .spawn(async move {
-                let saved = locked(&store).and_then(|s| {
-                    s.configure_agent(id, &provider, &settings)?;
-                    if let Some(title) = title
-                        && s.agent_settings(id)?
-                            .is_some_and(|saved| saved.revision == settings.revision)
-                    {
-                        s.title(id, &title)?;
-                    }
-                    Ok(())
-                });
+                let saved = locked(&store)
+                    .and_then(|s| {
+                        s.configure_agent(id, &provider, &settings)?;
+                        let Some(title) = title else {
+                            return Ok(None);
+                        };
+                        let current = s
+                            .agent_settings(id)?
+                            .is_some_and(|saved| saved.revision == settings.revision);
+                        Ok(current.then_some(title))
+                    })
+                    .and_then(|title| match title {
+                        Some(title) => RemoteSessions::new(store.clone()).set_title(id, &title),
+                        None => Ok(()),
+                    });
                 if saved.is_ok() && remote {
                     let _ = crate::runtime::remote::configure_saved(store, id);
                 }

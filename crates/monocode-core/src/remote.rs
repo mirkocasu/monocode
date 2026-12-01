@@ -4,6 +4,7 @@ pub mod attachments;
 pub mod commands;
 pub mod protocol;
 mod resolved;
+pub mod sessions;
 mod ssh;
 pub mod ssh_askpass;
 #[cfg(test)]

@@ -84,6 +84,7 @@ use gpui::{
     MouseUpEvent, PathPromptOptions, Pixels, Point, Role, ScrollHandle, SharedString,
     StyleRefinement, Subscription, Window, actions, canvas, div, prelude::*, px, rgb, rgba,
 };
+use monocode_core::remote::sessions::RemoteSessions;
 use monocode_core::util::paths::basename;
 use monocode_core::{provider::Kind, store::Session};
 use session_groups::local_reminder_label;
@@ -1421,7 +1422,7 @@ impl Shell {
         let store = self.store.clone();
         let work = cx
             .background_executor()
-            .spawn(async move { locked(&store)?.set_archived(id, archived) });
+            .spawn(async move { RemoteSessions::new(store).set_archived(id, archived) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {

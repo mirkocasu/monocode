@@ -83,8 +83,8 @@ impl Conversation {
         let work = cx.background_executor().spawn(async move {
             // Persist the fallback before generation so a fast response cannot
             // race its initial write, and never overwrite a saved manual name.
-            let titled = locked(&store)
-                .and_then(|s| s.replace_title(id, &placeholder, &expected))
+            let titled = RemoteSessions::new(store)
+                .replace_title(id, &placeholder, &expected)
                 .unwrap_or(false);
             // GPUI unit tests use synthetic conversations. Live-provider checks
             // are opt-in; the core runner is tested with isolated CLI fixtures.
@@ -136,7 +136,7 @@ impl Conversation {
         let id = self.summary.id;
         cx.background_executor()
             .spawn(async move {
-                let _ = locked(&store).and_then(|s| s.set_work_item(id, Some(&item)));
+                let _ = RemoteSessions::new(store).set_work_item(id, Some(&item));
             })
             .detach();
         cx.emit(SessionChanged);
@@ -157,7 +157,7 @@ impl Conversation {
         let seed = seed.to_owned();
         cx.background_executor()
             .spawn(async move {
-                let _ = locked(&store).and_then(|s| s.replace_title(id, &seed, &title));
+                let _ = RemoteSessions::new(store).replace_title(id, &seed, &title);
             })
             .detach();
         cx.emit(SessionChanged);

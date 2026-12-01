@@ -343,15 +343,31 @@ impl Shell {
         cx: &mut Context<Self>,
         write: impl FnOnce(&mut monocode_core::store::Store) -> Result<(), String> + Send + 'static,
     ) {
+        self.chained_write(what, cx, move |store| write(&mut *locked(&store)?));
+    }
+    /// A write that may be a host's to make: it takes the store only for the
+    /// local half, never across the call to the host.
+    pub(super) fn remote_write(
+        &mut self,
+        what: &'static str,
+        cx: &mut Context<Self>,
+        write: impl FnOnce(&RemoteSessions) -> Result<(), String> + Send + 'static,
+    ) {
+        self.chained_write(what, cx, move |store| write(&RemoteSessions::new(store)));
+    }
+    fn chained_write(
+        &mut self,
+        what: &'static str,
+        cx: &mut Context<Self>,
+        write: impl FnOnce(Database) -> Result<(), String> + Send + 'static,
+    ) {
         let store = self.store.clone();
         let previous = self.group_writes.take();
         self.group_writes = Some(cx.spawn(async move |this, cx| {
             if let Some(previous) = previous {
                 previous.await;
             }
-            let work = cx
-                .background_executor()
-                .spawn(async move { write(&mut *locked(&store)?) });
+            let work = cx.background_executor().spawn(async move { write(store) });
             if let Err(error) = work.await {
                 let _ = this.update(cx, |this, cx| {
                     this.error = Some(format!("Could not {what}: {error}"));
@@ -583,7 +599,7 @@ impl Shell {
                         view.update(cx, |s, _| s.summary.pinned = pinned);
                     }
                 }
-                self.store_write("pin the session", cx, move |s| s.set_pinned(&ids, pinned));
+                self.remote_write("pin the session", cx, move |s| s.set_pinned(&ids, pinned));
                 self.invalidate_chrome(cx);
             }
             "rename" => self.start_rename(RenameTarget::Session(id), window, cx),
@@ -825,7 +841,7 @@ impl Shell {
                 previous.await;
             }
             let work = cx.background_executor().spawn(async move {
-                let recordings = locked(&store)?.delete(id)?;
+                let recordings = RemoteSessions::new(store).delete(id)?;
                 recordings.forget();
                 Ok::<_, String>(())
             });
@@ -961,7 +977,9 @@ impl Shell {
                                 s.rename(name.clone(), cx);
                             });
                         }
-                        self.store_write("rename the session", cx, move |s| s.title(id, &name));
+                        self.remote_write("rename the session", cx, move |s| {
+                            s.set_title(id, &name)
+                        });
                     }
                 }
                 RenameTarget::Folder(folder) => {
@@ -1728,7 +1746,7 @@ impl Shell {
         if let Some(session) = self.sessions.get(&id) {
             session.update(cx, |s, _| s.summary.work_item = item.clone());
         }
-        self.store_write("link the session", cx, move |s| {
+        self.remote_write("link the session", cx, move |s| {
             s.set_work_item(id, item.as_ref())
         });
         self.invalidate_chrome(cx);

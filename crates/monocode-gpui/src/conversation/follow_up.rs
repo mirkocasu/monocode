@@ -187,7 +187,7 @@ impl Conversation {
             );
             cx.background_executor()
                 .spawn(async move {
-                    let _ = locked(&store).and_then(|s| s.title(id, &title));
+                    let _ = RemoteSessions::new(store).set_title(id, &title);
                 })
                 .detach();
         }

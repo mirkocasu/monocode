@@ -547,7 +547,7 @@ impl Shell {
                             self.app_background(
                                 call,
                                 move |store| {
-                                    locked(&store)?.set_archived(id, true)?;
+                                    RemoteSessions::new(store).set_archived(id, true)?;
                                     Ok((
                                         json!({"sessionId":id,"archived":true}),
                                         Effect::Archive(id),

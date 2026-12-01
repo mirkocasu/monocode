@@ -26,11 +26,7 @@ impl Store {
             .filter(|summary| !hidden.contains(&summary.id))
             .map(|summary| (summary.id, summary))
             .collect();
-        sessions.extend(
-            self.remote_sessions()?
-                .into_iter()
-                .map(|(id, remote)| (id, remote.summary)),
-        );
+        sessions.extend(self.remote_summaries()?);
         let mut sessions: Vec<_> = sessions.into_values().collect();
         sessions.sort_by_key(|s| (std::cmp::Reverse(s.updated_at), std::cmp::Reverse(s.id)));
         Ok(sessions)
