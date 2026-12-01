@@ -302,18 +302,26 @@ impl Shell {
                     }
                 },
             ));
+            // The Inbox notifies on every keystroke and selection; the shell
+            // shows only its unread mark and its connections.
+            let mut shown = None;
             self.app_view_events
-                .push(cx.observe(&view, |this, inbox, cx| {
+                .push(cx.observe(&view, move |this, inbox, cx| {
+                    let inbox = inbox.read(cx);
+                    let status = (inbox.unread_count() > 0, inbox.connection_statuses());
+                    if shown.as_ref() == Some(&status) {
+                        return;
+                    }
                     if let Some(automations) = &this.automations {
-                        let connections = inbox
-                            .read(cx)
-                            .connection_statuses()
-                            .into_iter()
-                            .map(|(provider, (connected, _))| (provider, connected))
+                        let connections = status
+                            .1
+                            .iter()
+                            .map(|(provider, (connected, _))| (provider.clone(), *connected))
                             .collect();
                         automations
                             .update(cx, |view, cx| view.set_trigger_connections(connections, cx));
                     }
+                    shown = Some(status);
                     this.invalidate_chrome(cx);
                     this.sync_settings(cx);
                     cx.notify();
