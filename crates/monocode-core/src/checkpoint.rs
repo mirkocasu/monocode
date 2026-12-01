@@ -89,9 +89,10 @@ impl Store {
         }
     }
 
-    /// Runs `operation` while holding the lock of the repository `cwd` is in
-    /// (the folder itself without one). Sessions sharing a checkout, including
-    /// nested folders of it, take turns; others never wait.
+    /// Runs `operation` while holding the lock of the outermost repository
+    /// `cwd` is in (the folder itself without one). Sessions sharing a
+    /// checkout, including nested folders of it, take turns; others never
+    /// wait.
     fn exclusive<T>(
         &self,
         cwd: &str,
@@ -99,9 +100,13 @@ impl Store {
     ) -> Result<T, String> {
         let root = expand_home(Path::new(cwd.trim()));
         let root = std::fs::canonicalize(&root).unwrap_or(root);
+        // A turn marks every running turn in a folder nested with its own as
+        // shared, rewriting their reviews; a submodule or nested repository
+        // must therefore wait for the repository around it.
         let key = root
             .ancestors()
-            .find(|dir| dir.join(".git").exists())
+            .filter(|dir| dir.join(".git").exists())
+            .last()
             .unwrap_or(&root)
             .to_path_buf();
         let gate = self

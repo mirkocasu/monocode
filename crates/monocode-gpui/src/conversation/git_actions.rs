@@ -14,10 +14,8 @@ struct LastGitAction(GitAction);
 impl gpui::Global for LastGitAction {}
 
 impl Conversation {
-    /// Adds `paths` to this session's edits, resolved against its checkout;
-    /// returns the ones that were new.
-    pub(super) fn remember_session_edits(&mut self, paths: Vec<String>) -> Vec<String> {
-        let mut fresh = Vec::new();
+    /// Adds `paths` to this session's edits, resolved against its checkout.
+    pub(super) fn remember_session_edits(&mut self, paths: Vec<String>) {
         for path in paths {
             let resolved = monocode_core::files::resolve_path(
                 Path::new(&path),
@@ -27,23 +25,23 @@ impl Conversation {
             .into_owned();
             if self.session_edits_seen.insert(resolved.clone()) {
                 self.session_edits.push(resolved);
-                fresh.push(path);
             }
         }
-        fresh
     }
-    /// Reads the tool rows that changed since the last read: new edits join
+    /// Reads the tool rows that changed since the last read: their edits join
     /// the saved set, and a commit becomes the one the pill may push.
     fn absorb_work(&mut self, cx: &mut Context<Self>) {
         let work = self.transcript.update(cx, |view, _| view.read_work());
-        let fresh = self.remember_session_edits(work.paths);
-        if !fresh.is_empty() {
-            let (store, session) = (self.store.clone(), self.summary.id);
+        if !work.paths.is_empty() {
+            // Every path read is saved, even one the review or the opened
+            // window already showed: only the saved set outlives the window.
+            let (store, session, paths) = (self.store.clone(), self.summary.id, work.paths.clone());
             cx.background_executor()
                 .spawn(async move {
-                    let _ = locked(&store).and_then(|s| s.add_session_edits(session, &fresh));
+                    let _ = locked(&store).and_then(|s| s.add_session_edits(session, &paths));
                 })
                 .detach();
+            self.remember_session_edits(work.paths);
         }
         if let Some(commit) = work.commit {
             self.latest_commit = commit;
@@ -598,6 +596,73 @@ mod tests {
         assert!(
             visual.debug_bounds("changes-pill").is_some(),
             "the changes pill sits beside it"
+        );
+    }
+
+    #[gpui::test]
+    fn an_edit_the_review_showed_first_is_still_saved(cx: &mut TestAppContext) {
+        let repo = Repo::new();
+        let own = repo.0.join("own.rs").to_string_lossy().into_owned();
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut summary = store.create("codex", &repo.cwd()).unwrap();
+        summary.provider = "fixture".into();
+        let session = summary.id;
+        let store = Arc::new(Mutex::new(store));
+        let window = cx.update(|cx| {
+            input::bind(cx);
+            crate::popover::bind(cx);
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = Conversation::new(summary, store.clone(), cx);
+                    view.loaded = true;
+                    view
+                })
+            })
+            .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let file = monocode_core::checkpoint::CheckpointFile {
+            path: own.clone(),
+            relative: "own.rs".into(),
+            status: "modified".into(),
+            additions: 1,
+            deletions: 1,
+            exact: true,
+            undoable: true,
+        };
+        window
+            .update(visual, |view, _, cx| {
+                view.review.update(cx, |r, cx| r.set_files(vec![file], cx));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let mut edit = ToolCall::new("edit", "Edit");
+        edit.state = ToolState::Completed;
+        edit.input = serde_json::json!({ "file_path": own }).to_string();
+        window
+            .update(visual, |view, _, cx| {
+                assert_eq!(view.session_edits, std::slice::from_ref(&own));
+                view.transcript.update(cx, |transcript, cx| {
+                    transcript.patch(
+                        0,
+                        vec![Row {
+                            role: "tool".into(),
+                            text: serde_json::to_string(&edit).unwrap(),
+                            first: true,
+                            sent_at: None,
+                            action: None,
+                        }],
+                        cx,
+                    )
+                });
+                view.sync_review(cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert_eq!(
+            store.lock().unwrap().session_edits(session).unwrap(),
+            Some(vec![own]),
+            "the saved set outlives the window, so it holds every edit row read"
         );
     }
 

@@ -956,24 +956,43 @@ fn repositories_checkpoint_in_parallel_but_one_repository_takes_turns() {
     };
     let nested = a.repo.join("nested");
     std::fs::create_dir(&nested).unwrap();
-    store
+    let submodule = a.repo.join("vendor").join("sub");
+    std::fs::create_dir_all(&submodule).unwrap();
+    run_git(&submodule, &["init"]).unwrap();
+    run_git(&submodule, &["config", "user.name", "Test"]).unwrap();
+    run_git(
+        &submodule,
+        &["config", "user.email", "test@example.invalid"],
+    )
+    .unwrap();
+    let waiting = store
         .exclusive(a.cwd(), || {
             let other_repository = waits(b.cwd().to_owned(), "other");
             other_repository
                 .recv_timeout(std::time::Duration::from_secs(60))
                 .expect("a capture in another repository waits for this one");
             let same_repository = waits(nested.to_str().unwrap().to_owned(), "same");
+            let inner_repository = waits(submodule.to_str().unwrap().to_owned(), "inner");
             assert!(
                 same_repository
                     .recv_timeout(std::time::Duration::from_millis(300))
                     .is_err(),
                 "a folder of the locked repository must wait"
             );
-            Ok(same_repository)
+            assert!(
+                inner_repository
+                    .recv_timeout(std::time::Duration::from_millis(300))
+                    .is_err(),
+                "a repository inside the locked one must wait: their turns mark each other shared"
+            );
+            Ok([same_repository, inner_repository])
         })
-        .unwrap()
-        .recv_timeout(std::time::Duration::from_secs(60))
-        .expect("the waiting capture runs once the lock is released");
+        .unwrap();
+    for capture in waiting {
+        capture
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the waiting capture runs once the lock is released");
+    }
 }
 
 #[test]
