@@ -590,6 +590,28 @@ fn repo_checkouts<'a>(
     }
     checkouts
 }
+/// The local checkout of an item's repository, for items listed across
+/// repositories (to-dos). An Azure Boards item names only its project, so it
+/// belongs to the first checkout in that project.
+fn checkout_of<'a>(repo: &str, checkouts: &[(&'a PathBuf, String)]) -> Option<&'a PathBuf> {
+    let repo = repo.trim();
+    if repo.is_empty() {
+        return None;
+    }
+    checkouts
+        .iter()
+        .find(|(_, known)| known.eq_ignore_ascii_case(repo))
+        .or_else(|| {
+            (!repo.contains('/')).then(|| {
+                checkouts.iter().find(|(_, known)| {
+                    known
+                        .split_once('/')
+                        .is_some_and(|(project, _)| project.eq_ignore_ascii_case(repo))
+                })
+            })?
+        })
+        .map(|(project, _)| *project)
+}
 fn convert<T: Serialize, U: DeserializeOwned>(value: T) -> Result<U, String> {
     serde_json::from_value(serde_json::to_value(value).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())
@@ -715,6 +737,22 @@ impl Service {
                     )?);
                 }
                 let mut items = Vec::new();
+                let checkouts = repo_checkouts(projects, &self.cwd, |project| {
+                    match provider {
+                        "github" => github::git_github_repositories_for(project),
+                        "gitlab" => gitlab::gitlab_repo(
+                            self.data_dir.clone(),
+                            project.to_string_lossy().into_owned(),
+                        )
+                        .map(|r| vec![r]),
+                        _ => azure_devops::azure_devops_repo(
+                            self.data_dir.clone(),
+                            project.to_string_lossy().into_owned(),
+                        )
+                        .map(|r| vec![r]),
+                    }
+                    .ok()
+                });
                 if state.filters.assigned_to_me && provider != "github" {
                     for kind in ["issue", "pr"] {
                         let rows: Vec<Item> = if provider == "gitlab" {
@@ -732,27 +770,14 @@ impl Service {
                         };
                         items.extend(rows.into_iter().map(|mut item| {
                             item.provider = provider.into();
+                            item.project_path = checkout_of(&item.repo, &checkouts)
+                                .map(|project| project.to_string_lossy().into_owned())
+                                .unwrap_or_default();
                             item
                         }));
                     }
                     return Ok(items);
                 }
-                let checkouts = repo_checkouts(projects, &self.cwd, |project| {
-                    match provider {
-                        "github" => github::git_github_repositories_for(project),
-                        "gitlab" => gitlab::gitlab_repo(
-                            self.data_dir.clone(),
-                            project.to_string_lossy().into_owned(),
-                        )
-                        .map(|r| vec![r]),
-                        _ => azure_devops::azure_devops_repo(
-                            self.data_dir.clone(),
-                            project.to_string_lossy().into_owned(),
-                        )
-                        .map(|r| vec![r]),
-                    }
-                    .ok()
-                });
                 for (project, repo) in checkouts {
                     for kind in ["issue", "pr"] {
                         let rows: Vec<Item> = match provider {
@@ -1081,6 +1106,20 @@ mod notification_tests {
         linear.id = "stable-id".into();
         linear.identifier = "MON-7".into();
         assert_eq!(linear.key(), "linear:mon-7");
+    }
+
+    #[test]
+    fn items_listed_across_repositories_find_their_checkout() {
+        let app = PathBuf::from("/work/app");
+        let site = PathBuf::from("/work/site");
+        let checkouts = [
+            (&app, "Team/App".to_string()),
+            (&site, "Team/Site".to_string()),
+        ];
+        assert_eq!(checkout_of("team/site", &checkouts), Some(&site));
+        assert_eq!(checkout_of("Team", &checkouts), Some(&app), "a Boards item");
+        assert_eq!(checkout_of("Other/App", &checkouts), None);
+        assert_eq!(checkout_of("", &checkouts), None);
     }
 
     #[test]

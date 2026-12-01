@@ -616,6 +616,21 @@ fn azure_fetch_wit_batch(
     config: &AzureDevOpsConfig,
     ids: &[i64],
 ) -> Result<Vec<AzureDevOpsWorkItem>, String> {
+    let response = azure_get(config, &wit_batch_path(ids))?;
+    let rows = response
+        .value
+        .get("value")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Azure DevOps did not return work items".to_string())?;
+    let mut items: Vec<AzureDevOpsWorkItem> = rows.iter().filter_map(parse_wit).collect();
+    for item in items.iter_mut().filter(|item| item.url.is_empty()) {
+        item.url = wit_web_url(&config.url, &item.repo, item.number);
+    }
+    items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    Ok(items)
+}
+
+fn wit_batch_path(ids: &[i64]) -> String {
     let joined = ids
         .iter()
         .map(ToString::to_string)
@@ -632,18 +647,9 @@ fn azure_fetch_wit_batch(
         "System.TeamProject",
     ]
     .join(",");
-    let path = format!(
-        "/_apis/wit/workitems?ids={joined}&fields={fields}&$expand=relations&api-version={API_VERSION}"
-    );
-    let response = azure_get(config, &path)?;
-    let rows = response
-        .value
-        .get("value")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "Azure DevOps did not return work items".to_string())?;
-    let mut items: Vec<AzureDevOpsWorkItem> = rows.iter().filter_map(parse_wit).collect();
-    items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    Ok(items)
+    // Azure DevOps refuses $expand together with fields, and the list reads
+    // no relations.
+    format!("/_apis/wit/workitems?ids={joined}&fields={fields}&api-version={API_VERSION}")
 }
 
 // ---- Parsing ----
@@ -1386,6 +1392,15 @@ fn pr_repo_parts(row: &Value) -> (Option<String>, Option<String>) {
     (project, repo_name)
 }
 
+/// A work item's page, for responses without `_links`.
+fn wit_web_url(base_url: &str, project: &str, number: i64) -> String {
+    format!(
+        "{}/{}/_workitems/edit/{number}",
+        base_url.trim_end_matches('/'),
+        encode_segment(project.trim())
+    )
+}
+
 fn pr_web_url(config: &AzureDevOpsConfig, project: &str, repo: &str, number: i64) -> String {
     format!(
         "{}/{}/_git/{}/pullrequest/{}",
@@ -1954,5 +1969,24 @@ fn delete_config(app: &Path) -> Result<(), String> {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_work_item_list_asks_for_fields_without_expand() {
+        let path = wit_batch_path(&[1, 2]);
+        assert!(path.contains("ids=1,2&fields=System.Id,"));
+        assert!(!path.contains("$expand"), "{path}");
+        let item =
+            parse_wit(&json!({"id": 7, "fields": {"System.TeamProject": "My Team"}})).unwrap();
+        assert!(item.url.is_empty());
+        assert_eq!(
+            wit_web_url("https://dev.azure.com/acme/", &item.repo, item.number),
+            "https://dev.azure.com/acme/My%20Team/_workitems/edit/7"
+        );
     }
 }
