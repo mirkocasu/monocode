@@ -1107,6 +1107,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
+    #[gpui::test]
+    fn a_refresh_forgets_the_machines_that_are_gone(cx: &mut gpui::TestAppContext) {
+        let directory = std::env::temp_dir().join(format!(
+            "monocode-forget-{}",
+            monocode_core::util::ids::new_id()
+        ));
+        let context = crate::settings::SettingsContext {
+            remote: Some(Arc::new(Connections::new(&directory))),
+            ..Default::default()
+        };
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            SettingsView::new(Section::Connections, Default::default(), context, cx)
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.connections
+                .status
+                .insert("removed".into(), "Connected".into());
+            view.connections.needs_update.insert("removed".into());
+            view.refresh_connections(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            assert!(view.connections.loaded);
+            assert!(view.connections.status.is_empty());
+            assert!(view.connections.needs_update.is_empty());
+        });
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
     #[test]
     fn ssh_port_uses_config_by_default_and_rejects_invalid_ports() {
         assert_eq!(parse_port(""), Ok(None));
