@@ -317,14 +317,24 @@ impl Shell {
         change: impl FnOnce(&mut Groups),
     ) {
         let project = self.workspace.project.clone();
-        let groups = self.groups.entry(project.clone()).or_default();
+        self.update_project_groups(&project, cx, change);
+        self.invalidate_chrome(cx);
+        cx.notify();
+    }
+    /// Changes a project's groups and saves them.
+    pub(super) fn update_project_groups(
+        &mut self,
+        project: &str,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Groups),
+    ) {
+        let groups = self.groups.entry(project.to_owned()).or_default();
         change(groups);
         let groups = groups.clone();
+        let project = project.to_owned();
         self.store_write("save folders", cx, move |store| {
             store.save_groups(&project, &groups)
         });
-        self.invalidate_chrome(cx);
-        cx.notify();
     }
     pub(super) fn store_write(
         &mut self,
@@ -601,11 +611,7 @@ impl Shell {
                     due_at,
                     fired_at: None,
                 }));
-                let project = self.workspace.project.clone();
-                if let Some(groups) = self.groups.get_mut(&project) {
-                    groups.reminders_collapsed = false;
-                }
-                self.update_groups(cx, |_| {});
+                self.update_groups(cx, |groups| groups.reminders_collapsed = false);
                 self.store_write("set the reminder", cx, move |s| {
                     s.set_reminders(&ids, due_at)
                 });
@@ -884,12 +890,7 @@ impl Shell {
             .map(|(p, _)| p.clone())
             .collect();
         for project in projects {
-            let groups = self.groups.get_mut(&project).unwrap();
-            groups.remove_sessions(&[id]);
-            let groups = groups.clone();
-            self.store_write("save folders", cx, move |s| {
-                s.save_groups(&project, &groups)
-            });
+            self.update_project_groups(&project, cx, |groups| groups.remove_sessions(&[id]));
         }
         self.persist(cx);
     }

@@ -382,6 +382,11 @@ impl Shell {
             model
         };
         let status = self.classic_session_status(id, &session, cx);
+        let (header_status, inline_status) = if header {
+            (Some(status), None)
+        } else {
+            (None, Some(status))
+        };
         let title = div()
             .debug_selector(move || format!("session-title-{id}"))
             .flex_1()
@@ -423,7 +428,7 @@ impl Shell {
                                         .child(model),
                                 ),
                         )
-                        .child(status),
+                        .children(header_status),
                 )
             })
             .child(
@@ -436,13 +441,7 @@ impl Shell {
                         d.child(icon("pin", 12.).text_color(content(0.45)))
                     })
                     .child(title)
-                    .when(!header, |d| {
-                        d.child(
-                            div()
-                                .pl_2()
-                                .child(self.classic_session_status(id, &session, cx)),
-                        )
-                    }),
+                    .when(!header, |d| d.child(div().pl_2().children(inline_status))),
             )
             .children(agents)
             .child(

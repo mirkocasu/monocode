@@ -633,30 +633,7 @@ impl Shell {
                             .inbox
                             .as_ref()
                             .is_some_and(|inbox| inbox.read(cx).unread_count() > 0);
-                    div()
-                        .id(label)
-                        .debug_selector(move || format!("sidebar-navigation-{label}"))
-                        .role(Role::Button)
-                        .aria_label(if unread { "Inbox, new items" } else { label })
-                        .aria_selected(selected)
-                        .cursor_pointer()
-                        .h(px(32.))
-                        .px_2()
-                        .rounded_md()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(content(if selected { 1. } else { 0.5 }))
-                        .when(selected, |d| d.bg(content(0.1)))
-                        .hover(|s| s.bg(content(0.1)).text_color(content(1.)))
-                        .child(icon(glyph, 16.).text_color(content(if selected {
-                            0.7
-                        } else {
-                            0.35
-                        })))
-                        .child(div().flex_1().child(label))
+                    sidebar_list::navigation_row(label, glyph, selected, unread)
                         .when(unread, |d| {
                             d.child(div().size(px(8.)).rounded_full().bg(accent_color()))
                         })
@@ -1482,7 +1459,6 @@ impl Shell {
         // Tauri's row buttons take keyboard focus on press. Keep Escape on the
         // workspace while a native div row is being dragged as well.
         window.focus(&self.focus, cx);
-        let now = std::time::Instant::now();
         let items: Vec<(String, Bounds<Pixels>)> = if group {
             self.workspace
                 .project_rail_groups
@@ -1530,9 +1506,6 @@ impl Shell {
             return;
         };
         // A new press finishes any previous settling, as useAnimatedReorder does.
-        self.project_rail_list
-            .shifts
-            .retain(|_, shift| !shift.at(now).1);
         self.project_rail_list.shifts.clear();
         self.project_rail_list.settling = None;
         self.project_rail_list.skip_click = false;

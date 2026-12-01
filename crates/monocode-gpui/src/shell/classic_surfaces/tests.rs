@@ -71,7 +71,7 @@ impl Surface {
 
 fn setup(cx: &mut TestAppContext, classic: bool, boxy: bool) -> (WindowHandle<Shell>, i64) {
     cx.update(|cx| cx.set_reduce_motion(true));
-    let (window, _, session) = super::tests::window(cx);
+    let (window, _, session) = crate::shell::tests::window(cx);
     cx.simulate_window_resize(window.into(), gpui::size(px(1500.), px(900.)));
     window
         .update(cx, |shell, window, cx| {

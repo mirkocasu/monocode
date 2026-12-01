@@ -137,5 +137,4 @@ impl Shell {
 }
 
 #[cfg(test)]
-#[path = "remote_title_tests.rs"]
-mod remote_title_tests;
+mod tests;
