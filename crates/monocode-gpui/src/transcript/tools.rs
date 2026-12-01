@@ -1105,6 +1105,52 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_tool_row_follows_the_folder_its_targets_are_shortened_by(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let view = cx.new(|_| TranscriptView::new());
+        let mut read = ToolCall::new("read", "Read");
+        read.input = r#"{"file_path":"/repo/src/lib.rs"}"#.into();
+        read.state = ToolState::Completed;
+        let shown = |view: &TranscriptView| {
+            view.rows
+                .iter()
+                .find_map(|row| match &row.body {
+                    Body::Tool { call, .. } => Some(call.presentation.clone()),
+                    _ => None,
+                })
+                .expect("a tool row")
+        };
+        view.update(cx, |view, cx| {
+            view.file_link_base = Some("/repo".into());
+            view.patch(
+                0,
+                vec![
+                    Row {
+                        role: RowRole::User,
+                        text: "Inspect".into(),
+                        first: true,
+                        sent_at: None,
+                    },
+                    Row {
+                        role: RowRole::Tool,
+                        text: serde_json::to_string(&read).unwrap(),
+                        first: true,
+                        sent_at: None,
+                    },
+                ],
+                cx,
+            );
+            view.work_folds.insert(1, true);
+            view.phases.insert(1, true);
+            view.rebuild(0, cx);
+            assert_eq!(shown(view), read.presentation_in(Some("/repo")));
+            view.set_file_link_base("/elsewhere".into(), cx);
+            assert_eq!(shown(view), read.presentation_in(Some("/elsewhere")));
+            assert_ne!(shown(view), read.presentation_in(Some("/repo")));
+        });
+    }
+
+    #[gpui::test]
     fn drawing_a_tool_row_again_does_not_read_its_call_again(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
         let window = cx.update(|cx| {

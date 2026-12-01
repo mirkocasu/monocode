@@ -1611,12 +1611,8 @@ impl Conversation {
     }
     fn sync_tool_paths(&mut self, cx: &mut Context<Self>) {
         let cwd = self.execution_cwd().to_owned();
-        self.transcript.update(cx, |view, cx| {
-            if view.file_link_base.as_deref() != Some(cwd.as_str()) {
-                view.file_link_base = Some(cwd);
-                cx.notify();
-            }
-        });
+        self.transcript
+            .update(cx, |view, cx| view.set_file_link_base(cwd, cx));
     }
     /// The review card follows the checkout and rereads its recorded turn.
     pub(crate) fn sync_review(&mut self, cx: &mut Context<Self>) {

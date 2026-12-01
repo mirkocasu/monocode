@@ -1005,6 +1005,19 @@ impl TranscriptView {
         });
         view
     }
+    /// Tool rows are presented against this folder when they are built, so a
+    /// new one rebuilds them.
+    pub(crate) fn set_file_link_base(&mut self, base: String, cx: &mut Context<Self>) {
+        if self.file_link_base.as_deref() == Some(base.as_str()) {
+            return;
+        }
+        self.file_link_base = Some(base);
+        if self.source.is_empty() {
+            cx.notify();
+        } else {
+            self.rebuild(0, cx);
+        }
+    }
     /// liveAgents.ts's toLiveAgent: the last turn's latest tool, as "Read
     /// src/app.rs", when that turn was sent, and how long it ran once done.
     pub(crate) fn live_turn(&self, cwd: &str) -> (Option<String>, Option<u64>, Option<u64>) {

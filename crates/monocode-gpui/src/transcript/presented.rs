@@ -156,6 +156,10 @@ impl ToolCache {
     pub(super) fn retain_sources(&mut self, len: usize) {
         self.entries.retain(|&at, _| at < len);
     }
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
 }
 
 /// A tool message as the phone and the phases read it: no folder to shorten by.

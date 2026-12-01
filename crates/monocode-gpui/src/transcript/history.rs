@@ -456,6 +456,8 @@ impl TranscriptView {
         self.visual_entrances = HashMap::new();
         self.messages = Vec::new();
         self.rows = Vec::new();
+        self.tool_cache = Default::default();
+        self.agent_panels.release_derived();
         self.reveals = HashMap::new();
         self.markdown_cache = Default::default();
         self.measurements = Default::default();

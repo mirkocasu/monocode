@@ -184,8 +184,9 @@ pub(super) struct AgentPanels {
     summaries: HashMap<String, (usize, u64, String)>,
     /// A tool step read as a call, by the run's call and the step's id.
     step_tools: HashMap<String, StepTool>,
-    /// How many steps of a closed run were last marked as seen, by run key.
-    observed: HashMap<String, usize>,
+    /// How many steps of a closed run were last marked as seen, and the run's
+    /// source row, by run key.
+    observed: HashMap<String, (usize, usize)>,
     /// Parsed report and note text, by identity.
     texts: HashMap<String, ParsedText>,
     #[cfg(test)]
@@ -251,6 +252,13 @@ impl AgentPanels {
         self.summaries.retain(|_, (source, _, _)| *source < len);
         self.step_tools.retain(|_, step| step.source < len);
         self.texts.retain(|_, text| text.source < len);
+        self.observed.retain(|_, (source, _)| *source < len);
+    }
+    /// Drops what is derived from the rows' text, which a suspended history
+    /// no longer holds; the reader's choices stay.
+    pub(super) fn release_derived(&mut self) {
+        self.step_tools = HashMap::new();
+        self.texts = HashMap::new();
     }
     fn summary(&mut self, key: &str, source: usize, text: &str) -> String {
         let hash = {
@@ -472,7 +480,14 @@ fn agent(
     let key = format!("agent:{start}:{}", call.id);
     let open = view.agent_panels.part_open(&key, failed);
     // Work arriving behind a closed row is history when it opens again.
-    if !open && view.agent_panels.observed.get(&key) != Some(&run.steps.len()) {
+    if !open
+        && view
+            .agent_panels
+            .observed
+            .get(&key)
+            .map(|&(_, steps)| steps)
+            != Some(run.steps.len())
+    {
         #[cfg(test)]
         {
             view.agent_panels.regrouped += 1;
@@ -484,7 +499,7 @@ fn agent(
         }
         view.agent_panels
             .observed
-            .insert(key.clone(), run.steps.len());
+            .insert(key.clone(), (start, run.steps.len()));
     }
     let rotation = view.agent_panels.progress(&key, open).2;
     let toggle_key = key.clone();
@@ -1235,6 +1250,28 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_suspended_history_lets_go_of_its_presented_calls(cx: &mut TestAppContext) {
+        let window = agent_view(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, cx| {
+                assert!(!view.tool_cache.is_empty());
+                assert!(!view.agent_panels.step_tools.is_empty());
+                view.visible(false, cx);
+                assert!(view.suspend_history(cx));
+                assert!(view.tool_cache.is_empty());
+                assert!(view.agent_panels.step_tools.is_empty());
+                assert!(view.agent_panels.texts.is_empty());
+                assert!(
+                    !view.agent_panels.parts.is_empty(),
+                    "the reader's choices stay"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn a_closed_run_is_not_grouped_again_until_it_gains_a_step(cx: &mut TestAppContext) {
         let window = agent_view(cx);
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
@@ -1259,7 +1296,12 @@ mod tests {
         window
             .update(visual, |view, _, _| {
                 assert_eq!(view.agent_panels.regrouped, grouped);
-                assert!(view.agent_panels.observed.values().all(|&steps| steps == 2));
+                assert!(
+                    view.agent_panels
+                        .observed
+                        .values()
+                        .all(|&(_, steps)| steps == 2)
+                );
             })
             .unwrap();
 
