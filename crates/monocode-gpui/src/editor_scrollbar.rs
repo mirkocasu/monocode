@@ -2,21 +2,6 @@
 pub(crate) const WIDTH: f32 = 18.;
 pub(crate) const MIN_THUMB: f32 = 32.;
 
-pub(crate) fn diff_colors(cx: &gpui::App) -> (u32, u32) {
-    let palette = cx
-        .try_global::<crate::settings::Preferences>()
-        .map(|p| p.diff_palette.as_str())
-        .unwrap_or("default");
-    let light = crate::theme::content(1.).l < 0.5;
-    match (palette, light) {
-        ("colorblind", false) => (0x388bfd, 0xdb6d28),
-        ("colorblind", true) => (0x0969da, 0xbc4c00),
-        ("high-contrast", false) => (0x58a6ff, 0xf0883e),
-        ("high-contrast", true) => (0x0550ae, 0x953800),
-        _ => (0x10b981, 0xf43f5e),
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Metrics {
     pub scrollable: bool,

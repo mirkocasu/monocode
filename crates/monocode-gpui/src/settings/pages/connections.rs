@@ -1,11 +1,10 @@
 //! ConnectionsSettings.tsx: saved hosts, SSH setup, reconnect and credential revocation.
+use crate::ui::AnchorSlot;
+use crate::ui::icon;
+use crate::ui::secondary_button;
 use crate::{
     input::{self, Input},
-    popover::AnchorSlot,
-    settings::{
-        Section, SettingsView,
-        widgets::{red, secondary_button},
-    },
+    settings::{Section, SettingsView},
     theme::*,
 };
 use gpui::{
@@ -884,11 +883,11 @@ impl SettingsView {
                     .role(Role::Alert)
                     .mt_4()
                     .rounded_lg()
-                    .bg(red(0.05))
+                    .bg(crate::ui::danger(0.05))
                     .p_3()
                     .text_size(px(12.))
                     .line_height(px(19.5))
-                    .text_color(red(1.))
+                    .text_color(crate::ui::danger(1.))
                     .child(self.connections.error.clone())
                     .into_any_element(),
             );
@@ -900,7 +899,7 @@ impl SettingsView {
                     .role(Role::Status)
                     .mt_4()
                     .text_size(px(13.))
-                    .text_color(rgb(0x10b981))
+                    .text_color(rgb(crate::ui::SUCCESS))
                     .child(self.connections.notice.clone())
                     .into_any_element(),
             );

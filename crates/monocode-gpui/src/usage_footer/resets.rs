@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     accounts::resets::{ResetRow, rows},
-    settings::widgets::{primary_button, secondary_button},
+    ui::{primary_button, secondary_button},
 };
 
 #[derive(Clone)]
@@ -94,7 +94,7 @@ impl UsageFooter {
                         .text_color(
                             if action.is_some_and(|a| a.result.as_ref().is_some_and(Result::is_err))
                             {
-                                rgb(0xfcd34d).into()
+                                rgb(crate::ui::WARNING_TEXT).into()
                             } else {
                                 content(0.65)
                             },

@@ -1,9 +1,11 @@
 //! Native counterpart of AutomationsView: persisted list, example gallery,
 //! trigger editor and run history. All scheduling lives in monocode-core.
+use crate::ui::AnchorSlot;
+use crate::ui::{icon, icon_button, provider_icon};
 use crate::{
     input::{self, Input},
     pickers::{ModelList, ModelPicked, ProjectPicked, ProjectPicker, cached_model_name},
-    popover::{Anchor, AnchorSlot, popover},
+    popover::{Anchor, popover},
     runtime::{Database, locked},
     theme::*,
 };
@@ -1106,7 +1108,7 @@ impl Render for Automations {
             .flex_col()
             .child(
                 div()
-                    .h(px(36.))
+                    .h(px(PANE_HEADER_HEIGHT))
                     .px(px(8.))
                     .border_b_1()
                     .border_color(content(0.07))
@@ -1174,9 +1176,9 @@ impl Render for Automations {
                                     .m(px(16.))
                                     .p(px(10.))
                                     .rounded(px(8.))
-                                    .bg(gpui::rgba(0xf8717114))
+                                    .bg(crate::ui::danger(0.08))
                                     .text_size(px(12.))
-                                    .text_color(rgb(0xfca5a5))
+                                    .text_color(rgb(crate::ui::DANGER_TEXT))
                                     .child(error),
                             )
                         })

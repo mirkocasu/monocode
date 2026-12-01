@@ -1,11 +1,10 @@
 //! Port of src/features/mobile/ui/MobileSettings.tsx and PairPhoneDialog.tsx:
 //! the phones paired with this desktop, and the one-use code a new one scans.
+use crate::ui::icon;
+use crate::ui::{icon_action_sized as icon_action, secondary_button};
 use crate::{
     input::{self, Input},
-    settings::{
-        Section, SettingsEvent, SettingsView,
-        widgets::{icon_action, note, red, secondary_button},
-    },
+    settings::{Section, SettingsEvent, SettingsView, widgets::note},
     theme::*,
 };
 use gpui::{
@@ -20,9 +19,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Tailwind's amber-500 and emerald-500.
-const AMBER: u32 = 0xf59e0b;
-const EMERALD: u32 = 0x10b981;
 /// The public TestFlight invite for the iPhone beta.
 const TESTFLIGHT_URL: &str = "https://testflight.apple.com/join/xdwX38bB";
 /// How long Pair phone waits for the desktop to listen and make a code.
@@ -335,11 +331,11 @@ impl SettingsView {
                 div()
                     .mt_5()
                     .rounded_lg()
-                    .bg(red(0.05))
+                    .bg(crate::ui::danger(0.05))
                     .p_3()
                     .text_size(px(12.))
                     .line_height(px(19.5))
-                    .text_color(red(1.))
+                    .text_color(crate::ui::danger(1.))
                     .child(error.clone())
                     .into_any_element(),
             );
@@ -349,7 +345,7 @@ impl SettingsView {
                 div()
                     .mt_5()
                     .text_size(px(13.))
-                    .text_color(rgb(EMERALD))
+                    .text_color(rgb(crate::ui::SUCCESS))
                     .child(notice.clone())
                     .into_any_element(),
             );
@@ -482,9 +478,7 @@ impl SettingsView {
             .rounded_xl()
             .border_1()
             .border_color(if stuck {
-                let mut amber: gpui::Hsla = rgb(AMBER).into();
-                amber.a = 0.3;
-                amber
+                crate::ui::warning(0.3)
             } else {
                 content(0.1)
             })
@@ -1063,7 +1057,7 @@ fn pairing_icon_action(
         .child(if copied {
             // The tick grows in as the copy lands, like the Inbox's Copy link.
             icon(path, 14.)
-                .text_color(rgb(EMERALD))
+                .text_color(rgb(crate::ui::SUCCESS))
                 .with_animation(
                     "mobile-copied-tick",
                     Animation::new(Duration::from_millis(260))
@@ -1094,17 +1088,9 @@ fn pairing_backdrop(classic: bool) -> impl IntoElement {
             } else {
                 content(0.02)
             };
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            let fill = {
-                let mut fill = shell_fill();
-                fill.a = 1.;
-                fill
-            };
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            let quad = gpui::fill(bounds, fill)
-                .border_color(gpui::backdrop_blur_marker(24. * window.scale_factor()));
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            let quad = gpui::fill(bounds, fill);
+            let mut opaque = shell_fill();
+            opaque.a = 1.;
+            let quad = crate::ui::blurred(bounds, fill, crate::ui::BLUR, opaque, window);
             window.paint_quad(quad.corner_radii(px(DIALOG_RADIUS)));
         },
     )

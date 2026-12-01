@@ -1,9 +1,11 @@
 //! The slash/@ layer lives beside Input, so typing never rebuilds the transcript
 //! or shell. Its popover keeps native text/IME focus in the composer.
+use crate::ui::AnchorSlot;
+use crate::ui::icon;
 use crate::{
     conversation::git_actions::GitAction,
     input,
-    popover::{Anchor, AnchorSlot, Side, popover},
+    popover::{Anchor, Side, popover},
     theme::*,
 };
 use gpui::{

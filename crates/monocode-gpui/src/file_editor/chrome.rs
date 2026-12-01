@@ -1,8 +1,9 @@
 use super::FileEditor;
+use crate::ui::icon;
 use crate::{
     file_icons::file_type_icon,
-    right_panel::{stroke, tabular},
     theme::*,
+    ui::{stroke, tabular},
 };
 use gpui::{AnyElement, App, Context, Role, div, prelude::*, px};
 use monocode_core::files::document::LineEnding;

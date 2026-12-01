@@ -1,6 +1,8 @@
 // ResourcePressureNotice.tsx: a footer chip while the machine is under
 // pressure, opening the running work MonoCode owns so it can be stopped.
-use crate::{popover::AnchorSlot, right_panel::spinner, theme::*};
+use crate::ui::AnchorSlot;
+use crate::ui::{icon, icon_button, provider_icon};
+use crate::{theme::*, ui::spinner};
 use gpui::{
     AnyElement, Context, EventEmitter, FocusHandle, FontWeight, Role, ScrollHandle, SharedString,
     Task, Window, div, prelude::*, px, rgb,
@@ -15,9 +17,6 @@ const TICK: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_secs(3);
 /// How long a stop request may wait for its work to leave the listing.
 const STOP_GRACE: Duration = Duration::from_secs(15);
-const AMBER: u32 = 0xfbbf24;
-const EMERALD: u32 = 0x10b981;
-const RED: u32 = 0xf87171;
 
 /// What the dialog shows for a session that owns running work.
 pub(crate) struct SessionInfo {
@@ -306,7 +305,7 @@ impl ResourceMonitor {
                 .role(Role::Alert)
                 .mt_3()
                 .text_size(px(12.))
-                .text_color(rgb(RED))
+                .text_color(rgb(crate::ui::DANGER))
                 .child(text)
         };
         div()
@@ -369,9 +368,9 @@ impl ResourceMonitor {
                             .py(px(10.))
                             .child(
                                 div().mt(px(2.)).child(if active {
-                                    icon("circle-alert", 16.).text_color(rgb(AMBER))
+                                    icon("circle-alert", 16.).text_color(rgb(crate::ui::WARNING))
                                 } else {
-                                    icon("check", 16.).text_color(rgb(EMERALD))
+                                    icon("check", 16.).text_color(rgb(crate::ui::SUCCESS))
                                 }),
                             )
                             .child(
@@ -559,7 +558,10 @@ impl ResourceMonitor {
                                         d.opacity(0.4)
                                     } else {
                                         d.cursor_pointer()
-                                            .hover(|s| s.bg(red(0.1)).text_color(rgb(RED)))
+                                            .hover(|s| {
+                                                s.bg(crate::ui::danger(0.1))
+                                                    .text_color(rgb(crate::ui::DANGER))
+                                            })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.stop_session(id, cx)
                                             }))
@@ -610,7 +612,7 @@ impl ResourceMonitor {
                         } else {
                             "processes"
                         },
-                        format_memory(memory)
+                        crate::ui::format_memory(memory)
                     ))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.expanded.remove(&id) {
@@ -677,7 +679,7 @@ impl ResourceMonitor {
                             .child(format!(
                                 "{:.0}% CPU · {} · PID {pid}",
                                 process.cpu_percent,
-                                format_memory(process.memory_bytes)
+                                crate::ui::format_memory(process.memory_bytes)
                             )),
                     ),
             )
@@ -704,7 +706,10 @@ impl ResourceMonitor {
                             d.opacity(0.4)
                         } else {
                             d.cursor_pointer()
-                                .hover(|s| s.bg(red(0.1)).text_color(rgb(RED)))
+                                .hover(|s| {
+                                    s.bg(crate::ui::danger(0.1))
+                                        .text_color(rgb(crate::ui::DANGER))
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if agent {
                                         this.stop_session(session, cx);
@@ -759,7 +764,7 @@ impl Render for ResourceMonitor {
                         }
                     })
                     .hover(|s| s.bg(content(0.08)).text_color(content(1.)))
-                    .child(icon("circle-alert", 14.).text_color(rgb(AMBER)))
+                    .child(icon("circle-alert", 14.).text_color(rgb(crate::ui::WARNING)))
                     .child("High usage")
                     .on_click(cx.listener(|this, _, window, cx| this.open(window, cx)))
                     .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
@@ -771,12 +776,6 @@ impl Render for ResourceMonitor {
             )
         })
     }
-}
-
-fn red(alpha: f32) -> gpui::Hsla {
-    let mut color: gpui::Hsla = rgb(RED).into();
-    color.a = alpha;
-    color
 }
 
 /// Keep controls under the pointer while CPU usage changes between polls:
@@ -810,17 +809,6 @@ fn stable_order(previous: &[OwnedProcess], rows: Vec<OwnedProcess>) -> Vec<Owned
     ordered
 }
 
-fn format_memory(bytes: u64) -> String {
-    let mb = bytes as f64 / 1024. / 1024.;
-    if mb >= 1024. {
-        format!("{:.1} GB", mb / 1024.)
-    } else if mb < 1. {
-        "<1 MB".into()
-    } else {
-        format!("{} MB", mb.round())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -850,13 +838,6 @@ mod tests {
         ];
         let pids: Vec<_> = stable_order(&first, next).iter().map(|r| r.pid).collect();
         assert_eq!(pids, [1, 3, 2, 4]);
-    }
-
-    #[test]
-    fn memory_reads_like_the_react_dialog() {
-        assert_eq!(format_memory(512 * 1024), "<1 MB");
-        assert_eq!(format_memory(300 * 1024 * 1024), "300 MB");
-        assert_eq!(format_memory(3 * 1024 * 1024 * 1024 / 2), "1.5 GB");
     }
 
     #[gpui::test]

@@ -1,6 +1,7 @@
 use crate::settings::SettingsView;
+use crate::ui::icon_action_sized as icon_action;
 use crate::{
-    settings::{SettingsEvent, management::Target, widgets::icon_action},
+    settings::{SettingsEvent, management::Target},
     theme::*,
 };
 use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};

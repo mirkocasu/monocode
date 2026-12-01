@@ -1,4 +1,5 @@
 //! SkillsPage's independently scrolling document, without chat alignment or fades.
+use crate::ui::icon;
 use crate::{
     markdown::{self, MarkdownRow, Part, Tone},
     markdown_model,

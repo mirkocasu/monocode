@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::{icon, icon_button, provider_icon};
 use crate::{
     pickers::{ModelList, ModelPicked},
     popover::{MenuAction, MenuItem, MenuStyle, Side},
@@ -245,7 +246,7 @@ fn sub_agent_card(agent: SubAgent) -> Stateful<Div> {
     let model: SharedString = model
         .strip_prefix("Claude ")
         .map_or(model.clone(), |short| short.to_owned().into());
-    let amber: gpui::Hsla = rgb(0xfbbf24).into();
+    let amber: gpui::Hsla = rgb(crate::ui::WARNING).into();
     let (label, color, live): (String, gpui::Hsla, bool) = match agent.state {
         AgentState::Working => ("Working".into(), accent_color(), true),
         AgentState::NeedsInput => ("Needs approval".into(), amber, true),
@@ -377,11 +378,11 @@ fn card() -> Div {
 /// MonoOverview's search row above the Sessions, Habits and Documents lists.
 pub(super) fn search_bar(field: Entity<Input>) -> Div {
     div()
-        .h(px(36.))
+        .h(px(PANE_HEADER_HEIGHT))
         .flex_shrink_0()
         .px_2()
         .border_b_1()
-        .border_color(crate::right_panel::stroke())
+        .border_color(crate::ui::stroke())
         .flex()
         .items_center()
         .gap_2()
@@ -982,7 +983,7 @@ impl Monos {
             .absolute()
             .top_0()
             .right(px(10.))
-            .h(px(40.))
+            .h(px(TITLE_BAR_HEIGHT))
             .flex()
             .items_center()
             .child(
@@ -1027,7 +1028,7 @@ impl Monos {
         div()
             .id("original-mono-overview-header")
             .debug_selector(|| "original-mono-overview-header".into())
-            .h(px(40.))
+            .h(px(TITLE_BAR_HEIGHT))
             .flex_shrink_0()
             // MonoSidebarHeader's pl-4 and OverviewTabs' -ml-2 combine
             // into an 8px inset, keeping the tab icons aligned with actions.
@@ -1401,7 +1402,7 @@ impl Monos {
     }
     pub(super) fn page_header(&self, title: &str, cx: &mut Context<Self>) -> Div {
         div()
-            .h(px(40.))
+            .h(px(TITLE_BAR_HEIGHT))
             .flex_shrink_0()
             .min_w_0()
             .overflow_hidden()
@@ -1934,7 +1935,7 @@ impl Monos {
                     div().id("mono-settings-access").role(Role::Button).aria_label(format!("Permissions, {}",mode.label()))
                         .h(px(28.)).max_w(px(208.)).px_1p5().mx(px(-6.)).rounded_md().flex().items_center().gap_2()
                         .text_size(px(12.)).text_color(content(0.85)).hover(|s|s.bg(content(0.06)))
-                        .child(self.access_anchor.probe()).child(icon(access_icon,14.).when(mode==AccessMode::FullAccess,|i|i.text_color(rgb(0xffb900))))
+                        .child(self.access_anchor.probe()).child(icon(access_icon,14.).when(mode==AccessMode::FullAccess,|i|i.text_color(rgb(crate::ui::WARNING))))
                         .child(mode.label()).child(icon("chevron-down",12.))
                         .on_click(cx.listener(|this,_,w,cx|this.open_access_picker(w,cx))).into_any_element())
                     .border_t_1().border_color(content(0.04))))
@@ -1992,7 +1993,7 @@ impl Monos {
                     .when(mono.heartbeat_minutes==0,|d|d.opacity(0.4)).border_t_1().border_color(content(0.04))))
             .child(heading("Conversation",None))
             .child(card().child(setting("Reset conversation",Some("Clear all messages and start fresh. Its soul, memory and habits stay."),
-                div().id("mono-reset").role(Role::Button).aria_label("Reset").flex().items_center().px_3().py_1p5().rounded_md().text_size(px(12.)).border_1().border_color(content(0.04)).text_color(rgb(0xff6467)).hover(|s|s.bg(rgb(0xfb2c36).opacity(0.1))).child("Reset")
+                div().id("mono-reset").role(Role::Button).aria_label("Reset").flex().items_center().px_3().py_1p5().rounded_md().text_size(px(12.)).border_1().border_color(content(0.04)).text_color(rgb(crate::ui::DANGER)).hover(|s|s.bg(crate::ui::danger(0.1))).child("Reset")
                     .on_click(cx.listener(move |this,_,w,cx|this.reset_conversation(&reset,w,cx))).into_any_element())))
             .into_any_element()
     }

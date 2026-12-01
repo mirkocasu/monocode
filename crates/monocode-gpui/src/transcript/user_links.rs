@@ -2,6 +2,7 @@
 //! ported from src/features/sessions/ui/UserLinkPreview.tsx.
 use super::*;
 use crate::popover::Align;
+use crate::ui::icon;
 use gpui::{AnyElement, App, HighlightStyle, Hsla, StyledText, Task};
 use monocode_core::inbox::{Details, Item};
 use monocode_core::user_links::{GithubWorkItemLink, plain_text_summary};
@@ -15,7 +16,6 @@ const HOVER_OPEN_DELAY: Duration = Duration::from_millis(220);
 const HOVER_CLOSE_DELAY: Duration = Duration::from_millis(100);
 const CARD_WIDTH: f32 = 360.;
 const VIOLET: u32 = 0xa78bfa;
-const EMERALD: u32 = 0x34d399;
 const ROSE: u32 = 0xfb7185;
 /// A looked-up item is shown this long before the next hover asks again.
 const FRESH: Duration = Duration::from_secs(300);
@@ -220,7 +220,7 @@ impl TranscriptView {
             .or_default()
             .clone();
         let pr = work.kind == "pr";
-        let ink = rgb(if pr { VIOLET } else { EMERALD });
+        let ink = rgb(if pr { VIOLET } else { crate::ui::SUCCESS });
         let title = peek_item(&key(work), cx)
             .map(|item| item.title.trim().to_owned())
             .filter(|title| !title.is_empty());
@@ -756,16 +756,13 @@ fn status(pr: bool, item: Option<&Item>) -> (&'static str, &'static str, Hsla) {
             "Closed",
             alpha(rgb(ROSE), 0.9),
         ),
-        Some(_) => (open_icon, "Open", alpha(rgb(EMERALD), 0.9)),
+        Some(_) => (open_icon, "Open", alpha(rgb(crate::ui::SUCCESS), 0.9)),
     }
 }
 
 fn label_chip(label: &monocode_core::inbox::Label) -> gpui::Div {
-    let hex = label.color.trim();
-    let dot = (hex.len() == 6)
-        .then(|| u32::from_str_radix(hex, 16).ok())
-        .flatten()
-        .map_or_else(|| content(0.55), |c| rgb(c).into());
+    let dot =
+        crate::theme::parse_hex(&label.color).map_or_else(|| content(0.55), |c| rgb(c).into());
     div()
         .max_w(px(112.))
         .flex()

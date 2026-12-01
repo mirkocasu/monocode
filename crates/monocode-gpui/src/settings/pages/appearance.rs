@@ -1,11 +1,11 @@
 //! AppearancePage, ChatBackgroundCard, workspace themes and AccentColorPicker.
 use crate::popover::{Align, Anchor, Side, popover};
 use crate::settings::{
-    SettingsEvent, SettingsView, SliderKind,
-    preferences::UI_SCALE_PERCENTS,
-    widgets::{OptionIcon, secondary_button},
+    SettingsEvent, SettingsView, SliderKind, preferences::UI_SCALE_PERCENTS, widgets::OptionIcon,
 };
 use crate::theme::*;
+use crate::ui::icon;
+use crate::ui::secondary_button;
 use gpui::{
     AnyElement, Context, Focusable, Role, SharedString, Window, div, linear_color_stop,
     linear_gradient, prelude::*, px, rgb,
@@ -38,13 +38,6 @@ fn effect_description(effect: &str) -> &'static str {
         "gradient-blur" => "Blurs and fades the artwork into the background below.",
         _ => "Shows the original artwork.",
     }
-}
-
-pub(crate) fn parse_hex(text: &str) -> Option<u32> {
-    let hex = text.strip_prefix('#')?;
-    (hex.len() == 6)
-        .then(|| u32::from_str_radix(hex, 16).ok())
-        .flatten()
 }
 
 /// Preview the palette's neutral tones and accent at a menu icon's 16px.
@@ -357,12 +350,12 @@ impl SettingsView {
             None => Some(0),
             Some(hex) => ACCENTS
                 .iter()
-                .position(|(c, _)| Some(*c) == parse_hex(hex))
+                .position(|(c, _)| Some(*c) == crate::theme::parse_hex(hex))
                 .map(|ix| ix + 1),
         };
         let custom = preset
             .is_none()
-            .then(|| value.as_deref().and_then(parse_hex))
+            .then(|| value.as_deref().and_then(crate::theme::parse_hex))
             .flatten();
         let weak = cx.weak_entity();
         let dot = |selected: bool, color: gpui::Hsla| {

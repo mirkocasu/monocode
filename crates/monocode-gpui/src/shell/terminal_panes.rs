@@ -3,6 +3,7 @@
 //! moves with it, so a running command keeps going. Like a file pane, a
 //! terminal pane borrows its owner session's project and worktree scope.
 use super::*;
+use crate::ui::icon;
 use crate::workspace::TerminalPane;
 
 /// The pointer's ghost while a terminal is dragged.

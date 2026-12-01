@@ -248,7 +248,7 @@ impl Shell {
                 .size_full()
                 .child(watch)
                 .child(Self::peek_backdrop(progress))
-                .child(self.peek_panel(progress, window))
+                .child(self.peek_panel(progress))
                 .into_any_element(),
         )
     }
@@ -261,14 +261,14 @@ impl Shell {
         div().absolute().top_0().left_0().size_full().bg(dim)
     }
 
-    fn peek_panel(&self, progress: f32, window: &mut Window) -> gpui::Stateful<gpui::Div> {
+    fn peek_panel(&self, progress: f32) -> gpui::Stateful<gpui::Div> {
         // Glass blurs the dimmed workspace under a faint wash; otherwise the
         // panel takes the window's own surface.
         let glass = self.window_glass == Some(true) && !is_light();
         // The blur marker carries no alpha for opacity to fade, so the blur
         // itself eases with the panel; at full strength to the last frame it
         // would vanish all at once as the peek closes.
-        let blur = 24. * window.scale_factor() * progress;
+        let blur = crate::ui::BLUR * progress;
         let sidebar = self.sidebar_contents();
         div()
             .id("sidebar-peek")
@@ -293,14 +293,13 @@ impl Shell {
                     canvas(
                         |_, _, _| {},
                         move |bounds, _, window, _| {
-                            #[cfg(any(target_os = "macos", target_os = "windows"))]
-                            let quad = gpui::fill(bounds, content(0.05))
-                                .border_color(gpui::backdrop_blur_marker(blur));
-                            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                            let quad = {
-                                let _ = blur;
-                                gpui::fill(bounds, shell_fill())
-                            };
+                            let quad = crate::ui::blurred(
+                                bounds,
+                                content(0.05),
+                                blur,
+                                shell_fill(),
+                                window,
+                            );
                             window.paint_quad(quad.corner_radii(px(10.)));
                         },
                     )

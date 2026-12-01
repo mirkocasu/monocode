@@ -1,5 +1,7 @@
 //! The three application destinations share one navigation and focus boundary.
 use super::*;
+use crate::tab_tile::title_tab_plate;
+use crate::ui::icon;
 use crate::{automations, inbox, notes};
 
 pub(super) use crate::workspace::AppView;

@@ -3,7 +3,8 @@
 //! it ran leads its Markdown reply.
 use super::*;
 use crate::conversation::git_actions::GitAction;
-use crate::right_panel::{DIFF_ADD, DIFF_DEL, format_integer, tabular};
+use crate::ui::icon;
+use crate::ui::{format_integer, tabular};
 use gpui::{AnyElement, Div};
 use monocode_core::git::{
     CommitFile,
@@ -101,12 +102,12 @@ fn counts(additions: u64, deletions: u64) -> Div {
         .font_features(tabular())
         .child(
             div()
-                .text_color(rgb(DIFF_ADD))
+                .text_color(crate::theme::diff_foreground(true))
                 .child(format!("+{}", format_integer(additions as i64))),
         )
         .child(
             div()
-                .text_color(rgb(DIFF_DEL))
+                .text_color(crate::theme::diff_foreground(false))
                 .child(format!("-{}", format_integer(deletions as i64))),
         )
 }
@@ -254,7 +255,7 @@ impl TranscriptView {
                     .hover(|s| s.bg(content(0.1)).text_color(content(1.)))
                     .child(if copied {
                         icon("check", 11.)
-                            .text_color(rgb(DIFF_ADD))
+                            .text_color(crate::theme::diff_foreground(true))
                             .into_any_element()
                     } else {
                         div().child(commit.hash.clone()).into_any_element()
@@ -313,11 +314,11 @@ impl TranscriptView {
                     .flex()
                     .items_center()
                     .gap(px(4.))
-                    .when(push_failed, |d| d.text_color(rgb(0xf87171)))
+                    .when(push_failed, |d| d.text_color(rgb(crate::ui::DANGER)))
                     .child(
                         icon(if push_failed { "close" } else { "cloud-upload" }, 12.).text_color(
                             if push_failed {
-                                rgb(0xf87171).into()
+                                rgb(crate::ui::DANGER).into()
                             } else {
                                 content(0.4)
                             },
@@ -364,9 +365,9 @@ impl TranscriptView {
         });
 
         let (badge, badge_color) = if push_failed {
-            ("close", rgb(0xf87171))
+            ("close", crate::ui::danger(1.))
         } else {
-            ("check", rgb(DIFF_ADD))
+            ("check", crate::theme::diff_foreground(true))
         };
         let header = div()
             .min_w_0()

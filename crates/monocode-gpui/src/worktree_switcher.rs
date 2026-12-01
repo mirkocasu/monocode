@@ -1,5 +1,6 @@
 //! SidebarWorktreeSwitcher.tsx's Working copies flyout. The composer keeps its
 //! own branch picker; this panel selects the project's workspace scope.
+use crate::ui::icon;
 use crate::{
     input, popover,
     runtime::{Database, locked},
@@ -521,7 +522,7 @@ impl Render for WorktreeSwitcher {
                             .px_2()
                             .py_2()
                             .text_size(px(11.))
-                            .text_color(gpui::rgb(0xf87171))
+                            .text_color(gpui::rgb(crate::ui::DANGER))
                             .child(error),
                     )
                 },

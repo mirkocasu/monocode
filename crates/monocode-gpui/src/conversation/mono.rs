@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::{icon, icon_button};
 use gpui::{App, EntityInputHandler};
 use monocode_core::mono::{Message, Mono};
 use monocode_core::transcript::Role as RowRole;
@@ -349,7 +350,7 @@ impl Conversation {
                         .description(hint)
                         .checked(self.settings.access.id() == *id);
                     MenuItem::from(if *id == "full-access" {
-                        action.icon_color(tint(AMBER_400, 0.9))
+                        action.icon_color(crate::ui::tinted(crate::ui::WARNING, 0.9))
                     } else {
                         action
                     })

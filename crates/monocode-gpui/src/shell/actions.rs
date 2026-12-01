@@ -2,6 +2,7 @@
 //! one click. The button shows the last action run; its chevron lists the
 //! rest and opens the editor.
 use super::*;
+use crate::ui::icon;
 use crate::workspace::{ACTION_ICONS, ProjectAction};
 
 pub(super) struct ActionDialog {
@@ -504,7 +505,7 @@ impl Shell {
                                                 .id("action-error")
                                                 .role(Role::Alert)
                                                 .text_size(px(11.))
-                                                .text_color(rgb(0xf87171))
+                                                .text_color(rgb(crate::ui::DANGER))
                                                 .child(error.clone()),
                                             None => div()
                                                 .id("action-help")

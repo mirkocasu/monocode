@@ -1,5 +1,6 @@
 //! The composer toolbar pieces the session and Mono composers share.
 use super::*;
+use crate::ui::{fast_bolt, icon, provider_icon};
 
 fn access_icon(mode: AccessMode) -> &'static str {
     ACCESS_MODES
@@ -95,7 +96,7 @@ impl Conversation {
                     }))
                     .child(icon(access_icon(self.settings.access), 14.).text_color(
                         if self.settings.access == AccessMode::FullAccess {
-                            tint(AMBER_400, 0.9)
+                            crate::ui::tinted(crate::ui::WARNING, 0.9)
                         } else {
                             content(1.)
                         },

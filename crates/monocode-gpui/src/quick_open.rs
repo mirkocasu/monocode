@@ -1,4 +1,5 @@
 //! Cmd+P's project-file search and `>` command palette.
+use crate::ui::icon;
 use crate::{input, theme::*};
 use gpui::{
     Context, Entity, EventEmitter, FocusHandle, Focusable, Role, Subscription, Window, div,

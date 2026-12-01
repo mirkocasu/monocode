@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::{icon, icon_button, provider_icon};
 use chrono::{Local, TimeZone};
 use monocode_core::automations::RunStatus;
 
@@ -1076,8 +1077,8 @@ impl Automations {
                 let (label, color, fill): (&str, gpui::Hsla, gpui::Hsla) = match run.status {
                     RunStatus::Succeeded => (
                         "Succeeded",
-                        rgb(0x34d399).into(),
-                        rgb(0x10b981).alpha(0.12).into(),
+                        rgb(crate::ui::SUCCESS).into(),
+                        crate::ui::success(0.12),
                     ),
                     RunStatus::Failed => (
                         "Failed",
@@ -1086,8 +1087,8 @@ impl Automations {
                     ),
                     RunStatus::Skipped => (
                         "Skipped",
-                        rgb(0xfbbf24).into(),
-                        rgb(0xf59e0b).alpha(0.12).into(),
+                        rgb(crate::ui::WARNING).into(),
+                        crate::ui::warning(0.12),
                     ),
                     RunStatus::Cancelled => ("Cancelled", content(0.5), content(0.08)),
                     RunStatus::Running => (

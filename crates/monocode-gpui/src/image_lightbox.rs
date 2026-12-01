@@ -1,5 +1,6 @@
 //! Native port of `src/shared/ui/ImageLightbox.tsx`.
-use crate::theme::{black, icon, white};
+use crate::theme::{black, white};
+use crate::ui::icon;
 use gpui::{
     App, Bounds, BoxShadow, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Image,
     ImageFormat, ImgResourceLoader, KeyBinding, MouseButton, Pixels, Point, RenderImage, Role,
@@ -369,11 +370,8 @@ impl Render for ImageLightbox {
                 canvas(
                     |_, _, _| {},
                     |bounds, _, window, _| {
-                        let quad = gpui::fill(bounds, black(0.85));
-                        #[cfg(any(target_os = "macos", target_os = "windows"))]
-                        let quad = quad
-                            .border_color(gpui::backdrop_blur_marker(4. * window.scale_factor()));
-                        window.paint_quad(quad);
+                        let dim = black(0.85);
+                        window.paint_quad(crate::ui::blurred(bounds, dim, 4., dim, window));
                     },
                 )
                 .absolute()

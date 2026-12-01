@@ -44,6 +44,10 @@ mod sidebar_peek;
 mod space_reorder;
 mod terminal_dock;
 mod terminal_panes;
+use crate::tab_tile::{provider_glyph, title_tab_plate};
+use crate::ui::AnchorSlot;
+use crate::ui::MOD;
+use crate::ui::{icon, icon_button, icon_button_enabled, provider_icon};
 use terminal_panes::terminal_drag_ghost;
 mod title_tabs;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -58,7 +62,7 @@ use crate::{
     pane_motion::PaneSlide,
     pickers::{ProjectPicked, ProjectPicker},
     popover::{
-        Align, Anchor, AnchorSlot, Flyout, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, Side,
+        Align, Anchor, Flyout, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, Side,
         menu_popover, popover,
     },
     resource_pressure::{ResourceMonitor, StopSession},
@@ -441,11 +445,6 @@ const TOGGLE_RIGHT_PANEL_DOT_LABEL: &str = if cfg!(target_os = "macos") {
     "Toggle right sidebar (⌘⇧B, uncommitted changes)"
 } else {
     "Toggle right sidebar (Ctrl+Shift+B, uncommitted changes)"
-};
-const MOD: &str = if cfg!(target_os = "macos") {
-    "⌘"
-} else {
-    "Ctrl+"
 };
 const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
     "Reveal in Finder"
@@ -1976,8 +1975,8 @@ impl Shell {
             #[cfg(target_os = "macos")]
             {
                 let height = crate::theme::TITLE_BAR_HEIGHT;
-                window.set_traffic_light_position(crate::traffic_lights::position(zoom, height));
-                crate::traffic_lights::pin(window, height);
+                window.set_traffic_light_position(crate::appkit::position(zoom, height));
+                crate::appkit::pin(window, height);
             }
         });
     }
@@ -2164,7 +2163,7 @@ impl Shell {
             .gap(px(6.))
             .px_2()
             .border_b_1()
-            .border_color(crate::right_panel::stroke())
+            .border_color(crate::ui::stroke())
             .cursor(CursorStyle::OpenHand)
             .on_mouse_down(
                 MouseButton::Left,
@@ -2347,7 +2346,7 @@ impl Shell {
                 .overflow_hidden()
                 .flex()
                 .flex_col()
-                .border_color(crate::right_panel::stroke())
+                .border_color(crate::ui::stroke())
                 .when(rect.x > 0.001, |d| d.border_l_1())
                 .when(rect.y > 0.001, |d| d.border_t_1())
         };
@@ -2655,7 +2654,7 @@ impl Shell {
                     .overflow_hidden()
                     .when(moving, |d| d.opacity(0.4))
                     .when(!chat_hidden, |d| {
-                        d.border_l_1().border_color(crate::right_panel::stroke())
+                        d.border_l_1().border_color(crate::ui::stroke())
                     })
                     .on_mouse_down(
                         MouseButton::Left,
@@ -3260,7 +3259,7 @@ impl Shell {
             .relative()
             .flex_shrink_0()
             .overflow_hidden()
-            .border_color(crate::right_panel::stroke())
+            .border_color(crate::ui::stroke())
             .map(|d| match dock.side {
                 DockSide::Bottom => d.border_t_1(),
                 DockSide::Top => d.border_b_1(),
@@ -4558,7 +4557,7 @@ impl Shell {
             .flex_shrink_0()
             .w(px(width))
             .border_l_1()
-            .border_color(crate::right_panel::stroke())
+            .border_color(crate::ui::stroke())
             // The full-width contents travel with the leading edge instead of
             // reflowing into the growing clip on every animation frame.
             .child(
@@ -4738,7 +4737,7 @@ impl Shell {
             .when(self.workspace.classic_layout, |d| d.items_start())
             // Classic: the strip heads the workspace column, above a rule.
             .when(classic, |d| {
-                d.border_b_1().border_color(crate::right_panel::stroke())
+                d.border_b_1().border_color(crate::ui::stroke())
             })
             .child(if classic && !self.classic_titlebar_spans_window(cx) {
                 // The navigation floats over the sidebar's header
@@ -4927,7 +4926,7 @@ impl Shell {
                                 .top(px((TITLE_BAR_HEIGHT - 16.) / 2.))
                                 .w(px(1.))
                                 .h(px(16.))
-                                .bg(crate::right_panel::stroke())
+                                .bg(crate::ui::stroke())
                                 .when(
                                     self.right_resize.is_some() || self.right_resize_hovered,
                                     |d| d.bg(content(0.16)),
@@ -4948,7 +4947,7 @@ impl Shell {
                 .as_ref()
                 .is_some_and(|p| p.read(cx).tab(cx) == crate::right_panel::RightTab::Changes);
         (width > 0.).then(|| {
-            crate::right_panel::diff_stat(self.git.read(cx).stats().as_ref(), width)
+            crate::ui::diff_stat(self.git.read(cx).stats().as_ref(), width)
                 .when(selected, |d| d.bg(content(0.1)))
                 .when(!self.app_view_open(), |d| {
                     d.cursor_pointer()
@@ -4989,7 +4988,7 @@ impl Shell {
         if self.mono_active(cx) || !self.git.read(cx).available() {
             return 0.;
         }
-        let natural = crate::right_panel::diff_stat_width(self.git.read(cx).stats().as_ref());
+        let natural = crate::ui::diff_stat_width(self.git.read(cx).stats().as_ref());
         if !self.workspace.right_panel_open || self.app_view_open() {
             return natural;
         }
@@ -6297,7 +6296,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .text_color(rgb(0xfbbf24))
+                    .text_color(rgb(crate::ui::WARNING))
                     .child(icon("circle-alert", 14.))
                     .when(detailed, |d| d.child("Needs approval"))
                     .into_any()
@@ -6315,8 +6314,8 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .text_color(rgb(0x2dd4bf))
-                    .child(icon("check-circle-2", 14.).text_color(rgb(0x2dd4bf)))
+                    .text_color(rgb(crate::ui::DONE))
+                    .child(icon("check-circle-2", 14.).text_color(rgb(crate::ui::DONE)))
                     .child("Done")
                     .into_any()
             } else if session.has_saved_draft() {
@@ -6334,7 +6333,7 @@ impl Shell {
                 div()
                     .id(("session-reminder", id as usize))
                     .aria_label(local_reminder_label(reminder.due_at))
-                    .text_color(rgb(0xf59e0b))
+                    .text_color(rgb(crate::ui::WARNING))
                     .child(session_groups::reminder_caption(reminder.due_at))
                     .into_any()
             } else {
@@ -8415,7 +8414,7 @@ impl Shell {
                                 .is_some_and(|m| !m.read(cx).roster.monos.is_empty())
                             && !shell.unsaved_files(cx)
                         {
-                            crate::traffic_lights::hide(window);
+                            crate::appkit::hide(window);
                             return false;
                         }
                         if shell.unsaved_files(cx) {

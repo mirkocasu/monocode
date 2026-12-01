@@ -1,6 +1,6 @@
 //! Prepare the React worker's texture once. Cover cropping, corner clipping and
 //! view-relative masks happen while painting, including during live resize.
-use crate::popover::AnchorSlot;
+use crate::ui::AnchorSlot;
 use gpui::{
     App, Asset, Bounds, Context, ObjectFit, RenderImage, Role, Window, canvas, div, img,
     prelude::*, px,

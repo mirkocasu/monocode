@@ -1,5 +1,6 @@
 //! Permission requests use the queued-message shelf and its upward reveal.
 use super::*;
+use crate::ui::icon;
 use std::cell::RefCell;
 
 #[derive(Default)]
@@ -80,7 +81,7 @@ impl Conversation {
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .child(icon("square-lock", 14.).text_color(gpui::rgb(0xfbbf24)))
+                    .child(icon("square-lock", 14.).text_color(gpui::rgb(crate::ui::WARNING)))
                     .child(
                         div()
                             .min_w_0()

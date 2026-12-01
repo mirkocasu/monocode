@@ -2,7 +2,7 @@
 //! field that drifts, curls and fades; holding charges a vortex that pulls
 //! the ink into a spiral, and letting go bursts it outward as a shockwave.
 //! Painted on the charts' 3px grid so it reads as the same halftone.
-use crate::{session_mark::SPINNER_ROWS, visuals::halftone};
+use crate::{ui::WORKING_INK, visuals::halftone};
 use gpui::{
     Bounds, Context, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     Point, Render, Window, canvas, div, point, prelude::*, px, rgb, size,
@@ -366,7 +366,7 @@ impl Sim {
             color.a = alpha * if halftone::light() { 1.3 } else { 1. };
             color
         };
-        let [slate, peach, pink] = SPINNER_ROWS;
+        let [slate, peach, pink] = WORKING_INK;
         let ink = [tint(slate, 0.14), tint(peach, 0.18), tint(pink, 0.24)];
         let lit_ink = [tint(slate, 0.18), tint(peach, 0.24), tint(pink, 0.3)];
         let level = |tone: f32| (tone * 3.).clamp(0., 2.) as usize;

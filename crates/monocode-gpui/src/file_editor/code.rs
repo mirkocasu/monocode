@@ -1262,27 +1262,19 @@ impl Input {
                 .shadow_md()
                 .when(code.can_stage, |d| {
                     d.child(
-                        crate::right_panel::icon_action(
-                            "stage-change",
-                            "Stage change",
-                            "plus",
-                            true,
-                        )
-                        .size(px(18.))
-                        .on_click(
-                            cx.listener(move |_, _, _, cx| cx.emit(CodeAction::Stage(index))),
-                        ),
+                        crate::ui::icon_action("stage-change", "Stage change", "plus", true)
+                            .size(px(18.))
+                            .on_click(
+                                cx.listener(move |_, _, _, cx| cx.emit(CodeAction::Stage(index))),
+                            ),
                     )
                 })
                 .child(
-                    crate::right_panel::icon_action(
-                        "revert-change",
-                        "Revert change",
-                        "rotate-ccw",
-                        true,
-                    )
-                    .size(px(18.))
-                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(CodeAction::Revert(index)))),
+                    crate::ui::icon_action("revert-change", "Revert change", "rotate-ccw", true)
+                        .size(px(18.))
+                        .on_click(
+                            cx.listener(move |_, _, _, cx| cx.emit(CodeAction::Revert(index))),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -1335,7 +1327,6 @@ fn paint_rail(
     rail: Bounds<Pixels>,
     scroll: Pixels,
     w: &mut Window,
-    cx: &App,
 ) -> Vec<MarkerHit> {
     let height = rail.size.height.as_f32();
     let total = code.total().max(1.);
@@ -1372,8 +1363,8 @@ fn paint_rail(
                 size(px(WIDTH - 5.), px(3.)),
             );
             let ink = match diagnostic.severity {
-                Severity::Error => rgb(0xf87171).into(),
-                Severity::Warning => rgb(0xfbbf24).into(),
+                Severity::Error => rgb(crate::ui::DANGER).into(),
+                Severity::Warning => rgb(crate::ui::WARNING).into(),
                 Severity::Info => rgb(0x60a5fa).into(),
                 Severity::Hint => crate::theme::content(0.48),
                 Severity::Other => rgb(0x969696).into(),
@@ -1396,7 +1387,7 @@ fn paint_rail(
             ),
             cursor_color,
         ));
-        let (add, del) = crate::editor_scrollbar::diff_colors(cx);
+        let (add, del) = crate::theme::diff_markers();
         // Git's layer is above the cursor/diagnostic layer in editorGit.ts.
         for change in &code.analysis.changes {
             let row = code.row(change.from);
@@ -1695,7 +1686,7 @@ fn shape(i: &Input, code: &Code, row: usize, width: Option<Pixels>, w: &mut Wind
                 decorated.push(TextRun {
                     len: b - a,
                     underline: Some(UnderlineStyle {
-                        color: Some(rgb(0xf87171).into()),
+                        color: Some(rgb(crate::ui::DANGER).into()),
                         thickness: px(1.),
                         wavy: true,
                     }),
@@ -1970,15 +1961,7 @@ impl Element for CodeElement {
         let code_affinity = code.affinity.get();
         let gutter = code.gutter();
         let diff = code.diff;
-        let markers = paint_rail(
-            i,
-            code,
-            &state.rail_diagnostics,
-            rail,
-            state.scroll.y,
-            w,
-            cx,
-        );
+        let markers = paint_rail(i, code, &state.rail_diagnostics, rail, state.scroll.y, w);
         let content_len = i.content.len();
         let rows: Vec<RowPaint> =
             state

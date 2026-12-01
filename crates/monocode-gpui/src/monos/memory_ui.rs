@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::{icon, icon_button, icon_button_enabled};
 use mono::memory;
 
 impl Monos {
@@ -24,9 +25,9 @@ impl Monos {
                 .max(loaded.len() as f32 / memory::MAX_BYTES as f32)
                 .min(1.);
             let tone = if dropped > 0 {
-                gpui::Hsla::from(rgb(0xfb2c36)).opacity(0.7)
+                crate::ui::danger(0.7)
             } else if share >= 0.8 {
-                gpui::Hsla::from(rgb(0xffb900)).opacity(0.7)
+                gpui::Hsla::from(rgb(crate::ui::WARNING)).opacity(0.7)
             } else {
                 content(0.3)
             };

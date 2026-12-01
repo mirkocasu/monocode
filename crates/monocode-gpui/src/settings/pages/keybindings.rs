@@ -1,4 +1,5 @@
 //! React's command names, defaults, scopes, filter and shortcut recorder.
+use crate::ui::icon;
 use crate::{
     settings::{Preferences, SettingsView},
     theme::*,
@@ -563,7 +564,7 @@ impl SettingsView {
                     .px_4()
                     .py_2()
                     .text_size(px(11.))
-                    .text_color(gpui::rgb(0xf87171))
+                    .text_color(gpui::rgb(crate::ui::DANGER))
                     .child(error.clone())
                     .into_any_element(),
             );

@@ -264,7 +264,7 @@ impl ProjectGit {
         self.remembered
             .insert(project.to_owned(), (self.clock, index.clone()));
         let mut files: usize = self.remembered.values().map(|(_, i)| i.files.len()).sum();
-        while self.remembered.len() > 24 || files > 20_000 {
+        while self.remembered.len() > crate::git_cache::LIMIT || files > 20_000 {
             let Some(oldest) = self
                 .remembered
                 .iter()

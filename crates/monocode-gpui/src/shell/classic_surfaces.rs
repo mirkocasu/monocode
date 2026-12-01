@@ -1,5 +1,6 @@
 //! Original application destinations replace the project workspace temporarily.
 use super::*;
+use crate::ui::{icon, icon_button};
 
 impl Shell {
     pub(super) fn classic_surface_open(&self, cx: &App) -> bool {

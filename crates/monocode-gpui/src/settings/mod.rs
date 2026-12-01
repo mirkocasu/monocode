@@ -22,9 +22,11 @@ pub(crate) use model::Section;
 pub(crate) use pages::{ACCENTS, command_shortcut, swatch};
 pub(crate) use preferences::{ModelChoice, Preferences, UI_SCALE_PERCENTS};
 
+use crate::ui::AnchorSlot;
+use crate::ui::icon;
 use crate::{
     input::{self, Input},
-    popover::{Align, Anchor, AnchorSlot, Side, popover},
+    popover::{Align, Anchor, Side, popover},
     theme::*,
 };
 use gpui::{
@@ -293,9 +295,8 @@ impl SettingsView {
                 cx.notify();
             }),
             cx.subscribe(&accent_custom, |this, input, _: &input::Changed, cx| {
-                let text = input.read(cx).text().trim().to_owned();
-                if pages::parse_hex(&text).is_some() {
-                    this.update(cx, |p| p.accent_color = Some(text.to_lowercase()));
+                if let Some(color) = crate::theme::parse_hex(input.read(cx).text()) {
+                    this.update(cx, |p| p.accent_color = Some(format!("#{color:06x}")));
                 }
             }),
         ];

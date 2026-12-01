@@ -1,11 +1,12 @@
 //! GitHistoryGraph.tsx's standalone History tab: its toolbar, search and
 //! 44px rows with the swimlane graph painted per row.
+use crate::ui::icon;
 use crate::{
     git_graph::{self, GraphCommit, NodeKind, Row, RowGraph, SWIMLANE_WIDTH},
     git_status::{GitChanged, ProjectGit, checkout},
     input::{self, Input},
-    right_panel::*,
     theme::*,
+    ui::*,
 };
 use gpui::{
     App, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla, KeyBinding, Role,
@@ -13,7 +14,12 @@ use gpui::{
     prelude::*, px, rgb, size, uniform_list,
 };
 use monocode_core::scm::{self, HistoryCommit};
-use std::{cell::OnceCell, collections::HashMap, path::PathBuf, rc::Rc};
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::HashMap,
+    path::PathBuf,
+    rc::Rc,
+};
 
 const ROW: f32 = 44.;
 actions!(history, [CloseSearch]);
@@ -41,33 +47,52 @@ struct Item {
     row: Row,
     graph: Rc<Graph>,
 }
-/// A row's graph, its lanes tessellated and coloured on first paint.
+/// A row's graph: its lanes tessellated on first unfiltered paint, and their
+/// colours softened toward the ink of the theme they were last painted in.
 struct Graph {
     shape: RowGraph,
-    lanes: OnceCell<Vec<(gpui::Path<gpui::Pixels>, Hsla)>>,
-    fills: OnceCell<Vec<Option<Hsla>>>,
+    /// Each tessellated lane with its index in `shape.paths`.
+    lanes: OnceCell<Vec<(gpui::Path<gpui::Pixels>, usize)>>,
+    colors: RefCell<Option<(Hsla, Rc<Colors>)>>,
+}
+struct Colors {
+    /// One per `shape.paths` entry.
+    lanes: Vec<Hsla>,
+    fills: Vec<Option<Hsla>>,
 }
 impl Graph {
-    fn fills(&self) -> &[Option<Hsla>] {
-        self.fills.get_or_init(|| {
-            self.shape
-                .circles
-                .iter()
-                .map(|circle| circle.fill.map(soft))
-                .collect()
-        })
+    fn colors(&self) -> Rc<Colors> {
+        let ink = content(1.);
+        let mut slot = self.colors.borrow_mut();
+        match &*slot {
+            Some((seen, colors)) if *seen == ink => colors.clone(),
+            _ => {
+                let colors = Rc::new(Colors {
+                    lanes: self
+                        .shape
+                        .paths
+                        .iter()
+                        .map(|path| soft(path.color).opacity(0.8))
+                        .collect(),
+                    fills: self
+                        .shape
+                        .circles
+                        .iter()
+                        .map(|circle| circle.fill.map(soft))
+                        .collect(),
+                });
+                *slot = Some((ink, colors.clone()));
+                colors
+            }
+        }
     }
-    fn lanes(&self) -> &[(gpui::Path<gpui::Pixels>, Hsla)] {
+    fn lanes(&self) -> &[(gpui::Path<gpui::Pixels>, usize)] {
         self.lanes.get_or_init(|| {
             self.shape
                 .paths
                 .iter()
-                .filter_map(|path| {
-                    Some((
-                        git_graph::stroke(&path.segments)?,
-                        soft(path.color).opacity(0.8),
-                    ))
-                })
+                .enumerate()
+                .filter_map(|(ix, path)| Some((git_graph::stroke(&path.segments)?, ix)))
                 .collect()
         })
     }
@@ -235,7 +260,7 @@ impl History {
                 let graph = Rc::new(Graph {
                     shape: git_graph::row_graph(&row, ROW),
                     lanes: OnceCell::new(),
-                    fills: OnceCell::new(),
+                    colors: RefCell::new(None),
                 });
                 Item { commit, row, graph }
             })
@@ -394,7 +419,7 @@ impl History {
                         .px_3()
                         .py_2()
                         .text_size(px(11.))
-                        .text_color(rgb(RED_400))
+                        .text_color(rgb(crate::ui::DANGER))
                         .child(error),
                 )
             })
@@ -584,12 +609,12 @@ fn ref_pill(r: &git_graph::GraphRef) -> impl IntoElement {
         .text_size(px(10.))
         .line_height(px(10.))
         .map(|d| match r.color {
-            Some(color) => d.bg(rgb(color)).text_color(rgb(BACKGROUND_BASE)),
+            Some(color) => d.bg(rgb(color)).text_color(background_base()),
             None => d.bg(content(0.1)).text_color(content(0.55)),
         })
         .when(local, |d| {
             d.child(icon("git-branch-2", 10.).text_color(match r.color {
-                Some(_) => rgb(BACKGROUND_BASE).into(),
+                Some(_) => background_base(),
                 None => content(0.55),
             }))
         })
@@ -634,7 +659,7 @@ fn soft(color: u32) -> Hsla {
             0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
         ]
     }
-    let (a, b) = (oklab(color), oklab(TEXT));
+    let (a, b) = (oklab(color), oklab(hex_of(content(1.))));
     let [l, x, y] = [0, 1, 2].map(|i| a[i] * 0.7 + b[i] * 0.3);
     let l_ = (l + 0.396_337_78 * x + 0.215_803_76 * y).powi(3);
     let m_ = (l - 0.105_561_346 * x - 0.063_854_17 * y).powi(3);
@@ -647,11 +672,18 @@ fn soft(color: u32) -> Hsla {
     .map(|c| (to_srgb(c).clamp(0., 1.) * 255.).round() as u32);
     rgb((rgb_[0] << 16) | (rgb_[1] << 8) | rgb_[2]).into()
 }
+/// The opaque `0xRRGGBB` of `color`.
+fn hex_of(color: Hsla) -> u32 {
+    let rgba = color.to_rgb();
+    let byte = |c: f32| (c.clamp(0., 1.) * 255.).round() as u32;
+    (byte(rgba.r) << 16) | (byte(rgba.g) << 8) | byte(rgba.b)
+}
 /// `color-mix(in srgb, content N%, background-base)`.
 fn over_base(alpha: f32) -> Hsla {
+    let (ink, base) = (hex_of(content(1.)), hex_of(background_base()));
     let mix = |s: u32| {
-        let c = ((TEXT >> s) & 0xff) as f32;
-        let b = ((BACKGROUND_BASE >> s) & 0xff) as f32;
+        let c = ((ink >> s) & 0xff) as f32;
+        let b = ((base >> s) & 0xff) as f32;
         (c * alpha + b * (1. - alpha)).round() as u32
     };
     rgb((mix(16) << 16) | (mix(8) << 8) | mix(0)).into()
@@ -669,16 +701,17 @@ fn paint_graph(
     window: &mut Window,
 ) {
     let origin = bounds.origin;
+    let colors = graph.colors();
     if !filtered {
-        for (lane, color) in graph.lanes() {
-            git_graph::paint_stroke(lane, origin, *color, window);
+        for (lane, ix) in graph.lanes() {
+            git_graph::paint_stroke(lane, origin, colors.lanes[*ix], window);
         }
     }
     let count = graph.shape.circles.len();
     for (ix, circle) in graph.shape.circles.iter().enumerate() {
         let cx = if filtered { SWIMLANE_WIDTH } else { circle.cx };
         let centre = origin + point(px(cx), px(circle.cy));
-        let base: Hsla = rgb(BACKGROUND_BASE).into();
+        let base = background_base();
         let tint = if active {
             over_base(0.1)
         } else if hovered {
@@ -694,7 +727,7 @@ fn paint_graph(
         let fill_color = if head && ix + 1 == count {
             Some(tint)
         } else {
-            graph.fills()[ix]
+            colors.fills[ix]
         };
         let disc = |r: f32, color: Hsla, window: &mut Window| {
             window.paint_quad(
@@ -801,7 +834,28 @@ mod tests {
         let mixed = soft(0xFFB000);
         let pure: Hsla = rgb(0xFFB000).into();
         assert!(mixed.s < pure.s);
-        assert!((over_base(0.).l - Hsla::from(rgb(BACKGROUND_BASE)).l).abs() < 0.01);
+        assert!((over_base(0.).l - background_base().l).abs() < 0.01);
+    }
+
+    #[test]
+    fn graph_cutouts_and_tints_follow_a_light_theme() {
+        let preferences = crate::settings::Preferences {
+            theme: "light".into(),
+            ..Default::default()
+        };
+        crate::theme::configure(&preferences, false);
+        assert!(
+            over_base(0.).l > 0.8,
+            "a node's ring is the light background, not the dark one"
+        );
+        assert!(
+            over_base(1.).l < 0.4,
+            "a full tint is the theme's dark ink, not the dark theme's white"
+        );
+        assert!(
+            soft(0xFFB000).l < Hsla::from(rgb(0xFFB000)).l,
+            "lanes soften toward dark ink instead of lightening"
+        );
     }
 
     fn linear(count: usize) -> Vec<HistoryCommit> {
@@ -856,9 +910,9 @@ mod tests {
                     lanes(history, 199).is_none(),
                     "rows never painted build nothing"
                 );
-                assert!(history.items[199].graph.fills.get().is_none());
+                assert!(history.items[199].graph.colors.borrow().is_none());
                 assert!(
-                    history.items[0].graph.fills.get().is_some(),
+                    history.items[0].graph.colors.borrow().is_some(),
                     "a painted row keeps its node colours too"
                 );
                 lanes(history, 0).expect("a painted row keeps its lanes")
@@ -869,6 +923,42 @@ mod tests {
         window
             .update(visual, |history, _, _| {
                 assert_eq!(lanes(history, 0), Some(first), "the next frame reuses them");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_search_paints_nodes_without_tessellating_lanes(cx: &mut gpui::TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                let git = cx.new(|cx| ProjectGit::new("/nonexistent-monocode-history".into(), cx));
+                cx.new(|cx| History::new(git, window, cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |history, _, cx| history.set_enabled(true, cx))
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |history, _, cx| {
+                history.set_commits(linear(20));
+                history.query = "Commit 1".into();
+                history.filter();
+                cx.notify();
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        window
+            .update(visual, |history, _, _| {
+                assert!(history.visible.contains(&1));
+                let graph = &history.items[1].graph;
+                assert!(graph.colors.borrow().is_some(), "the row was painted");
+                assert!(
+                    graph.lanes.get().is_none(),
+                    "a filtered row draws no lanes, so it builds none"
+                );
             })
             .unwrap();
     }

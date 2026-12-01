@@ -71,11 +71,7 @@ impl ColorPicker {
             field
         });
         let change = cx.subscribe(&hex, |this, field, _: &input::Changed, cx| {
-            let text = field.read(cx).text().trim();
-            if text.len() == 7
-                && text.starts_with('#')
-                && let Ok(color) = u32::from_str_radix(&text[1..], 16)
-            {
+            if let Some(color) = crate::theme::parse_hex(field.read(cx).text()) {
                 this.hsv = Hsv::from_hex(color);
                 cx.emit(Picked(color));
                 cx.notify();

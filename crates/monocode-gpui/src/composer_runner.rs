@@ -1,5 +1,6 @@
 //! ComposerRunner's original physics, using the shared project pixel art.
-use crate::{popover::AnchorSlot, transcript::TranscriptView};
+use crate::transcript::TranscriptView;
+use crate::ui::AnchorSlot;
 use gpui::{Context, Entity, Render, Window, canvas, div, point, prelude::*, px, size};
 use serde::Deserialize;
 use std::time::Instant;

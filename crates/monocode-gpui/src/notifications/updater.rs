@@ -1,5 +1,6 @@
 //! Shared app updater: one check/install across windows; no I/O on the UI thread.
 use super::app_update as installed;
+use crate::ui::icon;
 use crate::{
     runtime::{Database, locked},
     theme::*,

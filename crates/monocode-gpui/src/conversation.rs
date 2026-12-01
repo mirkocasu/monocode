@@ -24,6 +24,8 @@ pub(crate) use response_menu::{Request as ResponseRequest, Transfer};
 mod submission_tests;
 mod title;
 mod worktree_naming;
+use crate::ui::AnchorSlot;
+use crate::ui::{icon, provider_icon};
 use crate::{
     composer_motion::ComposerMotion,
     git_picker::{GitPicker, Mode as GitMode, Picked as GitPicked},
@@ -32,7 +34,7 @@ use crate::{
         ModelList, ModelPicked, cached_model_name, model_display_name, model_name, remember_model,
     },
     popover::{
-        Align, Anchor, AnchorSlot, Flyout, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, Side,
+        Align, Anchor, Flyout, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, Side,
         menu_popover, popover,
     },
     runtime::{Database, locked, run_turn},
@@ -98,12 +100,6 @@ const ACCESS_MODES: &[(&str, &str, &str, &str)] = &[
 const YELLOW_300: u32 = 0xffdf20;
 const SKY_300: u32 = 0x74d4ff;
 const FUCHSIA_300: u32 = 0xf4a8ff;
-const AMBER_400: u32 = 0xffb900;
-fn tint(color: u32, alpha: f32) -> gpui::Hsla {
-    let mut c: gpui::Hsla = gpui::rgb(color).into();
-    c.a = alpha;
-    c
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ComposerMenu {
@@ -510,11 +506,11 @@ impl Conversation {
                             .flex_shrink_0()
                             .text_size(px(11.))
                             .text_color(if self.needs_approval() {
-                                gpui::rgb(0xfbbf24).into()
+                                gpui::rgb(crate::ui::WARNING).into()
                             } else if self.responding() {
                                 accent_color()
                             } else if done {
-                                gpui::rgb(0x34d399).into()
+                                gpui::rgb(crate::ui::SUCCESS).into()
                             } else {
                                 content(0.45)
                             })
@@ -2625,17 +2621,17 @@ impl Conversation {
                             .description("Attach files or images"),
                         MenuAction::new("plan", "Plan mode")
                             .icon("ai-idea")
-                            .icon_color(tint(YELLOW_300, 0.8))
+                            .icon_color(crate::ui::tinted(YELLOW_300, 0.8))
                             .description("Review a plan before building"),
                         MenuAction::new("operator", "Operator")
                             .disabled(self.is_remote())
                             .icon("cursor-magic")
-                            .icon_color(tint(SKY_300, 0.8))
+                            .icon_color(crate::ui::tinted(SKY_300, 0.8))
                             .description("Give this thread access to MonoCode"),
                         MenuAction::new("orchestrator", "Orchestrator")
                             .disabled(self.is_remote())
                             .icon("share")
-                            .icon_color(tint(FUCHSIA_300, 0.65))
+                            .icon_color(crate::ui::tinted(FUCHSIA_300, 0.65))
                             .badge("v1")
                             .description("Plan and coordinate agent work"),
                         MenuAction::new("draft", "Draft")
@@ -3930,66 +3926,18 @@ fn composer_surface(radius: f32) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
-            let surface = gpui::fill(bounds, fill).corner_radii(px(radius - 1.));
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
             let surface = if blur > 0. {
-                surface.border_color(gpui::backdrop_blur_marker(blur * window.scale_factor()))
+                crate::ui::blurred(bounds, fill, blur, fill, window)
             } else {
-                surface
+                gpui::fill(bounds, fill)
             };
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            let _ = blur;
-            window.paint_quad(surface);
+            window.paint_quad(surface.corner_radii(px(radius - 1.)));
         },
     )
     .absolute()
     .top_0()
     .left_0()
     .size_full()
-}
-/// ComposerAction: the solid send button, or a stop square while busy.
-fn send_button(
-    id: &'static str,
-    label: &'static str,
-    busy: bool,
-    glyph: &'static str,
-    enabled: bool,
-) -> gpui::Stateful<gpui::Div> {
-    let accent = primary_action(enabled);
-    // Without an accent the button is the inverse of the surface: white with
-    // black ink on dark, black with white ink on light.
-    let light = crate::theme::is_light();
-    let solid: fn(f32) -> gpui::Hsla = if light { black } else { white };
-    let ink: fn(f32) -> gpui::Hsla = if light { white } else { black };
-    div()
-        .id(id)
-        .debug_selector(|| id.into())
-        .role(Role::Button)
-        .aria_label(label)
-        .cursor_pointer()
-        .flex_shrink_0()
-        .size(px(26.))
-        .rounded_md()
-        .flex()
-        .items_center()
-        .justify_center()
-        .map(|d| match accent {
-            Some((fill, _)) => d
-                .bg(fill)
-                .when(enabled, |d| d.hover(|s| s.bg(fill.blend(content(0.12))))),
-            None => d
-                .bg(solid(if enabled { 1. } else { 0.3 }))
-                .when(enabled, |d| d.hover(|s| s.bg(solid(0.9)))),
-        })
-        .map(|d| {
-            let ink = accent.map_or(ink(if enabled { 1. } else { 0.4 }), |(_, ink)| ink);
-            if busy {
-                d.child(div().size(px(10.)).rounded(px(2.)).bg(ink))
-            } else {
-                d.child(icon(glyph, 14.).text_color(ink))
-            }
-        })
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 // GitPickerTrigger: the quiet `h-6` controls in the bar under the box.
 fn bar_trigger(
@@ -4810,11 +4758,4 @@ mod menu_tests {
             .unwrap();
         assert!(input_focused(window, cx));
     }
-}
-
-/// The amber bolt the model trigger carries while fast mode is on.
-pub(crate) fn fast_bolt() -> gpui::Div {
-    div()
-        .flex_shrink_0()
-        .child(icon("zap", 12.).text_color(gpui::rgb(0xfbbf24)))
 }

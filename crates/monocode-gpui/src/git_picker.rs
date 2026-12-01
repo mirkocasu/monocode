@@ -1,4 +1,5 @@
 //! The composer's searchable BranchPicker and existing-worktree list.
+use crate::ui::icon;
 use crate::{input, popover, theme::*};
 use gpui::{
     AnyElement, Context, Entity, EventEmitter, FocusHandle, Focusable, Role, Subscription, Window,
@@ -572,7 +573,7 @@ impl gpui::Render for GitPicker {
                     div()
                         .p(px(10.))
                         .text_size(px(11.))
-                        .text_color(gpui::rgb(0xf87171))
+                        .text_color(gpui::rgb(crate::ui::DANGER))
                         .child(error),
                 )
             })

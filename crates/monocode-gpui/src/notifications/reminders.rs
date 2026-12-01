@@ -1,6 +1,8 @@
 //! ReminderNotices.tsx. Persistence and opening sessions belong to the host.
+use crate::ui::AnchorSlot;
+use crate::ui::icon;
 use crate::{
-    popover::{Anchor, AnchorSlot, Menu, MenuAction, MenuEvent, menu_popover},
+    popover::{Anchor, Menu, MenuAction, MenuEvent, menu_popover},
     theme::*,
 };
 use chrono::{Local, TimeZone};
@@ -268,7 +270,7 @@ impl Render for View {
                             .border_color(content(0.1))
                             .px_3()
                             .py(px(10.))
-                            .child(icon("clock", 14.).text_color(gpui::rgb(0xffb900)))
+                            .child(icon("clock", 14.).text_color(gpui::rgb(crate::ui::WARNING)))
                             .child(
                                 div()
                                     .flex_1()

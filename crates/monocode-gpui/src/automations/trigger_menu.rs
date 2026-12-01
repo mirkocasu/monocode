@@ -3,6 +3,7 @@
 //! never authenticates a provider or performs a network request.
 use super::*;
 use crate::popover::{Menu, MenuAction, MenuEvent, MenuItem, Popover, menu_popover};
+use crate::ui::icon;
 
 const CATEGORIES: [(&str, &str, &str); 6] = [
     ("time", "Scheduled", "clock"),

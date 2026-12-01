@@ -116,7 +116,7 @@ impl Monos {
     }
     pub(super) fn settings_page_header(title: &'static str) -> gpui::Div {
         div()
-            .h(px(40.))
+            .h(px(TITLE_BAR_HEIGHT))
             .flex_shrink_0()
             .flex()
             .items_center()

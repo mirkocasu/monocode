@@ -3,11 +3,13 @@
 //! keeps its draft across a dismiss, and opens its pickers below the toolbar
 //! so the prompt never moves.
 use crate::composer_attachments::Attachments;
+use crate::ui::AnchorSlot;
+use crate::ui::{icon, provider_icon};
 use crate::{
     git_picker::{GitPicker, Mode as GitMode, Picked as GitPicked},
     input::{self, Command, Input},
     pickers::{ModelList, ModelPicked, model_name},
-    popover::{Anchor, AnchorSlot, Side, popover},
+    popover::{Anchor, Side, popover},
     theme::*,
 };
 use gpui::{
@@ -548,7 +550,7 @@ impl QuickComposer {
         self.close_picker_state(cx);
         self.shown = false;
         #[cfg(all(target_os = "macos", not(test)))]
-        crate::traffic_lights::hide(window);
+        crate::appkit::hide(window);
         #[cfg(any(not(target_os = "macos"), test))]
         window.remove_window();
         cx.notify();
@@ -816,7 +818,7 @@ impl QuickComposer {
         self.close_picker_state(cx);
         self.capturing = true;
         #[cfg(all(target_os = "macos", not(test)))]
-        crate::traffic_lights::hide(window);
+        crate::appkit::hide(window);
         let path = paste_staging_dir().join(format!(
             "screenshot-{}.png",
             monocode_core::util::ids::new_id()
@@ -883,7 +885,7 @@ impl QuickComposer {
         }
         let height = height.clamp(1., MAX_HEIGHT);
         #[cfg(all(target_os = "macos", not(test)))]
-        crate::traffic_lights::fit_height(window, cx, height as f64);
+        crate::appkit::fit_height(window, cx, height as f64);
         #[cfg(any(not(target_os = "macos"), test))]
         let _ = cx;
         #[cfg(any(not(target_os = "macos"), test))]
@@ -936,10 +938,6 @@ fn pill(
                 .hover(|s| s.bg(content(0.08)).text_color(content(1.)))
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-}
-/// Tailwind's amber-400, which marks full access and fast mode.
-fn amber(alpha: f32) -> gpui::Hsla {
-    gpui::Hsla::from(gpui::rgb(0xfbbf24)).opacity(alpha)
 }
 impl QuickComposer {
     fn header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1230,7 +1228,7 @@ impl QuickComposer {
                 .py_1()
                 .child(provider_icon(self.kind.id(), 14.))
                 .child(div().truncate().child(name))
-                .when(fast, |d| d.child(crate::conversation::fast_bolt()))
+                .when(fast, |d| d.child(crate::ui::fast_bolt()))
                 .child(icon("chevron-down", 12.).text_color(content(0.4)))
                 .on_click(cx.listener(|this, _, window, cx| this.open(Picker::Model, window, cx))),
             )
@@ -1250,7 +1248,7 @@ impl QuickComposer {
                     .py_1()
                     .child(icon(permission, 14.).text_color(
                         if self.access == AccessMode::FullAccess {
-                            amber(0.9)
+                            crate::ui::warning(0.9)
                         } else {
                             content(0.7)
                         },
@@ -1288,7 +1286,7 @@ impl QuickComposer {
                                 div()
                                     .max_w(px(288.))
                                     .truncate()
-                                    .text_color(gpui::rgb(0xf87171))
+                                    .text_color(gpui::rgb(crate::ui::DANGER))
                                     .child(error),
                             )
                         } else {
@@ -1450,7 +1448,7 @@ impl QuickComposer {
                             .gap_3()
                             .child(
                                 icon(glyph, 16.).text_color(if mode == AccessMode::FullAccess {
-                                    amber(0.9)
+                                    crate::ui::warning(0.9)
                                 } else {
                                     content(0.75)
                                 }),
@@ -1713,10 +1711,13 @@ impl QuickComposer {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .when(fast, |d| d.bg(amber(0.2)).hover(|s| s.bg(amber(0.3))))
+                                    .when(fast, |d| {
+                                        d.bg(crate::ui::warning(0.2))
+                                            .hover(|s| s.bg(crate::ui::warning(0.3)))
+                                    })
                                     .when(!fast, |d| d.hover(|s| s.bg(content(0.08))))
                                     .child(icon("zap", 16.).text_color(if fast {
-                                        amber(1.)
+                                        crate::ui::warning(1.)
                                     } else {
                                         content(0.4)
                                     }))
@@ -1880,7 +1881,7 @@ impl Render for QuickComposer {
         let fill = if is_light() {
             floating_fill().opacity(0.8)
         } else {
-            gpui::rgba(0x1717178c).into()
+            background_base().opacity(0.55)
         };
         let mut root = div()
             .id("quick-composer")
@@ -2034,7 +2035,7 @@ impl Render for QuickComposer {
                                 .px(px(20.))
                                 .pb_2()
                                 .text_size(px(12.))
-                                .text_color(amber(1.))
+                                .text_color(crate::ui::warning(1.))
                                 .child(
                                     "Choose a provider that supports attachments, or remove the attached files.",
                                 ),

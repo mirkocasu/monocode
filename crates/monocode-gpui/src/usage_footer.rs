@@ -1,5 +1,7 @@
+use crate::ui::AnchorSlot;
+use crate::ui::{icon, provider_icon};
 use crate::{
-    popover::{Anchor, AnchorSlot, Side, popover},
+    popover::{Anchor, Side, popover},
     theme::*,
 };
 use gpui::{
@@ -492,10 +494,10 @@ impl UsageFooter {
                             .rounded_lg()
                             .px(px(10.))
                             .py_2()
-                            .bg(gpui::rgba(0xfbbf241a))
+                            .bg(crate::ui::warning(0.1))
                             .text_size(px(10.))
                             .line_height(px(16.))
-                            .text_color(rgb(0xfcd34d))
+                            .text_color(rgb(crate::ui::WARNING_TEXT))
                             .child("Couldn’t refresh. Showing the last available snapshot."),
                     )
                 },
@@ -789,22 +791,24 @@ impl UsageFooter {
                         ),
                 )
                 .child(
-                    crate::settings::widgets::primary_button(
-                        "switch-suggested-account",
-                        "Switch account",
-                        false,
-                    )
-                    .h_7()
-                    .flex_shrink_0()
-                    .px(px(10.))
-                    .rounded_md()
-                    .text_size(px(11.))
-                    .child("Switch")
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        center.update(cx, |center, cx| {
-                            center.choose(kind, account.id.clone(), project.clone(), session, cx)
-                        });
-                    })),
+                    crate::ui::primary_button("switch-suggested-account", "Switch account", false)
+                        .h_7()
+                        .flex_shrink_0()
+                        .px(px(10.))
+                        .rounded_md()
+                        .text_size(px(11.))
+                        .child("Switch")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            center.update(cx, |center, cx| {
+                                center.choose(
+                                    kind,
+                                    account.id.clone(),
+                                    project.clone(),
+                                    session,
+                                    cx,
+                                )
+                            });
+                        })),
                 )
                 .into_any_element(),
         )

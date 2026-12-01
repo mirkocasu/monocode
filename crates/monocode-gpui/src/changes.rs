@@ -2,15 +2,16 @@
 //! actions, the commit box, sync and pull-request actions, and the staged
 //! and unstaged files as a list or a tree. Every Git call runs off-thread,
 //! one mutation at a time per checkout.
+use crate::ui::AnchorSlot;
+use crate::ui::icon;
+use crate::ui::{MOD, basename};
 use crate::{
     file_icons::file_type_icon,
     git_status::{ProjectGit, checkout},
     input::{self, Input},
-    popover::{
-        Align, Anchor, AnchorSlot, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, menu_popover,
-    },
-    right_panel::*,
+    popover::{Align, Anchor, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, menu_popover},
     theme::*,
+    ui::*,
 };
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FontWeight, Hsla, PromptLevel, Role,
@@ -34,11 +35,6 @@ use std::{
 
 /// Window activation reads the pull request again once its status is this old.
 const PR_TTL: Duration = Duration::from_secs(30);
-const MOD: &str = if cfg!(target_os = "macos") {
-    "⌘"
-} else {
-    "Ctrl+"
-};
 const ROW: f32 = 28.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,9 +156,6 @@ fn sort_dir(dir: &mut ChangeDir, files: &[ChangedFile]) -> Option<String> {
     dir.status = if mixed { None } else { status };
     dir.status.clone()
 }
-fn basename(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
-}
 fn dirname(relative: &str) -> &str {
     match relative.rfind('/') {
         Some(i) if i > 0 => &relative[..i],
@@ -178,13 +171,12 @@ fn status_letter(status: &str) -> &'static str {
     }
 }
 fn status_color(status: &str) -> Hsla {
-    rgb(match status {
-        "untracked" => SKY_400,
-        "added" => DIFF_ADD,
-        "deleted" => DIFF_DEL,
-        _ => AMBER_400,
-    })
-    .into()
+    match status {
+        "untracked" => rgb(INFO).into(),
+        "added" => diff_foreground(true),
+        "deleted" => diff_foreground(false),
+        _ => rgb(WARNING).into(),
+    }
 }
 /// `window.alert`.
 pub(crate) fn fail(error: String, window: &mut Window, cx: &mut App) {

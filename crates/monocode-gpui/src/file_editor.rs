@@ -3,9 +3,9 @@
 use crate::{
     git_status::{GitChanged, ProjectGit},
     input::{self, Input},
-    right_panel::{icon_action, stroke},
     theme::*,
     transcript::TranscriptView,
+    ui::{icon_action, stroke},
 };
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Image, ImageCacheError,
@@ -1285,7 +1285,7 @@ impl gpui::Render for FileEditor {
                             .px_3()
                             .py_2()
                             .text_size(px(12.))
-                            .text_color(rgb(0xfbbf24))
+                            .text_color(rgb(crate::ui::WARNING))
                             .child(error),
                     )
                 },

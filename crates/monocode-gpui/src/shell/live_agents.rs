@@ -1,12 +1,11 @@
 //! LiveAgentsPreview.tsx: the sidebar's card of working and unseen finished
 //! sessions, across every project.
 use super::*;
+use crate::ui::{icon, provider_icon};
 
 const LIVE_AGENT_MIN: usize = 2;
 const LIVE_AGENT_CAP: usize = 4;
 // Tailwind amber-400 and emerald-400.
-const AMBER: u32 = 0xfbbf24;
-const EMERALD: u32 = 0x34d399;
 
 struct LiveAgent {
     id: i64,
@@ -271,11 +270,11 @@ impl Shell {
             || (self.workspace.active == Some(id) && !self.mono_active(cx));
         let status: AnyElement = if agent.needs_approval {
             icon("alert-circle", 12.)
-                .text_color(rgb(AMBER))
+                .text_color(rgb(crate::ui::WARNING))
                 .into_any_element()
         } else if agent.done {
             icon("check", 12.)
-                .text_color(rgb(EMERALD))
+                .text_color(rgb(crate::ui::SUCCESS))
                 .into_any_element()
         } else {
             let provider = agent.provider.clone();
@@ -354,9 +353,9 @@ impl Shell {
                     .text_size(px(11.))
                     .line_height(px(14.))
                     .text_color(if agent.needs_approval {
-                        rgb(AMBER).into()
+                        rgb(crate::ui::WARNING).into()
                     } else if agent.done {
-                        rgb(EMERALD).into()
+                        rgb(crate::ui::SUCCESS).into()
                     } else {
                         content(0.5)
                     })

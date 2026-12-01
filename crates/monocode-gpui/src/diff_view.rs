@@ -3,14 +3,16 @@
 //! lanes that scroll horizontally together, hunk navigation, per-file and
 //! per-hunk staging, and line comments for the chat. Highlighting runs off
 //! the UI thread, one file at a time, only for files that are on screen.
+use crate::ui::AnchorSlot;
+use crate::ui::icon;
 use crate::{
     file_editor::limits::MAX_DIFF_HIGHLIGHT_CHARS,
     file_icons::file_type_icon,
     input::{self, Input},
-    popover::{AnchorSlot, Side, popover},
-    right_panel::{DIFF_ADD, DIFF_DEL, format_integer, stroke, tabular},
+    popover::{Side, popover},
     syntax::{HighlightRequest, HighlightSpan},
     theme::*,
+    ui::{format_integer, stroke, tabular},
 };
 use gpui::{
     AnyElement, App, Bounds, Context, EventEmitter, FocusHandle, Focusable, FontWeight,
@@ -1143,9 +1145,9 @@ impl DiffView {
                 };
                 let (added, removed) = (l.kind == LineKind::Add, l.kind == LineKind::Del);
                 let ink: Option<Hsla> = if added {
-                    Some(rgb(DIFF_ADD).into())
+                    Some(crate::theme::diff_foreground(true))
                 } else if removed {
-                    Some(rgb(DIFF_DEL).into())
+                    Some(crate::theme::diff_foreground(false))
                 } else {
                     None
                 };
@@ -1419,14 +1421,13 @@ fn blur() -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            // Keep the tint on the blur quad itself. GPUI treats a fully
-            // transparent fill as border-only and strips its interior.
-            let quad = gpui::fill(bounds, content(0.02))
-                .border_color(gpui::backdrop_blur_marker(24. * window.scale_factor()));
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            let quad = gpui::fill(bounds, rgb(CHAT));
-            window.paint_quad(quad);
+            window.paint_quad(crate::ui::blurred(
+                bounds,
+                content(0.02),
+                crate::ui::BLUR,
+                rgb(CHAT).into(),
+                window,
+            ));
         },
     )
     .absolute()
@@ -1449,14 +1450,14 @@ pub(crate) fn diff_counts(additions: u32, deletions: u32) -> AnyElement {
         .when(additions > 0, |d| {
             d.child(
                 div()
-                    .text_color(rgb(DIFF_ADD))
+                    .text_color(crate::theme::diff_foreground(true))
                     .child(format!("+{}", format_integer(additions as i64))),
             )
         })
         .when(deletions > 0, |d| {
             d.child(
                 div()
-                    .text_color(rgb(DIFF_DEL))
+                    .text_color(crate::theme::diff_foreground(false))
                     .child(format!("−{}", format_integer(deletions as i64))),
             )
         })
@@ -1795,8 +1796,8 @@ mod tests {
         let rail = visual.debug_bounds("diff-overview").unwrap();
         assert_eq!(rail.size.width, px(18.));
         window
-            .update(visual, |_, window, cx| {
-                let (add, del) = crate::editor_scrollbar::diff_colors(cx);
+            .update(visual, |_, window, _cx| {
+                let (add, del) = crate::theme::diff_markers();
                 let scale = window.scale_factor();
                 let quads = window.painted_quads();
                 let rail_quads: Vec<_> = quads

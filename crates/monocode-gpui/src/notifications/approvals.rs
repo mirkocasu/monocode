@@ -1,5 +1,6 @@
 //! Pending approval/question cards and request-level announcement bookkeeping.
 use crate::theme::*;
+use crate::ui::{icon, provider_icon};
 use gpui::{Context, EventEmitter, Role, div, prelude::*, px};
 use monocode_core::agent::Decision;
 use std::{
@@ -24,7 +25,7 @@ pub(crate) struct PendingInput {
 pub(crate) struct SessionInputs {
     pub session_id: String,
     pub title: String,
-    /// Provider key accepted by `theme::provider_icon`.
+    /// Provider key accepted by `crate::ui::provider_icon`.
     pub provider: String,
     pub harness: String,
     /// Approvals in transcript order, followed by the pending question(s).
@@ -215,10 +216,11 @@ impl Render for ApprovalNotices {
                                                     .items_center()
                                                     .gap_1()
                                                     .text_size(px(11.))
-                                                    .text_color(gpui::rgb(0xffb900))
+                                                    .text_color(gpui::rgb(crate::ui::WARNING))
                                                     .child(
-                                                        icon("circle-alert", 14.)
-                                                            .text_color(gpui::rgb(0xffb900)),
+                                                        icon("circle-alert", 14.).text_color(
+                                                            gpui::rgb(crate::ui::WARNING),
+                                                        ),
                                                     )
                                                     .child(if input.kind == InputKind::Question {
                                                         "Question"

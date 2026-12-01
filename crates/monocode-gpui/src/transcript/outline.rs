@@ -1,8 +1,9 @@
 // The prompt outline rail, ported from src/features/sessions/ui/PromptOutline.tsx
 // and its model in src/features/sessions/model/promptOutline.ts.
 use super::TranscriptView;
-use crate::popover::{Align, Anchor, AnchorSlot, Side, popover};
+use crate::popover::{Align, Anchor, Side, popover};
 use crate::theme::*;
+use crate::ui::AnchorSlot;
 use gpui::{Context, ListOffset, Role, Task, Window, div, prelude::*, px};
 use monocode_core::transcript::Role as RowRole;
 use std::{

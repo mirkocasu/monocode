@@ -4,6 +4,7 @@
 //! sessions, is in view, chosen or working, and RevealHeight grows it in.
 use super::*;
 use crate::reveal::{Disclosure, bezier};
+use crate::ui::{icon, provider_icon};
 use std::time::{Duration, Instant};
 
 /// RevealHeight's `reveal-height-in` and `reveal-height-out`.
@@ -487,7 +488,7 @@ impl Shell {
                             .children(work_item)
                             .when(
                                 self.automation_state.session_automations.contains_key(&id),
-                                |d| d.child(icon("zap", 12.).text_color(rgb(0xfbbf24))),
+                                |d| d.child(icon("zap", 12.).text_color(rgb(crate::ui::WARNING))),
                             )
                             .when_some(rail, |d, (rail, _)| {
                                 d.child(
@@ -692,7 +693,7 @@ impl Shell {
             .text_color(content(0.45));
         if session.needs_approval() {
             status
-                .text_color(rgb(0xfbbf24))
+                .text_color(rgb(crate::ui::WARNING))
                 .child(icon("circle-alert", 12.))
                 .child(if self.orchestration_summaries.contains_key(&id) {
                     "Needs input"
@@ -708,7 +709,7 @@ impl Shell {
                 .into_any_element()
         } else if self.unseen_finished.contains(&id) {
             status
-                .text_color(rgb(0x34d399))
+                .text_color(rgb(crate::ui::SUCCESS))
                 .child(icon("check", 12.))
                 .child("Done")
                 .into_any_element()
@@ -789,11 +790,11 @@ impl Shell {
                             needs_input || matches!(task.status.as_str(), "failed" | "blocked");
                         let done = task.status == "completed";
                         let tone: gpui::Hsla = if alert {
-                            rgb(0xfbbf24).into()
+                            rgb(crate::ui::WARNING).into()
                         } else if working {
                             accent_color()
                         } else if done {
-                            rgb(0x34d399).into()
+                            rgb(crate::ui::SUCCESS).into()
                         } else {
                             content(0.45)
                         };

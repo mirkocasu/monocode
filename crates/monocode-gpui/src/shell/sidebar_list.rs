@@ -1,5 +1,6 @@
 //! Only construct and lay out sidebar cards near the viewport.
 use super::*;
+use crate::ui::{icon, icon_button, section_label};
 use gpui::{ListAlignment, ListState, list};
 use monocode_core::session_groups::Entry;
 use std::cell::{Cell, RefCell};

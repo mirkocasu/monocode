@@ -1,7 +1,8 @@
 //! The project menu's Theme colors dialog: Appearance's color settings, kept
 //! for one project and shown live while it is open.
+use crate::ui::AnchorSlot;
+use crate::ui::icon_button;
 use crate::{
-    popover::AnchorSlot,
     project_settings::{Event, button},
     settings::{ACCENTS, PALETTES, SliderKind, preset_tint, slider, swatch},
     theme::*,
@@ -171,10 +172,7 @@ impl ThemeDialog {
             .into_any_element()
     }
     fn accents(&self, theme: &ProjectTheme, cx: &mut Context<Self>) -> AnyElement {
-        let current = theme
-            .accent_color
-            .as_deref()
-            .and_then(|hex| u32::from_str_radix(hex.trim_start_matches('#'), 16).ok());
+        let current = theme.accent_color.as_deref().and_then(parse_hex);
         let choices = std::iter::once((None, "Default"))
             .chain(ACCENTS.iter().map(|&(c, label)| (Some(c), label)));
         Self::section()
@@ -301,7 +299,7 @@ impl ThemeDialog {
                             .text_right()
                             .text_size(px(12.))
                             .line_height(px(18.))
-                            .font_features(crate::right_panel::tabular())
+                            .font_features(crate::ui::tabular())
                             .child(kind.display(value)),
                     ),
             )

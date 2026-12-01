@@ -1,5 +1,6 @@
 //! Global search, as the original full page (SearchView.tsx) or, when the
 //! `search_panel` preference is on, a floating command panel.
+use crate::ui::{icon, provider_icon};
 use crate::{
     input::{self, Input},
     runtime::{Database, locked},
@@ -472,12 +473,9 @@ fn empty_state() -> AnyElement {
                                     canvas(
                                         |_, _, _| (),
                                         |bounds, _, window, _| {
-                                            let quad = fill(bounds, content(0.06));
-                                            #[cfg(any(target_os = "macos", target_os = "windows"))]
+                                            let tint = content(0.06);
                                             let quad =
-                                                quad.border_color(gpui::backdrop_blur_marker(
-                                                    4. * window.scale_factor(),
-                                                ));
+                                                crate::ui::blurred(bounds, tint, 4., tint, window);
                                             window.paint_quad(quad.corner_radii(px(16.)));
                                         },
                                     )
@@ -870,11 +868,7 @@ impl SearchView {
                             .child(self.input.clone()),
                     )
                     .when(loading, |d| {
-                        d.child(crate::right_panel::spinner(
-                            "app-search-loading",
-                            "loader",
-                            14.,
-                        ))
+                        d.child(crate::ui::spinner("app-search-loading", "loader", 14.))
                     }),
             )
             .child(
@@ -1043,11 +1037,7 @@ impl SearchView {
                             .child(self.input.clone()),
                     )
                     .when(loading, |d| {
-                        d.child(crate::right_panel::spinner(
-                            "app-search-loading",
-                            "loader",
-                            14.,
-                        ))
+                        d.child(crate::ui::spinner("app-search-loading", "loader", 14.))
                     })
                     .child(keycap("esc")),
             )

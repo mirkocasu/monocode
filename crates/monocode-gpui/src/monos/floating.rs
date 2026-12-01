@@ -2,6 +2,7 @@
 //! apps without activating MonoCode, and its rail moves between Monos without
 //! touching the workspace window's selection.
 use super::*;
+use crate::ui::{icon, icon_button_hover};
 use gpui::{Bounds, WindowBounds, WindowKind, WindowOptions, point, size};
 /// A 384pt conversation plus the 56pt Mono rail beside it.
 const WIDTH: f32 = 440.;
@@ -18,7 +19,7 @@ struct Floating {
 }
 fn hide(window: &mut Window) {
     #[cfg(all(target_os = "macos", not(test)))]
-    crate::traffic_lights::hide(window);
+    crate::appkit::hide(window);
     #[cfg(any(not(target_os = "macos"), test))]
     window.remove_window();
 }
@@ -429,17 +430,12 @@ impl Monos {
                     .child(format!("{} is open in a floating chat.", mono.label())),
             )
             .child(
-                crate::settings::widgets::secondary_button(
-                    "floating-show-here",
-                    "Show here",
-                    false,
-                    false,
-                )
-                .child("Show here")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.hide_floating(&id, cx);
-                    this.focus_active(window, cx);
-                })),
+                crate::ui::secondary_button("floating-show-here", "Show here", false, false)
+                    .child("Show here")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.hide_floating(&id, cx);
+                        this.focus_active(window, cx);
+                    })),
             )
             .into_any_element()
     }
@@ -551,7 +547,7 @@ impl Monos {
             let window_owner = owner.clone();
             let result = cx.open_window(options, |window, cx| {
                 #[cfg(all(target_os = "macos", not(test)))]
-                crate::traffic_lights::floating_panel(window, true);
+                crate::appkit::floating_panel(window, true);
                 #[cfg(any(not(target_os = "macos"), test))]
                 let _ = window;
                 cx.new(|cx| {

@@ -2,14 +2,16 @@
 //! tree with Git colours, inline create/rename, clipboard, context menu,
 //! dropped files and VS Code-style keyboard navigation. Directory reads and
 //! every file operation run off the UI thread.
+use crate::ui::icon;
+use crate::ui::{MOD, SHIFT, basename};
 use crate::{
     file_icons::file_type_icon,
     git_status::{GitChanged, ProjectGit, checkout},
     input::{self, Input},
     popover::{Anchor, Menu, MenuAction, MenuEvent, MenuItem, menu_popover},
     project_search::{ProjectSearch, SearchEvent},
-    right_panel::*,
     theme::*,
+    ui::*,
 };
 use gpui::{
     AnyElement, App, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter, ExternalPaths,
@@ -26,16 +28,6 @@ use std::{
 
 /// Projects whose listings and tree state survive switching away.
 const KEPT_PROJECTS: usize = 8;
-const MOD: &str = if cfg!(target_os = "macos") {
-    "⌘"
-} else {
-    "Ctrl+"
-};
-const SHIFT: &str = if cfg!(target_os = "macos") {
-    "⇧"
-} else {
-    "Shift+"
-};
 const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
     "Reveal in Finder"
 } else if cfg!(target_os = "windows") {
@@ -222,9 +214,6 @@ pub(crate) struct Explorer {
 
 fn parent_of(path: &str) -> String {
     files::parent_path(path)
-}
-fn basename(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
 }
 
 pub(crate) struct OpenFile(pub String);
@@ -1334,7 +1323,11 @@ impl Explorer {
                 .pb_1()
                 .text_size(px(12.))
                 .line_height(px(16.))
-                .text_color(rgb(if error { RED_400 } else { AMBER_400 }))
+                .text_color(rgb(if error {
+                    crate::ui::DANGER
+                } else {
+                    crate::ui::WARNING
+                }))
                 .child(
                     div()
                         .flex()
@@ -1405,9 +1398,9 @@ impl Explorer {
                     statuses.files.get(&entry.path)
                 };
                 let git_color: Option<Hsla> = status.and_then(|s| match s.as_str() {
-                    "modified" => Some(rgb(AMBER_400).into()),
-                    "added" | "untracked" => Some(rgb(DIFF_ADD).into()),
-                    "deleted" => Some(rgb(DIFF_DEL).into()),
+                    "modified" => Some(rgb(crate::ui::WARNING).into()),
+                    "added" | "untracked" => Some(crate::theme::diff_foreground(true)),
+                    "deleted" => Some(crate::theme::diff_foreground(false)),
                     _ => None,
                 });
                 let path = entry.path.clone();

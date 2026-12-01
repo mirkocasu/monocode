@@ -2,6 +2,7 @@
 // footer's terminal controls (UsageFooter.tsx's Terminal button and
 // RunningTerminalChip).
 use super::{DragSource, MenuTarget, PaneDrag, Shell, TabShift};
+use crate::ui::{icon, icon_button};
 use crate::{
     popover::{Anchor, MenuAction, MenuItem, MenuStyle},
     terminal::Terminal,
@@ -296,7 +297,7 @@ impl Shell {
                         .h(px(top_inset))
                         .flex_shrink_0()
                         .border_b_1()
-                        .border_color(crate::right_panel::stroke()),
+                        .border_color(crate::ui::stroke()),
                 )
             })
             .child(self.dock_header(&dock, true, window, cx))
@@ -639,13 +640,13 @@ impl Shell {
         }
         let move_anchor = self.move_terminal_anchor.clone();
         div()
-            .h(px(36.))
+            .h(px(PANE_HEADER_HEIGHT))
             .flex_shrink_0()
             .min_w_0()
             .flex()
             .items_center()
             .border_b_1()
-            .border_color(crate::right_panel::stroke())
+            .border_color(crate::ui::stroke())
             .child(
                 div()
                     .id("terminal-tabs")
@@ -748,7 +749,7 @@ impl Shell {
                                             .text_size(px(13.))
                                             .map(|d| {
                                                 if active {
-                                                    d.bg(crate::right_panel::selection())
+                                                    d.bg(crate::ui::selection())
                                                         .text_color(content(1.))
                                                 } else if hovered {
                                                     d.bg(content(0.05)).text_color(content(1.))

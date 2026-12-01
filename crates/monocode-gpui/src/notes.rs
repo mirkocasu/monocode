@@ -1,10 +1,12 @@
 //! The desktop Notes split view, backed by the same notes and image assets.
 mod preview;
 
+use crate::ui::AnchorSlot;
+use crate::ui::{icon, icon_button};
 use crate::{
     explorer::DraggedFile,
     input::{self, Input},
-    popover::{Anchor, AnchorSlot, popover},
+    popover::{Anchor, popover},
     runtime::{Database, locked},
     theme::*,
 };
@@ -842,7 +844,7 @@ impl Notes {
         // mode, light text on a dark one in light mode.
         let mut ink = shell_fill();
         ink.a = 1.;
-        let danger: gpui::Hsla = gpui::rgb(0xf87171).into();
+        let danger: gpui::Hsla = gpui::rgb(crate::ui::DANGER).into();
         let actions = div()
             .flex()
             .items_center()
@@ -950,7 +952,7 @@ impl Notes {
             .id("note-sections")
             .role(Role::TabList)
             .aria_label("Note sections")
-            .h(px(36.))
+            .h(px(PANE_HEADER_HEIGHT))
             .flex()
             .items_stretch()
             .gap_4()
@@ -1133,7 +1135,7 @@ impl gpui::Render for Notes {
             .filter(|note| self.index.matches(note, &needle))
             .collect();
         let list = div().relative().w(px(self.list_width)).h_full().flex_shrink_0().min_h_0().flex().flex_col().border_r_1().border_color(content(0.07))
-            .child(div().h(px(36.)).flex_shrink_0().px_2().flex().items_center().gap_1().border_b_1().border_color(content(0.07)).child(icon("search", 12.))
+            .child(div().h(px(PANE_HEADER_HEIGHT)).flex_shrink_0().px_2().flex().items_center().gap_1().border_b_1().border_color(content(0.07)).child(icon("search", 12.))
                 .child(div().flex_1().min_w_0().child(self.query.clone()))
                 .child(icon_button("create-note", "New note", "plus").on_click(cx.listener(|this, _, window, cx| this.create(window, cx)))))
             .child(div().id("notes-list").role(Role::ListBox).aria_label("Saved notes").flex_1().min_h_0().overflow_y_scroll().p(px(6.))
@@ -1251,7 +1253,7 @@ impl gpui::Render for Notes {
                         .items_center()
                         .gap_2()
                         .text_size(px(12.))
-                        .text_color(gpui::rgb(0xf87171))
+                        .text_color(gpui::rgb(crate::ui::DANGER))
                         .child(div().flex_1().child(error))
                         .child(
                             div()

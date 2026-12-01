@@ -145,10 +145,7 @@ impl Monos {
             mono.mascot = mascot.into();
         }
         if let Some(color) = params["color"].as_str() {
-            mono.color = u32::from_str_radix(color.trim_start_matches('#'), 16)
-                .ok()
-                .filter(|c| *c <= 0xffffff)
-                .ok_or("Unknown colour")?;
+            mono.color = crate::theme::parse_hex(color).ok_or("Unknown colour")?;
         }
         // The model and effort for sessions it starts; null inherits its own.
         if let Some(value) = params.get("subsessions") {

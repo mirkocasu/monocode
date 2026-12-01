@@ -1,6 +1,7 @@
 //! Sidebar.tsx's session actions: pins, renames, GitHub links, reminders,
 //! folders and deletion, and the grouped list they shape.
 use super::*;
+use crate::ui::icon;
 use chrono::{Local, NaiveDateTime, TimeZone};
 use gpui::EventEmitter;
 use monocode_core::{
@@ -1054,7 +1055,7 @@ impl Shell {
                     .rounded_md()
                     .when(active, |d| d.bg(content(0.1)))
                     .when(approval, |d| {
-                        d.bg(gpui::Hsla::from(rgb(0xfbbf24)).opacity(0.1))
+                        d.bg(gpui::Hsla::from(rgb(crate::ui::WARNING)).opacity(0.1))
                     })
                     .child(input)
                     .into_any_element()
@@ -1200,8 +1201,7 @@ impl Shell {
                     folder
                         .custom_color
                         .as_deref()
-                        .and_then(|color| color.strip_prefix('#'))
-                        .and_then(|color| u32::from_str_radix(color, 16).ok())
+                        .and_then(crate::theme::parse_hex)
                         .map(|color| rgb(color).into())
                         .or_else(|| folder.color_index.and_then(folder_color)),
                     folder.collapsed,
@@ -1343,10 +1343,10 @@ impl Shell {
                     .text_size(px(11.))
                     .text_color(content(0.4))
                     .when(!expanded && approval, |d| {
-                        d.child(icon("circle-alert", 12.).text_color(rgb(0xfbbf24)))
+                        d.child(icon("circle-alert", 12.).text_color(rgb(crate::ui::WARNING)))
                     })
                     .when(!expanded && !approval && done, |d| {
-                        d.child(icon("check-circle-2", 12.).text_color(rgb(0x2dd4bf)))
+                        d.child(icon("check-circle-2", 12.).text_color(rgb(crate::ui::DONE)))
                     })
                     .child(sessions.len().to_string()),
             )
@@ -1526,11 +1526,11 @@ impl Shell {
                     .line_height(px(16.5))
                     .text_color(content(0.45))
                     .when(!expanded && approval, |d| {
-                        d.child(icon("circle-alert", 12.).text_color(rgb(0xfbbf24)))
+                        d.child(icon("circle-alert", 12.).text_color(rgb(crate::ui::WARNING)))
                     })
                     .when(!expanded && !approval && busy, |d| d.children(busy_mark))
                     .when(!expanded && !approval && !busy && done, |d| {
-                        d.child(icon("check", 12.).text_color(rgb(0x34d399)))
+                        d.child(icon("check", 12.).text_color(rgb(crate::ui::SUCCESS)))
                     })
                     .child(sessions.len().to_string()),
             )
@@ -1589,8 +1589,7 @@ impl Shell {
                 folder
                     .custom_color
                     .as_deref()
-                    .and_then(|color| color.strip_prefix('#'))
-                    .and_then(|color| u32::from_str_radix(color, 16).ok())
+                    .and_then(crate::theme::parse_hex)
                     .map(|color| rgb(color).into())
                     .or_else(|| folder.color_index.and_then(folder_color))
             }),
@@ -1765,7 +1764,7 @@ impl Shell {
             .rounded_md()
             .border_1()
             .border_color(if dialog.error.is_some() {
-                rgba(0xf8717199).into()
+                crate::ui::danger(0.6)
             } else {
                 content(0.1)
             })
@@ -1849,7 +1848,7 @@ impl Shell {
                                                             .id("link-error")
                                                         .role(Role::Alert)
                                                         .text_size(px(11.))
-                                                        .text_color(rgb(0xf87171))
+                                                        .text_color(rgb(crate::ui::DANGER))
                                                         .child(error.clone()),
                                                     None => div()
                                                             .id("link-help")
@@ -1869,8 +1868,8 @@ impl Shell {
                                                 .when(dialog.editing, |d| {
                                                     d.child(
                                                         button("link-remove", "Remove link")
-                                                            .text_color(rgb(0xf87171))
-                                                            .hover(|s| s.bg(rgba(0xf871711a)))
+                                                            .text_color(rgb(crate::ui::DANGER))
+                                                            .hover(|s| s.bg(crate::ui::danger(0.1)))
                                                             .on_click(cx.listener(|this, _, window, cx| {
                                                                 this.save_link(false, window, cx)
                                                             })),

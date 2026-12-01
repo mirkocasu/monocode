@@ -1,6 +1,7 @@
 //! AddRemoteProjectDialog.tsx: browse host directories and remember their remote identity.
 use super::*;
-use crate::settings::widgets::secondary_button;
+use crate::ui::icon;
+use crate::ui::secondary_button;
 use gpui::EventEmitter;
 use monocode_core::remote::{Connections, Machine};
 use serde::Deserialize;
@@ -447,7 +448,7 @@ impl Render for RemoteProjectPicker {
                     .role(Role::Alert)
                     .text_size(px(12.))
                     .line_height(px(17.))
-                    .text_color(rgb(0xf87171))
+                    .text_color(rgb(crate::ui::DANGER))
                     .child(self.error.clone()),
             );
         }

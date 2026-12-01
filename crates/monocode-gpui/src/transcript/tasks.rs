@@ -4,6 +4,7 @@ use super::{
     live_phase::{LiveScroll, live_phase},
 };
 use crate::theme::*;
+use crate::ui::icon;
 use crate::{
     markdown, markdown_model,
     reveal::{Disclosure, Motion},
@@ -109,7 +110,9 @@ fn task_list(list: &TaskList, start: usize) -> AnyElement {
                         .enumerate()
                         .map(|(index, task)| {
                             let (glyph, color) = match task.status {
-                                TaskStatus::Completed => ("check", rgb(0x6ee7b7).into()),
+                                TaskStatus::Completed => {
+                                    ("check", rgb(crate::ui::SUCCESS_TEXT).into())
+                                }
                                 TaskStatus::InProgress => ("circle-dashed", rgb(0x7dd3fc).into()),
                                 TaskStatus::Cancelled => ("minus", content(0.35)),
                                 TaskStatus::Pending => ("context-ring", content(0.35)),
@@ -486,13 +489,13 @@ fn agent(
                         .min_w_0()
                         .truncate()
                         .text_color(if failed {
-                            rgb(0xf87171).into()
+                            rgb(crate::ui::DANGER).into()
                         } else {
                             content(0.75)
                         })
                         .group_hover("subagent-row", |s| {
                             s.text_color(if failed {
-                                rgb(0xf87171).into()
+                                rgb(crate::ui::DANGER).into()
                             } else {
                                 content(1.)
                             })
@@ -558,7 +561,7 @@ fn agent(
                     .text_size(px(12.))
                     .line_height(px(20.))
                     .text_color({
-                        let mut color: gpui::Hsla = rgb(0xf87171).into();
+                        let mut color: gpui::Hsla = rgb(crate::ui::DANGER).into();
                         color.a = 0.8;
                         color
                     })
