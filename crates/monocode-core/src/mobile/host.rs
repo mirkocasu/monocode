@@ -199,6 +199,9 @@ pub struct MobileHost {
     identity_load: Arc<Mutex<()>>,
     pending: Arc<AtomicUsize>,
     shut_down: Arc<AtomicBool>,
+    router: Arc<super::router::Nudge>,
+    /// Signalled when the host drops watches the phone did not close.
+    watches_ended: Arc<tokio::sync::Notify>,
 }
 
 fn unavailable<T>(_: T) -> String {
@@ -273,6 +276,8 @@ impl MobileHost {
             identity_load: Arc::default(),
             pending: Arc::default(),
             shut_down: Arc::default(),
+            router: Arc::default(),
+            watches_ended: Arc::default(),
         };
         // The keyring read can wait on securityd or an access prompt, and the
         // app opens the host while launching.
@@ -345,6 +350,7 @@ impl MobileHost {
                 }
                 inner.invitations.clear();
                 inner.watches.clear();
+                self.watches_ended.notify_waiters();
             }
         }
         if enabled {
@@ -398,6 +404,7 @@ impl MobileHost {
             self.gate.remove(&device.fingerprint);
             let peer = device.fingerprint.clone();
             inner.watches.retain(|_, watch| watch.peer != peer);
+            self.watches_ended.notify_waiters();
         }
         config.devices.retain(|device| device.id != device_id);
         self.save(&config)?;
@@ -481,6 +488,8 @@ impl MobileHost {
             }
             inner.watches.clear();
         }
+        self.watches_ended.notify_waiters();
+        self.router.notify();
     }
 
     fn runtime(&self) -> Result<&tokio::runtime::Runtime, String> {
@@ -516,7 +525,7 @@ impl MobileHost {
             .map_err(|error| {
                 // Another copy of the app (or the earlier desktop) holds the
                 // port; phones would reach it instead of this one.
-                if error.contains("in use") || error.contains("os error 48") {
+                if address_in_use(&error) {
                     format!("Another MonoCode window or app is already accepting phone connections on port {PORT}. Quit it, then turn Accept connections off and on.")
                 } else {
                     error
@@ -660,6 +669,7 @@ impl MobileHost {
                     inner.config = config;
                     self.gate.remove(peer);
                     inner.watches.retain(|_, watch| watch.peer != peer);
+                    self.watches_ended.notify_waiters();
                     return Ok(Value::Null);
                 }
                 "workspace.list" => {
@@ -798,13 +808,20 @@ impl MobileHost {
         let host = self.clone();
         tokio::spawn(async move {
             loop {
+                let ended = host.watches_ended.notified();
+                tokio::pin!(ended);
+                // Registered before the look, so a removal cannot slip between.
+                ended.as_mut().enable();
+                if !host
+                    .inner
+                    .lock()
+                    .is_ok_and(|inner| inner.watches.contains_key(&id))
+                {
+                    break;
+                }
                 tokio::select! {
                     _ = sink.closed() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {
-                        if !host.inner.lock().is_ok_and(|inner| inner.watches.contains_key(&id)) {
-                            break;
-                        }
-                    }
+                    _ = ended => {}
                 }
             }
             if let Ok(mut inner) = host.inner.lock() {
@@ -831,9 +848,22 @@ impl MobileHost {
             .lock()
             .is_ok_and(|mut inner| !std::mem::replace(&mut inner.router_started, true))
     }
+    pub(super) fn router_nudge(&self) -> &super::router::Nudge {
+        &self.router
+    }
     pub(super) fn is_shut_down(&self) -> bool {
         self.shut_down.load(Ordering::SeqCst)
     }
+}
+
+/// The link reports a bind failure as the OS error's text, so the kind is
+/// recovered from its message or errno: EADDRINUSE on macOS, Linux and
+/// Windows (WSAEADDRINUSE).
+fn address_in_use(error: &str) -> bool {
+    error.contains("in use")
+        || ["os error 48", "os error 98", "os error 10048"]
+            .iter()
+            .any(|code| error.contains(code))
 }
 
 fn keyring_account(path: &Path) -> String {
@@ -1096,5 +1126,87 @@ mod tests {
             .unwrap();
         assert!(host.push_tokens("agentInput").is_empty());
         std::fs::remove_dir_all(host.path.parent().unwrap()).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod signal_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_taken_port_is_recognised_on_every_platform() {
+        assert!(address_in_use("Address already in use (os error 48)"));
+        assert!(address_in_use("Address already in use (os error 98)"));
+        assert!(address_in_use(
+            "Only one usage of each socket address is normally permitted. (os error 10048)"
+        ));
+        assert!(!address_in_use("Permission denied (os error 13)"));
+    }
+
+    fn paired_host(dir: &Path) -> (MobileHost, async_channel::Receiver<Event>) {
+        let path = dir.join("mobile-access.json");
+        std::fs::write(
+            &path,
+            r#"{"enabled":false,"devices":[{"id":"d1","name":"Phone","fingerprint":"fp1"}]}"#,
+        )
+        .unwrap();
+        let (host, events) = MobileHost::open(path).unwrap();
+        host.inner.lock().unwrap().config.enabled = true;
+        (host, events)
+    }
+
+    async fn watching(
+        host: &MobileHost,
+        events: &async_channel::Receiver<Event>,
+    ) -> (String, tokio::sync::mpsc::Receiver<Value>) {
+        let (sink, frames) = tokio::sync::mpsc::channel(4);
+        let request = json!({"version":VERSION,"method":"conversation.watch","params":{"conversationId":"c1"}});
+        let starting = {
+            let host = host.clone();
+            tokio::spawn(async move { host.watch("fp1", request, sink).await })
+        };
+        let Event::Watch(start) = events.recv().await.unwrap() else {
+            panic!("the app is asked to start the watch");
+        };
+        let id = start.id.clone();
+        start.accept(Ok(()));
+        starting.await.unwrap().unwrap();
+        (id, frames)
+    }
+
+    async fn stopped(events: &async_channel::Receiver<Event>) -> Option<String> {
+        // The phone is still there; only the host can have ended the watch.
+        match tokio::time::timeout(Duration::from_secs(2), events.recv()).await {
+            Ok(Ok(Event::WatchStop(id))) => Some(id),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn revoking_a_device_stops_its_watches_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, events) = paired_host(dir.path());
+        let (id, _frames) = watching(&host, &events).await;
+        host.revoke("d1").unwrap();
+        assert_eq!(stopped(&events).await, Some(id));
+    }
+
+    #[tokio::test]
+    async fn turning_mobile_access_off_stops_every_watch_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, events) = paired_host(dir.path());
+        let (id, _frames) = watching(&host, &events).await;
+        host.configure(false, false, "").unwrap();
+        assert_eq!(stopped(&events).await, Some(id));
+    }
+
+    #[tokio::test]
+    async fn shutting_down_stops_every_watch_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, events) = paired_host(dir.path());
+        let (id, _frames) = watching(&host, &events).await;
+        host.shutdown();
+        assert_eq!(stopped(&events).await, Some(id));
     }
 }

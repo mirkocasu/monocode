@@ -4,8 +4,37 @@ use super::host::MobileHost;
 use monocode_mobile_link::{Address, PORT};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
+    sync::{Condvar, Mutex},
     time::{Duration, Instant},
 };
+
+/// Tells the router manager that the host's configuration or lifetime changed.
+#[derive(Default)]
+pub(super) struct Nudge {
+    count: Mutex<u64>,
+    changed: Condvar,
+}
+impl Nudge {
+    pub(super) fn notify(&self) {
+        *self.count.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.changed.notify_all();
+    }
+    fn count(&self) -> u64 {
+        *self.count.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Waits for a notification after `seen`, or for `limit`; forever when
+    /// there is none. A notification that came since `seen` returns at once.
+    fn wait(&self, seen: u64, limit: Option<Duration>) {
+        let count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        match limit {
+            Some(limit) => drop(
+                self.changed
+                    .wait_timeout_while(count, limit, |count| *count == seen),
+            ),
+            None => drop(self.changed.wait_while(count, |count| *count == seen)),
+        }
+    }
+}
 
 enum Mapping {
     NatPmp {
@@ -148,6 +177,7 @@ fn map() -> Result<Mapping, String> {
 // making another, including when configuration changes during discovery.
 // Router discovery and renewal block, so the manager runs on its own thread.
 pub(super) fn restart(host: &MobileHost) {
+    host.router_nudge().notify();
     if !host.router_claim() {
         return;
     }
@@ -159,6 +189,7 @@ pub(super) fn restart(host: &MobileHost) {
             let mut attempted = false;
             let mut renewed = Instant::now();
             loop {
+                let seen = service.router_nudge().count();
                 if !service.router_config() {
                     drop(mapping.take());
                     attempted = false;
@@ -199,10 +230,45 @@ pub(super) fn restart(host: &MobileHost) {
                     drop(mapping.take());
                     break;
                 }
-                std::thread::sleep(Duration::from_secs(1));
+                let renewal = mapping
+                    .is_some()
+                    .then(|| Duration::from_secs(1200).saturating_sub(renewed.elapsed()));
+                service.router_nudge().wait(seen, renewal);
             }
         });
     if spawned.is_err() {
         host.router_result(None, "Router setup failed".into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_notification_since_the_last_look_is_never_missed() {
+        let nudge = Nudge::default();
+        let seen = nudge.count();
+        nudge.notify();
+        nudge.wait(seen, None);
+    }
+
+    #[test]
+    fn a_waiting_manager_wakes_when_notified_and_otherwise_at_its_limit() {
+        let nudge = Arc::new(Nudge::default());
+        let seen = nudge.count();
+        let waiter = {
+            let nudge = nudge.clone();
+            std::thread::spawn(move || nudge.wait(seen, None))
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            !waiter.is_finished(),
+            "nothing changed, so it keeps waiting"
+        );
+        nudge.notify();
+        waiter.join().unwrap();
+        nudge.wait(nudge.count(), Some(Duration::ZERO));
     }
 }

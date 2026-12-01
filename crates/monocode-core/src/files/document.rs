@@ -124,18 +124,71 @@ pub fn read_document(path: &Path) -> Result<Document, String> {
     read_local_document(path)
 }
 
-/// Reads `path` again for a poll, given the modification time of the version
-/// on screen. A remote PDF or video the host still reports at that time is
-/// not downloaded again (`None`). Local media are only stat'ed anyway, and
-/// any other file has to be read to be compared.
+/// What a poll compares before it reads a file again: any write moves the
+/// modification time, and a replaced file usually moves the inode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStat {
+    modified: SystemTime,
+    len: Option<u64>,
+    inode: Option<u64>,
+}
+
+fn local_stat(path: &Path) -> Option<FileStat> {
+    let meta = std::fs::metadata(expand_home(path)).ok()?;
+    #[cfg(unix)]
+    let inode = Some(std::os::unix::fs::MetadataExt::ino(&meta));
+    #[cfg(not(unix))]
+    let inode = None;
+    Some(FileStat {
+        modified: meta.modified().ok()?,
+        len: Some(meta.len()),
+        inode,
+    })
+}
+
+fn remote_stat(path: &Path, run: &RemoteRunner<'_>) -> Option<FileStat> {
+    Some(FileStat {
+        modified: remote_modified(path, run).ok()??,
+        len: None,
+        inode: None,
+    })
+}
+
+/// Reads `path` again for a poll. `seen` is the stat taken before the
+/// version on screen was read: a file that still has it is not read at all
+/// (`None`), and the stat comes back with what was read. `shown` is the
+/// modification time of the PDF or video on screen, so a remote one the host
+/// still reports at that time is not downloaded again. Local media are only
+/// stat'ed anyway.
 pub fn read_document_if_changed(
     path: &Path,
     shown: Option<SystemTime>,
-) -> Result<Option<Document>, String> {
+    seen: Option<FileStat>,
+) -> Result<(Option<FileStat>, Option<Document>), String> {
     if super::remote::is_remote(path) {
-        return read_remote_document(path, shown, &super::remote::run_remote_command);
+        return read_changed_remote(path, shown, seen, &super::remote::run_remote_command);
     }
-    read_local_document(path).map(Some)
+    let stat = local_stat(path);
+    if stat.is_some() && stat == seen {
+        return Ok((stat, None));
+    }
+    read_local_document(path).map(|document| (stat, Some(document)))
+}
+
+fn read_changed_remote(
+    path: &Path,
+    shown: Option<SystemTime>,
+    seen: Option<FileStat>,
+    run: &RemoteRunner<'_>,
+) -> Result<(Option<FileStat>, Option<Document>), String> {
+    // Media decide for themselves, from the time the host reports.
+    let stat = (!is_video_path(path) && !is_pdf_path(path))
+        .then(|| remote_stat(path, run))
+        .flatten();
+    if stat.is_some() && stat == seen {
+        return Ok((stat, None));
+    }
+    read_remote_document(path, shown, run).map(|document| (stat, document))
 }
 
 type RemoteRunner<'a> =
@@ -668,6 +721,58 @@ mod tests {
             Some(Document::Text(_))
         ));
         assert_eq!(*commands.borrow(), ["read_binary_file"]);
+    }
+    #[test]
+    fn a_poll_reads_a_local_file_only_when_its_stat_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "first\n").unwrap();
+        let (seen, document) = read_document_if_changed(&path, None, None).unwrap();
+        assert!(matches!(document, Some(Document::Text(_))));
+        let before = READ.with(std::cell::Cell::get);
+        for _ in 0..3 {
+            let (stat, document) = read_document_if_changed(&path, None, seen).unwrap();
+            assert_eq!(stat, seen);
+            assert!(document.is_none());
+        }
+        assert_eq!(READ.with(std::cell::Cell::get), before, "nothing was read");
+        std::fs::write(&path, "second, and longer\n").unwrap();
+        let (stat, document) = read_document_if_changed(&path, None, seen).unwrap();
+        assert_ne!(stat, seen);
+        assert!(
+            matches!(document, Some(Document::Text(doc)) if doc.text == "second, and longer\n")
+        );
+        assert!(READ.with(std::cell::Cell::get) > before);
+    }
+    #[test]
+    fn a_poll_downloads_a_remote_text_file_only_when_the_host_reports_a_new_time() {
+        use base64::Engine;
+        use std::cell::{Cell, RefCell};
+        let mtime = Cell::new(1_000u64);
+        let commands = RefCell::new(Vec::new());
+        let run = |command: Command, _: serde_json::Value| {
+            commands.borrow_mut().push(command.name().to_owned());
+            Ok(match command {
+                Command::StatFiles => serde_json::json!([{"path": "", "mtimeMs": mtime.get()}]),
+                Command::ReadBinaryFile => {
+                    serde_json::json!(base64::engine::general_purpose::STANDARD.encode(b"notes\n"))
+                }
+                _ => unreachable!("{}", command.name()),
+            })
+        };
+        let path = Path::new("remote://linux/home/notes.txt");
+        let (seen, document) = read_changed_remote(path, None, None, &run).unwrap();
+        assert!(matches!(document, Some(Document::Text(_))));
+        assert_eq!(*commands.borrow(), ["stat_files", "read_binary_file"]);
+        commands.borrow_mut().clear();
+        let (_, document) = read_changed_remote(path, None, seen, &run).unwrap();
+        assert!(document.is_none());
+        assert_eq!(*commands.borrow(), ["stat_files"], "no download");
+        commands.borrow_mut().clear();
+        mtime.set(2_000);
+        let (_, document) = read_changed_remote(path, None, seen, &run).unwrap();
+        assert!(document.is_some());
+        assert_eq!(*commands.borrow(), ["stat_files", "read_binary_file"]);
     }
     #[test]
     fn text_over_the_edit_limit_is_refused_without_reading_it() {
