@@ -825,31 +825,10 @@ fn run_operation(
                 config["alwaysThinkingEnabled"] = true.into();
             }
             if let Some(effort) = settings.effort.as_deref().filter(|e| *e != "ultrathink") {
-                let effort = if effort == "ultracode" {
+                if effort == "ultracode" {
                     config["ultracode"] = true.into();
-                    "xhigh"
-                } else if effort == "xhigh"
-                    && request.model.as_deref().is_some_and(|m| {
-                        matches!(
-                            m,
-                            "claude-opus-4-6"
-                                | "claude-sonnet-4-6"
-                                | "claude-opus-4-5"
-                                | "claude-haiku-4-5"
-                                | "claude-opus-4-1"
-                                | "claude-opus-4-0"
-                                | "claude-sonnet-4-0"
-                                | "claude-sonnet-4-5"
-                        )
-                    })
-                {
-                    "max"
-                } else if effort == "max" && request.model.as_deref() == Some("claude-sonnet-4-6") {
-                    "high"
-                } else {
-                    effort
-                };
-                command.args(["--effort", effort]);
+                }
+                command.args(["--effort", claude::effort(request.model.as_deref(), effort)]);
             }
             command.args(["--settings", &config.to_string()]);
             if !settings.text_only {
@@ -861,24 +840,11 @@ fn run_operation(
                 command.args(["--session-id", id]);
             }
             if let Some(model) = &request.model {
-                let model = if settings
-                    .model_settings
-                    .get("context")
-                    .is_some_and(|value| value == "1m")
-                    && !model.ends_with("[1m]")
-                {
-                    format!("{model}[1m]")
-                } else {
-                    model.clone()
-                };
-                command.args(["--model", &model]);
+                command.args(["--model", &claude::model(model, settings)]);
             }
         }
         kind if kind.is_pi() => pi::configure(&mut command, &request, operation),
         _ => acp::configure(&mut command, &request)?,
-    }
-    if request.kind == Kind::Antigravity {
-        command.current_dir(request.binary.parent().unwrap_or(&request.cwd));
     }
     if cancel.load(Ordering::Relaxed) {
         return Err("Stopped".into());
@@ -1141,13 +1107,13 @@ fn run_operation(
     if eligible
         && cancel.load(Ordering::Relaxed)
         && !protocol.done
-        && protocol.request.kind != Kind::Antigravity
+        && protocol.request.kind.reusable_after_stop()
         && protocol.interrupt_id.is_some()
     {
         parked::settle_cancelled(wire, protocol);
     } else if eligible
         && ((result.is_ok() && !cancel.load(Ordering::Relaxed))
-            || (stop_confirmed && protocol.request.kind != Kind::Antigravity))
+            || (stop_confirmed && protocol.request.kind.reusable_after_stop()))
     {
         parked::park(wire, protocol);
     }

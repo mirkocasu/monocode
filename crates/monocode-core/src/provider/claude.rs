@@ -12,6 +12,40 @@ pub(super) struct State {
     pub tools: HashMap<u64, (String, String)>,
 }
 
+/// The `--effort` level the CLI accepts for `model`: the listed models take
+/// `max` in place of `xhigh`, and Sonnet 4.6 takes `high` in place of `max`.
+pub(super) fn effort<'a>(model: Option<&str>, effort: &'a str) -> &'a str {
+    const MAX_IS_TOP: [&str; 8] = [
+        "claude-opus-4-6",
+        "claude-sonnet-4-6",
+        "claude-opus-4-5",
+        "claude-haiku-4-5",
+        "claude-opus-4-1",
+        "claude-opus-4-0",
+        "claude-sonnet-4-0",
+        "claude-sonnet-4-5",
+    ];
+    match effort {
+        "ultracode" => "xhigh",
+        "xhigh" if model.is_some_and(|model| MAX_IS_TOP.contains(&model)) => "max",
+        "max" if model == Some("claude-sonnet-4-6") => "high",
+        effort => effort,
+    }
+}
+
+/// The `--model` argument; the 1M context window is a suffix on the id.
+pub(super) fn model(model: &str, settings: &Settings) -> String {
+    let long = settings
+        .model_settings
+        .get("context")
+        .is_some_and(|value| value == "1m");
+    if long && !model.ends_with("[1m]") {
+        format!("{model}[1m]")
+    } else {
+        model.to_owned()
+    }
+}
+
 impl Protocol {
     /// Control frames answered before the turn sees them, and the start of a
     /// new message after a result.

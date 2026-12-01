@@ -11,12 +11,21 @@ pub(super) fn command(request: &Request) -> Result<Command, String> {
     command.envs(&request.settings.environment);
     request.settings.account.apply(request.kind, &mut command)?;
     command
-        .current_dir(&request.cwd)
+        .current_dir(working_dir(request))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     process::isolate(&mut command);
     Ok(command)
+}
+
+/// Antigravity starts in its install directory; ACP hands it the project in
+/// `session/new`.
+fn working_dir(request: &Request) -> &Path {
+    match request.kind {
+        Kind::Antigravity => request.binary.parent().unwrap_or(&request.cwd),
+        _ => &request.cwd,
+    }
 }
 
 /// A started provider child, listed under its session and tracked under its
