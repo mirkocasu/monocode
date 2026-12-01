@@ -2943,6 +2943,34 @@ mod tests {
         cx.run_until_parked();
     }
     #[gpui::test]
+    fn a_detail_poll_that_finds_the_same_payload_rebuilds_nothing(cx: &mut TestAppContext) {
+        let window = fixture(cx);
+        window
+            .update(cx, |fixture, _, cx| {
+                fixture.inbox.update(cx, |inbox, cx| {
+                    let details = inbox.details.clone().unwrap();
+                    let thread = inbox.thread.clone().unwrap();
+                    inbox.detail_stale = false;
+                    let revision = inbox.activity_revision;
+                    inbox.detail_loaded(
+                        Ok(details.clone()),
+                        Ok(thread.clone()),
+                        Default::default(),
+                        cx,
+                    );
+                    assert_eq!(
+                        inbox.activity_revision, revision,
+                        "the same details and comments leave the rows alone"
+                    );
+                    let mut edited = thread;
+                    edited.comments[0].body.push_str(" edited");
+                    inbox.detail_loaded(Ok(details), Ok(edited), Default::default(), cx);
+                    assert_eq!(inbox.activity_revision, revision + 1);
+                });
+            })
+            .unwrap();
+    }
+    #[gpui::test]
     fn the_inbox_opens_scoped_to_its_project_and_labels_projects_by_appearance(
         cx: &mut TestAppContext,
     ) {

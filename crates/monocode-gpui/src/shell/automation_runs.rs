@@ -93,7 +93,7 @@ impl Shell {
                         for item in retries {
                             this.automation_state.event_retries.insert(item.key(), item);
                         }
-                        if !cfg!(test) {
+                        if !cfg!(test) && crate::inbox::used_before(&this.store) {
                             this.ensure_background_inbox(window, cx);
                         }
                         this.poll_automations(cx);
@@ -175,6 +175,9 @@ impl Shell {
                         }
                         if has_events {
                             this.ensure_background_inbox(window, cx);
+                        }
+                        if let Some(inbox) = &this.inbox {
+                            inbox.update(cx, |inbox, _| inbox.set_background(has_events));
                         }
                     }
                     Err(error) => {

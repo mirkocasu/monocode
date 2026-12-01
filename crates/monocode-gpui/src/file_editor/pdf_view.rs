@@ -165,6 +165,9 @@ impl MediaPreview {
     pub(super) fn pdf_shown(&mut self, visible: bool, cx: &mut Context<Self>) {
         let Kind::Pdf(state) = &self.kind else { return };
         if !visible {
+            if let Some(job) = self.pdf_watch.take() {
+                schedule::cancel(job, cx);
+            }
             self._poll = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(CLOSE_HIDDEN).await;
                 let _ = this.update(cx, |this, _| {
@@ -183,37 +186,43 @@ impl MediaPreview {
         if reopen {
             self.pdf_load(cx);
         }
-        if self._source.is_some() {
+        if self._source.is_some() || self.pdf_watch.is_some() {
             return;
         }
         // The editor re-reads every two seconds; a local PDF is also watched
         // here, more often, so a LaTeX rebuild shows up almost at once.
-        let path = PathBuf::from(&self.path);
-        self._poll = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(500))
-                    .await;
-                let file = path.clone();
-                let stamp = cx
-                    .background_executor()
-                    .spawn(async move {
-                        std::fs::metadata(file)
-                            .ok()
-                            .map(|meta| (meta.len(), meta.modified().ok()))
-                    })
-                    .await;
-                let Some((size, modified)) = stamp else {
-                    continue;
-                };
-                if this
-                    .update(cx, |this, cx| this.pdf_changed(size, modified, None, cx))
-                    .is_err()
-                {
-                    break;
+        self.pdf_watch = Some(schedule::every(
+            cx,
+            Duration::from_millis(500),
+            schedule::Rule::Visible,
+            Self::pdf_stat,
+        ));
+    }
+    fn pdf_stat(&mut self, _: schedule::Tick, cx: &mut Context<Self>) -> schedule::Next {
+        if !self.visible {
+            return schedule::Next::Idle;
+        }
+        if self.stating {
+            return schedule::Next::Every;
+        }
+        self.stating = true;
+        let file = PathBuf::from(&self.path);
+        let stamp = cx.background_executor().spawn(async move {
+            std::fs::metadata(file)
+                .ok()
+                .map(|meta| (meta.len(), meta.modified().ok()))
+        });
+        cx.spawn(async move |this, cx| {
+            let stamp = stamp.await;
+            let _ = this.update(cx, |this, cx| {
+                this.stating = false;
+                if let Some((size, modified)) = stamp {
+                    this.pdf_changed(size, modified, None, cx);
                 }
-            }
-        }));
+            });
+        })
+        .detach();
+        schedule::Next::Every
     }
     /// Reloads the document when its size or modification time moved and
     /// the writer has gone quiet; the previous pages stay up meanwhile.

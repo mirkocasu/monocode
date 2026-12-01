@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Without a file watcher, visible status polls on this interval.
+/// Without a file watcher, an active window's status polls on this interval.
 const POLL: Duration = Duration::from_secs(2);
 /// A remote checkout costs a host round trip per changed file each time, and
 /// has no watcher to fall back from.
@@ -85,7 +85,7 @@ pub(crate) struct ProjectGit {
     in_flight: bool,
     pending: bool,
     stats_loaded: Option<Instant>,
-    /// Reads while status is visible: a file watcher, or a timer without one.
+    /// Reads while the window is active: a file watcher, or a timer without one.
     poll: Option<[Task<()>; 2]>,
 }
 impl EventEmitter<GitChanged> for ProjectGit {}
@@ -142,9 +142,11 @@ impl ProjectGit {
             self.reload(cx);
         }
     }
-    /// While the project's Git status is visible, read it again whenever the
+    /// While the window is active, read the status again whenever the
     /// checkout or its Git directory changes on disk, and every 30s besides.
-    /// Without a file watcher, poll every 2s instead.
+    /// Without a file watcher, poll every 2s instead. Turning it on reads
+    /// the status unless a read is already under way, so it does not matter
+    /// whether [`resume`](Self::resume) came first.
     pub(crate) fn set_polling(&mut self, polling: bool, cx: &mut Context<Self>) {
         if polling == self.poll.is_some() {
             return;
@@ -153,7 +155,9 @@ impl ProjectGit {
             self.poll = None;
             return;
         }
-        self.reload(cx);
+        if !self.in_flight {
+            self.reload(cx);
+        }
         let project = PathBuf::from(&self.project);
         let project_key = self.project.clone();
         let watched = cx.spawn(async move |this, cx| {
@@ -204,7 +208,9 @@ impl ProjectGit {
             || self.poll.is_some()
         {
             self.warm_choices(cx);
-            self.reload(cx);
+            if !self.in_flight {
+                self.reload(cx);
+            }
         }
     }
     /// A mutation or file operation: reread now and tell every view.
@@ -312,7 +318,21 @@ fn stats_of(index: &DiffIndex) -> DiffStats {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use gpui::AppContext;
     use monocode_core::scm::ChangedFile;
+    #[gpui::test]
+    fn resuming_and_polling_together_read_the_status_once(cx: &mut gpui::TestAppContext) {
+        let git = cx.new(|cx| ProjectGit::new("/work/app".into(), cx));
+        git.update(cx, |git, cx| {
+            assert!(git.in_flight, "opening a project reads it");
+            git.resume(cx);
+            git.set_polling(true, cx);
+            assert!(
+                !git.pending,
+                "a read under way is not queued again by coming back to the window"
+            );
+        });
+    }
     #[test]
     fn a_remote_checkout_is_polled_less_often_than_a_local_one() {
         assert_eq!(poll_interval("/work/app"), POLL);

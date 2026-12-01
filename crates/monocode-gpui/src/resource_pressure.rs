@@ -1,5 +1,6 @@
 // ResourcePressureNotice.tsx: a footer chip while the machine is under
 // pressure, opening the running work MonoCode owns so it can be stopped.
+use crate::schedule::{self, Next, Rule};
 use crate::theme::*;
 use crate::ui::AnchorSlot;
 use crate::ui::{icon, icon_button, provider_icon};
@@ -9,11 +10,12 @@ use gpui::{
 };
 use monocode_core::resources::{self, OwnedProcess, Pressure, Sample};
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
+    rc::Rc,
     time::{Duration, Instant},
 };
 
-const TICK: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_secs(3);
 /// How long a stop request may wait for its work to leave the listing.
 const STOP_GRACE: Duration = Duration::from_secs(15);
@@ -59,59 +61,46 @@ pub(crate) struct ResourceMonitor {
     previous_focus: Option<FocusHandle>,
     bounds: AnchorSlot,
     scroll: ScrollHandle,
-    _sampler: Option<Task<()>>,
     refresh: Option<Task<()>>,
 }
 impl EventEmitter<StopSession> for ResourceMonitor {}
 impl ResourceMonitor {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
         // Tests drive `observe` directly rather than the machine's load.
-        let sampler = (!cfg!(test)).then(|| {
-            cx.spawn(async move |this, cx| {
-                let mut last_tick = Instant::now();
-                let mut last_poll = last_tick;
-                let mut stalls = Duration::ZERO;
-                loop {
-                    cx.background_executor().timer(TICK).await;
-                    let now = Instant::now();
-                    let late = now
-                        .saturating_duration_since(last_tick)
-                        .saturating_sub(TICK);
-                    last_tick = now;
-                    // A hidden app's timers are throttled; that is not a stall.
-                    if cx.update(|cx| cx.active_window().is_none()) {
-                        stalls = Duration::ZERO;
-                        last_poll = now;
-                        if this.update(cx, |this, _| this.pressure.pause()).is_err() {
-                            break;
-                        }
-                        continue;
-                    }
-                    if late > Duration::from_millis(100) {
-                        stalls += late;
-                    }
-                    let elapsed = now.duration_since(last_poll);
-                    if elapsed < POLL {
-                        continue;
-                    }
-                    let stall_share = (stalls.as_secs_f64() / elapsed.as_secs_f64()).min(1.);
-                    stalls = Duration::ZERO;
-                    last_poll = now;
-                    let usage = cx
-                        .background_executor()
-                        .spawn(async { resources::usage() })
-                        .await;
-                    last_tick = Instant::now();
-                    let sample = Sample { usage, stall_share };
-                    if this
-                        .update(cx, |this, cx| this.observe(sample, now, cx))
-                        .is_err()
-                    {
-                        break;
-                    }
+        if !cfg!(test) {
+            let mut last_poll: Option<Instant> = None;
+            let sampling = Rc::new(Cell::new(false));
+            schedule::every(cx, POLL, Rule::Active, move |this: &mut Self, _, cx| {
+                let lateness = crate::hang_watchdog::take_lateness(cx);
+                let now = Instant::now();
+                // A hidden app's timers are throttled; that is not a stall.
+                // The job sleeps while the app is not active, so a gap in its
+                // polls means it just came back: start counting afresh.
+                let since = last_poll
+                    .replace(now)
+                    .filter(|since| now.duration_since(*since) < POLL * 2);
+                let Some(since) = since else {
+                    this.pressure.pause();
+                    return Next::Every;
+                };
+                if sampling.replace(true) {
+                    return Next::Every;
                 }
-            })
-        });
+                let stall_share = (lateness.as_secs_f64()
+                    / now.duration_since(since).as_secs_f64().max(f64::EPSILON))
+                .min(1.);
+                let usage = cx.background_executor().spawn(async { resources::usage() });
+                let done = sampling.clone();
+                cx.spawn(async move |this, cx| {
+                    let usage = usage.await;
+                    done.set(false);
+                    let sample = Sample { usage, stall_share };
+                    let _ = this.update(cx, |this, cx| this.observe(sample, now, cx));
+                })
+                .detach();
+                Next::Every
+            });
+        }
         Self {
             pressure: Pressure::default(),
             open: false,
@@ -127,7 +116,6 @@ impl ResourceMonitor {
             previous_focus: None,
             bounds: AnchorSlot::default(),
             scroll: ScrollHandle::new(),
-            _sampler: sampler,
             refresh: None,
         }
     }

@@ -72,6 +72,7 @@ use crate::{
     resource_pressure::{ResourceMonitor, StopSession},
     right_panel::{PanelEvent, RightPanel},
     runtime::{Database, locked},
+    schedule::{self, Next, Rule},
     session_mark::{SessionMark, State as MarkState},
     tab_tile::{Face, NARROW_TAB, TAB_TILE, TAB_TILE_GAP, mark_tile},
     terminal::{Terminal, TerminalEvent},
@@ -572,7 +573,6 @@ pub(crate) struct Shell {
     remote_project_picker: Option<remote_projects::Open>,
     remote_refreshing: bool,
     remote_marks: HashMap<i64, (bool, bool)>,
-    _remote_clock: gpui::Task<()>,
     sessions: HashMap<i64, Entity<Conversation>>,
     /// Lightweight history index; only opened or previewed chats own GPUI entities.
     session_summaries: HashMap<i64, Session>,
@@ -585,7 +585,7 @@ pub(crate) struct Shell {
     live_marks: HashMap<i64, Entity<SessionMark>>,
     live_agents_expanded: bool,
     /// Repaints the live agents card when one of its elapsed times changes.
-    live_tick: Option<gpui::Task<()>>,
+    live_tick: Option<schedule::JobId>,
     /// Milliseconds until the next elapsed label in the live agents card changes.
     live_next_change: u64,
     busy_sessions: HashSet<i64>,
@@ -621,7 +621,6 @@ pub(crate) struct Shell {
     filter_anchor: AnchorSlot,
     folder_picker: Option<session_folders::Open>,
     pending_folder: Option<(i64, AnchorSlot)>,
-    _session_clock: gpui::Task<()>,
     notes: Option<Entity<Notes>>,
     /// The sidebar's Notes count; `None` until the store has answered.
     note_count: Option<usize>,
@@ -796,20 +795,15 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Self {
         let remote = services.remote;
-        let remote_clock = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(3))
-                    .await;
-                let visible = cx.update(crate::pulse::app_visible);
-                if this
-                    .update(cx, |this, cx| this.remote_poll(visible, cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
+        schedule::every(
+            cx,
+            std::time::Duration::from_secs(3),
+            Rule::Visible,
+            |this: &mut Self, tick, cx| {
+                this.remote_poll(tick.visibility.is_visible(), cx);
+                Next::Every
+            },
+        );
         let latest_state = Arc::new(Mutex::new(serde_json::to_string(&workspace).unwrap()));
         let quit_state = latest_state.clone();
         let quit_store = store.clone();
@@ -844,20 +838,15 @@ impl Shell {
             .find(|s| Some(s.id) == workspace.active)
             .map(|s| Kind::from_id(&s.provider))
             .unwrap_or(Kind::Codex);
-        let session_clock = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(30))
-                    .await;
-                let visible = cx.update(crate::pulse::app_visible);
-                if this
-                    .update(cx, |this, cx| this.session_tick(visible, cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
+        schedule::every(
+            cx,
+            std::time::Duration::from_secs(30),
+            Rule::Always,
+            |this: &mut Self, tick, cx| {
+                this.session_tick(tick.visibility.is_visible(), cx);
+                Next::Every
+            },
+        );
         let git_project = workspace.project.clone();
         let git = cx.new(|cx| crate::git_status::ProjectGit::new(git_project, cx));
         let git_observation = cx.observe(&git, |this, git, cx| {
@@ -953,7 +942,6 @@ impl Shell {
             remote_project_picker: None,
             remote_refreshing: false,
             remote_marks: HashMap::new(),
-            _remote_clock: remote_clock,
             sessions: HashMap::new(),
             session_summaries: HashMap::new(),
             draft_sessions: sidebar_metadata.drafts,
@@ -996,7 +984,6 @@ impl Shell {
             filter_anchor: AnchorSlot::default(),
             folder_picker: None,
             pending_folder: None,
-            _session_clock: session_clock,
             notes: None,
             note_count: None,
             inbox: None,
@@ -13148,7 +13135,11 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, _, cx| {
-                assert!(!shell.terminals["/work/another-project"][0].read(cx).visible);
+                assert!(
+                    !shell.terminals["/work/another-project"][0]
+                        .read(cx)
+                        .is_visible()
+                );
                 cx.notify();
             })
             .unwrap();

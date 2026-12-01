@@ -3,6 +3,7 @@
 mod shell;
 use shell::default_shell;
 
+use crate::schedule::{self, Next, Rule};
 use crate::theme::*;
 use alacritty_terminal::{
     event::{Event as TermEvent, EventListener, WindowSize},
@@ -148,9 +149,12 @@ pub(crate) struct Terminal {
     hover_link_stale: bool,
     /// The link a plain click pressed; releasing on it opens it.
     pressed_link: Option<Link>,
-    pub(crate) visible: bool,
+    visible: bool,
     _events: Task<()>,
-    _poll: Task<()>,
+    poll: schedule::JobId,
+    /// A foreground lookup is still running.
+    looking: bool,
+    foreground_cache: ForegroundCache,
 }
 impl EventEmitter<TerminalEvent> for Terminal {}
 impl Focusable for Terminal {
@@ -326,29 +330,12 @@ impl Terminal {
             }
         });
         // TerminalView's 1s foreground poll; a hidden dock has no title to paint.
-        let poll = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let Ok(Some((fd, pid))) = this.update(cx, |this, _| {
-                    (this.visible && !this.exited).then_some((this.master_fd, this.shell_pid))
-                }) else {
-                    if this.update(cx, |_, _| ()).is_err() {
-                        break;
-                    }
-                    continue;
-                };
-                let label = cx
-                    .background_executor()
-                    .spawn(async move { foreground_label(fd, pid) })
-                    .await;
-                if this
-                    .update(cx, |this, cx| this.set_foreground(label, cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
+        let poll = schedule::every(
+            cx,
+            Duration::from_secs(1),
+            Rule::Visible,
+            Self::poll_foreground,
+        );
         Self {
             context_menu: None,
             term,
@@ -376,7 +363,9 @@ impl Terminal {
             pressed_link: None,
             visible: true,
             _events: events,
-            _poll: poll,
+            poll,
+            looking: false,
+            foreground_cache: ForegroundCache::default(),
         }
     }
 
@@ -431,6 +420,57 @@ impl Terminal {
             cx.emit(TerminalEvent::Changed);
         }
         cx.notify();
+    }
+    /// A terminal shows while its project's dock does. Hidden, it neither
+    /// polls its foreground command nor follows the pointer.
+    pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        if visible {
+            schedule::wake(self.poll, cx);
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn is_visible(&self) -> bool {
+        self.visible
+    }
+    fn poll_foreground(&mut self, _: schedule::Tick, cx: &mut Context<Self>) -> Next {
+        if self.exited {
+            return Next::Done;
+        }
+        if !self.visible {
+            return Next::Idle;
+        }
+        if self.looking {
+            return Next::Every;
+        }
+        match foreground_group(self.master_fd, self.shell_pid) {
+            None => {
+                self.foreground_cache = ForegroundCache::default();
+                self.set_foreground(None, cx);
+            }
+            Some(group) => match self.foreground_cache.get(group) {
+                Some(label) => self.set_foreground(label, cx),
+                None => {
+                    self.looking = true;
+                    let work = cx
+                        .background_executor()
+                        .spawn(async move { foreground_label(group) });
+                    cx.spawn(async move |this, cx| {
+                        let label = work.await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.looking = false;
+                            this.foreground_cache.set(group, label.clone());
+                            this.set_foreground(label, cx);
+                        });
+                    })
+                    .detach();
+                }
+            },
+        }
+        Next::Every
     }
     fn set_foreground(&mut self, label: Option<String>, cx: &mut Context<Self>) {
         if label == self.foreground {
@@ -1505,19 +1545,26 @@ fn working_dir(cwd: &str) -> std::path::PathBuf {
         monocode_core::util::env::home().unwrap_or(path)
     }
 }
-/// pty.rs's foreground_label: the command holding the terminal, unless it
-/// is the shell itself.
+/// The process group holding the terminal, unless it is the shell's own.
 #[cfg(unix)]
-fn foreground_label(master_fd: i32, shell_pid: u32) -> Option<String> {
+fn foreground_group(master_fd: i32, shell_pid: u32) -> Option<i32> {
     if master_fd < 0 {
         return None;
     }
-    let pgrp = unsafe { libc::tcgetpgrp(master_fd) };
-    if pgrp <= 0 || pgrp == shell_pid as i32 {
-        return None;
-    }
+    let group = unsafe { libc::tcgetpgrp(master_fd) };
+    (group > 0 && group != shell_pid as i32).then_some(group)
+}
+#[cfg(not(unix))]
+fn foreground_group(_: i32, _: u32) -> Option<i32> {
+    None
+}
+
+/// pty.rs's foreground_label: the command running in a process group, unless
+/// it is a shell.
+#[cfg(unix)]
+fn foreground_label(group: i32) -> Option<String> {
     let output = std::process::Command::new("ps")
-        .args(["-p", &pgrp.to_string(), "-o", "args="])
+        .args(["-p", &group.to_string(), "-o", "args="])
         .output()
         .ok()?;
     if !output.status.success() {
@@ -1527,8 +1574,26 @@ fn foreground_label(master_fd: i32, shell_pid: u32) -> Option<String> {
     (!is_shell_name(&label)).then_some(label)
 }
 #[cfg(not(unix))]
-fn foreground_label(_: i32, _: u32) -> Option<String> {
+fn foreground_label(_: i32) -> Option<String> {
     None
+}
+
+/// The label of the process group last looked up: a command that runs for
+/// hours is named once, not by a process spawned every second.
+#[derive(Default)]
+struct ForegroundCache(Option<(i32, Option<String>)>);
+impl ForegroundCache {
+    /// The label of `group` if it was looked up, `Some(None)` for a group
+    /// that has no label.
+    fn get(&self, group: i32) -> Option<Option<String>> {
+        match &self.0 {
+            Some((cached, label)) if *cached == group => Some(label.clone()),
+            _ => None,
+        }
+    }
+    fn set(&mut self, group: i32, label: Option<String>) {
+        self.0 = Some((group, label));
+    }
 }
 /// Interpreters name the script they run: `node vite.js` reads `vite.js`.
 pub(crate) fn command_label(args: &str) -> Option<String> {
@@ -1745,6 +1810,26 @@ mod tests {
         assert_eq!(agent_cli("vim"), None);
     }
     #[test]
+    fn a_command_that_keeps_running_is_looked_up_once() {
+        let mut cache = ForegroundCache::default();
+        let lookups = std::cell::Cell::new(0);
+        let label = |cache: &mut ForegroundCache, group| {
+            cache.get(group).unwrap_or_else(|| {
+                lookups.set(lookups.get() + 1);
+                let label = Some(format!("job-{group}"));
+                cache.set(group, label.clone());
+                label
+            })
+        };
+        for _ in 0..30 {
+            assert_eq!(label(&mut cache, 400).as_deref(), Some("job-400"));
+        }
+        assert_eq!(lookups.get(), 1, "one `ps` for thirty polls");
+        assert_eq!(label(&mut cache, 512).as_deref(), Some("job-512"));
+        assert_eq!(lookups.get(), 2, "a new job is named again");
+    }
+
+    #[test]
     fn foreground_labels_name_the_script_an_interpreter_runs() {
         assert_eq!(
             command_label("node /x/node_modules/.bin/vite --port 3000").as_deref(),
@@ -1906,7 +1991,7 @@ mod tests {
         assert!(seen, "{}", screen());
         assert_eq!(term.lock().columns(), 60);
         // The shell owns the foreground while it waits at a prompt.
-        assert_eq!(foreground_label(master_fd, shell_pid), None);
+        assert_eq!(foreground_group(master_fd, shell_pid), None);
         let _ = sender.send(Msg::Input(Cow::Borrowed(b"exit\r")));
         let mut exited = false;
         for _ in 0..250 {

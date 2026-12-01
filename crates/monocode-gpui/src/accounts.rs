@@ -8,7 +8,7 @@ use crate::{
     runtime::{Database, locked},
 };
 use gpui::{
-    App, Context, Entity, EventEmitter, Focusable, Global, Subscription, Task, Window, prelude::*,
+    App, Context, Entity, EventEmitter, Focusable, Global, Subscription, Window, prelude::*,
 };
 use monocode_core::{
     accounts::{self, Account, AuthAction, Book, Profile},
@@ -200,30 +200,23 @@ pub(crate) struct Accounts {
     previous_focus: Option<gpui::FocusHandle>,
     picker_focus: gpui::FocusHandle,
     picker: Option<Picker>,
-    _clock: Task<()>,
 }
 impl EventEmitter<AccountEvent> for Accounts {}
 impl Accounts {
     fn new(root: PathBuf, book: Book, store: Database, cx: &mut Context<Self>) -> Self {
-        let clock = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(30))
-                    .await;
-                if this
-                    .update(cx, |this, cx| {
-                        let keys: Vec<_> = this.usage.keys().cloned().collect();
-                        for key in keys {
-                            this.refresh(key, false, cx);
-                        }
-                        cx.notify();
-                    })
-                    .is_err()
-                {
-                    break;
+        crate::schedule::every(
+            cx,
+            Duration::from_secs(30),
+            crate::schedule::Rule::Visible,
+            |this: &mut Self, _, cx| {
+                let keys: Vec<_> = this.usage.keys().cloned().collect();
+                for key in keys {
+                    this.refresh(key, false, cx);
                 }
-            }
-        });
+                cx.notify();
+                crate::schedule::Next::Every
+            },
+        );
         Self {
             book,
             root,
@@ -247,7 +240,6 @@ impl Accounts {
             previous_focus: None,
             picker_focus: cx.focus_handle(),
             picker: None,
-            _clock: clock,
         }
     }
     pub(crate) fn profile(&self, id: &str) -> Profile {

@@ -18,7 +18,6 @@ use serde_json::{Value, json};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
-    sync::mpsc::{Receiver, TryRecvError},
     time::Duration,
 };
 
@@ -225,7 +224,6 @@ pub(super) struct State {
     permission: Permission,
     active: bool,
     _deadline: Option<Task<()>>,
-    receiver: Option<Receiver<Permission>>,
     _poll: Option<Task<()>>,
     selecting: bool,
     selected: HashSet<String>,
@@ -242,7 +240,6 @@ impl Default for State {
             permission: Permission::Prompt,
             active: false,
             _deadline: None,
-            receiver: None,
             _poll: None,
             selecting: false,
             selected: HashSet::new(),
@@ -309,42 +306,19 @@ impl SettingsView {
         });
     }
     pub(super) fn probe_notification_permission(&mut self, request: bool, cx: &mut Context<Self>) {
-        self.notification_state.receiver = Some(if request {
+        let answer = if request {
             platform::request_permission()
         } else {
             platform::permission()
-        });
+        };
         self.notification_state._poll = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(100))
-                    .await;
-                let done = this
-                    .update(cx, |this, cx| {
-                        let result = this
-                            .notification_state
-                            .receiver
-                            .as_ref()
-                            .map(Receiver::try_recv);
-                        match result {
-                            Some(Ok(permission)) => {
-                                this.notification_state.permission = permission;
-                                this.notification_state.receiver = None;
-                                cx.notify();
-                                true
-                            }
-                            Some(Err(TryRecvError::Empty)) => false,
-                            _ => {
-                                this.notification_state.receiver = None;
-                                true
-                            }
-                        }
-                    })
-                    .unwrap_or(true);
-                if done {
-                    break;
-                }
-            }
+            let Ok(permission) = answer.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.notification_state.permission = permission;
+                cx.notify();
+            });
         }));
     }
     pub(super) fn notification_permission_controls(

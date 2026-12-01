@@ -11,6 +11,7 @@ use crate::{
     diff_view::{DiffEvent, DiffView},
     input::{self, Input},
     runtime::{Database, locked},
+    schedule::{self, Next, Rule, Visibility},
     theme::*,
 };
 use gpui::{
@@ -27,6 +28,38 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
+
+/// What a poll of the Inbox fetches.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct PollDue {
+    /// The list of items.
+    list: bool,
+    /// The open item's details.
+    detail: bool,
+}
+
+/// None while the app is hidden, which polls only for the event automations
+/// that need the Inbox's items.
+fn poll_due(
+    visibility: Visibility,
+    background: bool,
+    active: bool,
+    since_refresh: Duration,
+) -> Option<PollDue> {
+    if !visibility.is_visible() && !background {
+        return None;
+    }
+    Some(PollDue {
+        list: since_refresh >= Duration::from_secs(if active { 120 } else { 300 }),
+        detail: active && visibility.is_visible(),
+    })
+}
+
+/// Whether the Inbox has ever been fed by a provider, so it is worth polling
+/// before anyone opens it.
+pub(crate) fn used_before(store: &Database) -> bool {
+    locked(store).is_ok_and(|db| ViewState::load(&db).seen.seeded)
+}
 
 pub(crate) enum Event {
     Close,
@@ -96,6 +129,10 @@ pub(crate) struct Inbox {
     tab: Tab,
     loading: bool,
     detail_loading: bool,
+    /// Event automations need the Inbox's items even while the app is hidden.
+    background: bool,
+    /// What the last detail load showed changed, or failed.
+    detail_stale: bool,
     extra_loading: bool,
     posting: bool,
     acting: bool,
@@ -299,41 +336,39 @@ impl Inbox {
         ];
         if poll {
             cx.spawn(async move |this, cx| {
-                if this
-                    .update(cx, |this, cx| this.refresh_unless_loading(cx))
-                    .is_err()
-                {
-                    return;
-                }
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_secs(30))
-                        .await;
-                    if this
-                        .update(cx, |this, cx| {
-                            let interval = Duration::from_secs(if this.active { 120 } else { 300 });
-                            if this.last_refresh.elapsed() >= interval {
-                                this.refresh(cx);
-                            }
-                            if this.active
-                                && this.selected.is_some()
-                                && !this.detail_loading
-                                && !this.posting
-                                && !this.acting
-                            {
-                                this.load_detail(false, cx);
-                                if this.tab == Tab::Checks && !this.extra_loading {
-                                    this.refresh_checks(cx);
-                                }
-                            }
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
+                let _ = this.update(cx, |this, cx| this.refresh_unless_loading(cx));
             })
             .detach();
+            schedule::every(
+                cx,
+                Duration::from_secs(30),
+                Rule::Always,
+                |this: &mut Self, tick, cx| {
+                    let Some(due) = poll_due(
+                        tick.visibility,
+                        this.background,
+                        this.active,
+                        this.last_refresh.elapsed(),
+                    ) else {
+                        return Next::Idle;
+                    };
+                    if due.list {
+                        this.refresh(cx);
+                    }
+                    if due.detail
+                        && this.selected.is_some()
+                        && !this.detail_loading
+                        && !this.posting
+                        && !this.acting
+                    {
+                        this.load_detail(false, cx);
+                        if this.tab == Tab::Checks && !this.extra_loading {
+                            this.refresh_checks(cx);
+                        }
+                    }
+                    Next::Every
+                },
+            );
         }
         Self {
             service: Service {
@@ -368,6 +403,8 @@ impl Inbox {
             tab: Tab::Summary,
             loading: false,
             detail_loading: false,
+            background: false,
+            detail_stale: true,
             extra_loading: false,
             posting: false,
             acting: false,
@@ -474,6 +511,11 @@ impl Inbox {
             }
         }
         cx.notify();
+    }
+
+    /// Whether the app polls the Inbox while hidden.
+    pub(crate) fn set_background(&mut self, background: bool) {
+        self.background = background;
     }
 
     pub(crate) fn unread_count(&self) -> usize {
@@ -750,6 +792,7 @@ impl Inbox {
         self.detail_generation += 1;
         let generation = self.detail_generation;
         self.detail_loading = true;
+        self.detail_stale |= clear || self.detail_error.is_some() || self.thread_error.is_some();
         self.detail_error = None;
         self.thread_error = None;
         if clear {
@@ -813,6 +856,12 @@ impl Inbox {
         cx: &mut Context<Self>,
     ) {
         self.detail_loading = false;
+        if !std::mem::take(&mut self.detail_stale)
+            && matches!((&details, &self.details), (Ok(new), Some(old)) if new == old)
+            && matches!((&thread, &self.thread), (Ok(new), Some(old)) if new == old)
+        {
+            return;
+        }
         let data_dir = self.service.data_dir.clone();
         match details {
             Ok(details) => {
@@ -1147,6 +1196,50 @@ impl Inbox {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_hidden_app_polls_the_inbox_only_for_event_automations() {
+        let waited = Duration::from_secs(400);
+        assert_eq!(poll_due(Visibility::Hidden, false, true, waited), None);
+        assert_eq!(
+            poll_due(Visibility::Hidden, true, true, waited),
+            Some(PollDue {
+                list: true,
+                detail: false
+            }),
+            "the list for automations, never the open item's details"
+        );
+        assert_eq!(
+            poll_due(Visibility::Inactive, false, true, Duration::from_secs(60)),
+            Some(PollDue {
+                list: false,
+                detail: true
+            })
+        );
+        let closed = poll_due(Visibility::Active, false, false, Duration::from_secs(200));
+        assert_eq!(
+            closed,
+            Some(PollDue {
+                list: false,
+                detail: false
+            }),
+            "a closed Inbox refreshes every five minutes"
+        );
+    }
+
+    #[test]
+    fn an_inbox_nobody_fed_is_not_polled_before_it_is_opened() {
+        let store = std::sync::Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        ));
+        assert!(!used_before(&store));
+        let mut state = ViewState::default();
+        state
+            .seen
+            .seed(&[item("github", 1, "2026-01-01T00:00:00Z")]);
+        state.save(&store.lock().unwrap()).unwrap();
+        assert!(used_before(&store));
+    }
+
     use super::*;
     use gpui::{TestAppContext, WindowHandle};
     use monocode_core::inbox::{Check, Status};

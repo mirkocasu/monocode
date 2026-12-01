@@ -184,7 +184,7 @@ pub fn timestamp_ms(value: &str) -> i64 {
         .map(|at| at.timestamp_millis())
         .unwrap_or(0)
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Details {
     pub body: String,
@@ -194,7 +194,7 @@ pub struct Details {
     pub head_ref_name: String,
     pub review_decision: String,
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Comment {
     pub id: String,
@@ -211,7 +211,7 @@ pub struct Comment {
     pub thread_id: String,
     pub replies: Vec<Comment>,
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Commit {
     pub oid: String,
@@ -220,7 +220,7 @@ pub struct Commit {
     pub committed_date: String,
     pub url: String,
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Thread {
     pub comments: Vec<Comment>,

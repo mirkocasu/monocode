@@ -2920,7 +2920,7 @@ fn a_saved_draft_survives_a_rebuild_beside_a_cancelled_agent_run(cx: &mut TestAp
 
 #[gpui::test]
 fn a_quick_stop_and_restart_leaves_one_working_clock(cx: &mut TestAppContext) {
-    let view = cx.new(|_| TranscriptView::new());
+    let (view, cx) = cx.add_window_view(|_, _| TranscriptView::new());
     view.update(cx, |view, cx| {
         view.patch(0, vec![row("user", "Question")], cx);
         for _ in 0..3 {
@@ -2940,6 +2940,30 @@ fn a_quick_stop_and_restart_leaves_one_working_clock(cx: &mut TestAppContext) {
         .advance_clock(std::time::Duration::from_secs(3));
     cx.run_until_parked();
     view.update(cx, |view, _| assert_eq!(view.working_ticks, 1));
+}
+
+#[gpui::test]
+fn the_working_clock_stops_ticking_while_the_app_is_hidden_and_resumes_when_it_returns(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        // The shell holds these for the window; the test lets them live on.
+        std::mem::forget(crate::schedule::follow_window(window, cx));
+        TranscriptView::new()
+    });
+    view.update(cx, |view, cx| view.streaming(true, cx));
+    cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(30));
+    cx.run_until_parked();
+    view.update(cx, |view, _| assert_eq!(view.working_ticks, 0));
+    cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    cx.run_until_parked();
+    view.update(cx, |view, _| assert!(view.working_ticks >= 1));
 }
 
 #[gpui::test]

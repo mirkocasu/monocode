@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 
@@ -82,7 +82,7 @@ enum Receipt {
 }
 struct GitJob {
     signature: String,
-    result: Arc<Mutex<Option<Result<Value, String>>>>,
+    result: Arc<crate::schedule::Slot<Result<Value, String>>>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -798,7 +798,7 @@ impl Shell {
                     Ok(cwd) => cwd,
                     Err(error) => return request.reply(Err(error)),
                 };
-                let result = Arc::new(Mutex::new(None));
+                let result = crate::schedule::Slot::new();
                 let slot = result.clone();
                 let params = request.params.clone();
                 let chosen = cx
@@ -809,9 +809,7 @@ impl Shell {
                         let cwd = PathBuf::from(cwd);
                         let outcome = project::resolve_root(&cwd, params["worktreePath"].as_str())
                             .and_then(|root| project::git_action(&root, &params, chosen));
-                        if let Ok(mut slot) = slot.lock() {
-                            *slot = Some(outcome);
-                        }
+                        slot.set(outcome);
                     })
                     .detach();
                 if self.mobile.git_jobs.len() >= MAX_GIT_JOBS
@@ -830,21 +828,15 @@ impl Shell {
                 result
             }
         };
+        let timeout = cx.background_executor().timer(GIT_ACTION_WAIT);
         cx.spawn(async move |this, cx| {
-            let started = std::time::Instant::now();
-            loop {
-                let done = result.lock().ok().and_then(|slot| slot.clone());
-                if let Some(done) = done {
+            match crate::schedule::within(result.wait(), timeout).await {
+                Some(done) => {
                     // The Changes panel and badges read the new state too.
                     let _ = this.update(cx, |this, cx| this.sync_git(cx));
-                    return request.reply(done);
+                    request.reply(done)
                 }
-                if started.elapsed() >= GIT_ACTION_WAIT {
-                    return request.reply(Ok(json!({"pending": true})));
-                }
-                cx.background_executor()
-                    .timer(Duration::from_millis(100))
-                    .await;
+                None => request.reply(Ok(json!({"pending": true}))),
             }
         })
         .detach();

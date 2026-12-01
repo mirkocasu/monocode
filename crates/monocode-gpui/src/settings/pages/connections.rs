@@ -47,7 +47,7 @@ pub(in crate::settings) struct ConnectionsState {
     answering: bool,
     generation: u64,
     poll: Option<Task<()>>,
-    timer: Option<Task<()>>,
+    timer: Option<crate::schedule::JobId>,
     refresh: Option<Task<()>>,
     progress: AnchorSlot,
     reveal_prompt: bool,
@@ -230,25 +230,23 @@ impl SettingsView {
         }
         self.initialize_connection_fields(cx);
         self.refresh_connections(cx);
-        self.connections.timer = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(10))
-                    .await;
-                if this
-                    .update(cx, |this, cx| this.refresh_connections(cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        }));
+        self.connections.timer = Some(crate::schedule::every(
+            cx,
+            Duration::from_secs(10),
+            crate::schedule::Rule::Visible,
+            |this: &mut Self, _, cx| {
+                this.refresh_connections(cx);
+                crate::schedule::Next::Every
+            },
+        ));
     }
 
     /// Another page takes over: stop checking the machines, but let a
     /// connection in progress run on, so its progress is there on return.
     pub(in crate::settings) fn pause_connections(&mut self, cx: &mut Context<Self>) {
-        self.connections.timer = None;
+        if let Some(timer) = self.connections.timer.take() {
+            crate::schedule::cancel(timer, cx);
+        }
         self.connections.refresh = None;
         self.connections.removing = None;
         self.clear_connection_field(ANSWER, cx);
@@ -368,6 +366,18 @@ impl SettingsView {
                 match result {
                     Ok((machines, statuses)) => {
                         this.connections.machines = machines;
+                        let listed: HashSet<&str> = this
+                            .connections
+                            .machines
+                            .iter()
+                            .map(|m| m.id.as_str())
+                            .collect();
+                        this.connections
+                            .status
+                            .retain(|id, _| listed.contains(id.as_str()));
+                        this.connections
+                            .needs_update
+                            .retain(|id| listed.contains(id.as_str()));
                         for (id, health) in statuses {
                             match health {
                                 Ok(health) => {
@@ -1093,6 +1103,36 @@ mod tests {
             );
             view.reset_connections(cx);
             assert!(view.connections.lease.is_none() && !view.connections.busy);
+        });
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[gpui::test]
+    fn a_refresh_forgets_the_machines_that_are_gone(cx: &mut gpui::TestAppContext) {
+        let directory = std::env::temp_dir().join(format!(
+            "monocode-forget-{}",
+            monocode_core::util::ids::new_id()
+        ));
+        let context = crate::settings::SettingsContext {
+            remote: Some(Arc::new(Connections::new(&directory))),
+            ..Default::default()
+        };
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            SettingsView::new(Section::Connections, Default::default(), context, cx)
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.connections
+                .status
+                .insert("removed".into(), "Connected".into());
+            view.connections.needs_update.insert("removed".into());
+            view.refresh_connections(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            assert!(view.connections.loaded);
+            assert!(view.connections.status.is_empty());
+            assert!(view.connections.needs_update.is_empty());
         });
         let _ = std::fs::remove_dir_all(directory);
     }

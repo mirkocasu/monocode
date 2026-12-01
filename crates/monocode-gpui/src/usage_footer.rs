@@ -56,7 +56,6 @@ pub(crate) struct UsageFooter {
     /// UsageFooter's `footer` variant: the classic layout's bordered strip.
     classic: bool,
     show_remaining: bool,
-    _clock: gpui::Task<()>,
 }
 impl UsageFooter {
     pub(crate) fn context(
@@ -83,22 +82,16 @@ impl UsageFooter {
         }
     }
     pub(crate) fn new(kind: Kind, cx: &mut Context<Self>) -> Self {
-        let clock = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(30))
-                    .await;
-                if this
-                    .update(cx, |this, cx| {
-                        this.refresh(false, cx);
-                        cx.notify();
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
+        crate::schedule::every(
+            cx,
+            Duration::from_secs(30),
+            crate::schedule::Rule::Visible,
+            |this: &mut Self, _, cx| {
+                this.refresh(false, cx);
+                cx.notify();
+                crate::schedule::Next::Every
+            },
+        );
         let observation = crate::accounts::get(cx).map(|center| {
             cx.observe(&center, |this, center, cx| {
                 if let Some(state) = center.read(cx).usage.get(&this.key).cloned() {
@@ -148,7 +141,6 @@ impl UsageFooter {
             open: false,
             classic: false,
             show_remaining: false,
-            _clock: clock,
         };
         this.refresh(false, cx);
         this
