@@ -425,9 +425,21 @@ impl Shell {
             .filter(|id| self.selected_sessions.contains(id))
             .collect()
     }
+    /// A right-click on a session outside the selection selects just that
+    /// session while its menu is open.
+    pub(super) fn select_for_context(&mut self, id: i64) {
+        self.context_selection = !self.selected_sessions.contains(&id);
+        if self.context_selection {
+            self.selected_sessions.clear();
+            self.selected_sessions.insert(id);
+            // Selected sessions keep their rails open.
+            self.sidebar_list.invalidate_structure();
+        }
+    }
     pub(super) fn clear_context_selection(&mut self) {
         if std::mem::take(&mut self.context_selection) {
             self.selected_sessions.clear();
+            self.sidebar_list.invalidate_structure();
         }
     }
     pub(super) fn select_sidebar_session(

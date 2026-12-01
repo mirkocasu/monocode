@@ -591,11 +591,7 @@ impl Shell {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    this.context_selection = !this.selected_sessions.contains(&id);
-                    if this.context_selection {
-                        this.selected_sessions.clear();
-                        this.selected_sessions.insert(id);
-                    }
+                    this.select_for_context(id);
                     this.open_menu(
                         MenuTarget::Session(id),
                         Anchor::Point(event.position),
@@ -1127,13 +1123,16 @@ mod tests {
         );
     }
 
-    #[gpui::test]
-    fn a_rail_grows_on_frames_that_keep_the_sidebar_rows(cx: &mut TestAppContext) {
+    /// A window whose sidebar lists an orchestrator, `other`, with its rail
+    /// settled shut while another session is active.
+    fn orchestrator_out_of_play(
+        cx: &mut TestAppContext,
+    ) -> (gpui::WindowHandle<Shell>, VisualTestContext, i64) {
         cx.update(|cx| cx.set_reduce_motion(false));
         let (window, _, lead) = crate::shell::tests::window(cx);
-        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
         let other = window
-            .update(cx, |shell, _, cx| {
+            .update(&mut cx, |shell, _, cx| {
                 let mut ids = Vec::new();
                 for _ in 0..2 {
                     let summary = locked(&shell.store)
@@ -1166,7 +1165,14 @@ mod tests {
                 other
             })
             .unwrap();
-        settle(window, cx);
+        settle(window, &mut cx);
+        (window, cx, other)
+    }
+
+    #[gpui::test]
+    fn a_rail_grows_on_frames_that_keep_the_sidebar_rows(cx: &mut TestAppContext) {
+        let (window, mut cx, other) = orchestrator_out_of_play(cx);
+        let cx = &mut cx;
         window
             .update(cx, |shell, _, cx| {
                 shell.workspace.active = Some(other);
@@ -1201,6 +1207,34 @@ mod tests {
                 assert_eq!(shell.sidebar_list.structural_rebuilds, rebuilds)
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_right_click_opens_the_rail_for_its_menu_and_closing_it_folds_it(cx: &mut TestAppContext) {
+        let (window, mut cx, other) = orchestrator_out_of_play(cx);
+        let cx = &mut cx;
+        let open = |cx: &mut VisualTestContext| {
+            window
+                .read_with(cx, |shell, _| shell.rails.motions[&other].open)
+                .unwrap()
+        };
+        assert!(!open(cx));
+        let row = bounds(cx, format!("sidebar-session-{other}")).unwrap();
+        cx.simulate_mouse_down(row.center(), gpui::MouseButton::Right, Default::default());
+        cx.simulate_mouse_up(row.center(), gpui::MouseButton::Right, Default::default());
+        cx.run_until_parked();
+        window
+            .read_with(cx, |shell, _| {
+                assert!(shell.menu_open(&MenuTarget::Session(other)));
+                assert!(shell.selected_sessions.contains(&other));
+            })
+            .unwrap();
+        assert!(open(cx), "the session the menu acts on shows its agents");
+        window
+            .update(cx, |shell, _, cx| shell.close_menu(cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!open(cx), "and folds them once the menu closes");
     }
 
     #[gpui::test]

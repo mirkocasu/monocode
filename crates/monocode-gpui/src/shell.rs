@@ -6160,11 +6160,7 @@ impl Shell {
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     let anchor = Anchor::Point(event.position);
-                    this.context_selection = !this.selected_sessions.contains(&id);
-                    if this.context_selection {
-                        this.selected_sessions.clear();
-                        this.selected_sessions.insert(id);
-                    }
+                    this.select_for_context(id);
                     this.open_menu(MenuTarget::Session(id), anchor, window, cx);
                 }),
             )
