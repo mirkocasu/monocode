@@ -725,7 +725,7 @@ impl ModelList {
         self.search.focus_handle(cx)
     }
     fn query(&self, cx: &gpui::App) -> String {
-        self.search.read(cx).content.to_lowercase()
+        self.search.read(cx).text().to_lowercase()
     }
     fn entries(&self, cx: &gpui::App) -> Vec<ModelEntry> {
         let ModelTab::Harness(kind) = self.tab else {
@@ -1510,7 +1510,7 @@ impl ProjectPicker {
         self
     }
     fn matching_monos(&self, cx: &gpui::App) -> Vec<&PickerMono> {
-        let query = self.search.read(cx).content.trim().to_lowercase();
+        let query = self.search.read(cx).text().trim().to_lowercase();
         self.monos
             .iter()
             .filter(|mono| mono.name.to_lowercase().contains(&query))
@@ -1522,7 +1522,7 @@ impl ProjectPicker {
             .map_or_else(|| project_name(path), |a| a.label(path))
     }
     fn matches(&self, cx: &gpui::App) -> Vec<String> {
-        let query = self.search.read(cx).content.to_lowercase();
+        let query = self.search.read(cx).text().to_lowercase();
         self.projects
             .iter()
             .filter(|path| {

@@ -29,15 +29,15 @@ impl Conversation {
 
     pub(super) fn preserve_new_composer(&self, cx: &gpui::App) -> bool {
         self.settings.mono.is_none()
-            && (!self.input.read(cx).content.is_empty() || !self.attachments.is_empty())
+            && (!self.input.read(cx).text().is_empty() || !self.attachments.is_empty())
     }
     pub(super) fn enqueue_restored_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
         // The accepted prompt predates this composer draft. Queue it without
         // taking any files the user attached while history was restoring.
-        let attachments = std::mem::take(&mut self.attachments);
-        self.attachments = std::mem::take(&mut self.settings.attachments);
+        let attachments = std::mem::take(&mut self.attachments.paths);
+        self.attachments.paths = std::mem::take(&mut self.settings.attachments);
         self.enqueue_follow_up(prompt, self.turn_mode(), cx);
-        self.attachments = attachments;
+        self.attachments.paths = attachments;
     }
     pub(crate) fn history_loaded(&self) -> bool {
         self.loaded && !self.history_unloaded
@@ -176,13 +176,13 @@ mod tests {
             chat.status = "Could not save history".into();
             assert!(!chat.unload_history(cx));
             chat.status = "Ready".into();
-            chat.attachments.push("/tmp/unsent-image.png".into());
+            chat.attachments.paths.push("/tmp/unsent-image.png".into());
             assert!(!chat.unload_history(cx));
-            chat.attachments.clear();
+            chat.attachments.paths.clear();
             chat.input
                 .update(cx, |input, cx| input.set_text("Unsent draft".into(), cx));
             assert!(!chat.unload_history(cx));
-            assert_eq!(chat.input.read(cx).content, "Unsent draft");
+            assert_eq!(chat.input.read(cx).text(), "Unsent draft");
             chat.input
                 .update(cx, |input, cx| input.set_text(String::new(), cx));
             chat.follow_ups.state.revision = 2;
@@ -229,7 +229,7 @@ mod tests {
                 chat.settings.mono_message_id.as_deref(),
                 Some("delivery-receipt")
             );
-            assert_eq!(chat.input.read(cx).content, "Unsent draft");
+            assert_eq!(chat.input.read(cx).text(), "Unsent draft");
             assert_eq!(chat.history_actions.len(), 1);
             assert!(!chat.ready_for_external(cx));
             assert!(chat.mono_post("assistant", "Report".into(), cx).is_err());
@@ -278,12 +278,14 @@ mod tests {
                 Some("delivery-receipt")
             );
             chat.follow_ups.state.paused = true;
-            chat.attachments.push("/tmp/new-composer-image.png".into());
+            chat.attachments
+                .paths
+                .push("/tmp/new-composer-image.png".into());
             assert!(chat.preserve_new_composer(cx));
             chat.enqueue_restored_prompt("Accepted before restore".into(), cx);
-            assert_eq!(chat.input.read(cx).content, "Unsent draft");
+            assert_eq!(chat.input.read(cx).text(), "Unsent draft");
             assert_eq!(
-                chat.attachments,
+                chat.attachments.paths,
                 vec![std::path::PathBuf::from("/tmp/new-composer-image.png")]
             );
             assert_eq!(
@@ -306,14 +308,14 @@ mod tests {
             chat.follow_ups.state.paused = true;
             chat.input
                 .update(cx, |input, cx| input.set_text("New draft".into(), cx));
-            chat.attachments.push("/tmp/new-draft.png".into());
+            chat.attachments.paths.push("/tmp/new-draft.png".into());
             chat.settings
                 .attachments
                 .push("/tmp/accepted-prompt.png".into());
             chat.enqueue_restored_prompt("Accepted prompt".into(), cx);
-            assert_eq!(chat.input.read(cx).content, "New draft");
+            assert_eq!(chat.input.read(cx).text(), "New draft");
             assert_eq!(
-                chat.attachments,
+                chat.attachments.paths,
                 vec![std::path::PathBuf::from("/tmp/new-draft.png")]
             );
             assert!(chat.settings.attachments.is_empty());

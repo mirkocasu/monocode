@@ -24,7 +24,7 @@ pub(super) struct QueueEdit {
 impl Conversation {
     pub(super) fn draft_active(&self, cx: &gpui::App) -> bool {
         self.follow_ups.draft_selected
-            || monocode_core::composer::consume_command(&self.input.read(cx).content, "draft")
+            || monocode_core::composer::consume_command(self.input.read(cx).text(), "draft")
                 .is_some()
     }
     pub(super) fn message(
@@ -120,7 +120,7 @@ impl Conversation {
         invert: bool,
         cx: &mut Context<Self>,
     ) {
-        let attachments = std::mem::take(&mut self.attachments);
+        let attachments = std::mem::take(&mut self.attachments.paths);
         let mut message = self.message(prompt, attachments, mode, cx);
         message.steer = message.can_steer() && self.steers_follow_up(invert, cx);
         if invert && self.busy && message.steer {
@@ -155,12 +155,12 @@ impl Conversation {
         if self.busy
             || self.follow_ups.state.draft.is_some()
             || !self.loaded
-            || self.attaching
+            || self.attachments.reading
             || self.input.read(cx).is_composing()
         {
             return;
         }
-        let raw = self.input.read(cx).content.to_string();
+        let raw = self.input.read(cx).text().to_string();
         let text = monocode_core::composer::consume_command(&raw, "draft")
             .unwrap_or(&raw)
             .to_owned();
@@ -168,7 +168,7 @@ impl Conversation {
             return;
         }
         self.input.update(cx, |i, cx| i.set_text(String::new(), cx));
-        let attachments = std::mem::take(&mut self.attachments);
+        let attachments = std::mem::take(&mut self.attachments.paths);
         let mut message = self.message(text, attachments, None, cx);
         message.at = self.transcript.read(cx).source_rows().len();
         if self.untitled() {
@@ -399,13 +399,13 @@ impl Conversation {
         self.planning_orchestration = mode == Some(input::Command::Orchestrator);
         self.orchestration_plan = None;
         self.orchestration_error = None;
-        let composer_attachments = std::mem::take(&mut self.attachments);
+        let composer_attachments = std::mem::take(&mut self.attachments.paths);
         self.settings.attachments = message.attachments;
         let previous_prepared = self.settings.prepared_prompt.take();
         self.settings.prepared_prompt = message.prepared_prompt;
         self.launch_prompt(message.text, cx);
         self.settings.prepared_prompt = previous_prepared;
-        self.attachments = composer_attachments;
+        self.attachments.paths = composer_attachments;
         self.settings.attachments.clear();
         composer_features::set_turn_mode(&mut self.settings, previous);
     }
@@ -441,7 +441,14 @@ impl Conversation {
         };
         let text = message.text.clone();
         let input = cx.new(|cx| {
-            let mut input = input::Input::queued_message(cx);
+            // MessageQueue.tsx keeps its one-row textarea height while
+            // Shift+Enter inserts newlines; the field scrolls to the caret.
+            let mut input = input::Input::new(cx)
+                .label("Edit queued message")
+                .placeholder_alpha(0.35)
+                .font_size(12.)
+                .line_height(18.)
+                .rows(18., 18.);
             input.set_text(text, cx);
             input
         });
@@ -466,7 +473,7 @@ impl Conversation {
             return;
         }
         if save {
-            let text = edit.input.read(cx).content.to_string();
+            let text = edit.input.read(cx).text().to_string();
             let prepared = self.completion.read(cx).prepare_prompt(&text);
             if let Some(message) = self
                 .follow_ups
@@ -724,17 +731,17 @@ mod tests {
                     view.busy = true;
                     view.follow_ups.state.paused = true;
                     view.toggle_mode(mode, cx);
-                    let selected = view.input.read(cx).content.clone();
+                    let selected = view.input.read(cx).text().clone();
                     view.send(cx);
                     assert_eq!(
-                        view.input.read(cx).content,
+                        *view.input.read(cx).text(),
                         selected,
                         "an empty submission keeps its mode"
                     );
                     view.input
                         .update(cx, |i, cx| i.set_text(format!("/{name} first message"), cx));
                     view.send(cx);
-                    assert!(view.input.read(cx).content.is_empty());
+                    assert!(view.input.read(cx).text().is_empty());
                     assert!(
                         !view.settings.plan
                             && !view.settings.operator
@@ -774,12 +781,12 @@ mod tests {
                 view.controls = Some(controls);
                 view.input
                     .update(cx, |i, cx| i.set_text("first".into(), cx));
-                view.attachments.push("/tmp/image.png".into());
+                view.attachments.paths.push("/tmp/image.png".into());
                 view.send(cx);
                 view.input
                     .update(cx, |i, cx| i.set_text("second".into(), cx));
                 view.send(cx);
-                assert!(view.input.read(cx).content.is_empty());
+                assert!(view.input.read(cx).text().is_empty());
                 assert_eq!(
                     view.follow_ups
                         .state
@@ -922,7 +929,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |view, _, cx| {
-                assert!(view.input.read(cx).content.is_empty());
+                assert!(view.input.read(cx).text().is_empty());
                 let messages = &view.follow_ups.state.messages;
                 assert_eq!(messages.len(), 1);
                 assert!(text.ends_with(messages[0].text.as_str()));
@@ -1093,7 +1100,7 @@ mod tests {
                 view.input.update(cx, |i, cx| {
                     i.set_text(" /DRAFT Explore this later".into(), cx)
                 });
-                view.attachments.push("/tmp/note.txt".into());
+                view.attachments.paths.push("/tmp/note.txt".into());
                 view.send(cx);
                 assert!(!view.busy);
                 assert!(view.summary.has_messages);
@@ -1105,7 +1112,7 @@ mod tests {
                     view.follow_ups.state.draft.as_ref().unwrap().text,
                     "Explore this later"
                 );
-                assert!(view.input.read(cx).content.is_empty());
+                assert!(view.input.read(cx).text().is_empty());
             })
             .unwrap();
         cx.run_until_parked();
@@ -1123,7 +1130,7 @@ mod tests {
                     .update(cx, |i, cx| i.set_text("my next message".into(), cx));
                 view.draft_action(false, cx);
                 assert!(!view.summary.has_messages);
-                assert_eq!(view.input.read(cx).content, "my next message");
+                assert_eq!(view.input.read(cx).text(), "my next message");
             })
             .unwrap();
         cx.run_until_parked();
@@ -1153,7 +1160,7 @@ mod tests {
                 view.controls = Some(controls);
                 view.input
                     .update(cx, |i, cx| i.set_text("keep typing".into(), cx));
-                view.attachments.push("/tmp/new-file.txt".into());
+                view.attachments.paths.push("/tmp/new-file.txt".into());
                 view.draft_action(true, cx);
             })
             .unwrap();
@@ -1166,9 +1173,9 @@ mod tests {
         assert!(message.attachments.is_empty());
         window
             .update(cx, |view, _, cx| {
-                assert_eq!(view.input.read(cx).content, "keep typing");
+                assert_eq!(view.input.read(cx).text(), "keep typing");
                 assert_eq!(
-                    view.attachments,
+                    view.attachments.paths,
                     [std::path::PathBuf::from("/tmp/new-file.txt")]
                 );
                 assert!(view.follow_ups.state.draft.is_none());

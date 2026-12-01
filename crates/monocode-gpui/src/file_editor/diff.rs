@@ -1,4 +1,5 @@
 use super::*;
+use crate::file_editor::analysis::ChangeKind;
 impl FileEditor {
     pub(super) fn diff_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let input = self.input.read(cx);
@@ -6,12 +7,12 @@ impl FileEditor {
         let total = changes.len();
         let additions: usize = changes
             .iter()
-            .filter(|c| c.kind != "del")
-            .map(|c| input.content[c.from..c.to].lines().count().max(1))
+            .filter(|c| c.kind != ChangeKind::Del)
+            .map(|c| input.text()[c.from..c.to].lines().count().max(1))
             .sum();
         let deletions: usize = changes
             .iter()
-            .filter(|c| c.kind != "add")
+            .filter(|c| c.kind != ChangeKind::Add)
             .map(|c| c.deleted)
             .sum();
         div()
@@ -94,7 +95,7 @@ impl FileEditor {
         let Some(original) = self.git_original.clone() else {
             return;
         };
-        let source = input.content.clone();
+        let source = input.text().clone();
         let selection = input.selection_range();
         let at = change.from;
         let cursor = at;
@@ -142,7 +143,7 @@ impl FileEditor {
                 });
             } else {
                 let _ = this.update(cx, |this, cx| {
-                    if this.input.read(cx).content == source && !this.input.read(cx).is_composing()
+                    if *this.input.read(cx).text() == source && !this.input.read(cx).is_composing()
                     {
                         let mut cursor = cursor.min(text.len());
                         while !text.is_char_boundary(cursor) {

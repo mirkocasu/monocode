@@ -93,13 +93,19 @@ impl SearchView {
     ) -> Self {
         let input = cx.new(|cx| {
             if sources.panel {
-                Input::command_field("Search", "Search conversations, files, projects…", cx)
+                Input::new(cx)
+                    .single_line(24.)
+                    .label("Search")
+                    .placeholder("Search conversations, files, projects…")
+                    .placeholder_alpha(0.38)
+                    .font_size(17.)
+                    .line_height(24.)
             } else {
                 Input::field("Search", "Search everything...", content(0.4), cx)
             }
         });
         let changed = cx.subscribe(&input, |this, _, _: &input::Changed, cx| {
-            this.query = this.input.read(cx).content.trim().to_owned();
+            this.query = this.input.read(cx).text().trim().to_owned();
             this.active = 0;
             this.refresh(cx);
         });
@@ -172,7 +178,7 @@ impl SearchView {
         cx.notify();
     }
     pub(crate) fn draft(&self, cx: &App) -> (String, Scope) {
-        (self.input.read(cx).content.to_string(), self.scope)
+        (self.input.read(cx).text().to_string(), self.scope)
     }
     pub(crate) fn restore_draft(&mut self, draft: (String, Scope), cx: &mut Context<Self>) {
         self.scope = draft.1;

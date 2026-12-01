@@ -2,10 +2,11 @@
 //! and the menu bar. It floats over other apps without activating MonoCode,
 //! keeps its draft across a dismiss, and opens its pickers below the toolbar
 //! so the prompt never moves.
+use crate::composer_attachments::Attachments;
 use crate::{
     git_picker::{GitPicker, Mode as GitMode, Picked as GitPicked},
     input::{self, Command, Input},
-    pickers::{ModelList, ModelPicked, model_display_name, model_name},
+    pickers::{ModelList, ModelPicked, model_name},
     popover::{Anchor, AnchorSlot, Side, popover},
     theme::*,
 };
@@ -90,10 +91,53 @@ pub(crate) struct Launch {
     pub worktree_cwd: Option<String>,
     pub foreground: bool,
 }
-/// Pasted images wait here until the launch creates their conversation, which
-/// then adopts them into its own folder.
+/// Pasted images and screenshots wait here until the launch creates their
+/// conversation, which then adopts them into its own folder.
 pub(crate) fn paste_staging_dir() -> PathBuf {
     std::env::temp_dir().join("monocode-quick-composer")
+}
+fn is_staged(path: &std::path::Path) -> bool {
+    path.parent() == Some(paste_staging_dir().as_path())
+}
+/// Deletes the staged files among `paths`; others belong to the user.
+fn discard_staged(paths: Vec<PathBuf>, cx: &App) {
+    let staged: Vec<_> = paths.into_iter().filter(|path| is_staged(path)).collect();
+    if !staged.is_empty() {
+        cx.background_executor()
+            .spawn(async move {
+                for path in staged {
+                    let _ = std::fs::remove_file(path);
+                }
+            })
+            .detach();
+    }
+}
+/// The interactive `screencapture` runs on a thread of its own: the user can
+/// keep its overlay up for as long as they like.
+async fn capture_screen(path: PathBuf) -> Result<Option<PathBuf>, String> {
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let run = || {
+            std::fs::create_dir_all(path.parent().unwrap_or(&path)).map_err(|e| e.to_string())?;
+            let output = std::process::Command::new("/usr/sbin/screencapture")
+                .args(["-i", "-x", "-t", "png"])
+                .arg(&path)
+                .output()
+                .map_err(|e| format!("Could not take a screenshot: {e}"))?;
+            if path.is_file() {
+                return Ok(Some(path.clone()));
+            }
+            let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            if !output.status.success() && !error.is_empty() {
+                return Err(format!("Could not take a screenshot: {error}"));
+            }
+            Ok(None)
+        };
+        let _ = tx.send_blocking(run());
+    });
+    rx.recv()
+        .await
+        .unwrap_or_else(|_| Err("Could not take a screenshot".into()))
 }
 impl Launch {
     pub(crate) fn choice(
@@ -199,10 +243,9 @@ pub(crate) struct QuickComposer {
     git: Option<Snapshot>,
     git_settled: bool,
     git_epoch: usize,
-    attachments: Vec<PathBuf>,
-    staged_attachments: Vec<PathBuf>,
-    photos: HashMap<PathBuf, Entity<crate::transcript::attachments::Photo>>,
-    attaching: bool,
+    attachments: Attachments,
+    /// A screenshot is being taken.
+    capturing: bool,
     dragging: bool,
     picker: Option<Picker>,
     highlight: usize,
@@ -225,6 +268,14 @@ pub(crate) struct QuickComposer {
     picker_events: Option<Subscription>,
 }
 impl EventEmitter<Launch> for QuickComposer {}
+impl Drop for QuickComposer {
+    /// A discarded draft takes its staged pastes and screenshots with it.
+    fn drop(&mut self) {
+        for path in self.attachments.paths.iter().filter(|path| is_staged(path)) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
 impl QuickComposer {
     pub fn new(
         projects: Vec<String>,
@@ -233,11 +284,10 @@ impl QuickComposer {
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| {
-            let mut input = Input::new(cx);
-            input.set_font_size(16.);
-            input.set_line_height(24.);
-            input.set_min_height(48.);
-            input.set_max_height(PROMPT_MAX_HEIGHT);
+            let mut input = Input::new(cx)
+                .font_size(16.)
+                .line_height(24.)
+                .rows(48., PROMPT_MAX_HEIGHT);
             input.enable_inline_commands(cx);
             input
         });
@@ -247,7 +297,9 @@ impl QuickComposer {
             cx.subscribe(&input, |this, _, _: &input::Submitted, cx| {
                 this.launch(false, cx)
             }),
-            cx.observe(&input, |this, _, cx| this.sync_commands(cx)),
+            cx.subscribe(&input, |this, _, _: &input::Changed, cx| {
+                this.sync_commands(cx)
+            }),
             cx.subscribe(&query, |this, _, _: &input::Changed, cx| {
                 this.highlight = 0;
                 cx.notify();
@@ -268,10 +320,8 @@ impl QuickComposer {
             git: None,
             git_settled: false,
             git_epoch: 0,
-            attachments: Vec::new(),
-            staged_attachments: Vec::new(),
-            photos: HashMap::new(),
-            attaching: false,
+            attachments: Attachments::default(),
+            capturing: false,
             dragging: false,
             picker: None,
             highlight: 0,
@@ -313,6 +363,7 @@ impl QuickComposer {
         }
         self.close_picker_state(cx);
         self.error = None;
+        self.attachments.error = None;
         self.shown = true;
         cx.notify();
     }
@@ -378,6 +429,7 @@ impl QuickComposer {
         self.model = model;
         if !self.attachments_supported() {
             self.error = None;
+            self.attachments.error = None;
         }
         self.update_placeholder(cx);
     }
@@ -415,10 +467,10 @@ impl QuickComposer {
         self.kind != Kind::Fx
     }
     fn prompt(&self, cx: &App) -> String {
-        self.input.read(cx).content.trim().to_owned()
+        self.input.read(cx).text().trim().to_owned()
     }
     fn leading(&self, cx: &App) -> Option<Command> {
-        Command::leading(&self.input.read(cx).content)
+        Command::leading(self.input.read(cx).text())
     }
     /// The prompt without a leading mode command; Operator is part of it.
     fn message(&self, cx: &App) -> String {
@@ -432,7 +484,7 @@ impl QuickComposer {
         (!self.message(cx).is_empty() || !self.attachments.is_empty())
             && !self.cwd.is_empty()
             && !self.busy
-            && !self.attaching
+            && !self.attaching()
             && !matches!(self.picker, Some(Picker::Workspace | Picker::Branch))
             && (self.attachments_supported() || self.attachments.is_empty())
     }
@@ -459,8 +511,14 @@ impl QuickComposer {
             fast: self.fast,
             access: self.access,
             prompt: self.prompt(cx),
-            attachments: std::mem::take(&mut self.attachments),
-            staged_attachments: std::mem::take(&mut self.staged_attachments),
+            staged_attachments: self
+                .attachments
+                .paths
+                .iter()
+                .filter(|path| is_staged(path))
+                .cloned()
+                .collect(),
+            attachments: self.attachments.take(),
             new_worktree,
             worktree_base: new_worktree.then_some(base),
             worktree_cwd: self
@@ -479,6 +537,7 @@ impl QuickComposer {
         });
         self.close_picker_state(cx);
         self.error = None;
+        self.attachments.error = None;
         cx.notify();
     }
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -609,7 +668,7 @@ impl QuickComposer {
     /// A leading `/word` opens the command list; Operator only activates at
     /// the start of a prompt, so every mode does.
     fn sync_commands(&mut self, cx: &mut Context<Self>) {
-        let text = self.input.read(cx).content.clone();
+        let text = self.input.read(cx).text().clone();
         let token = text
             .strip_prefix('/')
             .filter(|rest| !rest.contains(char::is_whitespace));
@@ -628,7 +687,7 @@ impl QuickComposer {
         cx.notify();
     }
     fn command_options(&self, cx: &App) -> Vec<(Command, &'static str)> {
-        let content = self.input.read(cx).content.clone();
+        let content = self.input.read(cx).text().clone();
         let query = content.strip_prefix('/').unwrap_or("").to_lowercase();
         COMMANDS
             .into_iter()
@@ -646,7 +705,7 @@ impl QuickComposer {
         cx.notify();
     }
     fn project_options(&self, cx: &App) -> Vec<String> {
-        let query = self.query.read(cx).content.trim().to_lowercase();
+        let query = self.query.read(cx).text().trim().to_lowercase();
         self.projects
             .iter()
             .filter(|path| {
@@ -699,65 +758,39 @@ impl QuickComposer {
     }
 
     // useQuickAttachments: files, pasted images and screenshots.
+    fn attaching(&self) -> bool {
+        self.capturing || self.attachments.reading
+    }
     fn add_attachments(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if !self.attachments_supported() {
             self.error = Some("This provider does not support attachments".into());
             cx.notify();
             return;
         }
-        let mut all = self.attachments.clone();
-        for path in paths {
-            if !all.contains(&path) {
-                all.push(path);
-            }
-        }
-        match monocode_core::composer::validate_attachments(&all) {
-            Ok(()) => {
-                self.attachments = all;
-                self.error = None;
-            }
-            Err(error) => self.error = Some(error),
-        }
-        cx.notify();
+        self.error = None;
+        self.attachments
+            .add(paths, |this: &mut Self| &mut this.attachments, cx);
     }
     fn paste(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(clipboard) = cx.read_from_clipboard() else {
-            return false;
-        };
-        let mut paths = Vec::new();
-        let mut images = Vec::new();
-        for entry in clipboard.entries() {
-            match entry {
-                gpui::ClipboardEntry::ExternalPaths(p) => paths.extend(p.paths().to_vec()),
-                gpui::ClipboardEntry::Image(image) => images.push(image.clone()),
-                _ => {}
-            }
-        }
-        if paths.is_empty() && images.is_empty() {
-            return false;
-        }
         if !self.attachments_supported() {
             return false;
         }
-        for image in images {
-            let dir = paste_staging_dir();
-            let path = dir.join(format!(
-                "pasted-{}.{}",
-                monocode_core::util::ids::new_id(),
-                image.format().extension()
-            ));
-            match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, image.bytes())) {
-                Ok(()) => {
-                    self.staged_attachments.push(path.clone());
-                    paths.push(path);
-                }
-                Err(error) => self.error = Some(format!("Could not paste the image: {error}")),
-            }
+        let Some(clipboard) = cx.read_from_clipboard() else {
+            return false;
+        };
+        self.attachments.paste(
+            clipboard,
+            || Ok(paste_staging_dir()),
+            |this: &mut Self| &mut this.attachments,
+            cx,
+        )
+    }
+    /// Drops the chip at `ix`, deleting the file when it was staged here.
+    fn remove_attachment(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(path) = self.attachments.remove(ix) {
+            discard_staged(vec![path], cx);
+            cx.notify();
         }
-        self.add_attachments(paths, cx);
-        self.staged_attachments
-            .retain(|path| self.attachments.contains(path));
-        true
     }
     fn choose_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_picker(window, cx);
@@ -781,48 +814,23 @@ impl QuickComposer {
     /// the system overlay is up; cancelling leaves the draft intact.
     fn take_screenshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_picker_state(cx);
-        self.attaching = true;
+        self.capturing = true;
         #[cfg(all(target_os = "macos", not(test)))]
         crate::traffic_lights::hide(window);
-        let path = std::env::temp_dir()
-            .join("monocode-quick-composer")
-            .join(format!(
-                "screenshot-{}.png",
-                monocode_core::util::ids::new_id()
-            ));
-        let work = cx.background_executor().spawn({
-            let path = path.clone();
-            async move {
-                std::fs::create_dir_all(path.parent().unwrap_or(&path))
-                    .map_err(|e| e.to_string())?;
-                // Let WindowServer remove the panel before the overlay appears.
-                std::thread::sleep(std::time::Duration::from_millis(150));
-                let output = std::process::Command::new("/usr/sbin/screencapture")
-                    .args(["-i", "-x", "-t", "png"])
-                    .arg(&path)
-                    .output()
-                    .map_err(|e| format!("Could not take a screenshot: {e}"))?;
-                if path.is_file() {
-                    return Ok(Some(path));
-                }
-                let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-                if !output.status.success() && !error.is_empty() {
-                    return Err(format!("Could not take a screenshot: {error}"));
-                }
-                Ok(None)
-            }
-        });
+        let path = paste_staging_dir().join(format!(
+            "screenshot-{}.png",
+            monocode_core::util::ids::new_id()
+        ));
+        let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
-            let result = work.await;
+            // WindowServer takes a moment to remove the panel, and reports
+            // nothing to wait on before the capture overlay appears.
+            executor.timer(std::time::Duration::from_millis(150)).await;
+            let result = capture_screen(path).await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.attaching = false;
+                this.capturing = false;
                 match result {
-                    Ok(Some(path)) => {
-                        this.staged_attachments.push(path.clone());
-                        this.add_attachments(vec![path], cx);
-                        this.staged_attachments
-                            .retain(|path| this.attachments.contains(path));
-                    }
+                    Ok(Some(path)) => this.add_attachments(vec![path], cx),
                     Ok(None) => {}
                     Err(error) => this.error = Some(error),
                 }
@@ -1100,19 +1108,7 @@ impl QuickComposer {
         if self.attachments.is_empty() {
             return None;
         }
-        let attachments = &self.attachments;
-        self.photos.retain(|path, _| attachments.contains(path));
-        for path in &self.attachments {
-            if let Some(mime) = monocode_core::composer::image_mime(path)
-                && !self.photos.contains_key(path)
-            {
-                let origin = crate::transcript::attachments::Origin::Path(path.clone());
-                let photo = cx.new(|cx| {
-                    crate::transcript::attachments::Photo::new(origin, mime.into(), false, cx)
-                });
-                self.photos.insert(path.clone(), photo);
-            }
-        }
+        let photos = self.attachments.photos(cx).clone();
         let busy = self.busy;
         Some(
             div()
@@ -1128,13 +1124,13 @@ impl QuickComposer {
                 .px(px(20.))
                 .pt_4()
                 .pb_1()
-                .children(self.attachments.iter().enumerate().map(|(ix, path)| {
+                .children(self.attachments.paths.iter().enumerate().map(|(ix, path)| {
                     let label = path
                         .file_name()
                         .unwrap_or_default()
                         .to_string_lossy()
                         .to_string();
-                    let photo = self.photos.get(path).cloned();
+                    let photo = photos.get(path).cloned();
                     let remove = div()
                         .id(("quick-remove-attachment", ix))
                         .role(Role::Button)
@@ -1149,13 +1145,9 @@ impl QuickComposer {
                         .text_color(content(0.6))
                         .hover(|s| s.bg(content(0.15)).text_color(content(1.)))
                         .child(icon("close", 10.))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if ix < this.attachments.len() {
-                                let path = this.attachments.remove(ix);
-                                this.staged_attachments.retain(|staged| staged != &path);
-                                cx.notify();
-                            }
-                        }));
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.remove_attachment(ix, cx)),
+                        );
                     div()
                         .id(("quick-attachment", ix))
                         .h(px(28.))
@@ -1184,11 +1176,7 @@ impl QuickComposer {
     }
     fn toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let supported = self.attachments_supported();
-        let name = model_display_name(
-            self.kind,
-            self.model.as_deref().unwrap_or(""),
-            &model_name(self.kind, self.model.as_deref()),
-        );
+        let name = model_name(self.kind, self.model.as_deref());
         let can_submit = self.can_submit(cx);
         let draft = self.leading(cx) == Some(Command::Draft);
         // As the effort footer: only for a model that offers fast mode.
@@ -1219,13 +1207,13 @@ impl QuickComposer {
                 .size(px(26.))
                 .flex_shrink_0()
                 .justify_center()
-                .when(!supported || self.attaching || self.busy, |d| {
+                .when(!supported || self.attaching() || self.busy, |d| {
                     d.opacity(0.4)
                 })
                 .child(self.plus.probe())
                 .child(icon("plus", 14.).text_color(content(0.7)))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    if supported && !this.attaching && !this.busy {
+                    if supported && !this.attaching() && !this.busy {
                         this.open(Picker::Attachments, window, cx)
                     }
                 })),
@@ -1286,14 +1274,16 @@ impl QuickComposer {
                     .text_size(px(11.))
                     .text_color(content(0.45))
                     .map(|d| {
-                        if self.attaching {
+                        if self.attaching() {
                             d.child(
                                 div()
                                     .id("quick-attaching")
                                     .role(Role::Status)
                                     .child("Adding attachment…"),
                             )
-                        } else if let Some(error) = self.error.clone() {
+                        } else if let Some(error) =
+                            self.error.clone().or(self.attachments.error.clone())
+                        {
                             d.child(
                                 div()
                                     .max_w(px(288.))
@@ -2224,12 +2214,59 @@ mod tests {
                 assert!(view.picker == Some(Picker::Commands));
                 assert_eq!(view.command_options(cx).len(), 1);
                 view.choose_command(0, cx);
-                assert_eq!(view.input.read(cx).content.as_ref(), "/plan ");
+                assert_eq!(view.input.read(cx).text().as_ref(), "/plan ");
                 assert!(view.picker.is_none());
                 // A bare mode is not a message yet.
                 assert!(!view.can_submit(cx));
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_new_placeholder_keeps_the_model_picker_over_a_slash_draft(cx: &mut TestAppContext) {
+        let window = open(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.input.update(cx, |i, cx| i.set_text("/pl".into(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, window, cx| {
+                assert!(view.picker == Some(Picker::Commands));
+                view.open(Picker::Model, window, cx);
+                view.set_model(Kind::Claude, None, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| assert!(view.picker == Some(Picker::Model)))
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn removing_a_chip_deletes_only_a_staged_file(cx: &mut TestAppContext) {
+        let window = open(cx);
+        let id = monocode_core::util::ids::new_id();
+        let staged = paste_staging_dir().join(format!("test-{id}.png"));
+        let own_dir = std::env::temp_dir().join(format!("monocode-test-{id}"));
+        let own = own_dir.join("photo.png");
+        std::fs::create_dir_all(paste_staging_dir()).unwrap();
+        std::fs::create_dir_all(&own_dir).unwrap();
+        std::fs::write(&staged, b"png").unwrap();
+        std::fs::write(&own, b"png").unwrap();
+        window
+            .update(cx, |view, _, cx| {
+                view.attachments.paths = vec![staged.clone(), own.clone()];
+                view.remove_attachment(1, cx);
+                view.remove_attachment(0, cx);
+                assert!(view.attachments.is_empty());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!staged.exists());
+        assert!(own.exists());
+        std::fs::remove_dir_all(own_dir).unwrap();
     }
 
     #[gpui::test]
@@ -2255,7 +2292,7 @@ mod tests {
             .update(cx, |view, _, cx| {
                 assert_eq!(view.message(cx), "fix the build");
                 view.launch(true, cx);
-                assert!(view.input.read(cx).content.is_empty());
+                assert!(view.input.read(cx).text().is_empty());
             })
             .unwrap();
         let launch = launched.borrow_mut().take().expect("launched");

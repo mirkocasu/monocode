@@ -606,7 +606,7 @@ impl Accounts {
         if self.working {
             return;
         }
-        let label = editor.input.read(cx).content.to_string();
+        let label = editor.input.read(cx).text().to_string();
         if label.trim().is_empty() {
             return;
         }

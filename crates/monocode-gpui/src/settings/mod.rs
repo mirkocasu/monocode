@@ -268,17 +268,17 @@ impl SettingsView {
         });
         let mut subscriptions = vec![
             cx.subscribe(&select_filter, |this, input, _: &input::Changed, cx| {
-                this.select_query = input.read(cx).content.to_string();
+                this.select_query = input.read(cx).text().to_string();
                 this.select_active = 0;
                 this.select_scroll.scroll_to_item(0);
                 cx.notify();
             }),
             cx.subscribe(&skill_filter, |this, input, _: &input::Changed, cx| {
-                this.skill_query = input.read(cx).content.to_string();
+                this.skill_query = input.read(cx).text().to_string();
                 cx.notify();
             }),
             cx.subscribe(&search, |this, input, _: &input::Changed, cx| {
-                this.search_query = input.read(cx).content.to_string();
+                this.search_query = input.read(cx).text().to_string();
                 this.search_active = 0;
                 cx.notify();
             }),
@@ -289,11 +289,11 @@ impl SettingsView {
                 }
             }),
             cx.subscribe(&keybinding_filter, |this, input, _: &input::Changed, cx| {
-                this.keybinding_query = input.read(cx).content.to_string();
+                this.keybinding_query = input.read(cx).text().to_string();
                 cx.notify();
             }),
             cx.subscribe(&accent_custom, |this, input, _: &input::Changed, cx| {
-                let text = input.read(cx).content.trim().to_owned();
+                let text = input.read(cx).text().trim().to_owned();
                 if pages::parse_hex(&text).is_some() {
                     this.update(cx, |p| p.accent_color = Some(text.to_lowercase()));
                 }

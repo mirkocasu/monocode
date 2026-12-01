@@ -1069,7 +1069,7 @@ fn memory_editor_saves_with_enter_and_stays_open_for_the_next_fact(cx: &mut Test
     visual.update(|_, cx| {
         let m = s.manager.read(cx);
         assert!(m.memory_adding);
-        assert!(m.fields[&Field::NewMemory].read(cx).content.is_empty());
+        assert!(m.fields[&Field::NewMemory].read(cx).text().is_empty());
     });
 }
 
@@ -1227,7 +1227,7 @@ fn identity_and_context_editors_survive_switches_and_save_to_their_own_files(
             assert!(
                 !m.fields[&key]
                     .read(cx)
-                    .content
+                    .text()
                     .contains("Keep replies concise")
             );
         })
@@ -2036,7 +2036,7 @@ fn long_habit_draft_keeps_fields_and_schedule_inside_the_scrolling_page(cx: &mut
     assert!(s.manager.read_with(visual, |m, cx| {
         m.fields[&Field::Habit(HabitField::Instructions)]
             .read(cx)
-            .content
+            .text()
             .len()
             > 2000
     }));

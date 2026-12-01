@@ -462,7 +462,7 @@ impl Monos {
                     };
                     if view.read(cx).busy
                         || view.read(cx).mono_external_pending()
-                        || !view.read(cx).input.read(cx).content.trim().is_empty()
+                        || !view.read(cx).input.read(cx).text().trim().is_empty()
                     {
                         self.finish_call(
                             call,

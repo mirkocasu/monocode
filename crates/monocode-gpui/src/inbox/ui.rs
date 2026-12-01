@@ -498,7 +498,7 @@ impl Inbox {
             error.clone()
         } else if self.projects.is_empty() && !model::is_tracker(&self.state.source) {
             "Open a project to fill the inbox".into()
-        } else if self.filters_active() || !self.search.read(cx).content.is_empty() {
+        } else if self.filters_active() || !self.search.read(cx).text().is_empty() {
             "No items match these filters".into()
         } else if model::is_tracker(&self.state.source) {
             format!("No {} issues", model::provider_label(&self.state.source))
@@ -1885,7 +1885,7 @@ impl Inbox {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let can_post = !self.posting && !self.comment.read(cx).content.trim().is_empty();
+        let can_post = !self.posting && !self.comment.read(cx).text().trim().is_empty();
         let body = if ix == 0 {
             div()
                 .pt(px(20.))

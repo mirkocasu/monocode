@@ -40,7 +40,7 @@ impl Conversation {
     }
     pub(crate) fn folder_chosen(&mut self, cx: &mut Context<Self>) {
         self.folder_selected = true;
-        let text = self.input.read(cx).content.clone();
+        let text = self.input.read(cx).text().clone();
         if text.trim().eq_ignore_ascii_case("/add-to-folder") {
             self.input
                 .update(cx, |input, cx| input.set_text(format!("{text} "), cx));
@@ -106,10 +106,10 @@ impl Conversation {
         self.set_mode(selected);
         let selected = selected.map(input::Command::name);
         self.input.update(cx, |input, cx| {
-            let leading = input::Command::leading(&input.content);
+            let leading = input::Command::leading(input.text());
             if leading.map(input::Command::name) != selected {
-                let body = leading.map_or(input.content.as_ref(), |mode| {
-                    input.content[mode.name().len() + 1..].trim_start()
+                let body = leading.map_or(input.text().as_ref(), |mode| {
+                    input.text()[mode.name().len() + 1..].trim_start()
                 });
                 let next =
                     selected.map_or_else(|| body.to_owned(), |name| format!("/{name} {body}"));
@@ -157,144 +157,29 @@ impl Conversation {
         let Some(clipboard) = cx.read_from_clipboard() else {
             return false;
         };
-        let paths: Vec<_> = clipboard
-            .entries()
-            .iter()
-            .filter_map(|entry| match entry {
-                gpui::ClipboardEntry::ExternalPaths(paths) => Some(paths.paths().to_vec()),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        if !paths.is_empty() {
-            self.add_attachments(paths, cx);
-            return true;
-        }
-        let images: Vec<_> = clipboard
-            .entries()
-            .iter()
-            .filter_map(|entry| match entry {
-                gpui::ClipboardEntry::Image(image) => Some(image.clone()),
-                _ => None,
-            })
-            .collect();
-        if images.is_empty() {
-            return false;
-        }
-        if self.attaching {
-            return true;
-        }
-        self.attaching = true;
         let store = self.store.clone();
         let id = self.summary.id;
-        let mut all = self.attachments.clone();
-        let existing = all.len();
-        let work = cx.background_executor().spawn(async move {
-            if all.len() + images.len() > monocode_core::composer::MAX_ATTACHMENTS
-                || images.iter().map(|i| i.bytes().len() as u64).sum::<u64>()
-                    > monocode_core::composer::MAX_EMBED_BYTES
-            {
-                return Err(format!(
-                    "Attach up to {} files totalling {} MB.",
-                    monocode_core::composer::MAX_ATTACHMENTS,
-                    monocode_core::composer::MAX_EMBED_BYTES / (1024 * 1024)
-                ));
-            }
-            // Kept with the conversation so deleting it removes them.
-            let root = locked(&store)?
+        // Kept with the conversation so deleting it removes them.
+        let dir = move || {
+            Ok(locked(&store)?
                 .thread_attachments_dir(id)?
-                .unwrap_or_else(|| std::env::temp_dir().join("monocode-attachments"));
-            std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-            for image in images {
-                let path = root.join(format!(
-                    "pasted-{}.{}",
-                    monocode_core::util::ids::new_id(),
-                    image.format().extension()
-                ));
-                std::fs::write(&path, image.bytes()).map_err(|e| e.to_string())?;
-                all.push(path);
-            }
-            monocode_core::composer::validate_attachments(&all)?;
-            Ok(all.split_off(existing))
-        });
-        cx.spawn(async move |this, cx| {
-            let result = work.await;
-            let _ = this.update(cx, |this, cx| {
-                this.finish_attachment_read(result, cx);
-            });
-        })
-        .detach();
-        cx.notify();
-        true
+                .unwrap_or_else(|| std::env::temp_dir().join("monocode-attachments")))
+        };
+        self.attachments
+            .paste(clipboard, dir, |this: &mut Self| &mut this.attachments, cx)
     }
     pub(super) fn add_attachments(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        for path in paths {
-            if !self.attachments.contains(&path) && !self.pending_attachments.contains(&path) {
-                self.pending_attachments.push(path);
-            }
-        }
-        // Rapid successive drops must wait for the active read, rather than
-        // silently losing the later files (including during an image paste).
-        if self.attaching || self.pending_attachments.is_empty() {
-            return;
-        }
-        let incoming = std::mem::take(&mut self.pending_attachments);
-        let mut all = self.attachments.clone();
-        all.extend(incoming.iter().cloned());
-        self.attaching = true;
-        let work = cx.background_executor().spawn(async move {
-            monocode_core::composer::validate_attachments(&all).map(|_| incoming)
-        });
-        cx.spawn(async move |this, cx| {
-            let result = work.await;
-            let _ = this.update(cx, |this, cx| {
-                this.finish_attachment_read(result, cx);
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-    fn finish_attachment_read(
-        &mut self,
-        result: Result<Vec<PathBuf>, String>,
-        cx: &mut Context<Self>,
-    ) {
-        self.attaching = false;
-        match result {
-            Ok(paths) => {
-                // Keep removals made while the background validation ran.
-                for path in paths {
-                    if !self.attachments.contains(&path) {
-                        self.attachments.push(path);
-                    }
-                }
-                self.attachment_error = None;
-            }
-            Err(error) => self.attachment_error = Some(error),
-        }
-        let pending = std::mem::take(&mut self.pending_attachments);
-        self.add_attachments(pending, cx);
-        cx.notify();
+        self.attachments
+            .add(paths, |this: &mut Self| &mut this.attachments, cx);
     }
     pub(super) fn attachment_chips(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        // Removed chips release their thumbnail sprites with the entity.
-        let attachments = &self.attachments;
-        self.attachment_photos
-            .retain(|path, _| attachments.contains(path));
-        if self.attachments.is_empty() && self.attachment_error.is_none() && !self.attaching {
+        if self.attachments.is_empty()
+            && self.attachments.error.is_none()
+            && !self.attachments.reading
+        {
             return None;
         }
-        for path in &self.attachments {
-            if let Some(mime) = monocode_core::composer::image_mime(path)
-                && !self.attachment_photos.contains_key(path)
-            {
-                let origin = crate::transcript::attachments::Origin::Path(path.clone());
-                let photo = cx.new(|cx| {
-                    crate::transcript::attachments::Photo::new(origin, mime.into(), false, cx)
-                });
-                self.attachment_photos.insert(path.clone(), photo);
-            }
-        }
+        let photos = self.attachments.photos(cx).clone();
         Some(
             div()
                 .debug_selector(|| "composer-attachments".into())
@@ -303,13 +188,13 @@ impl Conversation {
                 .flex()
                 .flex_wrap()
                 .gap_1p5()
-                .children(self.attachments.iter().enumerate().map(|(ix, path)| {
+                .children(self.attachments.paths.iter().enumerate().map(|(ix, path)| {
                     let label = path
                         .file_name()
                         .unwrap_or_default()
                         .to_string_lossy()
                         .to_string();
-                    let photo = self.attachment_photos.get(path).cloned();
+                    let photo = photos.get(path).cloned();
                     let image = monocode_core::composer::image_mime(path).is_some();
                     let remove = div()
                         .id(("remove-attachment", ix))
@@ -342,8 +227,7 @@ impl Conversation {
                         .child(icon("close", if image { 12. } else { 10. }))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            if ix < this.attachments.len() {
-                                this.attachments.remove(ix);
+                            if this.attachments.remove(ix).is_some() {
                                 cx.notify();
                             }
                         }));
@@ -386,7 +270,7 @@ impl Conversation {
                         .child(remove)
                         .into_any_element()
                 }))
-                .when(self.attaching, |d| {
+                .when(self.attachments.reading, |d| {
                     d.child(
                         div()
                             .text_size(px(11.))
@@ -394,7 +278,7 @@ impl Conversation {
                             .child("Attaching…"),
                     )
                 })
-                .when_some(self.attachment_error.clone(), |d, error| {
+                .when_some(self.attachments.error.clone(), |d, error| {
                     d.child(
                         div()
                             .text_size(px(11.))

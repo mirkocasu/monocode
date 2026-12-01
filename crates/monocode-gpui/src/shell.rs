@@ -2312,7 +2312,7 @@ impl Shell {
             return;
         }
         input.update(cx, |input, cx| {
-            let draft = input.content.to_string();
+            let draft = input.text().to_string();
             let separator = if draft.is_empty() || draft.ends_with("\n\n") {
                 ""
             } else if draft.ends_with('\n') {
@@ -4227,7 +4227,7 @@ impl Shell {
                 && self
                     .sessions
                     .get(&pane)
-                    .is_none_or(|v| v.read(cx).input.read(cx).content.is_empty())
+                    .is_none_or(|v| v.read(cx).input.read(cx).text().is_empty())
         };
         let focused = self.workspace.tab_focus(tab);
         let Some(pane) = std::iter::once(focused)
@@ -4500,7 +4500,7 @@ impl Shell {
                 && self
                     .sessions
                     .get(id)
-                    .is_none_or(|v| v.read(cx).input.read(cx).content.is_empty())
+                    .is_none_or(|v| v.read(cx).input.read(cx).text().is_empty())
                 && self.workspace.tab_of(*id).is_none()
                 && self
                     .workspace
@@ -7579,7 +7579,7 @@ impl Shell {
                         || self
                             .sessions
                             .get(id)
-                            .is_some_and(|v| !v.read(cx).input.read(cx).content.is_empty())
+                            .is_some_and(|v| !v.read(cx).input.read(cx).text().is_empty())
                 } || self
                     .workspace
                     .reviews
@@ -9850,7 +9850,7 @@ mod tests {
                 assert!(shell.sessions[&b].read(cx).busy);
                 shell.open(b, w, cx);
                 assert_eq!(
-                    shell.sessions[&b].read(cx).input.read(cx).content.as_ref(),
+                    shell.sessions[&b].read(cx).input.read(cx).text().as_ref(),
                     "Keep this draft"
                 );
             })
@@ -12037,7 +12037,7 @@ mod tests {
                 shell.add_to_chat(active, "@src/main.rs (lines 2-4)", cx);
                 let chat = shell.sessions[&active].read(cx);
                 assert_eq!(
-                    chat.input.read(cx).content,
+                    chat.input.read(cx).text(),
                     "Existing draft\n\n@src/main.rs (lines 2-4)\n\n"
                 );
                 assert_eq!(shell.pending_composer_focus, Some(active));
@@ -13423,7 +13423,7 @@ mod tests {
                 shell.open(b, w, cx);
                 assert_eq!(shell.workspace.active, Some(b));
                 assert_eq!(
-                    shell.sessions[&b].read(cx).input.read(cx).content.as_ref(),
+                    shell.sessions[&b].read(cx).input.read(cx).text().as_ref(),
                     "A retained draft 🙂"
                 );
                 shell.close(a, w, cx);

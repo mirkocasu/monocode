@@ -713,7 +713,7 @@ impl VisualView {
                     let changed_key = key.clone();
                     let subscription =
                         cx.subscribe(&input, move |this, input, _: &crate::input::Changed, cx| {
-                            let value = input.read(cx).content.to_string();
+                            let value = input.read(cx).text().to_string();
                             let Some(slot) = this.inputs.get_mut(&changed_key) else {
                                 return;
                             };
@@ -737,7 +737,7 @@ impl VisualView {
                 let slot = self.inputs.get_mut(&key).unwrap();
                 slot.handler = handler.clone();
                 slot.source_value = value.clone();
-                if slot.input.read(cx).content.as_ref() != value {
+                if slot.input.read(cx).text().as_ref() != value {
                     slot.input
                         .update(cx, |input, cx| input.set_text(value.clone(), cx));
                 }

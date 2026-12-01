@@ -273,7 +273,7 @@ impl Conversation {
             cx.notify();
             return true;
         }
-        let text = self.input.read(cx).content.trim();
+        let text = self.input.read(cx).text().trim();
         if text == "/compact" {
             self.input
                 .update(cx, |input, cx| input.set_text(String::new(), cx));
@@ -323,7 +323,7 @@ impl Conversation {
         if self.remote_send_guard(cx) {
             return;
         }
-        let raw = self.input.read(cx).content.to_string();
+        let raw = self.input.read(cx).text().to_string();
         let prompt = monocode_core::composer::consume_command(&raw, "draft")
             .unwrap_or(&raw)
             .to_owned();
@@ -376,7 +376,7 @@ impl Conversation {
             cx.notify();
             return;
         }
-        if !self.input.read(cx).content.trim().is_empty() || !self.attachments.is_empty() {
+        if !self.input.read(cx).text().trim().is_empty() || !self.attachments.is_empty() {
             self.status = "Clear the composer before restoring the rejected message.".into();
             cx.notify();
             return;
@@ -398,7 +398,7 @@ impl Conversation {
                 };
                 self.input
                     .update(cx, |input, cx| input.set_text(text.to_owned(), cx));
-                self.attachments = rejected["uploads"]
+                self.attachments.paths = rejected["uploads"]
                     .as_array()
                     .into_iter()
                     .flatten()

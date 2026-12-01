@@ -178,7 +178,7 @@ impl RemoteProjectPicker {
         let Some(machine) = self.machine().cloned() else {
             return;
         };
-        let path = self.path.read(cx).content.trim().to_owned();
+        let path = self.path.read(cx).text().trim().to_owned();
         if path.is_empty() {
             return;
         }
@@ -331,7 +331,7 @@ impl Render for RemoteProjectPicker {
                         .child(format!("On {}", machine.name)),
                 );
             }
-            let path = self.path.read(cx).content.trim().to_owned();
+            let path = self.path.read(cx).text().trim().to_owned();
             view = view.child(
                 div()
                     .flex()
@@ -361,7 +361,7 @@ impl Render for RemoteProjectPicker {
                         )
                         .child("Browse")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            let path = this.path.read(cx).content.trim().to_owned();
+                            let path = this.path.read(cx).text().trim().to_owned();
                             if !path.is_empty() {
                                 this.browse(Some(path), cx);
                             }
@@ -449,7 +449,7 @@ impl Render for RemoteProjectPicker {
                                 "open-remote-project",
                                 if self.opening { "Opening…" } else { "Open" },
                             ),
-                            self.opening || self.path.read(cx).content.trim().is_empty(),
+                            self.opening || self.path.read(cx).text().trim().is_empty(),
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.open(cx))),
                     )

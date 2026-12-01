@@ -228,7 +228,7 @@ fn polls_of_an_unchanged_file_notify_nobody_and_loads_switch_modes(cx: &mut Test
         window
             .update(cx, |e, _, cx| match &e.body {
                 Body::Opening => "opening".to_string(),
-                Body::Text(_) => format!("text {}", e.input.read(cx).content),
+                Body::Text(_) => format!("text {}", e.input.read(cx).text()),
                 Body::Media { preview, .. } if preview.read(cx).is_image() => "image".into(),
                 Body::Media { .. } => "media".into(),
                 Body::Unsupported(_) => "unsupported".into(),
@@ -274,7 +274,7 @@ fn polls_of_an_unchanged_file_notify_nobody_and_loads_switch_modes(cx: &mut Test
         .update(cx, |e, _, cx| {
             assert!(!e.dirty);
             assert!(e.media().is_none());
-            assert!(e.input.read(cx).content.as_ref() == "again\n");
+            assert!(e.input.read(cx).text().as_ref() == "again\n");
         })
         .unwrap();
     std::fs::remove_file(path).unwrap();
@@ -343,7 +343,7 @@ fn quick_edits_share_one_analysis_pass_after_the_one_in_flight(cx: &mut TestAppC
             assert_eq!(e.analysis_passes, 2);
             assert!(e.analysis.is_none());
             let input = e.input.read(cx);
-            assert!(input.content.starts_with("xxxxx"));
+            assert!(input.text().starts_with("xxxxx"));
             assert!(!input.editor_analysis().tokens.is_empty());
         })
         .unwrap();

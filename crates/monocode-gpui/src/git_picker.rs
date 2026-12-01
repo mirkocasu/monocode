@@ -234,7 +234,7 @@ impl GitPicker {
         self
     }
     fn choices(&self, cx: &gpui::App) -> Vec<Choice> {
-        let query = self.search.read(cx).content.trim().to_owned();
+        let query = self.search.read(cx).text().trim().to_owned();
         let needle = query.to_lowercase();
         let Some(state) = &self.state else {
             return Vec::new();
@@ -486,7 +486,7 @@ impl gpui::Render for GitPicker {
             .flex_col()
             .overflow_hidden()
             .capture_action(cx.listener(|this, _: &input::Left, window, cx| {
-                if this.existing_only && this.search.read(cx).content.is_empty() {
+                if this.existing_only && this.search.read(cx).text().is_empty() {
                     window.dispatch_action(Box::new(popover::CloseSubmenu), cx);
                     cx.stop_propagation();
                 }
@@ -548,7 +548,7 @@ impl gpui::Render for GitPicker {
                                 .child(if self.state.is_none() && self.error.is_none() {
                                     "Loading…"
                                 } else if existing_only
-                                    && self.search.read(cx).content.trim().is_empty()
+                                    && self.search.read(cx).text().trim().is_empty()
                                 {
                                     "No existing worktrees"
                                 } else {

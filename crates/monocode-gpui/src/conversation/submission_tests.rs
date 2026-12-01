@@ -101,13 +101,13 @@ fn send_paints_before_storage_and_keeps_one_message_after_startup_failure(cx: &m
         let attachment = std::path::PathBuf::from("/missing/optimistic-attachment.png");
         let sent_at = window
             .update(cx, |view, _, cx| {
-                view.attachments.push(attachment.clone());
+                view.attachments.paths.push(attachment.clone());
                 view.input
                     .update(cx, |input, cx| input.set_text(text.clone(), cx));
                 view.send(cx);
                 assert!(view.busy);
                 assert!(view.summary.has_messages);
-                assert!(view.input.read(cx).content.is_empty());
+                assert!(view.input.read(cx).text().is_empty());
                 assert!(view.attachments.is_empty());
                 let rows = view.transcript.read(cx).source_rows();
                 assert_eq!(
@@ -221,7 +221,7 @@ fn worktree_setup_shows_the_prompt_immediately_and_preserves_it_on_failure(
             view.send(cx);
             assert!(view.busy && view.preparing_worktree);
             assert_eq!(view.status, "Creating worktree…");
-            assert!(view.input.read(cx).content.is_empty());
+            assert!(view.input.read(cx).text().is_empty());
             assert!(!view.settings.plan);
             assert_eq!(
                 view.transcript.read(cx).source_rows()[0].text,
@@ -240,7 +240,7 @@ fn worktree_setup_shows_the_prompt_immediately_and_preserves_it_on_failure(
     window
         .update(cx, |view, _, cx| {
             assert!(!view.busy && !view.preparing_worktree);
-            assert_eq!(view.input.read(cx).content, "Unsent draft");
+            assert_eq!(view.input.read(cx).text(), "Unsent draft");
             assert!(view.follow_ups.state.paused);
             assert_eq!(view.follow_ups.state.messages[0].text, "Follow up");
             let rows = view.transcript.read(cx).source_rows();
@@ -342,13 +342,13 @@ fn composer_modes_exclude_each_other(cx: &mut TestAppContext) {
                     (mode == Plan, mode == Operator, mode == Orchestrator)
                 );
                 assert_eq!(
-                    view.input.read(cx).content.as_ref(),
+                    view.input.read(cx).text().as_ref(),
                     format!("/{} ", mode.name())
                 );
             }
             view.toggle_mode(Orchestrator, cx);
             assert_eq!(view.mode(), None);
-            assert!(view.input.read(cx).content.is_empty());
+            assert!(view.input.read(cx).text().is_empty());
 
             view.enable_mode(Plan, cx);
             view.enable_mode(Plan, cx);

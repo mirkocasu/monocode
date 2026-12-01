@@ -456,7 +456,7 @@ mod tests {
             .update(cx, |shell, w, cx| {
                 assert!(shell.app_search.is_none());
                 let input = &shell.sessions[&b].read(cx).input;
-                assert_eq!(input.read(cx).content, "preserve this draft");
+                assert_eq!(input.read(cx).text(), "preserve this draft");
                 assert!(input.focus_handle(cx).is_focused(w));
                 shell.focus_search(w, cx);
             })
@@ -472,7 +472,7 @@ mod tests {
                 assert_eq!(shell.workspace.active, Some(a));
                 assert_eq!(shell.workspace.project, "/work/another-project");
                 assert_eq!(
-                    shell.sessions[&b].read(cx).input.read(cx).content,
+                    shell.sessions[&b].read(cx).input.read(cx).text(),
                     "preserve this draft"
                 );
             })

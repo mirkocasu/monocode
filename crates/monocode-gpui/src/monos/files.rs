@@ -55,7 +55,7 @@ impl Monos {
             && let Some(field) = self
                 .fields
                 .get(&field_key)
-                .filter(|f| f.read(cx).content.as_str() == old)
+                .filter(|f| f.read(cx).text().as_str() == old)
         {
             field.update(cx, |f, cx| f.set_text(text.clone(), cx));
             self.file_versions
@@ -158,7 +158,7 @@ impl Monos {
             let Some(field) = self.fields.get(&Field::File(key.clone())) else {
                 continue;
             };
-            let text = field.read(cx).content.to_string();
+            let text = field.read(cx).text().to_string();
             if text == old || hash.is_empty() || !self.saving_files.insert(key.clone()) {
                 continue;
             }

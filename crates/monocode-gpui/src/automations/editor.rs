@@ -356,7 +356,7 @@ impl Automations {
             }
             let mut preview_trigger = trigger.clone();
             if let Some(fields) = fields {
-                preview_trigger.time = fields.time.read(cx).content.to_string();
+                preview_trigger.time = fields.time.read(cx).text().to_string();
             }
             if trigger.schedule_kind == "hourly" {
                 sentence = sentence.child(
@@ -485,8 +485,8 @@ impl Automations {
     pub(super) fn render_editor(&self, cx: &mut Context<Self>) -> AnyElement {
         let editor = self.editor.as_ref().expect("editor");
         let draft = &editor.draft;
-        let valid = !editor.name.read(cx).content.trim().is_empty()
-            && !editor.prompt.read(cx).content.trim().is_empty()
+        let valid = !editor.name.read(cx).text().trim().is_empty()
+            && !editor.prompt.read(cx).text().trim().is_empty()
             && !draft.cwd.trim().is_empty();
         let mut actions = div().flex_shrink_0().flex().items_center().gap(px(8.));
         if !editor.saved || editor.dirty {

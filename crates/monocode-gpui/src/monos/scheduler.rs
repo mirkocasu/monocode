@@ -383,7 +383,7 @@ impl Monos {
     }
     pub(super) fn habits_list(&mut self, mono: &Mono, cx: &mut Context<Self>) -> AnyElement {
         let filter = self.field(Field::HabitSearch, "Search habits…", String::new(), cx);
-        let query = filter.read(cx).content.to_string();
+        let query = filter.read(cx).text().to_string();
         let groups =
             grouped_habits(&self.habits, now_ms(), |h| self.habit_running_since(h)).map(|items| {
                 items

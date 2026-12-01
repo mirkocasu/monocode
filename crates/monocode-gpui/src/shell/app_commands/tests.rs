@@ -232,7 +232,7 @@ fn operator_scopes_sessions_and_preserves_an_unsent_draft(cx: &mut TestAppContex
     window
         .update(cx, |shell, _, cx| {
             assert_eq!(
-                shell.sessions[&caller].read(cx).input.read(cx).content,
+                shell.sessions[&caller].read(cx).input.read(cx).text(),
                 "keep my draft"
             );
             shell.sessions[&caller].update(cx, |v, _| {

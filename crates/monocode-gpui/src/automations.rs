@@ -373,12 +373,23 @@ impl Automations {
     }
     fn set_editor(&mut self, draft: AutomationUpsert, saved: bool, cx: &mut Context<Self>) {
         let name = cx.new(|cx| {
-            let mut input = Input::automation_name(cx);
+            let mut input = Input::new(cx)
+                .single_line(25.)
+                .label("Automation name")
+                .placeholder("Untitled")
+                .font_size(20.)
+                .line_height(25.);
             input.set_text(draft.name.clone(), cx);
             input
         });
         let prompt = cx.new(|cx| {
-            let mut input = Input::automation_instructions(cx);
+            let mut input = Input::textarea(cx)
+                .label("Instructions")
+                .placeholder("Tell the agent what to do when this automation runs…")
+                .font_size(14.)
+                .line_height(22.)
+                .rows(88., f32::MAX)
+                .reveal_in_parent();
             input.set_text(draft.prompt.clone(), cx);
             input
         });
@@ -488,26 +499,26 @@ impl Automations {
     fn collected(&self, cx: &App) -> Option<AutomationUpsert> {
         let editor = self.editor.as_ref()?;
         let mut draft = editor.draft.clone();
-        draft.name = editor.name.read(cx).content.trim().to_string();
+        draft.name = editor.name.read(cx).text().trim().to_string();
         // Runs later without the picker's index, so save full mention paths.
         draft.prompt = editor
             .completion
             .read(cx)
-            .expand_mentions(&editor.prompt.read(cx).content);
+            .expand_mentions(editor.prompt.read(cx).text());
         for trigger in draft.triggers.get_or_insert_with(Vec::new) {
             if let Some(fields) = editor.fields.iter().find(|f| f.id == trigger.id) {
-                trigger.time = fields.time.read(cx).content.trim().to_string();
+                trigger.time = fields.time.read(cx).text().trim().to_string();
                 trigger.repo.clear();
                 trigger.repos = fields
                     .repos
                     .read(cx)
-                    .content
+                    .text()
                     .split(',')
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
                     .collect();
-                trigger.actor = fields.actor.read(cx).content.trim().to_string();
+                trigger.actor = fields.actor.read(cx).text().trim().to_string();
             }
         }
         draft.sync_triggers(monocode_core::time::now_ms() as i64);
@@ -882,7 +893,7 @@ fn button(
 }
 impl Render for Automations {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let query = self.filter.read(cx).content.to_lowercase();
+        let query = self.filter.read(cx).text().to_lowercase();
         let visible: Vec<_> = self
             .automations
             .iter()

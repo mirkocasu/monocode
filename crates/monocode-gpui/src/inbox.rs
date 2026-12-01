@@ -180,7 +180,16 @@ impl Inbox {
             .unwrap_or_else(|_| (ViewState::default(), cwd.clone()));
         state.filters.hidden_projects = other_projects(&projects, &cwd);
         let search = cx.new(|cx| Input::field("Filter inbox", "Filter inbox", content(0.4), cx));
-        let comment = cx.new(Input::inbox_comment);
+        let comment = cx.new(|cx| {
+            Input::textarea(cx)
+                .label("Comment")
+                .placeholder(if cfg!(target_os = "macos") {
+                    "Leave a comment (⌘↩)"
+                } else {
+                    "Leave a comment (Ctrl+Enter)"
+                })
+                .rows(40., 144.)
+        });
         let connect_url = cx.new(|cx| Input::field("Instance URL", "https://", content(0.4), cx));
         let connect_email = cx.new(|cx| Input::field("Email", "you@example.com", content(0.4), cx));
         let connect_token =
@@ -534,7 +543,7 @@ impl Inbox {
         }
     }
     fn visible_items(&self, cx: &App) -> Vec<Item> {
-        let search = self.search.read(cx).content.as_ref();
+        let search = self.search.read(cx).text().as_ref();
         self.snapshot
             .items
             .iter()
@@ -786,7 +795,7 @@ impl Inbox {
         let Some(item) = self.item() else {
             return;
         };
-        let body = self.comment.read(cx).content.trim().to_string();
+        let body = self.comment.read(cx).text().trim().to_string();
         if body.is_empty() {
             return;
         }
@@ -883,12 +892,12 @@ impl Inbox {
         let Some(provider) = self.connect_provider.clone() else {
             return;
         };
-        let url = self.connect_url.read(cx).content.to_string();
-        let email = self.connect_email.read(cx).content.to_string();
+        let url = self.connect_url.read(cx).text().to_string();
+        let email = self.connect_email.read(cx).text().to_string();
         let token = if disconnect {
             String::new()
         } else {
-            self.connect_token.read(cx).content.to_string()
+            self.connect_token.read(cx).text().to_string()
         };
         if provider != "github" && !disconnect && token.trim().is_empty() {
             self.connect_error = Some("Enter an API token".into());

@@ -47,7 +47,7 @@ impl Picker {
         }
     }
     fn rows(&self, cx: &App) -> Vec<(Target, String, Option<usize>)> {
-        let name = self.input.read(cx).content.trim();
+        let name = self.input.read(cx).text().trim();
         let query = name.to_lowercase();
         let mut rows: Vec<_> = self
             .folders
@@ -353,7 +353,7 @@ mod tests {
                 );
                 let session = shell.sessions[&id].read(cx);
                 assert!(!session.busy);
-                assert_eq!(session.input.read(cx).content.as_ref(), "/add-to-folder ");
+                assert_eq!(session.input.read(cx).text().as_ref(), "/add-to-folder ");
                 assert!(session.input.focus_handle(cx).is_focused(w));
                 assert!(
                     locked(&shell.store)
@@ -391,7 +391,7 @@ mod tests {
                 assert!(shell.folder_picker.is_none());
                 let session = shell.sessions[&id].read(cx);
                 assert_eq!(
-                    session.input.read(cx).content.as_ref(),
+                    session.input.read(cx).text().as_ref(),
                     "/add-to-folder Preserve this prompt"
                 );
                 assert!(!session.busy);

@@ -477,7 +477,7 @@ impl LookEditor {
                 },
             ),
             cx.subscribe(&name, |this, input, _: &input::Changed, cx| {
-                this.mono.name = input.read(cx).content.chars().take(40).collect();
+                this.mono.name = input.read(cx).text().chars().take(40).collect();
                 cx.emit(LookChanged {
                     mono: this.mono.clone(),
                 });
@@ -901,12 +901,25 @@ impl Monos {
         let label = label.to_string();
         let field = cx.new(|cx| {
             if key == Field::Habit(HabitField::Instructions) {
-                return Input::habit_instructions(cx);
+                // NewHabitPage's three-row AutoTextarea, capped like React's.
+                return Input::textarea(cx)
+                    .label("What it does")
+                    .placeholder(
+                        "What it should do on each run, and when it's worth telling you about.",
+                    )
+                    .font_size(12.)
+                    .rows(60., 320.)
+                    .max_chars(4000);
             }
             let mut f = if let Field::File(_) = key {
-                Input::markdown_editor(&label, cx)
+                Input::textarea(cx).label(label.clone()).rows(120., 2000.)
             } else if key.memory() {
-                Input::memory_fact(&label, cx)
+                Input::new(cx)
+                    .label(label.clone())
+                    .placeholder_alpha(0.35)
+                    .font_size(12.)
+                    .line_height(18.)
+                    .rows(18., 320.)
             } else {
                 Input::field(label.clone(), label.clone(), content(0.35), cx)
             };
@@ -918,7 +931,7 @@ impl Monos {
         if key == Field::Name {
             self.observations
                 .push(cx.subscribe(&field, |this, input, _: &input::Changed, cx| {
-                    let name = input.read(cx).content.trim().chars().take(40).collect();
+                    let name = input.read(cx).text().trim().chars().take(40).collect();
                     this.rename(name, cx);
                 }));
         } else if key.read_by_page() {
@@ -960,7 +973,7 @@ impl Monos {
     pub(super) fn value(&self, key: &Field, cx: &App) -> String {
         self.fields
             .get(key)
-            .map(|f| f.read(cx).content.to_string())
+            .map(|f| f.read(cx).text().to_string())
             .unwrap_or_default()
     }
     pub(super) fn topbar(&self, mono: &Mono, cx: &mut Context<Self>) -> AnyElement {
@@ -1198,7 +1211,7 @@ impl Monos {
             String::new(),
             cx,
         );
-        let query = filter.read(cx).content.to_string();
+        let query = filter.read(cx).text().to_string();
         let views: HashMap<i64, _> = self
             .owner
             .upgrade()
@@ -1283,7 +1296,7 @@ impl Monos {
             String::new(),
             cx,
         );
-        let query = filter.read(cx).content.to_string();
+        let query = filter.read(cx).text().to_string();
         let documents: Vec<_> = mono
             .documents
             .iter()

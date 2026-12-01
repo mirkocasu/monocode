@@ -1294,7 +1294,7 @@ impl Shell {
                             let input = view.read(cx).input.clone();
                             if !input.read(cx).is_composing() {
                                 input.update(cx, |input, cx| {
-                                    let draft = input.content.to_string();
+                                    let draft = input.text().to_string();
                                     let separator = if draft.is_empty() || draft.ends_with("\n\n") {
                                         ""
                                     } else if draft.ends_with('\n') {

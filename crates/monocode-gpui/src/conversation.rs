@@ -156,15 +156,8 @@ pub(crate) struct Conversation {
     follow_ups: follow_up::FollowUps,
     background: background_tasks::BackgroundTasks,
     changes: changes_shelf::ChangesShelf,
-    attachments: Vec<std::path::PathBuf>,
-    pending_attachments: Vec<std::path::PathBuf>,
-    attachment_photos: std::collections::HashMap<
-        std::path::PathBuf,
-        Entity<crate::transcript::attachments::Photo>,
-    >,
-    attaching: bool,
+    attachments: crate::composer_attachments::Attachments,
     file_drag: bool,
-    attachment_error: Option<String>,
     app_environment: std::collections::HashMap<String, String>,
     /// The running turn's policy, independent of the next composer's mode.
     pub(crate) app_read_only: bool,
@@ -573,7 +566,7 @@ impl Conversation {
     }
 
     pub(crate) fn new(summary: Session, store: Database, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(input::Input::session_composer);
+        let input = cx.new(|cx| input::Input::new(cx).rows(input::LINE_HEIGHT, input::MAX_HEIGHT));
         // A new tab shows its folder's checkout from the first frame; the
         // load below confirms it rather than popping it in.
         let git = (!summary.has_messages)
@@ -601,8 +594,17 @@ impl Conversation {
                 this.clear_mode(mode, cx);
             }
         });
-        let draft_observation = cx.observe(&input, |this, input, cx| {
-            let content = input.read(cx).content.clone();
+        let mut seen = None;
+        let draft_observation = cx.observe(&input, move |this, input, cx| {
+            let draft = (
+                input.read(cx).text_revision(),
+                input.read(cx).is_composing(),
+            );
+            if seen == Some(draft) {
+                return;
+            }
+            seen = Some(draft);
+            let content = input.read(cx).text().clone();
             let folder = monocode_core::composer::consume_command(&content, "add-to-folder");
             if folder.is_none() {
                 this.folder_selected = false;
@@ -714,12 +716,8 @@ impl Conversation {
             follow_ups: Default::default(),
             background: Default::default(),
             changes: Default::default(),
-            attachments: Vec::new(),
-            pending_attachments: Vec::new(),
-            attachment_photos: Default::default(),
-            attaching: false,
+            attachments: Default::default(),
             file_drag: false,
-            attachment_error: None,
             app_environment: Default::default(),
             app_read_only: false,
             planning_orchestration: false,
@@ -1002,14 +1000,14 @@ impl Conversation {
             return;
         }
         if self.settings.mono.is_some() {
-            if self.attaching || self.input.read(cx).is_composing() {
+            if self.attachments.reading || self.input.read(cx).is_composing() {
                 return;
             }
             let text = self
                 .input
                 .update(cx, |input, cx| input.take(cx))
                 .unwrap_or_default();
-            let attachments = std::mem::take(&mut self.attachments);
+            let attachments = std::mem::take(&mut self.attachments.paths);
             if !text.trim().is_empty() || !attachments.is_empty() {
                 cx.emit(mono::Submitted { text, attachments });
                 cx.notify();
@@ -1029,16 +1027,13 @@ impl Conversation {
             return;
         }
         if !self.folder_selected
-            && monocode_core::composer::consume_command(
-                &self.input.read(cx).content,
-                "add-to-folder",
-            )
-            .is_some()
+            && monocode_core::composer::consume_command(self.input.read(cx).text(), "add-to-folder")
+                .is_some()
         {
             self.request_folder(cx);
             return;
         }
-        if self.attaching
+        if self.attachments.reading
             || (!self.input.read(cx).has_message_text() && self.attachments.is_empty())
         {
             return;
@@ -1143,7 +1138,7 @@ impl Conversation {
             self.settings
                 .attachments
                 .iter()
-                .chain(&self.attachments)
+                .chain(&self.attachments.paths)
                 .filter_map(|path| path.file_name())
                 .map(|name| name.to_string_lossy())
                 .collect::<Vec<_>>()
@@ -1220,7 +1215,7 @@ impl Conversation {
         }) {
             settings
                 .attachments
-                .extend(std::mem::take(&mut self.attachments));
+                .extend(std::mem::take(&mut self.attachments.paths));
         }
         if settings
             .remote_action
@@ -3190,7 +3185,7 @@ impl Conversation {
         let follow_up = (has_value && !draft)
             .then(|| self.follow_up_action(alternate, cx))
             .flatten();
-        let enabled = !self.attaching
+        let enabled = !self.attachments.reading
             && (!self.preparing_worktree || self.busy || self.stopping)
             && (busy || (has_value && self.loaded))
             && (busy || !draft || (!self.busy && self.follow_ups.state.draft.is_none()));
@@ -3513,7 +3508,7 @@ mod composer_motion_tests {
                     window
                         .update(visual, |c, _, cx| {
                             c.summary.has_messages = docked;
-                            c.attachments = if attached {
+                            c.attachments.paths = if attached {
                                 vec![std::path::PathBuf::from("/work/notes.txt")]
                             } else {
                                 Vec::new()
@@ -4443,7 +4438,7 @@ mod menu_tests {
                 );
                 assert!(!c.settings.new_worktree);
                 assert!(!c.busy);
-                assert_eq!(c.input.read(cx).content.as_ref(), "Keep my unsent draft");
+                assert_eq!(c.input.read(cx).text().as_ref(), "Keep my unsent draft");
                 assert!(c.input.focus_handle(cx).is_focused(w));
                 assert_eq!(
                     locked(&c.store)
@@ -4468,7 +4463,7 @@ mod menu_tests {
             .update(visual, |c, _, cx| {
                 assert!(c.settings.worktree_cwd.is_none());
                 assert_eq!(c.execution_cwd(), cwd);
-                assert_eq!(c.input.read(cx).content.as_ref(), "Keep my unsent draft");
+                assert_eq!(c.input.read(cx).text().as_ref(), "Keep my unsent draft");
             })
             .unwrap();
     }
@@ -4482,13 +4477,13 @@ mod menu_tests {
                 c.input
                     .update(cx, |i, cx| i.set_text("Review this".into(), cx));
                 c.toggle_mode(input::Command::Plan, cx);
-                assert_eq!(c.input.read(cx).content, "/plan Review this");
+                assert_eq!(c.input.read(cx).text(), "/plan Review this");
                 c.toggle_mode(input::Command::Operator, cx);
-                assert_eq!(c.input.read(cx).content, "/operator Review this");
+                assert_eq!(c.input.read(cx).text(), "/operator Review this");
                 c.toggle_mode(input::Command::Orchestrator, cx);
-                assert_eq!(c.input.read(cx).content, "/orchestrator Review this");
+                assert_eq!(c.input.read(cx).text(), "/orchestrator Review this");
                 c.toggle_mode(input::Command::Orchestrator, cx);
-                assert_eq!(c.input.read(cx).content, "Review this");
+                assert_eq!(c.input.read(cx).text(), "Review this");
                 c.toggle_mode(input::Command::Plan, cx);
             })
             .unwrap();
@@ -4496,7 +4491,7 @@ mod menu_tests {
         window
             .update(cx, |c, w, cx| {
                 c.input.update(cx, |i, cx| {
-                    i.select_range(0..i.content.len(), cx);
+                    i.select_range(0..i.text().len(), cx);
                     i.replace_text_in_range(None, "/operator New draft", w, cx);
                 });
             })
@@ -4505,7 +4500,7 @@ mod menu_tests {
         window
             .update(cx, |c, _, cx| {
                 assert!(!c.settings.plan);
-                assert_eq!(c.input.read(cx).content, "/operator New draft");
+                assert_eq!(c.input.read(cx).text(), "/operator New draft");
                 c.enable_mode(input::Command::Operator, cx);
                 c.input.update(cx, |i, cx| i.select_range(1..1, cx));
             })
@@ -4515,7 +4510,7 @@ mod menu_tests {
         window
             .update(cx, |c, _, cx| {
                 assert!(!c.settings.operator);
-                assert_eq!(c.input.read(cx).content, "operator New draft");
+                assert_eq!(c.input.read(cx).text(), "operator New draft");
             })
             .unwrap();
     }
@@ -4540,7 +4535,7 @@ mod menu_tests {
                     view.toggle_mode(mode, cx);
                     view.send(cx);
                     assert!(view.busy);
-                    assert!(view.input.read(cx).content.is_empty());
+                    assert!(view.input.read(cx).text().is_empty());
                     assert!(
                         !view.settings.plan
                             && !view.settings.operator
@@ -4557,7 +4552,7 @@ mod menu_tests {
                         .unwrap()
                         .unwrap();
                     assert!(!saved.plan && !saved.operator && !saved.orchestrator);
-                    assert!(view.input.read(cx).content.is_empty());
+                    assert!(view.input.read(cx).text().is_empty());
                 })
                 .unwrap();
         }

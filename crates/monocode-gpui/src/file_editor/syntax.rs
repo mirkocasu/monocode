@@ -2,7 +2,9 @@
 //! errors and the git gutter, in the `Analysis` shape the editor renders. A
 //! session keeps its last tree, so an edit reparses and re-highlights only the
 //! lines it touched. Languages without a grammar here use the QuickJS path.
-use crate::file_editor::analysis::{Analysis, Change, Diagnostic, Edit, Fold, Token};
+use crate::file_editor::analysis::{
+    Analysis, Change, ChangeKind, Diagnostic, Edit, Fold, Severity, Token,
+};
 use gpui::SharedString;
 use std::{
     collections::HashMap,
@@ -578,7 +580,7 @@ fn diagnostics(tree: &Tree, text: &str) -> Vec<Diagnostic> {
         found.push(Diagnostic {
             from,
             to,
-            severity: "error".into(),
+            severity: Severity::Error,
             message,
         });
         // Error nodes nest; their children would repaint the same typo.
@@ -679,11 +681,10 @@ fn changes(original: &str, current: &str, original_tokens: &[Token]) -> Vec<Chan
             let slice = &original[from_a.min(original.len())..to_a.min(original.len())];
             Change {
                 kind: match (a.is_empty(), b.is_empty()) {
-                    (false, false) => "mod",
-                    (false, true) => "del",
-                    _ => "add",
-                }
-                .into(),
+                    (false, false) => ChangeKind::Mod,
+                    (false, true) => ChangeKind::Del,
+                    _ => ChangeKind::Add,
+                },
                 from: from_b.min(current.len()),
                 to: end_b.min(current.len()),
                 deleted: a.len().max(1),
@@ -1197,7 +1198,7 @@ pub fn fence() void {
         assert!(
             diagnostics
                 .iter()
-                .all(|d| d.severity == "error" && d.from < d.to)
+                .all(|d| d.severity == Severity::Error && d.from < d.to)
         );
         // Fixing it clears them on the incremental pass.
         let fixed = "const a = {\n  b: 1,\n};\nfunction g() {}\n";
@@ -1221,7 +1222,7 @@ pub fn fence() void {
             .iter()
             .map(|c| {
                 (
-                    c.kind.as_str(),
+                    c.kind,
                     &current[c.from..c.to],
                     c.original.as_str(),
                     c.old_line,
@@ -1231,13 +1232,16 @@ pub fn fence() void {
             .collect();
         assert_eq!(
             summary,
-            [("mod", "TWO", "two\n", 2, 1), ("add", "five", "", 5, 1)]
+            [
+                (ChangeKind::Mod, "TWO", "two\n", 2, 1),
+                (ChangeKind::Add, "five", "", 5, 1)
+            ]
         );
 
         let deleted = changes_for("a\nb\nc\n", "a\nc\n");
         assert_eq!(
-            (deleted.kind.as_str(), deleted.from, deleted.to),
-            ("del", 2, 2)
+            (deleted.kind, deleted.from, deleted.to),
+            (ChangeKind::Del, 2, 2)
         );
         assert_eq!((deleted.original.as_str(), deleted.deleted), ("b\n", 1));
 

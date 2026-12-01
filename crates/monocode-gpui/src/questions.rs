@@ -69,7 +69,7 @@ impl QuestionCard {
                 cx.subscribe(field, move |this, field, _: &input::Changed, cx| {
                     this.keep_open(cx);
                     // A typed answer replaces a single choice rather than joining it.
-                    if !this.request.items[ix].multiple && !field.read(cx).content.trim().is_empty()
+                    if !this.request.items[ix].multiple && !field.read(cx).text().trim().is_empty()
                     {
                         this.selected[ix].clear();
                     }
@@ -161,7 +161,7 @@ impl QuestionCard {
             .enumerate()
             .map(|(ix, item)| {
                 let mut answers = self.selected[ix].clone();
-                let text = self.fields[ix].read(cx).content.trim();
+                let text = self.fields[ix].read(cx).text().trim();
                 if item.allow_custom && !text.is_empty() {
                     if !item.multiple {
                         answers.clear();
@@ -175,7 +175,7 @@ impl QuestionCard {
     fn answered(&self, ix: usize, cx: &App) -> bool {
         !self.selected[ix].is_empty()
             || (self.request.items[ix].allow_custom
-                && !self.fields[ix].read(cx).content.trim().is_empty())
+                && !self.fields[ix].read(cx).text().trim().is_empty())
     }
     fn go(&mut self, step: usize, cx: &mut Context<Self>) {
         if step == self.step || step >= self.request.items.len() {

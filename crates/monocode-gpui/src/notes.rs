@@ -96,7 +96,7 @@ impl Notes {
                 cx.notify();
             }),
             cx.subscribe(&tag, |this, _, _: &input::Changed, cx| {
-                if this.tag.read(cx).content.ends_with(',') {
+                if this.tag.read(cx).text().ends_with(',') {
                     this.add_tag(cx);
                 }
             }),
@@ -155,7 +155,7 @@ impl Notes {
     }
 
     fn highlight_source(&self, cx: &mut Context<Self>) {
-        let text = self.body.read(cx).content.clone();
+        let text = self.body.read(cx).text().clone();
         let mut at = 0;
         let mut analysis = crate::file_editor::analysis::Analysis::default();
         for line in text.split_inclusive('\n') {
@@ -245,8 +245,8 @@ impl Notes {
             .iter()
             .find(|note| Some(&note.id) == self.selected.as_ref())?
             .clone();
-        note.title = self.title.read(cx).content.to_string();
-        note.body = self.body.read(cx).content.to_string();
+        note.title = self.title.read(cx).text().to_string();
+        note.body = self.body.read(cx).text().to_string();
         Some(note)
     }
 
@@ -421,7 +421,7 @@ impl Notes {
         let text = self
             .tag
             .read(cx)
-            .content
+            .text()
             .trim()
             .trim_end_matches(',')
             .to_owned();
@@ -480,7 +480,7 @@ impl Notes {
         let range = if self.source {
             self.body.read(cx).selection_range()
         } else {
-            let length = self.body.read(cx).content.len();
+            let length = self.body.read(cx).text().len();
             length..length
         };
         let store = self.store.clone();
@@ -515,7 +515,7 @@ impl Notes {
                             .collect::<Vec<_>>()
                             .join("\n\n");
                         if this.selected.as_deref() == Some(&id) {
-                            let text = this.body.read(cx).content.to_string();
+                            let text = this.body.read(cx).text().to_string();
                             let from = range.start.min(text.len());
                             let to = range.end.max(from).min(text.len());
                             let range = if text.is_char_boundary(from) && text.is_char_boundary(to)
@@ -582,7 +582,7 @@ impl Notes {
     }
 
     fn project_picker(&self, cx: &mut Context<Self>) -> AnyElement {
-        let query = self.project_query.read(cx).content.to_lowercase();
+        let query = self.project_query.read(cx).text().to_lowercase();
         let mut projects = self.projects.clone();
         if notes::is_project(&self.cwd) {
             projects.insert(0, self.cwd.clone());
@@ -1017,7 +1017,7 @@ impl gpui::Render for Notes {
         if !cx.has_active_drag() {
             self.image_drag = false;
         }
-        let query = self.query.read(cx).content.to_string();
+        let query = self.query.read(cx).text().to_string();
         let visible: Vec<_> = self
             .notes
             .iter()
@@ -1103,7 +1103,7 @@ impl gpui::Render for Notes {
                     cx.stop_propagation();
                 } else if key == "backspace"
                     && this.tag.focus_handle(cx).is_focused(window)
-                    && this.tag.read(cx).content.is_empty()
+                    && this.tag.read(cx).text().is_empty()
                     && let Some(tag) = this.draft(cx).and_then(|note| note.tags.last().cloned())
                 {
                     this.remove_tag(&tag, cx);

@@ -44,7 +44,7 @@ impl Conversation {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.set_file_drag(false, cx);
                 if paths.paths().is_empty() {
-                    this.attachment_error = Some(
+                    this.attachments.error = Some(
                         "This drag did not provide a file. Save the image, then drag the saved file here."
                             .into(),
                     );

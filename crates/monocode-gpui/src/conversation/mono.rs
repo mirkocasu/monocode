@@ -71,7 +71,7 @@ impl Conversation {
         }
         self.input.update(cx, |i, cx| {
             i.set_text(
-                monocode_core::composer::append_selection_quote(&i.content, text),
+                monocode_core::composer::append_selection_quote(i.text(), text),
                 cx,
             );
         });
@@ -89,7 +89,7 @@ impl Conversation {
         if self.busy
             || self.stopping
             || self.mono_ui.external.is_some()
-            || !self.input.read(cx).content.trim().is_empty()
+            || !self.input.read(cx).text().trim().is_empty()
         {
             return Err("Session is busy or has an unsent draft".into());
         }
@@ -129,8 +129,13 @@ impl Conversation {
         environment: std::collections::HashMap<String, String>,
         cx: &mut Context<Self>,
     ) {
-        self.input
-            .update(cx, |input, cx| input.mono_composer(&mono.label(), cx));
+        self.input.update(cx, |input, cx| {
+            let label = format!("Message {}", mono.label());
+            input.set_label(label.clone());
+            input.set_placeholder(label, cx);
+            input.set_font_size(13.);
+            input.set_rows(input::LINE_HEIGHT, 144., cx);
+        });
         let name = mono.label();
         self.transcript
             .update(cx, |t, _| t.mono_mode(&mono.mascot, mono.color, &name));

@@ -246,7 +246,7 @@ impl SettingsView {
         let (Some(status), Some(field)) = (&self.ctx.mobile, &self.mobile.remote) else {
             return;
         };
-        let remote = field.read(cx).content.trim().to_owned();
+        let remote = field.read(cx).text().trim().to_owned();
         if remote == status.remote_address {
             return;
         }
@@ -682,7 +682,7 @@ impl SettingsView {
             return page;
         }
         let field = self.remote_field(status, cx);
-        let unsaved = field.read(cx).content.trim() != status.remote_address;
+        let unsaved = field.read(cx).text().trim() != status.remote_address;
         let (enabled, remote) = (status.enabled, status.remote_address.clone());
         let paragraph = |text: SharedString| {
             div()

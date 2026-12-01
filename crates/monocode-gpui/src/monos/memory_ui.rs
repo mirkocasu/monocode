@@ -436,7 +436,7 @@ impl Monos {
                         } else if let Some(field) = this.fields.get(&key)
                             && field
                                 .read(cx)
-                                .content
+                                .text()
                                 .split_whitespace()
                                 .collect::<Vec<_>>()
                                 .join(" ")

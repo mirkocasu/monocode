@@ -127,7 +127,7 @@ impl ProjectSearch {
 
     pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
         self.query.update(cx, |input, cx| {
-            let length = input.content.len();
+            let length = input.text().len();
             input.select_range(0..length, cx);
         });
         window.focus(&self.query.focus_handle(cx), cx);
@@ -157,12 +157,12 @@ impl ProjectSearch {
 
     fn options(&self, cx: &App) -> SearchOptions {
         let filter = |input: &Entity<Input>| {
-            let text = input.read(cx).content.trim();
+            let text = input.read(cx).text().trim();
             (!text.is_empty()).then(|| text.to_owned())
         };
         SearchOptions {
             cwd: self.cwd.clone(),
-            query: self.query.read(cx).content.trim().to_owned(),
+            query: self.query.read(cx).text().trim().to_owned(),
             case_sensitive: self.case_sensitive,
             whole_word: self.whole_word,
             regex: self.regex,
@@ -331,7 +331,7 @@ impl Render for ProjectSearch {
             "Searching…".to_owned()
         } else if let Some(error) = &self.error {
             error.clone()
-        } else if self.query.read(cx).content.trim().is_empty() {
+        } else if self.query.read(cx).text().trim().is_empty() {
             "Type to search across the project".to_owned()
         } else if self.count == 0 {
             "No results".to_owned()

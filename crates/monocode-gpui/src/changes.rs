@@ -289,7 +289,7 @@ impl Changes {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let message = cx.new(Input::commit_message);
+        let message = cx.new(|cx| Input::textarea(cx).label("Commit message"));
         // Every new snapshot notifies; GitChanged alone carries nothing new.
         let subscriptions = vec![
             cx.observe(&git, |this, _, cx| this.index_changed(cx)),
@@ -739,7 +739,7 @@ impl Changes {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(head) => {
-                    if this.message.read(cx).content.trim().is_empty() {
+                    if this.message.read(cx).text().trim().is_empty() {
                         this.message.update(cx, |m, cx| m.set_text(head, cx));
                     }
                     let index = this.index(cx);
@@ -759,7 +759,7 @@ impl Changes {
         let index = self.git.read(cx).index.as_ref();
         let staged = index.is_some_and(|i| i.files.iter().any(|f| f.staged));
         (staged || self.amend.is_some())
-            && !self.message.read(cx).content.trim().is_empty()
+            && !self.message.read(cx).text().trim().is_empty()
             && self.busy.is_none()
     }
     fn on_default(index: Option<&DiffIndex>) -> bool {
@@ -814,7 +814,7 @@ impl Changes {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let message = self.message.read(cx).content.to_string();
+        let message = self.message.read(cx).text().to_string();
         let amend = self.amend.is_some();
         let pr = create_pr.then(|| self.text_harness(cx));
         self.run_git(
@@ -2137,7 +2137,7 @@ mod tests {
         assert_eq!(repo.git(&["log", "-1", "--format=%s"]), "Add notes");
         window
             .update(visual, |changes, _, cx| {
-                assert!(changes.message.read(cx).content.is_empty());
+                assert!(changes.message.read(cx).text().is_empty());
             })
             .unwrap();
     }

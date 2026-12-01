@@ -149,7 +149,7 @@ mod tests {
                     assert!(shell.quick_open.is_some());
                     assert!(shell.app_search.is_none());
                     assert_eq!(
-                        shell.sessions[&active].read(cx).input.read(cx).content,
+                        shell.sessions[&active].read(cx).input.read(cx).text(),
                         "keep this draft"
                     );
                     shell.close_quick_open(w, cx);
@@ -206,7 +206,7 @@ mod tests {
             .update(cx, |shell, w, cx| {
                 assert!(shell.quick_open.is_none());
                 let input = &shell.sessions[&active].read(cx).input;
-                assert_eq!(input.read(cx).content, "keep this draft");
+                assert_eq!(input.read(cx).text(), "keep this draft");
                 assert!(input.focus_handle(cx).is_focused(w));
             })
             .unwrap();
@@ -223,7 +223,7 @@ mod tests {
                         .read(cx)
                         .search
                         .read(cx)
-                        .content,
+                        .text(),
                     ">"
                 )
             })

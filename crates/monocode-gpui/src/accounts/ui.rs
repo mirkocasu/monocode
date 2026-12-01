@@ -86,7 +86,7 @@ impl Accounts {
                     primary_button(
                         "save-account-edit",
                         "Sign in and add account",
-                        self.working || editor.input.read(cx).content.trim().is_empty(),
+                        self.working || editor.input.read(cx).text().trim().is_empty(),
                     )
                     .mt_3()
                     .h_8()
@@ -186,7 +186,7 @@ impl Accounts {
                             } else {
                                 "Save account"
                             },
-                            self.working || editor.input.read(cx).content.trim().is_empty(),
+                            self.working || editor.input.read(cx).text().trim().is_empty(),
                         )
                         .ml_1()
                         .h_6()
