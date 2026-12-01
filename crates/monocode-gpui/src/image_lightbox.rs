@@ -274,9 +274,11 @@ impl Render for ImageLightbox {
             .h(self.viewport.height)
             .overflow_hidden()
             .on_action(cx.listener(|this, _: &Close, window, cx| this.close(window, cx)))
-            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom_key(zoom::KEY_STEP, cx)))
             .on_action(
-                cx.listener(|this, _: &ZoomOut, _, cx| this.zoom_key(1. / zoom::KEY_STEP, cx)),
+                cx.listener(|this, _: &ZoomIn, _, cx| this.zoom_key(zoom::LIGHTBOX.step, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ZoomOut, _, cx| this.zoom_key(1. / zoom::LIGHTBOX.step, cx)),
             )
             .on_action(cx.listener(|this, _: &ResetZoom, _, cx| {
                 this.set_view(View::IDENTITY, cx);
@@ -683,7 +685,7 @@ mod tests {
         visual.simulate_keystrokes("alt-z");
         window
             .update(visual, |view, _, _| {
-                assert_eq!(view.view.scale, zoom::KEY_STEP)
+                assert_eq!(view.view.scale, zoom::LIGHTBOX.step)
             })
             .unwrap();
     }

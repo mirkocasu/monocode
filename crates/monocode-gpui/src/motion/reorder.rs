@@ -134,10 +134,10 @@ impl<K: PartialEq> Reorder<K> {
         K: Clone + Eq + Hash,
     {
         let drawn = |ix: usize, key: &K| {
-            let shift = if ix == self.from {
-                self.offset.as_f32()
-            } else {
-                shifts.at(key, now)
+            let shift = match shifts.get(key) {
+                Some(shift) => shift.at(now).0,
+                None if ix == self.from => self.offset.as_f32(),
+                None => 0.,
             };
             self.bounds[ix].left().as_f32() + shift
         };
@@ -185,9 +185,11 @@ impl<K: Clone + Eq + Hash> Shifts<K> {
         self.0.get(key)
     }
 
-    /// Whether any item is still on its way.
+    /// Whether any item is still on its way somewhere else.
     pub(crate) fn moving(&self, now: Instant) -> bool {
-        self.0.values().any(|shift| !shift.done(now))
+        self.0
+            .values()
+            .any(|shift| shift.from != shift.to && !shift.done(now))
     }
 
     /// Eases `key` toward `target` from wherever it is drawn, or when `reduced`
@@ -366,6 +368,34 @@ mod tests {
         assert!(!shifts.moving(later + DURATION));
         shifts.settle([('a', 50.)], true, later);
         assert!(!shifts.moving(later));
+    }
+
+    #[test]
+    fn an_item_let_go_while_easing_home_glides_from_where_it_is_drawn() {
+        let mut d = drag(0);
+        d.moved(px(260.), false);
+        let t0 = Instant::now();
+        let mut shifts = Shifts::default();
+        shifts.ease('a', d.shift(0).as_f32(), true, false, t0);
+        // Pulled out of the strip, the item heads back to its slot.
+        d.rest();
+        shifts.ease('a', d.shift(0).as_f32(), false, false, t0);
+        let now = t0 + DURATION / 2;
+        let drawn = shifts.at(&'a', now);
+        assert!(drawn > 0. && drawn < 110.);
+        let settling = d.settling(&shifts, &['a', 'b', 'c', 'd'], now);
+        assert_eq!(settling[0], ('a', drawn));
+    }
+
+    #[test]
+    fn a_shift_that_has_nowhere_to_go_asks_for_no_frames() {
+        let t0 = Instant::now();
+        let mut shifts = Shifts::default();
+        shifts.retarget('a', 40., true, t0);
+        assert_eq!(shifts.at(&'a', t0), 40.);
+        assert!(!shifts.moving(t0));
+        shifts.retarget('b', 40., false, t0);
+        assert!(shifts.moving(t0));
     }
 
     #[test]

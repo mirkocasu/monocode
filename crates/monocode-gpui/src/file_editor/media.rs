@@ -906,7 +906,7 @@ mod tests {
         assert_eq!(file_size(24 * 1024), "24 KB");
     }
     #[gpui::test]
-    fn the_wheel_and_the_keys_zoom_an_image_the_way_the_lightbox_does(cx: &mut TestAppContext) {
+    fn the_wheel_zooms_an_image_the_way_the_lightbox_does(cx: &mut TestAppContext) {
         let window = cx.update(|cx| {
             cx.open_window(
                 WindowOptions {
@@ -951,7 +951,7 @@ mod tests {
                 );
                 m.zoom_at(Some(2.), None, cx);
                 m.zoom_at(Some(zoom::IMAGE.zoom_in(m.scale())), None, cx);
-                assert_eq!(m.zoom, Some(2. * zoom::KEY_STEP));
+                assert_eq!(m.zoom, Some(3.), "a key press steps by half again");
             })
             .unwrap();
     }
