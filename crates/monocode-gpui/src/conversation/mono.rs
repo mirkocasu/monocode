@@ -337,29 +337,20 @@ impl Conversation {
     }
     pub(crate) fn mono_access_options(&self) -> Vec<MenuItem> {
         let provider = Kind::from_id(&self.summary.provider);
-        let mut items = vec![
-            MenuAction::new("access:read-only", "Read-only")
-                .icon("square-lock")
-                .description("Inspect without changing files.")
-                .checked(self.settings.access == AccessMode::ReadOnly)
-                .into(),
-        ];
-        items.extend(ACCESS_MODES.iter().map(|(id, label, hint, glyph)| {
-                    let hint = match (provider,*id) {
-                        (Kind::Cursor,"supervised") => "Confirm commands using Cursor's permission policy; Cursor may accept edits automatically.",
-                        (Kind::Pi | Kind::Omp,_) => "Tool confirmations follow this provider's configured extensions.",
-                        _ => *hint,
-                    };
-                    let action = MenuAction::new(format!("access:{id}"), *label)
-                        .icon(glyph)
-                        .description(hint)
-                        .checked(self.settings.access.id() == *id);
-                    MenuItem::from(if *id == "full-access" {
-                        action.icon_color(crate::ui::tinted(crate::ui::WARNING, 0.9))
-                    } else {
-                        action
-                    })
-                }));
+        let mut items: Vec<MenuItem> = AccessMode::ALL
+            .into_iter()
+            .map(|mode| {
+                let action = MenuAction::new(format!("access:{}", mode.id()), mode.label())
+                    .icon(mode.icon())
+                    .description(provider.access_hint(mode))
+                    .checked(self.settings.access == mode);
+                MenuItem::from(if mode == AccessMode::FullAccess {
+                    action.icon_color(crate::ui::tinted(crate::ui::WARNING, 0.9))
+                } else {
+                    action
+                })
+            })
+            .collect();
         if self.busy {
             items.push(MenuItem::Note("Changes apply to the next turn.".into()));
         }
@@ -393,6 +384,12 @@ impl Conversation {
     }
     pub(crate) fn mono_take_failures(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.mono_ui.failed)
+    }
+    fn hides_control(&self, id: &str) -> bool {
+        Kind::from_id(&self.summary.provider)
+            .facts()
+            .hidden_controls
+            .contains(&id)
     }
     pub(crate) fn mono_model_options(&self) -> Vec<MenuItem> {
         let mut items: Vec<MenuAction> = Vec::new();
@@ -433,8 +430,7 @@ impl Conversation {
         }
         if let Some(model) = self.model_info() {
             for control in &model.controls {
-                if Kind::from_id(&self.summary.provider) == Kind::OpenCode && control.id == "agent"
-                {
+                if self.hides_control(&control.id) {
                     continue;
                 }
                 let selected = self
@@ -478,6 +474,7 @@ impl Conversation {
                 );
             }
         }
+        let effort_noun = self.effort_setting_label();
         items.sort_by_key(|action| {
             let key = action
                 .id
@@ -489,7 +486,7 @@ impl Conversation {
                 "lead" => 1,
                 "effort" => 2,
                 "sidekick" => 3,
-                "reasoning" if Kind::from_id(&self.summary.provider) == Kind::Codex => 5,
+                "reasoning" if effort_noun == "Reasoning" => 5,
                 "reasoning" => 4,
                 "reasoningEffort" | "reasoning_effort" => 5,
                 "service-tier" | "serviceTier" => 6,
@@ -978,8 +975,7 @@ impl Conversation {
                 );
             }
             for (ix, control) in model.controls.iter().enumerate() {
-                if Kind::from_id(&self.summary.provider) == Kind::OpenCode && control.id == "agent"
-                {
+                if self.hides_control(&control.id) {
                     continue;
                 }
                 let kind = ComposerMenu::Setting(ix + 1);

@@ -35,6 +35,16 @@ pub enum Wire {
     None,
 }
 
+/// Whether a provider's own MCP tools can draw the app's native visuals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisualTools {
+    Native,
+    /// Only a context created with the tools has them; one the provider already
+    /// holds from an earlier run needs the CLI hint.
+    NewContextOnly,
+    Missing,
+}
+
 pub struct Facts {
     pub id: &'static str,
     pub label: &'static str,
@@ -72,6 +82,24 @@ pub struct Facts {
     pub sign_out: Option<&'static [&'static str]>,
     /// Whether standing instructions can be passed outside the user message.
     pub system_instructions: bool,
+    /// Whether `/btw` side questions can be answered by this provider.
+    pub side_threads: bool,
+    /// Whether the provider parses a leading slash command and its arguments
+    /// itself, so local skill and mention expansion must not run ahead of it.
+    pub own_slash_commands: bool,
+    /// Whether files can be attached to a message.
+    pub attachments: bool,
+    /// Whether the user can choose between the app's access modes.
+    pub access_modes: bool,
+    /// What the effort control is called in menus.
+    pub effort_noun: &'static str,
+    pub visual_tools: VisualTools,
+    /// Further names the CLI shows as a terminal's foreground program.
+    pub cli_aliases: &'static [&'static str],
+    /// Whether the account's rate limits can be reset from the app.
+    pub usage_resets: bool,
+    /// Catalog controls the app handles itself, never shown as model settings.
+    pub hidden_controls: &'static [&'static str],
 }
 
 const BASE: Facts = Facts {
@@ -95,6 +123,15 @@ const BASE: Facts = Facts {
     sign_in: None,
     sign_out: None,
     system_instructions: false,
+    side_threads: true,
+    own_slash_commands: false,
+    attachments: true,
+    access_modes: true,
+    effort_noun: "Effort",
+    visual_tools: VisualTools::Native,
+    cli_aliases: &[],
+    usage_resets: false,
+    hidden_controls: &[],
 };
 
 const CODEX: Facts = Facts {
@@ -116,6 +153,8 @@ const CODEX: Facts = Facts {
     sign_in: Some(&["login"]),
     sign_out: Some(&["logout"]),
     system_instructions: true,
+    effort_noun: "Reasoning",
+    usage_resets: true,
     ..BASE
 };
 const CLAUDE: Facts = Facts {
@@ -150,6 +189,7 @@ const CURSOR: Facts = Facts {
     skills_dir: Some(".cursor/skills"),
     sign_in: Some(&["login"]),
     sign_out: Some(&["logout"]),
+    cli_aliases: &["cursor-agent", "agent"],
     ..BASE
 };
 const GROK: Facts = Facts {
@@ -164,6 +204,7 @@ const GROK: Facts = Facts {
     quick_text: true,
     skills_dir: Some(".grok/skills"),
     sign_in: Some(&["login", "--oauth"]),
+    visual_tools: VisualTools::NewContextOnly,
     ..BASE
 };
 const OPENCODE: Facts = Facts {
@@ -178,6 +219,8 @@ const OPENCODE: Facts = Facts {
     skills_dir: Some(".opencode/skills"),
     npm_package: Some("opencode-ai"),
     update_args: Some(&["upgrade"]),
+    visual_tools: VisualTools::Missing,
+    hidden_controls: &["agent"],
     ..BASE
 };
 const ANTIGRAVITY: Facts = Facts {
@@ -188,6 +231,7 @@ const ANTIGRAVITY: Facts = Facts {
     install_dirs: &[".local/share/agy-acp"],
     install_name: "Antigravity ACP server (agy_acp_server.par)",
     catalog_effort_keys: &["effort"],
+    side_threads: false,
     ..BASE
 };
 const PI: Facts = Facts {
@@ -203,6 +247,8 @@ const PI: Facts = Facts {
     skills_dir: Some(".pi/skills"),
     npm_package: Some("@earendil-works/pi-coding-agent"),
     update_args: Some(&["update", "--self"]),
+    visual_tools: VisualTools::Missing,
+    cli_aliases: &["pi-coding-agent"],
     ..BASE
 };
 const OMP: Facts = Facts {
@@ -216,6 +262,8 @@ const OMP: Facts = Facts {
     quick_text: true,
     triage_models: PI.triage_models,
     skills_dir: Some(".omp/skills"),
+    own_slash_commands: true,
+    visual_tools: VisualTools::Missing,
     ..BASE
 };
 const FX: Facts = Facts {
@@ -230,6 +278,10 @@ const FX: Facts = Facts {
     triage_models: &["anthropic/claude-haiku-5.5", "openai/gpt-5.4-mini"],
     skills_dir: Some(".fx/skills"),
     sign_in: Some(&["login", "vercel"]),
+    side_threads: false,
+    attachments: false,
+    access_modes: false,
+    visual_tools: VisualTools::NewContextOnly,
     ..BASE
 };
 const HERMES: Facts = Facts {
@@ -248,6 +300,7 @@ const HERMES: Facts = Facts {
         "openrouter:anthropic/claude-haiku-5.5",
     ],
     skills_dir: Some(".hermes/skills"),
+    side_threads: false,
     ..BASE
 };
 const DEVIN: Facts = Facts {
@@ -264,12 +317,16 @@ const DEVIN: Facts = Facts {
     accounts: true,
     sign_in: Some(&["auth", "login"]),
     sign_out: Some(&["auth", "logout"]),
+    own_slash_commands: true,
     ..BASE
 };
 const UNKNOWN: Facts = Facts {
     id: "unknown",
     label: "Unknown provider",
     install_name: "Unknown provider",
+    side_threads: false,
+    attachments: false,
+    access_modes: false,
     ..BASE
 };
 
@@ -317,6 +374,26 @@ impl Kind {
     /// another provider.
     pub fn from_id(id: &str) -> Self {
         Self::parse(id).unwrap_or(Self::Unknown)
+    }
+    /// The provider a terminal's foreground program is, by its CLI name.
+    pub fn from_cli(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.id() == name || kind.facts().cli_aliases.contains(&name))
+    }
+    /// The access mode's hint for this provider, which differs where the
+    /// provider decides for itself what to confirm.
+    pub fn access_hint(self, mode: crate::agent::AccessMode) -> &'static str {
+        use crate::agent::AccessMode;
+        match (self, mode) {
+            (Self::Cursor, AccessMode::Supervised) => {
+                "Confirm commands using Cursor's permission policy; Cursor may accept edits automatically."
+            }
+            (Self::Pi | Self::Omp, mode) if mode != AccessMode::ReadOnly => {
+                "Tool confirmations follow this provider's configured extensions."
+            }
+            (_, mode) => mode.hint(),
+        }
     }
     pub fn binary_name(self) -> &'static str {
         self.facts().binary
@@ -393,6 +470,57 @@ mod tests {
             );
         }
         assert_eq!(ids.len(), Kind::ALL.len());
+    }
+    #[test]
+    fn capability_rows_keep_the_known_exceptions() {
+        let without = |has: fn(&Facts) -> bool| {
+            Kind::ALL
+                .into_iter()
+                .filter(|kind| !has(kind.facts()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            without(|f| f.side_threads),
+            [Kind::Fx, Kind::Hermes, Kind::Antigravity]
+        );
+        assert_eq!(without(|f| f.attachments), [Kind::Fx]);
+        assert_eq!(without(|f| f.access_modes), [Kind::Fx]);
+        let own: Vec<_> = Kind::ALL
+            .into_iter()
+            .filter(|kind| kind.facts().own_slash_commands)
+            .collect();
+        assert_eq!(own, [Kind::Omp, Kind::Devin]);
+        for kind in Kind::ALL {
+            let noun = if kind == Kind::Codex {
+                "Reasoning"
+            } else {
+                "Effort"
+            };
+            assert_eq!(kind.facts().effort_noun, noun, "{}", kind.id());
+        }
+        let visuals = |tools| {
+            Kind::ALL
+                .into_iter()
+                .filter(|kind| kind.facts().visual_tools == tools)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            visuals(VisualTools::Missing),
+            [Kind::OpenCode, Kind::Pi, Kind::Omp]
+        );
+        assert_eq!(visuals(VisualTools::NewContextOnly), [Kind::Grok, Kind::Fx]);
+    }
+    #[test]
+    fn terminal_programs_resolve_to_their_provider() {
+        assert_eq!(Kind::from_cli("claude"), Some(Kind::Claude));
+        assert_eq!(Kind::from_cli("cursor-agent"), Some(Kind::Cursor));
+        assert_eq!(Kind::from_cli("agent"), Some(Kind::Cursor));
+        assert_eq!(Kind::from_cli("pi-coding-agent"), Some(Kind::Pi));
+        assert_eq!(Kind::from_cli("unknown"), None);
+        assert_eq!(Kind::from_cli("vim"), None);
+        for kind in Kind::ALL {
+            assert_eq!(Kind::from_cli(kind.id()), Some(kind));
+        }
     }
     #[test]
     fn opencode_is_its_own_transport_not_acp() {

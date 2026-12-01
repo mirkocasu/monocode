@@ -1557,12 +1557,7 @@ pub(crate) fn command_label(args: &str) -> Option<String> {
 pub(crate) fn agent_cli(label: &str) -> Option<&'static str> {
     // Script launchers report the script: `codex.js` is Codex.
     let name = label.split('.').next()?;
-    match name {
-        "cursor-agent" | "agent" => return Some("cursor"),
-        "pi-coding-agent" => return Some("pi"),
-        _ => {}
-    }
-    monocode_core::provider::Kind::parse(name).map(|kind| kind.id())
+    monocode_core::provider::Kind::from_cli(name).map(|kind| kind.id())
 }
 impl Terminal {
     /// The agent CLI holding this terminal, if any.

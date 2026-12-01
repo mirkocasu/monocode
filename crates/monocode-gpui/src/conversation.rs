@@ -3,6 +3,7 @@ mod approvals;
 mod attachment_drop;
 mod background_tasks;
 mod btw;
+pub(crate) use btw::supported as btw_supported;
 mod changes_shelf;
 mod commands;
 pub(crate) mod composer_features;
@@ -34,7 +35,7 @@ use crate::{
     input,
     pickers::{
         ModelList, ModelPicked, cached_model_name, default_access, effort_name, model_display_name,
-        model_name, preferred_effort, remember_access, remember_model,
+        model_name, preferred_effort, remember_access, remember_model, without_claude,
     },
     popover::{
         Align, Anchor, Flyout, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, Side,
@@ -58,7 +59,7 @@ pub(crate) use mono::Submitted as MonoSubmitted;
 use monocode_core::remote::sessions::RemoteSessions;
 use monocode_core::util::paths::is_remote_path;
 use monocode_core::{
-    agent::{AccessMode, Approval, Control, Decision, Landing, Settings, TurnRequest},
+    agent::{AccessMode, Approval, Control, Decision, Landing, Settings, TurnRequest, control},
     catalog::{self, Model},
 };
 use monocode_core::{provider::Kind, store::Session};
@@ -74,34 +75,6 @@ use std::{
 // this width the empty session drops its title.
 const COMPOSER_COLUMN: f32 = COLUMN;
 const COMPOSER_RADIUS: f32 = 12.;
-// RUNTIME_MODE_LABEL and RUNTIME_MODE_HINT from the React session model,
-// with AccessPicker's icons; Full access is amber.
-const ACCESS_MODES: &[(&str, &str, &str, &str)] = &[
-    (
-        "supervised",
-        "Supervised",
-        "Ask before commands and file changes.",
-        "square-lock",
-    ),
-    (
-        "auto-accept-edits",
-        "Auto-accept edits",
-        "Auto-approve edits, ask before other actions.",
-        "pencil-edit",
-    ),
-    (
-        "auto",
-        "Auto",
-        "An AI reviewer can approve or deny actions.",
-        "sparkles",
-    ),
-    (
-        "full-access",
-        "Full access",
-        "Allow commands, edits, and supported MCP confirmations in non-plan turns without prompts.",
-        "shield-alert",
-    ),
-];
 // Tailwind v4 accents the composer menus tint their icons with.
 const YELLOW_300: u32 = 0xffdf20;
 const SKY_300: u32 = 0x74d4ff;
@@ -1895,10 +1868,10 @@ impl Conversation {
             self.set_effort_choice(effort, cx);
         } else if let Some(tier) = id.strip_prefix("tier:") {
             self.settings.service_tier = (!tier.is_empty()).then(|| tier.to_owned());
-            self.settings.model_settings.remove("serviceTier");
+            self.settings.model_settings.remove(control::SERVICE_TIER);
         } else if let Some(setting) = id.strip_prefix("model-setting:") {
             if let Ok((key, value)) = serde_json::from_str::<(String, String)>(setting) {
-                if is_effort_key(&key)
+                if control::is_effort(&key)
                     && (!self.is_remote() || matches!(key.as_str(), "effort" | "reasoningEffort"))
                 {
                     self.set_effort_choice(&value, cx);
@@ -1960,7 +1933,7 @@ impl Conversation {
     fn set_effort_choice(&mut self, effort: &str, cx: &mut Context<Self>) {
         self.settings
             .model_settings
-            .retain(|key, _| !is_effort_key(key));
+            .retain(|key, _| !control::is_effort(key));
         self.settings.effort = (!effort.is_empty()).then(|| effort.to_owned());
         let provider = self.summary.provider.clone();
         if cx.has_global::<crate::settings::Preferences>() {
@@ -1977,11 +1950,7 @@ impl Conversation {
         self.settings
             .effort
             .as_deref()
-            .or_else(|| {
-                monocode_core::agent::control::EFFORT_KEYS
-                    .into_iter()
-                    .find_map(|key| self.settings.model_settings.get(key).map(String::as_str))
-            })
+            .or_else(|| control::stored_effort(&self.settings.model_settings))
             .or_else(|| self.model_info().and_then(|m| m.default_effort.as_deref()))
             .or_else(|| {
                 self.model_info()
@@ -1992,11 +1961,7 @@ impl Conversation {
         effort_name(self.selected_effort().unwrap_or("default")).into()
     }
     fn effort_setting_label(&self) -> &'static str {
-        if Kind::from_id(&self.summary.provider) == Kind::Codex {
-            "Reasoning"
-        } else {
-            "Effort"
-        }
+        Kind::from_id(&self.summary.provider).facts().effort_noun
     }
     fn selected_tier(&self) -> Option<&str> {
         self.settings
@@ -2005,10 +1970,10 @@ impl Conversation {
             .or_else(|| {
                 self.settings
                     .model_settings
-                    .get("serviceTier")
+                    .get(control::SERVICE_TIER)
                     .map(String::as_str)
             })
-            .filter(|value| !value.is_empty() && *value != "default")
+            .filter(|value| !value.is_empty() && *value != control::DEFAULT_TIER)
     }
     /// The model trigger's fast-mode bolt: shown while fast mode is on,
     /// unless beside mode already has its own Fast pill.
@@ -2023,16 +1988,7 @@ impl Conversation {
     fn trigger_effort_label(&self) -> Option<SharedString> {
         if let Some(model) = self.model_info() {
             if let Some(control) = model.controls.iter().find(|control| {
-                !model_control_toggle(control)
-                    && matches!(
-                        control.id.as_str(),
-                        "effort"
-                            | "reasoning"
-                            | "reasoningEffort"
-                            | "reasoning_effort"
-                            | "thinking"
-                            | "variant"
-                    )
+                !model_control_toggle(control) && control::is_effort_control(&control.id)
             }) {
                 let selected = self
                     .settings
@@ -2079,8 +2035,7 @@ impl Conversation {
                 )
             });
         if Kind::from_id(&self.summary.provider) == Kind::Claude {
-            name.strip_prefix("Claude ")
-                .map_or(name.clone(), |short| short.to_owned().into())
+            without_claude(&name).to_owned().into()
         } else {
             name
         }
@@ -2590,9 +2545,10 @@ impl Conversation {
                     self.model_label()
                 } else {
                     let name = cached_model_name(kind, model.as_deref());
-                    match name.strip_prefix("Claude ") {
-                        Some(short) if kind == Kind::Claude => short.to_owned().into(),
-                        _ => name,
+                    if kind == Kind::Claude {
+                        without_claude(&name).to_owned().into()
+                    } else {
+                        name
                     }
                 };
                 let id = serde_json::to_string(&(kind.id(), &model)).unwrap_or_default();
@@ -3216,12 +3172,6 @@ fn perf_prompt(cx: &mut Context<Conversation>) {
     .detach();
 }
 
-fn is_effort_key(key: &str) -> bool {
-    matches!(
-        key,
-        "effort" | "reasoning" | "reasoningEffort" | "reasoning_effort"
-    )
-}
 fn model_control_toggle(control: &catalog::ModelControl) -> bool {
     control.choices.len() == 2
         && control.choices.iter().any(|(value, _)| value == "true")
@@ -3811,6 +3761,70 @@ mod menu_tests {
                     view.mono_ui.setting_anchors[0].get().is_some(),
                     "beside mode paints its effort control"
                 );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn an_opencode_variant_pick_is_the_sessions_effort(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.summary.provider = "opencode".into();
+                view.settings.effort = Some("low".into());
+                view.settings
+                    .model_settings
+                    .insert("reasoning".into(), "low".into());
+                view.menu_choice(r#"model-setting:["variant","max"]"#, cx);
+                assert_eq!(view.selected_effort(), Some("max"));
+                assert_eq!(view.settings.model_settings.len(), 1);
+                assert_eq!(view.settings.model_settings["variant"], "max");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_effort_control_is_named_by_the_provider_table(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, _| {
+                for kind in Kind::ALL {
+                    view.summary.provider = kind.id().into();
+                    assert_eq!(view.effort_setting_label(), kind.facts().effort_noun);
+                }
+                view.summary.provider = "codex".into();
+                assert_eq!(view.effort_setting_label(), "Reasoning");
+                view.summary.provider = "claude".into();
+                assert_eq!(view.effort_setting_label(), "Effort");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_monos_access_menu_lists_every_mode_with_the_providers_hint(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, _| {
+                let hints = |view: &Conversation| -> Vec<String> {
+                    view.mono_access_options()
+                        .into_iter()
+                        .filter_map(|item| match item {
+                            MenuItem::Action(action) => {
+                                action.description.as_ref().map(|d| d.to_string())
+                            }
+                            _ => None,
+                        })
+                        .collect()
+                };
+                view.summary.provider = "claude".into();
+                assert_eq!(
+                    hints(view),
+                    AccessMode::ALL.map(|mode| mode.hint().to_owned())
+                );
+                view.summary.provider = "pi".into();
+                let pi = hints(view);
+                assert_eq!(pi[0], AccessMode::ReadOnly.hint());
+                assert!(pi[1..].iter().all(|hint| hint.contains("extensions")));
             })
             .unwrap();
     }

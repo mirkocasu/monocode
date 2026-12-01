@@ -60,19 +60,8 @@ pub(crate) fn tool_glyph(name: &'static str, side: f32, ink: Option<gpui::Hsla>)
     })
 }
 pub(crate) fn provider_icon(provider: &str, side: f32) -> Div {
-    let (path, monochrome, scale) = match provider {
-        "claude" => ("claude.svg", false, 1.),
-        "cursor" => ("cursor.svg", true, 1.),
-        "grok" => ("grok.svg", true, 1.),
-        "opencode" => ("opencode.svg", true, 1.),
-        "antigravity" => ("antigravity.svg", false, 1.),
-        "pi" => ("pi.svg", true, 1.),
-        "omp" => ("omp.svg", false, 1.),
-        "fx" => ("fx.svg", true, 1.),
-        "hermes" => ("hermes.svg", true, 0.72),
-        "devin" => ("devin.svg", true, 0.88),
-        _ => ("codex.svg", false, 1.),
-    };
+    let art = crate::provider_art::of(provider);
+    let (path, monochrome, scale) = (art.icon, art.monochrome, art.scale);
     // Like React's currentColor / CSS masks, GPUI's SVG mask follows the theme.
     // Image rendering preserves brand colors but has no inherited currentColor.
     let mark = if monochrome {

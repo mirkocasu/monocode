@@ -342,12 +342,12 @@ impl Conversation {
                         Some(model.id.as_str()),
                         model.alias_target.as_deref(),
                         Some(model.name.as_str()),
-                        Some(model.name.strip_prefix("Claude ").unwrap_or(&model.name)),
+                        Some(without_claude(&model.name)),
                     ]
                     .into_iter()
                     .flatten()
                     .any(|candidate| {
-                        model_ids_match(provider, source_id, candidate)
+                        catalog::same_model(provider.id(), source_id, candidate)
                             || source.model.eq_ignore_ascii_case(candidate)
                     })
                 })
@@ -387,24 +387,6 @@ impl Conversation {
     }
 }
 
-pub(super) fn model_ids_match(provider: Kind, left: &str, right: &str) -> bool {
-    let normalize = |id: &str| {
-        let id = id
-            .strip_prefix(&format!("{}:", provider.id()))
-            .unwrap_or(id);
-        let id = id.strip_suffix("[1m]").unwrap_or(id);
-        if provider == Kind::Claude {
-            id.strip_prefix("claude-")
-                .unwrap_or(id)
-                .replace('.', "-")
-                .to_lowercase()
-        } else {
-            id.to_lowercase()
-        }
-    };
-    normalize(left) == normalize(right)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,22 +394,6 @@ mod tests {
     use monocode_core::store::Store;
     use monocode_core::transcript::Role as RowRole;
     use std::sync::Mutex;
-
-    #[test]
-    fn saved_model_ids_compare_across_claude_context_and_catalog_formats() {
-        assert!(model_ids_match(
-            Kind::Claude,
-            "claude:opus-5.5",
-            "claude-opus-5-5"
-        ));
-        assert!(model_ids_match(
-            Kind::Claude,
-            "claude-fable-5[1m]",
-            "claude-fable-5"
-        ));
-        assert!(!model_ids_match(Kind::Claude, "opus", "claude-opus-5-5"));
-        assert!(!model_ids_match(Kind::Codex, "same-5.5", "same-5-5"));
-    }
 
     fn conversation(cx: &mut TestAppContext) -> WindowHandle<Conversation> {
         let store = Store::open(Path::new(":memory:")).unwrap();

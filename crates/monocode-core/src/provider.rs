@@ -21,7 +21,8 @@ mod access;
 mod acp;
 mod commands;
 pub use commands::{
-    compact, discover_commands, native_prompt, prepare_prompt, supports_compact, NativeCommand,
+    compact, discover_commands, is_raw_command, native_prompt, prepare_prompt, supports_compact,
+    NativeCommand,
 };
 mod attachments;
 mod batch;
@@ -71,7 +72,7 @@ mod tasks;
 pub use rewind::{rewind_last_turn, supports_rewind, RewindError};
 #[cfg(all(test, unix))]
 mod text_tests;
-pub use kind::{Facts, Kind, Wire};
+pub use kind::{Facts, Kind, VisualTools, Wire};
 
 /// What a provider run fails with once the caller cancelled it.
 pub const STOPPED: &str = "Stopped";

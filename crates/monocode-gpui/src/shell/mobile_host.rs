@@ -1571,9 +1571,8 @@ impl Shell {
             );
             settings.access = access;
             settings.account = account;
-            if let Some(effort) = chosen_settings.remove("effort").or(effort) {
-                settings.effort = Some(effort);
-            }
+            let effort = session_loading::chosen_effort(&mut chosen_settings).or(effort);
+            session_loading::start_effort(kind, &mut settings, effort);
             if let Some(fast) = chosen_settings.remove("fast") {
                 settings.fast = fast == "true";
             }

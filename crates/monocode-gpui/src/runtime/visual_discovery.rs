@@ -1,5 +1,8 @@
 //! Introduce CLI visual discovery once to contexts without native MCP tools.
-use monocode_core::{provider::Kind, store::Store};
+use monocode_core::{
+    provider::{Kind, VisualTools},
+    store::Store,
+};
 use std::path::Path;
 
 const VERSION: u8 = 1;
@@ -18,8 +21,11 @@ impl Discovery {
         provider_id: Option<&str>,
         executable: &Path,
     ) -> Result<Option<Self>, String> {
-        let fallback = matches!(kind, Kind::Pi | Kind::Omp | Kind::OpenCode)
-            || (provider_id.is_some() && matches!(kind, Kind::Grok | Kind::Fx));
+        let fallback = match kind.facts().visual_tools {
+            VisualTools::Native => false,
+            VisualTools::NewContextOnly => provider_id.is_some(),
+            VisualTools::Missing => true,
+        };
         if !fallback {
             return Ok(None);
         }
@@ -111,6 +117,25 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
+        }
+    }
+
+    #[test]
+    fn the_provider_table_decides_who_needs_the_cli_hint() {
+        let (_fixture, store) = fixture();
+        let executable = Path::new("/Applications/Mono Code.app/Contents/MacOS/monocode-gpui");
+        for kind in Kind::ALL {
+            let wants = |provider_id| {
+                Discovery::prepare(&store, 9, kind, "default", provider_id, executable)
+                    .unwrap()
+                    .is_some()
+            };
+            let (fresh, resumed) = match kind.facts().visual_tools {
+                VisualTools::Native => (false, false),
+                VisualTools::NewContextOnly => (false, true),
+                VisualTools::Missing => (true, true),
+            };
+            assert_eq!((wants(None), wants(Some("held"))), (fresh, resumed));
         }
     }
 

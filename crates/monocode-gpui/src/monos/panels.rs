@@ -276,9 +276,7 @@ fn sub_agent_card(agent: SubAgent) -> Stateful<Div> {
         .model
         .unwrap_or_else(|| crate::pickers::cached_model_name(kind, agent.model_id));
     // Claude models already say who made them.
-    let model: SharedString = model
-        .strip_prefix("Claude ")
-        .map_or(model.clone(), |short| short.to_owned().into());
+    let model: SharedString = crate::pickers::without_claude(&model).to_owned().into();
     let amber: gpui::Hsla = rgb(crate::ui::WARNING).into();
     let (label, color, live): (String, gpui::Hsla, bool) = match agent.state {
         AgentState::Working => ("Working".into(), accent_color(), true),
@@ -1983,12 +1981,7 @@ impl Monos {
             .map(|v| v.read(cx).mono_model_options())
             .unwrap_or_default();
         let sub = self.subsession_choice(mono, cx);
-        let access_icon = match mode {
-            AccessMode::FullAccess => "shield-alert",
-            AccessMode::Auto => "sparkles",
-            AccessMode::AutoAcceptEdits => "pencil-edit",
-            _ => "square-lock",
-        };
+        let access_icon = mode.icon();
         let plain = |id, label: SharedString| {
             div()
                 .id(id)

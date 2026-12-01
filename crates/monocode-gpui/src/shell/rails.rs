@@ -365,10 +365,7 @@ impl Shell {
             }
         };
         let model = if session.summary.provider == "claude" {
-            model
-                .strip_prefix("Claude ")
-                .map(|name| SharedString::from(name.to_owned()))
-                .unwrap_or(model)
+            SharedString::from(crate::pickers::without_claude(&model).to_owned())
         } else {
             model
         };

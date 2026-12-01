@@ -67,6 +67,7 @@ mod project_search;
 mod project_settings;
 mod project_tabs;
 mod project_theme;
+mod provider_art;
 mod pulse;
 mod questions;
 mod quick_composer;

@@ -41,8 +41,13 @@ pub fn native_prompt(kind: Kind, text: &str) -> String {
     text.into()
 }
 
-/// OMP and Devin own slash arguments, including @file-like text. Expanding a
-/// local skill or mention ahead of them would turn a command into normal text.
+/// Whether the provider takes this prompt as its own slash command. OMP and
+/// Devin own slash arguments, including @file-like text: expanding a local
+/// skill or mention ahead of them would turn a command into normal text.
+pub fn is_raw_command(kind: Kind, text: &str) -> bool {
+    kind.facts().own_slash_commands && native_prompt(kind, text).trim_start().starts_with('/')
+}
+
 pub fn prepare_prompt(
     kind: Kind,
     text: &str,
@@ -50,11 +55,11 @@ pub fn prepare_prompt(
     attachments: &[PathBuf],
     disabled_skills: &[String],
 ) -> Result<String, String> {
-    let text = native_prompt(kind, text);
-    if matches!(kind, Kind::Omp | Kind::Devin) && text.trim_start().starts_with('/') {
+    if is_raw_command(kind, text) {
         crate::composer::validate_attachments(attachments)?;
-        return Ok(text);
+        return Ok(native_prompt(kind, text));
     }
+    let text = native_prompt(kind, text);
     crate::composer::prepare_prompt(&text, cwd, attachments, disabled_skills)
 }
 
@@ -206,6 +211,20 @@ impl Protocol {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_providers_that_own_slash_commands_take_a_prompt_raw() {
+        for kind in Kind::ALL {
+            let raw = matches!(kind, Kind::Omp | Kind::Devin);
+            assert_eq!(is_raw_command(kind, "  /model gpt"), raw, "{}", kind.id());
+            assert!(!is_raw_command(kind, "fix /model"));
+        }
+        assert!(!is_raw_command(Kind::Unknown, "/model"));
+        assert!(is_raw_command(
+            Kind::Omp,
+            &format!("/{}:plan", Kind::Omp.id())
+        ));
+    }
     #[test]
     fn native_escape_only_rewrites_reserved_leading_commands() {
         assert_eq!(

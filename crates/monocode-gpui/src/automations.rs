@@ -14,6 +14,7 @@ use gpui::{
     Subscription, Window, div, prelude::*, px, rgb,
 };
 use monocode_core::{
+    agent::control,
     automations::{
         self, Automation, AutomationRun, AutomationTrigger, AutomationUpsert, DueAutomationRun,
         Service,
@@ -791,17 +792,15 @@ impl Automations {
                 {
                     this.model_controls = model.controls.clone();
                     if !model.efforts.is_empty()
-                        && !this.model_controls.iter().any(|c| {
-                            matches!(
-                                c.id.as_str(),
-                                "reasoningEffort" | "reasoning_effort" | "effort" | "reasoning"
-                            )
-                        })
+                        && !this
+                            .model_controls
+                            .iter()
+                            .any(|c| control::is_effort(&c.id))
                     {
                         this.model_controls
                             .push(monocode_core::catalog::ModelControl {
                                 id: "reasoningEffort".into(),
-                                name: "Reasoning".into(),
+                                name: kind.facts().effort_noun.into(),
                                 current: model
                                     .default_effort
                                     .clone()
@@ -817,13 +816,13 @@ impl Automations {
                         && !this
                             .model_controls
                             .iter()
-                            .any(|c| c.id == "serviceTier" || c.id == "service_tier")
+                            .any(|c| control::is_service_tier(&c.id))
                     {
                         let mut choices = vec![("default".into(), "Standard".into())];
                         choices.extend(model.tiers.clone());
                         this.model_controls
                             .push(monocode_core::catalog::ModelControl {
-                                id: "serviceTier".into(),
+                                id: control::SERVICE_TIER.into(),
                                 name: "Speed".into(),
                                 current: "default".into(),
                                 choices,

@@ -13,54 +13,20 @@ use monocode_core::provider::{self, Kind};
 use monocode_core::util::paths::basename;
 use monocode_core::util::paths::is_remote_path;
 
-/// Friendly names used before a provider's live catalog arrives.
-pub(crate) const CLAUDE_MODELS: &[(&str, &str)] = &[
-    ("claude-sonnet-5", "Claude Sonnet 5"),
-    ("claude-opus-5", "Claude Opus 5"),
-    ("claude-opus-5-5", "Claude Opus 5.5"),
-    ("claude-fable-5", "Claude Fable 5"),
-    ("claude-opus-4-6", "Opus 4.6"),
-    ("claude-sonnet-4-6", "Sonnet 4.6"),
-    ("claude-haiku-4-5", "Haiku 4.5"),
-    ("claude-opus-4-5", "Opus 4.5"),
-];
-
 /// The display name for a model id; `None` is the provider's default.
 pub(crate) fn model_name(kind: Kind, model: Option<&str>) -> SharedString {
-    if model.is_some_and(contains_account_id) {
-        return kind.label().into();
-    }
     match model {
-        None => kind.label().into(),
-        Some("sonnet") => "Sonnet".into(),
-        Some("opus") => "Opus".into(),
-        Some("haiku") => "Haiku".into(),
-        Some(id) => CLAUDE_MODELS
-            .iter()
-            .find(|(model, _)| *model == id)
-            .map_or_else(
-                || {
-                    if let Some(name) = id.strip_prefix("gpt-") {
-                        let parts = name
-                            .split('-')
-                            .map(|part| match part {
-                                "codex" => "Codex".into(),
-                                "sol" => "Sol".into(),
-                                "astra" => "Astra".into(),
-                                "mini" => "Mini".into(),
-                                "max" => "Max".into(),
-                                other => other.to_owned(),
-                            })
-                            .collect::<Vec<String>>()
-                            .join("-");
-                        format!("GPT-{parts}").into()
-                    } else {
-                        id.to_owned().into()
-                    }
-                },
-                |(_, name)| (*name).into(),
-            ),
+        Some(id) if !contains_account_id(id) => catalog::builtin_name(id)
+            .unwrap_or_else(|| id.to_owned())
+            .into(),
+        _ => kind.label().into(),
     }
+}
+
+/// A Claude model's name without the "Claude " its catalog names start with:
+/// the provider is already shown next to it.
+pub(crate) fn without_claude(name: &str) -> &str {
+    name.strip_prefix("Claude ").unwrap_or(name)
 }
 
 /// Account metadata is never a model label, including stale fixture responses.
@@ -109,21 +75,7 @@ pub(crate) fn preferred_effort(provider: &str, cx: &gpui::App) -> Option<String>
         .and_then(|prefs| prefs.provider_efforts.get(provider).cloned())
 }
 pub(crate) fn effort_name(value: &str) -> String {
-    match value {
-        "default" => "Default",
-        "none" => "None",
-        "minimal" => "Minimal",
-        "low" => "Low",
-        "medium" => "Medium",
-        "high" => "High",
-        "xhigh" => "Extra High",
-        "max" => "Max",
-        "ultra" => "Ultra",
-        "ultracode" => "Ultracode",
-        "ultrathink" => "Ultrathink",
-        other => other,
-    }
-    .into()
+    monocode_core::agent::control::effort_label(value)
 }
 /// The accessible name of a row's favorite star.
 fn favorite_label(starred: bool, name: &str) -> String {
@@ -155,6 +107,36 @@ fn contains_account_id(value: &str) -> bool {
 #[cfg(test)]
 mod model_label_tests {
     use super::*;
+
+    #[test]
+    fn every_provider_reads_from_its_table_row_and_an_unknown_one_says_so() {
+        for kind in Kind::ALL {
+            assert_eq!(model_name(kind, None), kind.label());
+            assert_eq!(ModelTab::Harness(kind).label(), kind.label());
+        }
+        assert_eq!(
+            model_name(Kind::from_id("from-a-newer-build"), None),
+            "Unknown provider"
+        );
+        for effort in monocode_core::agent::Effort::ALL {
+            assert_eq!(effort_name(effort.id()), effort.label());
+        }
+        assert_eq!(effort_name("xhigh"), "Extra High");
+    }
+
+    #[test]
+    fn built_in_names_come_from_the_core_table_for_every_provider() {
+        assert_eq!(
+            model_name(Kind::Claude, Some("claude-opus-5-5")),
+            "Claude Opus 5.5"
+        );
+        assert_eq!(model_name(Kind::Claude, Some("sonnet")), "Sonnet");
+        assert_eq!(model_name(Kind::Grok, Some("grok-4.6")), "Grok 4.6");
+        assert_eq!(model_name(Kind::Codex, Some("gpt-6.1-sol")), "GPT-6.1-Sol");
+        assert_eq!(model_name(Kind::Codex, Some("unlisted")), "unlisted");
+        assert_eq!(without_claude("Claude Sonnet 5"), "Sonnet 5");
+        assert_eq!(without_claude("Opus 4.6"), "Opus 4.6");
+    }
 
     #[gpui::test]
     fn remote_model_availability_comes_from_the_host(cx: &mut gpui::TestAppContext) {
@@ -893,13 +875,13 @@ impl ModelList {
             entries.extend(additional);
         } else if kind == Kind::Claude && self.remote_project.is_none() {
             // Stable CLI aliases remain usable while discovery is loading.
-            let additional: Vec<_> = [("sonnet", "Sonnet"), ("opus", "Opus"), ("haiku", "Haiku")]
+            let additional: Vec<_> = ["sonnet", "opus", "haiku"]
                 .into_iter()
-                .filter(|(id, _)| !entries.iter().any(|entry| entry.id.as_deref() == Some(*id)))
-                .map(|(id, name)| ModelEntry {
+                .filter(|id| !entries.iter().any(|entry| entry.id.as_deref() == Some(*id)))
+                .map(|id| ModelEntry {
                     kind,
                     id: Some(id.into()),
-                    name: name.into(),
+                    name: model_name(kind, Some(id)),
                     enabled,
                 })
                 .collect();
@@ -1031,18 +1013,16 @@ impl ModelList {
     }
     fn tab(&self, tab: ModelTab, cx: &mut Context<Self>) -> AnyElement {
         let selected = self.tab == tab;
-        let id: &'static str = match tab {
-            ModelTab::Favorites => "model-tab-favorites",
-            ModelTab::Harness(Kind::Claude) => "model-tab-claude",
-            ModelTab::Harness(Kind::Codex) => "model-tab-codex",
-            ModelTab::Harness(kind) => kind.id(),
+        let id: SharedString = match tab {
+            ModelTab::Favorites => "model-tab-favorites".into(),
+            ModelTab::Harness(kind) => format!("model-tab-{}", kind.id()).into(),
         };
         div()
-            .id(id)
+            .id(id.clone())
             .role(Role::Tab)
             .aria_label(tab.label())
             .aria_selected(selected)
-            .group(id)
+            .group(id.clone())
             .cursor_pointer()
             .flex_shrink_0()
             .size(px(32.))
@@ -1056,7 +1036,7 @@ impl ModelList {
                 selected,
                 16.,
                 content(if selected { 1. } else { 0.45 }),
-                Some(id.into()),
+                Some(id),
             ))
             // Hovering an unselected provider selects it, as in the rail; the
             // pointer crossing the rail must not erase what was typed.

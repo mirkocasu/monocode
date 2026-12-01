@@ -19,6 +19,14 @@ impl AccessMode {
         Self::Auto,
         Self::FullAccess,
     ];
+    /// The modes a quick launch, an automation or the phone can pick; only
+    /// the conversation's own access menu also offers Read-only.
+    pub const CHOOSABLE: [Self; 4] = [
+        Self::Supervised,
+        Self::AutoAcceptEdits,
+        Self::Auto,
+        Self::FullAccess,
+    ];
     pub fn id(self) -> &'static str {
         match self {
             Self::ReadOnly => "read-only",
@@ -45,6 +53,27 @@ impl AccessMode {
             Self::AutoAcceptEdits => "Allow file edits with approval for other actions",
             Self::Auto => "Review approvals automatically",
             Self::FullAccess => "Allow actions with full access",
+        }
+    }
+    /// The copy the composer's access menus show under the label.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "Inspect without changing files.",
+            Self::Supervised => "Ask before commands and file changes.",
+            Self::AutoAcceptEdits => "Auto-approve edits, ask before other actions.",
+            Self::Auto => "An AI reviewer can approve or deny actions.",
+            Self::FullAccess => {
+                "Allow commands, edits, and supported MCP confirmations in non-plan turns without prompts."
+            }
+        }
+    }
+    /// The asset name of the mode's icon.
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::ReadOnly | Self::Supervised => "square-lock",
+            Self::AutoAcceptEdits => "pencil-edit",
+            Self::Auto => "sparkles",
+            Self::FullAccess => "shield-alert",
         }
     }
     pub fn parse(id: &str) -> Option<Self> {
@@ -89,6 +118,17 @@ impl Effort {
             Self::Max => "max",
         }
     }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Minimal => "Minimal",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::XHigh => "Extra High",
+            Self::Max => "Max",
+        }
+    }
     pub fn parse(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|effort| effort.id() == id)
     }
@@ -123,6 +163,48 @@ pub mod control {
     ];
     pub fn is_effort(key: &str) -> bool {
         EFFORT_KEYS.contains(&key)
+    }
+    /// A control that sets how hard the model thinks, whatever its shape:
+    /// an effort level or Pi's thinking level.
+    pub fn is_effort_control(key: &str) -> bool {
+        is_effort(key) || key == THINKING
+    }
+    /// Every key a service tier is kept under.
+    pub const SERVICE_TIER_KEYS: [&str; 2] = [SERVICE_TIER, "service_tier"];
+    pub fn is_service_tier(key: &str) -> bool {
+        SERVICE_TIER_KEYS.contains(&key)
+    }
+    /// The effort kept under any of the effort keys, the first of
+    /// [`EFFORT_KEYS`] that is present.
+    pub fn stored_effort(controls: &HashMap<String, String>) -> Option<&str> {
+        EFFORT_KEYS
+            .iter()
+            .find_map(|key| controls.get(*key).map(String::as_str))
+    }
+    /// Moves `controls` to `effort`. A control the provider's catalog keeps
+    /// its effort under takes the new level, since some providers read it only
+    /// there (OpenCode's variant); every other spelling is dropped so no stale
+    /// level survives under another name.
+    pub fn replace_effort(kind: Kind, controls: &mut HashMap<String, String>, effort: &str) {
+        let own = kind.facts().catalog_effort_keys;
+        controls.retain(|key, _| !is_effort(key) || own.contains(&key.as_str()));
+        for (key, value) in controls.iter_mut() {
+            if is_effort(key) {
+                effort.clone_into(value);
+            }
+        }
+    }
+    /// How an effort level reads in menus. A level the app has no name for
+    /// shows as the provider spelled it.
+    pub fn effort_label(value: &str) -> String {
+        match value {
+            "default" => "Default".into(),
+            "ultra" => "Ultra".into(),
+            "ultracode" => "Ultracode".into(),
+            "ultrathink" => "Ultrathink".into(),
+            other => super::Effort::parse(other)
+                .map_or_else(|| other.to_owned(), |effort| effort.label().to_owned()),
+        }
     }
     /// Whether `key` is the effort control of some provider's host adapter.
     pub fn is_host_effort(key: &str) -> bool {
@@ -562,5 +644,51 @@ mod tests {
         assert_eq!(control::effort_key(Kind::Claude, &controls), "effort");
         let variant: HashMap<String, String> = [("variant".to_owned(), "max".to_owned())].into();
         assert_eq!(control::effort_key(Kind::OpenCode, &variant), "variant");
+    }
+
+    #[test]
+    fn every_access_mode_and_effort_reads_the_same_everywhere() {
+        for mode in AccessMode::ALL {
+            assert!(!mode.hint().is_empty() && !mode.icon().is_empty());
+            assert_eq!(AccessMode::parse(mode.id()), Some(mode));
+        }
+        assert_eq!(AccessMode::FullAccess.icon(), "shield-alert");
+        for effort in Effort::ALL {
+            assert_eq!(control::effort_label(effort.id()), effort.label());
+        }
+        assert_eq!(control::effort_label("xhigh"), "Extra High");
+        assert_eq!(control::effort_label("default"), "Default");
+        assert_eq!(control::effort_label("ultrathink"), "Ultrathink");
+        assert_eq!(control::effort_label("custom-tier"), "custom-tier");
+    }
+
+    #[test]
+    fn a_replaced_effort_stays_where_the_provider_reads_it_and_nowhere_stale() {
+        let stored = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect()
+        };
+        let mut opencode = stored(&[("variant", "low"), ("reasoning", "low"), ("agent", "build")]);
+        assert_eq!(control::stored_effort(&opencode), Some("low"));
+        control::replace_effort(Kind::OpenCode, &mut opencode, "max");
+        assert_eq!(opencode, stored(&[("variant", "max"), ("agent", "build")]));
+
+        let mut claude = stored(&[
+            ("variant", "low"),
+            ("reasoning_effort", "low"),
+            ("fast", "true"),
+        ]);
+        control::replace_effort(Kind::Claude, &mut claude, "high");
+        assert_eq!(claude, stored(&[("fast", "true")]));
+        assert_eq!(control::stored_effort(&claude), None);
+
+        let mut pi = stored(&[("thinking", "low")]);
+        control::replace_effort(Kind::Pi, &mut pi, "high");
+        assert_eq!(pi, stored(&[("thinking", "low")]));
+
+        assert!(control::is_effort_control("thinking") && !control::is_effort("thinking"));
+        assert!(control::is_service_tier("service_tier"));
     }
 }

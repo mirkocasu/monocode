@@ -35,6 +35,41 @@ pub fn desktop_model(model: Option<&str>, provider: &str) -> String {
     format!("{provider}:{model}")
 }
 
+/// Whether two spellings name the same model of a provider, across the
+/// provider-qualified, `claude-` prefixed, dotted and `[1m]` forms.
+pub fn same_model(provider: &str, left: &str, right: &str) -> bool {
+    let normalize = |id: &str| {
+        let id = id.strip_prefix(&format!("{provider}:")).unwrap_or(id);
+        let id = id.strip_suffix("[1m]").unwrap_or(id);
+        if provider == "claude" {
+            id.strip_prefix("claude-")
+                .unwrap_or(id)
+                .replace('.', "-")
+                .to_lowercase()
+        } else {
+            id.to_lowercase()
+        }
+    };
+    normalize(left) == normalize(right)
+}
+
+/// The id the phone and the Tauri app use, which keeps the dotted spelling
+/// their saved choices have for the four Claude models that predate the
+/// dashed ids.
+pub fn phone_model(model: Option<&str>, provider: &str) -> String {
+    let legacy = match (provider, model) {
+        ("claude", Some("claude-opus-4-6")) => Some("opus-4.6"),
+        ("claude", Some("claude-sonnet-4-6")) => Some("sonnet-4.6"),
+        ("claude", Some("claude-opus-4-5")) => Some("opus-4.5"),
+        ("claude", Some("claude-haiku-4-5")) => Some("haiku-4.5"),
+        _ => None,
+    };
+    legacy.map_or_else(
+        || desktop_model(model, provider),
+        |id| format!("{provider}:{id}"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -59,6 +94,32 @@ mod tests {
             Some("provider/model")
         );
         assert_eq!(native_model("codex:default", "codex"), None);
+    }
+
+    #[test]
+    fn saved_model_ids_compare_across_claude_context_and_catalog_formats() {
+        assert!(same_model("claude", "claude:opus-5.5", "claude-opus-5-5"));
+        assert!(same_model("claude", "claude-fable-5[1m]", "claude-fable-5"));
+        assert!(!same_model("claude", "opus", "claude-opus-5-5"));
+        assert!(!same_model("codex", "same-5.5", "same-5-5"));
+    }
+
+    #[test]
+    fn the_phone_keeps_dotted_ids_for_the_older_claude_models_only() {
+        for (native, wire) in [
+            ("claude-opus-4-6", "claude:opus-4.6"),
+            ("claude-haiku-4-5", "claude:haiku-4.5"),
+            ("claude-opus-5-5", "claude:opus-5-5"),
+            ("sonnet", "claude:sonnet"),
+        ] {
+            assert_eq!(phone_model(Some(native), "claude"), wire);
+            assert_eq!(native_model(wire, "claude").as_deref(), Some(native));
+        }
+        assert_eq!(phone_model(None, "codex"), "codex:default");
+        assert_eq!(
+            phone_model(Some("claude-opus-4-6"), "opencode"),
+            "opencode:claude-opus-4-6"
+        );
     }
 
     #[test]

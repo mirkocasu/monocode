@@ -8,7 +8,7 @@ use crate::{
     provider::{self, Kind, Wire},
     util::run::{Failure, Keep, Run},
 };
-pub use model_id::{desktop_model, native_model};
+pub use model_id::{desktop_model, native_model, phone_model, same_model};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -291,15 +291,36 @@ pub fn cached_name(kind: Kind, id: &str) -> Option<String> {
     lock().names.get(&(kind, id.to_owned())).cloned()
 }
 /// A model's name for display, without querying: a cached catalog's name,
-/// then the desktop's built-in label, then the id itself.
+/// then the app's built-in label, then the id itself.
 pub fn display_name(kind: Kind, id: &str) -> String {
     cached_name(kind, id)
-        .or_else(|| desktop_model_name(id).map(str::to_owned))
+        .or_else(|| builtin_name(id))
         .unwrap_or_else(|| id.into())
 }
 /// The React model picker's built-in labels, for ids no cached catalog lists.
+pub fn builtin_name(id: &str) -> Option<String> {
+    if let Some(name) = desktop_model_name(id) {
+        return Some(name.into());
+    }
+    let parts = id.strip_prefix("gpt-")?;
+    let parts: Vec<String> = parts
+        .split('-')
+        .map(|part| match part {
+            "codex" => "Codex".into(),
+            "sol" => "Sol".into(),
+            "astra" => "Astra".into(),
+            "mini" => "Mini".into(),
+            "max" => "Max".into(),
+            other => other.to_owned(),
+        })
+        .collect();
+    Some(format!("GPT-{}", parts.join("-")))
+}
 fn desktop_model_name(id: &str) -> Option<&'static str> {
     Some(match id {
+        "sonnet" => "Sonnet",
+        "opus" => "Opus",
+        "haiku" => "Haiku",
         "claude:sonnet-5" | "claude-sonnet-5" => "Claude Sonnet 5",
         "claude:opus-5" | "claude-opus-5" => "Claude Opus 5",
         "claude:opus-5-5" | "claude-opus-5-5" => "Claude Opus 5.5",
@@ -961,6 +982,26 @@ mod tests {
         assert!(cached_models_for(Kind::Codex, &account).is_none());
         invalidate(Kind::Claude, &account);
         assert!(cached_models_for(Kind::Claude, &account).is_none());
+    }
+
+    #[test]
+    fn built_in_names_cover_both_id_forms_and_capitalise_gpt_parts() {
+        assert_eq!(
+            builtin_name("claude-opus-5-5").as_deref(),
+            Some("Claude Opus 5.5")
+        );
+        assert_eq!(builtin_name("claude:opus-4.6").as_deref(), Some("Opus 4.6"));
+        assert_eq!(builtin_name("opus").as_deref(), Some("Opus"));
+        assert_eq!(builtin_name("gpt-6.1-sol").as_deref(), Some("GPT-6.1-Sol"));
+        assert_eq!(
+            builtin_name("gpt-6-codex-max").as_deref(),
+            Some("GPT-6-Codex-Max")
+        );
+        assert_eq!(builtin_name("a-model-nobody-listed"), None);
+        assert_eq!(
+            display_name(Kind::Codex, "a-model-nobody-listed"),
+            "a-model-nobody-listed"
+        );
     }
 
     fn test_account(id: &str) -> crate::accounts::Profile {

@@ -117,10 +117,7 @@ impl Conversation {
                         &entry.id,
                         &entry.name,
                     );
-                    name.strip_prefix("Claude ")
-                        .unwrap_or(&name)
-                        .to_owned()
-                        .into()
+                    crate::pickers::without_claude(&name).to_owned().into()
                 })
                 .unwrap_or_else(|| model_name(Kind::from_id(&run.source_provider), Some(&model)));
             if source_selected {

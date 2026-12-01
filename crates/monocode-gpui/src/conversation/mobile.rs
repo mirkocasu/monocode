@@ -176,7 +176,7 @@ impl Conversation {
                     self.settings.thinking = Some(value == "true");
                     self.save_settings(cx);
                 }
-                key if is_effort_key(key) => self.menu_choice(&format!("effort:{value}"), cx),
+                key if control::is_effort(key) => self.menu_choice(&format!("effort:{value}"), cx),
                 _ => {
                     if let Ok(choice) = serde_json::to_string(&(key, value)) {
                         self.menu_choice(&format!("model-setting:{choice}"), cx);
@@ -408,9 +408,9 @@ fn question_answers(request: &Question, reply: &Value) -> Result<Option<Vec<Vec<
 /// The permission modes a phone offers, with the desktop picker's hints.
 pub(crate) fn mobile_access_modes()
 -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
-    ACCESS_MODES
-        .iter()
-        .map(|(id, label, hint, _)| (*id, *label, *hint))
+    AccessMode::CHOOSABLE
+        .into_iter()
+        .map(|mode| (mode.id(), mode.label(), mode.hint()))
 }
 
 /// What a usage state is read from, whether the conversation is saved or live.

@@ -105,7 +105,7 @@ impl SettingsView {
             window.focus(&name.read(cx).focus_handle(cx), cx);
         }
         let provider = if self.mcp_filter == "all" {
-            "claude".into()
+            mcp::Provider::Claude.id().into()
         } else {
             self.mcp_filter.clone()
         };
