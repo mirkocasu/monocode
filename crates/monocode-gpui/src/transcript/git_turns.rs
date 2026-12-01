@@ -3,6 +3,7 @@
 //! it ran leads its Markdown reply.
 use super::*;
 use crate::conversation::git_actions::GitAction;
+use crate::ui::icon;
 use crate::ui::{format_integer, tabular};
 use gpui::{AnyElement, Div};
 use monocode_core::git::{

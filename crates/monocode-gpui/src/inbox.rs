@@ -7,10 +7,10 @@ mod ui;
 pub(crate) use avatar::image as avatar_image;
 pub(crate) use ui::relative_time;
 
+use crate::ui::AnchorSlot;
 use crate::{
     diff_view::{DiffEvent, DiffView},
     input::{self, Input},
-    popover::AnchorSlot,
     runtime::{Database, locked},
     theme::*,
 };

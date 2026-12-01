@@ -1,5 +1,6 @@
 //! Host-owned plan previews and their read-only Markdown reader.
 use super::*;
+use crate::ui::{icon, icon_button};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;

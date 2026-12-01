@@ -2,6 +2,7 @@
 //! appears once `gh` confirms the active account hasn't starred it yet, and
 //! goes away for good when they star it or dismiss it.
 use super::*;
+use crate::ui::icon;
 use monocode_core::github_star::{self, StarStatus};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

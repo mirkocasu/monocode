@@ -1,8 +1,10 @@
 //! EditorSelectionMenu + editorSelection.ts: share a compact file/line reference.
 use super::{FileEditor, FileEvent};
+use crate::ui::AnchorSlot;
+use crate::ui::icon;
 use crate::{
     input::Input,
-    popover::{Align, Anchor, AnchorSlot, Side, popover},
+    popover::{Align, Anchor, Side, popover},
     theme::*,
 };
 use gpui::{

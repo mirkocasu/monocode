@@ -2,6 +2,7 @@
 //! share the parent provider session, turn queue, or main transcript rows.
 use super::*;
 use crate::transcript::burst::{self as fx, Bubble, Halo};
+use crate::ui::{icon, provider_icon};
 use gpui::{
     AnyElement, App, Bounds, Corners, Hsla, Pixels, Point, Render, Window, point, rgb, size,
 };
@@ -1091,8 +1092,8 @@ fn compact_question(text: Option<&str>) -> String {
 fn status_color(status: &str) -> Option<Hsla> {
     match status {
         "draft" => None,
-        "running" => Some(rgb(0xfcd34d).into()),
-        "error" => Some(rgb(0xfca5a5).into()),
+        "running" => Some(rgb(crate::ui::WARNING_TEXT).into()),
+        "error" => Some(rgb(crate::ui::DANGER_TEXT).into()),
         _ => Some(rgb(0x6ee7b7).into()),
     }
 }
@@ -1478,7 +1479,7 @@ impl Btw {
                         )
                         .child(div().flex_1())
                         .child(
-                            send_button(
+                            crate::ui::send_button(
                                 "btw-send",
                                 if running { "Stop" } else { "Send" },
                                 running,
@@ -1589,12 +1590,12 @@ impl Render for Btw {
                                     window.paint_drop_shadows(
                                         clip,
                                         corners,
-                                        &crate::popover::shadow(),
+                                        &crate::ui::card_shadow(),
                                     );
-                                    crate::popover::paint_glass(
+                                    crate::ui::paint_glass(
                                         clip,
                                         corners,
-                                        crate::popover::glass_tint(),
+                                        crate::ui::glass_tint(),
                                         window,
                                     );
                                     // `.btw-sheet-glass`: no bottom border.

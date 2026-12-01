@@ -3,11 +3,13 @@
 //! keeps its draft across a dismiss, and opens its pickers below the toolbar
 //! so the prompt never moves.
 use crate::composer_attachments::Attachments;
+use crate::ui::AnchorSlot;
+use crate::ui::{icon, provider_icon};
 use crate::{
     git_picker::{GitPicker, Mode as GitMode, Picked as GitPicked},
     input::{self, Command, Input},
     pickers::{ModelList, ModelPicked, model_name},
-    popover::{Anchor, AnchorSlot, Side, popover},
+    popover::{Anchor, Side, popover},
     theme::*,
 };
 use gpui::{
@@ -548,7 +550,7 @@ impl QuickComposer {
         self.close_picker_state(cx);
         self.shown = false;
         #[cfg(all(target_os = "macos", not(test)))]
-        crate::traffic_lights::hide(window);
+        crate::appkit::hide(window);
         #[cfg(any(not(target_os = "macos"), test))]
         window.remove_window();
         cx.notify();
@@ -816,7 +818,7 @@ impl QuickComposer {
         self.close_picker_state(cx);
         self.capturing = true;
         #[cfg(all(target_os = "macos", not(test)))]
-        crate::traffic_lights::hide(window);
+        crate::appkit::hide(window);
         let path = paste_staging_dir().join(format!(
             "screenshot-{}.png",
             monocode_core::util::ids::new_id()
@@ -883,7 +885,7 @@ impl QuickComposer {
         }
         let height = height.clamp(1., MAX_HEIGHT);
         #[cfg(all(target_os = "macos", not(test)))]
-        crate::traffic_lights::fit_height(window, cx, height as f64);
+        crate::appkit::fit_height(window, cx, height as f64);
         #[cfg(any(not(target_os = "macos"), test))]
         let _ = cx;
         #[cfg(any(not(target_os = "macos"), test))]
@@ -1226,7 +1228,7 @@ impl QuickComposer {
                 .py_1()
                 .child(provider_icon(self.kind.id(), 14.))
                 .child(div().truncate().child(name))
-                .when(fast, |d| d.child(crate::conversation::fast_bolt()))
+                .when(fast, |d| d.child(crate::ui::fast_bolt()))
                 .child(icon("chevron-down", 12.).text_color(content(0.4)))
                 .on_click(cx.listener(|this, _, window, cx| this.open(Picker::Model, window, cx))),
             )
@@ -1879,7 +1881,7 @@ impl Render for QuickComposer {
         let fill = if is_light() {
             floating_fill().opacity(0.8)
         } else {
-            gpui::rgba(0x1717178c).into()
+            background_base().opacity(0.55)
         };
         let mut root = div()
             .id("quick-composer")

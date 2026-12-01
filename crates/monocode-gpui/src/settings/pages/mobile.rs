@@ -1,5 +1,6 @@
 //! Port of src/features/mobile/ui/MobileSettings.tsx and PairPhoneDialog.tsx:
 //! the phones paired with this desktop, and the one-use code a new one scans.
+use crate::ui::icon;
 use crate::ui::{icon_action_sized as icon_action, secondary_button};
 use crate::{
     input::{self, Input},
@@ -1087,17 +1088,9 @@ fn pairing_backdrop(classic: bool) -> impl IntoElement {
             } else {
                 content(0.02)
             };
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            let fill = {
-                let mut fill = shell_fill();
-                fill.a = 1.;
-                fill
-            };
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            let quad = gpui::fill(bounds, fill)
-                .border_color(gpui::backdrop_blur_marker(24. * window.scale_factor()));
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            let quad = gpui::fill(bounds, fill);
+            let mut opaque = shell_fill();
+            opaque.a = 1.;
+            let quad = crate::ui::blurred(bounds, fill, crate::ui::BLUR, opaque, window);
             window.paint_quad(quad.corner_radii(px(DIALOG_RADIUS)));
         },
     )

@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::{icon, provider_icon};
 use gpui::App;
 use monocode_core::transcript::Role as RowRole;
 use monocode_core::{

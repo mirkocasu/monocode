@@ -1,6 +1,7 @@
 //! AgentTranscript's HandoffDivider: a rule with the new provider's mark above
 //! the first prompt another provider answers.
 use super::*;
+use crate::ui::provider_icon;
 use monocode_core::transcript::Role as RowRole;
 
 impl TranscriptView {

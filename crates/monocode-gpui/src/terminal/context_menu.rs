@@ -15,7 +15,7 @@ impl Terminal {
         cx: &mut Context<Self>,
     ) {
         #[cfg(target_os = "macos")]
-        crate::traffic_lights::focus_content(window);
+        crate::appkit::focus_content(window);
         self.stop_selection();
         self.pressed_link = None;
         window.focus(&self.focus, cx);

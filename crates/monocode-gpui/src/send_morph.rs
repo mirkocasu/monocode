@@ -7,6 +7,7 @@
 //! The surface is the tab tiles' language: a gradient that is lighter at
 //! the top, a bright rim, a hairline edge and a lift beneath it.
 use crate::theme::*;
+use crate::ui::icon;
 use gpui::{
     AnyElement, Corners, Hsla, MouseButton, Role, SharedString, Window, canvas, div, prelude::*, px,
 };

@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::{attachment_thumbnail, icon};
 use gpui::{AnyElement, ImageSource};
 use monocode_core::transcript::Role as RowRole;
 use std::path::PathBuf;

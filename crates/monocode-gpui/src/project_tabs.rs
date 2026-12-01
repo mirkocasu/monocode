@@ -1,4 +1,5 @@
 //! Compact project tool tabs shared by the rounded and expanded layouts.
+use crate::ui::icon;
 use crate::{right_panel::RightTab, theme::*};
 use gpui::{App, MouseButton, Role, Stateful, Window, div, prelude::*, px};
 use std::time::Instant;

@@ -1,7 +1,9 @@
 //! TabGroupMenu's project appearance controls and ProjectBackgroundDialog.
+use crate::ui::AnchorSlot;
+use crate::ui::{icon, icon_button};
 use crate::{
     input::{self, Input},
-    popover::{Align, Anchor, AnchorSlot, popover},
+    popover::{Align, Anchor, popover},
     project_background::ProjectBackground,
     settings::{SliderKind, slider},
     theme::*,
@@ -181,24 +183,10 @@ pub(crate) fn button(
 ) -> gpui::Stateful<gpui::Div> {
     let label = label.into();
     let selector = label.clone();
-    div()
-        .id(id)
+    crate::ui::secondary_button(id, label.clone(), false, false)
         .debug_selector(move || format!("project-settings-{selector}"))
-        .role(Role::Button)
-        .aria_label(label.clone())
         .h(px(32.))
-        .px(px(10.))
-        .flex()
-        .items_center()
         .justify_center()
-        .gap_1p5()
-        .rounded_md()
-        .border_1()
-        .border_color(content(0.1))
-        .text_size(px(12.))
-        .line_height(px(18.))
-        .text_color(content(0.7))
-        .hover(|s| s.bg(content(0.08)).text_color(content(1.)))
         .child(label)
 }
 
@@ -240,16 +228,7 @@ impl AppearanceControls {
                 cx.emit(Event::Close)
             }),
             cx.subscribe(&custom_color, |this, _, _: &input::Changed, cx| {
-                let text = this
-                    .custom_color
-                    .read(cx)
-                    .text()
-                    .trim()
-                    .trim_start_matches('#')
-                    .to_owned();
-                if text.len() == 6
-                    && let Ok(color) = u32::from_str_radix(&text, 16)
-                {
+                if let Some(color) = crate::theme::parse_hex(this.custom_color.read(cx).text()) {
                     this.appearance.color = Some(color);
                     this.save(cx);
                 }
@@ -1075,7 +1054,7 @@ impl Render for BackgroundDialog {
                 .min_h_0().overflow_y_scroll().flex().flex_col().gap_5().p_4()
                 .child(div().flex_shrink_0().flex().flex_col()
                     .child(div().debug_selector(||"background-dialog-preview".into()).h(px(162.)).flex_shrink_0().overflow_hidden().rounded(px(12.)).border_1().border_color(content(0.1))
-                        .bg(if self.background.effect==Effect::GradientBlur {rgb(0x171717).into()} else {content(0.05)})
+                        .bg(if self.background.effect==Effect::GradientBlur {background_base()} else {content(0.05)})
                         .child(div().relative().h(px(160.)).child(self.preview.clone()).when(!has_image,|d|d.flex().items_center().justify_center().child(div().text_size(px(12.)).text_color(content(0.4)).child("No background selected")))))
                     .child(button("choose-project-background",if self.busy{"Saving image…"}else if has_image{"Change image"}else{"Choose image"})
                         .mt_2().flex_shrink_0().on_click(cx.listener(|this,_,_,cx|this.choose(cx))))

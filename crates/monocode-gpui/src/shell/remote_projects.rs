@@ -1,5 +1,6 @@
 //! AddRemoteProjectDialog.tsx: browse host directories and remember their remote identity.
 use super::*;
+use crate::ui::icon;
 use crate::ui::secondary_button;
 use gpui::EventEmitter;
 use monocode_core::remote::{Connections, Machine};

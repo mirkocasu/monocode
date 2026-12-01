@@ -2,6 +2,7 @@
 //! actions. Dialogs keep their own larger sizes in `modal`.
 use super::color::danger;
 use crate::theme::*;
+use crate::ui::icon;
 use gpui::{Div, ElementId, Role, SharedString, Stateful, div, prelude::*, px, rgb};
 
 /// SecondaryButton.tsx.

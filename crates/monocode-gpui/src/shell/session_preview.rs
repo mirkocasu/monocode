@@ -1,4 +1,5 @@
 //! Hover cards for unopened sessions do not construct conversation entities.
+use crate::ui::provider_icon;
 use crate::{pickers::cached_model_name, theme::*};
 use gpui::{AnyElement, FontWeight, div, prelude::*, px};
 use monocode_core::{

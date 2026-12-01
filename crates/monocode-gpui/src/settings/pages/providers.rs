@@ -1,4 +1,5 @@
 use crate::ui::secondary_button;
+use crate::ui::{icon, provider_icon};
 use crate::{
     settings::{
         ModelChoice, SettingsView,

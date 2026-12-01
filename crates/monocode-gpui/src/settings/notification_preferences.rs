@@ -1,5 +1,7 @@
 //! Exact project identity and timestamp semantics of notificationPreferences.ts.
 use super::{Preferences, SettingsView};
+use crate::ui::AnchorSlot;
+use crate::ui::icon;
 use crate::ui::secondary_button;
 use crate::{
     input,
@@ -7,7 +9,7 @@ use crate::{
         delivery::{Permission, ProjectRule},
         platform,
     },
-    popover::{Align, Anchor, AnchorSlot, Menu, MenuAction, MenuEvent, menu_popover, popover},
+    popover::{Align, Anchor, Menu, MenuAction, MenuEvent, menu_popover, popover},
     theme::*,
 };
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, TimeZone};

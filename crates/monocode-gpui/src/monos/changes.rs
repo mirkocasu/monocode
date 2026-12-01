@@ -2,6 +2,7 @@
 //! per checkout. Only the selected checkout owns a live Git poller.
 use super::*;
 use crate::popover::{MenuAction, MenuItem};
+use crate::ui::icon;
 use std::{path::Path, time::Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -592,7 +593,7 @@ impl Monos {
             .debug_selector(|| "mono-changes-projects".into())
             .role(Role::TabList)
             .aria_label("Projects")
-            .h(px(36.))
+            .h(px(PANE_HEADER_HEIGHT))
             .flex_shrink_0()
             .flex()
             .items_center()

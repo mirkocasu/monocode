@@ -4,6 +4,7 @@
 use super::*;
 use crate::runtime::{Database, locked};
 use crate::shell::monos::MonoSession;
+use crate::ui::icon;
 use crate::ui::{format_integer, tabular};
 use crate::visuals::{
     dither::{Align, Label, Motion, hoverable, pointer, readout},

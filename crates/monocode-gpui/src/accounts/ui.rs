@@ -1,5 +1,6 @@
 use super::masked::masked_text;
 use super::*;
+use crate::ui::{icon, icon_button, provider_icon};
 use crate::{
     theme::*,
     ui::{primary_button, secondary_button},

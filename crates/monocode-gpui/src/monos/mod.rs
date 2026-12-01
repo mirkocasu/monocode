@@ -23,10 +23,13 @@ mod status;
 #[cfg(test)]
 mod tests;
 mod work;
+use crate::tab_tile::title_tab_plate;
+use crate::ui::AnchorSlot;
+use crate::ui::{icon, icon_button, section_label};
 use crate::{
     conversation::{Conversation, MonoSubmitted, SessionChanged},
     input::{self, Input},
-    popover::{Anchor, AnchorSlot, Menu, MenuEvent, menu_popover, popover},
+    popover::{Anchor, Menu, MenuEvent, menu_popover, popover},
     runtime::{Database, locked},
     shell::Shell,
     theme::*,
@@ -1698,7 +1701,7 @@ impl gpui::Render for Monos {
             }))
             .capture_any_mouse_down(|_, window, _| {
                 #[cfg(target_os = "macos")]
-                crate::traffic_lights::focus_content(window);
+                crate::appkit::focus_content(window);
                 #[cfg(not(target_os = "macos"))]
                 let _ = window;
             })

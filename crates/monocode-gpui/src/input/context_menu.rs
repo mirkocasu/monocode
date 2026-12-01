@@ -59,7 +59,7 @@ impl Input {
         cx: &mut Context<Self>,
     ) {
         #[cfg(target_os = "macos")]
-        crate::traffic_lights::focus_content(window);
+        crate::appkit::focus_content(window);
         self.end_drag();
         window.focus(&self.focus, cx);
         let index = self.mouse_index(event.position);

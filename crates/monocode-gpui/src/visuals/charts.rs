@@ -9,7 +9,7 @@ use super::{
     halftone::{self, CELL, Grid, glow, inked},
 };
 use crate::theme::content;
-use crate::ui::compact;
+use crate::ui::{compact, format_integer};
 use gpui::{
     AnyElement, App, Bounds, FontWeight, Hsla, IntoElement, Pixels, SharedString, Window, canvas,
     div, point, prelude::*, px,
@@ -649,18 +649,9 @@ pub(super) fn donut(
     const FLOOR: f32 = 3. / 16.;
     let total: f64 = slices.iter().map(|s| s.value.max(0.)).sum();
     let total_reading = value.unwrap_or_else(|| {
-        let s = format!("{total:.0}");
         if total.abs() >= 1e4 {
             // 106000 → 106,000: the hole has room for the full figure.
-            let digits: Vec<char> = s.chars().collect();
-            let mut out = String::new();
-            for (i, c) in digits.iter().enumerate() {
-                if i > 0 && (digits.len() - i).is_multiple_of(3) && c.is_ascii_digit() {
-                    out.push(',');
-                }
-                out.push(*c);
-            }
-            out
+            format_integer(total.round() as i64)
         } else {
             compact(total, 0.1)
         }

@@ -1,5 +1,6 @@
 //! SessionReview.tsx: the latest turn's recorded workspace changes, under its
 //! reply, with Undo, Keep and Review. The checkpoint runs off the UI thread.
+use crate::ui::icon;
 use crate::{
     file_icons::file_type_icon,
     git_status::checkout,

@@ -964,7 +964,7 @@ impl Input {
             return;
         }
         #[cfg(target_os = "macos")]
-        crate::traffic_lights::focus_content(w);
+        crate::appkit::focus_content(w);
         if self.code_fold_down(e, cx) || self.code_scrollbar_down(e, w, cx) {
             return;
         }

@@ -1,5 +1,6 @@
 //! Installed-update card and bundled What's new content. The app updater itself
 //! is a separate backend concern; a successful installer records the marker.
+use crate::ui::icon;
 use crate::{
     markdown::{self, MarkdownRow, Tone},
     markdown_model,

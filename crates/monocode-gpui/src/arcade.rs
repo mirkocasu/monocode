@@ -1,5 +1,7 @@
 //! React's Pac-man and Snake engines, painted with GPUI rather than a web view.
-use crate::{popover::AnchorSlot, theme::*};
+use crate::theme::*;
+use crate::ui::AnchorSlot;
+use crate::ui::provider_icon;
 use gpui::{
     App, Context, FocusHandle, Focusable, Render, Role, Window, canvas, div, fill, point,
     prelude::*, px, size,

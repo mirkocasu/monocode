@@ -1,5 +1,6 @@
 //! Select the rendered text, retaining byte anchors instead of shaped history.
 use super::*;
+use crate::ui::icon;
 use gpui::{
     AnyElement, App, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId,
     MouseButton, Point, TextLayout, WeakEntity,

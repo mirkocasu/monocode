@@ -3,7 +3,8 @@
 //! workspace.
 use super::file_actions;
 use super::*;
-use crate::popover::{Anchor, AnchorSlot, Menu, MenuAction, MenuEvent, menu_popover};
+use crate::popover::{Anchor, Menu, MenuAction, MenuEvent, menu_popover};
+use crate::ui::AnchorSlot;
 use gpui::{
     Bounds, ClipboardEntry, ClipboardItem, ExternalPaths, ImageSource, MouseButton, Point,
     RenderImage, ScrollHandle, ScrollWheelEvent, canvas, point, size,

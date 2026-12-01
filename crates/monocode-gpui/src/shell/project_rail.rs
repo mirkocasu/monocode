@@ -1,6 +1,7 @@
 //! Original project navigation. Its list and shared image cache stay independent
 //! from streamed conversations; Git counters use one visible-project batch.
 use super::*;
+use crate::ui::{icon, icon_button};
 use crate::{
     ui::{format_integer, tabular},
     workspace,
@@ -880,7 +881,7 @@ impl Shell {
         let color = group
             .custom_color
             .as_ref()
-            .and_then(|c| u32::from_str_radix(c.trim_start_matches('#'), 16).ok())
+            .and_then(|c| crate::theme::parse_hex(c))
             .or_else(|| {
                 group
                     .color_index
@@ -1051,7 +1052,7 @@ impl Shell {
         let color = group
             .custom_color
             .as_ref()
-            .and_then(|c| u32::from_str_radix(c.trim_start_matches('#'), 16).ok())
+            .and_then(|c| crate::theme::parse_hex(c))
             .or_else(|| {
                 group
                     .color_index

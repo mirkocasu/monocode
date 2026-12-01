@@ -1,5 +1,5 @@
 //! File-action failures appear alongside the shell's other error cards.
-use crate::theme::*;
+use crate::ui::icon_button;
 use gpui::{Context, EventEmitter, Render, Window, div, prelude::*};
 
 pub(crate) enum FileErrorNoticeEvent {

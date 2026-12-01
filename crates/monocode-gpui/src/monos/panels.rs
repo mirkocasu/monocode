@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::{icon, icon_button, provider_icon};
 use crate::{
     pickers::{ModelList, ModelPicked},
     popover::{MenuAction, MenuItem, MenuStyle, Side},
@@ -377,7 +378,7 @@ fn card() -> Div {
 /// MonoOverview's search row above the Sessions, Habits and Documents lists.
 pub(super) fn search_bar(field: Entity<Input>) -> Div {
     div()
-        .h(px(36.))
+        .h(px(PANE_HEADER_HEIGHT))
         .flex_shrink_0()
         .px_2()
         .border_b_1()
@@ -982,7 +983,7 @@ impl Monos {
             .absolute()
             .top_0()
             .right(px(10.))
-            .h(px(40.))
+            .h(px(TITLE_BAR_HEIGHT))
             .flex()
             .items_center()
             .child(
@@ -1027,7 +1028,7 @@ impl Monos {
         div()
             .id("original-mono-overview-header")
             .debug_selector(|| "original-mono-overview-header".into())
-            .h(px(40.))
+            .h(px(TITLE_BAR_HEIGHT))
             .flex_shrink_0()
             // MonoSidebarHeader's pl-4 and OverviewTabs' -ml-2 combine
             // into an 8px inset, keeping the tab icons aligned with actions.
@@ -1401,7 +1402,7 @@ impl Monos {
     }
     pub(super) fn page_header(&self, title: &str, cx: &mut Context<Self>) -> Div {
         div()
-            .h(px(40.))
+            .h(px(TITLE_BAR_HEIGHT))
             .flex_shrink_0()
             .min_w_0()
             .overflow_hidden()
@@ -1992,7 +1993,7 @@ impl Monos {
                     .when(mono.heartbeat_minutes==0,|d|d.opacity(0.4)).border_t_1().border_color(content(0.04))))
             .child(heading("Conversation",None))
             .child(card().child(setting("Reset conversation",Some("Clear all messages and start fresh. Its soul, memory and habits stay."),
-                div().id("mono-reset").role(Role::Button).aria_label("Reset").flex().items_center().px_3().py_1p5().rounded_md().text_size(px(12.)).border_1().border_color(content(0.04)).text_color(rgb(crate::ui::DANGER)).hover(|s|s.bg(rgb(0xfb2c36).opacity(0.1))).child("Reset")
+                div().id("mono-reset").role(Role::Button).aria_label("Reset").flex().items_center().px_3().py_1p5().rounded_md().text_size(px(12.)).border_1().border_color(content(0.04)).text_color(rgb(crate::ui::DANGER)).hover(|s|s.bg(crate::ui::danger(0.1))).child("Reset")
                     .on_click(cx.listener(move |this,_,w,cx|this.reset_conversation(&reset,w,cx))).into_any_element())))
             .into_any_element()
     }

@@ -9,7 +9,8 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-const LIMIT: usize = 24;
+/// Recent checkouts that keep their last snapshot.
+pub(crate) const LIMIT: usize = 24;
 
 /// A detached HEAD's short name.
 pub(crate) fn short_head(head: &str) -> String {

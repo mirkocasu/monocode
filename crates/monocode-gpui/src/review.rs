@@ -2,6 +2,7 @@
 //! SurfaceTabs.tsx), holding files, Changes and commit tabs. WorkingTreeDiff.tsx and
 //! CommitDiff.tsx load their files four at a time off the UI thread and
 //! build each diff there too; the view only lays out rows.
+use crate::ui::icon;
 use crate::{
     changes::{confirm, discard_question, fail},
     diff_view::{DiffEvent, DiffFile, DiffNotice, DiffView},

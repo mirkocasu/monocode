@@ -1,5 +1,6 @@
 use super::*;
 use crate::theme::*;
+use crate::ui::{icon, provider_icon};
 use gpui::{AnyElement, FontWeight, Role, SharedString, div, px};
 
 impl Accounts {

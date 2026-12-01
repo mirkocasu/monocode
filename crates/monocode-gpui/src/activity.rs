@@ -116,7 +116,7 @@ pub(crate) fn glyph(name: &'static str, side: f32, ink: Option<gpui::Hsla>) -> g
     if name == "monocode" {
         return frame.child(gpui::img("monocode.png").size(gpui::px(side)));
     }
-    let icon = crate::theme::icon(name, side);
+    let icon = crate::ui::icon(name, side);
     frame.child(match ink {
         Some(ink) => icon.text_color(ink),
         None => icon,

@@ -1,4 +1,5 @@
 //! ProjectSearch.tsx: content search inside the Explorer, scoped to its checkout.
+use crate::ui::icon;
 use crate::{
     file_icons::file_type_icon,
     git_status::checkout,

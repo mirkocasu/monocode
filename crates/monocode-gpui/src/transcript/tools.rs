@@ -1,6 +1,7 @@
 //! Compact semantic tool captions with clickable file targets.
 use super::{TranscriptView, tasks};
 use crate::theme::*;
+use crate::ui::icon;
 use gpui::{AnyElement, Context, Div, Role, div, prelude::*, px, rgb};
 use monocode_core::tool::{CommandStep, ToolAction, ToolCall, ToolState};
 

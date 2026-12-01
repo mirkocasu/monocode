@@ -3,7 +3,8 @@
 //! stacks one tile per pane, the focused one in front and the rest tucked
 //! behind it, each peeking out a little further right.
 use crate::theme::*;
-use gpui::{AnyElement, Corners, Div, Hsla, canvas, div, prelude::*, px};
+use crate::ui::icon;
+use gpui::{AnyElement, Corners, Div, Hsla, canvas, div, prelude::*, px, rgb, svg};
 
 /// What a tile is made of.
 #[derive(Clone, Copy)]
@@ -45,6 +46,9 @@ const PEEK: f32 = 4.;
 const SHRINK: f32 = 2.;
 /// Tiles drawn for one stack; further panes fold into the count.
 const STACK_MAX: usize = 3;
+
+/// The top and bottom of the neutral tile gradient.
+const NEUTRAL: (u32, u32) = (0x3A3A3C, 0x1C1C1E);
 
 /// The left inset that matches a tile's gap above and below in a tab plate.
 pub(crate) fn tab_tile_inset() -> f32 {
@@ -426,6 +430,72 @@ pub(crate) fn tile_ink() -> Hsla {
     }
 }
 
+/// A provider's brand fill for its icon tile, top and bottom of a gentle
+/// gradient. `None` for a multicolour logo that keeps a light tile.
+pub(crate) fn provider_tile(provider: &str) -> Option<(Hsla, Hsla)> {
+    let (top, bottom) = match provider {
+        "claude" => (0xE3876A, 0xD06A49),
+        "antigravity" => return None,
+        // The violet-to-pink of its mark.
+        "omp" => (0xC45BE0, 0x8A5CF2),
+        "cursor" | "grok" | "pi" | "fx" => (0x343434, 0x161616),
+        "opencode" => (0x3B3636, 0x1F1C1C),
+        "hermes" | "devin" => (0x3A3A3E, 0x1E1E22),
+        // Codex: the blue of its mark's gradient.
+        _ => (0x7A8CFF, 0x4048FF),
+    };
+    Some((rgb(top).into(), rgb(bottom).into()))
+}
+
+/// The provider's mark in white, to sit on its [`provider_tile`] colour.
+/// A multicolour logo sits on a neutral tile in that tile's ink.
+pub(crate) fn provider_glyph(provider: &str, side: f32) -> AnyElement {
+    let (path, scale) = match provider {
+        // A multicolour logo on a neutral tile: one colour, like the rest.
+        "antigravity" => {
+            return svg()
+                .path("antigravity.svg")
+                .size(px(side))
+                .text_color(tile_ink())
+                .flex_shrink_0()
+                .into_any_element();
+        }
+        // Codex's mark without the white disc behind it, so the prompt cut
+        // out of it shows the tile's colour.
+        "codex" => ("codex-glyph.svg", 1.),
+        "claude" => ("claude.svg", 1.),
+        "cursor" => ("cursor.svg", 1.),
+        "grok" => ("grok.svg", 1.),
+        "opencode" => ("opencode.svg", 1.),
+        "pi" => ("pi.svg", 1.),
+        "omp" => ("omp.svg", 1.),
+        "fx" => ("fx.svg", 1.),
+        "hermes" => ("hermes.svg", 0.72),
+        "devin" => ("devin.svg", 0.88),
+        _ => ("codex-glyph.svg", 1.),
+    };
+    svg()
+        .path(path)
+        .size(px(side * scale))
+        .text_color(gpui::white())
+        .flex_shrink_0()
+        .into_any_element()
+}
+
+/// The plate for session tabs in the title bar.
+/// Headline ink owns inactive dimming; the plate never fades its children.
+/// Its icon tile sits as far from the left edge as from the top and bottom.
+pub(crate) fn title_tab_plate(selected: bool, hovered: bool) -> Div {
+    div()
+        .h(px(TAB_PLATE_HEIGHT))
+        .rounded_md()
+        .pl(px(tab_tile_inset()))
+        .pr_2()
+        .flex()
+        .items_center()
+        .bg(title_tab_fill(selected, hovered))
+}
+
 /// A file tab's tile: its type icon on a neutral tile, or the compare mark for a diff.
 pub(crate) fn file_tile(name: Option<&str>) -> Div {
     neutral_tile(match name {
@@ -447,7 +517,7 @@ pub(crate) fn terminal_tile(agent: Option<&str>) -> Div {
         ),
         None => mark_tile(
             &TAB_TILE,
-            Face::Fill(gpui::rgb(0x3A3A3C).into(), gpui::rgb(0x1C1C1E).into()),
+            Face::Fill(gpui::rgb(NEUTRAL.0).into(), gpui::rgb(NEUTRAL.1).into()),
             gpui::svg()
                 .path("prompt.svg")
                 .size(px(13.))
@@ -479,7 +549,7 @@ pub(crate) fn activity_face(glyph: &'static str) -> (Face, AnyElement, Hsla) {
     };
     let ink: Hsla = gpui::white();
     match glyph {
-        "terminal" => (fill(0x3A3A3C, 0x1C1C1E), white("prompt.svg", 12.), ink),
+        "terminal" => (fill(NEUTRAL.0, NEUTRAL.1), white("prompt.svg", 12.), ink),
         "pencil-line" => (fill(0xF6B44B, 0xE08A12), white("pencil-line", 12.), ink),
         "search" => (fill(0x6AAEFF, 0x2F6FE4), white("search", 12.), ink),
         "bot" => (fill(0xA98BF5, 0x7246E0), white("bot", 12.), ink),

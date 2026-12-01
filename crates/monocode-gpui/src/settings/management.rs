@@ -1,6 +1,7 @@
 //! React Settings forms and their asynchronous actions.
 use super::widgets::note;
 use super::*;
+use crate::ui::icon;
 use crate::ui::secondary_button;
 use monocode_core::{mcp, provider::Kind};
 

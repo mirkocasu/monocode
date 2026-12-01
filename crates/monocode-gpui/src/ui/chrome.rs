@@ -2,6 +2,7 @@
 //! are built from.
 use super::format::format_integer;
 use crate::theme::*;
+use crate::ui::icon;
 use gpui::{
     AnyElement, FontFeatures, FontWeight, Hsla, Role, SharedString, Stateful, div, prelude::*, px,
 };

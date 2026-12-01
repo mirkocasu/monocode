@@ -1,5 +1,6 @@
 //! Permission requests use the queued-message shelf and its upward reveal.
 use super::*;
+use crate::ui::icon;
 use std::cell::RefCell;
 
 #[derive(Default)]

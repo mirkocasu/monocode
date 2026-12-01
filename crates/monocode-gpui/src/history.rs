@@ -1,5 +1,6 @@
 //! GitHistoryGraph.tsx's standalone History tab: its toolbar, search and
 //! 44px rows with the swimlane graph painted per row.
+use crate::ui::icon;
 use crate::{
     git_graph::{self, GraphCommit, NodeKind, Row, RowGraph, SWIMLANE_WIDTH},
     git_status::{GitChanged, ProjectGit, checkout},
@@ -833,8 +834,10 @@ mod tests {
 
     #[test]
     fn graph_cutouts_and_tints_follow_a_light_theme() {
-        let mut preferences = crate::settings::Preferences::default();
-        preferences.theme = "light".into();
+        let preferences = crate::settings::Preferences {
+            theme: "light".into(),
+            ..Default::default()
+        };
         crate::theme::configure(&preferences, false);
         assert!(
             over_base(0.).l > 0.8,

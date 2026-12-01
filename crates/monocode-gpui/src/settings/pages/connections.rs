@@ -1,8 +1,9 @@
 //! ConnectionsSettings.tsx: saved hosts, SSH setup, reconnect and credential revocation.
+use crate::ui::AnchorSlot;
+use crate::ui::icon;
 use crate::ui::secondary_button;
 use crate::{
     input::{self, Input},
-    popover::AnchorSlot,
     settings::{Section, SettingsView},
     theme::*,
 };

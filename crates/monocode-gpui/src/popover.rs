@@ -2,14 +2,16 @@
 // placement math in src/shared/lib/popover.ts, and the row/keyboard model of
 // src/features/files/ui/ExplorerMenu.tsx.
 use crate::theme::*;
+use crate::ui::AnchorSlot;
+use crate::ui::{icon, provider_icon};
 use gpui::{
-    AnyElement, AnyView, App, Bounds, BoxShadow, Context, Corners, DispatchPhase, Display, Element,
-    ElementId, Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla,
-    InspectorElementId, KeyBinding, LayoutId, MouseDownEvent, Pixels, Point,
-    Position as CssPosition, Role, SharedString, Style, Toggled, Window, actions, canvas, deferred,
-    div, point, prelude::*, px, rgb, rgba, size,
+    AnyElement, AnyView, App, Bounds, Context, Corners, DispatchPhase, Display, Element, ElementId,
+    Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla, InspectorElementId,
+    KeyBinding, LayoutId, MouseDownEvent, Pixels, Point, Position as CssPosition, Role,
+    SharedString, Style, Toggled, Window, actions, canvas, deferred, div, point, prelude::*, px,
+    rgb, size,
 };
-use std::{cell::Cell, rc::Rc, time::Instant};
+use std::{rc::Rc, time::Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Side {
@@ -198,55 +200,6 @@ pub(crate) fn place(
     }
 }
 
-/// Window bounds of a trigger, written while it is laid out so a popover can
-/// open against it. Put [`AnchorSlot::probe`] inside the trigger.
-#[derive(Clone, Default)]
-pub(crate) struct AnchorSlot(Rc<Cell<Option<Bounds<Pixels>>>>);
-impl AnchorSlot {
-    pub(crate) fn get(&self) -> Option<Bounds<Pixels>> {
-        self.0.get()
-    }
-    pub(crate) fn set(&self, bounds: Option<Bounds<Pixels>>) {
-        self.0.set(bounds)
-    }
-    pub(crate) fn probe(&self) -> impl IntoElement {
-        let slot = self.clone();
-        // Pinned to the corner: an absolute child left at its static
-        // position starts inside the trigger's padding, which would shift
-        // every popover by it.
-        canvas(move |bounds, _, _| slot.set(Some(bounds)), |_, _, _, _| {})
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-    }
-    /// A probe for sizes the next render lays out from: a change of size
-    /// renders the view holding the probe again, so nothing waits on
-    /// unrelated input to catch up.
-    ///
-    /// Read the slot from that view, an ancestor or an uncached view inside
-    /// it; a cached view inside it keeps its last render. Give each probe its
-    /// own slot: two probes of different sizes sharing one would ask for a
-    /// frame on every frame.
-    pub(crate) fn layout_probe(&self) -> impl IntoElement {
-        let slot = self.clone();
-        canvas(
-            move |bounds, window, _| {
-                let changed = slot.get().is_none_or(|old| old.size != bounds.size);
-                slot.set(Some(bounds));
-                if changed {
-                    crate::frame::rerender_after_paint(window);
-                }
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-    }
-}
-
 /// A trigger, or a bare point for context menus.
 #[derive(Clone)]
 pub(crate) enum Anchor {
@@ -287,10 +240,6 @@ type Dismiss = Rc<dyn Fn(&mut Window, &mut App)>;
 const MENU_IN: f32 = 0.17;
 const MENU_TRAVEL: f32 = 8.;
 const SUBMENU_GAP: f32 = 4.;
-const RADIUS: f32 = 12.;
-// GlassBackdrop's backdrop-blur-xl.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-const BLUR: f32 = 24.;
 
 fn entrance(elapsed: f32, reduced: bool) -> f32 {
     if reduced {
@@ -454,7 +403,7 @@ impl Popover {
         let radius = if self.modal_classic.is_some() {
             16.
         } else {
-            RADIUS
+            crate::ui::CARD_RADIUS
         };
         let border = if self.modal_classic.is_some() {
             crate::modal::BORDER
@@ -466,7 +415,7 @@ impl Popover {
             fill.a = 0.55;
             fill
         } else {
-            tint()
+            crate::ui::glass_tint()
         };
         let viewport = f32::from(viewport_height) - self.options.padding * 2.;
         let max_height = self
@@ -492,7 +441,7 @@ impl Popover {
             })
             .rounded(px(radius))
             .opacity(enter)
-            .shadow(shadow())
+            .shadow(crate::ui::card_shadow())
             .child(glass(tint, radius))
             .child(
                 div()
@@ -526,70 +475,17 @@ impl Popover {
         .with_priority(self.priority)
     }
 }
-fn tint() -> Hsla {
-    content(0.02)
-}
 // On macOS the renderer blurs what is already drawn behind this quad.
 // Light themes, and platforms without the blur, paint an opaque card.
 fn glass(tint: Hsla, radius: f32) -> impl IntoElement {
     canvas(
         |_, _, _| {},
-        move |bounds, _, window, _| paint_glass(bounds, Corners::all(px(radius)), tint, window),
+        move |bounds, _, window, _| {
+            crate::ui::paint_glass(bounds, Corners::all(px(radius)), tint, window)
+        },
     )
     .absolute()
     .size_full()
-}
-/// The popover surface: `tint` over a backdrop blur, or the opaque card.
-pub(crate) fn paint_glass(
-    bounds: Bounds<Pixels>,
-    corners: Corners<Pixels>,
-    tint: Hsla,
-    window: &mut Window,
-) {
-    let opaque = crate::theme::floating_fill();
-    let light = crate::theme::is_light();
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    let quad = if light {
-        gpui::fill(bounds, opaque)
-    } else {
-        gpui::fill(bounds, tint)
-            .border_color(gpui::backdrop_blur_marker(BLUR * window.scale_factor()))
-    };
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let quad = {
-        let _ = (light, tint);
-        gpui::fill(bounds, opaque)
-    };
-    window.paint_quad(quad.corner_radii(corners));
-}
-/// A whole popover surface painted directly, for cards drawn inside a
-/// canvas such as chart readouts: shadow, glass (or the light theme's opaque
-/// card) and the 10% border, at the popover's radius.
-pub(crate) fn paint_surface(bounds: Bounds<Pixels>, window: &mut Window) {
-    let corners = Corners::all(px(RADIUS));
-    window.paint_drop_shadows(bounds, corners, &shadow());
-    paint_glass(bounds, corners, tint(), window);
-    window.paint_quad(
-        gpui::fill(bounds, gpui::transparent_black())
-            .corner_radii(corners)
-            .border_widths(px(1.))
-            .border_color(content(0.1)),
-    );
-}
-/// The default popover glass tint.
-pub(crate) fn glass_tint() -> Hsla {
-    tint()
-}
-/// The popover's two-layer drop shadow.
-pub(crate) fn shadow() -> Vec<BoxShadow> {
-    vec![
-        BoxShadow::new(px(0.), px(20.), rgba(0x0000001a).into())
-            .blur_radius(px(25.))
-            .spread_radius(px(-5.)),
-        BoxShadow::new(px(0.), px(8.), rgba(0x0000001a).into())
-            .blur_radius(px(10.))
-            .spread_radius(px(-6.)),
-    ]
 }
 
 struct Placed {
@@ -928,9 +824,6 @@ pub(crate) struct MenuOpened(pub SharedString);
 const MENU_WIDTH: f32 = 228.;
 /// Content-sized menus never shrink below this.
 const MENU_MIN_WIDTH: f32 = 160.;
-// Tailwind v4 reds.
-const RED_300: u32 = 0xffa2a2;
-const RED_500: u32 = 0xfb2c36;
 
 /// ExplorerMenu and its siblings: takes focus on open, highlights under the
 /// pointer and with the arrow keys, and opens one level of submenu or flyout.
@@ -1220,7 +1113,7 @@ impl Menu {
         in_submenu: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let red: Hsla = rgb(RED_300).into();
+        let red: Hsla = rgb(crate::ui::DANGER_TEXT).into();
         let rich = matches!(style, MenuStyle::Composer | MenuStyle::Access);
         // The plus menu dims a disabled row whole; the others grey its ink.
         let dim = action.disabled && (rich || style == MenuStyle::Git);
@@ -1237,7 +1130,7 @@ impl Menu {
             || (style == MenuStyle::Switcher && open);
         let fill = match style {
             MenuStyle::Switcher => content(0.08),
-            _ if action.danger => rgb(RED_500).into(),
+            _ if action.danger => rgb(crate::ui::DANGER).into(),
             _ => content(0.1),
         };
         let fill = if action.danger && style != MenuStyle::Switcher {
@@ -1247,7 +1140,7 @@ impl Menu {
         };
         let hover = match style {
             _ if action.danger => {
-                let mut c: Hsla = rgb(RED_500).into();
+                let mut c: Hsla = rgb(crate::ui::DANGER).into();
                 c.a = 0.15;
                 c
             }

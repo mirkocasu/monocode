@@ -1,3 +1,4 @@
+use crate::ui::icon;
 use crate::ui::secondary_button;
 use crate::{
     settings::{SettingsView, management::Target, widgets::note},

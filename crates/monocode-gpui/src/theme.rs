@@ -1,5 +1,5 @@
 use crate::settings::SliderKind;
-use gpui::{AnyElement, Div, Hsla, Role, Stateful, Svg, div, img, prelude::*, px, rgb, rgba, svg};
+use gpui::{Hsla, px, rgb, rgba};
 // Shared appearance tokens. Interaction fills use translucent content ink
 // rather than opaque replacement greys.
 pub(crate) const CHAT: u32 = 0x141414;
@@ -18,26 +18,15 @@ pub(crate) const PANE_HEADER_HEIGHT: f32 = 36.;
 /// Every tab's plate: title, file and terminal tabs, and the new-tab button.
 pub(crate) const TAB_PLATE_HEIGHT: f32 = 27.;
 
-/// Attachment previews keep a fixed crop, independent of image dimensions.
-pub(crate) fn attachment_thumbnail(source: impl Into<gpui::ImageSource>) -> gpui::AnyElement {
-    div()
-        .size(px(36.))
-        .min_w(px(36.))
-        .min_h(px(36.))
-        .max_w(px(36.))
-        .max_h(px(36.))
-        .flex_shrink_0()
-        .rounded_lg()
-        .overflow_hidden()
-        .child(
-            img(source)
-                .size(px(36.))
-                .aspect_square()
-                .flex_shrink_0()
-                .rounded_lg()
-                .object_fit(gpui::ObjectFit::Cover),
-        )
-        .into_any_element()
+/// `#RRGGBB` or `RRGGBB` as a colour, tolerating surrounding spaces; anything
+/// else, including shorthand and signs `from_str_radix` would let through, is
+/// not a colour.
+pub(crate) fn parse_hex(text: &str) -> Option<u32> {
+    let text = text.trim();
+    let digits = text.strip_prefix('#').unwrap_or(text);
+    (digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| u32::from_str_radix(digits, 16).ok())
+        .flatten()
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -118,9 +107,7 @@ pub(crate) fn configure_project(
     let mut inset_pane = shell;
     inset_pane.l = if light { 1. } else { shell.l * 0.45 };
     inset_pane.a = if glass && p.body_glass { 0. } else { 1. };
-    let custom = accent_color
-        .filter(|s| s.len() == 7)
-        .and_then(|s| u32::from_str_radix(s.trim_start_matches('#'), 16).ok());
+    let custom = accent_color.and_then(parse_hex);
     let tokens = Tokens {
         light,
         ink: rgb(palette.content).into(),
@@ -357,19 +344,6 @@ pub(crate) fn title_tab_fill(selected: bool, hovered: bool) -> Hsla {
     })
 }
 
-/// The plate for session tabs in the title bar.
-/// Headline ink owns inactive dimming; the plate never fades its children.
-/// Its icon tile sits as far from the left edge as from the top and bottom.
-pub(crate) fn title_tab_plate(selected: bool, hovered: bool) -> Div {
-    div()
-        .h(px(TAB_PLATE_HEIGHT))
-        .rounded_md()
-        .pl(px(crate::tab_tile::tab_tile_inset()))
-        .pr_2()
-        .flex()
-        .items_center()
-        .bg(title_tab_fill(selected, hovered))
-}
 pub(crate) fn shell_fill() -> Hsla {
     if let Some(fill) = TOKENS.with(|t| t.borrow().as_ref().map(|t| t.shell)) {
         return fill;
@@ -421,166 +395,7 @@ pub(crate) fn inset_pane_fill() -> Hsla {
         .with(|tokens| tokens.borrow().as_ref().map(|t| t.inset_pane))
         .unwrap_or_else(pane_fill)
 }
-pub(crate) fn section_label(label: &'static str) -> Div {
-    div()
-        .h(px(28.))
-        .px_2()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .gap_1()
-        .text_size(px(12.))
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(content(0.5))
-        .child(div().flex_1().child(label))
-}
-pub(crate) fn icon(path: &'static str, side: f32) -> Svg {
-    svg()
-        .path(path)
-        .size(px(side))
-        .text_color(content(0.5))
-        .flex_shrink_0()
-}
-/// A provider's brand fill for its icon tile, top and bottom of a gentle
-/// gradient. `None` for a multicolour logo that keeps a light tile.
-pub(crate) fn provider_tile(provider: &str) -> Option<(Hsla, Hsla)> {
-    let (top, bottom) = match provider {
-        "claude" => (0xE3876A, 0xD06A49),
-        "antigravity" => return None,
-        // The violet-to-pink of its mark.
-        "omp" => (0xC45BE0, 0x8A5CF2),
-        "cursor" | "grok" | "pi" | "fx" => (0x343434, 0x161616),
-        "opencode" => (0x3B3636, 0x1F1C1C),
-        "hermes" | "devin" => (0x3A3A3E, 0x1E1E22),
-        // Codex: the blue of its mark's gradient.
-        _ => (0x7A8CFF, 0x4048FF),
-    };
-    Some((rgb(top).into(), rgb(bottom).into()))
-}
 
-/// The provider's mark in white, to sit on its [`provider_tile`] colour.
-/// A multicolour logo sits on a neutral tile in that tile's ink.
-pub(crate) fn provider_glyph(provider: &str, side: f32) -> AnyElement {
-    let (path, scale) = match provider {
-        // A multicolour logo on a neutral tile: one colour, like the rest.
-        "antigravity" => {
-            return svg()
-                .path("antigravity.svg")
-                .size(px(side))
-                .text_color(crate::tab_tile::tile_ink())
-                .flex_shrink_0()
-                .into_any_element();
-        }
-        // Codex's mark without the white disc behind it, so the prompt cut
-        // out of it shows the tile's colour.
-        "codex" => ("codex-glyph.svg", 1.),
-        "claude" => ("claude.svg", 1.),
-        "cursor" => ("cursor.svg", 1.),
-        "grok" => ("grok.svg", 1.),
-        "opencode" => ("opencode.svg", 1.),
-        "pi" => ("pi.svg", 1.),
-        "omp" => ("omp.svg", 1.),
-        "fx" => ("fx.svg", 1.),
-        "hermes" => ("hermes.svg", 0.72),
-        "devin" => ("devin.svg", 0.88),
-        _ => ("codex-glyph.svg", 1.),
-    };
-    svg()
-        .path(path)
-        .size(px(side * scale))
-        .text_color(gpui::white())
-        .flex_shrink_0()
-        .into_any_element()
-}
-
-pub(crate) fn provider_icon(provider: &str, side: f32) -> Div {
-    let (path, monochrome, scale) = match provider {
-        "claude" => ("claude.svg", false, 1.),
-        "cursor" => ("cursor.svg", true, 1.),
-        "grok" => ("grok.svg", true, 1.),
-        "opencode" => ("opencode.svg", true, 1.),
-        "antigravity" => ("antigravity.svg", false, 1.),
-        "pi" => ("pi.svg", true, 1.),
-        "omp" => ("omp.svg", false, 1.),
-        "fx" => ("fx.svg", true, 1.),
-        "hermes" => ("hermes.svg", true, 0.72),
-        "devin" => ("devin.svg", true, 0.88),
-        _ => ("codex.svg", false, 1.),
-    };
-    // Like React's currentColor / CSS masks, GPUI's SVG mask follows the theme.
-    // Image rendering preserves brand colors but has no inherited currentColor.
-    let mark = if monochrome {
-        svg()
-            .path(path)
-            .size(px(side * scale))
-            .text_color(content(1.))
-            .flex_shrink_0()
-            .into_any_element()
-    } else {
-        img(path).size(px(side)).flex_shrink_0().into_any_element()
-    };
-    div()
-        .size(px(side))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(mark)
-}
-pub(crate) fn icon_button(
-    id: &'static str,
-    label: &'static str,
-    path: &'static str,
-) -> Stateful<Div> {
-    icon_button_hover(id, label, path, 0.1)
-}
-pub(crate) fn icon_button_hover(
-    id: &'static str,
-    label: &'static str,
-    path: &'static str,
-    hover_alpha: f32,
-) -> Stateful<Div> {
-    chrome_button(id, label, path, true, hover_alpha)
-}
-pub(crate) fn icon_button_enabled(
-    id: &'static str,
-    label: &'static str,
-    path: &'static str,
-    enabled: bool,
-) -> Stateful<Div> {
-    chrome_button(id, label, path, enabled, 0.1)
-}
-fn chrome_button(
-    id: &'static str,
-    label: &'static str,
-    path: &'static str,
-    enabled: bool,
-    hover_alpha: f32,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label)
-        .group("chrome-button")
-        .cursor_pointer()
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .size(px(24.))
-        .rounded_md()
-        .text_color(content(if enabled { 0.5 } else { 0.25 }))
-        .when(enabled, |d| {
-            d.hover(|s| s.bg(content(hover_alpha)).text_color(content(1.)))
-        })
-        .child(
-            icon(path, 14.)
-                .text_color(content(if enabled { 0.5 } else { 0.25 }))
-                .when(enabled, |i| {
-                    i.group_hover("chrome-button", |s| s.text_color(content(1.)))
-                }),
-        )
-}
 // `.primary-action` paints with literal white and black, not theme ink.
 pub(crate) fn white(alpha: f32) -> Hsla {
     gpui::hsla(0., 0., 1., alpha)
@@ -740,6 +555,31 @@ mod composer_tests {
         preferences.theme = "light".into();
         configure(&preferences, false);
         assert_eq!(diff_markers(), (0x0969da, 0xbc4c00));
+    }
+
+    #[test]
+    fn one_hex_parser_takes_an_optional_hash_and_exactly_six_digits() {
+        assert_eq!(parse_hex("#3b82f6"), Some(0x3b82f6));
+        assert_eq!(parse_hex("3B82F6"), Some(0x3b82f6));
+        assert_eq!(parse_hex("  #3b82f6 "), Some(0x3b82f6));
+        for bad in [
+            "", "#", "#fff", "3b82f", "3b82f67", "1234567", "+3b82f6", "#3b82g6",
+        ] {
+            assert_eq!(parse_hex(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_seven_digit_accent_is_ignored_instead_of_painting_garbage() {
+        let mut preferences = crate::settings::Preferences::default();
+        configure(&preferences, false);
+        let default = accent_color();
+        preferences.accent_color = Some("1234567".into());
+        configure(&preferences, false);
+        assert_eq!(accent_color(), default);
+        preferences.accent_color = Some("3b82f6".into());
+        configure(&preferences, false);
+        assert_eq!(accent_color(), rgb(0x3b82f6).into());
     }
 
     #[test]

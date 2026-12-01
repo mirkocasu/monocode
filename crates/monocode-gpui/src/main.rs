@@ -7,6 +7,8 @@ mod accounts;
 mod activity;
 mod app_log;
 mod app_menu;
+#[cfg(target_os = "macos")]
+mod appkit;
 mod arcade;
 mod assets;
 mod automations;
@@ -88,8 +90,6 @@ mod tab_motion;
 mod tab_tile;
 mod terminal;
 mod theme;
-#[cfg(target_os = "macos")]
-mod traffic_lights;
 mod transcript;
 mod ui;
 mod usage_footer;
@@ -534,11 +534,11 @@ fn main() {
                     shell.update(cx, |shell, cx| shell.focus_active(window, cx));
                     #[cfg(target_os = "macos")]
                     {
-                        traffic_lights::pin(window, theme::TITLE_BAR_HEIGHT);
+                        appkit::pin(window, theme::TITLE_BAR_HEIGHT);
                         // AppKit rebuilds the buttons on some titlebar changes.
                         shell.update(cx, |_, cx| {
                             cx.observe_window_activation(window, |_, window, _| {
-                                traffic_lights::pin(window, theme::TITLE_BAR_HEIGHT)
+                                appkit::pin(window, theme::TITLE_BAR_HEIGHT)
                             })
                             .detach();
                         });

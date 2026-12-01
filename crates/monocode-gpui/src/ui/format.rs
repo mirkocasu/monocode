@@ -1,5 +1,22 @@
 //! Number formatting shared by every surface that shows a count.
 
+/// The modifier labels shortcut hints are spelled with.
+pub(crate) const MOD: &str = if cfg!(target_os = "macos") {
+    "⌘"
+} else {
+    "Ctrl+"
+};
+pub(crate) const SHIFT: &str = if cfg!(target_os = "macos") {
+    "⇧"
+} else {
+    "Shift+"
+};
+
+/// The last component of a `/` path.
+pub(crate) fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
 /// `1234567` as `1,234,567`.
 pub(crate) fn format_integer(value: i64) -> String {
     let digits = value.unsigned_abs().to_string();
@@ -41,9 +58,31 @@ pub(crate) fn compact(value: f64, step: f64) -> String {
     }
 }
 
+/// A process size: `<1 MB`, whole megabytes, or gigabytes with a decimal.
+pub(crate) fn format_memory(bytes: u64) -> String {
+    let mb = bytes as f64 / 1024. / 1024.;
+    if mb >= 1024. {
+        format!("{:.1} GB", mb / 1024.)
+    } else if mb < 1. {
+        "<1 MB".into()
+    } else {
+        format!("{} MB", mb.round())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_reads_like_the_react_dialog() {
+        assert_eq!(crate::ui::format_memory(512 * 1024), "<1 MB");
+        assert_eq!(crate::ui::format_memory(300 * 1024 * 1024), "300 MB");
+        assert_eq!(
+            crate::ui::format_memory(3 * 1024 * 1024 * 1024 / 2),
+            "1.5 GB"
+        );
+    }
 
     #[test]
     fn integers_group_thousands() {

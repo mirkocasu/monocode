@@ -589,7 +589,7 @@ impl VisualView {
                             .gap_3()
                             .text_size(px(12.))
                             .child(label.clone())
-                            .child(format_number(*value)),
+                            .child(crate::ui::compact(*value, 0.01)),
                     )
                     .child(
                         div()
@@ -1205,20 +1205,6 @@ fn node_at<'a>(mut node: &'a Node, key: &str) -> Option<&'a Node> {
     Some(node)
 }
 
-fn format_number(value: f64) -> String {
-    if value.abs() >= 1_000_000. {
-        format!("{:.1}m", value / 1_000_000.)
-    } else if value.abs() >= 10_000. {
-        format!("{:.1}k", value / 1_000.)
-    } else if value.fract().abs() < 0.00001 {
-        format!("{value:.0}")
-    } else {
-        format!("{value:.2}")
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_owned()
-    }
-}
 fn paint_path(
     points: &[[f32; 2]],
     origin: Point<Pixels>,

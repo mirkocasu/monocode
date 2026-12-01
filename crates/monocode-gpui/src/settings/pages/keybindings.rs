@@ -1,4 +1,5 @@
 //! React's command names, defaults, scopes, filter and shortcut recorder.
+use crate::ui::icon;
 use crate::{
     settings::{Preferences, SettingsView},
     theme::*,

@@ -1,6 +1,7 @@
 // The pickers that open as flyouts beside a menu row: ModelPicker.tsx's
 // ModelFlyout and SearchableProjectPicker.tsx's ProjectPickerPopover. Each
 // owns a search field; arrows and Enter in it move and pick in the list.
+use crate::ui::{icon, provider_icon};
 use crate::{input, theme::*, workspace::project_name};
 use gpui::{
     AnyElement, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, Hsla, Role,

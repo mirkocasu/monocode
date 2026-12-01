@@ -2,7 +2,8 @@
 //! Image share: their ranges, the thumb's travel and a drag that follows the
 //! pointer until the button is released.
 use super::Preferences;
-use crate::{popover::AnchorSlot, theme::content};
+use crate::theme::content;
+use crate::ui::AnchorSlot;
 use gpui::{
     AnyElement, Bounds, Context, DispatchPhase, Div, MouseButton, MouseMoveEvent, MouseUpEvent,
     Pixels, WeakEntity, canvas, div, prelude::*, px, relative,

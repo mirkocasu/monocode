@@ -1,6 +1,8 @@
 // ResourcePressureNotice.tsx: a footer chip while the machine is under
 // pressure, opening the running work MonoCode owns so it can be stopped.
-use crate::{popover::AnchorSlot, theme::*, ui::spinner};
+use crate::ui::AnchorSlot;
+use crate::ui::{icon, icon_button, provider_icon};
+use crate::{theme::*, ui::spinner};
 use gpui::{
     AnyElement, Context, EventEmitter, FocusHandle, FontWeight, Role, ScrollHandle, SharedString,
     Task, Window, div, prelude::*, px, rgb,
@@ -610,7 +612,7 @@ impl ResourceMonitor {
                         } else {
                             "processes"
                         },
-                        format_memory(memory)
+                        crate::ui::format_memory(memory)
                     ))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.expanded.remove(&id) {
@@ -677,7 +679,7 @@ impl ResourceMonitor {
                             .child(format!(
                                 "{:.0}% CPU · {} · PID {pid}",
                                 process.cpu_percent,
-                                format_memory(process.memory_bytes)
+                                crate::ui::format_memory(process.memory_bytes)
                             )),
                     ),
             )
@@ -807,17 +809,6 @@ fn stable_order(previous: &[OwnedProcess], rows: Vec<OwnedProcess>) -> Vec<Owned
     ordered
 }
 
-fn format_memory(bytes: u64) -> String {
-    let mb = bytes as f64 / 1024. / 1024.;
-    if mb >= 1024. {
-        format!("{:.1} GB", mb / 1024.)
-    } else if mb < 1. {
-        "<1 MB".into()
-    } else {
-        format!("{} MB", mb.round())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -847,13 +838,6 @@ mod tests {
         ];
         let pids: Vec<_> = stable_order(&first, next).iter().map(|r| r.pid).collect();
         assert_eq!(pids, [1, 3, 2, 4]);
-    }
-
-    #[test]
-    fn memory_reads_like_the_react_dialog() {
-        assert_eq!(format_memory(512 * 1024), "<1 MB");
-        assert_eq!(format_memory(300 * 1024 * 1024), "300 MB");
-        assert_eq!(format_memory(3 * 1024 * 1024 * 1024 / 2), "1.5 GB");
     }
 
     #[gpui::test]

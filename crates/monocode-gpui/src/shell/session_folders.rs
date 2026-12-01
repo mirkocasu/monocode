@@ -1,5 +1,6 @@
 //! SessionFolderPicker.tsx and the composer's local /add-to-folder command.
 use super::*;
+use crate::ui::{icon, icon_button};
 use monocode_core::session_groups::Folder;
 actions!(session_folders, [Dismiss]);
 pub(super) fn bind(cx: &mut App) {

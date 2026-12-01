@@ -13,6 +13,7 @@ use crate::notifications::{
     platform, reminders,
     updater::{self, Event as UpdaterEvent, Updater},
 };
+use crate::ui::icon_button;
 use std::{sync::mpsc::Receiver, time::Duration};
 
 pub(super) struct State {

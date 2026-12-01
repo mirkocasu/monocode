@@ -2,6 +2,7 @@
 // footer's terminal controls (UsageFooter.tsx's Terminal button and
 // RunningTerminalChip).
 use super::{DragSource, MenuTarget, PaneDrag, Shell, TabShift};
+use crate::ui::{icon, icon_button};
 use crate::{
     popover::{Anchor, MenuAction, MenuItem, MenuStyle},
     terminal::Terminal,
@@ -639,7 +640,7 @@ impl Shell {
         }
         let move_anchor = self.move_terminal_anchor.clone();
         div()
-            .h(px(36.))
+            .h(px(PANE_HEADER_HEIGHT))
             .flex_shrink_0()
             .min_w_0()
             .flex()

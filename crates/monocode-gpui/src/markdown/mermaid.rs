@@ -1,5 +1,6 @@
 //! Native Mermaid previews with a bounded cache shared across virtualized rows.
 use super::*;
+use crate::ui::icon_button;
 use gpui::{ClipboardItem, Context, IntoElement, RenderImage, RenderOnce, Subscription, Task};
 use mermaid_rs_renderer::{LayoutConfig, Theme, compute_layout, parse_mermaid_strict, render_svg};
 use std::{collections::VecDeque, time::Duration};

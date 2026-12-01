@@ -2,6 +2,7 @@
 //! commands or subagents still going, they sit on the composer's ledge above
 //! the message queue until they finish or the agent picks the thread back up.
 use super::*;
+use crate::ui::icon;
 use monocode_core::provider::BackgroundTask;
 
 const ROW_HEIGHT: f32 = 38.;

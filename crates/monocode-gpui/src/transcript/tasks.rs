@@ -4,6 +4,7 @@ use super::{
     live_phase::{LiveScroll, live_phase},
 };
 use crate::theme::*;
+use crate::ui::icon;
 use crate::{
     markdown, markdown_model,
     reveal::{Disclosure, Motion},

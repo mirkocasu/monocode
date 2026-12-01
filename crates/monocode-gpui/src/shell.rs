@@ -44,6 +44,10 @@ mod sidebar_peek;
 mod space_reorder;
 mod terminal_dock;
 mod terminal_panes;
+use crate::tab_tile::{provider_glyph, title_tab_plate};
+use crate::ui::AnchorSlot;
+use crate::ui::MOD;
+use crate::ui::{icon, icon_button, icon_button_enabled, provider_icon};
 use terminal_panes::terminal_drag_ghost;
 mod title_tabs;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -58,7 +62,7 @@ use crate::{
     pane_motion::PaneSlide,
     pickers::{ProjectPicked, ProjectPicker},
     popover::{
-        Align, Anchor, AnchorSlot, Flyout, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, Side,
+        Align, Anchor, Flyout, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, Side,
         menu_popover, popover,
     },
     resource_pressure::{ResourceMonitor, StopSession},
@@ -441,11 +445,6 @@ const TOGGLE_RIGHT_PANEL_DOT_LABEL: &str = if cfg!(target_os = "macos") {
     "Toggle right sidebar (⌘⇧B, uncommitted changes)"
 } else {
     "Toggle right sidebar (Ctrl+Shift+B, uncommitted changes)"
-};
-const MOD: &str = if cfg!(target_os = "macos") {
-    "⌘"
-} else {
-    "Ctrl+"
 };
 const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
     "Reveal in Finder"
@@ -1976,8 +1975,8 @@ impl Shell {
             #[cfg(target_os = "macos")]
             {
                 let height = crate::theme::TITLE_BAR_HEIGHT;
-                window.set_traffic_light_position(crate::traffic_lights::position(zoom, height));
-                crate::traffic_lights::pin(window, height);
+                window.set_traffic_light_position(crate::appkit::position(zoom, height));
+                crate::appkit::pin(window, height);
             }
         });
     }
@@ -6315,8 +6314,8 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .text_color(rgb(0x2dd4bf))
-                    .child(icon("check-circle-2", 14.).text_color(rgb(0x2dd4bf)))
+                    .text_color(rgb(crate::ui::DONE))
+                    .child(icon("check-circle-2", 14.).text_color(rgb(crate::ui::DONE)))
                     .child("Done")
                     .into_any()
             } else if session.has_saved_draft() {
@@ -8415,7 +8414,7 @@ impl Shell {
                                 .is_some_and(|m| !m.read(cx).roster.monos.is_empty())
                             && !shell.unsaved_files(cx)
                         {
-                            crate::traffic_lights::hide(window);
+                            crate::appkit::hide(window);
                             return false;
                         }
                         if shell.unsaved_files(cx) {

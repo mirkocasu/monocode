@@ -1,5 +1,6 @@
 use super::panels::{button, empty_note, empty_state, matches_query, search_bar, section_title};
 use super::*;
+use crate::ui::icon;
 use monocode_core::mono::habits::{Outcome, Run, Schedule};
 use monocode_core::mono::heartbeat;
 use monocode_core::time::now_ms;

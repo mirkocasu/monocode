@@ -1,4 +1,5 @@
-//! src-tauri/src/macos.rs's traffic lights: 14 pt buttons, 6 pt apart, 12 pt
+//! The AppKit bridge: focus return, floating panels, hiding and resizing the
+//! window, and src-tauri/src/macos.rs's traffic lights: 14 pt buttons, 6 pt apart, 12 pt
 //! from the left edge. GPUI's `traffic_light_position` only moves the row and
 //! keeps AppKit's own spacing, which on recent macOS crowds the sidebar
 //! toggle. Auto Layout pins the buttons, so GPUI's frame updates on resize,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::icon;
 use gpui::{PathBuilder, point};
 use monocode_core::follow_up::Message as Draft;
 

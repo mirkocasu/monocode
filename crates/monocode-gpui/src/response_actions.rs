@@ -1,5 +1,6 @@
 //! The small icon buttons under a transcript's messages.
 use crate::theme::*;
+use crate::ui::icon;
 use gpui::{Role, SharedString, div, prelude::*, px};
 
 pub(crate) fn button(

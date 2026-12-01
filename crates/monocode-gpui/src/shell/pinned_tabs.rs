@@ -5,6 +5,7 @@
 //! shows beneath it on hover.
 use super::*;
 use crate::tab_tile::{FanCard, fan_card, fan_tile, fan_width};
+use crate::ui::icon;
 use crate::workspace::TitleTab;
 
 /// How long the deck takes to fan out or gather back, in seconds.

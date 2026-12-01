@@ -7,6 +7,14 @@ pub(crate) const DANGER: u32 = 0xf87171;
 pub(crate) const WARNING: u32 = 0xfbbf24;
 pub(crate) const SUCCESS: u32 = 0x34d399;
 pub(crate) const INFO: u32 = 0x00bcff;
+/// Tailwind teal-400, the check on a finished session.
+pub(crate) const DONE: u32 = 0x2dd4bf;
+/// The working spinner's slate, peach and pink, top row to bottom, which also
+/// tint the ink field.
+pub(crate) const WORKING_INK: [u32; 3] = [0x6f84a3, 0xe8b583, 0xe47fa6];
+/// Lighter inks for text that sits on a tinted `DANGER` or `WARNING` fill.
+pub(crate) const DANGER_TEXT: u32 = 0xfca5a5;
+pub(crate) const WARNING_TEXT: u32 = 0xfcd34d;
 
 /// `hex` at `alpha`.
 pub(crate) fn tinted(hex: u32, alpha: f32) -> Hsla {

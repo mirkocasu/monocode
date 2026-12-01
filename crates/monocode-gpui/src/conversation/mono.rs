@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::{icon, icon_button};
 use gpui::{App, EntityInputHandler};
 use monocode_core::mono::{Message, Mono};
 use monocode_core::transcript::Role as RowRole;

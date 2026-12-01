@@ -4,6 +4,7 @@
 //! sessions, is in view, chosen or working, and RevealHeight grows it in.
 use super::*;
 use crate::reveal::{Disclosure, bezier};
+use crate::ui::{icon, provider_icon};
 use std::time::{Duration, Instant};
 
 /// RevealHeight's `reveal-height-in` and `reveal-height-out`.

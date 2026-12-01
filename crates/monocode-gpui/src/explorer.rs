@@ -2,6 +2,8 @@
 //! tree with Git colours, inline create/rename, clipboard, context menu,
 //! dropped files and VS Code-style keyboard navigation. Directory reads and
 //! every file operation run off the UI thread.
+use crate::ui::icon;
+use crate::ui::{MOD, SHIFT, basename};
 use crate::{
     file_icons::file_type_icon,
     git_status::{GitChanged, ProjectGit, checkout},
@@ -26,16 +28,6 @@ use std::{
 
 /// Projects whose listings and tree state survive switching away.
 const KEPT_PROJECTS: usize = 8;
-const MOD: &str = if cfg!(target_os = "macos") {
-    "⌘"
-} else {
-    "Ctrl+"
-};
-const SHIFT: &str = if cfg!(target_os = "macos") {
-    "⇧"
-} else {
-    "Shift+"
-};
 const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
     "Reveal in Finder"
 } else if cfg!(target_os = "windows") {
@@ -222,9 +214,6 @@ pub(crate) struct Explorer {
 
 fn parent_of(path: &str) -> String {
     files::parent_path(path)
-}
-fn basename(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
 }
 
 pub(crate) struct OpenFile(pub String);

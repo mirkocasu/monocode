@@ -3,22 +3,15 @@ use crate::theme::*;
 use gpui::{Div, canvas, div, prelude::*, px};
 
 pub(crate) fn backdrop(radius: f32) -> impl IntoElement {
-    let (light, opaque) = (is_light(), floating_fill());
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            let quad = if light {
-                gpui::fill(bounds, opaque)
-            } else {
-                gpui::fill(bounds, content(0.02))
-                    .border_color(gpui::backdrop_blur_marker(24. * window.scale_factor()))
-            };
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            let _ = (light, opaque);
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            let quad = gpui::fill(bounds, pane_fill());
-            window.paint_quad(quad.corner_radii(px(radius)));
+            crate::ui::paint_glass(
+                bounds,
+                gpui::Corners::all(px(radius)),
+                content(0.02),
+                window,
+            )
         },
     )
     .absolute()

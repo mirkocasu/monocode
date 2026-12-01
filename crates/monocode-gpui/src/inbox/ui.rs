@@ -1,5 +1,6 @@
 use super::*;
 use crate::popover::{Align, Anchor, popover};
+use crate::ui::{icon, icon_button};
 use gpui::{
     Animation, AnimationExt, AnyElement, ClipboardItem, CursorStyle, Div, FontWeight, Hsla,
     MouseButton, Pixels, Role, SharedString, Stateful, Window, canvas, div, list, prelude::*, px,
@@ -309,9 +310,7 @@ fn project_name(path: &std::path::Path) -> String {
 }
 
 fn label_badge(label: &model::Label, compact: bool) -> Div {
-    let color = u32::from_str_radix(label.color.trim().trim_start_matches('#'), 16)
-        .ok()
-        .filter(|_| label.color.trim().trim_start_matches('#').len() == 6);
+    let color = crate::theme::parse_hex(&label.color);
     div()
         .max_w(px(if compact { 80. } else { 200. }))
         .rounded(px(3.))
@@ -363,7 +362,7 @@ impl Inbox {
             .collect::<Vec<_>>();
         let items = self.visible_items(cx);
         let sources = div()
-            .h(px(36.))
+            .h(px(PANE_HEADER_HEIGHT))
             .px(px(8.))
             .flex_shrink_0()
             .flex()
@@ -435,7 +434,7 @@ impl Inbox {
                     })),
             );
         let tools = div()
-            .h(px(36.))
+            .h(px(PANE_HEADER_HEIGHT))
             .px(px(8.))
             .flex_shrink_0()
             .flex()

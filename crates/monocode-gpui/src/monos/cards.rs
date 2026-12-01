@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::{icon, provider_icon};
 use gpui::{Div, ElementId, Stateful};
 use monocode_core::transcript::Role as RowRole;
 use serde_json::{Value, json};

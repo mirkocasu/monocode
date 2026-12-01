@@ -1,6 +1,7 @@
 //! Native counterpart of HarnessUpdateNotice.tsx. The parent positions this
 //! entity in the shared top-right notification stack.
 use crate::theme::*;
+use crate::ui::{icon, provider_icon};
 use gpui::{Context, EventEmitter, Render, Role, Window, div, prelude::*, px};
 use monocode_core::{
     harness_updates::{self, Update},
@@ -276,7 +277,7 @@ impl Render for HarnessUpdates {
                     div()
                         .mt(px(6.))
                         .text_size(px(11.))
-                        .text_color(gpui::rgb(0xfca5a5))
+                        .text_color(gpui::rgb(crate::ui::DANGER_TEXT))
                         .child(error.clone()),
                 );
             }

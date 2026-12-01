@@ -28,8 +28,10 @@ mod visuals;
 pub(crate) use visuals::placements;
 
 use crate::markdown_model::MarkdownParser;
-use crate::popover::{Anchor, AnchorSlot, Side, popover};
+use crate::popover::{Anchor, Side, popover};
 use crate::syntax::{HighlightRequest, HighlightedDocument};
+use crate::ui::AnchorSlot;
+use crate::ui::{icon, icon_button};
 use crate::{conversation::ResponseRequest, response_actions};
 use crate::{
     markdown::{self, Fence, MarkdownRow, Part},
@@ -847,7 +849,7 @@ pub(crate) struct TranscriptView {
     /// The conversation's git action pill holds the column's left end, so the
     /// jump button moves from the center to the right end.
     jump_beside_pill: bool,
-    jump_anchor: crate::popover::AnchorSlot,
+    jump_anchor: crate::ui::AnchorSlot,
     scroll_bound: bool,
     fold_targets: HashMap<usize, Option<usize>>,
     step_queue: HashMap<usize, Instant>,
@@ -6103,14 +6105,8 @@ pub(crate) fn floating_surface() -> impl IntoElement {
         |_, _, _| {},
         |bounds, _, window, _| {
             let radius = bounds.size.height / 2.;
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            window.paint_quad(
-                gpui::fill(bounds, content(0.04))
-                    .corner_radii(radius)
-                    .border_color(gpui::backdrop_blur_marker(12. * window.scale_factor())),
-            );
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            window.paint_quad(gpui::fill(bounds, rgb(CHAT)).corner_radii(radius));
+            let quad = crate::ui::blurred(bounds, content(0.04), 12., rgb(CHAT).into(), window);
+            window.paint_quad(quad.corner_radii(radius));
         },
     )
     .absolute()

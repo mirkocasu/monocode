@@ -4,6 +4,7 @@
 //! scrolling back to the reply.
 use super::*;
 use crate::pane_motion::PaneSlide;
+use crate::ui::icon;
 use crate::ui::{format_integer, tabular};
 
 use std::{cell::RefCell, time::Instant};

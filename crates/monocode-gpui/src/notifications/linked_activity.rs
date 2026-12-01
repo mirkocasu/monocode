@@ -1,6 +1,7 @@
 //! LinkedWorkItemUpdateNotice: shell-local card on the active session surface.
 use super::github_activity::Card;
 use crate::theme::*;
+use crate::ui::icon;
 use gpui::{Context, EventEmitter, Render, Role, Window, div, prelude::*, px};
 #[derive(Clone)]
 pub(crate) enum LinkedActivityEvent {
@@ -297,7 +298,7 @@ impl Render for LinkedActivity {
                                     .px(px(8.))
                                     .py(px(4.))
                                     .text_size(px(11.))
-                                    .text_color(gpui::rgb(0xfca5a5))
+                                    .text_color(gpui::rgb(crate::ui::DANGER_TEXT))
                                     .opacity(if busy || !self.can_delete { 0.4 } else { 1. })
                                     .when(!busy && self.can_delete, |d| {
                                         d.cursor_pointer().on_click(cx.listener(

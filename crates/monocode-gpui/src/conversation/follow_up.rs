@@ -1,5 +1,6 @@
 //! Composer.tsx / MessageQueue.tsx's durable follow-ups and saved user draft.
 use super::*;
+use crate::ui::icon;
 use monocode_core::follow_up::{Message, State};
 
 #[derive(Default)]

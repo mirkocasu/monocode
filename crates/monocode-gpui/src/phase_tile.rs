@@ -3,7 +3,9 @@
 //! to the right as the expand chevron slides in from the left, and an open
 //! fold keeps the chevron. The tile animates by itself, so a hover redraws
 //! this tile, not the transcript.
-use crate::{tab_tile, theme::*};
+use crate::tab_tile;
+use crate::tab_tile::{provider_glyph, provider_tile};
+use crate::ui::icon;
 use gpui::{Context, Render, SharedString, Transformation, Window, percentage, prelude::*};
 
 /// What the tile shows when it isn't showing its chevron.

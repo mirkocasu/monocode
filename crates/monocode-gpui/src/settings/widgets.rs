@@ -1,8 +1,10 @@
 //! SettingsView.tsx's building blocks: PageHeader, Group, Row, Toggle,
 //! Segmented, Slider, Select and SecondaryButton, at their Tailwind metrics.
 use super::{SettingsEvent, SettingsView, SliderKind, slider};
+use crate::ui::AnchorSlot;
+use crate::ui::icon;
 use crate::{
-    popover::{Align, Anchor, AnchorSlot, Side, popover},
+    popover::{Align, Anchor, Side, popover},
     theme::*,
 };
 use gpui::{

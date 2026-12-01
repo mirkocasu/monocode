@@ -187,7 +187,7 @@ pub(crate) fn readout(
     // The same surface as the app's popovers: frosted glass over the chart
     // in dark themes, an opaque card in light ones.
     let card = Bounds::new(point(px(x), px(y)), size(px(width), px(height)));
-    crate::popover::paint_surface(card, window);
+    crate::ui::paint_card(card, window);
     head.paint(
         title,
         point(px(x + pad), px(y + pad + 7.)),

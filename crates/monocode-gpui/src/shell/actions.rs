@@ -2,6 +2,7 @@
 //! one click. The button shows the last action run; its chevron lists the
 //! rest and opens the editor.
 use super::*;
+use crate::ui::icon;
 use crate::workspace::{ACTION_ICONS, ProjectAction};
 
 pub(super) struct ActionDialog {

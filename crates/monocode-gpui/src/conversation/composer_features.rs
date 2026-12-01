@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::icon;
 use monocode_core::transcript::Role as RowRole;
 use std::path::PathBuf;
 pub(crate) struct StartOrchestration(pub monocode_core::orchestration::Plan);

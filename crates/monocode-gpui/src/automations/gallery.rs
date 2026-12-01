@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::icon;
 
 impl Automations {
     pub(super) fn render_gallery(&self, cx: &mut Context<Self>) -> AnyElement {

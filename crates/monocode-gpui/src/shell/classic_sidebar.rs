@@ -2,6 +2,7 @@
 //! Project navigation lives in ProjectRail, independently of these panes.
 use super::*;
 use crate::right_panel::RightTab;
+use crate::ui::{icon, icon_button};
 use crate::worktree_switcher::{Event, TabSession, WorktreeSwitcher};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -309,7 +310,7 @@ impl Shell {
                 div()
                     .id("classic-workspace-header")
                     .debug_selector(|| "classic-workspace-header".into())
-                    .h(px(40.))
+                    .h(px(TITLE_BAR_HEIGHT))
                     .flex_shrink_0()
                     .overflow_hidden()
                     .border_b_1()
@@ -482,7 +483,7 @@ impl Shell {
             .debug_selector(|| "classic-workspace-tabs".into())
             .role(Role::TabList)
             .aria_label("Workspace")
-            .h(px(36.))
+            .h(px(PANE_HEADER_HEIGHT))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -580,7 +581,7 @@ impl Shell {
         div()
             .id("classic-conversation-search")
             .debug_selector(|| "classic-conversation-search".into())
-            .h(px(36.))
+            .h(px(PANE_HEADER_HEIGHT))
             .flex_shrink_0()
             .flex()
             .items_center()

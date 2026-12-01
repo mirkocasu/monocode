@@ -1,4 +1,5 @@
 //! The composer's searchable BranchPicker and existing-worktree list.
+use crate::ui::icon;
 use crate::{input, popover, theme::*};
 use gpui::{
     AnyElement, Context, Entity, EventEmitter, FocusHandle, Focusable, Role, Subscription, Window,

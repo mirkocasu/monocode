@@ -2,6 +2,7 @@
 // project rail beside the sessions sidebar. The new layout keeps one sidebar
 // and offers either an inset rounded card or the existing full-height boxy frame.
 use super::{CORNER_BUTTONS_WIDTH, CORNER_CONTROL_GAP, Shell, titlebar_drag_area};
+use crate::ui::icon;
 use crate::{
     popover::{Anchor, popover},
     project_tabs::{TabReveal, tab_button},

@@ -1,5 +1,6 @@
 //! The composer toolbar pieces the session and Mono composers share.
 use super::*;
+use crate::ui::{fast_bolt, icon, provider_icon};
 
 fn access_icon(mode: AccessMode) -> &'static str {
     ACCESS_MODES

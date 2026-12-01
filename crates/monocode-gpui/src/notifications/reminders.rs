@@ -1,6 +1,8 @@
 //! ReminderNotices.tsx. Persistence and opening sessions belong to the host.
+use crate::ui::AnchorSlot;
+use crate::ui::icon;
 use crate::{
-    popover::{Anchor, AnchorSlot, Menu, MenuAction, MenuEvent, menu_popover},
+    popover::{Anchor, Menu, MenuAction, MenuEvent, menu_popover},
     theme::*,
 };
 use chrono::{Local, TimeZone};

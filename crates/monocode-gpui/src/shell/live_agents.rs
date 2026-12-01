@@ -1,6 +1,7 @@
 //! LiveAgentsPreview.tsx: the sidebar's card of working and unseen finished
 //! sessions, across every project.
 use super::*;
+use crate::ui::{icon, provider_icon};
 
 const LIVE_AGENT_MIN: usize = 2;
 const LIVE_AGENT_CAP: usize = 4;

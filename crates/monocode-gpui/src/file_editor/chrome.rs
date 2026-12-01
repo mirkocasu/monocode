@@ -1,4 +1,5 @@
 use super::FileEditor;
+use crate::ui::icon;
 use crate::{
     file_icons::file_type_icon,
     theme::*,

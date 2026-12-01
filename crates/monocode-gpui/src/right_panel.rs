@@ -90,7 +90,7 @@ pub(crate) struct ProjectTabs {
     drag: Option<TabDrag>,
     reveal: Option<TabReveal>,
     skip_click: bool,
-    tab_bounds: Vec<crate::popover::AnchorSlot>,
+    tab_bounds: Vec<crate::ui::AnchorSlot>,
 }
 
 pub(crate) enum StripEvent {
