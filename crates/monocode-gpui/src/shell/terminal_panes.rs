@@ -46,7 +46,7 @@ impl Shell {
             .filter_map(|terminal| {
                 let terminal = terminal.read(cx);
                 let process = terminal.foreground.as_deref()?;
-                Some((project_name(&terminal.cwd), process.to_owned()))
+                Some((basename(&terminal.cwd), process.to_owned()))
             })
             .collect::<Vec<_>>();
         let message = match running.as_slice() {
@@ -102,7 +102,7 @@ impl Shell {
                 .get(&pane)
                 .map(|t| t.read(cx).title.clone())
                 .filter(|t| !t.is_empty())
-                .unwrap_or_else(|| project_name(&state.cwd)),
+                .unwrap_or_else(|| basename(&state.cwd)),
         )
     }
 

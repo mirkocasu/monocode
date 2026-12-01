@@ -1,6 +1,6 @@
 //! Clock and time labels: Sidebar.tsx's relative session time, the footer's
 //! countdowns and local calendar dates.
-use chrono::{DateTime, TimeZone};
+use chrono::{DateTime, Local, NaiveDate, TimeZone};
 
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -68,6 +68,67 @@ where
         .unwrap_or_default()
 }
 
+/// The local calendar day of `ms`.
+pub fn local_day(ms: u64) -> Option<NaiveDate> {
+    DateTime::from_timestamp_millis(i64::try_from(ms).ok()?)
+        .map(|date| date.with_timezone(&Local).date_naive())
+}
+
+/// How long something took: "45s", "3m" or "3m 20s", to the nearest second
+/// and never less than a second.
+pub fn elapsed(ms: u64) -> String {
+    let seconds = ms.saturating_add(500).saturating_div(1000).max(1);
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds.is_multiple_of(60) {
+        format!("{}m", seconds / 60)
+    } else {
+        format!("{}m {}s", seconds / 60, seconds % 60)
+    }
+}
+
+/// `at` against `now`, in the words of Intl.RelativeTimeFormat: "5 minutes
+/// ago", "yesterday", "in 2 weeks". Empty for an unknown time, `0`.
+pub fn relative_phrase(at: i64, now: i64) -> String {
+    if at == 0 {
+        return String::new();
+    }
+    let mut value = (((at - now) as f64 / 1000.) + 0.5).floor();
+    let mut unit = "second";
+    for (step, name) in [
+        (60., "second"),
+        (60., "minute"),
+        (24., "hour"),
+        (7., "day"),
+        (4.34524, "week"),
+        (12., "month"),
+        (f64::INFINITY, "year"),
+    ] {
+        unit = name;
+        if value.abs() < step {
+            break;
+        }
+        value = ((value / step) + 0.5).floor();
+    }
+    let amount = value as i64;
+    match (unit, amount) {
+        ("second", 0) => "now".into(),
+        ("day", -1) => "yesterday".into(),
+        ("day", 1) => "tomorrow".into(),
+        ("week" | "month" | "year", -1) => format!("last {unit}"),
+        ("week" | "month" | "year", 1) => format!("next {unit}"),
+        _ => {
+            let count = amount.unsigned_abs();
+            let label = format!("{count} {unit}{}", if count == 1 { "" } else { "s" });
+            if amount > 0 {
+                format!("in {label}")
+            } else {
+                format!("{label} ago")
+            }
+        }
+    }
+}
+
 /// A countdown such as "3h 54m" or "6d 7h"; "now" once it has run out.
 pub fn duration(ms: i64) -> String {
     if ms <= 0 {
@@ -129,6 +190,31 @@ mod tests {
             relative(late_evening_utc, late_evening_utc + week),
             date_label(late_evening_utc)
         );
+    }
+
+    #[test]
+    fn elapsed_rounds_to_the_second_and_shows_minutes_once_there_are_some() {
+        assert_eq!(elapsed(0), "1s");
+        assert_eq!(elapsed(499), "1s");
+        assert_eq!(elapsed(12_400), "12s");
+        assert_eq!(elapsed(59_499), "59s");
+        assert_eq!(elapsed(59_500), "1m");
+        assert_eq!(elapsed(72_000), "1m 12s");
+        assert_eq!(elapsed(3_600_000), "60m");
+    }
+
+    #[test]
+    fn relative_phrases_read_like_the_inbox_timeline() {
+        let now = 1_700_000_000_000;
+        let minutes = |n: i64| now + n * 60_000;
+        assert_eq!(relative_phrase(0, now), "");
+        assert_eq!(relative_phrase(now, now), "now");
+        assert_eq!(relative_phrase(minutes(-1), now), "1 minute ago");
+        assert_eq!(relative_phrase(minutes(-120), now), "2 hours ago");
+        assert_eq!(relative_phrase(minutes(-24 * 60), now), "yesterday");
+        assert_eq!(relative_phrase(minutes(3 * 24 * 60), now), "in 3 days");
+        assert_eq!(relative_phrase(minutes(-7 * 24 * 60), now), "last week");
+        assert_eq!(relative_phrase(minutes(-60 * 24 * 60), now), "2 months ago");
     }
 
     #[test]

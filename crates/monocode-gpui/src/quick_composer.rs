@@ -377,7 +377,7 @@ impl QuickComposer {
         self.model = choice.model;
         self.effort = choice
             .effort
-            .or_else(|| crate::conversation::preferred_effort(self.kind.id(), cx));
+            .or_else(|| crate::pickers::preferred_effort(self.kind.id(), cx));
         self.fast = choice.fast;
         if self.cwd != choice.cwd {
             self.cwd = choice.cwd;
@@ -395,7 +395,7 @@ impl QuickComposer {
             format!(
                 "Start a {} session in {}…",
                 self.kind.label(),
-                crate::workspace::project_name(&self.cwd)
+                monocode_core::util::paths::basename(&self.cwd)
             )
         };
         self.input
@@ -424,7 +424,7 @@ impl QuickComposer {
     }
     fn set_model(&mut self, kind: Kind, model: Option<String>, cx: &mut Context<Self>) {
         if kind != self.kind {
-            self.effort = crate::conversation::preferred_effort(kind.id(), cx);
+            self.effort = crate::pickers::preferred_effort(kind.id(), cx);
             self.fast = false;
         }
         self.kind = kind;
@@ -720,9 +720,10 @@ impl QuickComposer {
             .collect()
     }
     fn project_label(&self, path: &str) -> String {
-        self.appearance
-            .get(path)
-            .map_or_else(|| crate::workspace::project_name(path), |a| a.label(path))
+        self.appearance.get(path).map_or_else(
+            || monocode_core::util::paths::basename(path),
+            |a| a.label(path),
+        )
     }
     fn step(&mut self, direction: isize, cx: &mut Context<Self>) {
         let count = match self.picker {
@@ -1677,7 +1678,7 @@ impl QuickComposer {
             }
         };
         let pick_down = pick.clone();
-        let effort_label: SharedString = crate::conversation::effort_name(&selected).into();
+        let effort_label: SharedString = crate::pickers::effort_name(&selected).into();
         Some(
             div()
                 .flex_shrink_0()
@@ -1759,7 +1760,7 @@ impl QuickComposer {
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.effort =
-                                        crate::conversation::preferred_effort(this.kind.id(), cx);
+                                        crate::pickers::preferred_effort(this.kind.id(), cx);
                                     this.fast = false;
                                     cx.notify();
                                 })),

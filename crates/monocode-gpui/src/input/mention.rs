@@ -27,9 +27,9 @@ impl MentionIcon {
             .strip_prefix('"')
             .and_then(|p| p.strip_suffix('"'))
             .map_or_else(|| path.to_owned(), |p| p.replace("\\\"", "\""));
-        let name = path.rsplit('/').next().unwrap_or(&path);
+        let name = monocode_core::util::paths::basename(&path);
         Some(Self::File(
-            format!("mi/{}.svg", crate::file_icons::file_icon_name(name)).into(),
+            format!("mi/{}.svg", crate::file_icons::file_icon_name(&name)).into(),
         ))
     }
 }

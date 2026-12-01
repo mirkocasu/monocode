@@ -181,11 +181,7 @@ pub(crate) fn launch(
         icon(glyph, 16.).text_color(color).into_any_element()
     };
     let project = view
-        .map(|v| {
-            std::path::Path::new(&v.cwd)
-                .file_name()
-                .map_or(v.cwd.clone(), |n| n.to_string_lossy().to_string())
-        })
+        .map(|v| monocode_core::util::paths::basename(&v.cwd))
         .unwrap_or_default();
     let harness = view.map(|v| v.harness.clone()).unwrap_or_default();
     div()

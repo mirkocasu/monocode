@@ -215,6 +215,16 @@ pub fn relative_to(path: &str, base: &str) -> Option<String> {
     Some(skip_chars(&normalized, base.chars().count() + 1).to_string())
 }
 
+/// The last component of `path`, ignoring trailing separators; `path` itself
+/// when it has none, as for `/` and `~`.
+pub fn basename(path: &str) -> String {
+    let normalized = normalize(path);
+    match normalized.rsplit('/').next() {
+        Some(name) if !name.is_empty() => name.into(),
+        _ => path.into(),
+    }
+}
+
 /// Path relative to `cwd` when it lives under the project, otherwise unchanged.
 pub fn display_path(path: &str, cwd: Option<&str>) -> String {
     let normalized = normalize(path);
@@ -420,6 +430,19 @@ mod tests {
         assert!(parse_remote_path("/local/repo").is_none());
         assert!(parse_remote_path("remote://env").is_none());
         assert!(parse_remote_path("remote:///repo").is_none());
+    }
+
+    #[test]
+    fn basename_is_the_last_component_whatever_the_separators() {
+        assert_eq!(basename("/Users/al/app"), "app");
+        assert_eq!(basename("/Users/al/app/"), "app");
+        assert_eq!(basename("app"), "app");
+        assert_eq!(basename(r"C:\work\app\"), "app");
+        assert_eq!(basename("remote://env/home/al/app/"), "app");
+        assert_eq!(basename("/Users/al/a\\b"), "a\\b");
+        assert_eq!(basename("/"), "/");
+        assert_eq!(basename("~"), "~");
+        assert_eq!(basename(""), "");
     }
 
     #[test]

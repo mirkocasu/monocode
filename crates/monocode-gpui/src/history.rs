@@ -440,7 +440,10 @@ impl History {
             .find(|r| r.color.is_some())
             .or(item.row.refs.first())
             .cloned();
-        let date = short_date(commit.timestamp);
+        let date = u64::try_from(commit.timestamp)
+            .ok()
+            .map(|seconds| monocode_core::time::date_label(seconds.saturating_mul(1000)))
+            .filter(|date| !date.is_empty());
         let graph = item.graph.clone();
         let width = if filtered {
             SWIMLANE_WIDTH * 2.
@@ -619,17 +622,6 @@ fn ref_pill(r: &git_graph::GraphRef) -> impl IntoElement {
             }))
         })
         .child(div().min_w_0().truncate().child(r.name.clone()))
-}
-
-/// `Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" })` in
-/// an English locale.
-fn short_date(timestamp: i64) -> Option<String> {
-    use chrono::{Datelike, Local, TimeZone};
-    let date = Local.timestamp_opt(timestamp, 0).single()?;
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    Some(format!("{} {}", MONTHS[date.month0() as usize], date.day()))
 }
 
 /// `color-mix(in oklab, color 70%, content)`: the detailed rows' softened ink.

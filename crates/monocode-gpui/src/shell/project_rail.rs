@@ -1143,7 +1143,7 @@ impl Shell {
             .and_then(Option::as_ref)
             .cloned();
         let appearance = self.appearance(&path);
-        let seed = workspace::project_name(&path);
+        let seed = basename(&path);
         let mark = if appearance.logo.is_some() {
             self.project_mark(&path, 16.)
         } else {

@@ -438,7 +438,7 @@ impl SettingsView {
                         .iter()
                         .find(|(p, _)| path_key(p) == path_key(path))
                         .map(|(_, n)| n.clone())
-                        .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path).into()),
+                        .unwrap_or_else(|| monocode_core::util::paths::basename(path)),
                     detail: path.into(),
                     kind: "local".into(),
                 });

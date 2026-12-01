@@ -1,6 +1,6 @@
 //! Port of src/features/mobile/ui/MobileSettings.tsx and PairPhoneDialog.tsx:
 //! the phones paired with this desktop, and the one-use code a new one scans.
-use crate::ui::icon;
+use crate::ui::{Feedback, icon};
 use crate::ui::{icon_action_sized as icon_action, secondary_button};
 use crate::{
     input::{self, Input},
@@ -52,8 +52,7 @@ pub(in crate::settings) struct MobileState {
     notice: Option<String>,
     /// The device whose removal is waiting for confirmation.
     removing: Option<String>,
-    copied: bool,
-    copied_reset: Option<Task<()>>,
+    copied: Feedback<()>,
     /// "Connect away from home" is open.
     away: bool,
     remote: Option<Entity<Input>>,
@@ -278,17 +277,12 @@ impl SettingsView {
 
     fn copy_invite(&mut self, url: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(url));
-        self.mobile.copied = true;
-        self.mobile.copied_reset = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(1500))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.mobile.copied = false;
-                cx.notify();
-            });
-        }));
-        cx.notify();
+        self.mobile.copied.flash(
+            (),
+            Duration::from_millis(1500),
+            |this| &mut this.mobile.copied,
+            cx,
+        );
     }
 
     fn invite_qr(&mut self, url: &str) -> Option<Arc<Qr>> {
@@ -896,17 +890,17 @@ impl SettingsView {
             .child(
                 pairing_icon_action(
                     "mobile-copy-link",
-                    if self.mobile.copied {
+                    if self.mobile.copied.is_shown(&()) {
                         "Copied pairing link"
                     } else {
                         "Copy pairing link"
                     },
-                    if self.mobile.copied {
+                    if self.mobile.copied.is_shown(&()) {
                         "check"
                     } else {
                         "response-copy"
                     },
-                    self.mobile.copied,
+                    self.mobile.copied.is_shown(&()),
                     expired,
                 )
                 .when(!expired, |d| {

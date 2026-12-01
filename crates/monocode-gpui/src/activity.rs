@@ -109,19 +109,6 @@ impl Element for Shimmer {
     }
 }
 
-/// A work icon by name, in `ink` when given. `monocode` is the app's own logo,
-/// for its tools, and keeps its colours.
-pub(crate) fn glyph(name: &'static str, side: f32, ink: Option<gpui::Hsla>) -> gpui::Div {
-    let frame = gpui::div().size(gpui::px(side)).flex_shrink_0();
-    if name == "monocode" {
-        return frame.child(gpui::img("monocode.png").size(gpui::px(side)));
-    }
-    let icon = crate::ui::icon(name, side);
-    frame.child(match ink {
-        Some(ink) => icon.text_color(ink),
-        None => icon,
-    })
-}
 pub(crate) fn file_icon(path: &str, side: f32) -> AnyElement {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     crate::file_icons::file_type_icon(name, false, false, side)

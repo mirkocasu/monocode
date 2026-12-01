@@ -13,11 +13,6 @@ pub(crate) const SHIFT: &str = if cfg!(target_os = "macos") {
     "Shift+"
 };
 
-/// The last component of a `/` path.
-pub(crate) fn basename(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
-}
-
 /// `1234567` as `1,234,567`.
 pub(crate) fn format_integer(value: i64) -> String {
     let digits = value.unsigned_abs().to_string();

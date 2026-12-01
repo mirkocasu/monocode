@@ -3,7 +3,7 @@ use super::*;
 use crate::ui::icon;
 use monocode_core::mono::habits::{Outcome, Run, Schedule};
 use monocode_core::mono::heartbeat;
-use monocode_core::time::now_ms;
+use monocode_core::time::{elapsed, now_ms};
 
 enum Claimed {
     Habit(Box<Habit>),
@@ -212,16 +212,6 @@ pub(super) struct HabitUi {
     pub(super) expanded: HashMap<(String, u64), Vec<crate::markdown::MarkdownRow>>,
 }
 
-fn duration(ms: u64) -> String {
-    let seconds = (ms.saturating_add(500) / 1000).max(1);
-    if seconds < 60 {
-        format!("{seconds}s")
-    } else if seconds.is_multiple_of(60) {
-        format!("{}m", seconds / 60)
-    } else {
-        format!("{}m {}s", seconds / 60, seconds % 60)
-    }
-}
 fn when(at: u64, now: u64) -> String {
     let Some(at) = chrono::DateTime::from_timestamp_millis(at as i64) else {
         return String::new();
@@ -439,7 +429,7 @@ impl Monos {
         let id = h.id.clone();
         let since = self.habit_running_since(h);
         let subtitle = if let Some(since) = since {
-            format!("Running now · {}", duration(now_ms().saturating_sub(since)))
+            format!("Running now · {}", elapsed(now_ms().saturating_sub(since)))
         } else if self.habit_busy(h) {
             "Starting…".into()
         } else if h.enabled {
@@ -699,7 +689,7 @@ impl Monos {
                         div()
                             .flex_shrink_0()
                             .text_color(content(0.4))
-                            .child(duration(now_ms().saturating_sub(since))),
+                            .child(elapsed(now_ms().saturating_sub(since))),
                     ),
             );
         }
@@ -783,7 +773,7 @@ impl Monos {
             "{}{}",
             when(run.at, now_ms()),
             if run.duration_ms > 0 {
-                format!(" · {}", duration(run.duration_ms))
+                format!(" · {}", elapsed(run.duration_ms))
             } else {
                 String::new()
             }
@@ -2032,7 +2022,5 @@ mod tests {
             grouped_habits(&[h], now, |_| None),
             [vec![0], vec![], vec![]]
         );
-        assert_eq!(duration(72_000), "1m 12s");
-        assert_eq!(duration(60_000), "1m");
     }
 }

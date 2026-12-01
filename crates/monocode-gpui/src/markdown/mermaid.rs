@@ -1,6 +1,6 @@
 //! Native Mermaid previews with a bounded cache shared across virtualized rows.
 use super::*;
-use crate::ui::icon_button;
+use crate::ui::{Feedback, icon_button};
 use gpui::{ClipboardItem, Context, IntoElement, RenderImage, RenderOnce, Subscription, Task};
 use mermaid_rs_renderer::{LayoutConfig, Theme, compute_layout, parse_mermaid_strict, render_svg};
 use std::{collections::VecDeque, time::Duration};
@@ -94,8 +94,7 @@ struct Preview {
     key: Option<PreviewKey>,
     result: Option<PreviewResult>,
     source: bool,
-    copied: bool,
-    copy_reset: Option<Task<()>>,
+    copied: Feedback<()>,
     task: Option<Task<()>>,
     _release: Option<Subscription>,
 }
@@ -108,18 +107,8 @@ impl Preview {
                 .unwrap_or(code)
                 .to_owned(),
         ));
-        self.copied = true;
-        cx.notify();
-        self.copy_reset = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(1500))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.copied = false;
-                this.copy_reset = None;
-                cx.notify();
-            });
-        }));
+        self.copied
+            .flash((), Duration::from_millis(1500), |this| &mut this.copied, cx);
     }
 
     fn clear_image(&mut self, cx: &mut App) {
@@ -142,8 +131,7 @@ impl Preview {
             return;
         }
         self.task = None;
-        self.copied = false;
-        self.copy_reset = None;
+        self.copied.clear(&());
         self.clear_image(cx);
         let key = (source.clone(), dark);
         self.key = Some(key.clone());
@@ -256,7 +244,7 @@ impl RenderOnce for Diagram {
             state.prepare(self.fence.code.clone(), !is_light(), cx)
         });
         let preview = state.read(cx);
-        let is_copied = preview.copied;
+        let is_copied = preview.copied.is_shown(&());
         let has_diagram = matches!(preview.result, Some(Ok(_)));
         let show_source = preview.source || matches!(preview.result, Some(Err(_)));
         let ratio = preview
@@ -438,7 +426,7 @@ mod tests {
     ) {
         let preview = cx.new(|_| Preview::default());
         preview.update(cx, |state, cx| state.copy("graph LR; A-->B\r\n", cx));
-        assert!(preview.read_with(cx, |state, _| state.copied));
+        assert!(preview.read_with(cx, |state, _| state.copied.is_shown(&())));
         assert_eq!(
             cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
                 .as_deref(),
@@ -450,10 +438,10 @@ mod tests {
         cx.run_until_parked();
         cx.executor().advance_clock(Duration::from_millis(1000));
         cx.run_until_parked();
-        assert!(preview.read_with(cx, |state, _| state.copied));
+        assert!(preview.read_with(cx, |state, _| state.copied.is_shown(&())));
         cx.executor().advance_clock(Duration::from_millis(500));
         cx.run_until_parked();
-        assert!(!preview.read_with(cx, |state, _| state.copied));
+        assert!(!preview.read_with(cx, |state, _| state.copied.is_shown(&())));
     }
     impl gpui::Render for Fixture {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {

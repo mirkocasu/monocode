@@ -18,6 +18,11 @@ enum Effect {
     Groups(String, monocode_core::session_groups::Groups),
     Archive(i64),
 }
+/// Whether two spellings of a project path name the same project.
+pub(super) fn same_project(a: &str, b: &str) -> bool {
+    monocode_core::files::path_key(a) == monocode_core::files::path_key(b)
+}
+
 impl Shell {
     pub(super) fn init_app_bridge(&mut self, cx: &mut Context<Self>) {
         if cx.is_test() {
@@ -157,10 +162,7 @@ impl Shell {
             .input
             .get("project")
             .and_then(Value::as_str)
-            .is_some_and(|p| {
-                monocode_core::files::path_key(p)
-                    != monocode_core::files::path_key(&caller.summary.cwd)
-            })
+            .is_some_and(|p| !same_project(p, &caller.summary.cwd))
         {
             return Err("Operator can only access this thread's project.".into());
         }
@@ -249,7 +251,7 @@ impl Shell {
             .session_summaries
             .get(&id)
             .ok_or("Session was not found in this project")?;
-        if monocode_core::files::path_key(&summary.cwd) != monocode_core::files::path_key(project) {
+        if !same_project(&summary.cwd, project) {
             return Err("Session is outside this project.".into());
         }
         if manage
@@ -283,7 +285,7 @@ impl Shell {
             caller
         };
         if self.workspace.tab_of(id).is_none()
-            || self.session_metadata(id, cx).summary.cwd != project
+            || !same_project(&self.session_metadata(id, cx).summary.cwd, project)
         {
             return Err("besideSessionId must be an open session pane in this project".into());
         }
@@ -317,7 +319,7 @@ impl Shell {
             .iter()
             .filter_map(|id| {
                 let metadata = self.session_metadata(*id, cx);
-                if metadata.summary.cwd != project
+                if !same_project(&metadata.summary.cwd, project)
                     || self
                         .monos
                         .as_ref()

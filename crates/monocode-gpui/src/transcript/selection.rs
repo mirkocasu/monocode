@@ -623,24 +623,19 @@ impl TranscriptView {
                     ),
                 )
             })
-            .when_some(
-                self.note_feedback
-                    .get(&turn)
-                    .and_then(|result| result.as_ref().err()),
-                |d, error| {
-                    d.child(
-                        div()
-                            .id("selection-note-error")
-                            .role(Role::Alert)
-                            .max_w(px(280.))
-                            .px_2p5()
-                            .py_1()
-                            .text_size(px(11.))
-                            .text_color(rgb(crate::ui::DANGER))
-                            .child(format!("Could not save note: {error}")),
-                    )
-                },
-            );
+            .when_some(self.note_error.get(&turn), |d, error| {
+                d.child(
+                    div()
+                        .id("selection-note-error")
+                        .role(Role::Alert)
+                        .max_w(px(280.))
+                        .px_2p5()
+                        .py_1()
+                        .text_size(px(11.))
+                        .text_color(rgb(crate::ui::DANGER))
+                        .child(format!("Could not save note: {error}")),
+                )
+            });
         let weak = cx.weak_entity();
         Some(
             popover("transcript-selection", Anchor::Point(position))

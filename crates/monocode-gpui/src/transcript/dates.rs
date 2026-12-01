@@ -12,10 +12,7 @@ pub(super) fn full_stamp(at: u64) -> String {
         .unwrap_or_default()
 }
 
-fn local_day(at: u64) -> Option<NaiveDate> {
-    DateTime::from_timestamp_millis(i64::try_from(at).ok()?)
-        .map(|date| date.with_timezone(&Local).date_naive())
-}
+use monocode_core::time::local_day;
 
 pub(crate) fn opens_stretch(at: Option<u64>, previous: Option<u64>) -> bool {
     let Some(at) = at.filter(|at| local_day(*at).is_some()) else {

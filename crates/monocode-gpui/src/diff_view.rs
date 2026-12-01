@@ -983,7 +983,7 @@ impl DiffView {
         let f = &self.files[file];
         let expanded = self.open.contains(&f.id);
         let busy = self.busy_id.as_ref() == Some(&f.id);
-        let name = f.path.rsplit('/').next().unwrap_or(&f.path).to_owned();
+        let name = monocode_core::util::paths::basename(&f.path);
         let directory = f
             .label
             .strip_suffix(&name)

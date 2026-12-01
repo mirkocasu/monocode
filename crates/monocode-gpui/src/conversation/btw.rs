@@ -1013,7 +1013,7 @@ impl Btw {
     fn effort_label(&self) -> Option<String> {
         self.active()
             .and_then(|thread| thread.effort.as_deref())
-            .map(effort_name)
+            .map(crate::pickers::effort_name)
     }
 }
 

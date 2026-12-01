@@ -26,9 +26,7 @@ pub struct ProjectAppearance {
 impl ProjectAppearance {
     pub fn label(&self, project: &str) -> String {
         if self.name.trim().is_empty() {
-            Path::new(project)
-                .file_name()
-                .map_or_else(|| project.into(), |s| s.to_string_lossy().into_owned())
+            crate::util::paths::basename(project)
         } else {
             self.name.clone()
         }

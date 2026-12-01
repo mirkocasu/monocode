@@ -2,13 +2,15 @@
 // ModelFlyout and SearchableProjectPicker.tsx's ProjectPickerPopover. Each
 // owns a search field; arrows and Enter in it move and pick in the list.
 use crate::ui::{icon, provider_icon};
-use crate::{input, theme::*, workspace::project_name};
+use crate::{input, theme::*};
 use gpui::{
     AnyElement, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, Hsla, Role,
     SharedString, Stateful, Subscription, Window, div, prelude::*, px,
 };
+use monocode_core::agent::AccessMode;
 use monocode_core::catalog::{self, Model};
 use monocode_core::provider::{self, Kind};
+use monocode_core::util::paths::basename;
 
 /// Friendly names used before a provider's live catalog arrives.
 pub(crate) const CLAUDE_MODELS: &[(&str, &str)] = &[
@@ -86,6 +88,41 @@ pub(crate) fn remember_model(kind: Kind, model: Option<String>, cx: &mut gpui::A
             prefs.recent_models.truncate(6);
         });
     }
+}
+/// The access mode the last composer pick left as the default for new chats.
+pub(crate) fn default_access(cx: &gpui::App) -> AccessMode {
+    cx.try_global::<crate::settings::Preferences>()
+        .and_then(|prefs| prefs.default_access.as_deref())
+        .map(AccessMode::from_id)
+        .unwrap_or_default()
+}
+pub(crate) fn remember_access(mode: AccessMode, cx: &mut gpui::App) {
+    if cx.has_global::<crate::settings::Preferences>() {
+        cx.update_global::<crate::settings::Preferences, _>(|prefs, _| {
+            prefs.default_access = Some(mode.id().into());
+        });
+    }
+}
+pub(crate) fn preferred_effort(provider: &str, cx: &gpui::App) -> Option<String> {
+    cx.try_global::<crate::settings::Preferences>()
+        .and_then(|prefs| prefs.provider_efforts.get(provider).cloned())
+}
+pub(crate) fn effort_name(value: &str) -> String {
+    match value {
+        "default" => "Default",
+        "none" => "None",
+        "minimal" => "Minimal",
+        "low" => "Low",
+        "medium" => "Medium",
+        "high" => "High",
+        "xhigh" => "Extra High",
+        "max" => "Max",
+        "ultra" => "Ultra",
+        "ultracode" => "Ultracode",
+        "ultrathink" => "Ultrathink",
+        other => other,
+    }
+    .into()
 }
 /// The accessible name of a row's favorite star.
 fn favorite_label(starred: bool, name: &str) -> String {
@@ -1576,7 +1613,7 @@ impl ProjectPicker {
     fn label(&self, path: &str) -> String {
         self.appearance
             .get(path)
-            .map_or_else(|| project_name(path), |a| a.label(path))
+            .map_or_else(|| basename(path), |a| a.label(path))
     }
     fn matches(&self, cx: &gpui::App) -> Vec<String> {
         let query = self.search.read(cx).text().trim().to_lowercase();

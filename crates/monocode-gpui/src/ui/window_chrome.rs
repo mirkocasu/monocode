@@ -3,7 +3,7 @@ use gpui::{
     WindowControlArea, div, point, prelude::*, px, size,
 };
 
-pub(super) const CONTROLS_WIDTH: f32 = 106.;
+pub(crate) const CONTROLS_WIDTH: f32 = 106.;
 
 // Windows uses the Tauri app's `WindowControls` glyphs.
 #[cfg(target_os = "windows")]
@@ -23,7 +23,7 @@ const RESTORE_ICON: &str = "copy";
 #[cfg(not(target_os = "windows"))]
 const CLOSE_ICON: &str = "close";
 
-pub(super) fn controls(
+pub(crate) fn controls(
     window: &Window,
     on_close: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
@@ -150,7 +150,7 @@ fn resize_regions(viewport: Size<Pixels>) -> [(ResizeEdge, CursorStyle, Bounds<P
     })
 }
 
-pub(super) fn resize_handles(window: &Window) -> Vec<AnyElement> {
+pub(crate) fn resize_handles(window: &Window) -> Vec<AnyElement> {
     if window.is_fullscreen()
         || window.is_maximized()
         || !matches!(
@@ -196,7 +196,7 @@ mod tests {
                 cx: &mut gpui::Context<Self>,
             ) -> impl IntoElement {
                 div().size_full().child(
-                    super::super::titlebar_drag_area()
+                    crate::ui::titlebar_drag_area()
                         .w_full()
                         .h(px(crate::theme::TITLE_BAR_HEIGHT))
                         .child(controls(

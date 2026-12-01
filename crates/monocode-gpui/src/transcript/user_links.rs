@@ -413,7 +413,12 @@ impl TranscriptView {
         let summary = details.as_ref().map(|d| d.body.clone()).unwrap_or_default();
         let updated = item
             .as_ref()
-            .map(|item| crate::inbox::relative_time(&item.updated_at))
+            .map(|item| {
+                monocode_core::time::relative_phrase(
+                    monocode_core::inbox::timestamp_ms(&item.updated_at),
+                    monocode_core::time::now_ms() as i64,
+                )
+            })
             .unwrap_or_default();
         let author = details
             .as_ref()

@@ -555,7 +555,7 @@ pub(crate) fn activity_face(glyph: &'static str) -> (Face, AnyElement, Hsla) {
         "bot" => (fill(0xA98BF5, 0x7246E0), white("bot", 12.), ink),
         other => (
             Face::Neutral,
-            crate::activity::glyph(other, 12., Some(tile_ink())).into_any_element(),
+            crate::ui::tool_glyph(other, 12., Some(tile_ink())).into_any_element(),
             tile_ink(),
         ),
     }

@@ -226,10 +226,7 @@ impl TranscriptView {
             .overflow_hidden();
         let mut parts = 0;
         if let Some(commit) = commit {
-            let copied = self
-                .copied_commit
-                .as_ref()
-                .is_some_and(|(hash, _)| *hash == commit.hash);
+            let copied = self.copied_commit.is_shown(&commit.hash);
             let hash = commit.hash.clone();
             subtitle = subtitle.child(
                 div()
@@ -264,21 +261,12 @@ impl TranscriptView {
                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(hash.clone()));
-                        let born = Instant::now();
-                        this.copied_commit = Some((hash.clone(), born));
-                        cx.notify();
-                        cx.spawn(async move |this, cx| {
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_secs(2))
-                                .await;
-                            let _ = this.update(cx, |this, cx| {
-                                if this.copied_commit.as_ref().is_some_and(|c| c.1 == born) {
-                                    this.copied_commit = None;
-                                    cx.notify();
-                                }
-                            });
-                        })
-                        .detach();
+                        this.copied_commit.flash(
+                            hash.clone(),
+                            super::RESPONSE_COPIED,
+                            |this| &mut this.copied_commit,
+                            cx,
+                        );
                     })),
             );
             parts += 1;

@@ -366,7 +366,7 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) {
         self.settings.access = mode;
-        super::remember_access(mode, cx);
+        crate::pickers::remember_access(mode, cx);
         self.save_settings(cx);
         cx.notify();
     }
@@ -525,7 +525,7 @@ impl Conversation {
             self.catalog.clear();
         }
         self.model = model;
-        self.settings.effort = super::preferred_effort(provider.id(), cx);
+        self.settings.effort = crate::pickers::preferred_effort(provider.id(), cx);
         self.settings.fast = false;
         self.settings.thinking = None;
         self.settings.service_tier = None;

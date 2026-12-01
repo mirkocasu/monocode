@@ -361,10 +361,7 @@ impl Shell {
                     .then(|| git.index.as_ref().and_then(|index| index.branch.clone()))
                     .flatten()
             });
-        let repo = std::path::Path::new(&session.summary.cwd)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(&session.summary.cwd);
+        let repo = basename(&session.summary.cwd);
         let git_label = if saved.is_some_and(|details| details.worktree_removed) {
             "No branch".to_string()
         } else {
