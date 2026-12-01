@@ -14,6 +14,7 @@ pub(super) struct State {
     pub service: Option<ServiceHandle>,
     pub open_requested: Option<u64>,
     opening: bool,
+    open_error: Option<String>,
     polling: bool,
     recovered: bool,
     started_before: i64,
@@ -33,6 +34,7 @@ impl Default for State {
             service: None,
             open_requested: None,
             opening: false,
+            open_error: None,
             polling: false,
             recovered: false,
             started_before: monocode_core::time::now_ms() as i64,
@@ -45,6 +47,14 @@ impl Default for State {
             retry_revision: Arc::new(AtomicU64::new(0)),
             session_automations: HashMap::new(),
         }
+    }
+}
+
+impl State {
+    /// Whether this failure to open is new. A failure that persists is retried
+    /// on every poll but reported once.
+    fn is_new_open_failure(&mut self, error: &str) -> bool {
+        self.open_error.replace(error.to_owned()).as_deref() != Some(error)
     }
 }
 
@@ -77,6 +87,7 @@ impl Shell {
                 this.automation_state.opening = false;
                 match result {
                     Ok((service, retries, sessions)) => {
+                        this.automation_state.open_error = None;
                         this.automation_state.session_automations = sessions;
                         this.automation_state.service = Some(service);
                         for item in retries {
@@ -104,8 +115,10 @@ impl Shell {
                         }
                     }
                     Err(error) => {
-                        this.error = Some(format!("Could not open automations: {error}"));
-                        cx.notify();
+                        if this.automation_state.is_new_open_failure(&error) {
+                            this.error = Some(format!("Could not open automations: {error}"));
+                            cx.notify();
+                        }
                     }
                 }
             });
@@ -425,6 +438,7 @@ impl Shell {
                 }
                 summary
             };
+            let previous_item = summary.work_item.clone();
             store.set_automation_id(summary.id, &launch.automation.id)?;
             if let Some(item) = automation_work_item(&launch.run) {
                 store.set_work_item(summary.id, Some(&item))?;
@@ -434,7 +448,7 @@ impl Shell {
                 store.save_agent_settings(summary.id, &settings)?;
             }
             let persisted = store.persisted_session_id(summary.id)?;
-            Ok::<_, String>((summary, settings, persisted))
+            Ok::<_, String>((summary, settings, persisted, previous_item))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -444,7 +458,7 @@ impl Shell {
                     this.automation_state.reserved.remove(&id);
                 }
                 match result {
-                    Ok((summary, settings, persisted)) => {
+                    Ok((summary, settings, persisted, previous_item)) => {
                         let id = summary.id;
                         if reuse.is_some()
                             && this
@@ -452,6 +466,13 @@ impl Shell {
                                 .get(&id)
                                 .is_none_or(|view| !view.read(cx).available_for_managed_run(cx))
                         {
+                            // The abandoned session keeps the work item it had before.
+                            let store = this.store.clone();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    locked(&store)?.set_work_item(id, previous_item.as_ref())
+                                })
+                                .detach();
                             let mut retry = due.clone();
                             retry.automation.reuse_session = false;
                             this.launch_automation(retry, reveal, cx);
@@ -650,4 +671,86 @@ fn automation_work_item(
     monocode_core::session_groups::parse_github_work_item(&format!(
         "https://github.com/{repo}/{kind}/{number}"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::tests::window;
+
+    #[test]
+    fn a_persistent_open_failure_is_reported_once() {
+        let mut state = State::default();
+        assert!(state.is_new_open_failure("locked"));
+        assert!(!state.is_new_open_failure("locked"));
+        assert!(state.is_new_open_failure("disk full"));
+        assert!(!state.is_new_open_failure("disk full"));
+    }
+
+    fn due_run(cwd: &str, session: i64) -> DueAutomationRun {
+        let parts = serde_json::json!({
+            "automation": {
+                "id": "auto-1", "name": "Triage", "prompt": "Triage", "harness": "codex",
+                "model": "gpt-5", "cwd": cwd, "workspaceMode": "current",
+                "reuseSession": true, "runtimeMode": "workspace-write",
+                "scheduleKind": "hourly", "minute": 0, "time": "09:00", "dayOfWeek": 1,
+                "missedRunGraceMinutes": 5, "enabled": true, "nextRunAt": 0,
+                "lastSessionId": session.to_string(), "createdAt": 0, "updatedAt": 0
+            },
+            "run": {
+                "id": "run-1", "automationId": "auto-1", "trigger": "event",
+                "scheduledFor": 0, "createdAt": 0, "status": "pending",
+                "eventKey": "github:pr:acme/app:7", "eventKind": "github"
+            }
+        });
+        DueAutomationRun {
+            automation: serde_json::from_value(parts["automation"].clone()).unwrap(),
+            run: serde_json::from_value(parts["run"].clone()).unwrap(),
+        }
+    }
+
+    #[gpui::test]
+    fn a_reused_session_that_turns_unavailable_keeps_its_work_item(cx: &mut gpui::TestAppContext) {
+        let (window, _, _) = window(cx);
+        let project = std::env::temp_dir().join(format!(
+            "monocode-automation-reuse-{}",
+            monocode_core::util::ids::new_id()
+        ));
+        std::fs::create_dir_all(&project).unwrap();
+        let cwd = project.to_string_lossy().into_owned();
+        let previous = monocode_core::session_groups::parse_github_work_item(
+            "https://github.com/acme/app/issues/3",
+        )
+        .unwrap();
+        let (id, store) = window
+            .update(cx, |shell, _, cx| {
+                let store = shell.store.clone();
+                let mut summary = locked(&store).unwrap().create("codex", &cwd).unwrap();
+                locked(&store)
+                    .unwrap()
+                    .set_work_item(summary.id, Some(&previous))
+                    .unwrap();
+                summary.work_item = Some(previous.clone());
+                shell.add(summary.clone(), cx);
+                shell.launch_automation(due_run(&cwd, summary.id), false, cx);
+                // The session is edited before the launch comes back.
+                let view = shell.sessions[&summary.id].clone();
+                view.update(cx, |view, cx| {
+                    view.input
+                        .update(cx, |input, cx| input.set_text("draft".into(), cx))
+                });
+                (summary.id, store)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let item = locked(&store)
+            .unwrap()
+            .sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.work_item);
+        assert_eq!(item, Some(previous));
+        let _ = std::fs::remove_dir_all(&project);
+    }
 }
