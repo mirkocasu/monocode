@@ -104,14 +104,15 @@ impl Motion {
         Self(Rc::new(Cell::new(Some(at))))
     }
     /// Eased progress, 0 to 1, of a step lasting `ms` that starts `delay` ms
-    /// in. Asks for another frame until it settles.
-    pub fn at(&self, delay: f32, ms: f32, window: &mut Window, cx: &App) -> f32 {
+    /// in. Keeps the view repainting on the shared clock until it settles; any
+    /// number of steps in one paint share its single frame.
+    pub fn at(&self, delay: f32, ms: f32, window: &mut Window, cx: &mut App) -> f32 {
         if cx.reduce_motion() {
             return 1.;
         }
-        let eased = self.progress(delay, ms, Instant::now());
+        let eased = self.progress(delay, ms, crate::motion::now(cx));
         if eased < 1. {
-            window.request_animation_frame();
+            crate::pulse::request(crate::pulse::Rate::Smooth, window, cx);
         }
         eased
     }
@@ -457,6 +458,60 @@ mod tests {
             Motion::default().progress(0., 1000., later),
             0.,
             "a new clock starts over"
+        );
+    }
+
+    #[gpui::test]
+    fn a_chart_entrance_leases_one_shared_frame_however_many_steps_it_has(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Context, Render, canvas, div, prelude::*};
+        use std::{cell::Cell, time::Duration};
+
+        struct Bars {
+            motion: Motion,
+            paints: Rc<Cell<usize>>,
+        }
+        impl Render for Bars {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let (motion, paints) = (self.motion.clone(), self.paints.clone());
+                div().size(px(100.)).child(
+                    canvas(
+                        |_, _, _| {},
+                        move |_, _, window, cx| {
+                            paints.set(paints.get() + 1);
+                            // One bar per category, each with its own delay.
+                            for bar in 0..8 {
+                                motion.at(bar as f32 * 30., 700., window, cx);
+                            }
+                        },
+                    )
+                    .size_full(),
+                )
+            }
+        }
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let paints = Rc::new(Cell::new(0));
+        let (_view, cx) = cx.add_window_view(|_, _| Bars {
+            motion: Motion::default(),
+            paints: paints.clone(),
+        });
+        cx.run_until_parked();
+        let first = paints.get();
+        assert!(first > 0);
+        let queued = cx.update(|window, cx| window.simulate_next_frame(cx));
+        assert_eq!(queued, 0, "no display-rate frame is requested per step");
+        assert!(cx.update(|_, cx| crate::pulse::running(cx)));
+        cx.executor().advance_clock(crate::motion::FRAME_30 * 3);
+        cx.run_until_parked();
+        assert!(paints.get() > first, "the entrance repaints on the clock");
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        cx.executor().advance_clock(crate::motion::FRAME_30 * 40);
+        cx.run_until_parked();
+        assert!(
+            !cx.update(|_, cx| crate::pulse::running(cx)),
+            "a finished entrance releases the clock"
         );
     }
 

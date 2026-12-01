@@ -5,6 +5,7 @@ use super::{
     pdf::{MAX_RASTER_PIXELS, PdfDocument},
     *,
 };
+use crate::motion::zoom;
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
@@ -12,9 +13,6 @@ use std::{
 
 const PAD: f32 = 16.;
 const GAP: f32 = 12.;
-const MIN_ZOOM: f32 = 0.1;
-const MAX_ZOOM: f32 = 8.;
-const ZOOM_STEP: f32 = 1.25;
 /// A rebuild is picked up once the file has been quiet this long, so a
 /// compiler that is still writing is not shown half-finished.
 const SETTLE: Duration = Duration::from_millis(300);
@@ -314,7 +312,7 @@ impl MediaPreview {
     pub(super) fn pdf_scale(&self) -> f32 {
         self.zoom.unwrap_or_else(|| {
             let widest = self.pdf_sizes().iter().map(|s| s.0).fold(1., f32::max);
-            ((self.pdf_view().0 - PAD * 2.) / widest).clamp(MIN_ZOOM, MAX_ZOOM)
+            ((self.pdf_view().0 - PAD * 2.) / widest).clamp(zoom::PDF.min, zoom::PDF.max)
         })
     }
     fn pdf_layout(&self) -> PdfLayout {
@@ -335,7 +333,7 @@ impl MediaPreview {
     ) {
         let before = self.pdf_layout();
         let old_scale = self.pdf_scale();
-        self.zoom = value.map(|v| v.clamp(MIN_ZOOM, MAX_ZOOM));
+        self.zoom = value.map(|v| v.clamp(zoom::PDF.min, zoom::PDF.max));
         let scale = self.pdf_scale();
         if let Some(bounds) = self.bounds.get() {
             let anchor = anchor
@@ -374,8 +372,12 @@ impl MediaPreview {
         let page = self.pdf_view().1 * 0.9;
         if modifiers.platform || modifiers.control {
             match e.keystroke.key.as_str() {
-                "+" | "=" => self.pdf_zoom_at(Some(self.pdf_scale() * ZOOM_STEP), self.pointer, cx),
-                "-" => self.pdf_zoom_at(Some(self.pdf_scale() / ZOOM_STEP), self.pointer, cx),
+                "+" | "=" => {
+                    self.pdf_zoom_at(Some(zoom::PDF.zoom_in(self.pdf_scale())), self.pointer, cx)
+                }
+                "-" => {
+                    self.pdf_zoom_at(Some(zoom::PDF.zoom_out(self.pdf_scale())), self.pointer, cx)
+                }
                 "0" => self.pdf_zoom_at(None, None, cx),
                 "up" => self.pdf_scroll_by(f32::NEG_INFINITY, cx),
                 "down" => self.pdf_scroll_by(f32::INFINITY, cx),
@@ -673,7 +675,9 @@ impl MediaPreview {
             })
             .child(
                 icon_action("pdf-zoom-out", "Zoom out", "minus", true).on_click(cx.listener(
-                    |this, _, _, cx| this.pdf_zoom_at(Some(this.pdf_scale() / ZOOM_STEP), None, cx),
+                    |this, _, _, cx| {
+                        this.pdf_zoom_at(Some(zoom::PDF.zoom_out(this.pdf_scale())), None, cx)
+                    },
                 )),
             )
             .child(
@@ -691,7 +695,9 @@ impl MediaPreview {
             )
             .child(
                 icon_action("pdf-zoom-in", "Zoom in", "plus", true).on_click(cx.listener(
-                    |this, _, _, cx| this.pdf_zoom_at(Some(this.pdf_scale() * ZOOM_STEP), None, cx),
+                    |this, _, _, cx| {
+                        this.pdf_zoom_at(Some(zoom::PDF.zoom_in(this.pdf_scale())), None, cx)
+                    },
                 )),
             )
     }

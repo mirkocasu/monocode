@@ -56,7 +56,8 @@ mod monos;
 mod notes;
 mod notifications;
 mod pane_layout;
-mod pane_motion;
+
+mod motion;
 mod particle_text;
 mod phase_tile;
 mod pickers;
@@ -70,7 +71,7 @@ mod pulse;
 mod questions;
 mod quick_composer;
 mod quick_open;
-mod reflow_motion;
+
 mod resource_pressure;
 mod response_actions;
 mod reveal;
@@ -86,7 +87,7 @@ mod shell;
 mod sound;
 mod syntax;
 mod tab_label;
-mod tab_motion;
+
 mod tab_tile;
 mod terminal;
 mod theme;

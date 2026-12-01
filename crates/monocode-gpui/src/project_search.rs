@@ -19,7 +19,6 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
 
 pub(crate) enum SearchEvent {
@@ -185,7 +184,7 @@ impl ProjectSearch {
             let check = self.cancel.clone();
             self.debounce = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor()
-                    .timer(Duration::from_millis(200))
+                    .timer(crate::motion::DEBOUNCE)
                     .await;
                 if !check.load(Ordering::Acquire) {
                     let _ = this.update(cx, |this, cx| this.start(options, cx));

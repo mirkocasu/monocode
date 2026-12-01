@@ -293,7 +293,7 @@ impl State {
             }
             if alive {
                 frame.previous = Some((transition.previous.clone(), transition.size, edge));
-                window.request_animation_frame();
+                crate::motion::paint_next_frame(window);
             } else {
                 self.transition = None;
             }
@@ -349,7 +349,14 @@ impl Element for ParticleText {
                 style: style.clone(),
                 transition: None,
             });
-            let frame = state.prepare(&self.text, style, bounds, Instant::now(), window, cx);
+            let frame = state.prepare(
+                &self.text,
+                style,
+                bounds,
+                crate::motion::now(cx),
+                window,
+                cx,
+            );
             (frame, state)
         })
     }

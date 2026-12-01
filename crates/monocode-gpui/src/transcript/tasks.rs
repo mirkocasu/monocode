@@ -5,10 +5,7 @@ use super::{
 };
 use crate::theme::*;
 use crate::ui::icon;
-use crate::{
-    markdown, markdown_model,
-    reveal::{Disclosure, Motion},
-};
+use crate::{markdown, markdown_model, motion::DisclosureMotion, reveal::Disclosure};
 use gpui::{
     AnyElement, Context, Pixels, Role, SharedString, Transformation, div, percentage, prelude::*,
     px, rgb,
@@ -189,13 +186,13 @@ struct StepGroup {
     source: usize,
 }
 struct StepArrival {
-    motion: Motion,
+    motion: DisclosureMotion,
     source: usize,
 }
 #[derive(Default)]
 struct PanelPart {
     open: Option<bool>,
-    motion: Option<Motion>,
+    motion: Option<DisclosureMotion>,
     source: usize,
 }
 impl AgentPanels {
@@ -281,7 +278,7 @@ impl AgentPanels {
             let queued = group.next.max(now);
             let wait = queued.duration_since(now).as_secs_f32();
             let pace = (0.48 * ((2. - wait) / (2. - 0.96)).min(1.)).max(0.16);
-            let mut motion = Motion::new(true, true, now);
+            let mut motion = DisclosureMotion::new(true, true, now);
             motion.start = queued;
             motion.duration = Duration::from_secs_f32(pace);
             group.next = queued + motion.duration;
@@ -330,7 +327,7 @@ impl TranscriptView {
         if self.visible && !cx.reduce_motion() {
             let now = Instant::now();
             part.motion = Some(part.motion.as_ref().map_or_else(
-                || Motion::phase(start, open, now),
+                || DisclosureMotion::phase(start, open, now),
                 |motion| motion.redirect(open, now),
             ));
         } else {

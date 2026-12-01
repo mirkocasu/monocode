@@ -3,7 +3,7 @@
 //! background tasks and queued messages sit, so it can be read without
 //! scrolling back to the reply.
 use super::*;
-use crate::pane_motion::PaneSlide;
+use crate::motion::slide::PaneSlide;
 use crate::ui::icon;
 use crate::ui::{format_integer, tabular};
 
@@ -27,11 +27,13 @@ impl ChangesShelf {
             return;
         }
         let to = if open { 1. } else { 0. };
-        let now = Instant::now();
-        *slide = Some(match slide.as_ref() {
-            Some(current) => current.retarget(to, now),
-            None => PaneSlide::new(1. - to, to, 40.),
-        });
+        *slide = Some(PaneSlide::toward(
+            slide.take(),
+            1. - to,
+            to,
+            40.,
+            Instant::now(),
+        ));
     }
 
     /// How far open the card is while a slide runs (`Some`), or whether it

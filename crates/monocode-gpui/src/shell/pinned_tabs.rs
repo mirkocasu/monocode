@@ -4,24 +4,25 @@
 //! comes over them, pushing the strip's tabs along. Each card's title
 //! shows beneath it on hover.
 use super::*;
+use crate::motion::Tween;
 use crate::tab_tile::{FanCard, fan_card, fan_tile, fan_width};
 use crate::ui::icon;
 use crate::workspace::TitleTab;
+use std::time::{Duration, Instant};
 
-/// How long the deck takes to fan out or gather back, in seconds.
-const FAN_DURATION: f32 = 0.24;
+/// How long the deck takes to fan out or gather back.
+const FAN_DURATION: Duration = Duration::from_millis(240);
 /// Between the deck and the strip's first tab, split by a hairline.
 const DOCK_GAP: f32 = 6.;
 /// The most pins that sit in a plain row; more gather into a deck.
 const ROW_MAX: usize = 3;
 
-/// The deck's fan: where it was heading, from where, and since when.
+/// The deck's fan: whether it is heading open, and how far along it is.
 pub(super) struct PinFan {
     /// Whether the pointer is over the deck.
     hovered: bool,
     open: bool,
-    from: f32,
-    start: std::time::Instant,
+    fan: Tween,
 }
 
 impl Default for PinFan {
@@ -29,8 +30,7 @@ impl Default for PinFan {
         Self {
             hovered: false,
             open: false,
-            from: 0.,
-            start: std::time::Instant::now(),
+            fan: Tween::settled(0., Instant::now()),
         }
     }
 }
@@ -38,27 +38,21 @@ impl Default for PinFan {
 impl PinFan {
     /// How far the deck has fanned out (eased, 0 to 1), and whether it is
     /// still moving.
-    fn at(&self, now: std::time::Instant, reduced: bool) -> (f32, bool) {
-        let to = if self.open { 1. } else { 0. };
+    fn at(&self, now: Instant, reduced: bool) -> (f32, bool) {
         if reduced {
-            return (to, false);
+            return (if self.open { 1. } else { 0. }, false);
         }
-        let t = now.saturating_duration_since(self.start).as_secs_f32() / FAN_DURATION;
-        if t >= 1. {
-            return (to, false);
-        }
-        let eased = crate::reveal::bezier(t, 0.22, 1., 0.36, 1.);
-        (self.from + (to - self.from) * eased, true)
+        let (value, done) = self.fan.at(now);
+        (value, !done)
     }
 
-    fn set(&mut self, open: bool, reduced: bool) {
+    fn set(&mut self, open: bool, reduced: bool, now: Instant) {
         if self.open == open {
             return;
         }
-        let now = std::time::Instant::now();
-        self.from = self.at(now, reduced).0;
+        let from = self.at(now, reduced).0;
         self.open = open;
-        self.start = now;
+        self.fan = Tween::new(from, if open { 1. } else { 0. }, now, FAN_DURATION);
     }
 }
 
@@ -67,7 +61,7 @@ impl PinFan {
 #[derive(Default)]
 pub(super) struct PinDeck {
     front: Option<TitleTab>,
-    shuffle: Option<(TitleTab, std::time::Instant)>,
+    shuffle: Option<(TitleTab, Instant)>,
 }
 
 /// What a pinned card shows.
@@ -191,8 +185,9 @@ impl Shell {
         });
         let (fan, moving) = if stacks {
             let open = self.pin_fan.hovered || menu_on_pin;
-            self.pin_fan.set(open, reduced);
-            self.pin_fan.at(std::time::Instant::now(), reduced)
+            let now = crate::motion::now(cx);
+            self.pin_fan.set(open, reduced, now);
+            self.pin_fan.at(now, reduced)
         } else {
             self.pin_fan = PinFan {
                 hovered: self.pin_fan.hovered,
@@ -215,7 +210,7 @@ impl Shell {
                 pinned.iter().position(|p| p == kept)
             })
             .unwrap_or(0);
-        let now = std::time::Instant::now();
+        let now = crate::motion::now(cx);
         if self.pin_deck.front.as_ref() != Some(&pinned[top]) {
             let was = self.pin_deck.front.replace(pinned[top].clone());
             self.pin_deck.shuffle = was

@@ -74,13 +74,12 @@ impl PhaseTile {
     /// How far the glyph has turned into the chevron, eased (0 glyph, 1
     /// chevron), and whether it is still moving. Reduced motion snaps to the
     /// target.
-    fn step(&mut self, reduced: bool) -> (f32, bool) {
+    fn step(&mut self, reduced: bool, now: Instant) -> (f32, bool) {
         let wanted = self.open || self.hovered;
         if reduced {
             self.morph = None;
             return (if wanted { 1. } else { 0. }, false);
         }
-        let now = Instant::now();
         let progress =
             |at: Instant| (now.saturating_duration_since(at).as_secs_f32() / MORPH).min(1.);
         match self.morph {
@@ -103,14 +102,14 @@ impl PhaseTile {
         if !on && t >= 1. {
             self.morph = None;
         }
-        let eased = crate::reveal::bezier(t, 0.22, 1., 0.36, 1.);
+        let eased = crate::motion::ease_out(t);
         (if on { eased } else { 1. - eased }, t < 1.)
     }
 }
 
 impl Render for PhaseTile {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (morph, moving) = self.step(cx.reduce_motion());
+        let (morph, moving) = self.step(cx.reduce_motion(), crate::motion::now(cx));
         if moving {
             window.request_animation_frame();
         }
@@ -158,11 +157,11 @@ mod tests {
     fn reduced_motion_snaps_the_chevron_without_asking_for_frames() {
         let mut tile = PhaseTile::new(0);
         tile.hovered = true;
-        assert_eq!(tile.step(true), (1., false));
+        assert_eq!(tile.step(true, Instant::now()), (1., false));
         tile.hovered = false;
-        assert_eq!(tile.step(true), (0., false));
+        assert_eq!(tile.step(true, Instant::now()), (0., false));
         tile.hovered = true;
-        let (_, moving) = tile.step(false);
+        let (_, moving) = tile.step(false, Instant::now());
         assert!(moving, "full motion still slides");
     }
 }

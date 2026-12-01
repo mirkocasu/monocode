@@ -297,7 +297,7 @@ impl SearchView {
         }
         self.debounce = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(200))
+                .timer(crate::motion::DEBOUNCE)
                 .await;
             let _ = this.update(cx, |this, cx| this.start(cx));
         }));

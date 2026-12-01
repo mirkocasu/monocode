@@ -12,6 +12,8 @@ pub(crate) struct PaneSlide {
     start: Cell<Option<Instant>>,
     #[cfg(test)]
     fixed_elapsed: Cell<Option<std::time::Duration>>,
+    #[cfg(test)]
+    rebase: Cell<Option<std::time::Duration>>,
 }
 
 impl PaneSlide {
@@ -32,6 +34,23 @@ impl PaneSlide {
             start: Cell::new(None),
             #[cfg(test)]
             fixed_elapsed: Cell::new(None),
+            #[cfg(test)]
+            rebase: Cell::new(None),
+        }
+    }
+
+    /// A slide from `from` to `to` over `distance` pixels, or the one that
+    /// was `previous` turned toward `to` from where it has got to.
+    pub(crate) fn toward(
+        previous: Option<Self>,
+        from: f32,
+        to: f32,
+        distance: f32,
+        now: Instant,
+    ) -> Self {
+        match previous {
+            Some(slide) => slide.retarget(to, now),
+            None => Self::new(from, to, distance),
         }
     }
 
@@ -57,6 +76,10 @@ impl PaneSlide {
     fn sample(&self, now: Instant) -> (f32, f32, bool) {
         // Starting at first paint prevents construction/loading time from
         // skipping the opening frames. No timer competes with display refresh.
+        #[cfg(test)]
+        if let Some(elapsed) = self.rebase.take() {
+            self.start.set(Some(now - elapsed));
+        }
         let start = self.start.get().unwrap_or(now);
         self.start.set(Some(start));
         let t = now.saturating_duration_since(start).as_secs_f32();
@@ -84,10 +107,12 @@ impl PaneSlide {
         (value, velocity, false)
     }
 
+    /// Puts the slide `elapsed` into its motion as of the next time it is
+    /// sampled, running on from there.
     #[cfg(test)]
     pub(crate) fn elapsed(&self, elapsed: std::time::Duration) {
         self.fixed_elapsed.set(None);
-        self.start.set(Some(Instant::now() - elapsed));
+        self.rebase.set(Some(elapsed));
     }
     #[cfg(test)]
     pub(crate) fn freeze_elapsed(&self, elapsed: std::time::Duration) {
@@ -104,7 +129,7 @@ impl PaneReveal {
         let start = self.start.get().unwrap_or(now);
         self.start.set(Some(start));
         let t = (now.saturating_duration_since(start).as_secs_f32() / 0.14).clamp(0., 1.);
-        (1. - (1. - t).powi(3), t >= 1.)
+        (super::cubic_out(t), t >= 1.)
     }
 }
 

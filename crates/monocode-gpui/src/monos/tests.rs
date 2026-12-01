@@ -558,6 +558,7 @@ fn details_panel_stops_watching_git(cx: &mut TestAppContext) {
     s.manager
         .update(visual, |m, cx| m.select_overview(OverviewTab::Changes, cx));
     visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_secs(1));
     visual.refresh().unwrap();
     assert!(
         s.manager
@@ -569,6 +570,7 @@ fn details_panel_stops_watching_git(cx: &mut TestAppContext) {
         })
         .unwrap();
     visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_secs(1));
     visual.refresh().unwrap();
     assert!(
         !s.manager
@@ -577,6 +579,7 @@ fn details_panel_stops_watching_git(cx: &mut TestAppContext) {
     s.manager
         .update(visual, |_, cx| cx.emit(ShowDetails(s.id.clone())));
     visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_secs(1));
     visual.refresh().unwrap();
     assert!(
         s.manager

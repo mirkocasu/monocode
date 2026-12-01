@@ -867,9 +867,9 @@ impl QuickComposer {
             return (to, 1., false);
         }
         window.request_animation_frame();
-        let grow = crate::reveal::bezier(elapsed / PICKER_RESIZE, 0.22, 1., 0.36, 1.);
+        let grow = crate::motion::ease_out(elapsed / PICKER_RESIZE);
         // `ease-out`, held at zero through the 40ms delay.
-        let fade = crate::reveal::bezier(
+        let fade = crate::motion::bezier(
             ((elapsed - PICKER_FADE_DELAY) / PICKER_FADE).clamp(0., 1.),
             0.,
             0.,

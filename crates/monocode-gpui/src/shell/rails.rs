@@ -3,7 +3,8 @@
 //! its row. Each rail opens while its thread, or one of the thread's
 //! sessions, is in view, chosen or working, and RevealHeight grows it in.
 use super::*;
-use crate::reveal::{Disclosure, bezier};
+use crate::motion::{Tween, bezier};
+use crate::reveal::Disclosure;
 use crate::ui::{icon, provider_icon};
 use std::time::{Duration, Instant};
 
@@ -32,24 +33,37 @@ pub(crate) struct Rails {
 #[derive(Clone, Copy)]
 struct Motion {
     open: bool,
-    from: f32,
-    start: Instant,
+    tween: Tween,
+}
+fn open_curve(t: f32) -> f32 {
+    bezier(t, 0.2, 0., 0., 1.)
+}
+fn close_curve(t: f32) -> f32 {
+    bezier(t, 0.4, 0., 1., 1.)
 }
 impl Motion {
-    fn value(&self, now: Instant) -> f32 {
-        let (duration, curve) = if self.open {
-            (OPEN, (0.2, 0., 0., 1.))
+    /// A rail growing or folding from where it shows (`from`) at `start`.
+    fn new(open: bool, from: f32, start: Instant) -> Self {
+        let (duration, curve): (_, fn(f32) -> f32) = if open {
+            (OPEN, open_curve)
         } else {
-            (CLOSE, (0.4, 0., 1., 1.))
+            (CLOSE, close_curve)
         };
-        let t = (now.saturating_duration_since(self.start).as_secs_f32() / duration.as_secs_f32())
-            .clamp(0., 1.);
-        let eased = bezier(t, curve.0, curve.1, curve.2, curve.3);
-        let target = if self.open { 1. } else { 0. };
-        self.from + (target - self.from) * eased
+        let to = if open { 1. } else { 0. };
+        Self {
+            open,
+            tween: Tween::eased(from, to, start, duration, curve),
+        }
     }
-    fn settled(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.start) >= if self.open { OPEN } else { CLOSE }
+    /// A rail that is simply there.
+    fn settled(open: bool, now: Instant) -> Self {
+        Self {
+            open,
+            tween: Tween::settled(if open { 1. } else { 0. }, now),
+        }
+    }
+    fn value(&self, now: Instant) -> f32 {
+        self.tween.at(now).0
     }
 }
 
@@ -145,7 +159,7 @@ impl Shell {
         } else {
             self.started_groups(ids)
         };
-        let now = Instant::now();
+        let now = crate::motion::now(cx);
         let mut animating = false;
         let mut seen = HashSet::new();
         for &id in ids {
@@ -157,34 +171,20 @@ impl Shell {
             let reduced = cx.reduce_motion();
             match self.rails.motions.get(&id).copied() {
                 None => {
-                    self.rails.motions.insert(
-                        id,
-                        Motion {
-                            open,
-                            from: if open { 1. } else { 0. },
-                            start: now - OPEN,
-                        },
-                    );
+                    self.rails.motions.insert(id, Motion::settled(open, now));
                 }
                 Some(motion) if motion.open != open => {
-                    let from = if reduced {
-                        if open { 1. } else { 0. }
+                    let motion = if reduced {
+                        Motion::settled(open, now)
                     } else {
-                        motion.value(now)
+                        Motion::new(open, motion.value(now), now)
                     };
-                    self.rails.motions.insert(
-                        id,
-                        Motion {
-                            open,
-                            from,
-                            start: if reduced { now - OPEN } else { now },
-                        },
-                    );
+                    self.rails.motions.insert(id, motion);
                 }
                 _ => {}
             }
             // A working agent's spinner keeps itself turning on the shared clock.
-            animating |= !self.rails.motions[&id].settled(now);
+            animating |= !self.rails.motions[&id].tween.done(now);
         }
         self.rails.motions.retain(|id, _| seen.contains(id));
         let summaries = &self.orchestration_summaries;
@@ -201,7 +201,7 @@ impl Shell {
         if animating && self.rails.frames.is_none() {
             self.rails.frames = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor()
-                    .timer(Duration::from_millis(16))
+                    .timer(crate::motion::FRAME_60)
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     this.rails.frames = None;
@@ -232,7 +232,7 @@ impl Shell {
                 self.session_row_with(id, false, None, cx)
             };
         };
-        let now = Instant::now();
+        let now = crate::motion::now(cx);
         let progress = self.rails.motions.get(&id).map_or(0., |m| m.value(now));
         let open = self.rails.motions.get(&id).is_some_and(|m| m.open);
         let row = self.session_row_with(id, nested, Some((&rail, open)), cx);
@@ -1014,10 +1014,10 @@ mod tests {
     fn bounds(cx: &mut VisualTestContext, selector: String) -> Option<gpui::Bounds<Pixels>> {
         cx.debug_bounds(Box::leak(selector.into_boxed_str()))
     }
-    /// Rail motion runs on the wall clock, as the window's frames do.
     fn settle(window: gpui::WindowHandle<Shell>, cx: &mut VisualTestContext) {
         for _ in 0..2 {
-            std::thread::sleep(OPEN + Duration::from_millis(20));
+            cx.executor()
+                .advance_clock(OPEN + Duration::from_millis(20));
             window
                 .update(cx, |shell, _, cx| {
                     shell.invalidate_chrome(cx);
@@ -1087,7 +1087,7 @@ mod tests {
         // Clicking the orchestrator opens its agents and folds the other rail;
         // the click does not also land on an agent that grows in under it.
         let row = bounds(cx, format!("sidebar-session-{other}")).unwrap();
-        let clicked = Instant::now();
+        let clicked = cx.executor().now();
         cx.simulate_click(row.center(), Default::default());
         cx.run_until_parked();
         window
@@ -1101,10 +1101,10 @@ mod tests {
             .unwrap();
         // A motion that starts at the click, rather than one already settled.
         assert!(
-            opening.open && opening.start >= clicked,
+            opening.open && opening.tween.start() >= clicked,
             "the rail grows in"
         );
-        assert!(opening.value(opening.start) < 0.01);
+        assert!(opening.value(opening.tween.start()) < 0.01);
         settle(window, cx);
         let agent = bounds(cx, format!("rail-agent-{other}-0")).expect("its agents show");
         window

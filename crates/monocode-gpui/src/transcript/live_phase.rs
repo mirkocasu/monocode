@@ -43,7 +43,7 @@ struct Edges {
 impl Edges {
     fn value(&self, now: Instant) -> (f32, f32) {
         let progress = self.changed.map_or(1., |at| {
-            crate::reveal::bezier(
+            crate::motion::bezier(
                 (now.duration_since(at).as_secs_f32() / 0.16).min(1.),
                 0.,
                 0.,
@@ -449,7 +449,11 @@ mod tests {
                 for motion in view.motions.values_mut() {
                     assert_eq!(motion.group, Some(1));
                     assert!(!motion.opening);
-                    *motion = crate::reveal::Motion::phase(1, false, now - Duration::from_secs(25));
+                    *motion = crate::motion::DisclosureMotion::phase(
+                        1,
+                        false,
+                        now - Duration::from_secs(25),
+                    );
                     motion.duration = Duration::from_secs(100);
                 }
                 view.visible = false;

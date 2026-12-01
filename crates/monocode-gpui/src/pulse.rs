@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TICK: Duration = Duration::from_millis(33);
+const TICK: Duration = crate::motion::FRAME_30;
 /// A hidden app's loops tick this many times slower.
 const BACKGROUND_STRIDE: u64 = 8;
 

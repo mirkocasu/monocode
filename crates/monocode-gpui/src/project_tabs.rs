@@ -1,4 +1,5 @@
 //! Compact project tool tabs shared by the rounded and expanded layouts.
+use crate::motion::{Tween, bezier};
 use crate::ui::icon;
 use crate::{right_panel::RightTab, theme::*};
 use gpui::{App, MouseButton, Role, Stateful, Window, div, prelude::*, px};
@@ -9,15 +10,20 @@ const TAB_TEXT_SIZE: f32 = 12.;
 pub(crate) struct TabReveal<T = RightTab> {
     open: T,
     closing: T,
-    start: Instant,
+    reveal: Tween,
+}
+
+/// TabButton's duration-200 ease-out on the label's grid track.
+fn label_curve(t: f32) -> f32 {
+    bezier(t, 0., 0., 0.58, 1.)
 }
 
 impl<T: Copy + PartialEq> TabReveal<T> {
-    pub(crate) fn new(open: T, closing: T) -> Self {
+    pub(crate) fn new(open: T, closing: T, now: Instant) -> Self {
         Self {
             open,
             closing,
-            start: Instant::now(),
+            reveal: Tween::eased(0., 1., now, crate::motion::MOTION, label_curve),
         }
     }
 
@@ -25,15 +31,11 @@ impl<T: Copy + PartialEq> TabReveal<T> {
         if self.open != current || cx.reduce_motion() {
             return None;
         }
-        // TabButton's duration-200 ease-out on the label's grid track.
-        let t = self.start.elapsed().as_secs_f32() / 0.2;
-        if t < 1. {
+        let (progress, done) = self.reveal.at(crate::motion::now(cx));
+        if !done {
             window.request_animation_frame();
         }
-        Some((
-            self.closing,
-            crate::reveal::bezier(t.clamp(0., 1.), 0., 0., 0.58, 1.),
-        ))
+        Some((self.closing, progress))
     }
 }
 

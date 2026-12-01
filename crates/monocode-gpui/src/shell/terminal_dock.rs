@@ -1,7 +1,8 @@
 // The dock's tab strip (ProjectTerminalDock.tsx over SurfaceTabs.tsx) and the
 // footer's terminal controls (UsageFooter.tsx's Terminal button and
 // RunningTerminalChip).
-use super::{DragSource, MenuTarget, PaneDrag, Shell, TabShift};
+use super::{DragSource, MenuTarget, PaneDrag, Shell};
+use crate::motion::reorder::Reorder;
 use crate::ui::{icon, icon_button};
 use crate::{
     popover::{Anchor, MenuAction, MenuItem, MenuStyle},
@@ -10,14 +11,11 @@ use crate::{
     workspace::{DockSide, TerminalDock},
 };
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, EntityId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, Point, Role, SharedString, StyleRefinement, Task, Window, div, point,
-    prelude::*, px, rgb,
+    AnyElement, App, Context, Entity, EntityId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    Pixels, Point, Role, SharedString, StyleRefinement, Task, Window, div, point, prelude::*, px,
+    rgb,
 };
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 /// useAnimatedReorder's drag of one dock tab along the strip.
 pub(super) struct DockTabDrag {
@@ -25,12 +23,7 @@ pub(super) struct DockTabDrag {
     /// drag into a pane drag that can drop the terminal in a split or on
     /// the title strip.
     start: Point<Pixels>,
-    from: usize,
-    to: usize,
-    origin: Pixels,
-    offset: Pixels,
-    active: bool,
-    bounds: Vec<Bounds<Pixels>>,
+    reorder: Reorder<EntityId>,
 }
 
 /// How far off the dock's strip a tab must be pulled before it can leave
@@ -138,48 +131,17 @@ fn chip_label<'a>(processes: impl IntoIterator<Item = &'a str>) -> String {
         .join(" · ")
 }
 
-/// Where a tab is drawn now, easing toward `target` (the title strip's
-/// `eased_shift`).
-fn eased_shift(
-    shifts: &mut HashMap<EntityId, TabShift>,
-    id: EntityId,
-    target: f32,
-    follow: bool,
-    reduced: bool,
-) -> (f32, bool) {
-    let now = Instant::now();
-    if follow || reduced {
-        shifts.remove(&id);
-        return (target, false);
-    }
-    let current = shifts.get(&id).map(|s| s.at(now));
-    if current.is_none_or(|_| shifts[&id].to != target) {
-        let from = current.map_or(0., |(value, _)| value);
-        if from == target {
-            shifts.remove(&id);
-            return (target, false);
-        }
-        shifts.insert(
-            id,
-            TabShift {
-                from,
-                to: target,
-                start: now,
-            },
-        );
-    }
-    let (value, done) = shifts[&id].at(now);
-    if done && target == 0. {
-        shifts.remove(&id);
-    }
-    (value, !done)
-}
-
 impl Shell {
     fn live_terminals(&self) -> Vec<Entity<Terminal>> {
         self.terminals
             .get(&self.workspace.project)
             .cloned()
+            .unwrap_or_default()
+    }
+    fn live_terminal_ids(&self) -> Vec<EntityId> {
+        self.terminals
+            .get(&self.workspace.project)
+            .map(|live| live.iter().map(Entity::entity_id).collect())
             .unwrap_or_default()
     }
     fn running_terminals(&self, cx: &App) -> Vec<Running> {
@@ -440,37 +402,33 @@ impl Shell {
     ) {
         self.dock_skip_click = false;
         self.select_terminal(ix, window, cx);
-        let count = self.live_terminals().len();
-        if count == 0 {
-            return;
-        }
-        let bounds: Vec<_> = (0..count)
+        let ids = self.live_terminal_ids();
+        let bounds: Vec<_> = (0..ids.len())
             .filter_map(|ix| self.dock_tab_scroll.bounds_for_item(ix))
             .collect();
-        if bounds.len() != count {
+        let Some(reorder) = Reorder::start(ids, bounds, ix, event.position.x) else {
             return;
-        }
+        };
         self.dock_drag = Some(DockTabDrag {
             start: event.position,
-            from: ix,
-            to: ix,
-            origin: event.position.x,
-            offset: px(0.),
-            active: false,
-            bounds,
+            reorder,
         });
     }
     pub(super) fn move_dock_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some(drag) = self.dock_drag.as_mut() else {
+        if self.dock_drag.is_none() {
             return;
-        };
-        if event.pressed_button != Some(MouseButton::Left) {
+        }
+        // A terminal closed or added since the press leaves the drag's slots
+        // describing another strip.
+        let ids = self.live_terminal_ids();
+        let drag = self.dock_drag.as_mut().expect("checked above");
+        if event.pressed_button != Some(MouseButton::Left) || !drag.reorder.matches(&ids) {
             self.dock_drag = None;
             cx.notify();
             return;
         }
         if (event.position.y - drag.start.y).abs() > DOCK_PULL {
-            let (source, start) = (DragSource::DockTerminal(drag.from), drag.start);
+            let (source, start) = (DragSource::DockTerminal(drag.reorder.from), drag.start);
             self.dock_drag = None;
             self.dock_skip_click = true;
             self.tab_drag = None;
@@ -485,106 +443,47 @@ impl Shell {
             cx.notify();
             return;
         }
-        let delta = event.position.x - drag.origin;
-        if delta.abs() < px(4.) && !drag.active {
+        if drag.reorder.moved(event.position.x, false).is_none() {
             return;
         }
-        drag.active = true;
         self.dock_skip_click = true;
-        let start = drag.bounds[drag.from].left();
-        drag.offset = delta.clamp(
-            drag.bounds[0].left() - start,
-            drag.bounds.last().unwrap().left() - start,
-        );
-        let at = start + drag.offset;
-        drag.to = drag
-            .bounds
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| {
-                (a.left() - at)
-                    .abs()
-                    .partial_cmp(&(b.left() - at).abs())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map_or(drag.from, |(ix, _)| ix);
         cx.notify();
     }
     pub(super) fn finish_dock_drag(&mut self, cx: &mut Context<Self>) {
         let Some(drag) = self.dock_drag.take() else {
             return;
         };
-        if !drag.active || drag.from == drag.to {
+        let reorder = drag.reorder;
+        if !reorder.active || reorder.from == reorder.to {
+            cx.notify();
+            return;
+        }
+        // The strip may have changed since the press; its indices then mean
+        // other terminals, and the order stays as it is.
+        if !reorder.matches(&self.live_terminal_ids()) {
+            self.dock_shifts.clear();
             cx.notify();
             return;
         }
         let project = self.workspace.project.clone();
-        let now = Instant::now();
-        let live = self.live_terminals();
-        // Each tab glides from where it is drawn into its new slot.
-        let drawn: Vec<(EntityId, f32)> = live
-            .iter()
-            .enumerate()
-            .map(|(ix, t)| {
-                let id = t.entity_id();
-                let shift = self.dock_shifts.get(&id).map_or(0., |s| s.at(now).0);
-                let shift = if ix == drag.from {
-                    drag.offset.as_f32()
-                } else {
-                    shift
-                };
-                (
-                    id,
-                    drag.bounds.get(ix).map_or(0., |b| b.left().as_f32()) + shift,
-                )
-            })
-            .collect();
         if let Some(live) = self.terminals.get_mut(&project) {
-            let moved = live.remove(drag.from);
-            live.insert(drag.to, moved);
+            let moved = live.remove(reorder.from);
+            live.insert(reorder.to, moved);
         }
         if let Some(dock) = self.workspace.docks.get_mut(&project) {
-            dock.reorder(drag.from, drag.to);
+            dock.reorder(reorder.from, reorder.to);
         }
-        self.dock_shifts.clear();
-        if !cx.reduce_motion() {
-            for (ix, terminal) in self.live_terminals().iter().enumerate() {
-                let id = terminal.entity_id();
-                let (Some((_, left)), Some(slot)) =
-                    (drawn.iter().find(|(t, _)| *t == id), drag.bounds.get(ix))
-                else {
-                    continue;
-                };
-                let from = left - slot.left().as_f32();
-                if from.abs() > 0.5 {
-                    self.dock_shifts.insert(
-                        id,
-                        TabShift {
-                            from,
-                            to: 0.,
-                            start: now,
-                        },
-                    );
-                }
-            }
-        }
+        // Each tab glides from where it is drawn into its new slot.
+        let now = crate::motion::now(cx);
+        let settling = reorder.settling(&self.dock_shifts, &self.live_terminal_ids(), now);
+        self.dock_shifts.settle(settling, cx.reduce_motion(), now);
         self.persist(cx);
         cx.notify();
     }
     fn dock_tab_shift(&self, ix: usize) -> Pixels {
-        let Some(d) = self.dock_drag.as_ref().filter(|d| d.active) else {
-            return px(0.);
-        };
-        if ix == d.from {
-            return d.offset;
-        }
-        if d.from < d.to && ix > d.from && ix <= d.to {
-            return d.bounds[ix - 1].left() - d.bounds[ix].left();
-        }
-        if d.from > d.to && ix >= d.to && ix < d.from {
-            return d.bounds[ix + 1].left() - d.bounds[ix].left();
-        }
-        px(0.)
+        self.dock_drag
+            .as_ref()
+            .map_or(px(0.), |d| d.reorder.shift(ix))
     }
     /// SurfaceTabs for the dock's terminals, then New, Move and Hide.
     /// `in_panel` drops the controls that only make sense for the dock.
@@ -609,19 +508,24 @@ impl Shell {
             DockSide::Right => "panel-right",
         };
         let reduced = cx.reduce_motion();
-        let dragged = self.dock_drag.as_ref().filter(|d| d.active).map(|d| d.from);
+        let dragged = self
+            .dock_drag
+            .as_ref()
+            .filter(|d| d.reorder.active)
+            .map(|d| d.reorder.from);
+        let now = crate::motion::now(cx);
         let mut moving = false;
         let shifts: Vec<f32> = live
             .iter()
             .enumerate()
             .map(|(ix, terminal)| {
                 let target = self.dock_tab_shift(ix).as_f32();
-                let (value, active) = eased_shift(
-                    &mut self.dock_shifts,
+                let (value, active) = self.dock_shifts.ease(
                     terminal.entity_id(),
                     target,
                     dragged == Some(ix),
                     reduced,
+                    now,
                 );
                 moving |= active;
                 value
@@ -632,9 +536,7 @@ impl Shell {
             .iter()
             .map(|t| (t.entity_id(), SharedString::from(t.read(cx).title.clone())))
             .collect();
-        let (slots, opening) = self
-            .dock_tab_motion
-            .sync(keyed, animate, std::time::Instant::now());
+        let (slots, opening) = self.dock_tab_motion.sync(keyed, animate, now);
         if moving || opening {
             window.request_animation_frame();
         }
@@ -821,14 +723,14 @@ impl Shell {
                                 .w(px(224. * open))
                                 .min_w_0()
                                 .flex_shrink(1.)
-                                .mr(px(-crate::tab_motion::GAP * (1. - open)))
+                                .mr(px(-crate::motion::tab_strip::GAP * (1. - open)))
                                 .overflow_hidden()
                                 .flex()
                         };
                         slots
                             .into_iter()
                             .filter_map(move |s| match s {
-                                crate::tab_motion::Slot::Live { key, open } => {
+                                crate::motion::tab_strip::Slot::Live { key, open } => {
                                     let ix = ids.iter().position(|id| *id == key)?;
                                     let tab = tabs.get_mut(ix)?.take()?;
                                     Some(if open >= 1. {
@@ -837,37 +739,44 @@ impl Shell {
                                         slot(open).child(tab).into_any_element()
                                     })
                                 }
-                                crate::tab_motion::Slot::Closing { ghost, open, .. } => Some(
-                                    slot(open)
-                                        .child(
-                                            div()
-                                                .w(px(224.))
-                                                .h_full()
-                                                .flex_shrink_0()
-                                                .flex()
-                                                .items_center()
-                                                .child(
-                                                    div()
-                                                        .h(px(TAB_PLATE_HEIGHT))
-                                                        .w_full()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(crate::tab_tile::TAB_TILE_GAP))
-                                                        .pl(px(crate::tab_tile::tab_tile_inset()))
-                                                        .pr_2()
-                                                        .rounded_md()
-                                                        .text_size(px(13.))
-                                                        .text_color(content(0.5))
-                                                        .child(crate::tab_tile::terminal_tile(
-                                                            crate::terminal::agent_cli(&ghost),
-                                                        ))
-                                                        .child(
-                                                            div().min_w_0().truncate().child(ghost),
-                                                        ),
-                                                ),
-                                        )
-                                        .into_any_element(),
-                                ),
+                                crate::motion::tab_strip::Slot::Closing { ghost, open, .. } => {
+                                    Some(
+                                        slot(open)
+                                            .child(
+                                                div()
+                                                    .w(px(224.))
+                                                    .h_full()
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .h(px(TAB_PLATE_HEIGHT))
+                                                            .w_full()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(crate::tab_tile::TAB_TILE_GAP))
+                                                            .pl(px(
+                                                                crate::tab_tile::tab_tile_inset(),
+                                                            ))
+                                                            .pr_2()
+                                                            .rounded_md()
+                                                            .text_size(px(13.))
+                                                            .text_color(content(0.5))
+                                                            .child(crate::tab_tile::terminal_tile(
+                                                                crate::terminal::agent_cli(&ghost),
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .child(ghost),
+                                                            ),
+                                                    ),
+                                            )
+                                            .into_any_element(),
+                                    )
+                                }
                             })
                             .collect::<Vec<_>>()
                     })
@@ -1223,6 +1132,48 @@ mod tests {
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         visual.run_until_parked();
         assert!(visual.debug_bounds("footer-terminal").is_some());
+    }
+
+    #[gpui::test]
+    fn closing_a_terminal_mid_drag_leaves_the_order_alone(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, MouseButton};
+        let (window, _, _) = crate::shell::tests::window(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        window
+            .update(cx, |shell, window, cx| {
+                for _ in 0..3 {
+                    shell.new_terminal(window, cx);
+                }
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        let ids = |visual: &mut gpui::VisualTestContext| {
+            window
+                .read_with(visual, |shell, _| shell.live_terminal_ids())
+                .unwrap()
+        };
+        let before = ids(visual);
+        assert_eq!(before.len(), 3);
+        let first = visual.debug_bounds("terminal-tab-0").unwrap().center();
+        let last = visual.debug_bounds("terminal-tab-2").unwrap().center();
+        visual.simulate_mouse_down(first, MouseButton::Left, Modifiers::default());
+        visual.simulate_mouse_move(last, MouseButton::Left, Modifiers::default());
+        window
+            .read_with(visual, |shell, _| {
+                let drag = shell.dock_drag.as_ref().expect("the press started a drag");
+                assert_eq!((drag.reorder.from, drag.reorder.to), (0, 2));
+            })
+            .unwrap();
+        window
+            .update(visual, |shell, window, cx| {
+                shell.close_terminal(2, window, cx)
+            })
+            .unwrap();
+        // The release lands on a strip with one terminal fewer.
+        visual.simulate_mouse_up(last, MouseButton::Left, Modifiers::default());
+        visual.run_until_parked();
+        assert_eq!(ids(visual), before[..2]);
     }
 
     #[gpui::test]

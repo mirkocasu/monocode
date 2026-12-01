@@ -12,14 +12,10 @@ use gpui::{
 use std::time::Duration;
 
 pub(crate) const RADIUS: f32 = 16.;
-const ENTER: Duration = Duration::from_millis(200);
+const ENTER: Duration = crate::motion::MOTION;
 const RISE: f32 = 6.;
 /// The card's rule, the same 10% hairline as popovers.
 pub(crate) const BORDER: f32 = 0.1;
-
-fn ease_out(t: f32) -> f32 {
-    1. - (1. - t).powi(3)
-}
 
 /// Dims the window just enough to separate the card while the content
 /// behind keeps its colour through the blur.
@@ -33,11 +29,15 @@ pub(crate) fn backdrop<E: Styled + IntoElement + 'static>(
     id: impl Into<ElementId>,
     scrim: E,
 ) -> AnimationElement<E> {
-    scrim.with_animation(id, Animation::new(ENTER).with_easing(ease_out), |el, t| {
-        let mut color = scrim_color();
-        color.a *= t;
-        el.bg(color)
-    })
+    scrim.with_animation(
+        id,
+        Animation::new(ENTER).with_easing(crate::motion::cubic_out),
+        |el, t| {
+            let mut color = scrim_color();
+            color.a *= t;
+            el.bg(color)
+        },
+    )
 }
 
 /// A full-window scrim layer, for a modal parent that is already
@@ -64,9 +64,11 @@ pub(crate) fn enter<E: Styled + IntoElement + 'static>(
     id: impl Into<ElementId>,
     card: E,
 ) -> AnimationElement<E> {
-    card.with_animation(id, Animation::new(ENTER).with_easing(ease_out), |el, t| {
-        el.relative().opacity(t).top(px(RISE * (1. - t)))
-    })
+    card.with_animation(
+        id,
+        Animation::new(ENTER).with_easing(crate::motion::cubic_out),
+        |el, t| el.relative().opacity(t).top(px(RISE * (1. - t))),
+    )
 }
 
 /// The frosted (or, in light themes, opaque) fill painted behind a card's

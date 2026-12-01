@@ -322,7 +322,7 @@ fn is_diagram(row: &UiRow) -> bool {
 fn retention(
     row: &UiRow,
     messages: &[Message],
-    motions: &HashMap<(usize, usize), Motion>,
+    motions: &HashMap<(usize, usize), DisclosureMotion>,
     windowed: &HashSet<usize>,
 ) -> Option<Retention> {
     // Attachments and moving rows resize without a source patch. Drafts and
@@ -960,7 +960,7 @@ mod tests {
             let full = view.measure_row_height(ix, window, cx);
             let now = Instant::now();
             view.motions
-                .insert(view.rows[ix].key, Motion::new(true, false, now));
+                .insert(view.rows[ix].key, DisclosureMotion::new(true, false, now));
             view.frame_now = now + Duration::from_millis(30);
             view.begin_measurements(window, cx);
             let opening = view.measure_row_height(ix, window, cx);
@@ -999,7 +999,7 @@ mod tests {
             assert!(long > short);
             view.motions.insert(
                 view.rows[indices[0]].key,
-                Motion::new(false, false, Instant::now() - Duration::from_secs(2)),
+                DisclosureMotion::new(false, false, Instant::now() - Duration::from_secs(2)),
             );
             view.animate_frame(cx);
             view.begin_measurements(window, cx);

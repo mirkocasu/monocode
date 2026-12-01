@@ -193,8 +193,7 @@ impl ProjectBackground {
         } else {
             window.request_animation_frame();
         }
-        // Quadratic ease-out, as the tab strip's motion.
-        1. - (1. - t) * (1. - t)
+        crate::motion::quad_out(t)
     }
     fn prepare(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
         if self._release.is_none() {

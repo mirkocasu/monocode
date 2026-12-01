@@ -1008,8 +1008,11 @@ impl Monos {
             cx.notify();
         }
         if self.overview_tab != tab {
-            self.overview_reveal =
-                Some(crate::project_tabs::TabReveal::new(tab, self.overview_tab));
+            self.overview_reveal = Some(crate::project_tabs::TabReveal::new(
+                tab,
+                self.overview_tab,
+                crate::motion::now(cx),
+            ));
             if tab != OverviewTab::Activity {
                 self.overview_previous = tab;
             }

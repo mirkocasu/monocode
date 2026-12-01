@@ -8,13 +8,13 @@ use crate::{
     diff_view::{DiffEvent, DiffFile, DiffNotice, DiffView},
     file_editor::{FileEditor, FileEvent},
     git_status::{GitChanged, ProjectGit, checkout},
-    pane_motion::PaneReveal,
+    motion::{reorder::Reorder, slide::PaneReveal},
     popover::{Anchor, Menu, MenuAction, MenuEvent, menu_popover},
     theme::*,
     ui::{DANGER, selection, spinner, stroke},
 };
 use gpui::{
-    AnyElement, App, Bounds, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Focusable,
+    AnyElement, App, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Focusable,
     FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Role, ScrollHandle,
     SharedString, Subscription, Task, Window, div, prelude::*, px, rgb,
 };
@@ -35,7 +35,7 @@ use std::{
 
 const CONCURRENCY: usize = 4;
 /// Diffs that arrive within this long of the last publish wait for the next.
-const PUBLISH_EVERY: Duration = Duration::from_millis(16);
+const PUBLISH_EVERY: Duration = crate::motion::FRAME_60;
 const MAX_CACHED_SOURCES: usize = 8;
 const MAX_CACHED_TEXT_BYTES: usize = 32 * 1024 * 1024;
 
@@ -291,24 +291,16 @@ pub(crate) struct ReviewPane {
     pub(crate) pane_draggable: bool,
     tab_scroll: ScrollHandle,
     /// Tab animations: opening and closing file tabs, with each tab's last look.
-    tab_motion: crate::tab_motion::TabMotion<u64, ReviewTab>,
+    tab_motion: crate::motion::tab_strip::TabMotion<u64, ReviewTab>,
     next_source: u64,
     published_at: Option<Instant>,
     publish_queued: bool,
-    tab_drag: Option<FileTabDrag>,
+    tab_drag: Option<Reorder<ReviewTab>>,
     skip_tab_click: bool,
     pending_close: Option<(usize, bool)>,
     close_prompted: bool,
     menu: Option<(usize, Point<gpui::Pixels>, Entity<Menu>, Subscription)>,
     _subscriptions: Vec<Subscription>,
-}
-struct FileTabDrag {
-    from: usize,
-    to: usize,
-    origin: Pixels,
-    offset: Pixels,
-    bounds: Vec<Bounds<Pixels>>,
-    active: bool,
 }
 impl EventEmitter<ReviewEvent> for ReviewPane {}
 impl Drop for ReviewPane {
@@ -805,6 +797,9 @@ impl ReviewPane {
         }
     }
 
+    fn tab_keys(&self) -> Vec<ReviewTab> {
+        self.sources.iter().map(|s| s.tab.clone()).collect()
+    }
     fn start_tab_drag(&mut self, ix: usize, event: &MouseDownEvent, cx: &mut Context<Self>) {
         if self.pending_close.is_some() {
             return;
@@ -814,60 +809,28 @@ impl ReviewPane {
         let bounds: Vec<_> = (0..self.sources.len())
             .filter_map(|ix| self.tab_scroll.bounds_for_item(ix))
             .collect();
-        if bounds.len() != self.sources.len() {
-            return;
-        }
-        self.tab_drag = Some(FileTabDrag {
-            from: ix,
-            to: ix,
-            origin: event.position.x,
-            offset: px(0.),
-            bounds,
-            active: false,
-        });
+        self.tab_drag = Reorder::start(self.tab_keys(), bounds, ix, event.position.x);
     }
     fn move_tab_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let keys = self.tab_keys();
         let Some(drag) = &mut self.tab_drag else {
             return;
         };
-        if event.pressed_button != Some(MouseButton::Left) {
+        if event.pressed_button != Some(MouseButton::Left) || !drag.matches(&keys) {
             self.tab_drag = None;
             cx.notify();
             return;
         }
-        let delta = event.position.x - drag.origin;
-        if !drag.active && delta.abs() < px(4.) {
-            return;
+        if drag.moved(event.position.x, false).is_some() {
+            cx.notify();
         }
-        drag.active = true;
-        let start = drag.bounds[drag.from].left();
-        drag.offset = delta.clamp(
-            drag.bounds[0].left() - start,
-            drag.bounds.last().unwrap().left() - start,
-        );
-        drag.to = drag
-            .bounds
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| {
-                (a.left() - start - drag.offset)
-                    .abs()
-                    .partial_cmp(&(b.left() - start - drag.offset).abs())
-                    .unwrap()
-            })
-            .map_or(drag.from, |(ix, _)| ix);
-        cx.notify();
     }
     fn finish_tab_drag(&mut self, cx: &mut Context<Self>) {
         let Some(drag) = self.tab_drag.take() else {
             return;
         };
         self.skip_tab_click = drag.active;
-        if drag.active
-            && drag.from != drag.to
-            && drag.from < self.sources.len()
-            && drag.to < self.sources.len()
-        {
+        if drag.active && drag.from != drag.to && drag.matches(&self.tab_keys()) {
             let source = self.sources.remove(drag.from);
             self.sources.insert(drag.to, source);
             self.state.active = drag.to;
@@ -878,18 +841,7 @@ impl ReviewPane {
         cx.notify();
     }
     fn tab_shift(&self, ix: usize) -> Pixels {
-        let Some(drag) = self.tab_drag.as_ref().filter(|d| d.active) else {
-            return px(0.);
-        };
-        if ix == drag.from {
-            drag.offset
-        } else if drag.from < ix && ix <= drag.to {
-            drag.bounds[ix - 1].left() - drag.bounds[ix].left()
-        } else if drag.to <= ix && ix < drag.from {
-            drag.bounds[ix + 1].left() - drag.bounds[ix].left()
-        } else {
-            px(0.)
-        }
+        self.tab_drag.as_ref().map_or(px(0.), |d| d.shift(ix))
     }
     pub(crate) fn set_deferred(&mut self, deferred: bool, cx: &mut Context<Self>) {
         if self.deferred != deferred {
@@ -1607,14 +1559,14 @@ impl ReviewPane {
                 .w(px(224. * open))
                 .min_w_0()
                 .flex_shrink(1.)
-                .mr(px(-crate::tab_motion::GAP * (1. - open)))
+                .mr(px(-crate::motion::tab_strip::GAP * (1. - open)))
                 .overflow_hidden()
                 .flex()
         };
         let elements: Vec<AnyElement> = slots
             .into_iter()
             .filter_map(|s| match s {
-                crate::tab_motion::Slot::Live { key, open } => {
+                crate::motion::tab_strip::Slot::Live { key, open } => {
                     let ix = keys.iter().position(|k| *k == key)?;
                     let element = live.get_mut(ix)?.take()?;
                     Some(if open >= 1. {
@@ -1623,7 +1575,7 @@ impl ReviewPane {
                         slot(open).child(element).into_any_element()
                     })
                 }
-                crate::tab_motion::Slot::Closing { ghost, open, .. } => {
+                crate::motion::tab_strip::Slot::Closing { ghost, open, .. } => {
                     let label: SharedString = ghost.label().into();
                     Some(
                         slot(open)

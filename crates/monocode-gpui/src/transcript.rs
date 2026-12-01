@@ -1,5 +1,5 @@
 pub(crate) mod attachments;
-pub(crate) mod burst;
+
 pub(crate) mod dates;
 mod drafts;
 mod fence_highlights;
@@ -36,7 +36,8 @@ use crate::ui::{icon, icon_button};
 use crate::{conversation::ResponseRequest, response_actions};
 use crate::{
     markdown::{self, Fence, MarkdownRow, Part},
-    reveal::{Disclosure, Motion, PacedText},
+    motion::DisclosureMotion,
+    reveal::{Disclosure, PacedText},
     theme::*,
 };
 use gpui::{
@@ -825,8 +826,8 @@ pub(crate) struct TranscriptView {
     work_folds: HashMap<usize, bool>,
     reveals: HashMap<usize, PacedText>,
     live_start: usize,
-    motions: HashMap<(usize, usize), Motion>,
-    reflow: crate::reflow_motion::ReflowMotion,
+    motions: HashMap<(usize, usize), DisclosureMotion>,
+    reflow: crate::motion::reflow::ReflowMotion,
     frame_scheduled: bool,
     last_motion_frame: Option<Instant>,
     visible: bool,
@@ -834,7 +835,7 @@ pub(crate) struct TranscriptView {
     anchor_turn: Option<usize>,
     prompt_rise: Option<(usize, Instant)>,
     /// The mode or /visualize burst inside a just-sent prompt.
-    burst: Option<burst::Burst>,
+    burst: Option<crate::motion::burst::Burst>,
     prompt_rise_pending: bool,
     introduced_prompt: Option<usize>,
     show_jump: bool,
@@ -1347,7 +1348,7 @@ impl TranscriptView {
         let (scale, opacity) = born.map_or((1., 1.), |born| {
             let t = (born.elapsed().as_secs_f32() / 0.32).min(1.);
             (
-                0.9 + 0.1 * crate::reveal::bezier(t, 0.2, 1.4, 0.4, 1.),
+                0.9 + 0.1 * crate::motion::bezier(t, 0.2, 1.4, 0.4, 1.),
                 (t / 0.4).min(1.),
             )
         });
@@ -1994,13 +1995,7 @@ impl TranscriptView {
         if let Some(born) = self.pending_entrances.get(&message.id)
             && !cx.reduce_motion()
         {
-            let t = crate::reveal::bezier(
-                (born.elapsed().as_secs_f32() / 0.36).min(1.),
-                0.22,
-                1.,
-                0.36,
-                1.,
-            );
+            let t = crate::motion::ease_out((born.elapsed().as_secs_f32() / 0.36).min(1.));
             opacity = t;
             rise = 16. * (1. - t);
         }
@@ -2934,8 +2929,8 @@ impl TranscriptView {
         }
         submitted.begin(RowRole::Assistant);
         if !settings.internal_message && !self.mono && self.visible && !cx.reduce_motion() {
-            self.burst = burst::Kind::from_prompt(prompt, settings)
-                .map(|kind| burst::Burst::new(self.source.len(), kind));
+            self.burst = crate::motion::burst::Kind::from_prompt(prompt, settings)
+                .map(|kind| crate::motion::burst::Burst::new(self.source.len(), kind));
         }
         if self.mono {
             self.submitted_mono_message = settings.mono_message_id.clone();
@@ -4174,7 +4169,7 @@ impl TranscriptView {
         let mut cursor = 0;
         let source = &self.source;
         let windowed = &self.windowed_phases;
-        let keep_old = |row: &UiRow, motions: &mut HashMap<_, Motion>| -> bool {
+        let keep_old = |row: &UiRow, motions: &mut HashMap<_, DisclosureMotion>| -> bool {
             // "Show less" hides the rest of a message at once, as in React.
             if matches!(row.body, Body::Plain(_))
                 && wanted.contains(&(row.key.0, 16))
@@ -4213,9 +4208,9 @@ impl TranscriptView {
                     .phase_group()
                     .filter(|g| Some(*g) == phase_toggle || windowed.contains(g))
                 {
-                    Motion::phase(group, false, now)
+                    DisclosureMotion::phase(group, false, now)
                 } else {
-                    Motion::new(false, false, now)
+                    DisclosureMotion::new(false, false, now)
                 }
             });
             if motion.opening {
@@ -4263,8 +4258,8 @@ impl TranscriptView {
                     || row.work
                 {
                     let mut motion = phase.map_or_else(
-                        || Motion::new(true, step, now),
-                        |group| Motion::phase(group, true, now),
+                        || DisclosureMotion::new(true, step, now),
+                        |group| DisclosureMotion::phase(group, true, now),
                     );
                     if step {
                         let group = match row.body {
@@ -5299,7 +5294,8 @@ impl TranscriptView {
                                             gpui::fill(bounds, user_bubble_fill())
                                                 .corner_radii(corners),
                                         );
-                                        if let Some(burst) = burst.filter(burst::Burst::behind_text)
+                                        if let Some(burst) =
+                                            burst.filter(crate::motion::burst::Burst::behind_text)
                                         {
                                             burst.paint(bounds, corners, now, window, cx);
                                         }
@@ -5633,14 +5629,14 @@ impl TranscriptView {
         {
             let elapsed = born.elapsed().as_secs_f32();
             if message_start == prompt {
-                let rise = crate::reveal::bezier((elapsed / 0.56).min(1.), 0.22, 1., 0.36, 1.);
-                let fade = crate::reveal::bezier((elapsed / 0.48).min(1.), 0., 0., 0.58, 1.);
+                let rise = crate::motion::ease_out((elapsed / 0.56).min(1.));
+                let fade = crate::motion::bezier((elapsed / 0.48).min(1.), 0., 0., 0.58, 1.);
                 translate_y =
                     (f32::from(self.viewport.size.height) * 0.3 - TOP_INSET).max(0.) * (1. - rise);
                 opacity *= fade;
             } else {
                 let t = ((elapsed - 0.56) / 0.32).clamp(0., 1.);
-                let reveal = crate::reveal::bezier(t, 0.22, 1., 0.36, 1.);
+                let reveal = crate::motion::ease_out(t);
                 translate_y = 10. * (1. - reveal);
                 opacity *= reveal;
             }
@@ -5654,13 +5650,7 @@ impl TranscriptView {
             // useBottomChatMotion's entrance: a sent message rises 16px over
             // 360ms, a reply 10px over 280ms.
             let (rise, duration) = if user { (16., 0.36) } else { (10., 0.28) };
-            let t = crate::reveal::bezier(
-                (born.elapsed().as_secs_f32() / duration).min(1.),
-                0.22,
-                1.,
-                0.36,
-                1.,
-            );
+            let t = crate::motion::ease_out((born.elapsed().as_secs_f32() / duration).min(1.));
             translate_y += rise * (1. - t);
             opacity *= t;
         }
@@ -6668,7 +6658,7 @@ mod scroll_tests {
                 // Hold a partial reveal long enough to inspect actual list geometry.
                 let start = Instant::now() - std::time::Duration::from_secs(25);
                 for motion in view.motions.values_mut() {
-                    *motion = Motion::phase(1, true, start);
+                    *motion = DisclosureMotion::phase(1, true, start);
                     motion.duration = std::time::Duration::from_secs(100);
                 }
                 view.visible = false;
@@ -6890,7 +6880,7 @@ mod scroll_tests {
                     for row in view.rows.iter().filter(|row| row.work) {
                         view.motions.insert(
                             row.key,
-                            Motion::new(
+                            DisclosureMotion::new(
                                 true,
                                 false,
                                 Instant::now() - std::time::Duration::from_secs(1),

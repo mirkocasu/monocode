@@ -140,7 +140,7 @@ impl ProjectTabs {
     }
     fn select(&mut self, tab: RightTab, cx: &mut Context<Self>) {
         if self.tab != tab {
-            self.reveal = Some(TabReveal::new(tab, self.tab));
+            self.reveal = Some(TabReveal::new(tab, self.tab, crate::motion::now(cx)));
         }
         self.tab = tab;
         cx.emit(StripEvent::Selected(tab));
@@ -164,7 +164,7 @@ impl ProjectTabs {
             return;
         }
         drag.offset = event.position.x - drag.origin;
-        if !drag.active && drag.offset.abs() < px(4.) {
+        if !drag.active && drag.offset.abs() < crate::motion::reorder::THRESHOLD {
             return;
         }
         drag.active = true;

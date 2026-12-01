@@ -141,6 +141,50 @@ fn mount_remount_same_title_zero_width_and_reduced_motion_do_not_replay(cx: &mut
     );
 }
 
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn a_title_transition_repaints_each_frame_without_measuring_again(cx: &mut TestAppContext) {
+    let window = cx.update(|cx| {
+        cx.set_reduce_motion(false);
+        cx.open_window(Default::default(), |_, cx| {
+            cx.new(|_| Preview {
+                text: "New session".into(),
+                width: 220.,
+                visible: true,
+            })
+        })
+        .unwrap()
+    });
+    let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.refresh().unwrap();
+    window
+        .update(visual, |view, _, cx| {
+            view.text = "Generated title".into();
+            cx.notify();
+        })
+        .unwrap();
+    gpui::frame_stats::enable();
+    visual.refresh().unwrap();
+    gpui::frame_stats::take();
+    for _ in 0..3 {
+        visual
+            .update_window(window.into(), |_, window, cx| {
+                assert!(
+                    window.simulate_next_frame(cx) > 0,
+                    "the transition asks for a frame"
+                );
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+    }
+    let stats = gpui::frame_stats::take();
+    assert_eq!(stats.paint_frames, 3, "{stats:?}");
+    assert_eq!(
+        stats.layout_frames, 0,
+        "the sweep keeps every size, so the host is not measured again"
+    );
+}
+
 #[gpui::test]
 fn interruption_uses_the_last_target_and_completion_discards_all_effects(cx: &mut TestAppContext) {
     use gpui::canvas;
