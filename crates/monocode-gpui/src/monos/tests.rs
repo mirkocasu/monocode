@@ -1602,6 +1602,59 @@ fn mono_app_launch_visibility_can_be_toggled_and_survives_roster_reload(cx: &mut
     );
 }
 #[gpui::test]
+fn a_folder_the_user_named_like_the_mono_is_not_taken_over(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let (kept, owner) = summary_only_session(&s, cx);
+    let label = cx.update(|cx| s.manager.read(cx).roster.get(&s.id).unwrap().label());
+    let user_folder = cx.update(|cx| {
+        let mut groups = owner.read(cx).mono_groups(&s.project);
+        let id = groups
+            .create_folder(&[kept], monocode_core::util::ids::new_id())
+            .unwrap();
+        groups.rename_folder(&id, &label);
+        owner.update(cx, |shell, cx| {
+            shell.mono_apply_groups(s.project.clone(), groups, cx)
+        });
+        id
+    });
+    s.manager
+        .update(cx, |m, cx| m.sidebar_preferences(&s.id, true, true, cx));
+    let start = |name: &str, cx: &mut TestAppContext| {
+        let started = call(
+            &s,
+            name,
+            "sessions.start",
+            json!({"project":s.project,"prompt":"Review","draft":true}),
+            cx,
+        )
+        .try_recv()
+        .unwrap()
+        .unwrap();
+        started["sessionId"].as_i64().unwrap()
+    };
+    let (first, second) = (start("first", cx), start("second", cx));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let groups = owner.read(cx).mono_groups(&s.project);
+        assert_eq!(groups.folder(&user_folder).unwrap().session_ids, [kept]);
+        let own = groups.folder_of(first).expect("grouped").id.clone();
+        assert_ne!(own, user_folder);
+        assert_eq!(groups.folder_of(second).unwrap().id, own);
+        let mono = s.manager.read(cx).roster.get(&s.id).unwrap().clone();
+        let key = monocode_core::util::paths::path_key(&s.project);
+        assert_eq!(mono.sidebar_folders.get(&key), Some(&own));
+    });
+    assert_eq!(
+        mono::Roster::load(&locked(&s.store).unwrap())
+            .unwrap()
+            .get(&s.id)
+            .unwrap()
+            .sidebar_folders
+            .len(),
+        1
+    );
+}
+#[gpui::test]
 fn queued_messages_are_saved_before_dispatch_and_do_not_run_while_blocked(cx: &mut TestAppContext) {
     let s = setup(cx);
     let message = monocode_core::util::ids::new_id();

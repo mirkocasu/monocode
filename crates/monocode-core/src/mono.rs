@@ -21,7 +21,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -46,6 +46,10 @@ pub struct Mono {
     pub projects: Vec<String>,
     pub show_started_sessions_in_sidebar: bool,
     pub use_sidebar_folders: bool,
+    /// The sidebar folder this Mono made for each project, by path key. Found
+    /// by id: a folder the user named like the Mono is not its own.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub sidebar_folders: BTreeMap<String, String>,
     pub background: Option<Background>,
     pub launches: Vec<Launch>,
     pub documents: Vec<Document>,
@@ -121,6 +125,7 @@ impl Default for Mono {
             projects: Vec::new(),
             show_started_sessions_in_sidebar: false,
             use_sidebar_folders: false,
+            sidebar_folders: BTreeMap::new(),
             background: None,
             launches: Vec::new(),
             documents: Vec::new(),
@@ -150,6 +155,30 @@ impl Mono {
                 .unwrap_or_default()
         };
         format!("Mono{name}")
+    }
+    /// Where this Mono's sessions in `project` are grouped. Folders from
+    /// before the ids were kept are adopted by name only once they hold a
+    /// session this Mono started.
+    pub fn sidebar_folder(
+        &self,
+        groups: &crate::session_groups::Groups,
+        project: &str,
+    ) -> Option<String> {
+        let own = self
+            .sidebar_folders
+            .get(&crate::util::paths::path_key(project))
+            .and_then(|id| groups.folder(id));
+        own.or_else(|| {
+            let name = self.label();
+            groups.folders.iter().find(|f| {
+                f.name == name
+                    && self
+                        .launches
+                        .iter()
+                        .any(|l| f.session_ids.contains(&l.session_id))
+            })
+        })
+        .map(|f| f.id.clone())
     }
     pub fn works_on(&self, project: &str) -> bool {
         self.projects

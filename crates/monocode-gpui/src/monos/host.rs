@@ -742,16 +742,20 @@ if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=ena
             .upgrade()
             .map(|o| o.read(cx).mono_groups(&project))
             .unwrap_or_default();
-        let folder = groups
-            .folders
-            .iter()
-            .find(|f| f.name == mono.label())
-            .map(|f| f.id.clone())
+        let folder = mono
+            .sidebar_folder(&groups, &project)
             .or_else(|| groups.create_folder(&[session], monocode_core::util::ids::new_id()));
         if let Some(folder) = folder {
             groups.rename_folder(&folder, &mono.label());
             groups.set_color(&folder, folder_color(mono.color));
             groups.add_to_folder(&folder, session);
+            let key = monocode_core::util::paths::path_key(&project);
+            if let Some(m) = self.roster.get_mut(id)
+                && m.sidebar_folders.get(&key) != Some(&folder)
+            {
+                m.sidebar_folders.insert(key, folder);
+                self.save(cx);
+            }
         }
         let _ = self.owner.update(cx, |o, cx| {
             o.mono_apply_groups(project.clone(), groups.clone(), cx)
