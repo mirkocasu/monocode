@@ -1,26 +1,22 @@
 //! Native adapter of the original Tauri Inbox provider. Network parsing and secret-file formats remain identical.
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::path::Path;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::util::env::expand_home;
+use super::adapter::{
+    cached_repos, encode_path_component, list_by_repo, repo_from_remotes, shared_agent,
+    validate_item, validate_kind, Adapter, ConfigFile, Credentials, ListRequest, Listing,
+};
+use super::{Comment, Details, Diff, DiffFile, Item, Label, Person, Provider, Status, Thread};
 use crate::util::json::trimmed_field;
 
 const DEFAULT_GITLAB_URL: &str = "https://gitlab.com";
-const DEFAULT_LIMIT: u32 = 40;
-const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+const CONFIG_FILE: &str = "gitlab-config.json";
 const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
 const USER_AGENT: &str = "MonoCode";
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GitlabStatus {
-    pub connected: bool,
-    pub url: String,
-}
+static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 
 #[derive(Serialize, Deserialize, Clone)]
 struct GitlabConfig {
@@ -28,195 +24,104 @@ struct GitlabConfig {
     token: String,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct GitlabLabel {
-    pub name: String,
-    pub color: String,
+pub(super) struct Gitlab<'a> {
+    pub data_dir: &'a Path,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct GitlabAssignee {
-    pub login: String,
-    pub avatar_url: String,
+impl Gitlab<'_> {
+    fn config_file(&self) -> ConfigFile {
+        ConfigFile::new(self.data_dir, CONFIG_FILE)
+    }
+    fn config(&self) -> Result<Option<GitlabConfig>, String> {
+        read_config(&self.config_file())
+    }
+    fn require_config(&self) -> Result<GitlabConfig, String> {
+        self.config()?
+            .ok_or_else(|| "Connect GitLab in Settings".to_string())
+    }
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct GitlabWorkItem {
-    pub kind: String,
-    pub number: i64,
-    pub title: String,
-    pub url: String,
-    pub state: String,
-    pub updated_at: String,
-    pub labels: Vec<GitlabLabel>,
-    pub assignees: Vec<GitlabAssignee>,
-    pub draft: bool,
-    pub repo: String,
-    pub attention_reason: String,
-}
+impl Adapter for Gitlab<'_> {
+    fn status(&self) -> Result<Status, String> {
+        let config = self.config()?;
+        Ok(Status {
+            connected: config.is_some(),
+            url: config
+                .map(|config| config.url)
+                .unwrap_or_else(|| DEFAULT_GITLAB_URL.into()),
+            ..Default::default()
+        })
+    }
 
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct GitlabWorkItemDetails {
-    pub body: String,
-    pub author: String,
-    pub author_avatar_url: String,
-    pub base_ref_name: String,
-    pub head_ref_name: String,
-    pub review_decision: String,
-}
+    fn connect(&self, credentials: Credentials) -> Result<Status, String> {
+        let url = normalize_gitlab_url(&credentials.url)?;
+        let token = credentials.token.trim().to_string();
+        if token.is_empty() {
+            return Err("Enter an API token".into());
+        }
+        let config = GitlabConfig { url, token };
+        let response = gitlab_get(&config, "/user")?;
+        if response.value.get("id").and_then(Value::as_i64).is_none() {
+            return Err("GitLab did not return the current user".into());
+        }
+        self.config_file().write(&config)?;
+        Ok(Status {
+            connected: true,
+            url: config.url,
+            ..Default::default()
+        })
+    }
 
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct GitlabWorkItemComment {
-    pub id: String,
-    pub kind: String,
-    pub author: String,
-    pub author_avatar_url: String,
-    pub body: String,
-    pub created_at: String,
-    pub url: String,
-    pub state: String,
-    pub path: String,
-    pub line: Option<i64>,
-    pub resolved: bool,
-    pub thread_id: String,
-    pub replies: Vec<GitlabWorkItemComment>,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct GitlabWorkItemThread {
-    pub comments: Vec<GitlabWorkItemComment>,
-    pub truncated: bool,
-    pub review_decision: String,
-    pub base_ref_name: String,
-    pub head_ref_name: String,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct GitlabMrFile {
-    pub path: String,
-    pub additions: i64,
-    pub deletions: i64,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct GitlabMrDiff {
-    pub additions: i64,
-    pub deletions: i64,
-    pub files: Vec<GitlabMrFile>,
-    pub patch: String,
-    pub truncated: bool,
-}
-
-pub fn gitlab_status(app: PathBuf) -> Result<GitlabStatus, String> {
-    let config = read_config(&app)?;
-    Ok(GitlabStatus {
-        connected: config.is_some(),
-        url: config
-            .map(|config| config.url)
-            .unwrap_or_else(|| DEFAULT_GITLAB_URL.into()),
-    })
-}
-
-pub fn gitlab_set_config(app: PathBuf, url: String, token: String) -> Result<GitlabStatus, String> {
-    let url = normalize_gitlab_url(&url)?;
-    let token = token.trim().to_string();
-    if token.is_empty() {
-        delete_config(&app)?;
-        return Ok(GitlabStatus {
+    fn disconnect(&self, url: &str) -> Result<Status, String> {
+        let url = normalize_gitlab_url(url)?;
+        self.config_file().delete()?;
+        Ok(Status {
             connected: false,
             url,
-        });
+            ..Default::default()
+        })
     }
-    let config = GitlabConfig { url, token };
-    let response = gitlab_get(&config, "/user")?;
-    if response.value.get("id").and_then(Value::as_i64).is_none() {
-        return Err("GitLab did not return the current user".into());
+
+    fn list(&self, request: &ListRequest) -> Result<Listing, String> {
+        let config = self.require_config()?;
+        let state = request.state.filters.fetch_state();
+        list_by_repo(
+            Provider::GitLab,
+            request,
+            |project| {
+                cached_repos(Provider::GitLab, Path::new(&config.url), project, || {
+                    gitlab_repo_for(project, &config.url).map(|repo| vec![repo])
+                })
+                .ok()
+            },
+            |_, repo, kind| gitlab_list_work_items_for(&config, repo, kind, state, request.limit),
+            |kind| gitlab_list_todos_for(&config, kind, request.limit),
+        )
     }
-    write_config(&app, &config)?;
-    Ok(GitlabStatus {
-        connected: true,
-        url: config.url,
-    })
-}
 
-pub fn gitlab_repo(app: PathBuf, cwd: String) -> Result<String, String> {
-    let config = require_config(&app)?;
-    gitlab_repo_for(&expand_home(&cwd), &config.url)
-}
+    fn details(&self, item: &Item) -> Result<Details, String> {
+        let config = self.require_config()?;
+        let repo = validate_repo(&item.repo)?;
+        gitlab_work_item_details_for(&config, &repo, &item.kind, item.number)
+    }
 
-pub fn gitlab_list_work_items(
-    app: PathBuf,
-    cwd: String,
-    kind: String,
-    state: String,
-    limit: Option<u32>,
-) -> Result<Vec<GitlabWorkItem>, String> {
-    let config = require_config(&app)?;
-    let repo = gitlab_repo_for(&expand_home(&cwd), &config.url)?;
-    gitlab_list_work_items_for(
-        &config,
-        &repo,
-        &kind,
-        &state,
-        limit.unwrap_or(DEFAULT_LIMIT),
-    )
-}
+    fn thread(&self, item: &Item) -> Result<Thread, String> {
+        let config = self.require_config()?;
+        let repo = validate_repo(&item.repo)?;
+        gitlab_work_item_thread_for(&config, &repo, &item.kind, item.number)
+    }
 
-pub fn gitlab_list_todos(
-    app: PathBuf,
-    kind: String,
-    limit: Option<u32>,
-) -> Result<Vec<GitlabWorkItem>, String> {
-    let config = require_config(&app)?;
-    gitlab_list_todos_for(&config, &kind, limit.unwrap_or(DEFAULT_LIMIT))
-}
+    fn comment(&self, item: &Item, body: &str, _reply_to: &str) -> Result<String, String> {
+        let config = self.require_config()?;
+        let repo = validate_repo(&item.repo)?;
+        gitlab_work_item_comment_for(&config, &repo, &item.kind, item.number, body)
+    }
 
-pub fn gitlab_work_item_details(
-    app: PathBuf,
-    repo: String,
-    kind: String,
-    number: i64,
-) -> Result<GitlabWorkItemDetails, String> {
-    let config = require_config(&app)?;
-    let repo = validate_repo(&repo)?;
-    gitlab_work_item_details_for(&config, &repo, &kind, number)
-}
-
-pub fn gitlab_work_item_thread(
-    app: PathBuf,
-    repo: String,
-    kind: String,
-    number: i64,
-) -> Result<GitlabWorkItemThread, String> {
-    let config = require_config(&app)?;
-    let repo = validate_repo(&repo)?;
-    gitlab_work_item_thread_for(&config, &repo, &kind, number)
-}
-
-pub fn gitlab_work_item_comment(
-    app: PathBuf,
-    repo: String,
-    kind: String,
-    number: i64,
-    body: String,
-) -> Result<String, String> {
-    let config = require_config(&app)?;
-    let repo = validate_repo(&repo)?;
-    gitlab_work_item_comment_for(&config, &repo, &kind, number, &body)
-}
-
-pub fn gitlab_mr_diff(app: PathBuf, repo: String, number: i64) -> Result<GitlabMrDiff, String> {
-    let config = require_config(&app)?;
-    let repo = validate_repo(&repo)?;
-    gitlab_mr_diff_for(&config, &repo, number)
+    fn diff(&self, item: &Item) -> Result<Diff, String> {
+        let config = self.require_config()?;
+        let repo = validate_repo(&item.repo)?;
+        gitlab_mr_diff_for(&config, &repo, item.number)
+    }
 }
 
 fn gitlab_list_work_items_for(
@@ -225,8 +130,8 @@ fn gitlab_list_work_items_for(
     kind: &str,
     state: &str,
     limit: u32,
-) -> Result<Vec<GitlabWorkItem>, String> {
-    validate_kind(kind)?;
+) -> Result<Vec<Item>, String> {
+    validate_kind(kind, Provider::GitLab)?;
     let resource = resource_for_kind(kind);
     let state = if state.trim().eq_ignore_ascii_case("all") {
         "all"
@@ -246,8 +151,8 @@ fn gitlab_list_todos_for(
     config: &GitlabConfig,
     kind: &str,
     limit: u32,
-) -> Result<Vec<GitlabWorkItem>, String> {
-    validate_kind(kind)?;
+) -> Result<Vec<Item>, String> {
+    validate_kind(kind, Provider::GitLab)?;
     let target_type = if kind == "pr" {
         "MergeRequest"
     } else {
@@ -264,8 +169,8 @@ fn gitlab_work_item_details_for(
     repo: &str,
     kind: &str,
     number: i64,
-) -> Result<GitlabWorkItemDetails, String> {
-    validate_item(kind, number)?;
+) -> Result<Details, String> {
+    validate_item(kind, number, Provider::GitLab)?;
     let path = item_path(repo, kind, number);
     let response = gitlab_get(config, &path)?;
     parse_work_item_details(&response.value, kind)
@@ -276,8 +181,8 @@ fn gitlab_work_item_thread_for(
     repo: &str,
     kind: &str,
     number: i64,
-) -> Result<GitlabWorkItemThread, String> {
-    validate_item(kind, number)?;
+) -> Result<Thread, String> {
+    validate_item(kind, number, Provider::GitLab)?;
     let path = format!(
         "{}/notes?order_by=created_at&sort=desc&per_page=100",
         item_path(repo, kind, number)
@@ -300,7 +205,7 @@ fn gitlab_work_item_comment_for(
     number: i64,
     body: &str,
 ) -> Result<String, String> {
-    validate_item(kind, number)?;
+    validate_item(kind, number, Provider::GitLab)?;
     let body = body.trim();
     if body.is_empty() {
         return Err("Comment cannot be empty".into());
@@ -315,12 +220,8 @@ fn gitlab_work_item_comment_for(
     Ok(note_url(&config.url, repo, kind, number, id))
 }
 
-fn gitlab_mr_diff_for(
-    config: &GitlabConfig,
-    repo: &str,
-    number: i64,
-) -> Result<GitlabMrDiff, String> {
-    validate_item("pr", number)?;
+fn gitlab_mr_diff_for(config: &GitlabConfig, repo: &str, number: i64) -> Result<Diff, String> {
+    validate_item("pr", number, Provider::GitLab)?;
     let path = format!(
         "/projects/{}/merge_requests/{number}/diffs?per_page=100",
         encode_path_component(repo)
@@ -349,22 +250,6 @@ fn gitlab_mr_diff_for(
     }
 }
 
-fn validate_kind(kind: &str) -> Result<(), String> {
-    if kind == "issue" || kind == "pr" {
-        Ok(())
-    } else {
-        Err("Unknown GitLab task kind".into())
-    }
-}
-
-fn validate_item(kind: &str, number: i64) -> Result<(), String> {
-    validate_kind(kind)?;
-    if number <= 0 {
-        return Err("Invalid GitLab item number".into());
-    }
-    Ok(())
-}
-
 fn resource_for_kind(kind: &str) -> &'static str {
     if kind == "pr" {
         "merge_requests"
@@ -381,7 +266,7 @@ fn item_path(repo: &str, kind: &str, number: i64) -> String {
     )
 }
 
-fn parse_work_items(value: &Value, kind: &str, repo: &str) -> Result<Vec<GitlabWorkItem>, String> {
+fn parse_work_items(value: &Value, kind: &str, repo: &str) -> Result<Vec<Item>, String> {
     let rows = value
         .as_array()
         .ok_or_else(|| "GitLab did not return work items".to_string())?;
@@ -391,7 +276,7 @@ fn parse_work_items(value: &Value, kind: &str, repo: &str) -> Result<Vec<GitlabW
         .collect())
 }
 
-fn parse_todos(value: &Value, kind: &str) -> Result<Vec<GitlabWorkItem>, String> {
+fn parse_todos(value: &Value, kind: &str) -> Result<Vec<Item>, String> {
     let rows = value
         .as_array()
         .ok_or_else(|| "GitLab did not return to-do items".to_string())?;
@@ -418,7 +303,7 @@ fn parse_todos(value: &Value, kind: &str) -> Result<Vec<GitlabWorkItem>, String>
         .collect())
 }
 
-fn parse_work_item(row: &Value, kind: &str, repo: &str) -> Option<GitlabWorkItem> {
+fn parse_work_item(row: &Value, kind: &str, repo: &str) -> Option<Item> {
     let number = row.get("iid").and_then(Value::as_i64)?;
     if number <= 0 {
         return None;
@@ -433,7 +318,8 @@ fn parse_work_item(row: &Value, kind: &str, repo: &str) -> Option<GitlabWorkItem
                 .unwrap_or(false)
             || title_lower.starts_with("draft:")
             || title_lower.starts_with("wip:"));
-    Some(GitlabWorkItem {
+    Some(Item {
+        provider: Provider::GitLab,
         kind: kind.into(),
         number,
         title,
@@ -444,7 +330,7 @@ fn parse_work_item(row: &Value, kind: &str, repo: &str) -> Option<GitlabWorkItem
         assignees: parse_assignees(row),
         draft,
         repo: repo.into(),
-        attention_reason: String::new(),
+        ..Item::default()
     })
 }
 
@@ -457,12 +343,12 @@ fn validate_repo(repo: &str) -> Result<String, String> {
     }
 }
 
-fn parse_work_item_details(value: &Value, kind: &str) -> Result<GitlabWorkItemDetails, String> {
+fn parse_work_item_details(value: &Value, kind: &str) -> Result<Details, String> {
     if !value.is_object() {
         return Err("GitLab did not return that item".into());
     }
     let author = value.get("author");
-    Ok(GitlabWorkItemDetails {
+    Ok(Details {
         body: trimmed_field(value, "description").unwrap_or_default(),
         author: author
             .and_then(|author| trimmed_field(author, "username"))
@@ -481,7 +367,7 @@ fn parse_work_item_details(value: &Value, kind: &str) -> Result<GitlabWorkItemDe
         } else {
             String::new()
         },
-        review_decision: String::new(),
+        ..Details::default()
     })
 }
 
@@ -492,17 +378,17 @@ fn parse_work_item_thread(
     kind: &str,
     number: i64,
     has_next_page: bool,
-) -> Result<GitlabWorkItemThread, String> {
+) -> Result<Thread, String> {
     let rows = value
         .as_array()
         .ok_or_else(|| "GitLab did not return comments".to_string())?;
-    let mut comments: Vec<GitlabWorkItemComment> = rows
+    let mut comments: Vec<Comment> = rows
         .iter()
         .filter(|row| !row.get("system").and_then(Value::as_bool).unwrap_or(false))
         .filter_map(|row| {
             let id = row.get("id").and_then(Value::as_i64)?;
             let author = row.get("author");
-            Some(GitlabWorkItemComment {
+            Some(Comment {
                 id: id.to_string(),
                 kind: "comment".into(),
                 author: author
@@ -515,29 +401,23 @@ fn parse_work_item_thread(
                 body: trimmed_field(row, "body").unwrap_or_default(),
                 created_at: trimmed_field(row, "created_at").unwrap_or_default(),
                 url: note_url(base_url, repo, kind, number, id),
-                state: String::new(),
-                path: String::new(),
-                line: None,
                 resolved: row
                     .get("resolved")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
-                thread_id: String::new(),
-                replies: Vec::new(),
+                ..Comment::default()
             })
         })
         .collect();
     comments.reverse();
-    Ok(GitlabWorkItemThread {
+    Ok(Thread {
         comments,
         truncated: has_next_page,
-        review_decision: String::new(),
-        base_ref_name: String::new(),
-        head_ref_name: String::new(),
+        ..Thread::default()
     })
 }
 
-fn parse_mr_diff(value: &Value, has_next_page: bool) -> Result<GitlabMrDiff, String> {
+fn parse_mr_diff(value: &Value, has_next_page: bool) -> Result<Diff, String> {
     let rows = value
         .as_array()
         .ok_or_else(|| "GitLab did not return merge request diffs".to_string())?;
@@ -557,7 +437,7 @@ fn parse_mr_diff(value: &Value, has_next_page: bool) -> Result<GitlabMrDiff, Str
         let (additions, deletions) = diff_counts(&diff);
         total_additions += additions;
         total_deletions += deletions;
-        files.push(GitlabMrFile {
+        files.push(DiffFile {
             path: if new_path.is_empty() {
                 old_path.clone()
             } else {
@@ -585,7 +465,7 @@ fn parse_mr_diff(value: &Value, has_next_page: bool) -> Result<GitlabMrDiff, Str
         patch.push_str(&block);
     }
 
-    Ok(GitlabMrDiff {
+    Ok(Diff {
         additions: total_additions,
         deletions: total_deletions,
         files,
@@ -669,7 +549,7 @@ fn diff_counts(diff: &str) -> (i64, i64) {
     (additions, deletions)
 }
 
-fn parse_labels(row: &Value) -> Vec<GitlabLabel> {
+fn parse_labels(row: &Value) -> Vec<Label> {
     row.get("labels")
         .and_then(Value::as_array)
         .map(|labels| {
@@ -677,13 +557,13 @@ fn parse_labels(row: &Value) -> Vec<GitlabLabel> {
                 .iter()
                 .filter_map(|label| {
                     if let Some(name) = label.as_str() {
-                        return Some(GitlabLabel {
+                        return Some(Label {
                             name: name.trim().to_string(),
                             color: String::new(),
                         });
                     }
                     let name = trimmed_field(label, "name")?;
-                    Some(GitlabLabel {
+                    Some(Label {
                         name,
                         color: trimmed_field(label, "color")
                             .unwrap_or_default()
@@ -697,7 +577,7 @@ fn parse_labels(row: &Value) -> Vec<GitlabLabel> {
         .unwrap_or_default()
 }
 
-fn parse_assignees(row: &Value) -> Vec<GitlabAssignee> {
+fn parse_assignees(row: &Value) -> Vec<Person> {
     let mut people: Vec<&Value> = row
         .get("assignees")
         .and_then(Value::as_array)
@@ -716,7 +596,7 @@ fn parse_assignees(row: &Value) -> Vec<GitlabAssignee> {
             if login.is_empty() {
                 return None;
             }
-            Some(GitlabAssignee {
+            Some(Person {
                 login,
                 avatar_url: trimmed_field(person, "avatar_url").unwrap_or_default(),
             })
@@ -784,10 +664,7 @@ fn gitlab_post_form(
 }
 
 fn gitlab_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout(HTTP_TIMEOUT)
-        .redirects(0)
-        .build()
+    shared_agent(&AGENT, false)
 }
 
 fn read_gitlab_response(
@@ -876,44 +753,12 @@ fn normalize_gitlab_url(raw: &str) -> Result<String, String> {
     Ok(normalized.trim_end_matches('/').to_string())
 }
 
-fn encode_path_component(value: &str) -> String {
-    let mut encoded = String::new();
-    for byte in value.as_bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~') {
-            encoded.push(*byte as char);
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    encoded
-}
-
 fn gitlab_repo_for(root: &Path, gitlab_url: &str) -> Result<String, String> {
-    let output = crate::util::git::git(root)
-        .login_path()
-        .args(["config", "--get-regexp", r"^remote\..*\.url$"])
-        .deadline(super::GIT_DEADLINE)
-        .output()
-        .map_err(|_| "Could not run git".to_string())?;
-    if !output.status.success() && output.status.code() != Some(1) {
-        return Err("Could not read git remotes".into());
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut matches = Vec::new();
-    for line in stdout.lines() {
-        let Some((name, remote)) = line.split_once(char::is_whitespace) else {
-            continue;
-        };
-        if let Some(repo) = project_from_remote(remote.trim(), gitlab_url) {
-            matches.push((name == "remote.origin.url", repo));
-        }
-    }
-    matches
-        .iter()
-        .find(|(origin, _)| *origin)
-        .or_else(|| matches.first())
-        .map(|(_, repo)| repo.clone())
-        .ok_or_else(|| "No GitLab remote matches the configured host".to_string())
+    repo_from_remotes(
+        root,
+        |remote| project_from_remote(remote, gitlab_url),
+        "No GitLab remote matches the configured host",
+    )
 }
 
 fn project_from_remote(remote: &str, gitlab_url: &str) -> Option<String> {
@@ -991,47 +836,142 @@ fn valid_project_path(path: &str) -> bool {
         })
 }
 
-fn config_path(app: &Path) -> PathBuf {
-    app.join("gitlab-config.json")
+fn read_config(file: &ConfigFile) -> Result<Option<GitlabConfig>, String> {
+    let Some(mut config) = file.read::<GitlabConfig>("GitLab settings are invalid")? else {
+        return Ok(None);
+    };
+    config.url = normalize_gitlab_url(&config.url)?;
+    config.token = config.token.trim().to_string();
+    Ok((!config.token.is_empty()).then_some(config))
 }
 
-fn read_config(app: &Path) -> Result<Option<GitlabConfig>, String> {
-    let path = config_path(app);
-    match fs::read_to_string(path) {
-        Ok(raw) => {
-            let mut config: GitlabConfig = serde_json::from_str(&raw)
-                .map_err(|_| "GitLab settings are invalid".to_string())?;
-            config.url = normalize_gitlab_url(&config.url)?;
-            config.token = config.token.trim().to_string();
-            if config.token.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(config))
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.to_string()),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_recorded_merge_request_list_fills_the_shared_item() {
+        let rows = json!([{"iid":7,"title":"Draft: Fix login","web_url":"https://gitlab.com/acme/app/-/merge_requests/7",
+            "state":"opened","updated_at":"2026-10-02T09:30:00Z",
+            "labels":[{"name":"bug","color":"#ff0000"},"plain"],
+            "assignees":[{"username":"ada","avatar_url":"https://gitlab.com/a.png"}]}]);
+        let items = parse_work_items(&rows, "pr", "acme/app").unwrap();
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert_eq!(item.provider, Provider::GitLab);
+        assert_eq!((item.kind.as_str(), item.number), ("pr", 7));
+        assert_eq!(item.title, "Draft: Fix login");
+        assert_eq!(item.url, "https://gitlab.com/acme/app/-/merge_requests/7");
+        assert_eq!(item.updated_at, "2026-10-02T09:30:00Z");
+        assert!(item.draft);
+        assert_eq!(
+            item.labels,
+            [
+                Label {
+                    name: "bug".into(),
+                    color: "ff0000".into()
+                },
+                Label {
+                    name: "plain".into(),
+                    color: String::new()
+                }
+            ]
+        );
+        assert_eq!(
+            item.assignees,
+            [Person {
+                login: "ada".into(),
+                avatar_url: "https://gitlab.com/a.png".into()
+            }]
+        );
+        assert_eq!(item.repo, "acme/app");
     }
-}
 
-fn require_config(app: &Path) -> Result<GitlabConfig, String> {
-    read_config(app)?.ok_or_else(|| "Connect GitLab in Settings".to_string())
-}
+    #[test]
+    fn recorded_details_thread_and_diff_fill_the_shared_types() {
+        let details = parse_work_item_details(
+            &json!({"description":"Body","author":{"username":"ada","avatar_url":"https://x/a.png"},
+                "target_branch":"main","source_branch":"fix"}),
+            "pr",
+        )
+        .unwrap();
+        assert_eq!(details.body, "Body");
+        assert_eq!(details.author, "ada");
+        assert_eq!(details.author_avatar_url, "https://x/a.png");
+        assert_eq!(
+            (
+                details.base_ref_name.as_str(),
+                details.head_ref_name.as_str()
+            ),
+            ("main", "fix")
+        );
 
-fn write_config(app: &Path, config: &GitlabConfig) -> Result<(), String> {
-    let path = config_path(app);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        let thread = parse_work_item_thread(
+            &json!([{"id":5,"system":false,"body":"LGTM","created_at":"2026-10-02T10:00:00Z",
+                "author":{"username":"bob","avatar_url":"https://x/b.png"},"resolved":true},
+                {"id":6,"system":true,"body":"merged"}]),
+            "https://gitlab.com",
+            "acme/app",
+            "pr",
+            7,
+            true,
+        )
+        .unwrap();
+        assert!(thread.truncated);
+        assert_eq!(
+            thread.comments,
+            [Comment {
+                id: "5".into(),
+                kind: "comment".into(),
+                author: "bob".into(),
+                author_avatar_url: "https://x/b.png".into(),
+                body: "LGTM".into(),
+                created_at: "2026-10-02T10:00:00Z".into(),
+                url: "https://gitlab.com/acme/app/-/merge_requests/7#note_5".into(),
+                resolved: true,
+                ..Comment::default()
+            }]
+        );
+
+        let diff = parse_mr_diff(
+            &json!([{"old_path":"a.rs","new_path":"a.rs","diff":"@@ -1 +1 @@\n-a\n+b\n+c\n"}]),
+            false,
+        )
+        .unwrap();
+        assert_eq!((diff.additions, diff.deletions), (2, 1));
+        assert_eq!(
+            diff.files,
+            [DiffFile {
+                path: "a.rs".into(),
+                additions: 2,
+                deletions: 1
+            }]
+        );
+        assert!(diff.patch.starts_with("diff --git a/a.rs b/a.rs\n"));
     }
-    let value = serde_json::to_string(config).map_err(|error| error.to_string())?;
-    crate::util::fsx::write_private(&path, value.as_bytes()).map_err(|error| error.to_string())
-}
 
-fn delete_config(app: &Path) -> Result<(), String> {
-    let path = config_path(app);
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.to_string()),
+    #[test]
+    fn a_to_do_names_the_repository_it_belongs_to() {
+        let rows = json!([{"action_name":"review_requested","created_at":"2026-10-03T00:00:00Z",
+            "project":{"path_with_namespace":"acme/app"},
+            "target":{"iid":9,"title":"Fix","web_url":"https://gitlab.com/acme/app/-/merge_requests/9",
+                "state":"opened"}}]);
+        let items = parse_todos(&rows, "pr").unwrap();
+        assert_eq!(items[0].repo, "acme/app");
+        assert_eq!(items[0].attention_reason, "review_requested");
+        assert_eq!(items[0].updated_at, "2026-10-03T00:00:00Z");
+    }
+
+    #[test]
+    fn only_remotes_on_the_configured_host_name_a_project() {
+        assert_eq!(
+            project_from_remote("git@gitlab.com:acme/app.git", "https://gitlab.com").as_deref(),
+            Some("acme/app")
+        );
+        assert_eq!(
+            project_from_remote("https://other.example/acme/app.git", "https://gitlab.com"),
+            None
+        );
     }
 }

@@ -34,14 +34,14 @@ fn load(
 }
 
 pub(crate) fn image(
-    provider: &str,
+    provider: Provider,
     name: &str,
     url: &str,
     side: f32,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let url = if url.trim().is_empty() && provider == "github" && !name.trim().is_empty() {
+    let url = if url.trim().is_empty() && provider == Provider::GitHub && !name.trim().is_empty() {
         format!("https://github.com/{}.png?size=64", name.trim())
     } else {
         url.trim().to_string()
@@ -79,7 +79,7 @@ pub(crate) fn image(
 }
 
 pub(super) fn person(
-    provider: &str,
+    provider: Provider,
     name: &str,
     url: &str,
     side: f32,
@@ -107,7 +107,7 @@ mod tests {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             // Not a web URL, so nothing is fetched and the load fails at once.
             image(
-                "github",
+                Provider::GitHub,
                 "octocat",
                 "ftp://avatars.invalid/1.png",
                 24.,

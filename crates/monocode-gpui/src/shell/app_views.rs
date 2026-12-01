@@ -1,5 +1,6 @@
 //! The three application destinations share one navigation and focus boundary.
 use super::*;
+use crate::inbox_service::{Changed, InboxService};
 use crate::tab_tile::title_tab_plate;
 use crate::ui::icon;
 use crate::{automations, inbox, notes};
@@ -335,7 +336,7 @@ impl Shell {
         self.prepare_app_view(window, cx);
         self.ensure_background_inbox(window, cx);
         if let Some(inbox) = &self.inbox {
-            inbox.update(cx, |inbox, cx| inbox.refresh_unless_loading(cx));
+            inbox.update(cx, |inbox, cx| inbox.refresh_on_open(cx));
         }
         self.show_app_view(AppView::Inbox, window, cx);
     }
@@ -344,8 +345,17 @@ impl Shell {
         if self.inbox.is_none() {
             let projects = self.workspace.projects.iter().map(Into::into).collect();
             let cwd = self.workspace.project.clone().into();
-            let view =
-                cx.new(|cx| inbox::Inbox::new(self.store.clone(), projects, cwd, window, cx));
+            let connections = cx.new(|_| InboxService::default());
+            let view = cx.new(|cx| {
+                inbox::Inbox::new(
+                    self.store.clone(),
+                    connections.clone(),
+                    projects,
+                    cwd,
+                    window,
+                    cx,
+                )
+            });
             self.app_view_events.push(cx.subscribe_in(
                 &view,
                 window,
@@ -361,29 +371,31 @@ impl Shell {
                 },
             ));
             // The Inbox notifies on every keystroke and selection; the shell
-            // shows only its unread mark and its connections.
+            // shows only its unread mark.
             let mut shown = None;
             self.app_view_events
                 .push(cx.observe(&view, move |this, inbox, cx| {
-                    let inbox = inbox.read(cx);
-                    let status = (inbox.unread_count() > 0, inbox.connection_statuses());
-                    if shown.as_ref() == Some(&status) {
+                    let unread = inbox.read(cx).unread_count() > 0;
+                    if shown == Some(unread) {
                         return;
                     }
-                    if let Some(automations) = &this.automations {
-                        let connections = status
-                            .1
-                            .iter()
-                            .map(|(provider, (connected, _))| (provider.clone(), *connected))
-                            .collect();
-                        automations
-                            .update(cx, |view, cx| view.set_trigger_connections(connections, cx));
-                    }
-                    shown = Some(status);
+                    shown = Some(unread);
                     this.invalidate_chrome(cx);
-                    this.sync_settings(cx);
                     cx.notify();
                 }));
+            self.app_view_events.push(cx.subscribe(
+                &connections,
+                |this, service, _: &Changed, cx| {
+                    if let Some(automations) = &this.automations {
+                        let connected = service.read(cx).connected();
+                        automations
+                            .update(cx, |view, cx| view.set_trigger_connections(connected, cx));
+                    }
+                    this.sync_settings(cx);
+                    cx.notify();
+                },
+            ));
+            self.inbox_connections = Some(connections);
             self.inbox = Some(view);
         }
         if let Some(inbox) = &self.inbox {
@@ -439,9 +451,9 @@ impl Shell {
             view.update(cx, |view, cx| {
                 view.set_appearances(self.workspace.project_appearance.clone(), cx);
                 let connections = self
-                    .inbox
+                    .inbox_connections
                     .as_ref()
-                    .map(|inbox| inbox.read(cx).connected_providers())
+                    .map(|service| service.read(cx).connected())
                     .unwrap_or_default();
                 view.set_trigger_connections(connections, cx);
                 view.set_context(cwd, projects, cx);
