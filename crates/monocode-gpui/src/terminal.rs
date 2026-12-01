@@ -132,7 +132,8 @@ pub(crate) struct Terminal {
     geometry: Rc<Cell<Option<Geometry>>>,
     master_fd: i32,
     shell_pid: u32,
-    /// The PTY is still being started off the UI thread; input waits here.
+    /// The PTY is still being started off the UI thread; what is written to
+    /// it meanwhile waits in `pending_input`.
     starting: bool,
     pending_input: Vec<u8>,
     selecting: bool,
@@ -452,8 +453,12 @@ impl Terminal {
         }
         self.set_foreground(None, cx);
     }
-    fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
-        if let Some(sender) = &self.sender {
+    /// Until the shell is attached, what would reach it waits, including
+    /// the replies the grid gives to the shell's first queries.
+    fn write(&mut self, bytes: impl Into<Cow<'static, [u8]>>) {
+        if self.starting {
+            self.pending_input.extend_from_slice(&bytes.into());
+        } else if let Some(sender) = &self.sender {
             let _ = sender.send(Msg::Input(bytes.into()));
         }
     }
@@ -466,11 +471,7 @@ impl Terminal {
             term.selection = None;
         }
         self.hover_link_stale = true;
-        if self.starting {
-            self.pending_input.extend(bytes);
-        } else {
-            self.write(bytes);
-        }
+        self.write(bytes);
         cx.notify();
     }
     /// The shell is up: it learns the grid size the view settled on while it
@@ -1857,7 +1858,10 @@ mod tests {
             terminal.starting = true;
             terminal.run("ls -la", cx);
             terminal.input(b"x".to_vec(), cx);
-            assert_eq!(terminal.pending_input, b"ls -la\rx");
+            // The shell's first device-attributes query is answered by the
+            // grid before the UI has attached the PTY.
+            terminal.on_event(TermEvent::PtyWrite("\x1b[?6c".into()), cx);
+            assert_eq!(terminal.pending_input, b"ls -la\rx\x1b[?6c");
             terminal.attach(
                 Started {
                     sender: None,
