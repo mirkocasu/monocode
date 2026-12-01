@@ -831,10 +831,11 @@ mod tests {
 
     #[test]
     fn graph_cutouts_and_tints_follow_a_light_theme() {
-        let preferences = crate::settings::Preferences {
-            theme: "light".into(),
-            ..Default::default()
-        };
+        let preferences =
+            crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
+                theme: "light".into(),
+                ..Default::default()
+            });
         crate::theme::configure(&preferences, false);
         assert!(
             over_base(0.).l > 0.8,

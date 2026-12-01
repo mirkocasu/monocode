@@ -1333,10 +1333,12 @@ mod tests {
         cx.run_until_parked();
         let disabled = vec!["/skills/alpha/SKILL.md".to_owned()];
         cx.update(|cx| {
-            cx.set_global(crate::settings::Preferences {
-                disabled_skill_paths: disabled.clone(),
-                ..Default::default()
-            })
+            cx.set_global(crate::settings::Preferences::from(
+                monocode_core::prefs_schema::Preferences {
+                    disabled_skill_paths: disabled.clone(),
+                    ..Default::default()
+                },
+            ))
         });
         window
             .update(cx, |view, _, cx| {

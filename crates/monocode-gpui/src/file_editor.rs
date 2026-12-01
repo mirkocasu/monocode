@@ -1452,10 +1452,11 @@ mod tests {
             .unwrap();
             let file = path.to_string_lossy().into_owned();
             let window = cx.update(|cx| {
-                let prefs = crate::settings::Preferences {
-                    file_view_mode: if source_mode { "source" } else { "preview" }.into(),
-                    ..Default::default()
-                };
+                let prefs =
+                    crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
+                        file_view_mode: if source_mode { "source" } else { "preview" }.into(),
+                        ..Default::default()
+                    });
                 cx.set_global(prefs);
                 input::bind(cx);
                 bind(cx);

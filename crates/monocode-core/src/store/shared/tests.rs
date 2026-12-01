@@ -321,6 +321,48 @@ fn desktop_workspace_snapshot_restores_existing_ids_and_keeps_native_override() 
 }
 
 #[test]
+fn a_workspace_built_from_the_desktop_snapshot_keeps_the_square_frame_off() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO workspace_snapshot VALUES(1,?1,1)",
+            [json!({"projectCwd":"/project","tabs":[]}).to_string()],
+        )
+        .unwrap();
+    let workspace: Value = parse(&store.ui_state().unwrap().unwrap()).unwrap();
+    assert_eq!(workspace["new_layout_boxy"], false);
+    assert_eq!(workspace["classic_layout"], false);
+}
+
+#[test]
+fn a_saved_workspace_is_migrated_once_when_the_store_hands_it_out() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    store
+        .save_ui_state(
+            &json!({
+                "classic_layout": true,
+                "preferences": {
+                    "empty_session_games": true,
+                    "terminal_in_panel": true,
+                    "collapsed_project_rail": "hidden",
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let first: Value = parse(&store.ui_state().unwrap().unwrap()).unwrap();
+    assert_eq!(first["new_layout_boxy"], true);
+    assert_eq!(first["classic_layout"], false);
+    assert_eq!(first["preferences"]["empty_session"], "games");
+    assert_eq!(first["preferences"]["terminal_placement"], "panel");
+    assert!(first["preferences"].get("collapsed_project_rail").is_none());
+    store.save_ui_state(&first.to_string()).unwrap();
+    let second: Value = parse(&store.ui_state().unwrap().unwrap()).unwrap();
+    assert_eq!(second, first);
+}
+
+#[test]
 fn search_connections_share_the_same_read_only_preference_snapshot() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(&directory.path().join("monocode.db")).unwrap();

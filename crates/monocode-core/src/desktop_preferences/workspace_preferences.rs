@@ -1,361 +1,420 @@
 //! Desktop localStorage settings expressed in native workspace field names.
 use super::{reconcile_preference, DesktopPreferences};
+use crate::prefs_schema::{
+    self as schema, ModelChoice, Preferences, ProjectRailGroup, ProviderDefaults,
+};
 use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+
+/// The native preferences the desktop settings describe, and which of their
+/// fields the desktop sets. A value the desktop does not carry keeps the
+/// schema's default, so the two apps never disagree about one.
+struct Import<'a> {
+    source: &'a DesktopPreferences,
+    prefs: Preferences,
+    fields: Vec<&'static str>,
+}
+
+macro_rules! import {
+    ($import:ident.$field:ident = $value:expr) => {{
+        let value = $value;
+        $import.prefs.$field = value;
+        $import.fields.push(stringify!($field));
+    }};
+}
+
+macro_rules! import_flags {
+    ($import:ident; $($field:ident = $key:literal),* $(,)?) => {
+        $(import!($import.$field = $import.flag($key, $import.prefs.$field));)*
+    };
+}
+
+impl Import<'_> {
+    fn flag(&self, key: &str, default: bool) -> bool {
+        self.source.flag(key).unwrap_or(default)
+    }
+
+    fn choice(&self, key: &str, allowed: impl Fn(&str) -> bool, default: &str) -> String {
+        self.source
+            .get(&format!("monocode.{key}"))
+            .filter(|value| allowed(value))
+            .unwrap_or(default)
+            .to_owned()
+    }
+
+    fn limited(&self, key: &str, current: u32, (min, max, scale): (f64, f64, f64)) -> u32 {
+        let number = self
+            .source
+            .number(key)
+            .unwrap_or(f64::from(current) / scale);
+        (number.clamp(min, max) * scale).round() as u32
+    }
+
+    fn opacity(&self, key: &str) -> u32 {
+        (self.source.chat_background_opacity(key) * 100.).round() as u32
+    }
+}
 
 impl DesktopPreferences {
+    fn imported_preferences(&self, baseline: &Value) -> Import<'_> {
+        let mut i = Import {
+            source: self,
+            prefs: Preferences::default(),
+            fields: Vec::new(),
+        };
+        import_flags!(i;
+            sounds = "sounds",
+            notifications = "notifications",
+            tab_animations = "tabAnimationsEnabled",
+            quick_composer = "quickComposerEnabled",
+            working_agents = "liveAgentsEnabled",
+            close_to_tray = "closeToTray",
+            body_glass = "bodyGlass",
+            show_excluded_files = "showExcludedFiles",
+            anchor_prompts = "transcriptAnchor",
+            paced_reveal = "pacedReveal",
+            autocorrect = "composerAutocorrect",
+            format_on_save = "formatOnSave",
+            autosave = "autosave",
+            composer_mascot = "composerRunner",
+            show_remaining_usage = "showRemainingUsage",
+            mask_emails = "maskEmails",
+            claude_hooks = "claudeHooks",
+            claude_entrypoint = "claudeEntrypoint",
+            monos = "monosEnabled",
+            rail_monos_pinned = "railMonosPinned",
+            mono_menu_bar_icon = "monoMenuBarIcon",
+        );
+        let default = Preferences::default();
+        import!(
+            i.theme = i.choice(
+                "colorScheme",
+                |v| schema::THEME_MODES.contains(&v),
+                &default.theme
+            )
+        );
+        import!(
+            i.file_tabs = i.choice(
+                "fileTabMode",
+                |v| schema::FILE_TAB_MODES.contains(&v),
+                &default.file_tabs
+            )
+        );
+        import!(
+            i.file_view_mode = i.choice(
+                "fileViewMode",
+                |v| schema::FILE_VIEW_MODES.contains(&v),
+                &default.file_view_mode
+            )
+        );
+        import!(
+            i.follow_up = i.choice(
+                "followUpBehavior",
+                |v| schema::FOLLOW_UP_MODES.contains(&v),
+                &default.follow_up
+            )
+        );
+        import!(
+            i.diff_view = i.choice(
+                "diffViewer",
+                |v| schema::DIFF_VIEWS.contains(&v),
+                &default.diff_view
+            )
+        );
+        import!(
+            i.transcript_layout = i.choice(
+                "transcriptLayout",
+                |v| schema::TRANSCRIPT_LAYOUTS.contains(&v),
+                &default.transcript_layout
+            )
+        );
+        import!(
+            i.diff_palette = i.choice(
+                "diffPalette",
+                |v| schema::DIFF_PALETTES.contains(&v),
+                &default.diff_palette
+            )
+        );
+        import!(
+            i.chat_background_scope = i.choice(
+                "chatBackgroundScope",
+                schema::is_background_scope,
+                &default.chat_background_scope
+            )
+        );
+        import!(
+            i.chat_background_effect = i.choice(
+                "newThreadBackgroundEffect",
+                schema::is_background_effect,
+                &default.chat_background_effect
+            )
+        );
+        import!(
+            i.workspace_theme = i.choice(
+                "workspaceTheme",
+                |v| schema::WORKSPACE_THEMES.contains(&v),
+                &default.workspace_theme
+            )
+        );
+        import!(i.theme_hue = i.limited("themeHue", i.prefs.theme_hue, (0., 360., 1.)));
+        import!(
+            i.theme_saturation =
+                i.limited("themeSaturation", i.prefs.theme_saturation, (0., 100., 1.))
+        );
+        import!(
+            i.theme_dark_lightness = i.limited(
+                "themeDarkLightness",
+                i.prefs.theme_dark_lightness,
+                (0., 30., 1.)
+            )
+        );
+        import!(
+            i.sidebar_opacity =
+                i.limited("sidebarOpacity", i.prefs.sidebar_opacity, (0.15, 1., 100.))
+        );
+        // Whole tenths of the desktop's zoom factor.
+        import!(
+            i.ui_scale = {
+                let scale = self
+                    .number("uiScale")
+                    .unwrap_or(f64::from(i.prefs.ui_scale) / 100.);
+                ((scale.clamp(0.5, 2.) * 10.).round() * 10.) as u32
+            }
+        );
+        import!(i.chat_background_empty = i.opacity("chatBackgroundEmptyOpacity"));
+        import!(i.chat_background_session = i.opacity("chatBackgroundSessionOpacity"));
+        import!(
+            i.accent_color = self
+                .get("monocode.accentColor")
+                .filter(|v| valid_hex(v))
+                .map(str::to_owned)
+        );
+        import!(
+            i.chat_background = self
+                .get("monocode.chatBackgroundPath")
+                .filter(|v| !v.trim().is_empty())
+                .map(str::to_owned)
+        );
+        import!(
+            i.idle_agents = self
+                .number("idleAgentLimit")
+                .filter(|v| [0., 1., 2., 3., 5.].contains(v))
+                .map_or(i.prefs.idle_agents, |v| v as u32)
+        );
+        import!(
+            i.project_notifications = self
+                .json("monocode.projectNotifications.v1")
+                .filter(|value| value.is_object())
+                .cloned()
+                .unwrap_or(default.project_notifications)
+        );
+        import!(
+            i.notification_projects = self
+                .json("monocode.notificationProjects.v2")
+                .filter(|value| value.is_array())
+                .cloned()
+                .unwrap_or(default.notification_projects)
+        );
+        import!(
+            i.binary_paths = self
+                .json("monocode.providerBinaryPaths.v1")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter(|(provider, _)| crate::provider::Kind::parse(provider).is_some())
+                .filter_map(|(provider, value)| {
+                    value
+                        .as_str()
+                        .filter(|path| !path.trim().is_empty())
+                        .map(|path| (provider.clone(), path.trim().to_owned()))
+                })
+                .collect()
+        );
+        import!(
+            i.disabled_skill_paths = self
+                .json("monocode.disabledSkillPaths")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        );
+        import!(
+            i.default_models =
+                native_models(self.json("monocode.defaultModels").unwrap_or(&Value::Null))
+        );
+        import!(
+            i.hidden_providers = providers(
+                self.json("monocode.hiddenPickerProviders")
+                    .unwrap_or(&Value::Null)
+            )
+        );
+        import!(
+            i.show_archived = self
+                .json("monocode.sessionSidebarFilters")
+                .map(|filters| filters["showArchived"] == true)
+                .unwrap_or_else(|| self
+                    .flag("sessionsShowArchived")
+                    .unwrap_or(i.prefs.show_archived))
+        );
+        import!(
+            i.keybindings = self
+                .json("monocode.keybindingOverrides")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter_map(|(command, value)| {
+                    if let Some(shortcut) = value["shortcut"].as_str().and_then(shortcut) {
+                        Some((command.clone(), Some(shortcut)))
+                    } else if value["disabled"] == true {
+                        Some((command.clone(), None))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        );
+        import!(
+            i.favorite_models = {
+                let mut choices = Vec::new();
+                for id in self
+                    .json("monocode.favoriteModels")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    let Some((provider, model)) = id.split_once(':') else {
+                        continue;
+                    };
+                    if let Some(choice) =
+                        model_choice(provider, model).filter(|choice| !choices.contains(choice))
+                    {
+                        choices.push(choice);
+                    }
+                }
+                choices
+            }
+        );
+        import!(
+            i.recent_models = {
+                let mut choices = Vec::new();
+                for choice in self
+                    .json("monocode.recentModels")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    let (Some(provider), Some(model)) =
+                        (choice["harness"].as_str(), choice["model"].as_str())
+                    else {
+                        continue;
+                    };
+                    if let Some(choice) =
+                        model_choice(provider, model).filter(|choice| !choices.contains(choice))
+                    {
+                        choices.push(choice);
+                    }
+                    if choices.len() == 6 {
+                        break;
+                    }
+                }
+                choices
+            }
+        );
+        // The desktop's picker opens on favorites; the native one on the
+        // current provider unless a tab was chosen.
+        import!(
+            i.model_picker_tab =
+                Some(
+                    self.get("monocode.modelPickerTab")
+                        .filter(|tab| *tab == "favorites"
+                            || crate::provider::Kind::parse(tab).is_some())
+                        .unwrap_or("favorites")
+                        .to_owned()
+                )
+        );
+        import!(
+            i.model_controls = match self.get("monocode.modelControls") {
+                Some("beside") => "beside",
+                None if matches!(
+                    self.get("monocode.composerEffortVisible"),
+                    Some("1" | "true")
+                ) =>
+                    "beside",
+                _ => "menu",
+            }
+            .to_owned()
+        );
+        let provider = self
+            .json("monocode.lastModel")
+            .and_then(|last| last["harness"].as_str().map(str::to_owned))
+            .filter(|id| crate::provider::Kind::parse(id).is_some());
+        if provider.is_some() || baseline.get("default_provider").is_some() {
+            import!(i.default_provider = provider);
+        }
+        // Convert desktop model IDs before they reach native launch controls.
+        let projects = self.json("monocode.projectProviderSettings.v1");
+        if projects.is_some() || baseline.get("project_providers").is_some() {
+            let empty = Map::new();
+            let projects = projects.and_then(Value::as_object).unwrap_or(&empty);
+            import!(
+                i.project_providers = projects
+                    .iter()
+                    .map(|(path, settings)| {
+                        let provider = settings["defaultHarness"]
+                            .as_str()
+                            .filter(|id| crate::provider::Kind::parse(id).is_some());
+                        let mut models = native_models(&settings["models"]);
+                        if let Some(provider) = provider {
+                            if let Some(model) = settings["defaultModel"]
+                                .as_str()
+                                .and_then(|model| crate::catalog::native_model(model, provider))
+                            {
+                                models.entry(provider.to_owned()).or_insert(model);
+                            }
+                        }
+                        (
+                            crate::util::paths::path_key(path),
+                            ProviderDefaults {
+                                provider: provider.map(str::to_owned),
+                                models,
+                                hidden: providers(&settings["hidden"]),
+                            },
+                        )
+                    })
+                    .collect()
+            );
+        }
+        i
+    }
+
     pub(super) fn apply_preferences(
         &self,
         target: &mut Map<String, Value>,
         baseline: &Value,
         next: &mut Map<String, Value>,
     ) {
-        for (field, key, default) in [
-            ("sounds", "sounds", true),
-            ("notifications", "notifications", false),
-            ("tab_animations", "tabAnimationsEnabled", false),
-            ("quick_composer", "quickComposerEnabled", true),
-            ("working_agents", "liveAgentsEnabled", true),
-            ("close_to_tray", "closeToTray", true),
-            ("inset_glass", "insetGlass", true),
-            ("body_glass", "bodyGlass", true),
-            ("show_excluded_files", "showExcludedFiles", false),
-            ("anchor_prompts", "transcriptAnchor", true),
-            ("paced_reveal", "pacedReveal", true),
-            ("autocorrect", "composerAutocorrect", false),
-            ("format_on_save", "formatOnSave", true),
-            ("autosave", "autosave", false),
-            ("composer_mascot", "composerRunner", true),
-            ("show_remaining_usage", "showRemainingUsage", false),
-            ("mask_emails", "maskEmails", true),
-            ("claude_hooks", "claudeHooks", true),
-            ("claude_entrypoint", "claudeEntrypoint", false),
-            ("monos", "monosEnabled", true),
-            ("rail_monos_pinned", "railMonosPinned", false),
-            ("mono_menu_bar_icon", "monoMenuBarIcon", true),
-        ] {
-            reconcile_preference(
-                target,
-                baseline,
-                next,
-                field,
-                json!(self.flag(key).unwrap_or(default)),
-            );
-        }
-        // Store reconciliation runs before Workspace::restore. Migrate the
-        // native choice here too, before a new desktop field can replace it.
-        let games = target
-            .remove("empty_session_games")
-            .and_then(|value| value.as_bool());
-        if let Some(games) = games {
-            target
-                .entry("empty_session")
-                .or_insert_with(|| json!(if games { "games" } else { "none" }));
+        let imported = self.imported_preferences(baseline);
+        let values = serde_json::to_value(&imported.prefs).unwrap_or_default();
+        for field in imported.fields {
+            reconcile_preference(target, baseline, next, field, values[field].clone());
         }
         let source = json!(if self.flag("gridArcadeEnabled") == Some(false) {
             "none"
         } else {
             "ink"
         });
-        let previous = baseline.get("empty_session").cloned().or_else(|| {
-            baseline["empty_session_games"]
-                .as_bool()
-                .map(|games| json!(if games { "ink" } else { "none" }))
-        });
+        let previous = baseline.get("empty_session").cloned();
         if previous.is_none() && target.contains_key("empty_session") {
             // First import of this field: retain the saved native choice and
             // record the desktop baseline for subsequent deliberate changes.
             next.insert("empty_session".into(), source);
         } else {
-            // Translate the old desktop baseline too, so a desktop toggle
-            // changed since the last native launch still takes effect.
             let baseline = json!({"empty_session":previous});
             reconcile_preference(target, &baseline, next, "empty_session", source);
         }
-        for (field, key, allowed, default) in [
-            (
-                "theme",
-                "colorScheme",
-                &["dark", "light", "system"][..],
-                "dark",
-            ),
-            (
-                "file_tabs",
-                "fileTabMode",
-                &["pane", "workspace"][..],
-                "pane",
-            ),
-            (
-                "file_view_mode",
-                "fileViewMode",
-                &["preview", "source"][..],
-                "preview",
-            ),
-            (
-                "follow_up",
-                "followUpBehavior",
-                &["steer", "queue"][..],
-                "steer",
-            ),
-            (
-                "diff_view",
-                "diffViewer",
-                &["editor", "unified"][..],
-                "editor",
-            ),
-            (
-                "transcript_layout",
-                "transcriptLayout",
-                &["chat", "full"][..],
-                "chat",
-            ),
-            (
-                "diff_palette",
-                "diffPalette",
-                &["default", "colorblind", "high-contrast"][..],
-                "default",
-            ),
-            (
-                "collapsed_project_rail",
-                "collapsedProjectRailMode",
-                &["compact"][..],
-                "compact",
-            ),
-            (
-                "chat_background_scope",
-                "chatBackgroundScope",
-                &["empty", "all"][..],
-                "all",
-            ),
-            (
-                "chat_background_effect",
-                "newThreadBackgroundEffect",
-                &[
-                    "none",
-                    "dither",
-                    "ascii",
-                    "halftone",
-                    "scanlines",
-                    "gradient-blur",
-                ][..],
-                "none",
-            ),
-            (
-                "workspace_theme",
-                "workspaceTheme",
-                &[
-                    "default", "harbor", "moss", "ember", "orchid", "tidepool", "dune", "rosewood",
-                    "glacier", "arcade", "ink",
-                ][..],
-                "default",
-            ),
-        ] {
-            let value = self
-                .get(&format!("monocode.{key}"))
-                .filter(|value| allowed.contains(value))
-                .unwrap_or(default);
-            reconcile_preference(target, baseline, next, field, json!(value));
-        }
-        for (field, key, default, min, max, scale) in [
-            ("theme_hue", "themeHue", 240., 0., 360., 1.),
-            ("theme_saturation", "themeSaturation", 0., 0., 100., 1.),
-            (
-                "theme_dark_lightness",
-                "themeDarkLightness",
-                9.,
-                0.,
-                30.,
-                1.,
-            ),
-            ("sidebar_opacity", "sidebarOpacity", 0.85, 0.15, 1., 100.),
-            ("sidebar_blur", "sidebarBlur", 24., 1., 64., 1.),
-            ("ui_scale", "uiScale", 1., 0.5, 2., 100.),
-        ] {
-            let mut number = self.number(key).unwrap_or(default).clamp(min, max);
-            if field == "ui_scale" {
-                number = (number * 10.).round() / 10.;
-            }
-            reconcile_preference(
-                target,
-                baseline,
-                next,
-                field,
-                json!((number * scale).round() as u32),
-            );
-        }
-        for (field, key) in [
-            ("chat_background_empty", "chatBackgroundEmptyOpacity"),
-            ("chat_background_session", "chatBackgroundSessionOpacity"),
-        ] {
-            let opacity = self
-                .number(key)
-                .or_else(|| self.number("chatBackgroundOpacity"))
-                .unwrap_or(0.24)
-                .clamp(0.05, 0.65);
-            reconcile_preference(
-                target,
-                baseline,
-                next,
-                field,
-                json!((opacity * 100.).round() as u32),
-            );
-        }
-        reconcile_preference(
-            target,
-            baseline,
-            next,
-            "accent_color",
-            json!(self.get("monocode.accentColor").filter(|v| valid_hex(v))),
-        );
-        reconcile_preference(
-            target,
-            baseline,
-            next,
-            "chat_background",
-            json!(self
-                .get("monocode.chatBackgroundPath")
-                .filter(|v| !v.trim().is_empty())),
-        );
-        let idle = self
-            .number("idleAgentLimit")
-            .filter(|v| [0., 1., 2., 3., 5.].contains(v))
-            .unwrap_or(3.);
-        reconcile_preference(target, baseline, next, "idle_agents", json!(idle as u32));
-        for (field, key, default) in [
-            (
-                "project_notifications",
-                "monocode.projectNotifications.v1",
-                json!({}),
-            ),
-            (
-                "notification_projects",
-                "monocode.notificationProjects.v2",
-                json!([]),
-            ),
-        ] {
-            let value = self
-                .json(key)
-                .filter(|value| {
-                    if field == "project_notifications" {
-                        value.is_object()
-                    } else {
-                        value.is_array()
-                    }
-                })
-                .cloned()
-                .unwrap_or(default);
-            reconcile_preference(target, baseline, next, field, value);
-        }
-        let paths: Map<String, Value> = self
-            .json("monocode.providerBinaryPaths.v1")
-            .and_then(Value::as_object)
-            .into_iter()
-            .flatten()
-            .filter(|(provider, _)| crate::provider::Kind::parse(provider).is_some())
-            .filter_map(|(provider, value)| {
-                value
-                    .as_str()
-                    .filter(|path| !path.trim().is_empty())
-                    .map(|path| (provider.clone(), json!(path.trim())))
-            })
-            .collect();
-        reconcile_preference(target, baseline, next, "binary_paths", json!(paths));
-        let disabled = self
-            .json("monocode.disabledSkillPaths")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        reconcile_preference(
-            target,
-            baseline,
-            next,
-            "disabled_skill_paths",
-            json!(disabled),
-        );
-        reconcile_preference(
-            target,
-            baseline,
-            next,
-            "default_models",
-            json!(native_models(
-                self.json("monocode.defaultModels").unwrap_or(&Value::Null)
-            )),
-        );
-        reconcile_preference(
-            target,
-            baseline,
-            next,
-            "hidden_providers",
-            json!(providers(
-                self.json("monocode.hiddenPickerProviders")
-                    .unwrap_or(&Value::Null)
-            )),
-        );
-        let filters = self.json("monocode.sessionSidebarFilters");
-        let archived = filters
-            .as_ref()
-            .map(|v| v["showArchived"] == true)
-            .unwrap_or_else(|| self.flag("sessionsShowArchived").unwrap_or(false));
-        reconcile_preference(target, baseline, next, "show_archived", json!(archived));
-        let keys: Map<String, Value> = self
-            .json("monocode.keybindingOverrides")
-            .and_then(Value::as_object)
-            .into_iter()
-            .flatten()
-            .filter_map(|(command, value)| {
-                if let Some(shortcut) = value["shortcut"].as_str().and_then(shortcut) {
-                    Some((command.clone(), json!(shortcut)))
-                } else if value["disabled"] == true {
-                    Some((command.clone(), Value::Null))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        reconcile_preference(target, baseline, next, "keybindings", json!(keys));
-        let favorites = self.json("monocode.favoriteModels");
-        let mut choices = Vec::new();
-        for id in favorites
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            let Some((provider, model)) = id.split_once(':') else {
-                continue;
-            };
-            if let Some(choice) =
-                model_choice(provider, model).filter(|choice| !choices.contains(choice))
-            {
-                choices.push(choice);
-            }
-        }
-        reconcile_preference(target, baseline, next, "favorite_models", json!(choices));
-        let recent = self.json("monocode.recentModels");
-        let mut choices = Vec::new();
-        for choice in recent.and_then(Value::as_array).into_iter().flatten() {
-            let (Some(provider), Some(model)) =
-                (choice["harness"].as_str(), choice["model"].as_str())
-            else {
-                continue;
-            };
-            if let Some(choice) =
-                model_choice(provider, model).filter(|choice| !choices.contains(choice))
-            {
-                choices.push(choice);
-            }
-            if choices.len() == 6 {
-                break;
-            }
-        }
-        reconcile_preference(target, baseline, next, "recent_models", json!(choices));
-        let tab = self
-            .get("monocode.modelPickerTab")
-            .filter(|tab| *tab == "favorites" || crate::provider::Kind::parse(tab).is_some())
-            .unwrap_or("favorites");
-        reconcile_preference(target, baseline, next, "model_picker_tab", json!(tab));
     }
 
     pub(super) fn apply_view_preferences(
@@ -367,7 +426,7 @@ impl DesktopPreferences {
         let old = baseline.get("workspace").unwrap_or(&Value::Null);
         // A fresh desktop import names the actual navigation layout. Old
         // native sidecars used classic_layout solely for the boxy frame and
-        // migrate in Workspace::restore instead.
+        // are migrated by `prefs_schema::migrate_workspace`.
         if !target.contains_key("classic_layout") {
             target.insert("new_layout_boxy".into(), json!(false));
         }
@@ -434,6 +493,7 @@ impl DesktopPreferences {
             .filter(|s| ["files", "changes", "graph"].contains(s))
             .unwrap_or("files");
         reconcile_preference(target, old, &mut source, "right_panel_tab", json!(tab));
+        // The native panel has no Changes tab; the title bar's diff stat opens it.
         let order = self
             .json("monocode.rightPanelTabOrder")
             .or_else(|| self.json("monocode.sidebarTabOrder"));
@@ -443,9 +503,9 @@ impl DesktopPreferences {
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .chain(["files", "changes", "graph"])
+            .chain(["files", "graph"])
         {
-            if ["files", "changes", "graph"].contains(&tab) && !tabs.contains(&tab) {
+            if ["files", "graph"].contains(&tab) && !tabs.contains(&tab) {
                 tabs.push(tab);
             }
         }
@@ -485,44 +545,95 @@ impl DesktopPreferences {
             json!({"hidden_providers":providers(&filters["hiddenHarnesses"]), "time":time, "status":{"working":filters["status"]["working"] == true, "needs_approval":filters["status"]["needsApproval"] == true, "done":filters["status"]["done"] == true}}),
         );
         next.insert("workspace".into(), json!(source));
-        // Preserve exact strings for source concepts with no native equivalent.
-        let metadata: Map<String, Value> = [
-            "monocode.sessionFolders",
-            "monocode.pinnedSessionsCollapsed",
-            "monocode.reminderSessionsCollapsed",
-            "monocode.projectProviderSettings.v1",
-            "monocode.archivedProjects",
-            "monocode.settingsSection",
-            "monocode.quickComposerShortcut",
-            "monocode.sidebarOpen",
-            "monocode.sidebarLayout",
-            "monocode.favoriteModels",
-            "monocode.recentModels",
-            "monocode.projectGroups",
-            "monocode.projectGroupAssignments",
-            "monocode.projectLocations",
-            "monocode.projectSidebarTabs.v1",
-            "monocode.sidebarTabOrder",
-            "monocode.projectRailOpen",
-            "monocode.projectRailWidth",
-            "monocode.projectRailPinned",
-            "monocode.projectRailOrder",
-            "monocode.railMonosPinned",
-            "monocode.transcriptZen",
-            "monocode.projectNotifications.v1",
-            "monocode.notificationProjects.v2",
-            "monocode.newLayoutPromptDismissed",
-            "monocode.linkedSessionSeen",
-        ]
-        .into_iter()
-        .filter_map(|key| self.get(key).map(|value| (key.to_owned(), json!(value))))
-        .collect();
-        target.insert("desktop_preferences_metadata".into(), json!(metadata));
+        self.seed_project_rail(target);
+    }
+
+    /// The original rail's pins, groups, tab choices and order, for a
+    /// workspace that never saved its own rail state. Once the native app
+    /// saves, `project_rail_pinned` exists and these are left alone.
+    fn seed_project_rail(&self, target: &mut Map<String, Value>) {
+        if target.contains_key("project_rail_pinned") {
+            return;
+        }
+        let tabs = ["sessions", "files", "changes"];
+        let read = |key: &str| self.json(&format!("monocode.{key}")).cloned();
+        if let Some(pinned) = self.flag("railMonosPinned") {
+            target.insert("project_rail_monos_pinned".into(), json!(pinned));
+        }
+        let empty = |target: &Map<String, Value>, field: &str| {
+            target.get(field).is_none_or(|value| {
+                value.as_array().is_some_and(Vec::is_empty)
+                    || value.as_object().is_some_and(Map::is_empty)
+            })
+        };
+        if empty(target, "classic_sidebar_tab_order") {
+            if let Some(value) = read("sidebarTabOrder") {
+                let order: Vec<String> = serde_json::from_value(value).unwrap_or_default();
+                let order: Vec<_> = order
+                    .into_iter()
+                    .filter(|tab| tabs.contains(&tab.as_str()))
+                    .collect();
+                target.insert("classic_sidebar_tab_order".into(), json!(order));
+            }
+        }
+        if empty(target, "classic_sidebar_tabs") {
+            if let Some(value) = read("projectSidebarTabs.v1") {
+                let chosen: HashMap<String, String> =
+                    serde_json::from_value(value).unwrap_or_default();
+                let chosen: HashMap<_, _> = chosen
+                    .into_iter()
+                    .filter(|(_, tab)| tabs.contains(&tab.as_str()))
+                    .collect();
+                target.insert("classic_sidebar_tabs".into(), json!(chosen));
+            }
+        }
+        if let Some(value) = read("projectRailPinned") {
+            let pinned: HashSet<String> = serde_json::from_value(value).unwrap_or_default();
+            target.insert("project_rail_pinned".into(), json!(pinned));
+        }
+        if let Some(value) = read("projectGroups") {
+            let groups: Vec<ProjectRailGroup> = serde_json::from_value(value).unwrap_or_default();
+            target.insert("project_rail_groups".into(), json!(groups));
+        }
+        if let Some(value) = read("projectGroupAssignments") {
+            let assignments: HashMap<String, String> =
+                serde_json::from_value(value).unwrap_or_default();
+            target.insert("project_rail_assignments".into(), json!(assignments));
+        }
+        if let Some((order, projects)) = read("projectRailOrder")
+            .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok())
+            .zip(
+                target
+                    .get("projects")
+                    .cloned()
+                    .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok()),
+            )
+        {
+            let mut ordered: Vec<_> = order
+                .into_iter()
+                .filter(|path| projects.contains(path))
+                .collect();
+            let rest: Vec<_> = projects
+                .iter()
+                .filter(|path| !ordered.contains(path))
+                .cloned()
+                .collect();
+            ordered.extend(rest);
+            target.insert("projects".into(), json!(ordered));
+        }
     }
 
     fn flag(&self, key: &str) -> Option<bool> {
         self.get(&format!("monocode.{key}"))
             .map(|value| matches!(value, "1" | "true"))
+    }
+    /// A chat background opacity, falling back to the single legacy setting.
+    pub(super) fn chat_background_opacity(&self, key: &str) -> f64 {
+        let (min, max, default) = schema::BACKGROUND_OPACITY;
+        self.number(key)
+            .or_else(|| self.number("chatBackgroundOpacity"))
+            .unwrap_or(default)
+            .clamp(min, max)
     }
     pub(super) fn number(&self, key: &str) -> Option<f64> {
         self.get(&format!("monocode.{key}"))?
@@ -532,14 +643,17 @@ impl DesktopPreferences {
     }
 }
 
-fn model_choice(provider: &str, model: &str) -> Option<Value> {
+fn model_choice(provider: &str, model: &str) -> Option<ModelChoice> {
     crate::provider::Kind::parse(provider)?;
     if model.split_once(':').is_some_and(|(prefix, _)| {
         crate::provider::Kind::parse(prefix).is_some() && prefix != provider
     }) {
         return None;
     }
-    Some(json!({"provider":provider, "model":crate::store::native_model(model, provider)}))
+    Some(ModelChoice {
+        provider: provider.to_owned(),
+        model: crate::catalog::native_model(model, provider),
+    })
 }
 
 pub(super) fn valid_hex(color: &str) -> bool {
@@ -560,7 +674,7 @@ pub(super) fn providers(value: &Value) -> Vec<String> {
     }
     out
 }
-pub(super) fn native_models(value: &Value) -> Map<String, Value> {
+pub(super) fn native_models(value: &Value) -> HashMap<String, String> {
     value
         .as_object()
         .into_iter()
@@ -569,7 +683,7 @@ pub(super) fn native_models(value: &Value) -> Map<String, Value> {
             crate::provider::Kind::parse(provider)?;
             Some((
                 provider.clone(),
-                json!(crate::store::native_model(model.as_str()?, provider)?),
+                crate::catalog::native_model(model.as_str()?, provider)?,
             ))
         })
         .collect()
@@ -684,6 +798,7 @@ mod tests {
                 "preferences":preferences,
                 "desktop_project_preferences":{"empty_session_games":true}
             });
+            crate::prefs_schema::migrate_workspace(&mut workspace);
             for _ in 0..2 {
                 enabled.apply_workspace(&mut workspace);
                 assert_eq!(workspace["preferences"]["empty_session"], expected);
@@ -705,6 +820,7 @@ mod tests {
                 "preferences":{"empty_session_games":before},
                 "desktop_project_preferences":{"empty_session_games":before}
             });
+            crate::prefs_schema::migrate_workspace(&mut workspace);
             source(&[("monocode.gridArcadeEnabled", value)]).apply_workspace(&mut workspace);
             assert_eq!(workspace["preferences"]["empty_session"], expected);
         }
@@ -720,7 +836,6 @@ mod tests {
             ("monocode.sessionSidebarOpen", "0"),
             ("monocode.projectRailOpen", "1"),
             ("monocode.projectRailWidth", "248"),
-            ("monocode.collapsedProjectRailMode", "hidden"),
             ("monocode.sidebarOpacity", "0.42"),
             ("monocode.uiScale", "1.4"),
             ("monocode.chatBackgroundSessionOpacity", "0.31"),
@@ -761,11 +876,8 @@ mod tests {
         assert_eq!(workspace["new_layout_boxy"], false);
         assert_eq!(workspace["project_rail_open"], true);
         assert_eq!(workspace["project_rail_width"], 248.);
-        assert_eq!(settings["collapsed_project_rail"], "compact");
-        assert_eq!(
-            workspace["right_panel_tabs"],
-            json!(["changes", "files", "graph"])
-        );
+        assert!(settings.get("collapsed_project_rail").is_none());
+        assert_eq!(workspace["right_panel_tabs"], json!(["files", "graph"]));
         assert_eq!(workspace["changes_view"], "tree");
         let filters: crate::session_filters::Filters =
             serde_json::from_value(workspace["session_filters"].clone()).unwrap();
@@ -842,7 +954,7 @@ mod tests {
     }
 
     #[test]
-    fn source_picker_choices_and_file_mode_reconcile_and_unported_prefs_stay_exact() {
+    fn source_picker_choices_and_file_mode_reconcile_and_rail_tab_choices_seed_the_workspace() {
         let source = source(&[
             (
                 "monocode.favoriteModels",
@@ -872,14 +984,150 @@ mod tests {
         assert_eq!(workspace["preferences"]["model_picker_tab"], "codex");
         assert_eq!(workspace["preferences"]["file_view_mode"], "source");
         assert_eq!(
-            workspace["desktop_preferences_metadata"]["monocode.projectSidebarTabs.v1"],
-            r#"{"/work":"sessions"}"#
+            workspace["classic_sidebar_tabs"],
+            json!({"/work":"sessions"})
         );
+        assert!(workspace.get("desktop_preferences_metadata").is_none());
         workspace["preferences"]["model_picker_tab"] = json!("favorites");
         workspace["preferences"]["file_view_mode"] = json!("preview");
         source.apply_workspace(&mut workspace);
         assert_eq!(workspace["preferences"]["model_picker_tab"], "favorites");
         assert_eq!(workspace["preferences"]["file_view_mode"], "preview");
+    }
+
+    #[test]
+    fn absent_desktop_settings_import_the_schema_defaults() {
+        let mut workspace = json!({});
+        source(&[]).apply_workspace(&mut workspace);
+        let mut defaults = serde_json::to_value(Preferences::default()).unwrap();
+        // The desktop's model picker opens on favorites.
+        defaults["model_picker_tab"] = json!("favorites");
+        let imported = workspace["preferences"].as_object().unwrap();
+        assert!(imported.len() > 40);
+        for (field, value) in imported {
+            assert_eq!(value, &defaults[field], "{field}");
+        }
+    }
+
+    #[test]
+    fn imported_preferences_are_exactly_the_schema_fields() {
+        let mut workspace = json!({});
+        source(&[
+            ("monocode.sounds", "0"),
+            ("monocode.uiScale", "1.4"),
+            ("monocode.chatBackgroundPath", "/images/a.png"),
+            ("monocode.favoriteModels", r#"["codex:gpt-6.1-sol"]"#),
+            ("monocode.lastModel", r#"{"harness":"claude"}"#),
+            (
+                "monocode.projectProviderSettings.v1",
+                r#"{"/work":{"defaultHarness":"codex","hidden":["claude"]}}"#,
+            ),
+        ])
+        .apply_workspace(&mut workspace);
+        let imported = workspace["preferences"].clone();
+        let typed: Preferences = serde_json::from_value(imported.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&typed).unwrap()["sounds"], false);
+        assert_eq!(typed.ui_scale, 140);
+        assert_eq!(typed.chat_background.as_deref(), Some("/images/a.png"));
+        assert_eq!(typed.default_provider.as_deref(), Some("claude"));
+        assert_eq!(typed.project_providers["/work"].hidden, ["claude"]);
+        let retained = serde_json::to_value(&typed).unwrap();
+        for (field, value) in imported.as_object().unwrap() {
+            assert_eq!(&retained[field], value, "{field} is not a schema field");
+        }
+    }
+
+    #[test]
+    fn a_native_panel_order_survives_the_upgrade_from_a_baseline_with_changes() {
+        let mut workspace = json!({
+            "right_panel_tabs": ["graph", "files"],
+            "desktop_project_preferences": {
+                "workspace": {"right_panel_tabs": ["files", "changes", "graph"]}
+            },
+        });
+        crate::prefs_schema::migrate_workspace(&mut workspace);
+        source(&[]).apply_workspace(&mut workspace);
+        assert_eq!(workspace["right_panel_tabs"], json!(["graph", "files"]));
+    }
+
+    #[test]
+    fn retired_settings_are_not_imported() {
+        let mut workspace = json!({});
+        source(&[
+            ("monocode.insetGlass", "0"),
+            ("monocode.sidebarBlur", "40"),
+            ("monocode.collapsedProjectRailMode", "hidden"),
+        ])
+        .apply_workspace(&mut workspace);
+        let imported = workspace["preferences"].as_object().unwrap();
+        for field in ["inset_glass", "sidebar_blur", "collapsed_project_rail"] {
+            assert!(!imported.contains_key(field), "{field}");
+        }
+        assert!(!workspace["desktop_project_preferences"]
+            .as_object()
+            .unwrap()
+            .contains_key("collapsed_project_rail"));
+    }
+
+    #[test]
+    fn the_original_rail_seeds_a_workspace_only_until_the_native_app_saves() {
+        let source = source(&[
+            (
+                "monocode.recentProjects",
+                r#"[{"path":"/a"},{"path":"/b"}]"#,
+            ),
+            ("monocode.railMonosPinned", "true"),
+            (
+                "monocode.sidebarTabOrder",
+                r#"["files","bogus","sessions"]"#,
+            ),
+            ("monocode.projectRailPinned", r#"["/b"]"#),
+            ("monocode.projectRailOrder", r#"["/b","/a"]"#),
+            (
+                "monocode.projectGroups",
+                r#"[{"id":"g","name":"Group","colorIndex":2}]"#,
+            ),
+            ("monocode.projectGroupAssignments", r#"{"/a":"g"}"#),
+        ]);
+        let mut workspace = json!({});
+        source.apply_workspace(&mut workspace);
+        assert_eq!(workspace["project_rail_monos_pinned"], true);
+        assert_eq!(
+            workspace["classic_sidebar_tab_order"],
+            json!(["files", "sessions"])
+        );
+        assert_eq!(workspace["project_rail_pinned"], json!(["/b"]));
+        assert_eq!(workspace["projects"], json!(["/b", "/a"]));
+        assert_eq!(workspace["project_rail_groups"][0]["name"], "Group");
+        assert_eq!(workspace["project_rail_assignments"], json!({"/a":"g"}));
+        workspace["project_rail_pinned"] = json!([]);
+        workspace["project_rail_groups"] = json!([]);
+        workspace["projects"] = json!(["/a", "/b"]);
+        source.apply_workspace(&mut workspace);
+        assert_eq!(workspace["project_rail_pinned"], json!([]));
+        assert_eq!(workspace["project_rail_groups"], json!([]));
+        assert_eq!(workspace["projects"], json!(["/a", "/b"]));
+    }
+
+    #[test]
+    fn the_rail_monos_pin_reads_the_same_in_the_workspace_and_the_preference() {
+        for (value, expected) in [("1", true), ("true", true), ("0", false)] {
+            let mut workspace = json!({});
+            source(&[("monocode.railMonosPinned", value)]).apply_workspace(&mut workspace);
+            assert_eq!(workspace["preferences"]["rail_monos_pinned"], expected);
+            assert_eq!(workspace["project_rail_monos_pinned"], expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn the_desktops_seen_record_reads_as_text_or_as_an_object() {
+        let expected = vec![("abc".to_string(), 1_700_000_000_000)];
+        let seen =
+            |value: &str| source(&[("monocode.linkedSessionSeen", value)]).linked_session_seen();
+        assert_eq!(seen(r#"{"abc":1700000000000}"#), expected);
+        assert_eq!(seen(r#""{\"abc\":1700000000000}""#), expected);
+        assert!(seen(r#"{"abc":"yesterday"}"#).is_empty());
+        assert!(source(&[]).linked_session_seen().is_empty());
     }
 
     #[test]

@@ -368,10 +368,10 @@ mod tests {
             assert!(view.prompt_rise.is_none());
             view.set_saved_draft(None, cx);
             view.apply_preferences(
-                &crate::settings::Preferences {
+                &crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
                     anchor_prompts: false,
                     ..Default::default()
-                },
+                }),
                 cx,
             );
             view.introduce_saved_draft(

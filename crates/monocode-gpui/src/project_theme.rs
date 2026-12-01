@@ -452,10 +452,10 @@ mod tests {
 
     #[gpui::test]
     fn dark_lightness_follows_the_theme_on_screen(cx: &mut TestAppContext) {
-        let light = crate::settings::Preferences {
+        let light = crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
             theme: "light".into(),
             ..Default::default()
-        };
+        });
         crate::theme::configure(&light, false);
         let (view, cx) = open(cx);
         let lightness =

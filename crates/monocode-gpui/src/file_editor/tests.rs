@@ -85,10 +85,12 @@ fn autosave_refuses_external_edits_even_before_the_file_poll(cx: &mut TestAppCon
     ));
     std::fs::write(&path, "original\n").unwrap();
     cx.update(|cx| {
-        cx.set_global(crate::settings::Preferences {
-            autosave: true,
-            ..Default::default()
-        })
+        cx.set_global(crate::settings::Preferences::from(
+            monocode_core::prefs_schema::Preferences {
+                autosave: true,
+                ..Default::default()
+            },
+        ))
     });
     let window = cx.update(|cx| {
         cx.open_window(Default::default(), |_, cx| {
@@ -165,10 +167,12 @@ fn a_save_whose_text_was_replaced_by_a_load_fails_and_ends(cx: &mut TestAppConte
     let path = std::env::temp_dir().join(format!("monocode-save-swap-{}.txt", std::process::id()));
     std::fs::write(&path, "text\n").unwrap();
     cx.update(|cx| {
-        cx.set_global(crate::settings::Preferences {
-            format_on_save: false,
-            ..Default::default()
-        })
+        cx.set_global(crate::settings::Preferences::from(
+            monocode_core::prefs_schema::Preferences {
+                format_on_save: false,
+                ..Default::default()
+            },
+        ))
     });
     let window = open(cx, &path);
     cx.run_until_parked();
@@ -285,11 +289,13 @@ fn autosave_waits_for_composition_without_rearming_its_timer(cx: &mut TestAppCon
     let path = std::env::temp_dir().join(format!("monocode-ime-save-{}.txt", std::process::id()));
     std::fs::write(&path, "a\n").unwrap();
     cx.update(|cx| {
-        cx.set_global(crate::settings::Preferences {
-            autosave: true,
-            format_on_save: false,
-            ..Default::default()
-        })
+        cx.set_global(crate::settings::Preferences::from(
+            monocode_core::prefs_schema::Preferences {
+                autosave: true,
+                format_on_save: false,
+                ..Default::default()
+            },
+        ))
     });
     let window = open(cx, &path);
     cx.run_until_parked();

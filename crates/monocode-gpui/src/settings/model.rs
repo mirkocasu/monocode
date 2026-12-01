@@ -341,12 +341,6 @@ pub(crate) const INDEX: &[IndexEntry] = &[
         "zoom font size bigger smaller ui",
     ),
     (
-        "collapsed-project-rail",
-        Section::Appearance,
-        "Collapsed project rail",
-        "sidebar compact icons hidden navigation layout",
-    ),
-    (
         "show-excluded-files",
         Section::Appearance,
         "Show excluded files",
@@ -617,6 +611,18 @@ pub(crate) fn search(query: &str, compositor: &str) -> Vec<SearchResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_retired_collapsed_rail_is_not_offered_by_search() {
+        for query in ["collapsed", "project rail", "compact icons"] {
+            assert!(
+                search(query, "Wayland")
+                    .iter()
+                    .all(|r| r.setting != Some("collapsed-project-rail")),
+                "{query}"
+            );
+        }
+    }
+
     #[test]
     fn wayland_decorations_are_searchable_only_on_wayland() {
         for query in ["Wayland", "window decorations", "compositor", "title bar"] {

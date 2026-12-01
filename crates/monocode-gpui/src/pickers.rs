@@ -217,24 +217,25 @@ mod model_label_tests {
         cx: &mut gpui::TestAppContext,
     ) {
         cx.update(|cx| {
-            let prefs = crate::settings::Preferences {
-                model_picker_tab: Some("favorites".into()),
-                favorite_models: vec![
-                    crate::settings::ModelChoice {
+            let prefs =
+                crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
+                    model_picker_tab: Some("favorites".into()),
+                    favorite_models: vec![
+                        crate::settings::ModelChoice {
+                            provider: "codex".into(),
+                            model: Some("gpt-saved".into()),
+                        },
+                        crate::settings::ModelChoice {
+                            provider: "claude".into(),
+                            model: Some("opus".into()),
+                        },
+                    ],
+                    recent_models: vec![crate::settings::ModelChoice {
                         provider: "codex".into(),
-                        model: Some("gpt-saved".into()),
-                    },
-                    crate::settings::ModelChoice {
-                        provider: "claude".into(),
-                        model: Some("opus".into()),
-                    },
-                ],
-                recent_models: vec![crate::settings::ModelChoice {
-                    provider: "codex".into(),
-                    model: Some("gpt-recent".into()),
-                }],
-                ..Default::default()
-            };
+                        model: Some("gpt-recent".into()),
+                    }],
+                    ..Default::default()
+                });
             cx.set_global(prefs);
             let list = cx.new(|cx| {
                 ModelList::new_for(
@@ -419,7 +420,7 @@ mod model_label_tests {
 
     #[gpui::test]
     fn every_favorite_row_has_a_star(cx: &mut gpui::TestAppContext) {
-        let prefs = crate::settings::Preferences {
+        let prefs = crate::settings::Preferences::from(monocode_core::prefs_schema::Preferences {
             favorite_models: vec![
                 crate::settings::ModelChoice {
                     provider: "codex".into(),
@@ -431,7 +432,7 @@ mod model_label_tests {
                 },
             ],
             ..Default::default()
-        };
+        });
         cx.update(|cx| cx.set_global(prefs));
         let (window, _picks, _events) = rendered_picker(cx, Kind::Codex, "/work", &[]);
         window
