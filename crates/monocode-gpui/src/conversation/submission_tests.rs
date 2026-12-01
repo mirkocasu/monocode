@@ -716,6 +716,50 @@ fn an_update_that_does_not_end_the_turn_still_tells_the_chrome_about_a_new_title
 }
 
 #[gpui::test]
+fn streamed_rows_redraw_the_transcript_without_notifying_the_conversation(cx: &mut TestAppContext) {
+    let window = conversation(cx);
+    cx.run_until_parked();
+    let view = window.root(cx).unwrap();
+    let transcript = cx.read(|cx| view.read(cx).transcript.clone());
+    let notified = Arc::new(Mutex::new((0, 0)));
+    let _observers = cx.update(|cx| {
+        let (conversation, rows) = (notified.clone(), notified.clone());
+        [
+            cx.observe(&view, move |_, _| conversation.lock().unwrap().0 += 1),
+            cx.observe(&transcript, move |_, _| rows.lock().unwrap().1 += 1),
+        ]
+    });
+    window
+        .update(cx, |view, _, cx| {
+            view.busy = true;
+            view.status = "Streaming…".into();
+            let mut run = run_of(view);
+            for text in ["Hel", "Hello"] {
+                let row = monocode_core::transcript::Row {
+                    role: "assistant".into(),
+                    text: text.into(),
+                    first: true,
+                    sent_at: None,
+                };
+                view.apply_update(Update::rows(0, &[row], "Streaming…"), &mut run, cx);
+            }
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let (conversation, rows) = *notified.lock().unwrap();
+    assert_eq!(conversation, 0, "the composer shows nothing that changed");
+    assert_eq!(rows, 1, "the transcript redraws");
+    window
+        .update(cx, |view, _, cx| {
+            let mut run = run_of(view);
+            view.apply_update(Update::status("Running a command…"), &mut run, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(notified.lock().unwrap().0, 1, "a new status shows");
+}
+
+#[gpui::test]
 fn a_session_id_lands_on_the_provider_switch_armed_away_from_its_run(cx: &mut TestAppContext) {
     let window = conversation(cx);
     window
