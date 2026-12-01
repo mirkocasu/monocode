@@ -1285,9 +1285,6 @@ impl Store {
     pub fn ui_state(&self) -> Result<Option<String>, String> {
         let saved = self.setting("workspace")?;
         let mut workspace = saved.as_deref().map(parse::<Value>).transpose()?;
-        if let Some(saved) = workspace.as_mut() {
-            crate::prefs_schema::migrate_workspace(saved);
-        }
         if self.has_table("workspace_snapshot")? {
             let raw: Option<String> = sql(self
                 .conn
@@ -1312,6 +1309,9 @@ impl Store {
                         .or_insert(snapshot);
                 }
             }
+        }
+        if let Some(workspace) = workspace.as_mut() {
+            crate::prefs_schema::migrate_workspace(workspace);
         }
         let mut merged = workspace.clone().unwrap_or_else(|| json!({}));
         self.desktop_preferences().apply_workspace(&mut merged);

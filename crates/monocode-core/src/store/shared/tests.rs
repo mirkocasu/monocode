@@ -321,6 +321,21 @@ fn desktop_workspace_snapshot_restores_existing_ids_and_keeps_native_override() 
 }
 
 #[test]
+fn a_workspace_built_from_the_desktop_snapshot_keeps_the_square_frame_off() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO workspace_snapshot VALUES(1,?1,1)",
+            [json!({"projectCwd":"/project","tabs":[]}).to_string()],
+        )
+        .unwrap();
+    let workspace: Value = parse(&store.ui_state().unwrap().unwrap()).unwrap();
+    assert_eq!(workspace["new_layout_boxy"], false);
+    assert_eq!(workspace["classic_layout"], false);
+}
+
+#[test]
 fn a_saved_workspace_is_migrated_once_when_the_store_hands_it_out() {
     let store = Store::open(Path::new(":memory:")).unwrap();
     store

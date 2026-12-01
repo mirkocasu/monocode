@@ -326,6 +326,16 @@ pub fn migrate_workspace(workspace: &mut Value) {
         for dead in DEAD_FIELDS {
             baseline.remove(dead);
         }
+        // Earlier imports recorded a Changes tab the native panel never shows;
+        // left in, the baseline would differ from every new import and reset
+        // a panel order chosen in the native app.
+        if let Some(tabs) = baseline
+            .get_mut("workspace")
+            .and_then(|workspace| workspace.get_mut("right_panel_tabs"))
+            .and_then(Value::as_array_mut)
+        {
+            tabs.retain(|tab| tab != "changes");
+        }
     }
 }
 
@@ -375,6 +385,7 @@ mod tests {
             "desktop_project_preferences": {
                 "empty_session_games": true,
                 "collapsed_project_rail": "compact",
+                "workspace": {"right_panel_tabs": ["files", "changes", "graph"]},
             },
         })
     }
@@ -402,6 +413,10 @@ mod tests {
             .unwrap();
         assert_eq!(baseline["empty_session"], "ink");
         assert!(!baseline.contains_key("collapsed_project_rail"));
+        assert_eq!(
+            baseline["workspace"]["right_panel_tabs"],
+            json!(["files", "graph"])
+        );
     }
 
     #[test]

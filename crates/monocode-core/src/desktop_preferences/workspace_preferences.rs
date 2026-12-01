@@ -1038,6 +1038,19 @@ mod tests {
     }
 
     #[test]
+    fn a_native_panel_order_survives_the_upgrade_from_a_baseline_with_changes() {
+        let mut workspace = json!({
+            "right_panel_tabs": ["graph", "files"],
+            "desktop_project_preferences": {
+                "workspace": {"right_panel_tabs": ["files", "changes", "graph"]}
+            },
+        });
+        crate::prefs_schema::migrate_workspace(&mut workspace);
+        source(&[]).apply_workspace(&mut workspace);
+        assert_eq!(workspace["right_panel_tabs"], json!(["graph", "files"]));
+    }
+
+    #[test]
     fn retired_settings_are_not_imported() {
         let mut workspace = json!({});
         source(&[
