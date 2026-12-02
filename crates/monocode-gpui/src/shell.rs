@@ -195,7 +195,47 @@ pub(crate) struct ShellMenu {
     pub(crate) target: MenuTarget,
     anchor: Anchor,
     menu: Entity<Menu>,
+    side: Option<Side>,
+    align: Option<Align>,
+    gap: Option<f32>,
     _events: Vec<Subscription>,
+}
+/// What a target's menu holds and where its popover opens.
+struct MenuSpec {
+    label: SharedString,
+    items: Vec<MenuItem>,
+    width: f32,
+    style: MenuStyle,
+    side: Option<Side>,
+    align: Option<Align>,
+    gap: Option<f32>,
+}
+impl MenuSpec {
+    fn new(label: SharedString, items: Vec<MenuItem>, width: f32, style: MenuStyle) -> Self {
+        Self {
+            label,
+            items,
+            width,
+            style,
+            side: None,
+            align: None,
+            gap: None,
+        }
+    }
+    /// Footer menus open upward, flush with their button's end.
+    fn above(self) -> Self {
+        Self {
+            side: Some(Side::Top),
+            align: Some(Align::End),
+            ..self
+        }
+    }
+    fn beside(self) -> Self {
+        Self {
+            side: Some(Side::Right),
+            ..self
+        }
+    }
 }
 /// The gap the traffic lights take in the title bar (`w-[78px]`, or `w-2.5`
 /// where the window has none, as in macOS fullscreen).
@@ -3051,36 +3091,22 @@ impl Shell {
         // that was there before either opened.
         self.menu = None;
         let mut events = Vec::new();
-        let (label, items, width, style) = self.menu_items(&target, &mut events, window, cx);
+        let spec = self.menu_items(&target, &mut events, window, cx);
         let menu = cx.new(|cx| {
-            Menu::new(label, items, window, cx)
-                .width(width)
-                .style(style)
+            Menu::new(spec.label, spec.items, window, cx)
+                .width(spec.width)
+                .style(spec.style)
         });
         events.push(
             cx.subscribe_in(&menu, window, |this, _, event: &MenuEvent, window, cx| {
-                if let MenuEvent::Picked(id, _) = event
-                    && let Some(open) = this
-                        .menu
-                        .as_ref()
-                        .filter(|m| m.target == MenuTarget::SidebarOptions)
+                // A pick that keeps its menu open updates the menu in place.
+                if let MenuEvent::Picked(id, row) = event
+                    && let Some(open) = this.menu.as_ref()
+                    && open.menu.read(cx).keeps_open(id)
                 {
-                    let menu = open.menu.clone();
-                    this.change_sidebar_option(id, cx);
-                    let items = this.sidebar_options_menu_items();
-                    menu.update(cx, |menu, cx| menu.replace_items(items, cx));
-                    return;
-                }
-                if let MenuEvent::Picked(id, _) = event
-                    && id != "archived"
-                    && let Some(open) = this
-                        .menu
-                        .as_ref()
-                        .filter(|m| m.target == MenuTarget::SessionFilter)
-                {
-                    let menu = open.menu.clone();
-                    this.change_session_filter(id, cx);
-                    let items = this.filter_menu_items(cx);
+                    let (menu, target) = (open.menu.clone(), open.target.clone());
+                    this.run_menu(target.clone(), id, *row, window, cx);
+                    let items = this.menu_items(&target, &mut Vec::new(), window, cx).items;
                     menu.update(cx, |menu, cx| menu.replace_items(items, cx));
                     return;
                 }
@@ -3105,6 +3131,9 @@ impl Shell {
             target,
             anchor,
             menu,
+            side: spec.side,
+            align: spec.align,
+            gap: spec.gap,
             _events: events,
         });
         self.repaint_chrome(cx);
@@ -3116,27 +3145,34 @@ impl Shell {
         events: &mut Vec<Subscription>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (SharedString, Vec<MenuItem>, f32, MenuStyle) {
-        if let Some(menu) = self.terminal_menu_items(target, cx) {
-            return menu;
-        }
+    ) -> MenuSpec {
         let title = |id: &i64| {
             self.session_metadata(*id, cx)
                 .map(|m| m.display_title())
                 .unwrap_or_default()
         };
         match target {
-            // Answered by terminal_menu_items above.
-            MenuTarget::TerminalTab(_) | MenuTarget::RunningTerminals => {
-                ("".into(), Vec::new(), 160., MenuStyle::Explorer)
-            }
-            MenuTarget::Actions => (
+            MenuTarget::TerminalTab(ix) => MenuSpec::new(
+                "Terminal tab actions".into(),
+                self.terminal_tab_menu(*ix),
+                160.,
+                MenuStyle::Explorer,
+            ),
+            MenuTarget::RunningTerminals => MenuSpec::new(
+                "Running terminals".into(),
+                self.running_terminals_menu(cx),
+                192.,
+                MenuStyle::Explorer,
+            )
+            .above(),
+            MenuTarget::Actions => MenuSpec::new(
                 "Actions".into(),
                 self.actions_menu(),
                 200.,
                 MenuStyle::Explorer,
-            ),
-            MenuTarget::NewTab => (
+            )
+            .above(),
+            MenuTarget::NewTab => MenuSpec::new(
                 "New tab".into(),
                 vec![
                     self.hinted(
@@ -3212,7 +3248,7 @@ impl Shell {
                         MenuAction::new("delete", "Delete").danger().into(),
                     ]);
                 }
-                (
+                MenuSpec::new(
                     format!(
                         "Tab actions for {}",
                         match &tab {
@@ -3232,13 +3268,13 @@ impl Shell {
                     MenuStyle::Explorer,
                 )
             }
-            MenuTarget::Session(id) => (
+            MenuTarget::Session(id) => MenuSpec::new(
                 format!("Session actions for {}", title(id)).into(),
                 self.session_menu_items(*id, cx),
                 228.,
                 MenuStyle::Explorer,
             ),
-            MenuTarget::Folder(folder) => (
+            MenuTarget::Folder(folder) => MenuSpec::new(
                 "Folder actions".into(),
                 self.folder_menu_items(folder, events, cx),
                 228.,
@@ -3249,7 +3285,7 @@ impl Shell {
                     .workspace
                     .dock(&self.workspace.project)
                     .map_or(DockSide::Bottom, |d| d.side);
-                (
+                MenuSpec::new(
                     "Move terminal".into(),
                     [
                         ("bottom", "Dock Bottom", DockSide::Bottom),
@@ -3264,19 +3300,33 @@ impl Shell {
                     MenuStyle::Explorer,
                 )
             }
-            MenuTarget::SessionFilter => (
-                "Filter sessions".into(),
-                self.filter_menu_items(cx),
-                228.,
-                MenuStyle::Filter,
-            ),
-            MenuTarget::SidebarOptions => (
-                "Sidebar options".into(),
-                self.sidebar_options_menu_items(),
-                184.,
-                MenuStyle::Filter,
-            ),
-            MenuTarget::ProjectRailAdd => (
+            MenuTarget::SessionFilter => {
+                let spec = MenuSpec::new(
+                    "Filter sessions".into(),
+                    self.filter_menu_items(cx),
+                    228.,
+                    MenuStyle::Filter,
+                );
+                if self.layout_mode().is_classic() {
+                    MenuSpec {
+                        align: Some(Align::End),
+                        gap: Some(2.),
+                        ..spec
+                    }
+                } else {
+                    spec
+                }
+            }
+            MenuTarget::SidebarOptions => MenuSpec {
+                align: Some(Align::Start),
+                ..MenuSpec::new(
+                    "Sidebar options".into(),
+                    self.sidebar_options_menu_items(),
+                    184.,
+                    MenuStyle::Filter,
+                )
+            },
+            MenuTarget::ProjectRailAdd => MenuSpec::new(
                 "Open project".into(),
                 vec![
                     MenuAction::new("open-project", "Open folder…")
@@ -3334,7 +3384,7 @@ impl Shell {
                     },
                 ));
                 let focus = picker.read(cx).search_focus(cx);
-                (
+                MenuSpec::new(
                     "Switch project".into(),
                     vec![MenuItem::Custom(picker.into(), focus)],
                     286.,
@@ -3383,7 +3433,7 @@ impl Shell {
                 let worktree = MenuAction::new("switch-worktree", "Switch worktree")
                     .icon("folder-tree")
                     .flyout(self.worktree_flyout(events, window, cx));
-                (
+                MenuSpec::new(
                     format!("{} menu", self.project_label(&self.workspace.project, cx)).into(),
                     vec![
                         match branch {
@@ -3423,7 +3473,7 @@ impl Shell {
             }
             MenuTarget::ProjectRailGroup(id) => {
                 let controls = self.project_rail_group_controls(id, events, window, cx);
-                (
+                MenuSpec::new(
                     "Project group actions".into(),
                     vec![
                         MenuItem::Custom(controls.clone().into(), controls.read(cx).focus(cx)),
@@ -3524,12 +3574,13 @@ impl Shell {
                         .danger()
                         .into(),
                 ]);
-                (
+                MenuSpec::new(
                     format!("Project actions for {}", basename(path)).into(),
                     items,
                     260.,
                     MenuStyle::Group,
                 )
+                .beside()
             }
         }
     }
@@ -3541,13 +3592,6 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let MenuTarget::Tab(id) = target {
-            match action {
-                "archive" => return self.toggle_archive(id, cx),
-                "delete" => return self.confirm_delete_sessions(vec![id], window, cx),
-                _ => {}
-            }
-        }
         match target {
             MenuTarget::TerminalTab(ix) => self.run_terminal_tab_menu(ix, action, window, cx),
             MenuTarget::RunningTerminals => self.run_running_terminals_menu(action, window, cx),
@@ -3567,9 +3611,11 @@ impl Shell {
             }
             MenuTarget::SessionFilter => self.change_session_filter(action, cx),
             MenuTarget::SidebarOptions => self.change_sidebar_option(action, cx),
-            MenuTarget::Tab(id) => {
-                self.run_title_tab_menu(TitleTab::Session(id), action, window, cx)
-            }
+            MenuTarget::Tab(id) => match action {
+                "archive" => self.toggle_archive(id, cx),
+                "delete" => self.confirm_delete_sessions(vec![id], window, cx),
+                _ => self.run_title_tab_menu(TitleTab::Session(id), action, window, cx),
+            },
             MenuTarget::MonoTab(id) => {
                 self.run_title_tab_menu(self.mono_tab(id), action, window, cx)
             }
@@ -4297,25 +4343,13 @@ impl Shell {
             .child(self.notices_overlay(cx))
             .children(self.menu.as_ref().map(|open| {
                 let point = matches!(open.anchor, Anchor::Point(_));
-                let beside = matches!(open.target, MenuTarget::Project { .. });
                 // Context menus open at the pointer, as ExplorerMenu
                 // does; TabGroupMenu hangs its top-left corner there.
                 menu_popover(&open.menu, open.anchor.clone(), cx)
-                    .when(
-                        self.layout_mode().is_classic() && open.target == MenuTarget::SessionFilter,
-                        |p| p.align(Align::End).gap(2.),
-                    )
+                    .when_some(open.gap, |p, gap| p.gap(gap))
                     .when(point, |p| p.gap(0.))
-                    .when(beside, |p| p.side(Side::Right))
-                    .when(open.target == MenuTarget::SidebarOptions, |p| {
-                        p.align(Align::Start)
-                    })
-                    .when(open.target == MenuTarget::Actions, |p| {
-                        p.side(Side::Top).align(crate::popover::Align::End)
-                    })
-                    .when(open.target == MenuTarget::RunningTerminals, |p| {
-                        p.side(Side::Top).align(crate::popover::Align::End)
-                    })
+                    .when_some(open.side, |p, side| p.side(side))
+                    .when_some(open.align, |p, align| p.align(align))
             }))
             .children(self.drag_ghost(cx))
             .children(self.background_modal(window, cx))

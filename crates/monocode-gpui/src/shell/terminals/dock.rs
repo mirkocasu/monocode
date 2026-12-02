@@ -8,7 +8,7 @@ use crate::schedule::{self, Next, Rule};
 use crate::shell::{DragSource, MenuTarget, PaneDrag, ResizeTarget, Shell, resize_border};
 use crate::ui::{icon, icon_button};
 use crate::{
-    popover::{Anchor, MenuAction, MenuItem, MenuStyle},
+    popover::{Anchor, MenuAction, MenuItem},
     terminal::Terminal,
     theme::*,
     workspace::{DockSide, TerminalDock},
@@ -374,7 +374,7 @@ impl Shell {
         }
         self.toggle_dock(window, cx);
     }
-    fn running_terminals_menu(&self, cx: &App) -> Vec<MenuItem> {
+    pub(in crate::shell) fn running_terminals_menu(&self, cx: &App) -> Vec<MenuItem> {
         self.running_terminals(cx)
             .into_iter()
             .map(|r| {
@@ -394,7 +394,7 @@ impl Shell {
             self.toggle_running_terminal(ix, window, cx);
         }
     }
-    fn terminal_tab_menu(&self, ix: usize) -> Vec<MenuItem> {
+    pub(in crate::shell) fn terminal_tab_menu(&self, ix: usize) -> Vec<MenuItem> {
         let count = self
             .workspace
             .dock(&self.workspace.project)
@@ -1091,27 +1091,6 @@ impl Shell {
                 .into_any_element(),
         )
     }
-    pub(in crate::shell) fn terminal_menu_items(
-        &self,
-        target: &MenuTarget,
-        cx: &App,
-    ) -> Option<(SharedString, Vec<MenuItem>, f32, MenuStyle)> {
-        match target {
-            MenuTarget::TerminalTab(ix) => Some((
-                "Terminal tab actions".into(),
-                self.terminal_tab_menu(*ix),
-                160.,
-                MenuStyle::Explorer,
-            )),
-            MenuTarget::RunningTerminals => Some((
-                "Running terminals".into(),
-                self.running_terminals_menu(cx),
-                192.,
-                MenuStyle::Explorer,
-            )),
-            _ => None,
-        }
-    }
 }
 
 /// The space between the footer's right-hand buttons: the resource chip,
@@ -1320,11 +1299,10 @@ mod tests {
     fn the_terminal_tab_menu_is_labelled_as_a_terminal_menu(cx: &mut gpui::TestAppContext) {
         let (window, _, _) = crate::shell::tests::window(cx);
         window
-            .update(cx, |shell, _, cx| {
-                let (label, _, _, _) = shell
-                    .terminal_menu_items(&MenuTarget::TerminalTab(0), cx)
-                    .unwrap();
-                assert_eq!(label, "Terminal tab actions");
+            .update(cx, |shell, window, cx| {
+                let menu =
+                    shell.menu_items(&MenuTarget::TerminalTab(0), &mut Vec::new(), window, cx);
+                assert_eq!(menu.label, "Terminal tab actions");
             })
             .unwrap();
     }
