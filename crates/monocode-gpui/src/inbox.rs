@@ -12,8 +12,8 @@ use crate::ui::{AnchorSlot, Feedback};
 use crate::{
     diff_view::{DiffEvent, DiffView},
     input::{self, Input},
-    runtime::{Database, locked},
     schedule::{self, Next, Rule, Visibility},
+    store::{Database, locked},
     theme::*,
 };
 use gpui::{
@@ -30,7 +30,7 @@ use monocode_core::{
 use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -285,17 +285,38 @@ impl Inbox {
         if !projects.contains(&cwd) {
             projects.push(cwd.clone());
         }
-        let (mut state, data_dir) = locked(&store)
-            .map(|db| {
-                (
-                    ViewState::load(&db),
-                    db.data_dir()
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| cwd.clone()),
-                )
-            })
-            .unwrap_or_else(|_| (ViewState::default(), cwd.clone()));
+        let data_dir = store
+            .data_dir()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| cwd.clone());
+        let mut state = ViewState::default();
         state.scope_to(&projects, &cwd);
+        let load_store = store.clone();
+        let loaded_state = cx.background_executor().spawn(async move {
+            load_store
+                .read(|db| Ok(ViewState::load(db)))
+                .unwrap_or_default()
+        });
+        cx.spawn(async move |this, cx| {
+            let loaded = loaded_state.await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.save_dirty {
+                    this.state = loaded;
+                    let cwd = this.service.cwd.clone();
+                    this.state.scope_to(&this.projects, &cwd);
+                } else {
+                    for (key, seen) in loaded.seen.items {
+                        this.state.seen.items.entry(key).or_insert(seen);
+                    }
+                }
+                this.recount_unread();
+                if poll {
+                    this.refresh_on_open(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         let search = cx.new(|cx| Input::field("Filter inbox", "Filter inbox", content(0.4), cx));
         let comment = cx.new(|cx| {
             Input::textarea(cx)
@@ -328,6 +349,7 @@ impl Inbox {
                         let _ = in_flight.recv().await;
                     }
                     if let Some((state, store)) = pending {
+                        store.flush_writes().await;
                         bg.spawn(async move {
                             let _ = locked(&store).and_then(|db| state.save(&db));
                         })
@@ -361,10 +383,6 @@ impl Inbox {
             ),
         ];
         if poll {
-            cx.spawn(async move |this, cx| {
-                let _ = this.update(cx, |this, cx| this.refresh_on_open(cx));
-            })
-            .detach();
             schedule::every(
                 cx,
                 Duration::from_secs(30),
@@ -576,16 +594,10 @@ impl Inbox {
         let store = self.store.clone();
         let task = cx.background_executor().spawn(async move {
             let snapshot = service.list(&projects, &state);
-            let linked = locked(&store).and_then(|db| db.sessions()).map(|sessions| {
+            let linked = store.read(|db| db.linked_sessions()).map(|sessions| {
                 sessions
                     .into_iter()
-                    .filter_map(|session| {
-                        Some(Linked {
-                            id: session.id,
-                            title: session.title,
-                            work: session.work_item?,
-                        })
-                    })
+                    .map(|(id, title, work)| Linked { id, title, work })
                     .collect::<Vec<_>>()
             });
             (snapshot, linked)
@@ -695,21 +707,12 @@ impl Inbox {
     fn flush_save(&mut self, cx: &mut Context<Self>) {
         self.save_dirty = false;
         let state = self.state.clone();
-        let store = self.store.clone();
-        let (tx, rx) = async_channel::bounded(1);
         let (done_tx, done_rx) = async_channel::bounded(1);
         self.save_in_flight = Some(done_rx);
-        cx.background_executor()
-            .spawn(async move {
-                let result = locked(&store).and_then(|db| state.save(&db));
-                let _ = tx.send(result).await;
-                drop(done_tx);
-            })
-            .detach();
+        let write = self.store.write(cx, move |db| state.save(db));
         cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
+            let result = write.await;
+            drop(done_tx);
             let _ = this.update(cx, |this, cx| {
                 this.save_in_flight = None;
                 if let Err(error) = result {
@@ -1257,10 +1260,7 @@ mod tests {
     use super::*;
     use gpui::{TestAppContext, WindowHandle};
     use monocode_core::inbox::{Check, Status};
-    use std::{
-        path::Path,
-        sync::{Arc, Mutex},
-    };
+    use std::path::Path;
 
     fn item(provider: &str, number: i64, updated: &str) -> Item {
         Item {
@@ -1365,7 +1365,7 @@ mod tests {
 
     fn open(cx: &mut TestAppContext) -> WindowHandle<Inbox> {
         let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
-        let store: crate::runtime::Database = Arc::new(Mutex::new(store));
+        let store = Database::new(store);
         cx.update(|cx| {
             cx.open_window(Default::default(), |window, cx| {
                 cx.new(|cx| {
@@ -1387,7 +1387,7 @@ mod tests {
     #[gpui::test]
     fn a_run_of_view_changes_is_written_once_after_the_delay(cx: &mut TestAppContext) {
         let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
-        let store: crate::runtime::Database = Arc::new(Mutex::new(store));
+        let store = Database::new(store);
         let shared = store.clone();
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |window, cx| {
@@ -1431,7 +1431,7 @@ mod tests {
     #[gpui::test]
     fn quitting_writes_the_view_state_that_was_waiting(cx: &mut TestAppContext) {
         let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
-        let store: crate::runtime::Database = Arc::new(Mutex::new(store));
+        let store = Database::new(store);
         let shared = store.clone();
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |window, cx| {
@@ -1468,7 +1468,7 @@ mod tests {
     #[gpui::test]
     fn a_change_while_saving_flushes_in_order_on_quit(cx: &mut TestAppContext) {
         let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
-        let store: crate::runtime::Database = Arc::new(Mutex::new(store));
+        let store = Database::new(store);
         let shared = store.clone();
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |window, cx| {

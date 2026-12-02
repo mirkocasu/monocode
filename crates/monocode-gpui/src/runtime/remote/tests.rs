@@ -21,7 +21,7 @@ impl Directory {
         Self(path)
     }
     fn store(&self) -> Database {
-        Arc::new(Mutex::new(Store::open(&self.0.join("native.db")).unwrap()))
+        Database::new(Store::open(&self.0.join("native.db")).unwrap())
     }
 }
 impl Drop for Directory {

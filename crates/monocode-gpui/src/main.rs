@@ -89,6 +89,7 @@ mod session_work;
 mod settings;
 mod shell;
 mod sound;
+mod store;
 mod syntax;
 mod tab_label;
 mod tab_tile;
@@ -106,11 +107,7 @@ mod worktree_switcher;
 
 use gpui::{App, KeyBinding, TitlebarOptions, WindowOptions, actions, point, prelude::*, px, size};
 use monocode_core::{store::Store, transcript::Transcript};
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
-    time::Instant,
-};
+use std::{path::PathBuf, time::Instant};
 /// libmalloc keeps freed large spans dirty, so startup decodes and image churn
 /// stayed in the footprint. mimalloc 2 returns them; 3 retains churn too.
 #[cfg(target_os = "macos")]
@@ -430,7 +427,7 @@ fn main() {
         .map(|s| (s.id, s.cwd.clone()))
         .collect::<Vec<_>>();
     let workspace = workspace::Workspace::restore(saved.as_deref(), &metadata, &cwd);
-    let db = Arc::new(Mutex::new(db));
+    let db = store::Database::new(db);
     let sidebar_metadata = services::sidebar_metadata(&db, &workspace);
     services::start_core(
         database.parent().unwrap_or(std::path::Path::new(".")),
@@ -518,10 +515,7 @@ fn main() {
                     window.on_next_frame(move |_, cx| {
                         cx.background_executor()
                             .spawn(async move {
-                                let result = cleanup
-                                    .lock()
-                                    .map_err(|error| error.to_string())
-                                    .and_then(|store| store.sweep_thread_dirs());
+                                let result = cleanup.sweep_thread_dirs();
                                 if let Err(error) = result {
                                     eprintln!(
                                         "Cannot clean up deleted conversations' files: {error}"

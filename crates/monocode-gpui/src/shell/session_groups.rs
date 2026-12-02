@@ -357,7 +357,7 @@ impl Shell {
         cx: &mut Context<Self>,
         write: impl FnOnce(&RemoteSessions) -> Result<(), String> + Send + 'static,
     ) {
-        self.chained_write(what, cx, move |store| write(&RemoteSessions::new(store)));
+        self.chained_write(what, cx, move |store| write(&store.remote()));
     }
     fn chained_write(
         &mut self,
@@ -365,20 +365,16 @@ impl Shell {
         cx: &mut Context<Self>,
         write: impl FnOnce(Database) -> Result<(), String> + Send + 'static,
     ) {
-        let store = self.store.clone();
-        let previous = self.group_writes.take();
-        self.group_writes = Some(cx.spawn(async move |this, cx| {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            let work = cx.background_executor().spawn(async move { write(store) });
-            if let Err(error) = work.await {
+        let task = self.store.write_db(cx, write);
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = task.await {
                 let _ = this.update(cx, |this, cx| {
                     this.error = Some(format!("Could not {what}: {error}"));
                     cx.notify();
                 });
             }
-        }));
+        })
+        .detach();
     }
 
     /// The project's sidebar entries, reminders first.
@@ -592,15 +588,24 @@ impl Shell {
         let ids = self.session_menu_ids(id, cx);
         match action {
             "copy-harness-session-id" | "copy-monocode-session-id" => {
-                let text = if action == "copy-harness-session-id" {
-                    summary.provider_id
-                } else {
-                    locked(&self.store)
-                        .and_then(|store| store.persisted_session_id(summary.id))
-                        .ok()
-                };
-                if let Some(text) = text {
+                if action == "copy-harness-session-id" {
+                    if let Some(text) = summary.provider_id {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                } else if let Some(text) = self.store.persisted_session_id_cached(summary.id) {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
+                } else {
+                    let store = self.store.clone();
+                    let id = summary.id;
+                    let work = cx
+                        .background_executor()
+                        .spawn(async move { store.read(|store| store.persisted_session_id(id)) });
+                    cx.spawn(async move |_, cx| {
+                        if let Ok(text) = work.await {
+                            cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
+                        }
+                    })
+                    .detach();
                 }
             }
             "pin" => {
@@ -762,16 +767,11 @@ impl Shell {
         if due.is_empty() {
             return;
         }
-        let store = self.store.clone();
-        let previous = self.group_writes.take();
-        self.group_writes = Some(cx.spawn(async move |this, cx| {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            let work = cx
-                .background_executor()
-                .spawn(async move { locked(&store)?.take_due_reminders(now) });
-            let result = work.await;
+        let task = self
+            .store
+            .write(cx, move |store| store.take_due_reminders(now));
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(claimed) => {
@@ -810,7 +810,8 @@ impl Shell {
                 this.invalidate_chrome(cx);
                 cx.notify();
             });
-        }));
+        })
+        .detach();
         self.sync_reminder_notices(cx);
         self.reschedule_notification_deadlines(cx);
         self.invalidate_chrome(cx);
@@ -855,18 +856,13 @@ impl Shell {
             return;
         }
         self.invalidate_chrome(cx);
-        let store = self.store.clone();
-        let previous = self.group_writes.take();
-        self.group_writes = Some(cx.spawn(async move |this, cx| {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            let work = cx.background_executor().spawn(async move {
-                let recordings = RemoteSessions::new(store).delete(id)?;
-                recordings.forget();
-                Ok::<_, String>(())
-            });
-            let result = work.await;
+        let task = self.store.write_db(cx, move |store| {
+            let recordings = store.remote().delete(id)?;
+            recordings.forget();
+            Ok(())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.deleting.remove(&id);
                 match result {
@@ -887,7 +883,8 @@ impl Shell {
                 this.sync_settings(cx);
                 cx.notify();
             });
-        }));
+        })
+        .detach();
     }
     fn forget_session(&mut self, id: i64, cx: &mut Context<Self>) {
         // A tab opened on it while the store was deleting keeps it alive.

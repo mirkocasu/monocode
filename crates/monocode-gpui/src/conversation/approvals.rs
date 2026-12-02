@@ -141,7 +141,7 @@ mod tests {
     use super::*;
     use gpui::{TestAppContext, VisualTestContext, WindowHandle};
     use monocode_core::store::Store;
-    use std::{sync::Mutex, time::Duration};
+    use std::time::Duration;
 
     fn conversation(cx: &mut TestAppContext) -> WindowHandle<Conversation> {
         let store = Store::open(Path::new(":memory:")).unwrap();
@@ -157,7 +157,7 @@ mod tests {
             ));
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
-                    let mut view = Conversation::new(summary, Arc::new(Mutex::new(store)), cx);
+                    let mut view = Conversation::new(summary, Database::new(store), cx);
                     view.loaded = true;
                     view.summary.has_messages = true;
                     view.busy = true;

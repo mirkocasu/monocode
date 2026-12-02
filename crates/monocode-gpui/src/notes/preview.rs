@@ -1,7 +1,6 @@
 //! Notes use shared Markdown rendering with their desktop image asset paths.
 use crate::{
     markdown::{self, MarkdownRow, Segment},
-    runtime::{Database, locked},
     theme::*,
 };
 use gpui::{Context, ImageSource, Render, Role, Window, div, prelude::*, px};
@@ -16,7 +15,7 @@ pub(super) struct Preview {
     rows: Vec<Row>,
 }
 impl Preview {
-    pub(super) fn new(text: &str, cwd: &str, store: &Database) -> Self {
+    pub(super) fn new(text: &str, cwd: &str, data_dir: Option<&Path>) -> Self {
         let mut rows = Vec::new();
         for segment in markdown::segments(text) {
             match segment {
@@ -27,9 +26,7 @@ impl Preview {
                 ),
                 Segment::Image { url, alt } => {
                     let source = if url.starts_with("/note-assets/") {
-                        locked(store)
-                            .and_then(|store| store.note_image_path(&url))
-                            .map(ImageSource::from)
+                        monocode_core::store::note_image_path(data_dir, &url).map(ImageSource::from)
                     } else if url.starts_with("https://")
                         || url.starts_with("http://")
                         || url.starts_with("data:image/")
@@ -55,6 +52,8 @@ impl Preview {
 }
 impl Render for Preview {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        let _frame_guard = crate::store::frame_lock_guard();
         div()
             .w_full()
             .min_w_0()
@@ -107,11 +106,7 @@ mod tests {
 
     fn preview(text: &str) -> Preview {
         let store = monocode_core::store::Store::open(Path::new(":memory:")).unwrap();
-        Preview::new(
-            text,
-            "/project",
-            &std::sync::Arc::new(std::sync::Mutex::new(store)),
-        )
+        Preview::new(text, "/project", store.data_dir())
     }
 
     #[test]

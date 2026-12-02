@@ -60,12 +60,7 @@ impl PendingSave {
         }
         if self.context_dirty {
             let selected = if let Some((provider, account)) = &self.context_owner {
-                store
-                    .agent_settings(session)?
-                    .is_some_and(|settings| settings.account.id == *account)
-                    && store
-                        .session(session)?
-                        .is_some_and(|current| current.provider == *provider)
+                store.context_owner_matches(session, provider, account)?
             } else {
                 true
             };
@@ -112,6 +107,7 @@ pub(super) fn save_turn_receipt(
 mod tests {
     use super::*;
     use monocode_core::follow_up::{Message, State};
+    use monocode_core::store::Store;
     use monocode_core::transcript::Role as RowRole;
 
     fn conversation() -> (Database, i64, Transcript) {
@@ -122,7 +118,7 @@ mod tests {
         transcript.append("Prompt");
         transcript.begin(RowRole::Assistant);
         store.write_rows(session.id, 0, &transcript.rows).unwrap();
-        (Arc::new(Mutex::new(store)), session.id, transcript)
+        (Database::new(store), session.id, transcript)
     }
 
     #[test]
@@ -336,7 +332,7 @@ mod tests {
         let mut summary = store.create("codex", repo.to_str().unwrap()).unwrap();
         summary.provider = "invalid-test-provider".into();
         let id = summary.id;
-        let store = Arc::new(Mutex::new(store));
+        let store = Database::new(store);
         let (tx, rx) = async_channel::bounded(8);
         let (_control, controls) = std::sync::mpsc::channel();
         run_turn(

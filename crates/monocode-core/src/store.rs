@@ -5,6 +5,9 @@ mod desktop_contract;
 mod managed_sessions;
 mod monos;
 mod notes;
+pub use notes::{copy_note_image, note_image_path};
+mod read_cache;
+pub use read_cache::ReadCache;
 mod remote;
 mod remote_legacy;
 pub use remote::{Registered, RemoteProject, RemoteSession, RemoteUpload, HOST_OWNED};
@@ -26,9 +29,10 @@ pub use crate::desktop_preferences::monocode_database;
 use crate::transcript::{Row, Transcript};
 pub use edit::EditSnapshot;
 use rusqlite::Connection;
-pub use shared::{HistoryPage, PAGE_TURNS};
+pub use shared::{HistoryPage, OpenedConversation, PAGE_TURNS};
 pub use side_threads::DesktopSideThread;
 use std::path::Path;
+pub use thread_files::{thread_folder_session_id, threads_root_for};
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Session {
@@ -283,6 +287,33 @@ impl Store {
             return Ok(None);
         }
         self.history_cursor(session)
+    }
+    pub fn open_conversation(
+        &self,
+        id: i64,
+        include_edits: bool,
+    ) -> Result<OpenedConversation, String> {
+        if let Some(remote) = self.remote_session(id)? {
+            return match remote.session_id {
+                Some(_) => Err(HOST_OWNED.into()),
+                None => {
+                    let mut settings = self.agent_settings(id)?;
+                    if let Some(settings) = settings.as_mut() {
+                        settings.operator_enabled = false;
+                    }
+                    Ok(OpenedConversation {
+                        transcript: Transcript::default(),
+                        settings,
+                        receipts: Default::default(),
+                        context: None,
+                        follow_ups: self.follow_ups(id)?,
+                        before: None,
+                        edits: Vec::new(),
+                    })
+                }
+            };
+        }
+        self.open_conversation_local(id, include_edits)
     }
     pub fn load(&self, session: i64) -> Result<Transcript, String> {
         if let Some(remote) = self.remote_session(session)? {

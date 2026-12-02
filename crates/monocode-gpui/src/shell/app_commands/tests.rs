@@ -564,7 +564,7 @@ fn operator_creates_selects_and_validates_real_worktrees(cx: &mut TestAppContext
         "Fixture",
     ]);
     let project = project.to_string_lossy().into_owned();
-    let store = Arc::new(Mutex::new(Store::open(&root.join("native.db")).unwrap()));
+    let store = Database::new(Store::open(&root.join("native.db")).unwrap());
     let caller = locked(&store).unwrap().create("codex", &project).unwrap();
     let id = caller.id;
     let window = cx.update(|cx| {

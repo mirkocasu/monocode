@@ -375,7 +375,7 @@ impl Shell {
             .reuse_session
             .then_some(automation.last_session_id.as_deref())
             .flatten()
-            .and_then(|id| locked(&self.store).ok()?.resolve_existing_session_id(id))
+            .and_then(|id| self.store.resolve_existing_session_id_cached(id))
             .filter(|id| {
                 !self.automation_state.running.contains_key(id)
                     && !self.automation_state.reserved.contains(id)
@@ -672,22 +672,18 @@ impl Shell {
     fn persist_automation_folder(&mut self, cwd: &str, cx: &mut Context<Self>) {
         let cwd = cwd.to_string();
         let groups = self.groups.get(&cwd).cloned().unwrap_or_default();
-        let store = self.store.clone();
-        let previous = self.group_writes.take();
-        self.group_writes = Some(cx.spawn(async move |this, cx| {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            let work = cx
-                .background_executor()
-                .spawn(async move { locked(&store)?.save_groups(&cwd, &groups) });
-            if let Err(error) = work.await {
+        let task = self
+            .store
+            .write(cx, move |store| store.save_groups(&cwd, &groups));
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = task.await {
                 let _ = this.update(cx, |this, cx| {
                     this.error = Some(error);
                     cx.notify();
                 });
             }
-        }));
+        })
+        .detach();
     }
 }
 

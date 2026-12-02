@@ -336,21 +336,18 @@ impl Shell {
                             summary,
                             settings,
                             fresh,
-                        } = app::start_session(
-                            &store,
-                            app::Start {
-                                input: &input,
-                                prompt: &prompt,
-                                project: &project,
-                                kind,
-                                source_provider: &provider,
-                                settings,
-                                caller,
-                                request: &request,
-                                fingerprint: &fingerprint,
-                                link_caller: true,
-                            },
-                        )?;
+                        } = store.app_start_session(app::Start {
+                            input: &input,
+                            prompt: &prompt,
+                            project: &project,
+                            kind,
+                            source_provider: &provider,
+                            settings,
+                            caller,
+                            request: &request,
+                            fingerprint: &fingerprint,
+                            link_caller: true,
+                        })?;
                         let draft = input["draft"].as_bool().unwrap_or(false);
                         let reveal = input["reveal"].as_bool().unwrap_or(false);
                         let value = json!({
@@ -425,12 +422,9 @@ impl Shell {
                                 );
                                 return;
                             }
-                            let deleting = self.group_writes.take();
                             let store = self.store.clone();
-                            self.group_writes = Some(cx.spawn(async move |this, cx| {
-                                if let Some(deleting) = deleting {
-                                    deleting.await;
-                                }
+                            cx.spawn(async move |this, cx| {
+                                store.flush_writes().await;
                                 let result = cx
                                     .background_executor()
                                     .spawn(async move {
@@ -444,14 +438,15 @@ impl Shell {
                                     .await;
                                 let _ = this
                                     .update(cx, |this, cx| this.finish_app_call(call, result, cx));
-                            }));
+                            })
+                            .detach();
                             return;
                         } else if act == Action::SessionsArchive {
                             view.update(cx, |v, cx| v.stop_app_session(cx));
                             self.app_background(
                                 call,
                                 move |store| {
-                                    RemoteSessions::new(store).set_archived(id, true)?;
+                                    store.remote().set_archived(id, true)?;
                                     Ok((
                                         json!({"sessionId":id,"archived":true}),
                                         Effect::Archive(id),
@@ -634,7 +629,7 @@ fn worktree_json(tree: &monocode_core::git::Worktree) -> Value {
 }
 fn session_id(input: &Value, key: &str, store: &Database) -> Result<i64, String> {
     match input.get(key) {
-        Some(Value::String(id)) => locked(store)?.resolve_session_id(id),
+        Some(Value::String(id)) => store.resolve_session_id_cached(id),
         Some(value) => value.as_i64().ok_or_else(|| format!("Provide {key}")),
         None => Err(format!("Provide {key}")),
     }

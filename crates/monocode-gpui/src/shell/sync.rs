@@ -527,7 +527,7 @@ mod tests {
             );
         }
         let saved = serde_json::to_string(&state).unwrap();
-        let store = Arc::new(Mutex::new(store));
+        let store = Database::new(store);
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |window, cx| {
                 cx.new(|cx| {

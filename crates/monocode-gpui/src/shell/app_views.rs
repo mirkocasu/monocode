@@ -426,11 +426,22 @@ impl Shell {
                         this.launch_automation(run.as_ref().clone(), true, cx)
                     }
                     automations::Event::OpenSession(id) => {
-                        let native = locked(&this.store)
-                            .ok()
-                            .and_then(|store| store.resolve_existing_session_id(id));
-                        if let Some(id) = native {
-                            this.open(id, window, cx);
+                        if let Some(native) = this.store.resolve_existing_session_id_cached(id) {
+                            this.open(native, window, cx);
+                        } else {
+                            let store = this.store.clone();
+                            let id = id.clone();
+                            let work = cx.background_executor().spawn(async move {
+                                store.read(|store| Ok(store.resolve_existing_session_id(&id)))
+                            });
+                            cx.spawn_in(window, async move |this, cx| {
+                                if let Ok(Some(native)) = work.await {
+                                    let _ = this.update_in(cx, |this, window, cx| {
+                                        this.open(native, window, cx)
+                                    });
+                                }
+                            })
+                            .detach();
                         }
                     }
                 },

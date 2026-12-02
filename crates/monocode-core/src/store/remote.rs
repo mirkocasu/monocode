@@ -209,6 +209,18 @@ impl Store {
         let stored = Self::decode_remote_sessions(self.setting(SESSIONS)?)?;
         let all = self.merge_remote_sessions(&stored)?;
         let ids = stored.keys().chain(all.keys()).copied().collect();
+        self.shared
+            .read_cache
+            .set_remote_persisted(all.iter().map(|(&id, remote)| {
+                (
+                    id,
+                    format!(
+                        "remote:{}:{}",
+                        remote.project.environment_id,
+                        remote.session_id.as_deref().unwrap_or(&id.to_string())
+                    ),
+                )
+            }));
         let index = Arc::new(RemoteIndex {
             stamp,
             stored,

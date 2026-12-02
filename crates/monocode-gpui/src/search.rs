@@ -3,7 +3,7 @@
 use crate::ui::{icon, provider_icon};
 use crate::{
     input::{self, Input},
-    runtime::{Database, locked},
+    store::Database,
     theme::*,
 };
 use gpui::{
@@ -441,14 +441,7 @@ impl SearchView {
                         local.extend(search::messages(&s, rows, &query, &flag));
                     }
                 }
-                let saved = locked(&store)
-                    .and_then(|db| db.search_reader())
-                    .and_then(|reader| match reader {
-                        Some(reader) => reader.search_sessions(&query, flag.clone()),
-                        None => {
-                            locked(&store).and_then(|db| db.search_sessions(&query, flag.clone()))
-                        }
-                    });
+                let saved = store.search_sessions(&query, flag.clone());
                 (local, saved)
             });
             cx.spawn(async move |this, cx| {
@@ -1288,7 +1281,6 @@ mod tests {
     use gpui::TestAppContext;
     use monocode_core::store::Store;
     use monocode_core::transcript::Role as RowRole;
-    use std::sync::Mutex;
 
     struct TempDir(std::path::PathBuf);
     impl TempDir {
@@ -1346,7 +1338,7 @@ mod tests {
                 let view = cx.new(|cx| {
                     SearchView::new(
                         cwd,
-                        Arc::new(Mutex::new(store)),
+                        crate::store::Database::new(store),
                         Sources {
                             summaries: vec![session],
                             projects: vec![dir.path().to_string_lossy().into_owned()],
@@ -1490,7 +1482,7 @@ mod tests {
                 let view = cx.new(|cx| {
                     SearchView::new(
                         "/nonexistent-search-panel".into(),
-                        Arc::new(Mutex::new(store)),
+                        crate::store::Database::new(store),
                         Sources {
                             summaries: vec![session],
                             panel: true,

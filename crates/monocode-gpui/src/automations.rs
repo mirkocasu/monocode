@@ -6,7 +6,7 @@ use crate::{
     input::{self, Input},
     pickers::{ModelList, ModelPicked, ProjectPicked, ProjectPicker, cached_model_name},
     popover::{Anchor, popover},
-    runtime::{Database, locked},
+    store::{Database, locked},
     theme::*,
 };
 use gpui::{
@@ -1235,9 +1235,9 @@ mod tests {
     use gpui::{TestAppContext, WindowHandle};
 
     fn open(cx: &mut TestAppContext) -> (WindowHandle<Automations>, Vec<Automation>) {
-        let database: Database = std::sync::Arc::new(std::sync::Mutex::new(
+        let database = Database::new(
             monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
-        ));
+        );
         let saved = ["Nightly review", "Weekly digest"]
             .into_iter()
             .map(|name| {

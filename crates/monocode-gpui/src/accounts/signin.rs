@@ -184,9 +184,9 @@ mod tests {
 
     #[gpui::test]
     fn settings_add_signin_stays_inline_after_completion(cx: &mut gpui::TestAppContext) {
-        let store = Arc::new(std::sync::Mutex::new(
+        let store = crate::store::Database::new(
             monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
-        ));
+        );
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| Accounts::new(PathBuf::from("/fixture"), Book::default(), store, cx))
@@ -223,9 +223,9 @@ mod tests {
 
     #[gpui::test]
     fn footer_signin_never_opens_a_modal_or_steals_window_focus(cx: &mut gpui::TestAppContext) {
-        let store = Arc::new(std::sync::Mutex::new(
+        let store = crate::store::Database::new(
             monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
-        ));
+        );
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| Accounts::new(PathBuf::from("/fixture"), Book::default(), store, cx))
@@ -299,9 +299,9 @@ mod tests {
             monocode_core::util::ids::new_id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let store = Arc::new(std::sync::Mutex::new(
+        let store = crate::store::Database::new(
             monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
-        ));
+        );
         let view = cx.new(|cx| Accounts::new(dir.clone(), Book::default(), store, cx));
         let account = Account {
             id: "pending-add".into(),
@@ -352,9 +352,9 @@ mod tests {
             monocode_core::util::ids::new_id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let store = Arc::new(std::sync::Mutex::new(
+        let store = crate::store::Database::new(
             monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
-        ));
+        );
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| Accounts::new(dir.clone(), Book::default(), store, cx))
@@ -419,9 +419,9 @@ mod tests {
     fn clear_footer_auth_keeps_inflight_signin_and_begin_auth_opens_modal_over_editor(
         cx: &mut gpui::TestAppContext,
     ) {
-        let store = Arc::new(std::sync::Mutex::new(
+        let store = crate::store::Database::new(
             monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
-        ));
+        );
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| Accounts::new(PathBuf::from("/fixture"), Book::default(), store, cx))

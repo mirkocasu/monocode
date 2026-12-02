@@ -70,9 +70,9 @@ use crate::{
     },
     resource_pressure::{ResourceMonitor, StopSession},
     right_panel::{PanelEvent, RightPanel},
-    runtime::{Database, locked},
     schedule::{self, Next, Rule},
     session_mark::{SessionMark, State as MarkState},
+    store::{Database, locked},
     tab_tile::{Face, NARROW_TAB, TAB_TILE, TAB_TILE_GAP, mark_tile},
     terminal::{Terminal, TerminalEvent},
     theme::*,
@@ -607,7 +607,6 @@ pub(crate) struct Shell {
     /// The dock terminal each action last ran in, by project and action id.
     action_terminals: HashMap<(String, String), gpui::WeakEntity<Terminal>>,
     deleting: HashSet<i64>,
-    group_writes: Option<gpui::Task<()>>,
     selected_sessions: HashSet<i64>,
     selection_anchor: Option<i64>,
     context_selection: bool,
@@ -987,7 +986,6 @@ impl Shell {
             new_tab_anchor: AnchorSlot::default(),
             action_terminals: HashMap::new(),
             deleting: HashSet::new(),
-            group_writes: None,
             selected_sessions: HashSet::new(),
             selection_anchor: None,
             context_selection: false,
@@ -1448,7 +1446,7 @@ impl Shell {
         let store = self.store.clone();
         let work = cx
             .background_executor()
-            .spawn(async move { RemoteSessions::new(store).set_archived(id, archived) });
+            .spawn(async move { store.remote().set_archived(id, archived) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -8106,6 +8104,8 @@ fn enter_from(leaf: &LayoutLeaf) -> (Edge, Rect) {
 }
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        let _frame_guard = crate::store::frame_lock_guard();
         self.mounted_reviews.clear();
         let frame = self.render_frame(window, cx).into_any_element();
         self.hide_unmounted_reviews(cx);
@@ -11416,7 +11416,7 @@ mod tests {
         let mut state = Workspace::default();
         state.open(id);
         let saved = serde_json::to_string(&state).unwrap();
-        let database = Arc::new(Mutex::new(store));
+        let database = Database::new(store);
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |window, cx| {
                 cx.new(|cx| {
@@ -11579,7 +11579,7 @@ mod tests {
         state.open(a.id);
         state.open(b.id);
         let saved = serde_json::to_string(&state).unwrap();
-        let store = Arc::new(Mutex::new(store));
+        let store = Database::new(store);
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |window, cx| {
                 cx.new(|cx| {

@@ -120,18 +120,10 @@ impl Conversation {
         if self.settings.worktree_removed || self.preparing_worktree || !self.loaded {
             return;
         }
-        match locked(&self.store).and_then(|store| store.edit_recovery_reason(self.summary.id)) {
-            Ok(Some(reason)) => {
-                self.status = reason;
-                cx.notify();
-                return;
-            }
-            Err(error) => {
-                self.status = error;
-                cx.notify();
-                return;
-            }
-            Ok(None) => {}
+        if let Some(reason) = self.store.edit_recovery_reason_cached(self.summary.id) {
+            self.status = reason;
+            cx.notify();
+            return;
         }
         self.attach_account(cx);
         let settings = self.settings.clone();
@@ -182,7 +174,13 @@ impl Conversation {
             let mut commands = None;
             let cancelled = cancel.clone();
             let result = (|| {
-                locked(&store)?.write_rows(session, compact_start, &[compact_row.clone()])?;
+                {
+                    let db = locked(&store)?;
+                    if let Some(reason) = db.edit_recovery_reason(session)? {
+                        return Err(reason);
+                    }
+                    db.write_rows(session, compact_start, &[compact_row.clone()])?;
+                }
                 let binary = provider::resolve(kind).ok_or_else(|| kind.unavailable_hint())?;
                 let request = Request {
                     owner: None,
@@ -281,7 +279,7 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
     use monocode_core::store::Store;
-    use std::{path::PathBuf, sync::Mutex};
+    use std::path::PathBuf;
 
     #[gpui::test]
     fn visualize_command_preserves_rejected_drafts_and_starts_an_explicit_turn(
@@ -295,7 +293,7 @@ mod tests {
             crate::popover::bind(cx);
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
-                    let mut view = Conversation::new(summary, Arc::new(Mutex::new(store)), cx);
+                    let mut view = Conversation::new(summary, Database::new(store), cx);
                     view.loaded = true;
                     view.summary.has_messages = true;
                     view

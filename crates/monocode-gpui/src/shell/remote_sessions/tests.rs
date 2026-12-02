@@ -165,7 +165,7 @@ fn open(cx: &mut TestAppContext, host: &FakeHost) -> Ui {
     state.open(chat);
     state.open(local);
     let saved = serde_json::to_string(&state).unwrap();
-    let store = Arc::new(Mutex::new(store));
+    let store = Database::new(store);
     let client = host.client.clone();
     let window = cx.update(|cx| {
         cx.open_window(Default::default(), |window, cx| {

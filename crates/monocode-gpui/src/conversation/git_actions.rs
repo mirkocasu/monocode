@@ -344,7 +344,6 @@ mod tests {
         tool::{ToolCall, ToolState},
         transcript::Row,
     };
-    use std::sync::Mutex;
 
     struct Repo(std::path::PathBuf);
     impl Repo {
@@ -430,7 +429,7 @@ mod tests {
                 ],
             )
             .unwrap();
-        let store = Arc::new(Mutex::new(store));
+        let store = Database::new(store);
         let window = cx.update(|cx| {
             input::bind(cx);
             crate::popover::bind(cx);
@@ -591,7 +590,7 @@ mod tests {
             crate::popover::bind(cx);
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
-                    let mut view = Conversation::new(summary, Arc::new(Mutex::new(store)), cx);
+                    let mut view = Conversation::new(summary, Database::new(store), cx);
                     view.load(cx);
                     view
                 })
@@ -633,7 +632,7 @@ mod tests {
         let mut summary = store.create("codex", &repo.cwd()).unwrap();
         summary.provider = "fixture".into();
         let session = summary.id;
-        let store = Arc::new(Mutex::new(store));
+        let store = Database::new(store);
         let window = cx.update(|cx| {
             input::bind(cx);
             crate::popover::bind(cx);
@@ -705,7 +704,7 @@ mod tests {
             crate::popover::bind(cx);
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
-                    let mut view = Conversation::new(summary, Arc::new(Mutex::new(store)), cx);
+                    let mut view = Conversation::new(summary, Database::new(store), cx);
                     view.loaded = true;
                     view.summary.has_messages = true;
                     view
@@ -783,7 +782,7 @@ mod tests {
             input::bind(cx);
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
-                    let mut view = Conversation::new(summary, Arc::new(Mutex::new(store)), cx);
+                    let mut view = Conversation::new(summary, Database::new(store), cx);
                     view.loaded = true;
                     view
                 })
@@ -835,7 +834,7 @@ mod tests {
             crate::popover::bind(cx);
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
-                    let mut view = Conversation::new(summary, Arc::new(Mutex::new(store)), cx);
+                    let mut view = Conversation::new(summary, Database::new(store), cx);
                     view.loaded = true;
                     view.summary.has_messages = true;
                     view
@@ -895,7 +894,7 @@ mod tests {
             crate::popover::bind(cx);
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
-                    let mut view = Conversation::new(summary, Arc::new(Mutex::new(store)), cx);
+                    let mut view = Conversation::new(summary, Database::new(store), cx);
                     view.loaded = true;
                     view.summary.has_messages = true;
                     view
@@ -934,7 +933,7 @@ mod tests {
             crate::popover::bind(cx);
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
-                    let mut view = Conversation::new(summary, Arc::new(Mutex::new(store)), cx);
+                    let mut view = Conversation::new(summary, Database::new(store), cx);
                     view.loaded = true;
                     view.summary.has_messages = true;
                     view

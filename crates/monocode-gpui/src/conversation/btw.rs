@@ -1978,7 +1978,7 @@ mod tests {
     }
     use gpui::TestAppContext;
     use monocode_core::store::Store;
-    use std::{cell::Cell, rc::Rc, sync::Mutex};
+    use std::{cell::Cell, rc::Rc};
 
     fn target() -> Target {
         Target {
@@ -2010,7 +2010,7 @@ mod tests {
     fn new_sheet(cx: &mut TestAppContext) -> Entity<Btw> {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let session = store.create("codex", "/repo").unwrap().id;
-        sheet(session, &Arc::new(Mutex::new(store)), cx)
+        sheet(session, &Database::new(store), cx)
     }
     /// A thread as `run` leaves it, with a test channel in the provider's place.
     fn ask(btw: &Entity<Btw>, cx: &mut TestAppContext) -> (String, async_channel::Sender<Stream>) {
@@ -2123,7 +2123,7 @@ mod tests {
     fn only_a_typed_btw_command_works_out_a_side_question_target(cx: &mut TestAppContext) {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let session = store.create("codex", "/repo").unwrap();
-        let chat = cx.new(|cx| Conversation::new(session, Arc::new(Mutex::new(store)), cx));
+        let chat = cx.new(|cx| Conversation::new(session, Database::new(store), cx));
         chat.update(cx, |chat, _| {
             chat.loaded = true;
             chat.status = "Ready".into();
@@ -2160,7 +2160,7 @@ mod tests {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let session = store.create("codex", "/repo").unwrap();
         let id = session.id;
-        let store: Database = Arc::new(Mutex::new(store));
+        let store = Database::new(store);
         let chat = cx.new(|cx| Conversation::new(session, store.clone(), cx));
         let btw = sheet(id, &store, cx);
         chat.update(cx, |chat, cx| {

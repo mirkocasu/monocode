@@ -1,7 +1,7 @@
 //! What serves an app call the same way for an Operator thread and for a Mono:
 //! the request-id rule, with a durable receipt for calls that change something,
 //! and the account profiles `models.list` asks the catalog about.
-use crate::runtime::{Database, locked};
+use crate::store::{Database, locked};
 use gpui::{Context, Window};
 use monocode_core::{
     accounts::Profile,

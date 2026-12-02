@@ -34,6 +34,10 @@ fn volatile(values: &Snapshot) -> Result<Connection, String> {
     Ok(conn)
 }
 
+pub(super) fn volatile_empty() -> Result<Connection, String> {
+    volatile(&BTreeMap::new())
+}
+
 pub(super) fn open(database: &Path, read_only: bool) -> Result<Connection, String> {
     if database == Path::new(":memory:") {
         return volatile(&BTreeMap::new());

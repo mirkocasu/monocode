@@ -276,10 +276,23 @@ impl Conversation {
             sent_at: self.transcript.read(cx).source_rows()[index].sent_at,
             action: None,
         };
-        locked(&self.store)?.write_rows(self.summary.id, index, std::slice::from_ref(&row))?;
+        let id = self.summary.id;
+        let saved = row.clone();
         self.transcript
             .update(cx, |t, cx| t.patch(index, vec![row], cx));
         cx.notify();
+        let task = self.store.write(cx, move |store| {
+            store.write_rows(id, index, std::slice::from_ref(&saved))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = task.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.status = error;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         Ok(())
     }
     pub(crate) fn mono_status(&self) -> &str {
@@ -329,12 +342,25 @@ impl Conversation {
             posted.append(&text);
         }
         let at = self.transcript.read(cx).source_rows().len();
-        locked(&self.store)?.write_rows(self.summary.id, at, &posted.rows)?;
-        self.transcript
-            .update(cx, |t, cx| t.patch(at, posted.rows, cx));
+        let id = self.summary.id;
+        let rows = posted.rows;
+        let saved = rows.clone();
+        self.transcript.update(cx, |t, cx| t.patch(at, rows, cx));
         self.summary.has_messages = true;
         cx.emit(SessionChanged);
         cx.notify();
+        let task = self
+            .store
+            .write(cx, move |store| store.write_rows(id, at, &saved));
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = task.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.status = error;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         Ok(())
     }
     pub(crate) fn mono_access_options(&self) -> Vec<MenuItem> {
@@ -1135,7 +1161,6 @@ mod tests {
     use gpui::TestAppContext;
     use monocode_core::{store::Store, transcript::Transcript};
     use serde_json::json;
-    use std::sync::Mutex;
 
     #[gpui::test]
     fn long_reports_preserve_card_and_follow_up_positions(cx: &mut TestAppContext) {
@@ -1152,8 +1177,8 @@ mod tests {
             history.begin(RowRole::Assistant);
             history.append("Earlier reply");
             store.write_rows(session.id, 0, &history.rows).unwrap();
-            let chat = cx.new(|cx| Conversation::new(session, Arc::new(Mutex::new(store)), cx));
-            chat.update(cx, |chat, cx| {
+            let chat = cx.new(|cx| Conversation::new(session, Database::new(store), cx));
+            let rows = chat.update(cx, |chat, cx| {
                 chat.loaded = true;
                 chat.transcript
                     .update(cx, |view, cx| view.patch(0, history.rows.clone(), cx));
@@ -1170,8 +1195,8 @@ mod tests {
                 chat.mono_post("assistant", "Another report".into(), cx)
                     .unwrap();
 
-                let rows = chat.mono_rows(cx);
-                assert_eq!(&rows[..history.rows.len()], history.rows);
+                let rows = chat.mono_rows(cx).to_vec();
+                assert_eq!(&rows[..history.rows.len()], history.rows.as_slice());
                 assert_eq!(rows[history.rows.len()].role, RowRole::MonoSystem);
                 assert_eq!(
                     rows[history.rows.len()..card_index]
@@ -1200,22 +1225,72 @@ mod tests {
                     card,
                 );
                 assert_eq!(rows.last().unwrap().text, "Another report");
+                (card_index, card, rows)
+            });
+            cx.run_until_parked();
+            chat.read_with(cx, |chat, _| {
+                let (card_index, card, rows) = &rows;
                 let mut reloaded = locked(&chat.store)
                     .unwrap()
                     .load(chat.summary.id)
                     .unwrap()
                     .rows;
                 assert_eq!(
-                    serde_json::from_str::<serde_json::Value>(&reloaded[card_index].text).unwrap(),
-                    card,
+                    serde_json::from_str::<serde_json::Value>(&reloaded[*card_index].text).unwrap(),
+                    *card,
                 );
                 // Restoring the card id can change JSON object field order.
-                reloaded[card_index].text = rows[card_index].text.clone();
+                reloaded[*card_index].text = rows[*card_index].text.clone();
                 assert_eq!(
-                    reloaded, rows,
+                    reloaded, *rows,
                     "reloading keeps the displayed rows and their message boundaries",
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    fn ui_mutations_queue_off_the_store_mutex(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!(
+            "monocode-conv-nonblocking-{}",
+            monocode_core::util::ids::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("native.db")).unwrap();
+        let session = store.create("claude", "/work/app").unwrap();
+        let id = session.id;
+        let db = Database::new(store);
+        let chat = cx.new(|cx| Conversation::new(session, db.clone(), cx));
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn({
+            let db = db.clone();
+            move || {
+                let _guard = db.lock().unwrap();
+                held_tx.send(()).unwrap();
+                let _ = done_rx.recv();
+            }
+        });
+        held_rx.recv().unwrap();
+
+        crate::store::forbid_store_locks(|| {
+            chat.update(cx, |chat, cx| {
+                chat.loaded = true;
+                chat.mono_post("assistant", "Queued status".into(), cx)
+                    .unwrap();
+                assert!(chat.apply_model_pick(&crate::pickers::ModelPicked(Kind::Codex, None), cx));
+                assert!(!chat.submit_edited(cx));
+            });
+        });
+
+        let _ = done_tx.send(());
+        holder.join().unwrap();
+        cx.run_until_parked();
+
+        let loaded = db.read(|s| Ok((s.session(id)?, s.load(id)?))).unwrap();
+        assert_eq!(loaded.0.unwrap().provider, "codex");
+        assert_eq!(loaded.1.rows.last().unwrap().text, "Queued status");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

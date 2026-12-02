@@ -540,9 +540,9 @@ mod usage_tests {
     fn mobile_usage_rejects_removed_worktrees_and_changed_model_account_or_desktop_resume(
         cx: &mut gpui::TestAppContext,
     ) {
-        let store = Arc::new(std::sync::Mutex::new(
+        let store = Database::new(
             monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
-        ));
+        );
         let summary = locked(&store).unwrap().create("codex", "/fixture").unwrap();
         let view = cx.new(|cx| Conversation::new(summary, store, cx));
         cx.run_until_parked();
@@ -584,9 +584,9 @@ mod usage_tests {
     fn mobile_controls_persist_the_desktop_preference_and_use_its_mono_resume_and_scheduler(
         cx: &mut gpui::TestAppContext,
     ) {
-        let store = Arc::new(std::sync::Mutex::new(
+        let store = Database::new(
             monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
-        ));
+        );
         let summary = locked(&store).unwrap().create("codex", "/fixture").unwrap();
         let id = summary.id;
         let view = cx.new(|cx| Conversation::new(summary, store.clone(), cx));

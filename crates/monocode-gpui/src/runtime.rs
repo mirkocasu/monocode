@@ -1,15 +1,17 @@
+use crate::store::{Database, locked};
 use monocode_core::agent::{Control, Landing, Settings, TurnRequest};
-use monocode_core::remote::sessions::RemoteSessions;
+#[cfg(test)]
+use monocode_core::store::Store;
 use monocode_core::transcript::{
     Role as RowRole, edited_paths, message_text, set_tool_call, tool_call, turn_key,
 };
 use monocode_core::{
     provider::{self, Event, Kind, Request},
-    store::{Session, Store},
+    store::Session,
     transcript::{Row, Transcript},
 };
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
@@ -27,7 +29,6 @@ mod visual_discovery;
 mod visual_tests;
 use persistence::PendingSave;
 pub(crate) use update::{End, Update, coalesce};
-pub(crate) type Database = Arc<Mutex<Store>>;
 
 /// Runs a turn's worker, which blocks for the whole turn, on a thread of its
 /// own: a fixed-size background pool would otherwise starve behind long turns.
@@ -63,11 +64,6 @@ fn publish(
         return Err(provider::STOPPED.into());
     }
     tx.send_blocking(update).map_err(|_| WINDOW_CLOSED.into())
-}
-pub(crate) fn locked(store: &Database) -> Result<std::sync::MutexGuard<'_, Store>, String> {
-    store
-        .lock()
-        .map_err(|_| "Native session store unavailable".into())
 }
 
 #[allow(
@@ -157,7 +153,7 @@ fn run_turn_using(
                 "This provider account was removed. Choose another account to continue.".into(),
             );
         }
-        transcript = RemoteSessions::new(store.clone()).load(summary.id)?;
+        transcript = store.remote().load(summary.id)?;
         history_loaded = true;
         turn_start = transcript.rows.len();
         settings.operator_enabled |= settings.operator;

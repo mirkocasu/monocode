@@ -69,15 +69,23 @@ pub(super) fn untracked_attachment_tail(prompt: &str) -> bool {
 impl Store {
     /// Durable guard for provider context that diverged after a confirmed edit.
     pub fn edit_recovery_reason(&self, id: i64) -> Result<Option<String>, String> {
-        Ok(self
+        let reason = self
             .setting(&super::keys::edit_recovery(id))?
-            .filter(|reason| !reason.is_empty()))
+            .filter(|reason| !reason.is_empty());
+        self.read_cache().set_edit_recovery(id, reason.clone());
+        Ok(reason)
     }
     pub fn mark_edit_recovery_required(&self, id: i64) -> Result<(), String> {
-        self.save_setting(&super::keys::edit_recovery(id),"A previous edit changed provider context before local history could be reconciled. Start a new conversation; the saved history is preserved here.")
+        let reason = "A previous edit changed provider context before local history could be reconciled. Start a new conversation; the saved history is preserved here.";
+        self.save_setting(&super::keys::edit_recovery(id), reason)?;
+        self.read_cache()
+            .set_edit_recovery(id, Some(reason.to_owned()));
+        Ok(())
     }
     fn clear_edit_recovery(&self, id: i64) -> Result<(), String> {
-        self.save_setting(&super::keys::edit_recovery(id), "")
+        self.save_setting(&super::keys::edit_recovery(id), "")?;
+        self.read_cache().set_edit_recovery(id, None);
+        Ok(())
     }
     /// `expected` is the visible transcript; never recall an unloaded revision.
     pub fn prepare_edit_last_turn(

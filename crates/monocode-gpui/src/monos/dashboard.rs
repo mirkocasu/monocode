@@ -2,8 +2,8 @@
 //! contributions as a dithered calendar, today's numbers, what runs next and
 //! what it made today.
 use super::*;
-use crate::runtime::{Database, locked};
 use crate::shell::monos::MonoSession;
+use crate::store::{Database, locked};
 use crate::ui::icon;
 use crate::ui::{format_integer, tabular};
 use crate::visuals::{
@@ -115,30 +115,41 @@ pub(super) fn merged_on(items: &[Contribution], day: NaiveDate) -> usize {
 /// are ruled out by SQLite and never loaded.
 fn scan(store: &Database, session: i64) {
     let key = monocode_core::store::keys::contributions_scanned(session);
-    let (rows, cwd, at) = {
-        let Ok(store) = locked(store) else { return };
-        if store.setting(&key).ok().flatten().is_some() {
-            return;
+    let Ok(initial) = store.read(|store| {
+        if store.setting(&key)?.is_some() {
+            return Ok(None);
         }
         if !store
             .session_mentions(session, &contributions::MENTIONS)
             .unwrap_or(true)
         {
-            let _ = store.save_setting(&key, "1");
-            return;
+            return Ok(Some(None));
         }
-        let Some(summary) = store.mono_session(session).ok().flatten() else {
-            let _ = store.save_setting(&key, "1");
-            return;
+        let Some(summary) = store.mono_session(session)? else {
+            return Ok(Some(None));
         };
-        let mut rows = store.load(session).map(|t| t.rows).unwrap_or_default();
-        if let Ok(Some(before)) = store.history_before(session)
-            && let Ok(page) = store.load_before(session, before, true)
-        {
-            rows.splice(0..0, page.rows);
-        }
-        (rows, summary.cwd, summary.updated_at)
+        let rows = store.load(session)?.rows;
+        let before = store.history_before(session)?;
+        Ok(Some(Some((rows, before, summary.cwd, summary.updated_at))))
+    }) else {
+        return;
     };
+    let Some(state) = initial else {
+        return;
+    };
+    let Some((mut rows, mut before, cwd, at)) = state else {
+        if let Ok(store) = locked(store) {
+            let _ = store.save_setting(&key, "1");
+        }
+        return;
+    };
+    while let Some(cursor) = before {
+        let Ok(page) = store.read(|store| store.load_before(session, cursor, false)) else {
+            break;
+        };
+        rows.splice(0..0, page.rows);
+        before = page.before;
+    }
     // Git runs without the store lock.
     let resolved: Vec<_> = (0..rows.len())
         .filter(|&at| rows[at].role == RowRole::Tool && rows[at].first)
@@ -1105,7 +1116,7 @@ mod tests {
                 ],
             )
             .unwrap();
-        let store: Database = Arc::new(std::sync::Mutex::new(store));
+        let store = Database::new(store);
         scan(&store, session);
         let items = locked(&store)
             .unwrap()

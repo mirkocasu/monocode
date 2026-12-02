@@ -17,16 +17,22 @@ impl Store {
         if work.is_empty() && previous.is_none() {
             return Ok(());
         }
-        let fingerprint = crate::util::ids::content_hash(&work);
-        let (count, last) = previous
-            .as_deref()
-            .and_then(|text| text.split_once(':'))
-            .unwrap_or(("0", ""));
+        self.stamp_work_from_raw(id, &key, previous.as_deref().unwrap_or(""), &work)
+    }
+    pub(super) fn stamp_work_from_raw(
+        &self,
+        _id: i64,
+        key: &str,
+        previous: &str,
+        work: &str,
+    ) -> Result<(), String> {
+        let fingerprint = crate::util::ids::content_hash(work);
+        let (count, last) = previous.split_once(':').unwrap_or(("0", ""));
         if last == fingerprint {
             return Ok(());
         }
         let count = count.parse::<u64>().unwrap_or(0) + 1;
-        self.save_setting(&key, &format!("{count}:{fingerprint}"))
+        self.save_setting(key, &format!("{count}:{fingerprint}"))
     }
     pub fn save_mono_body(&self, mono: &str, id: &str, body: &str) -> Result<(), String> {
         self.save_setting(&super::keys::mono_document(mono, id), body)

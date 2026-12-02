@@ -242,7 +242,7 @@ mod tests {
             .unwrap();
         other.has_messages = true;
         summaries.push(other);
-        let database = Arc::new(Mutex::new(store));
+        let database = Database::new(store);
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |window, cx| {
                 cx.new(|cx| {
@@ -398,7 +398,7 @@ mod tests {
         workspace.open(oldest);
         workspace.open(first);
         let saved = serde_json::to_string(&workspace).unwrap();
-        let database = Arc::new(Mutex::new(store));
+        let database = Database::new(store);
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |window, cx| {
                 cx.new(|cx| {
