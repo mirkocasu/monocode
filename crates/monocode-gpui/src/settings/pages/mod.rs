@@ -48,6 +48,7 @@ impl SettingsView {
         }
         if self.section == Section::Providers {
             self.providers_poll = None;
+            self.providers_accounts = None;
         }
     }
     pub(super) fn page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {

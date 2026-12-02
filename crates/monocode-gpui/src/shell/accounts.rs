@@ -1,56 +1,59 @@
 use super::*;
-use crate::accounts::AccountEvent;
+use crate::accounts::{AccountEvent, AccountUiEvent};
 impl Shell {
     pub(super) fn observe_accounts(&mut self, cx: &mut Context<Self>) {
-        let Some(center) = crate::accounts::ui(cx) else {
-            return;
-        };
-        self.observations.push(cx.subscribe(
-            &center,
-            |this, _, event: &AccountEvent, cx| match event {
-                AccountEvent::Select {
-                    kind,
-                    id,
-                    project,
-                    session,
-                } => this.select_provider_account(*kind, id, project, *session, cx),
-                AccountEvent::Removing(kind, id) => {
-                    for view in this.sessions.values() {
-                        if view.read(cx).summary.provider == kind.id()
-                            && view.read(cx).settings.account.id == *id
-                        {
-                            view.update(cx, |v, cx| v.account_unavailable(cx));
+        if let Some(data) = crate::accounts::get(cx) {
+            self.observations
+                .push(
+                    cx.subscribe(&data, |this, _, event: &AccountEvent, cx| match event {
+                        AccountEvent::Select {
+                            kind,
+                            id,
+                            project,
+                            session,
+                        } => this.select_provider_account(*kind, id, project, *session, cx),
+                        AccountEvent::Removing(kind, id) => {
+                            for view in this.sessions.values() {
+                                if view.read(cx).summary.provider == kind.id()
+                                    && view.read(cx).settings.account.id == *id
+                                {
+                                    view.update(cx, |v, cx| v.account_unavailable(cx));
+                                }
+                            }
+                            if let Some(monos) = &this.monos {
+                                monos.update(cx, |m, cx| m.account_changed(*kind, id, true, cx));
+                            }
                         }
-                    }
-                    if let Some(monos) = &this.monos {
-                        monos.update(cx, |m, cx| m.account_changed(*kind, id, true, cx));
-                    }
-                }
-                AccountEvent::Authenticated(kind, id) => {
-                    for view in this.sessions.values() {
-                        if view.read(cx).summary.provider == kind.id()
-                            && view.read(cx).settings.account.id == *id
-                        {
-                            view.update(cx, |v, cx| v.account_authenticated(cx));
+                        AccountEvent::Authenticated(kind, id) => {
+                            for view in this.sessions.values() {
+                                if view.read(cx).summary.provider == kind.id()
+                                    && view.read(cx).settings.account.id == *id
+                                {
+                                    view.update(cx, |v, cx| v.account_authenticated(cx));
+                                }
+                            }
+                            if let Some(monos) = &this.monos {
+                                monos.update(cx, |m, cx| m.account_changed(*kind, id, false, cx));
+                            }
+                            this.update_usage_provider(cx);
                         }
+                        AccountEvent::Updated => this.update_usage_provider(cx),
+                    }),
+                );
+        }
+        if let Some(ui) = crate::accounts::ui(cx) {
+            self.observations
+                .push(cx.subscribe(&ui, |_, _, event: &AccountUiEvent, cx| {
+                    if matches!(event, AccountUiEvent::Manage) {
+                        cx.spawn(async move |this, cx| {
+                            let _ = this.update_in(cx, |this, window, cx| {
+                                this.open_settings(crate::settings::Section::Providers, window, cx)
+                            });
+                        })
+                        .detach();
                     }
-                    if let Some(monos) = &this.monos {
-                        monos.update(cx, |m, cx| m.account_changed(*kind, id, false, cx));
-                    }
-                    this.update_usage_provider(cx);
-                }
-                AccountEvent::Updated => this.update_usage_provider(cx),
-                AccountEvent::PickerDismiss | AccountEvent::AuthStarted => {}
-                AccountEvent::Manage => {
-                    cx.spawn(async move |this, cx| {
-                        let _ = this.update_in(cx, |this, window, cx| {
-                            this.open_settings(crate::settings::Section::Providers, window, cx)
-                        });
-                    })
-                    .detach();
-                }
-            },
-        ));
+                }));
+        }
     }
     fn select_provider_account(
         &mut self,
@@ -380,7 +383,7 @@ mod tests {
     fn manage_event_from_accounts_ui_opens_provider_settings(cx: &mut gpui::TestAppContext) {
         let (window, _, _) = crate::shell::tests::window(cx);
         let ui = cx.update(|cx| crate::accounts::ui(cx).unwrap());
-        ui.update(cx, |_, cx| cx.emit(AccountEvent::Manage));
+        ui.update(cx, |_, cx| cx.emit(AccountUiEvent::Manage));
         cx.run_until_parked();
         window
             .update(cx, |shell, _, cx| {

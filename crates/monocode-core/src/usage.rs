@@ -30,6 +30,31 @@ impl Window {
             n => format!("{n}m"),
         }
     }
+    pub fn effective_used_percent(&self, now: i64) -> f64 {
+        if self.resets_at.is_some_and(|at| at <= now) {
+            0.
+        } else {
+            self.used_percent.clamp(0., 100.)
+        }
+    }
+    pub fn title(&self) -> String {
+        match self.minutes {
+            300 => "5-hour limit".into(),
+            1_440 => "Daily limit".into(),
+            10_080 => "Weekly limit".into(),
+            43_200 => "Monthly limit".into(),
+            _ => format!("{} limit", self.label()),
+        }
+    }
+    pub fn short_title(&self) -> String {
+        match self.minutes {
+            300 => "5h".into(),
+            1_440 => "Daily".into(),
+            10_080 => "Weekly".into(),
+            43_200 => "Monthly".into(),
+            _ => self.label(),
+        }
+    }
     pub fn countdown(&self, now: i64) -> String {
         self.resets_at
             .map(|at| duration(at.saturating_sub(now)))
@@ -130,22 +155,32 @@ impl Limit {
                 .is_some_and(|at| now >= at.saturating_add(30_000))
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FetchError {
     pub message: String,
     pub unavailable: bool,
+    pub auth_required: bool,
 }
 impl FetchError {
-    fn unavailable(message: impl Into<String>) -> Self {
+    pub fn unavailable(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             unavailable: true,
+            auth_required: false,
         }
     }
-    fn failed(message: impl Into<String>) -> Self {
+    pub fn not_signed_in(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            unavailable: true,
+            auth_required: true,
+        }
+    }
+    pub fn failed(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             unavailable: false,
+            auth_required: false,
         }
     }
 }
@@ -176,7 +211,6 @@ pub fn fetch_for(
             .map_err(|message| {
                 let lower = message.to_lowercase();
                 if [
-                    "not installed",
                     "not signed in",
                     "not authenticated",
                     "authentication required",
@@ -184,7 +218,9 @@ pub fn fetch_for(
                 .iter()
                 .any(|s| lower.contains(s))
                 {
-                    FetchError::unavailable("Sign in with codex login, then refresh usage.")
+                    FetchError::not_signed_in("Sign in with codex login, then refresh usage.")
+                } else if lower.contains("not installed") {
+                    FetchError::unavailable(message)
                 } else {
                     FetchError::failed(message)
                 }
@@ -312,13 +348,7 @@ impl Snapshot {
     pub fn headroom(&self, now: i64) -> Option<f64> {
         self.windows
             .iter()
-            .map(|w| {
-                if w.resets_at.is_some_and(|at| at <= now) {
-                    100.
-                } else {
-                    100. - w.used_percent.clamp(0., 100.)
-                }
-            })
+            .map(|w| 100. - w.effective_used_percent(now))
             .reduce(f64::min)
     }
     pub fn exhausted_reset(&self) -> Option<i64> {
@@ -643,5 +673,44 @@ mod tests {
         );
         assert_eq!(scope(Kind::Pi, Some("openrouter/model")), None);
         assert_eq!(scope(Kind::Codex, Some("anthropic/model")), None);
+    }
+
+    #[test]
+    fn unsupported_providers_return_unavailable_without_requiring_auth() {
+        for kind in [Kind::Cursor, Kind::Grok, Kind::Fx] {
+            let err = fetch_for(kind, &Default::default(), None).unwrap_err();
+            assert!(err.unavailable);
+            assert!(!err.auth_required);
+        }
+        assert!(FetchError::not_signed_in("sign in").auth_required);
+        assert!(FetchError::not_signed_in("sign in").unavailable);
+    }
+
+    #[test]
+    fn window_effective_used_and_titles_handle_resets_and_custom_durations() {
+        let expired = Window {
+            used_percent: 95.,
+            minutes: 300,
+            resets_at: Some(1_000),
+        };
+        assert_eq!(expired.effective_used_percent(1_000), 0.);
+        assert_eq!(expired.effective_used_percent(999), 95.);
+        assert_eq!(expired.short_title(), "5h");
+        assert_eq!(expired.title(), "5-hour limit");
+        let daily = Window {
+            used_percent: 120.,
+            minutes: 1_440,
+            resets_at: None,
+        };
+        assert_eq!(daily.effective_used_percent(1_000), 100.);
+        assert_eq!(daily.short_title(), "Daily");
+        assert_eq!(daily.title(), "Daily limit");
+        let custom = Window {
+            used_percent: 10.,
+            minutes: 120,
+            resets_at: None,
+        };
+        assert_eq!(custom.short_title(), "2h");
+        assert_eq!(custom.title(), "2h limit");
     }
 }

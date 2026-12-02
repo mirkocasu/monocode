@@ -8,10 +8,14 @@ impl Accounts {
         &self,
         kind: Kind,
         id: &str,
+        focus: &gpui::FocusHandle,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let data = self.data.read(cx);
-        let signin = data.footer_signin(kind, id);
+        let signin = self
+            .has_footer_auth(kind, id, cx)
+            .then_some(data.signin.as_ref())
+            .flatten();
         let complete = signin.is_some_and(|s| s.complete);
         let error = signin.and_then(|s| s.error.clone());
         let running = signin.is_some_and(|s| !s.complete && s.error.is_none());
@@ -92,7 +96,7 @@ impl Accounts {
                     .id("footer-provider-auth-action")
                     .role(Role::Button)
                     .aria_label(label.clone())
-                    .track_focus(&self.dialog_focus)
+                    .track_focus(focus)
                     .tab_index(0)
                     .mt_4()
                     .h(px(32.))
@@ -183,29 +187,40 @@ mod tests {
         let store = Arc::new(std::sync::Mutex::new(
             monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
         ));
-        let view =
-            cx.new(|cx| Accounts::new(PathBuf::from("/fixture"), Book::default(), store, cx));
-        view.update(cx, |accounts, cx| {
-            accounts.data.update(cx, |data, _| {
-                data.signin = Some(SignIn {
-                    kind: Kind::Codex,
-                    profile: Profile::default(),
-                    surface: Surface::InlineSettings,
-                    cancel: Arc::new(AtomicBool::new(false)),
-                    complete: false,
-                    error: None,
-                    adding: None,
-                    started: std::time::Instant::now(),
-                });
-            });
-            assert!(!accounts.has_modal_auth(cx));
-            accounts.data.update(cx, |data, _| {
-                data.signin.as_mut().unwrap().complete = true;
-            });
-            assert!(!accounts.has_modal_auth(cx));
-            assert!(!accounts.has_footer_auth(Kind::Codex, accounts::DEFAULT, cx));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| Accounts::new(PathBuf::from("/fixture"), Book::default(), store, cx))
+            })
+            .unwrap()
         });
+        window
+            .update(cx, |accounts, window, cx| {
+                accounts.start_edit(Kind::Codex, None, false, window, cx);
+                let account = Account {
+                    id: "added".into(),
+                    provider: "codex".into(),
+                    label: "Work".into(),
+                };
+                accounts.data.update(cx, |data, _| {
+                    data.signin = Some(SignIn {
+                        kind: Kind::Codex,
+                        profile: data.profile(&account.id),
+                        cancel: Arc::new(AtomicBool::new(false)),
+                        complete: false,
+                        error: None,
+                        adding: Some(account),
+                    });
+                });
+                assert!(!accounts.has_modal_auth(cx));
+                accounts.data.update(cx, |data, _| {
+                    data.signin.as_mut().unwrap().complete = true;
+                });
+                assert!(!accounts.has_modal_auth(cx));
+                assert!(!accounts.has_footer_auth(Kind::Codex, accounts::DEFAULT, cx));
+            })
+            .unwrap();
     }
+
     #[gpui::test]
     fn footer_signin_never_opens_a_modal_or_steals_window_focus(cx: &mut gpui::TestAppContext) {
         let store = Arc::new(std::sync::Mutex::new(
@@ -217,25 +232,14 @@ mod tests {
             })
             .unwrap()
         });
-        let previous = window
+        let (previous, footer_focus) = window
             .update(cx, |accounts, window, cx| {
                 let previous = cx.focus_handle();
+                let footer_focus = cx.focus_handle();
                 window.focus(&previous, cx);
-                accounts.data.update(cx, |data, cx| {
-                    data.signin = Some(SignIn {
-                        kind: Kind::Codex,
-                        profile: Profile::default(),
-                        surface: Surface::Footer,
-                        cancel: Arc::new(AtomicBool::new(false)),
-                        complete: false,
-                        error: None,
-                        adding: None,
-                        started: std::time::Instant::now(),
-                    });
-                    cx.notify();
-                });
+                accounts.begin_footer_auth(Kind::Codex, accounts::DEFAULT, cx);
                 cx.notify();
-                previous
+                (previous, footer_focus)
             })
             .unwrap();
         for (complete, error) in [(false, None), (false, Some("Retry sign-in")), (true, None)] {
@@ -259,17 +263,20 @@ mod tests {
                     assert!(accounts.has_footer_auth(Kind::Codex, accounts::DEFAULT, cx));
                     assert!(!accounts.has_footer_auth(Kind::Claude, accounts::DEFAULT, cx));
                     assert!(!accounts.has_footer_auth(Kind::Codex, "another-account", cx));
-                    let _ = accounts.footer_auth_panel(Kind::Codex, accounts::DEFAULT, cx);
+                    let _ = accounts.footer_auth_panel(
+                        Kind::Codex,
+                        accounts::DEFAULT,
+                        &footer_focus,
+                        cx,
+                    );
                 })
                 .unwrap();
         }
-        // The existing Settings presentation still owns its dialog focus.
+        // Modal sign-in still owns its dialog focus, separate from footer focus.
         window
             .update(cx, |accounts, _, cx| {
-                accounts.data.update(cx, |data, cx| {
-                    data.signin.as_mut().unwrap().surface = Surface::Settings;
-                    cx.notify();
-                });
+                accounts.cancel_auth(cx);
+                accounts.begin_auth(Kind::Codex, accounts::DEFAULT, None, cx);
                 cx.notify();
             })
             .unwrap();
@@ -278,54 +285,133 @@ mod tests {
             .update(cx, |accounts, window, _| {
                 assert!(accounts.dialog_presented);
                 assert!(accounts.dialog_focus.is_focused(window));
+                assert!(!footer_focus.is_focused(window));
             })
             .unwrap();
     }
+
     #[gpui::test]
-    fn returning_to_the_app_resets_a_sign_in_the_browser_abandoned(cx: &mut gpui::TestAppContext) {
+    fn returning_to_the_app_does_not_cancel_active_signin_and_only_explicit_cancel_stops_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "monocode-b3-test-{}",
+            monocode_core::util::ids::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
         let store = Arc::new(std::sync::Mutex::new(
             monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
         ));
-        let view =
-            cx.new(|cx| Accounts::new(PathBuf::from("/fixture"), Book::default(), store, cx));
-        let waiting = |complete| SignIn {
-            kind: Kind::Claude,
-            profile: Profile::default(),
-            surface: Surface::Footer,
-            cancel: Arc::new(AtomicBool::new(false)),
-            complete,
-            error: None,
-            adding: None,
-            started: std::time::Instant::now() - std::time::Duration::from_secs(30),
+        let view = cx.new(|cx| Accounts::new(dir.clone(), Book::default(), store, cx));
+        let account = Account {
+            id: "pending-add".into(),
+            provider: "codex".into(),
+            label: "Pending".into(),
         };
+        let creds = view.read_with(cx, |accounts, cx| {
+            accounts
+                .data
+                .read(cx)
+                .profile(&account.id)
+                .directory(Kind::Codex)
+                .unwrap()
+                .unwrap()
+        });
+        std::fs::create_dir_all(&creds).unwrap();
+        std::fs::write(creds.join("auth.json"), "{}").unwrap();
         view.update(cx, |accounts, cx| {
-            accounts.data.update(cx, |data, _| {
-                data.signin = Some(waiting(false));
+            accounts.data.update(cx, |data, cx| {
+                assert!(data.start_auth(Kind::Codex, &account.id, Some(account.clone()), cx));
             });
-            accounts.app_reactivated(cx);
         });
+        // Returning to the app after >5s must not cancel an active sign-in or delete credentials.
         cx.executor()
-            .advance_clock(std::time::Duration::from_secs(6));
+            .advance_clock(std::time::Duration::from_secs(10));
         cx.run_until_parked();
-        view.update(cx, |accounts, cx| {
-            assert!(
-                accounts.data.read(cx).signin.is_none(),
-                "an abandoned sign-in resets"
-            );
-            assert!(!accounts.has_footer_auth(Kind::Claude, accounts::DEFAULT, cx));
+        view.read_with(cx, |accounts, cx| {
+            let data = accounts.data.read(cx);
+            assert!(data.signin.is_some());
+            assert!(creds.exists());
         });
-        // A sign-in that finished while the user was away is left alone.
-        view.update(cx, |accounts, cx| {
-            accounts.data.update(cx, |data, _| {
-                data.signin = Some(waiting(true));
-            });
-            accounts.app_reactivated(cx);
-        });
-        cx.executor()
-            .advance_clock(std::time::Duration::from_secs(6));
+        // Explicit cancellation stops it and cleans up credentials.
+        view.update(cx, |accounts, cx| accounts.cancel_auth(cx));
         cx.run_until_parked();
-        view.update(cx, |accounts, cx| {
-            assert!(accounts.data.read(cx).signin.is_some())
+        view.read_with(cx, |accounts, cx| {
+            assert!(accounts.data.read(cx).signin.is_none());
+            assert!(!creds.exists());
         });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn cancel_edit_after_failed_add_clears_signin_and_partial_credentials(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "monocode-b14-test-{}",
+            monocode_core::util::ids::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| Accounts::new(dir.clone(), Book::default(), store, cx))
+            })
+            .unwrap()
+        });
+        let account = Account {
+            id: "failed-add".into(),
+            provider: "codex".into(),
+            label: "Failed".into(),
+        };
+        let creds = window
+            .read_with(cx, |accounts, cx| {
+                accounts
+                    .data
+                    .read(cx)
+                    .profile(&account.id)
+                    .directory(Kind::Codex)
+                    .unwrap()
+                    .unwrap()
+            })
+            .unwrap();
+        std::fs::create_dir_all(&creds).unwrap();
+        std::fs::write(creds.join("auth.json"), "{}").unwrap();
+        for in_footer in [true, false] {
+            std::fs::create_dir_all(&creds).unwrap();
+            std::fs::write(creds.join("auth.json"), "{}").unwrap();
+            window
+                .update(cx, |accounts, window, cx| {
+                    accounts.start_edit(Kind::Codex, None, in_footer, window, cx);
+                    accounts.data.update(cx, |data, cx| {
+                        data.working = false;
+                        data.error = Some("Auth failed".into());
+                        data.signin = Some(SignIn {
+                            kind: Kind::Codex,
+                            profile: data.profile(&account.id),
+                            cancel: Arc::new(AtomicBool::new(false)),
+                            complete: false,
+                            error: Some("Auth failed".into()),
+                            adding: Some(account.clone()),
+                        });
+                        cx.notify();
+                    });
+                    accounts.cancel_edit(window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .read_with(cx, |accounts, cx| {
+                    let data = accounts.data.read(cx);
+                    assert!(accounts.editor.is_none());
+                    assert!(data.signin.is_none());
+                    assert!(data.error().is_none());
+                })
+                .unwrap();
+            assert!(!creds.exists(), "partial credentials must be cleaned up");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -33,7 +33,7 @@ pub(super) fn fetch(app_version: &str, cli_version: &str) -> Result<Snapshot, Fe
         return Err(FetchError::failed("Devin CLI version unknown"));
     }
     let Some(credentials) = read_credentials() else {
-        return Err(FetchError::unavailable("Devin not signed in"));
+        return Err(FetchError::not_signed_in("Devin not signed in"));
     };
     let body = json!({
         "metadata": {
