@@ -106,6 +106,49 @@ fn review_versions_invalidate_only_changed_file_sides() {
 }
 
 #[test]
+fn versions_come_from_the_changed_paths_not_the_whole_index() {
+    use super::review::{index_listing, MAX_LISTED_PATHS};
+    let dir = tmp();
+    let root = dir.path();
+    let tracked: Vec<(String, String)> = (0..30)
+        .map(|n| (format!("f{n}.txt"), format!("base {n}\n")))
+        .collect();
+    let files: Vec<(&str, &str)> = tracked
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect();
+    assert!(init_git_commit(root, &files));
+    std::fs::write(root.join("f3.txt"), "edit\n").unwrap();
+    std::fs::write(root.join("new[1].txt"), "new\n").unwrap();
+    let snapshot = diff_files(root).unwrap();
+    assert_eq!(snapshot.files.len(), 2);
+
+    let whole = {
+        let mut padded = snapshot.clone();
+        padded.files = (0..=MAX_LISTED_PATHS)
+            .map(|_| snapshot.files[0].clone())
+            .collect();
+        index_listing(root, &padded).unwrap()
+    };
+    assert_eq!(whole.len(), 1);
+    assert!(
+        whole[0].contains("f29.txt"),
+        "a crowded index is listed whole"
+    );
+
+    let listed = index_listing(root, &snapshot).unwrap();
+    let text = listed.concat();
+    assert!(text.contains("f3.txt"));
+    assert!(
+        !text.contains("f4.txt"),
+        "files that did not change are not listed: {text:?}"
+    );
+    let versions = file_diff_versions(root, &snapshot).unwrap();
+    assert!(versions.contains_key("unstaged:f3.txt"));
+    assert!(versions.contains_key("unstaged:new[1].txt"));
+}
+
+#[test]
 fn review_index_revalidates_closed_views_and_subdirectories() {
     let dir = tmp();
     let root = dir.path();
@@ -1361,4 +1404,15 @@ fn commit_prompts_read_no_more_of_a_patch_than_they_keep() {
     let prompt = commit_message_prompt(context.branch.as_deref(), &context.summary, &context.patch);
     assert!(prompt.ends_with("\n\n[truncated]"));
     assert!(prompt.contains("+package-0\n"));
+}
+
+#[test]
+fn a_diff_id_names_its_side_and_path() {
+    assert_eq!(diff_id(true, "src/a.rs"), "staged:src/a.rs");
+    assert_eq!(diff_id(false, "src/a.rs"), "unstaged:src/a.rs");
+    for (staged, relative) in [(true, "a:b.rs"), (false, "dir/staged:x")] {
+        let id = diff_id(staged, relative);
+        assert_eq!(parse_diff_id(&id), Some((staged, relative)));
+    }
+    assert_eq!(parse_diff_id("a.rs"), None);
 }

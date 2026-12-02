@@ -3,7 +3,9 @@
 pub mod document;
 mod index;
 pub(crate) use index::{git_output_capped, is_indexable_root};
-pub use index::{list_project_files, list_project_files_sync_cancellable, ProjectFile};
+pub use index::{
+    list_project_files, list_project_files_sync_cancellable, ProjectFile, IGNORED_BUILD_DIRS,
+};
 mod locate;
 pub use locate::{locate_link, mentioned_paths};
 mod name;

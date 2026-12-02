@@ -225,38 +225,41 @@ fn walk_project_files(root: &Path, cancel: Option<&AtomicBool>) -> Vec<ProjectFi
     files
 }
 
+/// Build-output and dependency folders skipped by both indexing and the file
+/// watcher; the extra folders in `skip_walk_dir_name` are skipped only when
+/// building Quick Open's file list, while the watcher leaves them to
+/// `.gitignore`.
+pub const IGNORED_BUILD_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    ".next",
+    ".nuxt",
+    ".output",
+    ".cache",
+    ".turbo",
+    ".parcel-cache",
+    ".vercel",
+    ".svelte-kit",
+    "__pycache__",
+    ".venv",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".gradle",
+    "Pods",
+    "bower_components",
+    ".yarn",
+    ".pnpm-store",
+    "DerivedData",
+];
+
 fn skip_walk_dir_name(name: &str) -> bool {
-    matches!(
-        name,
-        ".git"
-            | "node_modules"
-            | "target"
-            | "dist"
-            | "build"
-            | "out"
-            | ".next"
-            | ".nuxt"
-            | ".output"
-            | ".cache"
-            | ".turbo"
-            | ".parcel-cache"
-            | ".vercel"
-            | ".svelte-kit"
-            | "coverage"
-            | "__pycache__"
-            | ".venv"
-            | "venv"
-            | ".tox"
-            | ".mypy_cache"
-            | ".pytest_cache"
-            | ".gradle"
-            | ".idea"
-            | "Pods"
-            | "vendor"
-            | "bower_components"
-            | ".yarn"
-            | ".pnpm-store"
-    )
+    name == ".git"
+        || IGNORED_BUILD_DIRS.contains(&name)
+        || matches!(
+            name,
+            "dist" | "build" | "out" | "coverage" | "venv" | ".idea" | "vendor"
+        )
 }
 
 fn path_has_skipped_dir(relative: &str) -> bool {
@@ -376,5 +379,10 @@ mod tests {
         assert!(walk_project_files(root, None)
             .iter()
             .any(|file| file.relative == "sub/secret.txt"));
+        std::fs::create_dir(root.join("DerivedData")).unwrap();
+        std::fs::write(root.join("DerivedData/out.o"), "x").unwrap();
+        assert!(!walk_project_files(root, None)
+            .iter()
+            .any(|file| file.relative.starts_with("DerivedData/")));
     }
 }

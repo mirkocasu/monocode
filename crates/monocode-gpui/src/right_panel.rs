@@ -548,7 +548,10 @@ mod tests {
             )
         });
         git.update(cx, |_, cx| {
-            cx.emit(GitChanged);
+            cx.emit(GitChanged {
+                status: true,
+                ..Default::default()
+            });
             cx.notify();
         });
         cx.run_until_parked();

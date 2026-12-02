@@ -19,7 +19,7 @@ pub(crate) fn checkout_branch(cwd: &str, branches: &mut HashMap<String, String>)
     }
     let branch = monocode_core::git::Checkout::find(std::path::Path::new(cwd))
         .and_then(|checkout| checkout.branch())
-        .or_else(|| crate::git_cache::get(cwd).and_then(|state| state.current))
+        .or_else(|| crate::git_status::get(cwd).and_then(|state| state.current))
         .unwrap_or_default();
     branches.insert(key, branch.clone());
     branch

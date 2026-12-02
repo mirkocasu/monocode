@@ -419,7 +419,7 @@ impl QuickComposer {
             .tree
             .clone()
             .unwrap_or_else(|| self.cwd.clone());
-        self.git = crate::git_cache::get(&cwd);
+        self.git = crate::git_status::get(&cwd);
         self.git_settled = false;
         if cwd.is_empty() || cfg!(test) {
             self.git_settled = true;
@@ -427,7 +427,7 @@ impl QuickComposer {
         }
         let work = cx
             .background_executor()
-            .spawn(async move { crate::git_cache::load(std::path::Path::new(&cwd)) });
+            .spawn(async move { crate::git_status::load(std::path::Path::new(&cwd)) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {

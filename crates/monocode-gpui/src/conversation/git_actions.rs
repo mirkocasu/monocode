@@ -55,6 +55,32 @@ impl Conversation {
         }
         self.refresh_git_actions(cx);
     }
+    /// The checkout's Git changed. Each recheck costs git processes, so a
+    /// session on screen rechecks at once and one out of sight when it
+    /// appears.
+    pub(crate) fn git_changed(&mut self, project: &str, cx: &mut Context<Self>) {
+        if self.review.read(cx).session().1 != project {
+            return;
+        }
+        if self.shown {
+            self.reread_git(project, cx);
+        } else {
+            self.git_actions_stale = true;
+        }
+    }
+    fn reread_git(&mut self, project: &str, cx: &mut Context<Self>) {
+        self.refresh_git_actions(cx);
+        self.review
+            .update(cx, |review, cx| review.git_changed(project, cx));
+    }
+    pub(crate) fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        let appeared = shown && !self.shown;
+        self.shown = shown;
+        if appeared && std::mem::take(&mut self.git_actions_stale) {
+            let project = self.review.read(cx).session().1.to_owned();
+            self.reread_git(&project, cx);
+        }
+    }
     /// Recheck only this conversation's files, also when Git changes outside
     /// a turn. A late read must never publish into another working copy.
     pub(crate) fn refresh_git_actions(&mut self, cx: &mut Context<Self>) {
@@ -746,6 +772,57 @@ mod tests {
             })
             .unwrap();
         assert!(!shown(visual), "hidden while its turn runs");
+    }
+
+    #[gpui::test]
+    fn a_session_out_of_sight_rereads_git_when_it_appears(cx: &mut TestAppContext) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut summary = store.create("codex", "/missing/git-shown").unwrap();
+        summary.provider = "fixture".into();
+        let window = cx.update(|cx| {
+            input::bind(cx);
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = Conversation::new(summary, Arc::new(Mutex::new(store)), cx);
+                    view.loaded = true;
+                    view
+                })
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |view, _, cx| {
+                let project = view.review.read(cx).session().1.to_owned();
+                let generation = view.session_edits_generation;
+                view.git_changed(&project, cx);
+                view.git_changed("/another/checkout", cx);
+                assert_eq!(
+                    view.session_edits_generation, generation,
+                    "out of sight, a change costs no git processes"
+                );
+                assert!(view.git_actions_stale);
+
+                view.set_shown(true, cx);
+                assert_eq!(view.session_edits_generation, generation + 1);
+                assert!(!view.git_actions_stale);
+
+                view.git_changed(&project, cx);
+                assert_eq!(
+                    view.session_edits_generation,
+                    generation + 2,
+                    "on screen, it rereads at once"
+                );
+                view.git_changed("/another/checkout", cx);
+                assert_eq!(view.session_edits_generation, generation + 2);
+                view.set_shown(false, cx);
+                view.set_shown(true, cx);
+                assert_eq!(
+                    view.session_edits_generation,
+                    generation + 2,
+                    "reappearing with nothing missed reads nothing"
+                );
+            })
+            .unwrap();
     }
 
     #[gpui::test]

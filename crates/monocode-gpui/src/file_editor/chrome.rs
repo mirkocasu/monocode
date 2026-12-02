@@ -20,14 +20,9 @@ impl FileEditor {
             .file_name()
             .unwrap_or(path.as_os_str())
             .to_string_lossy();
-        let git = self.git.read(cx);
-        let root = [git.project(), self.cwd.as_str()]
-            .into_iter()
-            .filter(|root| !root.is_empty() && *root != "~")
-            .map(Path::new)
-            .filter(|root| path.strip_prefix(root).is_ok())
-            .max_by_key(|root| root.as_os_str().len());
+        let root = self.checkout_root(cx);
         let relative = root
+            .as_deref()
             .and_then(|root| path.strip_prefix(root).ok())
             .unwrap_or(path);
         let folders = relative
@@ -41,7 +36,8 @@ impl FileEditor {
             .collect::<Vec<_>>()
             .join(" › ");
         let folders = if folders.is_empty() {
-            root.and_then(Path::file_name)
+            root.as_deref()
+                .and_then(Path::file_name)
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default()
         } else {

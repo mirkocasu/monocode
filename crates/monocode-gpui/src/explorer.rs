@@ -6,6 +6,7 @@ use crate::ui::icon;
 use crate::ui::{MOD, SHIFT};
 use crate::{
     file_icons::file_type_icon,
+    fs_watch::Touched,
     git_status::{GitChanged, ProjectGit, checkout},
     input::{self, Input},
     popover::{Anchor, Menu, MenuAction, MenuEvent, MenuItem, menu_popover},
@@ -248,7 +249,12 @@ impl Explorer {
         });
         let name_focus = name_input.read(cx).focus_handle(cx);
         let subscriptions = vec![
-            cx.subscribe(&git, |this, _, _: &GitChanged, cx| this.git_changed(cx)),
+            cx.subscribe(&git, |this, _, changed: &GitChanged, cx| {
+                // A saved file or a stage leaves every listing as it was.
+                if changed.project || changed.entries {
+                    this.git_changed(cx)
+                }
+            }),
             cx.observe(&git, |this, _, cx| {
                 // Git colours follow every status read.
                 if this.enabled {
@@ -848,7 +854,16 @@ impl Explorer {
     fn after_op(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.name_busy = false;
         window.focus(&self.focus, cx);
-        self.git.update(cx, |git, cx| git.changed(cx));
+        self.refresh_loaded(cx);
+        self.git.update(cx, |git, cx| {
+            git.changed(
+                Touched {
+                    content: true,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
         self.rebuild(cx);
     }
     fn remap(&mut self, from: &str, to: &str) {
@@ -1398,12 +1413,7 @@ impl Explorer {
                 } else {
                     statuses.files.get(&entry.path)
                 };
-                let git_color: Option<Hsla> = status.and_then(|s| match s.as_str() {
-                    "modified" => Some(rgb(crate::ui::WARNING).into()),
-                    "added" | "untracked" => Some(crate::theme::diff_foreground(true)),
-                    "deleted" => Some(crate::theme::diff_foreground(false)),
-                    _ => None,
-                });
+                let git_color: Option<Hsla> = status.map(|s| s.tree_color());
                 let path = entry.path.clone();
                 let menu_path = entry.path.clone();
                 let drop_path = entry.path.clone();
@@ -1901,6 +1911,53 @@ mod tests {
             shown(window, cx).contains(&folder.path("new/sub/file.txt")),
             "the open subfolder shows its files, not a loading note"
         );
+    }
+
+    #[gpui::test]
+    fn only_new_or_removed_entries_list_the_folders_again(cx: &mut gpui::TestAppContext) {
+        let folder = Folder::new(&["a.txt"]);
+        let (window, git) = open(folder.root(), cx);
+        let listing = |cx: &mut gpui::TestAppContext| {
+            window
+                .update(cx, |explorer, _, _| !explorer.reading.is_empty())
+                .unwrap()
+        };
+        for quiet in [
+            GitChanged {
+                status: true,
+                ..Default::default()
+            },
+            GitChanged {
+                refs: true,
+                ..Default::default()
+            },
+        ] {
+            git.update(cx, |_, cx| cx.emit(quiet));
+            assert!(!listing(cx), "{quiet:?} leaves the listings as they are");
+        }
+        git.update(cx, |_, cx| {
+            cx.emit(GitChanged {
+                entries: true,
+                ..Default::default()
+            })
+        });
+        assert!(listing(cx), "a file that appeared lists the folders again");
+    }
+
+    #[gpui::test]
+    fn a_file_operation_lists_the_folders_without_waiting_for_git(cx: &mut gpui::TestAppContext) {
+        let folder = Folder::new(&["a.txt"]);
+        let (window, _) = open(folder.root(), cx);
+        window
+            .update(cx, |explorer, window, cx| {
+                assert!(explorer.reading.is_empty());
+                explorer.after_op(window, cx);
+                assert!(
+                    !explorer.reading.is_empty(),
+                    "the listings do not depend on Git saying something changed"
+                );
+            })
+            .unwrap();
     }
 
     #[gpui::test]

@@ -206,6 +206,10 @@ pub(crate) struct Conversation {
     /// The session's latest action commit is on no remote yet: the pill offers Push.
     session_unpushed: bool,
     session_edits_generation: u64,
+    /// On screen in a tab or pane, so its git pill is worth keeping current.
+    shown: bool,
+    /// Git changed while the session was out of sight.
+    git_actions_stale: bool,
     branch_anchor: AnchorSlot,
     context_anchor: AnchorSlot,
     composer_anchor: AnchorSlot,
@@ -354,7 +358,7 @@ impl Conversation {
                 .settings
                 .worktree_cwd
                 .as_deref()
-                .and_then(crate::git_cache::get);
+                .and_then(crate::git_status::get);
             self.branch = branch.or_else(|| self.git.as_ref().and_then(|s| s.current.clone()));
             self.sync_tool_paths(cx);
             cx.notify();
@@ -573,7 +577,7 @@ impl Conversation {
         // A new tab shows its folder's checkout from the first frame; the
         // load below confirms it rather than popping it in.
         let git = (!summary.has_messages)
-            .then(|| crate::git_cache::get(&summary.cwd))
+            .then(|| crate::git_status::get(&summary.cwd))
             .flatten();
         let completion = cx.new(|cx| {
             crate::composer_completion::Completion::new(input.clone(), summary.cwd.clone(), cx)
@@ -786,6 +790,8 @@ impl Conversation {
             session_git: Default::default(),
             session_unpushed: false,
             session_edits_generation: 0,
+            shown: false,
+            git_actions_stale: false,
             branch_anchor: AnchorSlot::default(),
             context_anchor: AnchorSlot::default(),
             composer_anchor: AnchorSlot::default(),
@@ -947,7 +953,7 @@ impl Conversation {
                     Err(e) => this.status = e,
                 }
                 // Git can take tens of milliseconds; history shows first.
-                if let Some(git) = crate::git_cache::get(this.execution_cwd()) {
+                if let Some(git) = crate::git_status::get(this.execution_cwd()) {
                     this.branch = git.current.clone();
                     this.git = Some(git);
                 }
@@ -1609,7 +1615,7 @@ impl Conversation {
         let work_cwd = cwd.clone();
         let work = cx
             .background_executor()
-            .spawn(async move { crate::git_cache::load(Path::new(&work_cwd)).ok() });
+            .spawn(async move { crate::git_status::load(Path::new(&work_cwd)).ok() });
         cx.spawn(async move |this, cx| {
             let git = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -3987,7 +3993,7 @@ mod menu_tests {
 
     #[gpui::test]
     fn new_tab_shows_its_folders_branch_at_once_and_no_loading_status(cx: &mut TestAppContext) {
-        crate::git_cache::remember(
+        crate::git_status::remember(
             "/work/remembered",
             &monocode_core::git::Snapshot {
                 current: Some("main".into()),
@@ -4150,7 +4156,7 @@ mod menu_tests {
         });
         let cwd = "/nonexistent/monocode-composer-existing-submenu";
         let feature = format!("{cwd}-feature-b");
-        crate::git_cache::remember(
+        crate::git_status::remember(
             cwd,
             &Snapshot {
                 current: Some("main".into()),

@@ -64,7 +64,7 @@ impl Conversation {
                     return;
                 }
                 if let Some(git) = named {
-                    crate::git_cache::remember(&cwd, &git);
+                    crate::git_status::remember(&cwd, &git);
                     this.branch = git.current.clone();
                     this.git = Some(git);
                     this.refresh_git(cx);
@@ -171,7 +171,7 @@ mod tests {
                     Some(expected)
                 );
                 assert_eq!(
-                    crate::git_cache::get(path.to_str().unwrap())
+                    crate::git_status::get(path.to_str().unwrap())
                         .unwrap()
                         .current
                         .as_deref(),

@@ -2,25 +2,28 @@
 //! actions, the commit box, sync and pull-request actions, and the staged
 //! and unstaged files as a list or a tree. Every Git call runs off-thread,
 //! one mutation at a time per checkout.
+use crate::git_actions::{
+    HarnessChoice, confirm, create_pr_blocking, discard_question, fail, generate_commit_message,
+    pick_text_harness,
+};
 use crate::ui::AnchorSlot;
 use crate::ui::MOD;
 use crate::ui::icon;
 use crate::{
     file_icons::file_type_icon,
-    git_status::{ProjectGit, checkout},
+    git_status::{FileStatus, ProjectGit, checkout},
     input::{self, Input},
     popover::{Align, Anchor, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, menu_popover},
     theme::*,
     ui::*,
 };
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FontWeight, Hsla, PromptLevel, Role,
-    SharedString, Subscription, Task, Window, div, prelude::*, px, rgb, uniform_list,
+    AnyElement, App, Context, Entity, EventEmitter, FontWeight, Hsla, Role, SharedString,
+    Subscription, Task, Window, div, prelude::*, px, uniform_list,
 };
 use monocode_core::util::paths::basename;
 use monocode_core::{
-    agent::{AccessMode, Settings},
-    provider::{self, Event, Kind, Request},
+    provider::Kind,
     scm::{self, ChangedFile, DiffIndex, Pr},
 };
 use serde::{Deserialize, Serialize};
@@ -89,7 +92,7 @@ enum Line {
         path: String,
         name: String,
         depth: usize,
-        status: Option<String>,
+        status: Option<FileStatus>,
         open: bool,
     },
 }
@@ -100,7 +103,7 @@ struct ChangeDir {
     path: String,
     dirs: Vec<ChangeDir>,
     files: Vec<usize>,
-    status: Option<String>,
+    status: Option<FileStatus>,
 }
 /// buildChangeTree / sortChangeDir: folders first, names compared as
 /// `localeCompare` roughly does, and a status shared by every descendant.
@@ -136,26 +139,26 @@ fn build_tree(files: &[ChangedFile], members: &[usize]) -> ChangeDir {
 fn locale_key(s: &str) -> (String, String) {
     (s.to_lowercase(), s.to_owned())
 }
-fn sort_dir(dir: &mut ChangeDir, files: &[ChangedFile]) -> Option<String> {
+fn sort_dir(dir: &mut ChangeDir, files: &[ChangedFile]) -> Option<FileStatus> {
     dir.dirs.sort_by_key(|d| locale_key(&d.name));
     dir.files
         .sort_by_key(|&ix| locale_key(&basename(&files[ix].relative)));
-    let mut status: Option<String> = None;
+    let mut status: Option<FileStatus> = None;
     let mut mixed = false;
-    let mut merge = |next: Option<String>| match (next, &status) {
+    let mut merge = |next: Option<FileStatus>| match (next, &status) {
         (None, _) => mixed = true,
         (Some(n), None) => status = Some(n),
-        (Some(n), Some(s)) if &n != s => mixed = true,
+        (Some(n), Some(s)) if n != *s => mixed = true,
         _ => {}
     };
     for child in &mut dir.dirs {
         merge(sort_dir(child, files));
     }
     for &ix in &dir.files {
-        merge(Some(files[ix].status.clone()));
+        merge(Some(FileStatus::parse(&files[ix].status)));
     }
     dir.status = if mixed { None } else { status };
-    dir.status.clone()
+    dir.status
 }
 fn dirname(relative: &str) -> &str {
     match relative.rfind('/') {
@@ -163,61 +166,19 @@ fn dirname(relative: &str) -> &str {
         _ => "",
     }
 }
-fn status_letter(status: &str) -> &'static str {
-    match status {
-        "untracked" => "U",
-        "added" => "A",
-        "deleted" => "D",
-        _ => "M",
-    }
-}
-fn status_color(status: &str) -> Hsla {
-    match status {
-        "untracked" => rgb(INFO).into(),
-        "added" => diff_foreground(true),
-        "deleted" => diff_foreground(false),
-        _ => rgb(WARNING).into(),
-    }
-}
-/// `window.alert`.
-pub(crate) fn fail(error: String, window: &mut Window, cx: &mut App) {
-    drop(window.prompt(PromptLevel::Warning, &error, None, &["OK"], cx));
-}
-/// confirmNative: Tauri's `ask` with the OK label it was given.
-pub(crate) fn confirm(
-    message: String,
-    ok: &'static str,
-    destructive: bool,
-    window: &mut Window,
-    cx: &mut App,
-) -> gpui::Task<bool> {
-    let answer = window.prompt(
-        if destructive {
-            PromptLevel::Critical
+/// What the list says in place of files: loading, why the first read failed,
+/// or that nothing changed.
+fn placeholder(index: Option<&DiffIndex>, error: Option<&str>) -> Option<String> {
+    match index {
+        None => Some(error.map_or("Loading changes…".to_owned(), |error| {
+            format!("Could not read changes: {error}")
+        })),
+        Some(i) if i.files.is_empty() => Some(if i.ahead > 0 || i.behind > 0 {
+            sync_status_label(i)
         } else {
-            PromptLevel::Warning
-        },
-        &message,
-        None,
-        &[
-            gpui::PromptButton::ok(ok),
-            gpui::PromptButton::cancel("Cancel"),
-        ],
-        cx,
-    );
-    cx.background_executor()
-        .spawn(async move { matches!(answer.await, Ok(0)) })
-}
-/// The question and button that confirm discarding one file's changes.
-pub(crate) fn discard_question(file: &ChangedFile) -> (String, &'static str) {
-    let name = basename(&file.relative);
-    if file.status == "untracked" {
-        (format!("Delete untracked file {name}?"), "Delete")
-    } else {
-        (
-            format!("Discard changes in {name}? This cannot be undone."),
-            "Discard",
-        )
+            "No uncommitted changes".into()
+        }),
+        _ => None,
     }
 }
 fn sync_status_label(index: &DiffIndex) -> String {
@@ -352,7 +313,7 @@ impl Changes {
             self.refresh_pr(cx);
         }
     }
-    fn index(&self, cx: &App) -> Option<DiffIndex> {
+    fn index(&self, cx: &App) -> Option<Arc<DiffIndex>> {
         self.git.read(cx).index.clone()
     }
     fn set_amend(
@@ -465,7 +426,7 @@ impl Changes {
     fn build_lines(&mut self, cx: &App) {
         self.stale = false;
         let index = self.git.read(cx).index.clone();
-        let (staged, unstaged) = Self::staged_unstaged(index.as_ref());
+        let (staged, unstaged) = Self::staged_unstaged(index.as_deref());
         let files = index.as_ref().map_or(&[][..], |i| &i.files[..]);
         let mut lines = Vec::new();
         for (kind, members, open) in [
@@ -506,7 +467,7 @@ impl Changes {
                 path: child.path.clone(),
                 name: child.name.clone(),
                 depth,
-                status: child.status.clone(),
+                status: child.status,
                 open,
             });
             if open {
@@ -532,13 +493,15 @@ impl Changes {
         cx.notify();
     }
     fn mutated(&mut self, cx: &mut Context<Self>) {
-        self.git.update(cx, |git, cx| git.changed(cx));
+        self.git.update(cx, |git, cx| {
+            git.changed(crate::fs_watch::Touched::EVERYTHING, cx)
+        });
     }
     /// Runs `work` against the checkout with `busy` held, then rereads.
     fn run_git(
         &mut self,
         busy: String,
-        work: impl FnOnce(PathBuf) -> Result<(), String> + Send + 'static,
+        work: impl Fn(PathBuf) -> Result<(), String> + Send + 'static,
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -549,7 +512,9 @@ impl Changes {
         self.busy = Some(busy);
         cx.notify();
         let path = PathBuf::from(&self.cwd);
-        let task = cx.background_executor().spawn(async move { work(path) });
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::git_status::mutate(&path, || work(path.clone())) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -629,7 +594,7 @@ impl Changes {
             return;
         }
         let index = self.index(cx);
-        let (_, unstaged) = Self::staged_unstaged(index.as_ref());
+        let (_, unstaged) = Self::staged_unstaged(index.as_deref());
         let Some(index) = index.filter(|_| !unstaged.is_empty()) else {
             return;
         };
@@ -759,7 +724,7 @@ impl Changes {
                     this.set_amend(
                         Some((
                             index.as_ref().and_then(|i| i.branch.clone()),
-                            index.and_then(|i| i.head),
+                            index.and_then(|i| i.head.clone()),
                         )),
                         cx,
                     );
@@ -772,7 +737,7 @@ impl Changes {
     }
 
     fn can_commit(&self, cx: &App) -> bool {
-        let index = self.git.read(cx).index.as_ref();
+        let index = self.git.read(cx).index.as_deref();
         let staged = index.is_some_and(|i| i.files.iter().any(|f| f.staged));
         (staged || self.amend.is_some())
             && !self.message.read(cx).text().trim().is_empty()
@@ -788,7 +753,7 @@ impl Changes {
         let index = self.index(cx);
         let mut questions = Vec::new();
         if (push || create_pr)
-            && Self::on_default(index.as_ref())
+            && Self::on_default(index.as_deref())
             && let Some(branch) = index.as_ref().and_then(|i| i.branch.clone())
         {
             questions.push((
@@ -837,11 +802,7 @@ impl Changes {
         self.run_git(
             if create_pr { "pr" } else { "commit" }.into(),
             move |path| {
-                scm::commit(&path, &message, amend)?;
-                if push || create_pr {
-                    scm::push(&path)?;
-                }
-                Ok(())
+                crate::git_actions::commit_and_push(&path, &message, amend, push || create_pr)
             },
             move |this, window, cx| {
                 this.set_amend(None, cx);
@@ -895,7 +856,7 @@ impl Changes {
     fn create_pr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let index = self.index(cx);
         let ahead = index.as_ref().is_some_and(|i| i.ahead > 0);
-        let question = Self::on_default(index.as_ref()).then(|| {
+        let question = Self::on_default(index.as_deref()).then(|| {
             format!(
                 "Create a pull request from default branch \"{}\"?",
                 index
@@ -1004,7 +965,7 @@ impl Changes {
         cx.notify();
     }
     fn push_options(&self, cx: &App) -> (bool, bool) {
-        let index = self.git.read(cx).index.as_ref();
+        let index = self.git.read(cx).index.as_deref();
         let has_remote = index.is_some_and(|i| i.remote.is_some());
         let diverged = index.is_some_and(|i| i.ahead > 0 && i.behind > 0);
         let head_pushed = index.is_some_and(|i| i.head_pushed);
@@ -1685,7 +1646,7 @@ impl Changes {
                                 div()
                                     .size(px(6.))
                                     .rounded_full()
-                                    .bg(status.as_deref().map_or(content(0.4), status_color)),
+                                    .bg(status.map_or(content(0.4), FileStatus::color)),
                             ),
                     )
                     .into_any_element()
@@ -1706,7 +1667,7 @@ impl Changes {
                 };
                 let relative = file.relative.clone();
                 let open_path = file.path.clone();
-                let can_open = file.status != "deleted";
+                let can_open = FileStatus::parse(&file.status) != FileStatus::Deleted;
                 let row_file = file.clone();
                 let stage_file = file.clone();
                 div()
@@ -1843,135 +1804,13 @@ impl Changes {
                             .font_family(crate::fonts::mono())
                             .text_size(px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(status_color(&file.status))
-                            .child(status_letter(&file.status)),
+                            .text_color(FileStatus::parse(&file.status).color())
+                            .child(FileStatus::parse(&file.status).letter()),
                     )
                     .into_any_element()
             }
         }
     }
-}
-
-/// A provider CLI and model for one-off text, `None` for its default model.
-pub(crate) type TextHarness = (Kind, PathBuf, Option<String>);
-/// pick_text_harness's arguments.
-type HarnessChoice = (Kind, Option<(Kind, Option<String>)>);
-
-/// pickTextHarness: `chosen` (the background model picked in Settings) when
-/// installed, else `preferred`, then Claude Code, then Codex on their default
-/// models.
-pub(crate) fn pick_text_harness(
-    preferred: Kind,
-    chosen: Option<(Kind, Option<String>)>,
-) -> Option<TextHarness> {
-    chosen
-        .and_then(|(kind, model)| provider::resolve(kind).map(|binary| (kind, binary, model)))
-        .or_else(|| {
-            [preferred, Kind::Claude, Kind::Codex]
-                .into_iter()
-                .find_map(|kind| provider::resolve(kind).map(|binary| (kind, binary, None)))
-        })
-}
-
-/// generateCommitMessage: a message for the staged changes, written by a
-/// read-only turn of `kind`. Blocking.
-pub(crate) fn generate_commit_message(
-    harness: TextHarness,
-    cwd: PathBuf,
-    cancel: Arc<AtomicBool>,
-) -> Result<String, String> {
-    let kind = harness.0;
-    let context = scm::staged_context(&cwd)?;
-    let prompt =
-        scm::commit_message_prompt(context.branch.as_deref(), &context.summary, &context.patch);
-    let output = text_prompt(harness, cwd, prompt, cancel)?;
-    scm::parse_commit_message(&output).ok_or_else(|| {
-        let snippet: String = output
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(240)
-            .collect();
-        if snippet.is_empty() {
-            format!(
-                "Could not generate a commit message. {} returned no text.",
-                kind.label()
-            )
-        } else {
-            format!("Could not generate a commit message. Model replied: {snippet}")
-        }
-    })
-}
-
-/// generatePrContent, falling back to the commits, then `gh pr create`; the
-/// new pull request's URL. Blocking.
-pub(crate) fn create_pr_blocking(
-    harness: Option<TextHarness>,
-    cwd: &std::path::Path,
-) -> Result<String, String> {
-    let range = scm::range_context(cwd)?;
-    let parsed = harness.and_then(|harness| {
-        let output = text_prompt(
-            harness,
-            cwd.to_path_buf(),
-            scm::pr_content_prompt(&range),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .ok()?;
-        scm::parse_pr_content(&output)
-    });
-    let first = range.commit_summary.lines().next().unwrap_or("").trim();
-    let title = parsed
-        .as_ref()
-        .map(|(t, _)| t.clone())
-        .filter(|t| !t.is_empty())
-        .or_else(|| (!first.is_empty()).then(|| first.to_owned()))
-        .unwrap_or_else(|| format!("Update {}", range.head));
-    let body = parsed
-        .map(|(_, b)| b)
-        .filter(|b| !b.is_empty())
-        .unwrap_or_else(|| range.commit_summary.trim().to_owned());
-    scm::pr_create(cwd, &title, &body, &range.base, &range.head)
-}
-
-/// A read-only one-shot turn, as the React text harness runs: the final
-/// assistant message's text.
-fn text_prompt(
-    (kind, binary, model): TextHarness,
-    cwd: PathBuf,
-    prompt: String,
-    cancel: Arc<AtomicBool>,
-) -> Result<String, String> {
-    let request = Request {
-        owner: None,
-        kind,
-        binary,
-        cwd,
-        prompt,
-        provider_id: None,
-        model,
-        settings: Settings {
-            access: AccessMode::ReadOnly,
-            ..Default::default()
-        },
-        turn: Default::default(),
-    };
-    let mut text = String::new();
-    provider::run(request, cancel.clone(), |events| {
-        if cancel.load(Ordering::SeqCst) {
-            return Err("Cancelled".into());
-        }
-        for event in events {
-            match event {
-                Event::BeginAssistant => text.clear(),
-                Event::Text(chunk) => text.push_str(&chunk),
-                _ => {}
-            }
-        }
-        Ok(())
-    })?;
-    Ok(text)
 }
 
 impl Render for Changes {
@@ -1989,15 +1828,9 @@ impl Render for Changes {
             self.build_lines(cx);
         }
         let index = self.git.read(cx).index.clone();
-        let empty = match &index {
-            None => Some("Loading changes…".to_owned()),
-            Some(i) if i.files.is_empty() => Some(if i.ahead > 0 || i.behind > 0 {
-                sync_status_label(i)
-            } else {
-                "No uncommitted changes".into()
-            }),
-            _ => None,
-        };
+        let git = self.git.read(cx);
+        let failed = index.is_none() && git.error().is_some();
+        let empty = placeholder(index.as_deref(), git.error());
         let count = self.lines.len();
         let entity = cx.entity();
         let menu = self.menu.as_ref().map(|open| {
@@ -2026,7 +1859,20 @@ impl Render for Changes {
                             .py_2()
                             .text_size(px(12.))
                             .text_color(content(0.45))
-                            .child(text),
+                            .child(text)
+                            .when(failed, |d| {
+                                d.child(
+                                    div()
+                                        .id("retry-changes")
+                                        .mt_1()
+                                        .cursor_pointer()
+                                        .text_color(content(0.8))
+                                        .child("Retry")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.git.update(cx, |git, cx| git.reload(cx))
+                                        })),
+                                )
+                            }),
                     ),
                 ),
                 None => d.child(
@@ -2183,7 +2029,7 @@ mod tests {
 
     fn set_index(git: &Entity<ProjectGit>, index: DiffIndex, cx: &mut gpui::TestAppContext) {
         git.update(cx, |git, cx| {
-            git.index = Some(index);
+            git.index = Some(Arc::new(index));
             cx.notify();
         });
     }
@@ -2339,6 +2185,23 @@ mod tests {
         }
     }
     #[test]
+    fn a_failed_first_read_says_why_instead_of_loading_forever() {
+        assert_eq!(placeholder(None, None).as_deref(), Some("Loading changes…"));
+        assert_eq!(
+            placeholder(None, Some("host unreachable")).as_deref(),
+            Some("Could not read changes: host unreachable")
+        );
+        let listed = DiffIndex {
+            files: vec![f("a.rs", "modified")],
+            ..Default::default()
+        };
+        assert_eq!(placeholder(Some(&listed), Some("stale error")), None);
+        assert_eq!(
+            placeholder(Some(&DiffIndex::default()), None).as_deref(),
+            Some("No uncommitted changes")
+        );
+    }
+    #[test]
     fn tree_nests_sorts_and_rolls_status_up() {
         let files = vec![
             f("src/b.rs", "modified"),
@@ -2352,8 +2215,8 @@ mod tests {
         assert_eq!(src.name, "src");
         assert_eq!(src.files, [1, 0]);
         assert_eq!(src.status, None);
-        assert_eq!(src.dirs[0].status.as_deref(), Some("untracked"));
-        assert_eq!(status_letter("untracked"), "U");
+        assert_eq!(src.dirs[0].status, Some(FileStatus::Untracked));
+        assert_eq!(FileStatus::Untracked.letter(), "U");
         assert_eq!(dirname("a/b/c.rs"), "a/b");
         assert_eq!(dirname("c.rs"), "");
     }

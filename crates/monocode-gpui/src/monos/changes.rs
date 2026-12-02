@@ -60,6 +60,10 @@ impl ProjectChanges {
         self.surfaces.retain(|(m, _), _| m != mono);
     }
     #[cfg(test)]
+    pub(super) fn surface_roots(&self) -> Vec<String> {
+        self.surfaces.keys().map(|(_, root)| root.clone()).collect()
+    }
+    #[cfg(test)]
     pub(super) fn watching(&self) -> bool {
         self.surfaces.values().any(|s| s.enabled)
     }
@@ -335,7 +339,7 @@ impl Monos {
         for surface in self.project_changes.surfaces.values_mut() {
             if surface.enabled {
                 surface.enabled = false;
-                surface.git.update(cx, |v, cx| v.set_polling(false, cx));
+                surface.git.update(cx, |v, _| v.stop_watching());
                 surface.changes.update(cx, |v, cx| v.set_enabled(false, cx));
             }
         }
@@ -348,6 +352,15 @@ impl Monos {
         cx: &mut Context<Self>,
     ) {
         let projects = self.project_changes.projects(mono);
+        // Checkouts that left this Mono take their models with them.
+        let roots: HashSet<&str> = projects
+            .iter()
+            .flat_map(|p| &p.checkouts)
+            .map(|c| c.root.as_str())
+            .collect();
+        self.project_changes
+            .surfaces
+            .retain(|(m, r), _| m != &mono.id || roots.contains(r.as_str()));
         let Some(root) = self.project_changes.selected_root(mono, &projects) else {
             self.pause_changes(cx);
             return;
@@ -359,7 +372,7 @@ impl Monos {
         for (other, surface) in &mut self.project_changes.surfaces {
             if other != &key && surface.enabled {
                 surface.enabled = false;
-                surface.git.update(cx, |v, cx| v.set_polling(false, cx));
+                surface.git.update(cx, |v, _| v.stop_watching());
                 surface.changes.update(cx, |v, cx| v.set_enabled(false, cx));
             }
         }
@@ -389,7 +402,10 @@ impl Monos {
             let summary_id = mono.id.clone();
             let git_event = cx.subscribe(
                 &git,
-                move |this, _, _: &crate::git_status::GitChanged, cx| {
+                move |this, _, changed: &crate::git_status::GitChanged, cx| {
+                    if !(changed.project || changed.status || changed.refs) {
+                        return;
+                    }
                     if let Some(summary) = this.project_changes.summaries.get_mut(&summary_id) {
                         summary.loaded = None;
                         summary.revision += 1;
@@ -496,7 +512,7 @@ impl Monos {
         cx.notify();
     }
 
-    fn select_change_project(
+    pub(super) fn select_change_project(
         &mut self,
         mono: &str,
         project: &str,

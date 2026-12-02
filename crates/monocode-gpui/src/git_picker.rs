@@ -25,7 +25,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let cwd = "/nonexistent/monocode-cached-git-picker";
-        crate::git_cache::remember(
+        crate::git_status::remember(
             cwd,
             &Snapshot {
                 current: Some("main".into()),
@@ -75,7 +75,45 @@ mod tests {
                 );
             });
         }
-        assert!(crate::git_cache::get(cwd).is_some());
+        assert!(crate::git_status::get(cwd).is_some());
+    }
+
+    #[gpui::test]
+    fn a_branch_picked_right_after_opening_is_what_the_chat_reads_next(cx: &mut TestAppContext) {
+        let root =
+            std::env::temp_dir().join(format!("monocode-git-picker-pick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let run = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        run(&["init", "-b", "main"]);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "base"]);
+        run(&["branch", "feature"]);
+        let picker = cx.new(|cx| GitPicker::new(root.clone(), Mode::Branch, None, cx));
+        cx.run_until_parked();
+        picker.update(cx, |view, cx| {
+            let ix = view
+                .choices(cx)
+                .iter()
+                .position(|choice| matches!(choice, Choice::Branch(b) if b.name == "feature"))
+                .unwrap();
+            view.pick(ix, cx);
+        });
+        cx.run_until_parked();
+        // The menu's own read moments ago must not answer for the new HEAD.
+        let state = crate::git_status::load(&root).unwrap();
+        assert_eq!(state.current.as_deref(), Some("feature"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[gpui::test]
@@ -86,7 +124,7 @@ mod tests {
         std::fs::create_dir_all(&real).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let real_path = real.to_string_lossy().into_owned();
-        crate::git_cache::remember(
+        crate::git_status::remember(
             &link.to_string_lossy(),
             &Snapshot {
                 worktrees: vec![
@@ -179,7 +217,7 @@ impl GitPicker {
             this.active = 0;
             cx.notify();
         });
-        let state = crate::git_cache::get(&cwd.to_string_lossy());
+        let state = crate::git_status::get(&cwd.to_string_lossy());
         let worktrees = mode == Mode::Worktree;
         let current = state
             .as_ref()
@@ -187,7 +225,7 @@ impl GitPicker {
             .and_then(|state| current_worktree(&cwd, state));
         let load_cwd = cwd.clone();
         let work = cx.background_executor().spawn(async move {
-            crate::git_cache::load(&load_cwd).map(|state| {
+            crate::git_status::load(&load_cwd).map(|state| {
                 let current = worktrees
                     .then(|| current_worktree(&load_cwd, &state))
                     .flatten();
@@ -244,7 +282,7 @@ impl GitPicker {
             return state
                 .worktrees
                 .iter()
-                .filter(|tree| !self.existing_only || crate::git_cache::is_linked(tree))
+                .filter(|tree| !self.existing_only || crate::git_status::is_linked(tree))
                 .filter(|tree| {
                     format!(
                         "{} {}",
@@ -319,11 +357,15 @@ impl GitPicker {
                 self.error = None;
                 let cwd = self.cwd.clone();
                 let work = cx.background_executor().spawn(async move {
-                    match choice {
-                        Choice::Branch(branch) => git::checkout(&cwd, &branch),
-                        Choice::Create(name) => git::create_branch(&cwd, &name),
+                    let result = crate::git_status::mutate(&cwd, || match &choice {
+                        Choice::Branch(branch) => git::checkout(&cwd, branch),
+                        Choice::Create(name) => git::create_branch(&cwd, name),
                         _ => unreachable!(),
-                    }
+                    });
+                    // The list this menu opened on may still count as fresh;
+                    // the chat rereads its branch right after.
+                    crate::git_status::invalidate(&cwd.to_string_lossy());
+                    result
                 });
                 cx.spawn(async move |this, cx| {
                     let result = work.await;
@@ -392,7 +434,7 @@ impl gpui::Render for GitPicker {
                             self.current.as_ref() == Some(&tree.path)
                         };
                         (
-                            crate::git_cache::worktree_label(&tree),
+                            crate::git_status::worktree_label(&tree),
                             Some(if tree.main {
                                 "Project folder".into()
                             } else {

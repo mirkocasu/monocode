@@ -4,9 +4,9 @@
 //! build each diff there too; the view only lays out rows.
 use crate::ui::icon;
 use crate::{
-    changes::{confirm, discard_question, fail},
     diff_view::{DiffEvent, DiffFile, DiffNotice, DiffView},
     file_editor::{FileEditor, FileEvent},
+    git_actions::{confirm, discard_question, fail},
     git_status::{GitChanged, ProjectGit, checkout},
     motion::{reorder::Reorder, slide::PaneReveal},
     popover::{Anchor, Menu, MenuAction, MenuEvent, menu_popover},
@@ -20,6 +20,7 @@ use gpui::{
 };
 use monocode_core::{
     diff,
+    files::path_key,
     scm::{self, ChangedFile, FileDiff, FileDiffVersion},
 };
 use serde::{Deserialize, Serialize};
@@ -37,7 +38,7 @@ const CONCURRENCY: usize = 4;
 /// Diffs that arrive within this long of the last publish wait for the next.
 const PUBLISH_EVERY: Duration = crate::motion::FRAME_60;
 const MAX_CACHED_SOURCES: usize = 8;
-const MAX_CACHED_TEXT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CACHED_BYTES: usize = 32 * 1024 * 1024;
 
 /// A review tab as the workspace saves it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,20 +215,28 @@ impl Source {
 pub(crate) struct ReviewCache {
     sources: VecDeque<CachedSource>,
 }
+impl gpui::Global for ReviewCache {}
 struct CachedSource {
     tab: ReviewTab,
     view: Entity<DiffView>,
     files: Option<Vec<ChangedFile>>,
     loaded: HashMap<String, Arc<Loaded>>,
     complete: bool,
-    text_bytes: usize,
+    bytes: usize,
 }
 impl ReviewCache {
     fn take(&mut self, tab: &ReviewTab) -> Option<CachedSource> {
         let ix = self.sources.iter().position(|s| tab.reuses(&s.tab))?;
         self.sources.remove(ix)
     }
-    fn remember(&mut self, source: &Source) {
+    /// Keeps a tab that closed or went out of sight, counting the memory its
+    /// view holds besides the text.
+    fn keep(source: &Source, cx: &mut App) {
+        let view_bytes = source.view.read(cx).retained_bytes();
+        cx.default_global::<ReviewCache>()
+            .remember(source, view_bytes);
+    }
+    fn remember(&mut self, source: &Source, view_bytes: usize) {
         if source.editor.is_some()
             || source.files.is_none()
             || source.error.is_some()
@@ -235,23 +244,24 @@ impl ReviewCache {
         {
             return;
         }
-        let text_bytes = source
-            .loaded
-            .values()
-            .map(|loaded| {
-                loaded.diff.original.len()
-                    + loaded.diff.current.len()
-                    + loaded.unified.as_ref().map_or(0, |blocks| {
-                        blocks
-                            .iter()
-                            .flat_map(|b| b.lines())
-                            .map(|l| l.text.len())
-                            .sum::<usize>()
-                    })
-            })
-            .sum();
+        let bytes = view_bytes
+            + source
+                .loaded
+                .values()
+                .map(|loaded| {
+                    loaded.diff.original.len()
+                        + loaded.diff.current.len()
+                        + loaded.unified.as_ref().map_or(0, |blocks| {
+                            blocks
+                                .iter()
+                                .flat_map(|b| b.lines())
+                                .map(|l| l.text.len())
+                                .sum::<usize>()
+                        })
+                })
+                .sum::<usize>();
         self.sources.retain(|s| !source.tab.reuses(&s.tab));
-        if text_bytes > MAX_CACHED_TEXT_BYTES {
+        if bytes > MAX_CACHED_BYTES {
             return;
         }
         self.sources.push_back(CachedSource {
@@ -260,10 +270,10 @@ impl ReviewCache {
             files: source.files.clone(),
             loaded: source.loaded.clone(),
             complete: source.complete,
-            text_bytes,
+            bytes,
         });
         while self.sources.len() > MAX_CACHED_SOURCES
-            || self.sources.iter().map(|s| s.text_bytes).sum::<usize>() > MAX_CACHED_TEXT_BYTES
+            || self.sources.iter().map(|s| s.bytes).sum::<usize>() > MAX_CACHED_BYTES
         {
             self.sources.pop_front();
         }
@@ -272,6 +282,9 @@ impl ReviewCache {
 
 pub(crate) struct ReviewPane {
     git: Entity<ProjectGit>,
+    /// The checkout of an open Changes tab that is not the shared model's:
+    /// its own model, so the tab follows edits there too.
+    foreign: Option<(String, Entity<ProjectGit>, Subscription)>,
     focus: FocusHandle,
     /// Bodies replaced before the next paint may still own keyboard focus.
     retiring_focus: Vec<FocusHandle>,
@@ -322,12 +335,7 @@ fn entries(files: &[ChangedFile], staged: Option<bool>) -> Vec<(String, bool, &C
     for &kind in kinds {
         for file in files {
             if (kind && file.staged) || (!kind && file.unstaged) {
-                let id = format!(
-                    "{}:{}",
-                    if kind { "staged" } else { "unstaged" },
-                    file.relative
-                );
-                out.push((id, kind, file));
+                out.push((scm::diff_id(kind, &file.relative), kind, file));
             }
         }
     }
@@ -364,8 +372,10 @@ fn session_file_diff(cwd: &str, session: i64, relative: &str) -> Result<FileDiff
 impl ReviewPane {
     pub(crate) fn new(git: Entity<ProjectGit>, state: ReviewState, cx: &mut Context<Self>) -> Self {
         let subscriptions = vec![
-            cx.subscribe(&git, |this, _, _: &GitChanged, cx| {
-                this.refresh(cx);
+            cx.subscribe(&git, |this, _, changed: &GitChanged, cx| {
+                if changed.status || changed.project {
+                    this.refresh(cx);
+                }
             }),
             cx.observe_global::<crate::settings::Preferences>(|this, cx| {
                 let editor_mode = cx.global::<crate::settings::Preferences>().diff_view == "editor";
@@ -389,6 +399,7 @@ impl ReviewPane {
         ];
         let mut this = Self {
             git,
+            foreign: None,
             focus: cx.focus_handle(),
             retiring_focus: Vec::new(),
             state: ReviewState {
@@ -425,7 +436,7 @@ impl ReviewPane {
         this
     }
     fn source(&mut self, tab: ReviewTab, cx: &mut Context<Self>) -> Source {
-        let cached = self.git.update(cx, |git, _| git.review_cache.take(&tab));
+        let cached = cx.default_global::<ReviewCache>().take(&tab);
         let view = cached
             .as_ref()
             .map_or_else(|| cx.new(DiffView::new), |s| s.view.clone());
@@ -616,8 +627,7 @@ impl ReviewPane {
         }
         let mut removed = self.sources.remove(ix);
         removed.cancel();
-        self.git
-            .update(cx, |git, _| git.review_cache.remember(&removed));
+        ReviewCache::keep(&removed, cx);
         if self.state.active >= ix && self.state.active > 0 {
             self.state.active -= 1;
         }
@@ -654,8 +664,7 @@ impl ReviewPane {
         let source = self.sources.remove(keep);
         for mut removed in self.sources.drain(..) {
             removed.cancel();
-            self.git
-                .update(cx, |git, _| git.review_cache.remember(&removed));
+            ReviewCache::keep(&removed, cx);
         }
         self.sources.push(source);
         self.state.active = 0;
@@ -899,6 +908,8 @@ impl ReviewPane {
         }
         if visible && !was {
             self.load_active(cx);
+        } else {
+            self.sync_foreign(cx);
         }
     }
     /// The pane left the window's frame while staying open. Its editors stop
@@ -915,14 +926,51 @@ impl ReviewPane {
     pub(crate) fn cache_closed(&mut self, cx: &mut Context<Self>) {
         self.closed = true;
         self.visible = false;
+        self.foreign = None;
         for source in &mut self.sources {
             source.cancel();
             if let Some(editor) = &source.editor {
                 editor.update(cx, |editor, cx| editor.set_visible(false, cx));
             }
-            self.git
-                .update(cx, |git, _| git.review_cache.remember(source));
+            ReviewCache::keep(source, cx);
         }
+    }
+    /// The model that reads `cwd`: the shared one while it shows that
+    /// checkout, else the one made for the open tab.
+    fn git_for(&self, cwd: &str, cx: &App) -> Option<Entity<ProjectGit>> {
+        let key = path_key(cwd);
+        if path_key(self.git.read(cx).project()) == key {
+            return Some(self.git.clone());
+        }
+        self.foreign
+            .as_ref()
+            .filter(|(foreign, ..)| path_key(foreign) == key)
+            .map(|(_, git, _)| git.clone())
+    }
+    fn sync_foreign(&mut self, cx: &mut Context<Self>) {
+        let wanted = match self.sources.get(self.state.active).map(|s| &s.tab) {
+            Some(ReviewTab::Changes { cwd, .. })
+                if self.visible
+                    && checkout(cwd).is_some()
+                    && path_key(self.git.read(cx).project()) != path_key(cwd) =>
+            {
+                Some(cwd.clone())
+            }
+            _ => None,
+        };
+        if wanted.as_deref().map(path_key) == self.foreign.as_ref().map(|(cwd, ..)| path_key(cwd)) {
+            return;
+        }
+        self.foreign = wanted.map(|cwd| {
+            let git = cx.new(|cx| ProjectGit::new(cwd.clone(), cx));
+            git.update(cx, |git, cx| git.set_polling(true, cx));
+            let events = cx.subscribe(&git, |this, _, changed: &GitChanged, cx| {
+                if changed.status {
+                    this.refresh(cx);
+                }
+            });
+            (cwd, git, events)
+        });
     }
     /// Focus and Git changes reread the working tree; commits never change.
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -938,6 +986,7 @@ impl ReviewPane {
     }
 
     fn load_active(&mut self, cx: &mut Context<Self>) {
+        self.sync_foreign(cx);
         if !self.visible || self.deferred {
             return;
         }
@@ -975,10 +1024,17 @@ impl ReviewPane {
         let generation = source.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let tab = source.tab.clone();
         let counter = source.generation.clone();
+        let shared = match &tab {
+            ReviewTab::Changes { cwd, .. } => self.git_for(cwd, cx).and_then(|git| {
+                let git = git.read(cx);
+                Some((git.index.clone()?, git.versions()?.clone()))
+            }),
+            _ => None,
+        };
         let known_index = match &tab {
-            ReviewTab::Changes { cwd, .. } if self.git.read(cx).project() == cwd => {
-                self.git.read(cx).index.clone()
-            }
+            ReviewTab::Changes { cwd, .. } => self
+                .git_for(cwd, cx)
+                .and_then(|git| git.read(cx).index.clone()),
             _ => None,
         };
         let list = cx.background_executor().spawn({
@@ -987,8 +1043,14 @@ impl ReviewPane {
                 match &tab {
                     ReviewTab::File { .. } => unreachable!(),
                     ReviewTab::Changes { cwd, .. } => {
+                        // The status the model just read is the list; the
+                        // two would otherwise be computed by different
+                        // commands and could disagree.
+                        if let Some((index, versions)) = shared {
+                            return Ok((index.files.clone(), Some((*versions).clone())));
+                        }
                         let root = PathBuf::from(cwd);
-                        let index = scm::review_index(&root, known_index.as_ref())?;
+                        let index = scm::review_index(&root, known_index.as_deref())?;
                         let versions = scm::file_diff_versions(&root, &index).ok();
                         Ok((index.files, versions))
                     }
@@ -1424,6 +1486,7 @@ impl ReviewPane {
             return;
         };
         let cwd = PathBuf::from(cwd);
+        let root = cwd.clone();
         let view = source.view.clone();
         let (id, work): (SharedString, GitWork) = match event {
             DiffEvent::Comment(text) => {
@@ -1431,22 +1494,26 @@ impl ReviewPane {
                 return;
             }
             DiffEvent::StageFile(id) => {
-                let Some(relative) = id.strip_prefix("unstaged:").map(str::to_owned) else {
+                let Some((false, relative)) = scm::parse_diff_id(id) else {
                     return;
                 };
+                let relative = relative.to_owned();
                 (
                     id.clone(),
                     Box::new(move || scm::stage_file(&cwd, &relative)),
                 )
             }
             DiffEvent::DiscardFile(id) => {
-                let Some(file) = id.strip_prefix("unstaged:").and_then(|relative| {
-                    source
-                        .files
-                        .as_ref()?
-                        .iter()
-                        .find(|f| f.relative == relative)
-                }) else {
+                let Some(file) = scm::parse_diff_id(id)
+                    .filter(|(staged, _)| !staged)
+                    .and_then(|(_, relative)| {
+                        source
+                            .files
+                            .as_ref()?
+                            .iter()
+                            .find(|f| f.relative == relative)
+                    })
+                else {
                     return;
                 };
                 let (question, ok) = discard_question(file);
@@ -1459,8 +1526,9 @@ impl ReviewPane {
                 cx.spawn(async move |this, cx| {
                     if ask.await {
                         let _ = this.update(cx, |this, cx| {
+                            let root = cwd.clone();
                             let work = Box::new(move || scm::discard_file(&cwd, &relative));
-                            this.run_git(view, id, work, cx);
+                            this.run_git(view, id, root, work, cx);
                         });
                     }
                 })
@@ -1468,9 +1536,10 @@ impl ReviewPane {
                 return;
             }
             DiffEvent::StageHunk(id, chunk) => {
-                let Some(relative) = id.strip_prefix("unstaged:").map(str::to_owned) else {
+                let Some((false, relative)) = scm::parse_diff_id(id) else {
                     return;
                 };
+                let relative = relative.to_owned();
                 let Some(loaded) = source.loaded.get(id.as_ref()) else {
                     return;
                 };
@@ -1487,13 +1556,14 @@ impl ReviewPane {
                 )
             }
         };
-        self.run_git(view, id, work, cx);
+        self.run_git(view, id, root, work, cx);
     }
     /// Runs a file's stage or discard off-thread, then rereads the checkout.
     fn run_git(
         &mut self,
         view: Entity<DiffView>,
         id: SharedString,
+        root: PathBuf,
         work: GitWork,
         cx: &mut Context<Self>,
     ) {
@@ -1501,7 +1571,10 @@ impl ReviewPane {
             v.busy_id = Some(id);
             cx.notify();
         });
-        let task = cx.background_executor().spawn(async move { work() });
+        let checkout = root.to_string_lossy().into_owned();
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::git_status::mutate(&root, &work) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -1509,7 +1582,18 @@ impl ReviewPane {
                     v.busy_id = None;
                     cx.notify();
                 });
-                this.git.update(cx, |git, cx| git.changed(cx));
+                if let Some(git) = this.git_for(&checkout, cx) {
+                    git.update(cx, |git, cx| {
+                        git.changed(
+                            crate::fs_watch::Touched {
+                                index: true,
+                                content: true,
+                                ..Default::default()
+                            },
+                            cx,
+                        )
+                    });
+                }
                 if let Err(error) = result {
                     in_window(cx, |window, cx| fail(error, window, cx));
                 }
@@ -1812,7 +1896,7 @@ impl ReviewPane {
     }
 }
 
-type GitWork = Box<dyn FnOnce() -> Result<(), String> + Send>;
+type GitWork = Box<dyn Fn() -> Result<(), String> + Send>;
 
 /// DiffView's events carry no window, and the pane lives in the app's one
 /// window, so its prompts open there.
@@ -2204,6 +2288,9 @@ mod tests {
         drop(reopened);
         std::fs::write(repo.0.join("a.txt"), "edit2\n").unwrap();
         std::fs::write(repo.0.join("new.txt"), "new\n").unwrap();
+        // Nothing watches the checkout here, so the model is told to read.
+        git.update(cx, |git, cx| git.reload(cx));
+        cx.run_until_parked();
         let reopened = cx.new(|cx| ReviewPane::new(git, Default::default(), cx));
         reopened.update(cx, |pane, cx| {
             pane.open(tab, cx);
@@ -2220,6 +2307,114 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_changes_tab_lists_the_snapshot_the_model_just_read(cx: &mut gpui::TestAppContext) {
+        let repo = Repo::new();
+        let cwd = repo.cwd();
+        let git = cx.new(|cx| ProjectGit::new(cwd.clone(), cx));
+        cx.run_until_parked();
+        // A list that only the model holds: the pane must not compute its own.
+        git.update(cx, |git, _| {
+            let mut index = (**git.index.as_ref().unwrap()).clone();
+            index.files.retain(|file| file.relative == "a.txt");
+            git.index = Some(Arc::new(index));
+        });
+        let pane = cx.new(|cx| ReviewPane::new(git.clone(), Default::default(), cx));
+        pane.update(cx, |pane, cx| {
+            pane.open(
+                ReviewTab::Changes {
+                    cwd: cwd.clone(),
+                    path: None,
+                    staged: None,
+                },
+                cx,
+            );
+            pane.set_visible(true, cx);
+        });
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, _| {
+            let files: Vec<_> = pane.sources[0]
+                .files
+                .iter()
+                .flatten()
+                .map(|f| f.relative.as_str())
+                .collect();
+            assert_eq!(files, ["a.txt"]);
+            assert!(
+                pane.foreign.is_none(),
+                "the shared model shows this checkout"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn a_changes_tab_of_another_checkout_follows_that_checkouts_edits(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let active = Repo::new();
+        let other = Repo::new();
+        let git = cx.new(|cx| ProjectGit::new(active.cwd(), cx));
+        cx.run_until_parked();
+        let pane = cx.new(|cx| ReviewPane::new(git, Default::default(), cx));
+        pane.update(cx, |pane, cx| {
+            pane.open(
+                ReviewTab::Changes {
+                    cwd: other.cwd(),
+                    path: None,
+                    staged: None,
+                },
+                cx,
+            );
+            pane.set_visible(true, cx);
+        });
+        cx.run_until_parked();
+        let foreign = pane.read_with(cx, |pane, _| {
+            let (cwd, git, _) = pane
+                .foreign
+                .as_ref()
+                .expect("the tab reads its own checkout");
+            assert_eq!(cwd, &other.cwd());
+            assert!(pane.sources[0].loaded.contains_key("unstaged:a.txt"));
+            git.clone()
+        });
+        foreign.update(cx, |git, _| git.stop_watching());
+        std::fs::write(other.0.join("c.txt"), "new\n").unwrap();
+        foreign.update(cx, |git, cx| git.reload(cx));
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, _| {
+            assert!(
+                pane.sources[0].loaded.contains_key("unstaged:c.txt"),
+                "an edit in the tab's own checkout reaches the tab"
+            );
+        });
+        let heard = std::rc::Rc::new(std::cell::Cell::new(false));
+        let _heard = cx.update({
+            let heard = heard.clone();
+            |cx| {
+                cx.subscribe(&foreign, move |_, changed: &GitChanged, _| {
+                    heard.set(heard.get() || changed.status)
+                })
+            }
+        });
+        let view = pane.read_with(cx, |pane, _| pane.sources[0].view.clone());
+        pane.update(cx, |pane, cx| {
+            pane.run_git(
+                view,
+                "unstaged:c.txt".into(),
+                other.0.clone(),
+                Box::new(|| Ok(())),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert!(
+            heard.get(),
+            "a write in the tab's checkout is reread by that checkout's model"
+        );
+        pane.update(cx, |pane, cx| pane.set_visible(false, cx));
+        pane.read_with(cx, |pane, _| assert!(pane.foreign.is_none()));
+    }
+
+    #[gpui::test]
     fn closed_diff_cache_is_scoped_and_bounded(cx: &mut gpui::TestAppContext) {
         let git = cx.new(|cx| ProjectGit::new("~".into(), cx));
         let pane = cx.new(|cx| ReviewPane::new(git.clone(), Default::default(), cx));
@@ -2233,12 +2428,13 @@ mod tests {
             for i in 0..=MAX_CACHED_SOURCES {
                 let mut source = pane.source(tab(i.to_string()), cx);
                 source.files = Some(Vec::new());
-                git.update(cx, |git, _| git.review_cache.remember(&source));
+                ReviewCache::keep(&source, cx);
             }
-            git.update(cx, |git, _| {
-                assert_eq!(git.review_cache.sources.len(), MAX_CACHED_SOURCES);
-                assert!(git.review_cache.take(&tab("0".into())).is_none());
-                assert!(git.review_cache.take(&tab("1".into())).is_some());
+            {
+                let cache = cx.default_global::<ReviewCache>();
+                assert_eq!(cache.sources.len(), MAX_CACHED_SOURCES);
+                assert!(cache.take(&tab("0".into())).is_none());
+                assert!(cache.take(&tab("1".into())).is_some());
                 assert!(
                     !ReviewTab::Changes {
                         cwd: "/r".into(),
@@ -2257,7 +2453,7 @@ mod tests {
                     short_sha: "2".into(),
                     subject: "Test".into()
                 }));
-            });
+            }
             let mut source = pane.source(tab("huge".into()), cx);
             source.files = Some(Vec::new());
             source.loaded.insert(
@@ -2265,7 +2461,7 @@ mod tests {
                 Arc::new(Loaded {
                     version: None,
                     diff: Arc::new(FileDiff {
-                        current: "x".repeat(MAX_CACHED_TEXT_BYTES + 1),
+                        current: "x".repeat(MAX_CACHED_BYTES + 1),
                         ..Default::default()
                     }),
                     unified: None,
@@ -2275,10 +2471,56 @@ mod tests {
                     error: None,
                 }),
             );
-            git.update(cx, |git, _| {
-                git.review_cache.remember(&source);
-                assert!(git.review_cache.take(&source.tab).is_none());
-            });
+            ReviewCache::keep(&source, cx);
+            assert!(
+                cx.default_global::<ReviewCache>()
+                    .take(&source.tab)
+                    .is_none()
+            );
+        });
+    }
+    #[gpui::test]
+    fn a_closed_tab_counts_the_memory_its_view_keeps(cx: &mut gpui::TestAppContext) {
+        let git = cx.new(|cx| ProjectGit::new("~".into(), cx));
+        let pane = cx.new(|cx| ReviewPane::new(git, Default::default(), cx));
+        let original: String = (0..2000).map(|i| format!("old {i}\n")).collect();
+        let current: String = (0..2000).map(|i| format!("new {i}\n")).collect();
+        let unified = diff::build_unified_file(&original, &current, 3);
+        let file = DiffFile {
+            id: "unstaged:a.txt".into(),
+            path: "/r/a.txt".into(),
+            label: "a.txt".into(),
+            binary: false,
+            too_large: false,
+            empty_message: None,
+            additions: unified.additions,
+            deletions: unified.deletions,
+            blocks: Arc::new(unified.blocks),
+            can_stage: false,
+            can_discard: false,
+            can_stage_hunk: false,
+        };
+        pane.update(cx, |pane, cx| {
+            let tab = ReviewTab::Commit {
+                cwd: "/r".into(),
+                sha: "laid-out".into(),
+                short_sha: "laid-out".into(),
+                subject: "Test".into(),
+            };
+            let mut source = pane.source(tab, cx);
+            source.files = Some(Vec::new());
+            source
+                .view
+                .update(cx, |view, cx| view.set_files(vec![file], cx));
+            let laid_out = source.view.read(cx).retained_bytes();
+            assert!(laid_out > 0, "4000 rows take memory");
+            ReviewCache::keep(&source, cx);
+            let cache = cx.default_global::<ReviewCache>();
+            assert_eq!(
+                cache.sources.back().map(|s| s.bytes),
+                Some(laid_out),
+                "with no text loaded, the view is what the tab costs"
+            );
         });
     }
     #[gpui::test]

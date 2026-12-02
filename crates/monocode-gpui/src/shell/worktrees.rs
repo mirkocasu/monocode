@@ -312,7 +312,7 @@ mod tests {
             crate::shell::bind_keys(cx);
         });
         let project = "/work/monocode";
-        crate::git_cache::remember(
+        crate::git_status::remember(
             project,
             &monocode_core::git::Snapshot {
                 worktrees: vec![monocode_core::git::Worktree {
