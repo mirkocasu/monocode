@@ -1548,7 +1548,7 @@ mod tests {
                 let view = cx.new(|cx| {
                     SearchView::new(
                         cwd.clone(),
-                        Arc::new(Mutex::new(store)),
+                        crate::store::Database::new(store),
                         Sources {
                             summaries: vec![session.clone()],
                             ..Default::default()
