@@ -110,7 +110,7 @@ impl Shell {
             }
         }
         SettingsContext {
-            remote: Some(self.remote.clone()),
+            remote: Some(crate::settings::SharedRemote(self.remote.clone())),
             mobile,
             mobile_invite: self.mobile.invite.clone(),
             quick_error: self.quick.error.clone(),

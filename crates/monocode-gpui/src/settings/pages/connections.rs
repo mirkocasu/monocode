@@ -332,7 +332,7 @@ impl SettingsView {
         {
             return;
         }
-        let Some(remote) = self.ctx.remote.clone() else {
+        let Some(remote) = self.ctx.remote.clone().map(|remote| remote.0) else {
             return;
         };
         let generation = self.connections.generation;
@@ -409,7 +409,7 @@ impl SettingsView {
         if self.connections.busy || self.connections.revoking {
             return;
         }
-        let Some(remote) = self.ctx.remote.clone() else {
+        let Some(remote) = self.ctx.remote.clone().map(|remote| remote.0) else {
             return;
         };
         let target = self.connection_value(TARGET, cx).trim().to_owned();
@@ -484,7 +484,7 @@ impl SettingsView {
     }
 
     fn poll_connection(&mut self, id: String, generation: u64, cx: &mut Context<Self>) {
-        let Some(remote) = self.ctx.remote.clone() else {
+        let Some(remote) = self.ctx.remote.clone().map(|remote| remote.0) else {
             return;
         };
         self.connections.poll = Some(cx.spawn(async move |this, cx| {
@@ -560,7 +560,7 @@ impl SettingsView {
         else {
             return;
         };
-        let Some(remote) = self.ctx.remote.clone() else {
+        let Some(remote) = self.ctx.remote.clone().map(|remote| remote.0) else {
             return;
         };
         let answer = value.map(str::to_owned).unwrap_or_else(|| {
@@ -623,7 +623,7 @@ impl SettingsView {
         if self.connections.busy || self.connections.revoking {
             return;
         }
-        let Some(remote) = self.ctx.remote.clone() else {
+        let Some(remote) = self.ctx.remote.clone().map(|remote| remote.0) else {
             return;
         };
         let url = self.connection_value(URL, cx);
@@ -668,7 +668,7 @@ impl SettingsView {
         if self.connections.busy || self.connections.revoking {
             return;
         }
-        let Some(remote) = self.ctx.remote.clone() else {
+        let Some(remote) = self.ctx.remote.clone().map(|remote| remote.0) else {
             return;
         };
         self.connections.error.clear();
@@ -1081,7 +1081,7 @@ mod tests {
         ));
         let remote = Arc::new(Connections::new(&directory));
         let context = crate::settings::SettingsContext {
-            remote: Some(remote.clone()),
+            remote: Some(crate::settings::SharedRemote(remote.clone())),
             ..Default::default()
         };
         let (view, cx) = cx.add_window_view(|_, cx| {
@@ -1116,7 +1116,9 @@ mod tests {
             monocode_core::util::ids::new_id()
         ));
         let context = crate::settings::SettingsContext {
-            remote: Some(Arc::new(Connections::new(&directory))),
+            remote: Some(crate::settings::SharedRemote(Arc::new(Connections::new(
+                &directory,
+            )))),
             ..Default::default()
         };
         let (view, cx) = cx.add_window_view(|_, cx| {

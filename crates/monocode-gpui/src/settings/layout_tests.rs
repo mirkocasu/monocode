@@ -812,3 +812,25 @@ fn the_about_row_follows_the_updater_by_itself(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(notified.get(), 1);
 }
+
+#[test]
+fn a_context_changes_with_its_remote_service_not_with_a_copy_of_it() {
+    let directory = std::env::temp_dir().join(format!(
+        "native-settings-remote-{}",
+        monocode_core::util::ids::new_id()
+    ));
+    let service = std::sync::Arc::new(monocode_core::remote::Connections::new(&directory));
+    let context = SettingsContext {
+        remote: Some(SharedRemote(service.clone())),
+        ..Default::default()
+    };
+    assert_eq!(context.clone(), context);
+    let replaced = SettingsContext {
+        remote: Some(SharedRemote(std::sync::Arc::new(
+            monocode_core::remote::Connections::new(&directory),
+        ))),
+        ..Default::default()
+    };
+    assert_ne!(replaced, context);
+    let _ = std::fs::remove_dir_all(directory);
+}
