@@ -1,4 +1,4 @@
-//! Read the same model choices and remembered controls used by newSession.
+//! Reads the model choices and remembered controls the desktop app uses for a new session.
 use super::DesktopPreferences;
 use crate::{
     agent::{control, Settings},
@@ -50,8 +50,8 @@ impl DesktopPreferences {
             .into_iter()
             .flatten()
             .filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_owned())))
-            // lastModelSettings remembers every provider's controls together.
-            // newSession merges only controls defined by the chosen provider.
+            // The desktop app remembers every provider's controls together and
+            // applies only those the chosen provider defines.
             .filter(|(key, value)| match kind {
                 Kind::Codex => effort_keys.contains(&key.as_str()) || key == control::SERVICE_TIER,
                 Kind::Claude => {

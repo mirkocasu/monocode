@@ -1,4 +1,4 @@
-//! SessionFiltersMenu/sessionFilters.ts, shared by native sidebar consumers.
+//! Session filter state and matching, shared by the sidebar consumers.
 use crate::{provider::Kind, store::Session};
 use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};

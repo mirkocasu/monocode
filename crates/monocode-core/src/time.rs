@@ -1,5 +1,5 @@
-//! Clock and time labels: Sidebar.tsx's relative session time, the footer's
-//! countdowns and local calendar dates.
+//! Clock and time labels: relative session time, countdowns and local calendar
+//! dates.
 use chrono::{DateTime, Local, NaiveDate, TimeZone};
 
 pub fn now_ms() -> u64 {

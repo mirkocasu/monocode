@@ -1,4 +1,5 @@
-//! Inbox attachment fetching, preserving the original host and redirect policy.
+//! Inbox attachment fetching. Only allowed media hosts are fetched, redirects
+//! included, and the credential goes only to the host first asked.
 use std::io::Read;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};

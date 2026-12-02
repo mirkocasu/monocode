@@ -121,7 +121,6 @@ impl<'a> Git<'a> {
             .map(|output| output.stdout)
     }
 
-    /// `read` as text.
     pub fn text(self) -> Option<String> {
         self.read()
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())

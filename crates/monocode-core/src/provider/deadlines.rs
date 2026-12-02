@@ -6,8 +6,8 @@ use super::*;
 /// A background text job (a title, a commit message) gives up after this.
 pub(super) const TEXT_ONLY: Duration = Duration::from_secs(45);
 pub(super) const COMMAND_DISCOVERY: Duration = Duration::from_secs(45);
-/// Older Claude CLIs never acknowledge `initialize`; the desktop adapter
-/// sends the prompt after this anyway.
+/// Older Claude CLIs never acknowledge `initialize`; the prompt is sent after
+/// this anyway.
 pub(super) const CLAUDE_INITIALIZE: Duration = Duration::from_secs(8);
 /// After a background task reports, Claude can wake itself to continue the
 /// yielded turn within this window.

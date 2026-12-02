@@ -548,7 +548,7 @@ impl DesktopPreferences {
         self.seed_project_rail(target);
     }
 
-    /// The original rail's pins, groups, tab choices and order, for a
+    /// The desktop app's rail pins, groups, tab choices and order, for a
     /// workspace that never saved its own rail state. Once the native app
     /// saves, `project_rail_pinned` exists and these are left alone.
     fn seed_project_rail(&self, target: &mut Map<String, Value>) {

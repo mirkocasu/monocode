@@ -1,4 +1,4 @@
-//! Native OpenCode HTTP/SSE transport, ported from the Tauri adapter.
+//! Native OpenCode HTTP/SSE transport.
 //! v1 owns a local `serve` child; v2 connects to OpenCode's managed service.
 use super::*;
 use std::collections::VecDeque;
@@ -56,8 +56,8 @@ fn exec(request: &Request, args: &[&str], cancel: &AtomicBool) -> Result<String,
     for stream in [Box::new(stdout) as Box<dyn Read + Send>, Box::new(stderr)] {
         let output = output.clone();
         readers.push(thread::spawn(move || {
-            // Lossy, as in Tauri: one invalid byte must not discard the whole
-            // stream (and with it the version line).
+            // Lossy: one invalid byte must not discard the whole stream (and
+            // with it the version line).
             let mut bytes = Vec::new();
             let _ = stream.take(8 * 1024 * 1024).read_to_end(&mut bytes);
             output
@@ -127,8 +127,7 @@ fn generation(request: &Request, cancel: &AtomicBool) -> Result<bool, String> {
 }
 fn read_generation(request: &Request, cancel: &AtomicBool) -> Result<bool, String> {
     let output = exec(request, &["--version"], cancel)?;
-    // No word boundaries: `v1.14.20` and ANSI-colored output must still match,
-    // as with the Tauri parser.
+    // No word boundaries: `v1.14.20` and ANSI-colored output must still match.
     static VERSION: OnceLock<regex::Regex> = OnceLock::new();
     let re = VERSION.get_or_init(|| regex::Regex::new(r"(\d+)\.(\d+)\.(\d+)").unwrap());
     let version = re.captures(&output).ok_or_else(|| {
@@ -494,8 +493,8 @@ pub(super) fn run(
         state.cancel(&client);
         aborted = true;
     }
-    // Stop aborts the prompt while retaining the local HTTP server, just as
-    // cancelOpenCodeTurn does. A transport failure still retires its server.
+    // Stop aborts the prompt while retaining the local HTTP server. A
+    // transport failure still retires its server.
     if result.is_ok() || (aborted && cancel.load(Ordering::Relaxed)) {
         if let Some(server) = server.take() {
             parked::park_server(server, &request, &session);

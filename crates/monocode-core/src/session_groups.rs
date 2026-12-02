@@ -1,11 +1,10 @@
-//! The sidebar's session grouping: sessionFolders.ts, sessionReminders.ts and
-//! sessionWorkItem.ts's URL parsing, without their storage.
+//! The sidebar's session grouping: folders, reminders and linked work items,
+//! without their storage.
 use chrono::{Datelike, Duration, NaiveDateTime, NaiveTime};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
 
-/// sessionFolders.ts's `SessionFolder`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Folder {
     pub id: String,
@@ -152,8 +151,8 @@ pub enum Entry {
     Session(i64),
 }
 
-/// buildSessionList: pins lead, followed by reminders, folders and loose
-/// sessions. Reminder membership only changes this view.
+/// Pins lead, followed by reminders, folders and loose sessions. Reminder
+/// membership only changes this view.
 pub fn build_list(
     visible: &[i64],
     pinned: impl Fn(i64) -> bool,
@@ -205,8 +204,7 @@ pub fn build_list(
     entries
 }
 
-/// sessionListNavigationIds: the sessions as shown, folded groups skipped
-/// unless a search has opened them.
+/// The sessions as shown, folded groups skipped unless a search has opened them.
 pub fn navigation_ids(entries: &[Entry], expand_collapsed: bool) -> Vec<i64> {
     let mut ids = Vec::new();
     for entry in entries {
@@ -234,7 +232,7 @@ pub const REMINDER_PRESETS: [&str; 5] = [
     "reminder:next-week",
 ];
 
-/// reminderTime in local wall-clock time; None for a time already past.
+/// A preset's time in local wall-clock time; None for a time already past.
 pub fn reminder_at(preset: &str, now: NaiveDateTime) -> Option<NaiveDateTime> {
     let nine = NaiveTime::from_hms_opt(9, 0, 0)?;
     let at = match preset {
@@ -256,7 +254,7 @@ pub fn reminder_at(preset: &str, now: NaiveDateTime) -> Option<NaiveDateTime> {
     (at > now).then_some(at)
 }
 
-/// sessionReminderPresets: id, label and whether it can still be chosen.
+/// Each preset's id, label and whether it can still be chosen.
 pub fn reminder_presets(now: NaiveDateTime) -> Vec<(&'static str, String, bool)> {
     let clock = |hours| {
         reminder_at(hours, now)
@@ -284,12 +282,11 @@ pub fn reminder_presets(now: NaiveDateTime) -> Vec<(&'static str, String, bool)>
     ]
 }
 
-/// formatReminderTime: "Mon, Oct 19, 15:00".
+/// "Mon, Oct 19, 15:00".
 pub fn format_reminder(at: NaiveDateTime) -> String {
     at.format("%a, %b %-d, %-H:%M").to_string()
 }
 
-/// session.ts's `LinkedWorkItem`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkItem {
     /// "issue" or "pr".
@@ -299,7 +296,7 @@ pub struct WorkItem {
     pub url: String,
 }
 
-/// parseGithubWorkItemUrl: the first github.com issue or pull request URL.
+/// The first github.com issue or pull request URL in `text`.
 pub fn parse_github_work_item(text: &str) -> Option<WorkItem> {
     let lower = text.to_ascii_lowercase();
     lower
@@ -330,7 +327,7 @@ fn valid_repo(repo: &str) -> bool {
     })
 }
 
-/// sessionWorkItem.ts's explicitHint: "PR #12", "pull request 12", "issue 7".
+/// A numbered reference: "PR #12", "pull request 12", "issue 7".
 fn explicit_work_item_hint(message: &str) -> Option<(&'static str, u64)> {
     static PATTERNS: std::sync::LazyLock<[(&str, regex::Regex); 2]> =
         std::sync::LazyLock::new(|| {
@@ -353,7 +350,7 @@ fn references_current_pr(message: &str) -> bool {
     RE.is_match(message)
 }
 
-/// resolveLinkedWorkItem: a first message's explicit GitHub context, as one
+/// A first message's explicit GitHub context, as one
 /// stable identity. A URL wins; then a numbered reference (or the title
 /// model's hint) in the working copy's repository; then "this PR", meaning
 /// the current branch's pull request. Lookups that fail link nothing.

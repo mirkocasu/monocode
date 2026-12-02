@@ -52,7 +52,7 @@ impl Store {
         {
             state.draft = None;
         }
-        // Recovery is always explicit, as in React's deserializeSession.
+        // Recovery is always explicit: restored messages start paused.
         state.paused = !state.messages.is_empty();
         Ok(state)
     }

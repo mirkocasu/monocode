@@ -1,5 +1,5 @@
-//! Some unrelated programs also install `pi`, `omp`, `fx` or `grok`. As in the
-//! legacy binary resolver, verify their CLI contract before marking them installed.
+//! Some unrelated programs also install `pi`, `omp`, `fx` or `grok`: verify
+//! their CLI contract before marking them installed.
 use super::*;
 use std::sync::OnceLock;
 /// What `--help` said about a binary, until the binary changes.
@@ -10,8 +10,8 @@ pub(super) fn matches(kind: Kind, path: &Path) -> bool {
             return false;
         }
         if path.file_stem().is_some_and(|name| name == "agent") {
-            // Inspect only one symlink hop, as in the Tauri resolver. Never
-            // mistake Grok's unrelated `agent` shim for Cursor.
+            // Inspect only one symlink hop. Never mistake Grok's unrelated
+            // `agent` shim for Cursor.
             return std::fs::read_link(path).ok().is_some_and(|target| {
                 target
                     .to_string_lossy()

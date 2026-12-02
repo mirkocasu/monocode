@@ -229,7 +229,7 @@ impl Preferences {
         }
     }
 
-    /// SettingsView's Restore defaults: the Appearance page only.
+    /// Restore defaults: the Appearance page only.
     pub fn restore_appearance(&mut self) {
         let d = Self::default();
         self.theme = d.theme;

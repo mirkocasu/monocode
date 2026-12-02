@@ -1,4 +1,4 @@
-//! Read-only adaptation of original Block.btwThreads. Opening the side surface
+//! Read-only view of a block's side threads. Opening the side surface
 //! never rewrites source blocks, provider bindings, or the desktop schema.
 use super::{shared, Store};
 use crate::{

@@ -201,7 +201,7 @@ pub fn tool_calls(rows: &[Row]) -> impl Iterator<Item = (usize, ToolCall)> + '_ 
     (0..rows.len()).filter_map(|at| Some((at, tool_call(rows, at)?)))
 }
 
-/// checkpointEdits.ts's sessionEditPaths: files named by successful edit tools.
+/// Files named by successful edit tools.
 pub fn edited_paths(rows: &[Row]) -> Vec<String> {
     let mut paths = Vec::new();
     for (_, tool) in tool_calls(rows) {
@@ -340,7 +340,6 @@ impl Transcript {
     }
 }
 
-/// Port of integrations/harness/core/streamText.ts::snapshotRemainder.
 /// Tokens append verbatim. Completed snapshots contribute only missing suffixes.
 pub fn snapshot_remainder<'a>(already: &str, snapshot: &'a str) -> &'a str {
     if let Some(suffix) = snapshot.strip_prefix(already) {

@@ -1,4 +1,4 @@
-//! Native provider transports, ported from Monocode's TS adapters.
+//! Native provider transports.
 //! Blocking work belongs to a worker; never call `run` from a render/input handler.
 use crate::agent::{
     AccessMode, Approval, Control, Decision, Effort, Settings, TurnMetrics, TurnRequest,
@@ -174,8 +174,8 @@ fn codex_error(error: &Value, fallback: &str) -> String {
     }
 }
 
-/// GUI apps may not inherit the login shell PATH. Try the same common user and
-/// system install locations as harness.rs, plus Claude's versioned native install.
+/// GUI apps may not inherit the login shell PATH. Try the common user and
+/// system install locations, plus Claude's versioned native install.
 /// An explicit override wins and errors at launch rather than silently falling back.
 pub fn resolve(kind: Kind) -> Option<PathBuf> {
     if kind == Kind::Unknown {

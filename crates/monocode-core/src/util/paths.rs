@@ -1,4 +1,4 @@
-//! One model for project paths, ported from paths.ts: `/` separators, Windows
+//! One model for project paths: `/` separators, Windows
 //! drive and UNC paths compared without case, and `remote://<machine>/<path>`
 //! for paths on a remote machine.
 use std::path::Path;
@@ -116,7 +116,6 @@ pub fn path_key(path: &str) -> String {
     }
 }
 
-/// Text after the first `chars` characters.
 fn skip_chars(text: &str, chars: usize) -> &str {
     text.char_indices()
         .nth(chars)

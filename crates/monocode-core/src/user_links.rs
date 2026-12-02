@@ -1,4 +1,4 @@
-//! The first web link in a user message, following sessions/model/linkPreview.ts.
+//! The first web link in a user message.
 use std::{ops::Range, sync::LazyLock};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,7 +19,7 @@ pub struct GithubWorkItemLink {
     pub number: u64,
 }
 
-/// parseUserMessageLink: the link, and the bytes of `text` it replaces.
+/// The link, and the bytes of `text` it replaces.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserMessageLink {
     pub link: UserLink,
@@ -134,7 +134,7 @@ pub(crate) fn github_work_item_path(path: &str) -> Option<GithubWorkItemLink> {
     {
         return None;
     }
-    // Number.isSafeInteger.
+    // The largest integer a JavaScript number holds exactly.
     let number = digits.parse::<u64>().ok().filter(|&n| n < 1 << 53)?;
     Some(GithubWorkItemLink {
         kind,
@@ -163,7 +163,7 @@ fn trim_url_punctuation(value: &str) -> &str {
     value
 }
 
-/// UserLinkPreview's plainTextSummary: a GitHub body as one run of prose.
+/// A GitHub body as one run of prose.
 pub fn plain_text_summary(value: &str) -> String {
     static STEPS: LazyLock<[(regex::Regex, &str); 5]> = LazyLock::new(|| {
         [

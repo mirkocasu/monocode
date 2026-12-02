@@ -1,4 +1,4 @@
-//! Lifecycle rules from the desktop adapters. An idle stream is not a failed turn.
+//! Turn lifecycle rules. An idle stream is not a failed turn.
 use super::*;
 static CONTROL_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -120,8 +120,8 @@ impl Protocol {
                 Ok(Stop::Return)
             }
             Wire::Claude => {
-                // Deny outstanding permissions and skip questions before interrupt,
-                // exactly as cancelClaudeTurn does. Stop includes background tasks.
+                // Deny outstanding permissions and skip questions before
+                // interrupt. Stop includes background tasks.
                 for id in self.approvals.keys().cloned().collect::<Vec<_>>() {
                     self.respond(
                         Control {

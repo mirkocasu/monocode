@@ -31,7 +31,7 @@ pub(super) struct Activities {
     pub(super) background_calls: std::collections::HashSet<String>,
     pub(super) claude_background: HashMap<String, String>,
     pub(super) claude_pending: std::collections::HashSet<String>,
-    /// Every running Claude task in start order, as claude.ts's backgroundTasks.
+    /// Every running Claude task in start order.
     pub(super) claude_tasks: Vec<BackgroundTask>,
     /// What the UI was last told the yielded turn is waiting on.
     pub(super) published: Vec<BackgroundTask>,
@@ -500,8 +500,8 @@ impl Protocol {
                     let background = self.activities.claude_background.remove(id).is_some();
                     self.activities.claude_pending.remove(id);
                     if background && self.claude.result_seen {
-                        // Claude may wake itself after a background result. The
-                        // desktop adapter leaves a 15s window for that follow-up.
+                        // Claude may wake itself after a background result; wait
+                        // out the self-wake window for that follow-up.
                         self.claude.resume_at = Some(Instant::now() + deadlines::CLAUDE_SELF_WAKE);
                     }
                 }
@@ -537,7 +537,7 @@ impl Protocol {
                         tool.state = ToolState::Running;
                     }
                     if let Some(run) = tool.agent_mut() {
-                        // Match React: keep the run's name once its trail starts.
+                        // Keep the run's name once its trail starts.
                         if run.steps.is_empty() {
                             if let Some(description) = text(&patch["description"]) {
                                 run.brief = description.into();
@@ -572,9 +572,8 @@ impl Protocol {
         }
         false
     }
-    /// Mirrors claude.ts's backgroundTasks: a task runs from task_started
-    /// until a terminal update, its notification, or a background_tasks_changed
-    /// list that no longer has it.
+    /// A task runs from task_started until a terminal update, its
+    /// notification, or a background_tasks_changed list that no longer has it.
     fn track_claude_task(&mut self, id: &str, subtype: &str, value: &Value, patch: &Value) {
         let tasks = &mut self.activities.claude_tasks;
         match subtype {

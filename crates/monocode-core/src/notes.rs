@@ -229,7 +229,8 @@ fn unwrap_markdown(text: &str) -> String {
         .to_owned()
 }
 
-/// The same prompt boundary as `injectNotePrompt` in the desktop composer.
+/// Prepends the notes to the prompt behind the boundary the desktop composer
+/// uses, so either app recognises the other's.
 pub fn inject_prompt(text: &str, notes: &[Note]) -> String {
     if notes.is_empty() {
         return text.into();

@@ -1,4 +1,4 @@
-//! Native adapter of the original Tauri Inbox provider. Network parsing and secret-file formats remain identical.
+//! Network parsing and secret-file formats are the desktop app's.
 use std::path::Path;
 use std::sync::OnceLock;
 

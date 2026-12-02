@@ -168,7 +168,7 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), Command::ALL.len(), "wire names are unique");
-        // Tauri carried these, but no caller sends them.
+        // The desktop host accepts these, but no caller sends them.
         for name in [
             "read_text_file",
             "git_locate_files",

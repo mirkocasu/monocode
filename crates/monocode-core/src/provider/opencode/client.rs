@@ -1,4 +1,4 @@
-//! OpenCode's versioned HTTP API, matching opencodeClient.ts.
+//! OpenCode's versioned HTTP API.
 use super::*;
 use base64::Engine;
 

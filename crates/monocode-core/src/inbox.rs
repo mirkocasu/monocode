@@ -1,5 +1,5 @@
-//! Native Inbox services. Provider adapters preserve the Tauri API's requests,
-//! validation, response parsers and credential file formats.
+//! Native Inbox services. Provider adapters keep the requests, validation,
+//! response parsers and credential file formats the desktop app uses.
 mod adapter;
 mod avatar;
 mod azure_devops;
@@ -635,9 +635,8 @@ impl Snapshot {
     }
 }
 
-/// The Tauri InboxNotificationTracker: provider baselines and revisions are
-/// separate from the user's read state. Startup and query changes never
-/// trigger automations for an existing backlog.
+/// Provider baselines and revisions are kept apart from the user's read state.
+/// Startup and query changes never trigger automations for an existing backlog.
 #[derive(Default)]
 pub struct NotificationTracker {
     revisions: HashMap<String, i64>,
@@ -799,12 +798,12 @@ impl Service {
         self.adapter(item.provider).action(item, action)
     }
 }
-/// githubWorkItem: one GitHub issue or pull request a message links to,
+/// One GitHub issue or pull request a message links to,
 /// looked up with `gh` from `cwd` (any folder, when the session's is gone).
 pub fn github_work_item(cwd: &Path, repo: &str, kind: &str, number: i64) -> Result<Item, String> {
     github::git_github_work_item_for(&gh_root(cwd), repo, kind, number)
 }
-/// githubWorkItemDetails for [`github_work_item`]'s item.
+/// The details of [`github_work_item`]'s item.
 pub fn github_work_item_details(
     cwd: &Path,
     repo: &str,

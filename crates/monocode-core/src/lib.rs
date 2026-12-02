@@ -1,4 +1,4 @@
-//! UI-independent services shared by the native migration and Tauri.
+//! UI-independent services shared by the native app and the desktop app's host.
 pub mod accounts;
 pub mod agent;
 pub mod app_access;

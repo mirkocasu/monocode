@@ -1,6 +1,5 @@
 //! The working-tree and commit reads behind the unified review, and partial
-//! staging. Ported from fs.rs `git_file_diff_for`, `git_commit_files_for`,
-//! `git_commit_file_diff_for` and `git_stage_contents_for`.
+//! staging.
 use super::*;
 use crate::util::limits::MAX_TEXT_FILE_BYTES;
 use crate::util::run::Keep;

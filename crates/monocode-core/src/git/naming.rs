@@ -38,7 +38,7 @@ fn prompt(message: &str) -> String {
     .join("\n")
 }
 
-/// Tauri's parseBranchName and namedWorktreeBranch, with one `mc/` prefix.
+/// A branch name from a model reply, with exactly one `mc/` prefix.
 pub fn parse(raw: &str) -> Option<String> {
     let record = parse_json_object(raw);
     let raw = record.as_ref().map_or(raw, |r| string_field(r, "branch"));

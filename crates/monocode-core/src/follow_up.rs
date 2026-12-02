@@ -80,9 +80,9 @@ pub struct State {
 }
 
 impl State {
-    /// Snapshot picked files just once, as React persists queued attachment
-    /// bytes. A later rename, edit or deletion of the original must not change
-    /// the message the user already saved.
+    /// Snapshot picked files just once, as the desktop app persists queued
+    /// attachment bytes. A later rename, edit or deletion of the original must
+    /// not change the message the user already saved.
     pub fn retain_attachments(
         &mut self,
         session: i64,

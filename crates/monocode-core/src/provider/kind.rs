@@ -52,9 +52,9 @@ pub struct Facts {
     pub wire: Wire,
     /// Home-relative directories searched before the common install locations.
     pub install_dirs: &'static [&'static str],
-    /// The name shown when the binary is missing, matching the React harness map.
+    /// The name shown when the binary is missing.
     pub install_name: &'static str,
-    /// The install command React shows in its hint, when it has one.
+    /// The install command shown in the hint, when there is one.
     pub install_command: Option<&'static str>,
     /// The control id the common effort switch is sent under, the same key the
     /// headless host adapters and `sessions.start` use.
@@ -410,8 +410,8 @@ impl Kind {
     pub fn is_pi(self) -> bool {
         self.wire() == Wire::Pi
     }
-    /// The same "not found" copy React uses. React only checks that a binary
-    /// exists, so the hint never mentions signing in.
+    /// The "not found" copy. Only the binary's existence is checked, so the
+    /// hint never mentions signing in.
     pub fn unavailable_hint(self) -> String {
         if self == Self::Unknown {
             return "This session uses a provider this version of MonoCode does not know. Update MonoCode to continue it.".into();
