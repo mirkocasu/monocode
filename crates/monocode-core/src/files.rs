@@ -855,9 +855,7 @@ mod tests {
     fn list_dir_marks_ignored_with_git_semantics() {
         let dir = tmp();
         let dir = dir.path();
-        if !crate::util::git::git(dir).args(["init", "-q"]).succeeds() {
-            return;
-        }
+        assert!(crate::util::git::git(dir).args(["init", "-q"]).succeeds());
         std::fs::write(
             dir.join(".gitignore"),
             "*.zzlog\n!keep.zzlog\n/zz-dist\nzz-build/\nnested/*.zztmp\n",

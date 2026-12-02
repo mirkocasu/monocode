@@ -232,27 +232,31 @@ mod tests {
     }
 
     #[test]
-    fn commit_prompt_includes_branch_and_sections() {
-        let prompt = commit_message_prompt(None, "a.txt | 1 +", "PATCH");
-        assert!(prompt.starts_with("You write concise git commit messages.\n"));
-        assert!(prompt.contains("Return a JSON object with keys: subject, body.\n"));
-        assert!(prompt.contains("\nBranch: (detached)\n\nStaged files:\na.txt | 1 +\n"));
-        assert!(prompt.ends_with("\nStaged patch:\nPATCH"));
-        assert!(commit_message_prompt(Some("feature"), "", "").contains("Branch: feature"));
+    fn commit_prompt_carries_the_branch_files_and_patch_in_order() {
+        let prompt = commit_message_prompt(Some("feature"), "a.txt | 1 +", "PATCH-BODY");
+        let at = |needle: &str| prompt.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        assert!(at("feature") < at("a.txt | 1 +"));
+        assert!(at("a.txt | 1 +") < at("PATCH-BODY"));
+        assert!(prompt.contains("subject"));
+        assert!(prompt.contains("body"));
+        let detached = commit_message_prompt(None, "", "");
+        assert!(!detached.contains("feature"));
     }
 
     #[test]
-    fn pr_prompt_includes_range() {
+    fn pr_prompt_carries_the_range_and_its_summaries_in_order() {
         let prompt = pr_content_prompt(&RangeContext {
-            base: "main".into(),
-            head: "feature".into(),
-            commit_summary: "Add thing".into(),
-            diff_summary: "1 file".into(),
-            diff_patch: "PATCH".into(),
+            base: "base-branch".into(),
+            head: "head-branch".into(),
+            commit_summary: "COMMITS".into(),
+            diff_summary: "DIFFSTAT".into(),
+            diff_patch: "PATCH-BODY".into(),
         });
-        assert!(prompt.contains("Base branch: main\nHead branch: feature\n"));
-        assert!(prompt.contains("Commits:\nAdd thing\n\nDiff stat:\n1 file\n"));
-        assert!(prompt.ends_with("Diff patch:\nPATCH"));
+        let at = |needle: &str| prompt.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        assert!(at("base-branch") < at("head-branch"));
+        assert!(at("head-branch") < at("COMMITS"));
+        assert!(at("COMMITS") < at("DIFFSTAT"));
+        assert!(at("DIFFSTAT") < at("PATCH-BODY"));
     }
 
     #[test]

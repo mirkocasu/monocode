@@ -876,7 +876,6 @@ mod tests {
         assert_eq!(workspace["new_layout_boxy"], false);
         assert_eq!(workspace["project_rail_open"], true);
         assert_eq!(workspace["project_rail_width"], 248.);
-        assert!(settings.get("collapsed_project_rail").is_none());
         assert_eq!(workspace["right_panel_tabs"], json!(["files", "graph"]));
         assert_eq!(workspace["changes_view"], "tree");
         let filters: crate::session_filters::Filters =

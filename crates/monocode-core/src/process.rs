@@ -261,20 +261,20 @@ mod tests {
     // `retire_pid` reaps the child with waitpid.
     #[allow(clippy::zombie_processes)]
     fn retire_lets_a_child_finish_on_stdin_eof_before_any_signal() {
-        let dir = std::env::temp_dir().join(format!("monocode-retire-{}", std::process::id()));
-        let _ = std::fs::remove_file(&dir);
-        // Exits 0 on EOF after a short write; a signal would skip the write.
+        let scratch = tempfile::tempdir().unwrap();
+        let saved = scratch.path().join("saved");
+        let signalled = scratch.path().join("signalled");
+        // Exits 0 on EOF after a short write; a signal would be recorded.
         let mut child = spawn(&format!(
-            "trap '' TERM; cat >/dev/null; sleep 0.2; echo saved > '{}'",
-            dir.display()
+            "trap 'echo term > {}' TERM; cat >/dev/null; sleep 0.2; echo saved > '{}'",
+            signalled.display(),
+            saved.display()
         ));
         let pid = child.id();
         drop(child.stdin.take());
-        let started = Instant::now();
         retire_pid(pid, || {});
-        assert!(started.elapsed() < EXIT_GRACE);
-        assert_eq!(std::fs::read_to_string(&dir).unwrap().trim(), "saved");
-        let _ = std::fs::remove_file(&dir);
+        assert_eq!(std::fs::read_to_string(&saved).unwrap().trim(), "saved");
+        assert!(!signalled.exists());
     }
     #[test]
     // `retire_pid` reaps the child with waitpid.

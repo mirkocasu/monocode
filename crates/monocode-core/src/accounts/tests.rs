@@ -113,8 +113,8 @@ fn removing_a_private_codex_profile_preserves_other_accounts() {
 }
 
 #[cfg(unix)]
-#[test]
-fn account_cli_login_models_usage_reset_and_text_jobs_share_the_same_private_home() {
+mod codex_cli {
+    use super::*;
     use crate::{
         catalog,
         provider::{self, Request},
@@ -122,23 +122,10 @@ fn account_cli_login_models_usage_reset_and_text_jobs_share_the_same_private_hom
     };
     use std::{
         os::unix::fs::PermissionsExt,
-        sync::{atomic::AtomicBool, Arc},
+        sync::{atomic::AtomicBool, Arc, Mutex, MutexGuard},
     };
-    struct Binary(std::ffi::OsString, Option<std::ffi::OsString>);
-    impl Drop for Binary {
-        fn drop(&mut self) {
-            unsafe {
-                if let Some(value) = &self.1 {
-                    std::env::set_var(&self.0, value);
-                } else {
-                    std::env::remove_var(&self.0);
-                }
-            }
-        }
-    }
-    let fixture = tempfile::tempdir().unwrap();
-    let binary = fixture.path().join("provider");
-    std::fs::write(&binary, r#"#!/usr/bin/env python3
+
+    const PROVIDER: &str = r#"#!/usr/bin/env python3
 import base64, json, os, pathlib, sys, uuid
 home = pathlib.Path(os.environ['CODEX_HOME'])
 assert 'OPENAI_API_KEY' not in os.environ
@@ -170,89 +157,168 @@ for line in sys.stdin:
     if method == 'turn/start':
         print(json.dumps({'method':'item/agentMessage/delta','params':{'itemId':'answer','delta':label}}), flush=True)
         print(json.dumps({'method':'turn/completed','params':{'turn':{'status':'completed'}}}), flush=True)
-"#).unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let key = std::ffi::OsString::from("MONOCODE_CODEX_BINARY");
-    let _restore = Binary(key.clone(), std::env::var_os(&key));
-    unsafe {
-        std::env::set_var(&key, &binary);
+"#;
+
+    /// `provider::resolve` reads the binary from the process environment, so
+    /// the tests that point it at a fixture take turns.
+    static ENVIRONMENT: Mutex<()> = Mutex::new(());
+    const KEY: &str = "MONOCODE_CODEX_BINARY";
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        binary: PathBuf,
+        previous: Option<std::ffi::OsString>,
+        _turn: MutexGuard<'static, ()>,
     }
-    for (name, used) in [("one", 11.), ("two", 88.)] {
-        let profile = Profile::new(name, fixture.path());
-        authenticate(
-            Kind::Codex,
-            &profile,
-            AuthAction::SignIn,
-            Arc::new(AtomicBool::new(false)),
-        )
-        .unwrap();
-        assert_eq!(
-            profile.identity(Kind::Codex).unwrap().email.unwrap(),
-            format!("{name}@fixture.test")
-        );
-        let model = profile.home(Kind::Codex).unwrap().join("model");
-        std::fs::write(&model, "first").unwrap();
-        assert_eq!(
-            catalog::models_for_blocking(Kind::Codex, &profile).unwrap()[0].id,
-            format!("{name}-first")
-        );
-        assert_eq!(
-            catalog::models_for_blocking(Kind::Codex, &profile)
-                .unwrap()
-                .len(),
-            2
-        );
-        assert!(catalog::models_for_blocking(Kind::Codex, &profile)
+
+    impl Fixture {
+        fn new() -> Self {
+            let turn = ENVIRONMENT.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = tempfile::tempdir().unwrap();
+            let binary = dir.path().join("provider");
+            std::fs::write(&binary, PROVIDER).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let previous = std::env::var_os(KEY);
+            unsafe {
+                std::env::set_var(KEY, &binary);
+            }
+            Self {
+                dir,
+                binary,
+                previous,
+                _turn: turn,
+            }
+        }
+
+        fn profile(&self, name: &str) -> Profile {
+            Profile::new(name, self.dir.path())
+        }
+
+        fn sign_in(&self, name: &str) -> Profile {
+            let profile = self.profile(name);
+            authenticate(
+                Kind::Codex,
+                &profile,
+                AuthAction::SignIn,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+            profile
+        }
+
+        fn set_model(&self, profile: &Profile, model: &str) {
+            std::fs::write(profile.home(Kind::Codex).unwrap().join("model"), model).unwrap();
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var(KEY, value),
+                    None => std::env::remove_var(KEY),
+                }
+            }
+        }
+    }
+
+    fn model_ids(profile: &Profile) -> Vec<String> {
+        catalog::models_for_blocking(Kind::Codex, profile)
             .unwrap()
-            .iter()
-            .any(|m| m.id == format!("{name}-page2")));
-        std::fs::write(&model, "second").unwrap();
+            .into_iter()
+            .map(|model| model.id)
+            .collect()
+    }
+
+    #[test]
+    fn signing_in_and_out_touches_only_that_profile() {
+        let f = Fixture::new();
+        let one = f.sign_in("one");
+        let two = f.sign_in("two");
         assert_eq!(
-            catalog::models_for_blocking(Kind::Codex, &profile).unwrap()[0].id,
-            format!("{name}-first")
-        );
-        catalog::invalidate(Kind::Codex, &profile);
-        assert_eq!(
-            catalog::models_for_blocking(Kind::Codex, &profile).unwrap()[0].id,
-            format!("{name}-second")
-        );
-        assert_eq!(
-            usage::fetch_for(Kind::Codex, &profile, None)
-                .unwrap()
-                .windows[0]
-                .used_percent,
-            used
+            one.identity(Kind::Codex).unwrap().email.unwrap(),
+            "one@fixture.test"
         );
         assert_eq!(
-            usage::consume_reset(&profile, Some("fixture-credit")).unwrap(),
-            usage::ResetOutcome::Reset
-        );
-        let request = Request {
-            owner: None,
-            kind: Kind::Codex,
-            binary: binary.clone(),
-            cwd: fixture.path().into(),
-            prompt: "Title".into(),
-            provider_id: None,
-            model: None,
-            settings: Settings {
-                account: profile.clone(),
-                ..Default::default()
-            },
-            turn: Default::default(),
-        };
-        assert_eq!(
-            provider::run_text(request, Arc::new(AtomicBool::new(false))).unwrap(),
-            name
+            two.identity(Kind::Codex).unwrap().email.unwrap(),
+            "two@fixture.test"
         );
         authenticate(
             Kind::Codex,
-            &profile,
+            &one,
             AuthAction::SignOut,
             Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
-        assert!(profile.identity(Kind::Codex).is_none());
+        assert!(one.identity(Kind::Codex).is_none());
+        assert!(two.identity(Kind::Codex).is_some());
+    }
+
+    #[test]
+    fn model_lists_follow_every_page_and_are_cached_until_invalidated() {
+        let f = Fixture::new();
+        let one = f.sign_in("one");
+        let two = f.sign_in("two");
+        f.set_model(&one, "first");
+        f.set_model(&two, "first");
+        let ids = model_ids(&one);
+        assert_eq!(ids, ["one-first", "one-page2"]);
+        assert_eq!(model_ids(&two), ["two-first", "two-page2"]);
+
+        f.set_model(&one, "second");
+        assert_eq!(model_ids(&one), ids, "the cached list is served");
+        catalog::invalidate(Kind::Codex, &one);
+        assert_eq!(model_ids(&one)[0], "one-second");
+        assert_eq!(
+            model_ids(&two)[0],
+            "two-first",
+            "other profiles keep theirs"
+        );
+    }
+
+    #[test]
+    fn usage_and_rate_limit_resets_use_the_profile_they_were_asked_for() {
+        let f = Fixture::new();
+        for (name, used) in [("one", 11.), ("two", 88.)] {
+            let profile = f.sign_in(name);
+            assert_eq!(
+                usage::fetch_for(Kind::Codex, &profile, None)
+                    .unwrap()
+                    .windows[0]
+                    .used_percent,
+                used
+            );
+            assert_eq!(
+                usage::consume_reset(&profile, Some("fixture-credit")).unwrap(),
+                usage::ResetOutcome::Reset
+            );
+        }
+    }
+
+    #[test]
+    fn text_jobs_run_in_the_private_home_of_their_profile() {
+        let f = Fixture::new();
+        for name in ["one", "two"] {
+            let profile = f.sign_in(name);
+            let request = Request {
+                owner: None,
+                kind: Kind::Codex,
+                binary: f.binary.clone(),
+                cwd: f.dir.path().into(),
+                prompt: "Title".into(),
+                provider_id: None,
+                model: None,
+                settings: Settings {
+                    account: profile,
+                    ..Default::default()
+                },
+                turn: Default::default(),
+            };
+            assert_eq!(
+                provider::run_text(request, Arc::new(AtomicBool::new(false))).unwrap(),
+                name
+            );
+        }
     }
 }
 
@@ -260,10 +326,11 @@ for line in sys.stdin:
 fn claude_entrypoint_label_is_opt_in_for_every_profile() {
     let root = tempfile::tempdir().unwrap();
     let label = |on: bool, profile: &Profile| {
-        set_claude_entrypoint(on);
         let mut command = Command::new("provider");
         command.env("CLAUDE_CODE_ENTRYPOINT", "sdk-cli");
-        profile.apply(Kind::Claude, &mut command).unwrap();
+        profile
+            .apply_labelled(Kind::Claude, &mut command, on)
+            .unwrap();
         let env: HashMap<_, _> = command.get_envs().collect();
         env[std::ffi::OsStr::new("CLAUDE_CODE_ENTRYPOINT")].map(|v| v.to_owned())
     };

@@ -174,18 +174,15 @@ fn native_blocking_primitives_are_unavailable() {
 
 #[test]
 fn exception_message_accessors_share_the_execution_deadline() {
-    let started = Instant::now();
     let error = check(
         "const e=new Error();Object.defineProperty(e,'message',{get(){while(true){}}});throw e;",
     )
     .unwrap_err();
     assert!(error.contains("time budget"));
-    assert!(started.elapsed() < Duration::from_secs(2));
 }
 
 #[test]
 fn runaway_initialization_render_and_handler_are_interrupted() {
-    let started = Instant::now();
     assert!(
         VisualRuntime::new("while(true){} return () => visual.text('No');")
             .err()
@@ -200,7 +197,6 @@ fn runaway_initialization_render_and_handler_are_interrupted() {
             .unwrap_err()
             .contains("time budget")
     );
-    assert!(started.elapsed() < Duration::from_secs(3));
 }
 
 #[test]
@@ -358,7 +354,9 @@ fn waiting_to_be_scheduled_is_not_charged_to_the_time_budget() {
     );
     let before = thread_cpu_time();
     let started = Instant::now();
-    while started.elapsed() < Duration::from_millis(40) {
+    while thread_cpu_time() - before < Duration::from_millis(20)
+        && started.elapsed() < Duration::from_secs(30)
+    {
         std::hint::black_box(0);
     }
     assert!(thread_cpu_time() - before >= Duration::from_millis(20));

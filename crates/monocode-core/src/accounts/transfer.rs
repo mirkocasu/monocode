@@ -183,26 +183,16 @@ fn list_files(dir: &Path, files: &mut Vec<(String, PathBuf)>) -> Result<(), Stri
 mod tests {
     use super::*;
 
-    struct Fixture(PathBuf);
+    struct Fixture(tempfile::TempDir);
     impl Fixture {
         fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "monocode-session-transfer-{}",
-                rand::random::<u128>()
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
+            Self(tempfile::tempdir().unwrap())
         }
         fn from(&self) -> PathBuf {
-            self.0.join("from")
+            self.0.path().join("from")
         }
         fn to(&self) -> PathBuf {
-            self.0.join("to")
-        }
-    }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            self.0.path().join("to")
         }
     }
 

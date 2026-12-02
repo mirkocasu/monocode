@@ -169,7 +169,8 @@ mod tests {
         .unwrap();
         assert_eq!(request.kind, Kind::Codex);
         assert_eq!(request.settings.account, account);
-        assert_eq!(request.model.as_deref(), Some("gpt-5.6-luna"));
+        assert_eq!(request.model.as_deref(), Kind::Codex.facts().quick_model);
+        assert!(request.model.is_some());
         assert_eq!(request.binary, Path::new("selected-provider"));
         assert!(request.prompt.contains("private message"));
     }
