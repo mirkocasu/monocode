@@ -64,19 +64,28 @@ impl Shell {
     }
 
     pub(super) fn change_session_filter(&mut self, action: &str, cx: &mut Context<Self>) {
-        let filters = &mut self.workspace.session_filters;
         match action {
             "archived" => {
-                self.workspace.preferences.show_archived = !self.workspace.preferences.show_archived
+                self.update_preferences(cx, |p| p.show_archived = !p.show_archived);
             }
-            "working" => filters.status.working = !filters.status.working,
-            "approval" => filters.status.needs_approval = !filters.status.needs_approval,
-            "done" => filters.status.done = !filters.status.done,
+            "working" => {
+                self.workspace.session_filters.status.working =
+                    !self.workspace.session_filters.status.working
+            }
+            "approval" => {
+                self.workspace.session_filters.status.needs_approval =
+                    !self.workspace.session_filters.status.needs_approval
+            }
+            "done" => {
+                self.workspace.session_filters.status.done =
+                    !self.workspace.session_filters.status.done
+            }
             "clear" => {
-                *filters = Default::default();
-                self.workspace.preferences.show_archived = false;
+                self.workspace.session_filters = Default::default();
+                self.update_preferences(cx, |p| p.show_archived = false);
             }
             _ => {
+                let filters = &mut self.workspace.session_filters;
                 if let Some(provider) = action.strip_prefix("provider:") {
                     filters.toggle_provider(provider);
                 } else if let Some(time) = action.strip_prefix("time:").and_then(|id| {

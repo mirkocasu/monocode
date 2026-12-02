@@ -723,10 +723,7 @@ impl Conversation {
         self.git_events = None;
         let provider = Kind::from_id(&self.summary.provider);
         let list = cx.new(|cx| {
-            let hidden = cx
-                .try_global::<crate::settings::Preferences>()
-                .map(|p| p.hidden_for(&self.summary.cwd))
-                .unwrap_or_default();
+            let hidden = crate::settings::Preferences::hidden_for_cwd_in(&self.summary.cwd, cx);
             ModelList::new_for(
                 provider,
                 self.model.clone(),

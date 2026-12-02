@@ -2641,7 +2641,8 @@ impl TranscriptView {
         p: &crate::settings::Preferences,
         cx: &mut Context<Self>,
     ) {
-        let chat = p.transcript_layout == "chat" || self.mono;
+        let chat =
+            p.transcript_layout_mode() == crate::settings::TranscriptLayout::Chat || self.mono;
         let anchor_prompts = p.anchor_prompts && !self.mono;
         if self.chat_layout == chat
             && self.anchor_prompts == anchor_prompts

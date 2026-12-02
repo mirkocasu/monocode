@@ -165,7 +165,6 @@ pub(crate) enum ReviewEvent {
     DragPane(Point<Pixels>),
     /// The last tab closed.
     Empty,
-    WordWrap(bool),
 }
 
 #[derive(Clone)]
@@ -378,7 +377,8 @@ impl ReviewPane {
                 }
             }),
             cx.observe_global::<crate::settings::Preferences>(|this, cx| {
-                let editor_mode = cx.global::<crate::settings::Preferences>().diff_view == "editor";
+                let editor_mode = crate::settings::Preferences::diff_view_in(cx)
+                    == crate::settings::DiffViewMode::Editor;
                 if this.sources.get(this.state.active).is_some_and(|source| {
                     matches!(source.tab, ReviewTab::Changes { path: Some(_), .. })
                         && source.editor_mode != editor_mode
@@ -447,9 +447,8 @@ impl ReviewPane {
             this.diff_event(ix, event, cx);
         });
         let editor_mode = matches!(tab, ReviewTab::File { .. })
-            || cx
-                .try_global::<crate::settings::Preferences>()
-                .is_none_or(|p| p.diff_view == "editor");
+            || crate::settings::Preferences::diff_view_in(cx)
+                == crate::settings::DiffViewMode::Editor;
         let editor_path = match &tab {
             ReviewTab::File { path, .. } => Some((path, false)),
             ReviewTab::Changes {
@@ -480,9 +479,6 @@ impl ReviewPane {
                 }
                 if let FileEvent::AddToChat(text) = event {
                     cx.emit(ReviewEvent::Comment(text.clone()));
-                }
-                if let FileEvent::WordWrap(wrap) = event {
-                    cx.emit(ReviewEvent::WordWrap(*wrap));
                 }
                 if matches!(event, FileEvent::SaveFailed) {
                     this.pending_close = None;

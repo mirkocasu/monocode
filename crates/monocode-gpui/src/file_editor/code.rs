@@ -303,9 +303,7 @@ impl Code {
 impl Input {
     pub(crate) fn editor(cx: &mut Context<Self>) -> Self {
         let mut code = Code::new();
-        code.wrap = cx
-            .try_global::<crate::settings::Preferences>()
-            .is_none_or(|p| p.file_word_wrap);
+        code.wrap = crate::settings::Preferences::word_wrap_in(cx);
         let mut input = Self::new(cx)
             .label("File editor")
             .placeholder("")

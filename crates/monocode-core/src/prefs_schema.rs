@@ -74,7 +74,6 @@ pub struct Preferences {
     pub claude_entrypoint: bool,
     pub binary_paths: HashMap<String, String>,
     pub disabled_skill_paths: Vec<String>,
-    pub skill_source_paths: Vec<String>,
     pub default_provider: Option<String>,
     pub default_models: HashMap<String, String>,
     pub hidden_providers: Vec<String>,
@@ -174,7 +173,6 @@ impl Default for Preferences {
             claude_entrypoint: false,
             binary_paths: HashMap::new(),
             disabled_skill_paths: Vec::new(),
-            skill_source_paths: Vec::new(),
             default_provider: None,
             default_models: HashMap::new(),
             hidden_providers: Vec::new(),
@@ -195,6 +193,19 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    /// Minimum and maximum UI scale percentage from `UI_SCALE_PERCENTS`.
+    pub const fn ui_scale_bounds() -> (u32, u32) {
+        (
+            UI_SCALE_PERCENTS[0],
+            UI_SCALE_PERCENTS[UI_SCALE_PERCENTS.len() - 1],
+        )
+    }
+
+    pub fn zoom_scale(&self) -> f32 {
+        let (min, max) = Self::ui_scale_bounds();
+        self.ui_scale.clamp(min, max) as f32 / 100.
+    }
+
     /// "bottom", "panel" or "title".
     pub fn terminal_placement(&self) -> &str {
         TERMINAL_PLACEMENTS

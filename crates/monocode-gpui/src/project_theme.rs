@@ -456,7 +456,7 @@ mod tests {
             theme: "light".into(),
             ..Default::default()
         });
-        crate::theme::configure(&light, false);
+        crate::theme::configure(&light.theme_input(), false);
         let (view, cx) = open(cx);
         let lightness =
             |cx: &mut VisualTestContext| view.read_with(cx, |d, _| d.shown().dark_lightness);
@@ -468,7 +468,10 @@ mod tests {
             9,
             "light mode leaves dark-mode lightness alone"
         );
-        crate::theme::configure(&crate::settings::Preferences::default(), false);
+        crate::theme::configure(
+            &crate::settings::Preferences::default().theme_input(),
+            false,
+        );
         view.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
         cx.simulate_click(end, Modifiers::none());

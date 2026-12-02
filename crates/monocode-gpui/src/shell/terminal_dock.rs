@@ -196,7 +196,8 @@ impl Shell {
     /// The new layout can host the terminal as the right panel's last tab
     /// instead of the dock, wherever that panel can open.
     pub(super) fn terminal_in_panel(&self, cx: &App) -> bool {
-        self.workspace.preferences.terminal_placement() == "panel"
+        self.workspace.preferences.terminal_placement_kind()
+            == crate::settings::TerminalPlacement::Panel
             && !self.workspace.classic_layout
             && !is_remote_path(&self.workspace.project)
             && !self.mono_active(cx)
@@ -205,7 +206,8 @@ impl Shell {
     /// Terminals open as their own title bar tabs; the dock stays for
     /// actions and the footer button.
     pub(super) fn terminal_in_title(&self) -> bool {
-        self.workspace.preferences.terminal_placement() == "title"
+        self.workspace.preferences.terminal_placement_kind()
+            == crate::settings::TerminalPlacement::Title
             && !is_remote_path(&self.workspace.project)
     }
     pub(super) fn panel_terminal_shown(&self, cx: &App) -> bool {
@@ -1170,8 +1172,7 @@ mod tests {
                 shell.toggle_terminal(window, cx);
                 assert!(!shell.workspace.right_panel_open);
                 // Turned off, the tab goes and the dock is back.
-                shell.workspace.preferences.set_terminal_placement("bottom");
-                shell.apply_preferences(cx);
+                shell.update_preferences(cx, |p| p.set_terminal_placement("bottom"));
                 let panel = shell.right_panel.clone().unwrap();
                 assert_eq!(panel.read(cx).tab(cx), RightTab::Files);
                 assert!(

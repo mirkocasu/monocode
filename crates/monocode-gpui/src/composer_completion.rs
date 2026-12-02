@@ -415,10 +415,7 @@ impl Completion {
             });
             return;
         }
-        let disabled = cx
-            .try_global::<crate::settings::Preferences>()
-            .map(|p| p.disabled_skill_paths.clone())
-            .unwrap_or_default();
+        let disabled = crate::settings::Preferences::disabled_skills_in(cx);
         if self.disabled_paths != disabled {
             self.disabled_paths = disabled;
             self.loaded = None;

@@ -602,10 +602,7 @@ impl SettingsView {
             .and_then(|p| self.discovery.skills.iter().find(|s| &s.path == p))
             .cloned()
         {
-            let source = self
-                .prefs
-                .skill_source_paths
-                .contains(&skill.path.display().to_string());
+            let source = self.skill_source_paths.contains(&skill.path);
             let document = self
                 .skill_preview_text
                 .as_ref()
@@ -753,14 +750,13 @@ impl SettingsView {
                             .hover(|s| s.text_color(content(0.8)))
                             .child(label)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(path) = &this.skill_preview {
-                                    let path = path.display().to_string();
-                                    this.update(cx, |p| {
-                                        p.skill_source_paths.retain(|s| s != &path);
-                                        if value {
-                                            p.skill_source_paths.push(path);
-                                        }
-                                    });
+                                if let Some(path) = this.skill_preview.clone() {
+                                    if value {
+                                        this.skill_source_paths.insert(path);
+                                    } else {
+                                        this.skill_source_paths.remove(&path);
+                                    }
+                                    cx.notify();
                                 }
                             }))
                     }),

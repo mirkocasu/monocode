@@ -137,7 +137,6 @@ pub(crate) enum FileEvent {
     DirtyChanged,
     Saved,
     SaveFailed,
-    WordWrap(bool),
     AddToChat(String),
 }
 
@@ -193,6 +192,7 @@ pub(crate) struct FileEditor {
     autosave: Option<Task<()>>,
     /// An autosave came due during IME composition or a save.
     autosave_waiting: bool,
+    observed_autosave: bool,
     formatting: Option<Task<()>>,
     show_diff: bool,
     change_index: usize,
@@ -295,11 +295,22 @@ impl FileEditor {
                 }
             }),
             cx.observe_global::<crate::settings::Preferences>(|this, cx| {
-                let wrap = cx.global::<crate::settings::Preferences>().file_word_wrap;
-                this.input
-                    .update(cx, |input, cx| input.set_word_wrap(wrap, cx));
-                this.schedule_autosave(cx);
-                cx.notify();
+                let wrap = crate::settings::Preferences::word_wrap_in(cx);
+                let autosave = crate::settings::Preferences::autosave_in(cx);
+                let mut changed = false;
+                if this.input.read(cx).word_wrap() != wrap {
+                    this.input
+                        .update(cx, |input, cx| input.set_word_wrap(wrap, cx));
+                    changed = true;
+                }
+                if this.observed_autosave != autosave {
+                    this.observed_autosave = autosave;
+                    this.schedule_autosave(cx);
+                    changed = true;
+                }
+                if changed {
+                    cx.notify();
+                }
             }),
         ];
         let poll = schedule::every(
@@ -355,6 +366,7 @@ impl FileEditor {
             searches: 0,
             autosave: None,
             autosave_waiting: false,
+            observed_autosave: crate::settings::Preferences::autosave_in(cx),
             formatting: None,
             show_diff: false,
             change_index: 0,
@@ -544,9 +556,8 @@ impl FileEditor {
                     input.reload_file(text, !first && !force, cx);
                 });
                 if first && !self.show_diff && (self.is_markdown() || self.is_svg()) {
-                    self.preview = cx
-                        .try_global::<crate::settings::Preferences>()
-                        .is_none_or(|prefs| prefs.file_view_mode != "source");
+                    self.preview = crate::settings::Preferences::view_mode_in(cx)
+                        == crate::settings::FileViewMode::Preview;
                 }
                 self.apply_navigation(cx);
                 self.update_preview(cx);
@@ -800,28 +811,19 @@ impl FileEditor {
         let wrap = !self.input.read(cx).word_wrap();
         self.input
             .update(cx, |input, cx| input.set_word_wrap(wrap, cx));
-        cx.emit(FileEvent::WordWrap(wrap));
+        crate::settings::Preferences::set_word_wrap(wrap, cx);
         cx.notify();
     }
     fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
         self.autosave = None;
-        if !self.dirty
-            || self.disk_changed
-            || !cx
-                .try_global::<crate::settings::Preferences>()
-                .is_some_and(|p| p.autosave)
-        {
+        if !self.dirty || self.disk_changed || !crate::settings::Preferences::autosave_in(cx) {
             return;
         }
         self.autosave = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let _ = this.update(cx, |this, cx| {
                 this.autosave = None;
-                if this.dirty
-                    && !this.disk_changed
-                    && cx
-                        .try_global::<crate::settings::Preferences>()
-                        .is_some_and(|p| p.autosave)
+                if this.dirty && !this.disk_changed && crate::settings::Preferences::autosave_in(cx)
                 {
                     if this.input.read(cx).is_composing() || this.saving {
                         this.autosave_waiting = true;
@@ -865,9 +867,7 @@ impl FileEditor {
         let source = self.input.read(cx).text().clone();
         let at = self.input.read(cx).selection_range().end;
         let path = self.path.clone();
-        let format = cx
-            .try_global::<crate::settings::Preferences>()
-            .is_none_or(|p| p.format_on_save);
+        let format = crate::settings::Preferences::format_on_save_in(cx);
         self.saving = true;
         self.notice = None;
         cx.spawn(async move |this, cx| {
@@ -1030,11 +1030,12 @@ impl FileEditor {
     fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.selection.dismiss();
         self.preview = !self.preview;
-        if cx.has_global::<crate::settings::Preferences>() {
-            cx.update_global::<crate::settings::Preferences, _>(|prefs, _| {
-                prefs.file_view_mode = if self.preview { "preview" } else { "source" }.into();
-            });
-        }
+        let mode = if self.preview {
+            crate::settings::FileViewMode::Preview
+        } else {
+            crate::settings::FileViewMode::Source
+        };
+        crate::settings::Preferences::set_view_mode(mode, cx);
         self.update_preview(cx);
         window.focus(&self.focus_handle(cx), cx);
         cx.notify();

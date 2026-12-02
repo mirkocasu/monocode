@@ -203,9 +203,8 @@ impl Automations {
         let Some(editor) = &self.editor else {
             return div().into_any_element();
         };
-        if cx
-            .try_global::<crate::settings::Preferences>()
-            .is_some_and(|p| p.model_controls == "beside")
+        if crate::settings::Preferences::model_controls_in(cx)
+            == crate::settings::ModelControls::Beside
             || self.model_controls.is_empty()
         {
             return div().into_any_element();
@@ -682,9 +681,8 @@ impl Automations {
         let kind = Kind::from_id(&draft.harness);
         let model = monocode_core::store::native_model(&draft.model, &draft.harness);
         let access = access_mode(&draft.runtime_mode).label();
-        let beside = cx
-            .try_global::<crate::settings::Preferences>()
-            .is_some_and(|p| p.model_controls == "beside");
+        let beside = crate::settings::Preferences::model_controls_in(cx)
+            == crate::settings::ModelControls::Beside;
         let effort_label = (!beside)
             .then(|| {
                 self.model_controls

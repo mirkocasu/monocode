@@ -12,6 +12,11 @@ pub(super) struct Probe {
     pub(super) settings: usize,
     pub(super) theme: usize,
     pub(super) agents: usize,
+    pub(super) keymap_reinstalls: usize,
+    pub(super) menu_installs: usize,
+    pub(super) transcript_applies: usize,
+    pub(super) monos_applies: usize,
+    pub(super) notification_syncs: usize,
 }
 
 impl Shell {
@@ -185,13 +190,13 @@ impl Shell {
             .get(project)
             .and_then(|a| a.theme.as_ref());
         // Repainting bypasses cached views, so every surface follows the blend.
-        if configure_project(p, project_theme, system_light, animate) {
+        if configure_project(&p.theme_input(), project_theme, system_light, animate) {
             cx.refresh_windows();
         }
         if self.theme_project.as_ref() != Some(project) {
             self.theme_project = Some(project.clone());
         }
-        let glass = window_glass(p, system_light);
+        let glass = window_glass(p.theme_mode(), system_light);
         if self.window_glass != Some(glass) {
             self.window_glass = Some(glass);
             window.set_background_appearance(crate::theme::window_backdrop(glass));
@@ -405,7 +410,7 @@ mod tests {
         let light = |cx: &mut TestAppContext, theme: &str| {
             window
                 .update(cx, |shell, _, cx| {
-                    shell.workspace.preferences.theme = theme.into();
+                    shell.update_preferences(cx, |p| p.theme = theme.into());
                     cx.notify();
                 })
                 .unwrap();

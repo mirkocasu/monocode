@@ -1,6 +1,94 @@
-use crate::settings::SliderKind;
 use crate::syntax::SyntaxKind;
 use gpui::{Hsla, px, rgb, rgba};
+
+#[path = "theme_palettes.rs"]
+mod palettes;
+pub(crate) use palettes::{PALETTES, palette, preset_tint};
+
+pub(crate) const HUE_RANGE: (u32, u32) = (0, 360);
+pub(crate) const SATURATION_RANGE: (u32, u32) = (0, 100);
+pub(crate) const DARK_LIGHTNESS_RANGE: (u32, u32) = (0, 30);
+pub(crate) const SIDEBAR_OPACITY_RANGE: (u32, u32) = (15, 100);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+impl ThemeMode {
+    pub(crate) fn parse(id: &str) -> Self {
+        match id {
+            "light" => Self::Light,
+            "system" => Self::System,
+            _ => Self::Dark,
+        }
+    }
+    pub(crate) const fn id(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+            Self::System => "system",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DiffPalette {
+    #[default]
+    Default,
+    Colorblind,
+    HighContrast,
+}
+impl DiffPalette {
+    pub(crate) fn parse(id: &str) -> Self {
+        match id {
+            "colorblind" => Self::Colorblind,
+            "high-contrast" => Self::HighContrast,
+            _ => Self::Default,
+        }
+    }
+    pub(crate) const fn id(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Colorblind => "colorblind",
+            Self::HighContrast => "high-contrast",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ThemeInput<'a> {
+    pub theme: ThemeMode,
+    pub workspace_theme: &'a str,
+    pub accent_color: Option<&'a str>,
+    pub hue: u32,
+    pub saturation: u32,
+    pub dark_lightness: u32,
+    pub sidebar_opacity: u32,
+    pub body_glass: bool,
+    pub diff_palette: DiffPalette,
+}
+impl Default for ThemeInput<'_> {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::Dark,
+            workspace_theme: "default",
+            accent_color: None,
+            hue: 240,
+            saturation: 0,
+            dark_lightness: 9,
+            sidebar_opacity: 85,
+            body_glass: true,
+            diff_palette: DiffPalette::Default,
+        }
+    }
+}
+
+fn clamp(value: u32, (min, max): (u32, u32)) -> u32 {
+    value.clamp(min, max)
+}
 // Shared appearance tokens. Interaction fills use translucent content ink
 // rather than opaque replacement greys.
 pub(crate) const CHAT: u32 = 0x141414;
@@ -53,7 +141,7 @@ thread_local! {
 const TWEEN_LENGTH: std::time::Duration = std::time::Duration::from_millis(360);
 
 #[cfg(test)]
-pub(crate) fn configure(p: &crate::settings::Preferences, system_light: bool) -> bool {
+pub(crate) fn configure(p: &ThemeInput<'_>, system_light: bool) -> bool {
     configure_project(p, None, system_light, false)
 }
 /// Paint with `project`'s colors in place of the app-wide ones. With
@@ -61,12 +149,12 @@ pub(crate) fn configure(p: &crate::settings::Preferences, system_light: bool) ->
 /// each frame while [`tweening`] so the blend advances. Returns whether the
 /// painted colors changed.
 pub(crate) fn configure_project(
-    p: &crate::settings::Preferences,
+    p: &ThemeInput<'_>,
     project: Option<&monocode_core::project_appearance::ProjectTheme>,
     system_light: bool,
     animate: bool,
 ) -> bool {
-    let light = light_theme(p, system_light);
+    let light = light_theme(p.theme, system_light);
     let (workspace_theme, accent_color, hue, saturation, dark_lightness) = match project {
         Some(t) => (
             t.workspace_theme.as_str(),
@@ -76,26 +164,26 @@ pub(crate) fn configure_project(
             t.dark_lightness,
         ),
         None => (
-            p.workspace_theme.as_str(),
-            p.accent_color.as_deref(),
-            p.theme_hue,
-            p.theme_saturation,
-            p.theme_dark_lightness,
+            p.workspace_theme,
+            p.accent_color,
+            p.hue,
+            p.saturation,
+            p.dark_lightness,
         ),
     };
-    let palette = crate::settings::palette(workspace_theme, light);
-    let glass = window_glass(p, system_light);
+    let palette = palette(workspace_theme, light);
+    let glass = window_glass(p.theme, system_light);
     // Both layouts derive their surface roles from the same saved settings.
     let shell = gpui::hsla(
-        SliderKind::Hue.clamp(hue) as f32 / 360.,
-        SliderKind::Saturation.clamp(saturation) as f32 / 100.,
+        clamp(hue, HUE_RANGE) as f32 / 360.,
+        clamp(saturation, SATURATION_RANGE) as f32 / 100.,
         if light {
             0.97
         } else {
-            SliderKind::DarkLightness.clamp(dark_lightness) as f32 / 100.
+            clamp(dark_lightness, DARK_LIGHTNESS_RANGE) as f32 / 100.
         },
         if glass {
-            SliderKind::SidebarOpacity.clamp(p.sidebar_opacity) as f32 / 100.
+            clamp(p.sidebar_opacity, SIDEBAR_OPACITY_RANGE) as f32 / 100.
         } else {
             1.
         },
@@ -117,8 +205,8 @@ pub(crate) fn configure_project(
         shell,
         pane,
         inset_pane,
-        diff: diff_palette(&p.diff_palette, light),
-        diff_strong: p.diff_palette == "high-contrast",
+        diff: diff_palette(p.diff_palette, light),
+        diff_strong: p.diff_palette == DiffPalette::HighContrast,
         syntax: syntax_palette(workspace_theme, light),
     };
     let now = std::time::Instant::now();
@@ -193,13 +281,13 @@ impl Tokens {
 /// vibrancy and Windows Acrylic. Linux blur is compositor-dependent, so it
 /// stays opaque rather than exposing the raw desktop.
 pub(crate) const GLASS_PLATFORM: bool = cfg!(any(target_os = "macos", target_os = "windows"));
-pub(crate) fn window_glass(p: &crate::settings::Preferences, system_light: bool) -> bool {
-    GLASS_PLATFORM && !light_theme(p, system_light)
+pub(crate) fn window_glass(theme: ThemeMode, system_light: bool) -> bool {
+    GLASS_PLATFORM && !light_theme(theme, system_light)
 }
-/// Whether `p` asks for the light theme while the OS shows `system_light`.
+/// Whether `theme` asks for the light theme while the OS shows `system_light`.
 /// Views drawn after the shell's render read [`is_light`] instead.
-pub(crate) fn light_theme(p: &crate::settings::Preferences, system_light: bool) -> bool {
-    p.theme == "light" || (p.theme == "system" && system_light)
+pub(crate) fn light_theme(theme: ThemeMode, system_light: bool) -> bool {
+    matches!(theme, ThemeMode::Light) || (matches!(theme, ThemeMode::System) && system_light)
 }
 /// What the compositor puts behind a window that does or doesn't paint glass.
 pub(crate) fn window_backdrop(glass: bool) -> gpui::WindowBackgroundAppearance {
@@ -449,21 +537,21 @@ pub(crate) fn syntax_colors() -> [Hsla; 11] {
     SyntaxKind::PAINTED.map(syntax_color)
 }
 
-fn diff_palette(name: &str, light: bool) -> [u32; 4] {
-    match (name, light) {
-        ("colorblind", false) => [0x388bfd, 0xdb6d28, 0x79c0ff, 0xffa657],
-        ("colorblind", true) => [0x0969da, 0xbc4c00, 0x0550ae, 0x953800],
-        ("high-contrast", false) => [0x58a6ff, 0xf0883e, 0xcae8ff, 0xffdfb6],
-        ("high-contrast", true) => [0x0550ae, 0x953800, 0x032563, 0x471700],
-        (_, true) => [0x10b981, 0xf43f5e, 0x047857, 0xbe123c],
-        _ => [0x10b981, 0xf43f5e, 0x6ee7b7, 0xfda4af],
+fn diff_palette(palette: DiffPalette, light: bool) -> [u32; 4] {
+    match (palette, light) {
+        (DiffPalette::Colorblind, false) => [0x388bfd, 0xdb6d28, 0x79c0ff, 0xffa657],
+        (DiffPalette::Colorblind, true) => [0x0969da, 0xbc4c00, 0x0550ae, 0x953800],
+        (DiffPalette::HighContrast, false) => [0x58a6ff, 0xf0883e, 0xcae8ff, 0xffdfb6],
+        (DiffPalette::HighContrast, true) => [0x0550ae, 0x953800, 0x032563, 0x471700],
+        (DiffPalette::Default, true) => [0x10b981, 0xf43f5e, 0x047857, 0xbe123c],
+        (DiffPalette::Default, false) => [0x10b981, 0xf43f5e, 0x6ee7b7, 0xfda4af],
     }
 }
 pub(crate) fn diff_foreground(add: bool) -> Hsla {
     let index = if add { 2 } else { 3 };
     let color = TOKENS
         .with(|t| t.borrow().as_ref().map(|t| t.diff[index]))
-        .unwrap_or_else(|| diff_palette("default", false)[index]);
+        .unwrap_or_else(|| diff_palette(DiffPalette::Default, false)[index]);
     rgb(color).into()
 }
 /// The solid added and deleted colours: gutter marks and the scrollbar's
@@ -472,7 +560,7 @@ pub(crate) fn diff_markers() -> (u32, u32) {
     TOKENS
         .with(|t| t.borrow().as_ref().map(|t| (t.diff[0], t.diff[1])))
         .unwrap_or_else(|| {
-            let palette = diff_palette("default", false);
+            let palette = diff_palette(DiffPalette::Default, false);
             (palette[0], palette[1])
         })
 }
@@ -480,7 +568,7 @@ pub(crate) fn diff_background(add: bool, gutter: bool) -> Hsla {
     let index = if add { 0 } else { 1 };
     let (color, strong) = TOKENS
         .with(|t| t.borrow().as_ref().map(|t| (t.diff[index], t.diff_strong)))
-        .unwrap_or((diff_palette("default", false)[index], false));
+        .unwrap_or((diff_palette(DiffPalette::Default, false)[index], false));
     let mut color: Hsla = rgb(color).into();
     color.a = match (gutter, strong) {
         (true, true) => 0.45,
@@ -497,7 +585,7 @@ mod composer_tests {
 
     #[test]
     fn every_preset_has_every_editor_color() {
-        for &(id, ..) in crate::settings::PALETTES {
+        for &(id, ..) in PALETTES {
             for mode in ["dark", "light"] {
                 for key in SyntaxKind::PAINTED.map(SyntaxKind::key) {
                     let color = editor_palettes()[id][mode][key].as_str();
@@ -521,17 +609,17 @@ mod composer_tests {
             }
         }
         let _restore = Restore(TOKENS.with(|tokens| *tokens.borrow()));
-        let mut preferences = crate::settings::Preferences::default();
-        configure(&preferences, false);
+        let mut input = ThemeInput::default();
+        configure(&input, false);
         assert_eq!(composer_fill(), content(0.03));
         assert_eq!(composer_blur(), 24.);
         assert_eq!(composer_border(false), content(0.1));
         assert_eq!(composer_border(true), content(0.2));
 
-        preferences.theme = "light".into();
-        preferences.theme_hue = 180;
-        preferences.theme_saturation = 20;
-        configure(&preferences, false);
+        input.theme = ThemeMode::Light;
+        input.hue = 180;
+        input.saturation = 20;
+        configure(&input, false);
         assert_eq!(composer_fill(), gpui::hsla(0.5, 0.2, 0.97, 1.));
         assert_eq!(composer_blur(), 0.);
         assert_eq!(composer_border(false), content(0.1));
@@ -540,18 +628,18 @@ mod composer_tests {
 
     #[test]
     fn diff_colours_follow_the_chosen_palette_and_theme() {
-        let mut preferences = crate::settings::Preferences::default();
-        configure(&preferences, false);
+        let mut input = ThemeInput::default();
+        configure(&input, false);
         let green = diff_foreground(true);
         assert_eq!(diff_markers(), (0x10b981, 0xf43f5e));
 
-        preferences.diff_palette = "colorblind".into();
-        configure(&preferences, false);
+        input.diff_palette = DiffPalette::Colorblind;
+        configure(&input, false);
         assert_eq!(diff_markers(), (0x388bfd, 0xdb6d28));
         assert_ne!(diff_foreground(true), green);
 
-        preferences.theme = "light".into();
-        configure(&preferences, false);
+        input.theme = ThemeMode::Light;
+        configure(&input, false);
         assert_eq!(diff_markers(), (0x0969da, 0xbc4c00));
     }
 
@@ -569,21 +657,21 @@ mod composer_tests {
 
     #[test]
     fn a_seven_digit_accent_is_ignored_instead_of_painting_garbage() {
-        let mut preferences = crate::settings::Preferences::default();
-        configure(&preferences, false);
+        let mut input = ThemeInput::default();
+        configure(&input, false);
         let default = accent_color();
-        preferences.accent_color = Some("1234567".into());
-        configure(&preferences, false);
+        input.accent_color = Some("1234567");
+        configure(&input, false);
         assert_eq!(accent_color(), default);
-        preferences.accent_color = Some("3b82f6".into());
-        configure(&preferences, false);
+        input.accent_color = Some("3b82f6");
+        configure(&input, false);
         assert_eq!(accent_color(), rgb(0x3b82f6).into());
     }
 
     #[test]
     fn project_colors_replace_the_app_colors_and_blend_in() {
-        let preferences = crate::settings::Preferences::default();
-        configure(&preferences, false);
+        let input = ThemeInput::default();
+        configure(&input, false);
         let app_accent = accent_color();
         let theme = monocode_core::project_appearance::ProjectTheme {
             accent_color: Some("#ef4444".into()),
@@ -591,18 +679,18 @@ mod composer_tests {
             saturation: 40,
             ..Default::default()
         };
-        assert!(configure_project(&preferences, Some(&theme), false, true));
+        assert!(configure_project(&input, Some(&theme), false, true));
         assert!(tweening());
         // The blend starts from the colors on screen.
         assert_eq!(accent_color(), app_accent);
         std::thread::sleep(TWEEN_LENGTH);
-        configure_project(&preferences, Some(&theme), false, true);
+        configure_project(&input, Some(&theme), false, true);
         assert!(!tweening());
         assert_eq!(accent_color(), rgb(0xef4444).into());
         assert_eq!(picked_accent(), rgb(0xef4444).into());
         assert_eq!(shell_fill().h, 20. / 360.);
         // Without animation the app colors return at once.
-        assert!(configure_project(&preferences, None, false, false));
+        assert!(configure_project(&input, None, false, false));
         assert!(!tweening());
         assert_eq!(accent_color(), app_accent);
     }

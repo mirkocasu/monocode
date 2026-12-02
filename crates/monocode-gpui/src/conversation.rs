@@ -818,6 +818,10 @@ impl Conversation {
             remote_plans: remote_plans::State::default(),
         }
     }
+    #[cfg(test)]
+    pub(crate) fn empty_canvas_active(&self) -> bool {
+        self.ink.is_some() || self.arcade.is_some()
+    }
     pub(crate) fn reveal_search(&mut self, row: usize, query: String, cx: &mut Context<Self>) {
         if !self.loaded || self.history_unloaded {
             self.pending_search = Some((row, query));
@@ -1301,11 +1305,8 @@ impl Conversation {
         if !self.is_remote() && request.prepared_prompt.is_none() {
             request.prepared_prompt = self.prepared(&prompt, cx);
         }
-        let preferences = cx.try_global::<crate::settings::Preferences>();
-        request.disable_claude_hooks = preferences.is_some_and(|p| !p.claude_hooks);
-        request.disabled_skill_paths = preferences
-            .map(|p| p.disabled_skill_paths.clone())
-            .unwrap_or_default();
+        request.disable_claude_hooks = !crate::settings::Preferences::claude_hooks_in(cx);
+        request.disabled_skill_paths = crate::settings::Preferences::disabled_skills_in(cx);
         settings.model = self.model.clone();
         let bridged = self.bridged_request();
         request.mono = bridged.mono;
@@ -1944,15 +1945,8 @@ impl Conversation {
             .retain(|key, _| !control::is_effort(key));
         self.settings.effort = (!effort.is_empty()).then(|| effort.to_owned());
         let provider = self.summary.provider.clone();
-        if cx.has_global::<crate::settings::Preferences>() {
-            cx.update_global::<crate::settings::Preferences, _>(|prefs, _| {
-                if effort.is_empty() {
-                    prefs.provider_efforts.remove(&provider);
-                } else {
-                    prefs.provider_efforts.insert(provider, effort.to_owned());
-                }
-            });
-        }
+        let effort = (!effort.is_empty()).then(|| effort.to_owned());
+        crate::settings::Preferences::set_provider_effort(provider, effort, cx);
     }
     fn selected_effort(&self) -> Option<&str> {
         self.settings
@@ -2235,9 +2229,8 @@ impl Conversation {
     }
     fn toggle_menu(&mut self, kind: ComposerMenu, window: &mut Window, cx: &mut Context<Self>) {
         if kind == ComposerMenu::Model
-            && cx
-                .try_global::<crate::settings::Preferences>()
-                .is_some_and(|p| p.model_controls == "beside")
+            && crate::settings::Preferences::model_controls_in(cx)
+                == crate::settings::ModelControls::Beside
         {
             self.toggle_mono_models(window, cx);
             return;
@@ -2433,10 +2426,8 @@ impl Conversation {
             // ModelPicker: a "Model" row whose flyout lists the models.
             ComposerMenu::Model => {
                 let list = cx.new(|cx| {
-                    let hidden = cx
-                        .try_global::<crate::settings::Preferences>()
-                        .map(|p| p.hidden_for(&self.summary.cwd))
-                        .unwrap_or_default();
+                    let hidden =
+                        crate::settings::Preferences::hidden_for_cwd_in(&self.summary.cwd, cx);
                     ModelList::new_for(
                         provider,
                         self.model.clone(),
@@ -2457,9 +2448,8 @@ impl Conversation {
                     },
                 ));
                 let focus = list.read(cx).search_focus(cx);
-                let mut items = if cx
-                    .try_global::<crate::settings::Preferences>()
-                    .is_none_or(|p| p.model_controls != "beside")
+                let mut items = if crate::settings::Preferences::model_controls_in(cx)
+                    != crate::settings::ModelControls::Beside
                 {
                     self.mono_model_options()
                 } else {
@@ -2524,14 +2514,9 @@ impl Conversation {
     fn recent_model_items(&self, cx: &gpui::App) -> Vec<MenuItem> {
         let provider = Kind::from_id(&self.summary.provider);
         let current = (provider, self.model.clone());
-        let hidden = cx
-            .try_global::<crate::settings::Preferences>()
-            .map(|p| p.hidden_for(&self.summary.cwd))
-            .unwrap_or_default();
-        let mut choices: Vec<(Kind, Option<String>)> = cx
-            .try_global::<crate::settings::Preferences>()
-            .into_iter()
-            .flat_map(|p| &p.recent_models)
+        let hidden = crate::settings::Preferences::hidden_for_cwd_in(&self.summary.cwd, cx);
+        let mut choices: Vec<(Kind, Option<String>)> = crate::settings::Preferences::recents_in(cx)
+            .iter()
             .filter_map(|choice| {
                 let kind = Kind::parse(&choice.provider)?;
                 choice.model.as_ref()?;
@@ -2611,11 +2596,7 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) -> Option<Entity<crate::composer_runner::Runner>> {
         // A Mono already signs its turns with its own mascot.
-        if self.mono.is_some()
-            || cx
-                .try_global::<crate::settings::Preferences>()
-                .is_some_and(|p| !p.composer_mascot)
-        {
+        if self.mono.is_some() || !crate::settings::Preferences::composer_mascot_in(cx) {
             return None;
         }
         if self.busy && self.runner.is_none() {
@@ -3043,29 +3024,21 @@ impl Conversation {
     // the column. A narrow window alone keeps it centred.
     fn empty(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // A chat background replaces the canvas; the ink only lives in motion.
-        let fill = cx
-            .try_global::<crate::settings::Preferences>()
-            .map_or("ink".to_owned(), |p| {
-                if p.chat_background.is_some() {
-                    "none".to_owned()
-                } else {
-                    p.empty_session.clone()
-                }
-            });
+        let fill = crate::settings::Preferences::empty_session_in(cx);
         self.retire_empty_canvases(
-            fill != "games",
-            fill != "ink" || cx.reduce_motion(),
+            fill != crate::settings::EmptySession::Games,
+            fill != crate::settings::EmptySession::Ink || cx.reduce_motion(),
             window,
             cx,
         );
-        let canvas_fill: Option<AnyElement> = match fill.as_str() {
-            "games" => Some(
+        let canvas_fill: Option<AnyElement> = match fill {
+            crate::settings::EmptySession::Games => Some(
                 self.arcade
                     .get_or_insert_with(|| cx.new(crate::arcade::Arcade::new))
                     .clone()
                     .into_any_element(),
             ),
-            "ink" if !cx.reduce_motion() => Some(
+            crate::settings::EmptySession::Ink if !cx.reduce_motion() => Some(
                 self.ink
                     .get_or_insert_with(|| cx.new(crate::ink_field::InkField::new))
                     .clone()
@@ -3254,7 +3227,7 @@ mod composer_motion_tests {
         cx: &mut TestAppContext,
     ) {
         let preferences = crate::settings::Preferences::default();
-        crate::theme::configure(&preferences, false);
+        crate::theme::configure(&preferences.theme_input(), false);
         cx.update(|cx| {
             cx.set_global(preferences);
             cx.set_reduce_motion(true);

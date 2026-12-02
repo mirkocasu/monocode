@@ -12,6 +12,21 @@ pub(super) struct Skill {
     pub scope: String,
     pub provider: String,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum McpStatus {
+    Configured,
+    Disabled,
+    Live(&'static str),
+}
+impl std::fmt::Display for McpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Configured => f.write_str("Configured"),
+            Self::Disabled => f.write_str("Disabled"),
+            Self::Live(status) => f.write_str(status),
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub(super) struct McpServer {
     pub name: String,
@@ -19,7 +34,7 @@ pub(super) struct McpServer {
     pub scope: mcp::Scope,
     pub path: PathBuf,
     pub transport: String,
-    pub status: String,
+    pub status: McpStatus,
 }
 #[derive(Default)]
 pub(super) struct Discovery {
@@ -123,7 +138,11 @@ pub(super) fn discover(cwd: &str, part: Part, accounts: &mcp::Accounts) -> Found
                     scope: s.scope,
                     path: s.config_path.into(),
                     transport: s.transport,
-                    status: if s.enabled { "Configured" } else { "Disabled" }.into(),
+                    status: if s.enabled {
+                        McpStatus::Configured
+                    } else {
+                        McpStatus::Disabled
+                    },
                 })
                 .collect()
         })),

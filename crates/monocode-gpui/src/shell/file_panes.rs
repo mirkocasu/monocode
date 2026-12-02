@@ -112,12 +112,6 @@ impl Shell {
                     return;
                 };
                 match event {
-                    ReviewEvent::WordWrap(wrap) => {
-                        this.workspace.preferences.file_word_wrap = *wrap;
-                        this.apply_preferences(cx);
-                        this.sync_settings(cx);
-                        this.persist(cx);
-                    }
                     ReviewEvent::Changed => {
                         let state = review.read(cx).state.clone();
                         // A closed last tab never comes back as an empty pane.

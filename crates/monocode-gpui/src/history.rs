@@ -852,7 +852,7 @@ mod tests {
                 theme: "light".into(),
                 ..Default::default()
             });
-        crate::theme::configure(&preferences, false);
+        crate::theme::configure(&preferences.theme_input(), false);
         assert!(
             over_base(0.).l > 0.8,
             "a node's ring is the light background, not the dark one"

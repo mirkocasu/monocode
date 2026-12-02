@@ -110,6 +110,15 @@ fn skills_document_has_its_own_full_height_pane_and_compact_actions(cx: &mut Tes
             size(px(20.), px(20.))
         );
     }
+    let changed_events = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let count = changed_events.clone();
+    let _sub = cx.update(|cx| {
+        cx.subscribe(&window.entity(cx).unwrap(), move |_, event, _| {
+            if matches!(event, SettingsEvent::Changed(_)) {
+                count.set(count.get() + 1);
+            }
+        })
+    });
     let source = visual
         .debug_bounds("settings-skill-document-source")
         .unwrap();
@@ -118,9 +127,14 @@ fn skills_document_has_its_own_full_height_pane_and_compact_actions(cx: &mut Tes
     visual.run_until_parked();
     window
         .update(visual, |view, _, _| {
-            assert_eq!(view.prefs.skill_source_paths.len(), 1)
+            assert_eq!(view.skill_source_paths.len(), 1)
         })
         .unwrap();
+    assert_eq!(
+        changed_events.get(),
+        0,
+        "skill preview/source is view state, not a global preference change"
+    );
     visual.simulate_resize(size(px(700.), px(800.)));
     visual.run_until_parked();
     // Deliver the frame that applies the measured Skills container breakpoint.
@@ -465,12 +479,8 @@ fn claude_is_asked_about_mcp_health_once_until_the_answer_is_stale(cx: &mut Test
             // Nothing here reads the real MCP configs or runs the CLI.
             view.discovery_task = None;
             assert!(view.mcp_health.is_none(), "a fresh answer is reused");
-            assert!(
-                view.discovery
-                    .mcp
-                    .iter()
-                    .any(|server| server.name == "docs" && server.status == "Connected")
-            );
+            assert!(view.discovery.mcp.iter().any(|server| server.name == "docs"
+                && server.status == super::data::McpStatus::Live("Connected")));
             view.select_section(Section::General, cx);
             let cache = view.mcp_health_cache.as_mut().unwrap();
             cache.at = cache.at.checked_sub(pages::HEALTH_TTL).unwrap();

@@ -52,8 +52,11 @@ impl SettingsView {
                 vec![self.segmented(
                     "file-tabs",
                     "File tabs",
-                    &p.file_tabs,
-                    &[("pane", "Beside chat"), ("workspace", "Top bar")],
+                    p.file_tab_mode().id(),
+                    &[
+                        (crate::settings::FileTabMode::Pane.id(), "Beside chat"),
+                        (crate::settings::FileTabMode::Workspace.id(), "Top bar"),
+                    ],
                     cx,
                     |this, v, cx| this.update(cx, |p| p.file_tabs = v.into()),
                 )],
@@ -177,8 +180,12 @@ impl SettingsView {
             vec![self.segmented(
                 "terminal-placement",
                 "Terminal",
-                p.terminal_placement(),
-                &[("bottom", "Bottom"), ("panel", "Side panel"), ("title", "Title bar")],
+                p.terminal_placement_kind().id(),
+                &[
+                    (crate::settings::TerminalPlacement::Bottom.id(), "Bottom"),
+                    (crate::settings::TerminalPlacement::Panel.id(), "Side panel"),
+                    (crate::settings::TerminalPlacement::Title.id(), "Title bar"),
+                ],
                 cx,
                 |this, v, cx| this.update(cx, |p| p.set_terminal_placement(v)),
             )],
