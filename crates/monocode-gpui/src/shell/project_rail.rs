@@ -2054,7 +2054,7 @@ mod tests {
                         .add_project(&format!("/projects/project-{i}"));
                 }
                 shell.toggle_layout(cx);
-                shell.sessions.len()
+                shell.sessions.live_count()
             })
             .unwrap();
         let visual = &mut VisualTestContext::from_window(window.into(), cx);
@@ -2063,7 +2063,7 @@ mod tests {
         assert!(visual.debug_bounds("rail-project-999").is_none());
         window
             .update(visual, |shell, _, _| {
-                assert_eq!(shell.sessions.len(), count)
+                assert_eq!(shell.sessions.live_count(), count)
             })
             .unwrap();
     }
@@ -2172,7 +2172,7 @@ mod tests {
                 assert!(shell.workspace.classic_layout);
                 shell.toggle_layout(cx);
                 assert!(!shell.workspace.classic_layout && shell.workspace.new_layout_boxy);
-                assert!(shell.sessions.contains_key(&active));
+                assert!(shell.sessions.is_live(active));
             })
             .unwrap();
     }

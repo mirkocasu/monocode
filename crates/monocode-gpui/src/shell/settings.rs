@@ -61,7 +61,7 @@ impl Shell {
         let mut archived: Vec<_> = self
             .order
             .iter()
-            .map(|&id| self.session_metadata(id, cx).summary)
+            .filter_map(|&id| self.session_metadata(id, cx).map(|m| m.summary))
             .filter(|s| s.archived && s.cwd == self.workspace.project)
             .map(|s| ArchivedSession {
                 id: s.id,
@@ -72,18 +72,7 @@ impl Shell {
             .collect();
         archived.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
         let mut catalogs = HashMap::new();
-        let active = self
-            .monos
-            .as_ref()
-            .filter(|_| self.mono_active(cx))
-            .and_then(|m| m.read(cx).chat())
-            .or_else(|| {
-                self.workspace.active.and_then(|id| {
-                    self.sessions
-                        .get(&self.workspace.session_for_pane(id))
-                        .cloned()
-                })
-            });
+        let active = self.active_chat(cx);
         let mut profiles: HashMap<_, _> = Kind::ALL
             .into_iter()
             .map(|kind| {
@@ -102,7 +91,10 @@ impl Shell {
                 v.settings.account.id.clone(),
             );
         }
-        for session in active.iter().chain(self.sessions.values()) {
+        for session in active
+            .iter()
+            .chain(self.sessions.live_views().map(|(_, v)| v))
+        {
             let session = session.read(cx);
             if profiles.get(&Kind::from_id(&session.summary.provider))
                 != Some(&session.settings.account.id)
@@ -134,7 +126,7 @@ impl Shell {
                     (
                         id,
                         self.session_working_copy(id, cx).to_owned(),
-                        self.session_metadata(id, cx).busy,
+                        self.session_metadata(id, cx).is_some_and(|m| m.busy),
                     )
                 })
                 .collect(),
@@ -199,112 +191,122 @@ impl Shell {
         self.settings_events = Some(cx.subscribe_in(
             &view,
             window,
-            |this, _, event: &SettingsEvent, window, cx| match event {
-                SettingsEvent::Section(section) => {
-                    this.settings_section_needs(*section, window, cx);
-                    this.select_settings(*section, cx)
-                }
-                SettingsEvent::ManageInboxProvider(provider) => {
-                    this.open_inbox(window, cx);
-                    if let Some(inbox) = &this.inbox {
-                        inbox.update(cx, |inbox, cx| inbox.open_connection(*provider, cx));
+            |this, _, event: &SettingsEvent, window, cx| {
+                match event {
+                    SettingsEvent::Section(section) => {
+                        this.settings_section_needs(*section, window, cx);
+                        this.select_settings(*section, cx)
                     }
-                }
-                SettingsEvent::WhatsNew => {
-                    this.open_whats_new(crate::notifications::updater::version().into(), cx)
-                }
-                SettingsEvent::CheckAppUpdates => {
-                    this.notification_state
-                        .updater
-                        .update(cx, |updater, cx| updater.check(true, cx));
-                }
-                SettingsEvent::CheckHarnessUpdates => {
-                    let hidden = this.workspace.preferences.hidden_providers.clone();
-                    this.notification_state
-                        .harness
-                        .update(cx, |notice, cx| notice.check_now(hidden, cx));
-                }
-                SettingsEvent::Changed(prefs) => {
-                    #[cfg(target_os = "linux")]
-                    if this.workspace.preferences.wayland_window_decorations
-                        != prefs.wayland_window_decorations
-                        && let Some(decorations) = prefs.wayland_decorations(cx.compositor_name())
-                    {
-                        window.request_decorations(decorations);
+                    SettingsEvent::ManageInboxProvider(provider) => {
+                        this.open_inbox(window, cx);
+                        if let Some(inbox) = &this.inbox {
+                            inbox.update(cx, |inbox, cx| inbox.open_connection(*provider, cx));
+                        }
                     }
-                    this.set_preferences(*prefs.clone(), cx);
-                    this.save(cx);
-                    this.invalidate_chrome(cx);
-                    cx.notify();
-                }
-                SettingsEvent::Preview(prefs) => {
-                    this.workspace.preferences = *prefs.clone();
-                    this.invalidate_chrome(cx);
-                    cx.notify();
-                }
-                SettingsEvent::NewLayout(on) => {
-                    if this.workspace.classic_layout == *on {
-                        this.toggle_layout(cx);
+                    SettingsEvent::WhatsNew => {
+                        this.open_whats_new(crate::notifications::updater::version().into(), cx)
                     }
-                    this.sync_settings(cx);
-                }
-                SettingsEvent::NewLayoutBoxy(boxy) => {
-                    this.workspace.new_layout_boxy = *boxy;
-                    this.layout_changed(cx);
-                    this.sync_settings(cx);
-                }
-                SettingsEvent::OpenSession(id) => {
-                    this.close_settings(window, cx);
-                    this.open(*id, window, cx);
-                }
-                SettingsEvent::Archive(id, archived) => {
-                    if this.session_summaries.contains_key(id)
-                        && this.session_metadata(*id, cx).summary.archived != *archived
-                    {
-                        this.toggle_archive(*id, cx);
+                    SettingsEvent::CheckAppUpdates => {
+                        this.notification_state
+                            .updater
+                            .update(cx, |updater, cx| updater.check(true, cx));
                     }
-                }
-                SettingsEvent::Delete(id) => this.delete_from_settings(*id, window, cx),
-                SettingsEvent::UnarchiveProject(path) => this.unarchive_project(path, cx),
-                SettingsEvent::DeleteProject(path) => {
-                    this.confirm_delete_project(path.clone(), window, cx)
-                }
-                SettingsEvent::RemoveWorktree {
-                    cwd,
-                    path,
-                    delete_sessions,
-                } => this.remove_settings_worktree(cwd.clone(), path.clone(), *delete_sessions, cx),
-                SettingsEvent::ChooseBackground => this.choose_chat_background(cx),
-                SettingsEvent::ResetMono(id) => {
-                    if let Some(m) = this.monos.clone() {
-                        let reset = m.update(cx, |m, cx| m.reset_defaults(id, cx));
-                        cx.spawn(async move |this, cx| {
-                            let result = reset.await;
-                            let _ = this.update(cx, |this, cx| {
-                                if let Some(settings) = &this.settings {
-                                    settings.update(cx, |s, cx| s.management_finished(result, cx));
-                                }
-                                this.sync_settings(cx);
-                            });
-                        })
-                        .detach();
+                    SettingsEvent::CheckHarnessUpdates => {
+                        let hidden = this.workspace.preferences.hidden_providers.clone();
+                        this.notification_state
+                            .harness
+                            .update(cx, |notice, cx| notice.check_now(hidden, cx));
                     }
-                }
-                SettingsEvent::MonoSidebar(id, show, folders) => {
-                    if let Some(m) = this.monos.clone() {
-                        m.update(cx, |m, cx| m.sidebar_preferences(id, *show, *folders, cx));
+                    SettingsEvent::Changed(prefs) => {
+                        #[cfg(target_os = "linux")]
+                        if this.workspace.preferences.wayland_window_decorations
+                            != prefs.wayland_window_decorations
+                            && let Some(decorations) =
+                                prefs.wayland_decorations(cx.compositor_name())
+                        {
+                            window.request_decorations(decorations);
+                        }
+                        this.set_preferences(*prefs.clone(), cx);
+                        this.save(cx);
+                        this.invalidate_chrome(cx);
+                        cx.notify();
                     }
-                    this.sync_settings(cx);
+                    SettingsEvent::Preview(prefs) => {
+                        this.workspace.preferences = *prefs.clone();
+                        this.invalidate_chrome(cx);
+                        cx.notify();
+                    }
+                    SettingsEvent::NewLayout(on) => {
+                        if this.workspace.classic_layout == *on {
+                            this.toggle_layout(cx);
+                        }
+                        this.sync_settings(cx);
+                    }
+                    SettingsEvent::NewLayoutBoxy(boxy) => {
+                        this.workspace.new_layout_boxy = *boxy;
+                        this.layout_changed(cx);
+                        this.sync_settings(cx);
+                    }
+                    SettingsEvent::OpenSession(id) => {
+                        this.close_settings(window, cx);
+                        this.open(*id, window, cx);
+                    }
+                    SettingsEvent::Archive(id, archived) => {
+                        if this
+                            .session_metadata(*id, cx)
+                            .is_some_and(|m| m.summary.archived != *archived)
+                        {
+                            this.toggle_archive(*id, cx);
+                        }
+                    }
+                    SettingsEvent::Delete(id) => this.delete_from_settings(*id, window, cx),
+                    SettingsEvent::UnarchiveProject(path) => this.unarchive_project(path, cx),
+                    SettingsEvent::DeleteProject(path) => {
+                        this.confirm_delete_project(path.clone(), window, cx)
+                    }
+                    SettingsEvent::RemoveWorktree {
+                        cwd,
+                        path,
+                        delete_sessions,
+                    } => this.remove_settings_worktree(
+                        cwd.clone(),
+                        path.clone(),
+                        *delete_sessions,
+                        cx,
+                    ),
+                    SettingsEvent::ChooseBackground => this.choose_chat_background(cx),
+                    SettingsEvent::ResetMono(id) => {
+                        if let Some(m) = this.monos.clone() {
+                            let reset = m.update(cx, |m, cx| m.reset_defaults(id, cx));
+                            cx.spawn(async move |this, cx| {
+                                let result = reset.await;
+                                let _ = this.update(cx, |this, cx| {
+                                    if let Some(settings) = &this.settings {
+                                        settings
+                                            .update(cx, |s, cx| s.management_finished(result, cx));
+                                    }
+                                    this.sync_settings(cx);
+                                });
+                            })
+                            .detach();
+                        }
+                    }
+                    SettingsEvent::MonoSidebar(id, show, folders) => {
+                        if let Some(m) = this.monos.clone() {
+                            m.update(cx, |m, cx| m.sidebar_preferences(id, *show, *folders, cx));
+                        }
+                        this.sync_settings(cx);
+                    }
+                    SettingsEvent::MobileRefresh => this.sync_settings(cx),
+                    SettingsEvent::MobileConfigure {
+                        enabled,
+                        open_router,
+                        remote_address,
+                    } => this.mobile_configure(*enabled, *open_router, remote_address.clone(), cx),
+                    SettingsEvent::MobilePair => this.mobile_pair(cx),
+                    SettingsEvent::MobileCancelInvite => this.mobile_cancel_invite(cx),
+                    SettingsEvent::MobileRevoke(id) => this.mobile_revoke(id, cx),
                 }
-                SettingsEvent::MobileRefresh => this.sync_settings(cx),
-                SettingsEvent::MobileConfigure {
-                    enabled,
-                    open_router,
-                    remote_address,
-                } => this.mobile_configure(*enabled, *open_router, remote_address.clone(), cx),
-                SettingsEvent::MobilePair => this.mobile_pair(cx),
-                SettingsEvent::MobileCancelInvite => this.mobile_cancel_invite(cx),
-                SettingsEvent::MobileRevoke(id) => this.mobile_revoke(id, cx),
             },
         ));
         let shell = cx.weak_entity();
@@ -516,14 +518,20 @@ impl Shell {
             {
                 self.probe.transcript_applies += 1;
             }
-            for session in self.sessions.values() {
-                session.read(cx).transcript.clone().update(cx, |view, cx| {
+            let transcripts: Vec<_> = self
+                .sessions
+                .live_views()
+                .map(|(_, s)| s.read(cx).transcript.clone())
+                .collect();
+            for transcript in transcripts {
+                transcript.update(cx, |view, cx| {
                     view.apply_preferences(&self.workspace.preferences, cx)
                 });
             }
         }
         if conversation_changed {
-            for session in self.sessions.values() {
+            let views: Vec<_> = self.sessions.live_views().map(|(_, s)| s.clone()).collect();
+            for session in views {
                 session.update(cx, |_, cx| cx.notify());
             }
         }
@@ -596,7 +604,7 @@ impl Shell {
     }
     fn any_busy(&self, ids: &[i64], cx: &App) -> bool {
         ids.iter()
-            .any(|id| self.sessions.get(id).is_some_and(|v| v.read(cx).busy))
+            .any(|id| self.sessions.view(*id).is_some_and(|v| v.read(cx).busy))
     }
     fn remove_settings_worktree(
         &mut self,
@@ -614,10 +622,9 @@ impl Shell {
             return;
         }
         let ids = self
-            .session_summaries
-            .keys()
-            .filter(|id| is_equal_or_inside(self.session_working_copy(**id, cx), &path))
-            .copied()
+            .sessions
+            .summary_ids()
+            .filter(|id| is_equal_or_inside(self.session_working_copy(*id, cx), &path))
             .collect::<Vec<_>>();
         if self.any_busy(&ids, cx) {
             self.finish_worktree_action(
@@ -689,10 +696,11 @@ impl Shell {
             let _ = this.update(cx, |this, cx| {
                 let result = result.map(|detached| {
                     for (summary, settings) in detached {
-                        this.session_summaries.insert(summary.id, summary.clone());
-                        this.session_worktrees
-                            .insert(summary.id, settings.worktree_cwd.clone());
-                        if let Some(view) = this.sessions.get(&summary.id) {
+                        let id = summary.id;
+                        this.sessions.register_summary(summary.clone());
+                        this.sessions
+                            .set_worktree(id, settings.worktree_cwd.clone());
+                        if let Some(view) = this.sessions.view(id).cloned() {
                             view.update(cx, |v, cx| v.worktree_deleted(summary, settings, cx));
                         }
                     }

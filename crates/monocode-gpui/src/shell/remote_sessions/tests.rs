@@ -189,9 +189,7 @@ fn open(cx: &mut TestAppContext, host: &FakeHost) -> Ui {
     cx.refresh().unwrap();
     cx.run_until_parked();
     let ui = Ui { window, chat };
-    wait(cx, |cx| {
-        read(&ui, cx, |s, _| s.sessions.contains_key(&chat))
-    });
+    wait(cx, |cx| read(&ui, cx, |s, _| s.sessions.is_live(chat)));
     ui
 }
 
@@ -226,7 +224,9 @@ fn refresh(ui: &Ui, cx: &mut TestAppContext) {
 fn surfaces(ui: &Ui, cx: &mut TestAppContext) -> [String; 3] {
     read(ui, cx, |shell, cx| {
         let tab = shell.workspace.tab_of(ui.chat).expect("open tab");
-        let metadata = shell.session_metadata(ui.chat, cx);
+        let metadata = shell
+            .session_metadata(ui.chat, cx)
+            .expect("remote chat metadata");
         [
             metadata.summary.title.to_string(),
             metadata.display_title(),
@@ -407,4 +407,46 @@ fn a_window_nobody_can_see_gets_no_display_work_from_the_session_clock(cx: &mut 
     read(&ui, cx, |shell, cx| shell.session_tick(true, cx));
     cx.run_until_parked();
     assert!(redrawn.load(Ordering::Relaxed) > 0);
+}
+
+#[gpui::test]
+fn pruning_untabbed_removed_remote_session_forgets_all_registry_state(cx: &mut TestAppContext) {
+    let host = FakeHost::new(vec![
+        host_row("chat", "New chat"),
+        host_row("extra", "Removed chat"),
+    ]);
+    let ui = open(cx, &host);
+    refresh(&ui, cx);
+    let extra = read(&ui, cx, |shell, _| {
+        let extra = shell
+            .sessions
+            .summaries()
+            .find(|(_, s)| s.title == "Removed chat")
+            .expect("refresh added second remote session")
+            .0;
+        assert!(shell.workspace.tab_of(extra).is_none());
+        shell.sessions.set_unseen_finished(extra, true);
+        shell.sessions.set_worktree(extra, Some("/host/wt".into()));
+        shell.sessions.set_details(
+            extra,
+            monocode_core::store::MobileSessionMetadata {
+                model: Some("codex:test".into()),
+                ..Default::default()
+            },
+        );
+        extra
+    });
+    host.state
+        .lock()
+        .unwrap()
+        .rows
+        .retain(|row| row["id"] != "extra");
+    refresh(&ui, cx);
+    read(&ui, cx, |shell, _| {
+        assert!(!shell.sessions.contains(extra));
+        assert!(shell.sessions.worktree(extra).is_none());
+        assert!(shell.sessions.details(extra).is_none());
+        assert!(!shell.sessions.is_unseen_finished(extra));
+        assert!(!shell.order.contains(&extra));
+    });
 }

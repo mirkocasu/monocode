@@ -150,7 +150,12 @@ use gpui::TestAppContext;
 /// The newest session's provider and saved model after a new chat.
 fn created(shell: &Shell, cx: &App) -> (String, Option<String>) {
     let id = shell.workspace.active.expect("a new chat is active");
-    let provider = shell.session_metadata(id, cx).summary.provider.clone();
+    let provider = shell
+        .session_metadata(id, cx)
+        .expect("created session metadata")
+        .summary
+        .provider
+        .clone();
     let model = shell
         .store
         .lock()

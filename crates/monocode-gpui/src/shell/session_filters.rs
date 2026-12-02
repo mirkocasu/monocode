@@ -36,7 +36,9 @@ impl Shell {
             .into_iter()
             .filter(|kind| {
                 self.order.iter().any(|id| {
-                    let session = self.session_metadata(*id, cx);
+                    let Some(session) = self.session_metadata(*id, cx) else {
+                        return false;
+                    };
                     session.summary.cwd == self.workspace.project
                         && session.summary.has_messages
                         && session.summary.provider == kind.id()
@@ -110,13 +112,15 @@ impl Shell {
     }
 
     pub(super) fn filter_session(&self, id: i64, start: u64, cx: &App) -> bool {
-        let session = self.session_metadata(id, cx);
+        let Some(session) = self.session_metadata(id, cx) else {
+            return false;
+        };
         self.workspace.session_filters.matches(
             session.summary,
             Status {
                 working: session.busy,
                 needs_approval: session.needs_approval(),
-                done: self.unseen_finished.contains(&id),
+                done: self.sessions.is_unseen_finished(id),
             },
             start,
             self.workspace.preferences.show_archived,
@@ -185,7 +189,7 @@ mod tests {
             .update(visual, |shell, _, cx| {
                 assert_eq!(shell.sidebar_session_ids(cx).len(), 2);
                 shell.sessions[&a].update(cx, |s, _| s.busy = false);
-                shell.unseen_finished.insert(a);
+                shell.sessions.set_unseen_finished(a, true);
                 shell.change_session_filter("done", cx);
                 assert_eq!(shell.sidebar_session_ids(cx), [a]);
                 shell.sessions[&b].update(cx, |s, _| s.busy = true);

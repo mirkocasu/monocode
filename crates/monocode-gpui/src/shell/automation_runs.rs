@@ -30,6 +30,12 @@ pub(super) struct State {
     pub session_automations: HashMap<i64, String>,
 }
 
+impl State {
+    pub(super) fn has_active_session(&self, id: i64) -> bool {
+        self.reserved.contains(&id) || self.running.contains_key(&id)
+    }
+}
+
 impl Default for State {
     fn default() -> Self {
         Self {
@@ -381,31 +387,26 @@ impl Shell {
                     && !self.automation_state.reserved.contains(id)
             })
             .filter(|id| {
-                self.session_summaries.get(id).is_some_and(|summary| {
+                self.sessions.summary(*id).is_some_and(|summary| {
                     summary.provider == automation.harness
                         && !summary.archived
-                        && !self.draft_sessions.contains(id)
+                        && !self.sessions.is_draft(*id)
                         && self
                             .sessions
-                            .get(id)
+                            .view(*id)
                             .is_none_or(|view| view.read(cx).available_for_managed_run(cx))
                         && match automation.workspace_mode.as_str() {
                             "current" => {
-                                self.session_worktrees
-                                    .get(id)
-                                    .and_then(Option::as_deref)
-                                    .is_none()
+                                self.sessions.worktree(*id).flatten().is_none()
                                     && monocode_core::files::path_key(&summary.cwd)
                                         == monocode_core::files::path_key(&automation.cwd)
                             }
-                            "existing" => self
-                                .session_worktrees
-                                .get(id)
-                                .and_then(Option::as_deref)
-                                .is_some_and(|cwd| {
+                            "existing" => {
+                                self.sessions.worktree(*id).flatten().is_some_and(|cwd| {
                                     monocode_core::files::path_key(cwd)
                                         == monocode_core::files::path_key(&automation.worktree_cwd)
-                                }),
+                                })
+                            }
                             _ => false,
                         }
                 })
@@ -419,40 +420,54 @@ impl Shell {
         if let Some(id) = reuse {
             self.automation_state.reserved.insert(id);
         }
-        let mut settings = reuse
-            .and_then(|id| {
-                self.sessions
-                    .get(&id)
-                    .map(|view| view.read(cx).settings.clone())
-            })
-            .unwrap_or_default();
-        settings.account = account;
-        settings.model = monocode_core::store::native_model(&automation.model, kind.id());
-        settings.model_settings = automation.model_settings.clone();
-        settings.effort = monocode_core::agent::control::EFFORT_KEYS
+        let model = monocode_core::store::native_model(&automation.model, kind.id());
+        let defaults = super::session_loading::NewSessionDefaults::read(
+            super::new_chat_choice::NewChatChoice {
+                kind,
+                model: model.clone(),
+            },
+            &automation.cwd,
+            cx,
+        );
+        let effort = monocode_core::agent::control::EFFORT_KEYS
             .into_iter()
             .find_map(|key| automation.model_settings.get(key).cloned());
-        settings.fast = automation
+        let fast = automation
             .model_settings
             .get("fast")
             .is_some_and(|value| value == "true");
-        settings.service_tier = automation
+        let service_tier = automation
             .model_settings
             .get("serviceTier")
             .or_else(|| automation.model_settings.get("service_tier"))
             .cloned();
-        settings.thinking = automation
+        let thinking = automation
             .model_settings
             .get("thinking")
             .and_then(|value| value.parse().ok());
-        settings.access = monocode_core::agent::AccessMode::from_id(&automation.runtime_mode);
-        settings.new_worktree = automation.workspace_mode == "worktree";
-        settings.worktree_base = (automation.workspace_mode == "worktree").then(|| "HEAD".into());
-        settings.worktree_cwd =
+        let access = monocode_core::agent::AccessMode::from_id(&automation.runtime_mode);
+        let new_worktree = automation.workspace_mode == "worktree";
+        let worktree_base = new_worktree.then(|| "HEAD".into());
+        let worktree_cwd =
             (automation.workspace_mode == "existing").then(|| automation.worktree_cwd.clone());
-        settings.plan = false;
-        settings.operator = false;
-        settings.orchestrator = false;
+        let reuse_settings = reuse.and_then(|id| self.sessions.view(id)).map(|view| {
+            let mut settings = view.read(cx).settings.clone();
+            settings.account = account.clone();
+            settings.model = model;
+            settings.model_settings = automation.model_settings.clone();
+            settings.effort = effort.clone();
+            settings.fast = fast;
+            settings.service_tier = service_tier.clone();
+            settings.thinking = thinking;
+            settings.access = access;
+            settings.new_worktree = new_worktree;
+            settings.worktree_base = worktree_base.clone();
+            settings.worktree_cwd = worktree_cwd.clone();
+            settings.plan = false;
+            settings.operator = false;
+            settings.orchestrator = false;
+            settings
+        });
         let store = self.store.clone();
         let launch = due.clone();
         let revision = self.navigation_revision;
@@ -469,32 +484,48 @@ impl Shell {
                 return Err("The automation's worktree is unavailable".into());
             }
             let store = locked(&store)?;
-            let mut settings = settings;
-            let mut summary = if let Some(id) = reuse {
+            let item = automation_work_item(&launch.run);
+            let ((summary, settings), previous_item) = if let Some(id) = reuse {
+                let mut settings = reuse_settings.unwrap_or_default();
                 if let Some(previous) = store.agent_settings(id)? {
                     settings.revision = previous.revision;
                 }
-                store
+                let mut summary = store
                     .session(id)?
-                    .ok_or("The reusable session no longer exists")?
-            } else {
-                let mut summary =
-                    store.create(&launch.automation.harness, &launch.automation.cwd)?;
-                if launch.run.trigger != "event" {
-                    summary.title = launch.automation.name.clone();
-                    store.title(summary.id, &summary.title)?;
+                    .ok_or("The reusable session no longer exists")?;
+                let previous_item = summary.work_item.clone();
+                store.set_automation_id(summary.id, &launch.automation.id)?;
+                if let Some(item) = item {
+                    store.set_work_item(summary.id, Some(&item))?;
+                    summary.work_item = Some(item);
                 }
-                summary
+                ((summary, settings), previous_item)
+            } else {
+                let created = defaults.create_with(
+                    &store,
+                    &launch.automation.cwd,
+                    super::session_loading::NewSessionOverrides {
+                        title: (launch.run.trigger != "event")
+                            .then(|| launch.automation.name.clone()),
+                        work_item: item,
+                        automation_id: Some(launch.automation.id.clone()),
+                        access: Some(access),
+                        account: Some(account),
+                        effort: Some(effort),
+                        fast: Some(fast),
+                        service_tier: Some(service_tier),
+                        thinking: Some(thinking),
+                        model_settings: Some(launch.automation.model_settings.clone()),
+                        merge_model_settings: false,
+                        new_worktree,
+                        worktree_base,
+                        worktree_cwd,
+                        clear_modes: true,
+                        ..Default::default()
+                    },
+                )?;
+                (created, None)
             };
-            let previous_item = summary.work_item.clone();
-            store.set_automation_id(summary.id, &launch.automation.id)?;
-            if let Some(item) = automation_work_item(&launch.run) {
-                store.set_work_item(summary.id, Some(&item))?;
-                summary.work_item = Some(item);
-            }
-            if reuse.is_none() {
-                store.save_agent_settings(summary.id, &settings)?;
-            }
             let persisted = store.persisted_session_id(summary.id)?;
             Ok::<_, String>((summary, settings, persisted, previous_item))
         });
@@ -511,7 +542,7 @@ impl Shell {
                         if reuse.is_some()
                             && this
                                 .sessions
-                                .get(&id)
+                                .view(id)
                                 .is_none_or(|view| !view.read(cx).available_for_managed_run(cx))
                         {
                             // The abandoned session keeps the work item it had before.
@@ -528,9 +559,11 @@ impl Shell {
                         }
                         let linked = summary.work_item.clone();
                         this.add(summary, cx);
+                        let Some(view) = this.sessions.view(id).cloned() else {
+                            return;
+                        };
                         if let Some(linked) = linked {
-                            this.sessions[&id]
-                                .update(cx, |view, _| view.summary.work_item = Some(linked));
+                            view.update(cx, |view, _| view.summary.work_item = Some(linked));
                         }
                         this.automation_state
                             .session_automations
@@ -540,9 +573,7 @@ impl Shell {
                             Running {
                                 run_id: due.run.id.clone(),
                                 submitting: true,
-                                generation_before: this.sessions[&id]
-                                    .read(cx)
-                                    .submission_generation,
+                                generation_before: view.read(cx).submission_generation,
                             },
                         );
                         this.update_automation_run(
@@ -566,8 +597,7 @@ impl Shell {
                             .prompt
                             .clone()
                             .unwrap_or_else(|| due.automation.prompt.clone());
-                        this.sessions[&id]
-                            .update(cx, |view, cx| view.quick_submit(prompt, settings, cx));
+                        view.update(cx, |view, cx| view.quick_submit(prompt, settings, cx));
                         if let Some(run) = this.automation_state.running.get_mut(&id) {
                             run.submitting = false;
                         }
@@ -603,7 +633,7 @@ impl Shell {
         if run.submitting {
             return;
         }
-        let Some(view) = self.sessions.get(&id) else {
+        let Some(view) = self.sessions.view(id) else {
             return;
         };
         let view = view.read(cx);

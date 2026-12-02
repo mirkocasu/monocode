@@ -786,8 +786,8 @@ mod tests {
                 let saved = serde_json::to_string(&shell.workspace).unwrap();
                 let sessions: Vec<_> = shell
                     .sessions
-                    .iter()
-                    .map(|(id, s)| (*id, s.read(cx).summary.cwd.clone()))
+                    .live_views()
+                    .map(|(id, s)| (id, s.read(cx).summary.cwd.clone()))
                     .collect();
                 let restored =
                     Workspace::restore(Some(&saved), &sessions, &shell.workspace.project);
@@ -840,7 +840,7 @@ mod tests {
                 .update(visual, |shell, _, _| {
                     assert_eq!(
                         shell.pane_drag.as_ref().unwrap().over,
-                        Some((session, edge))
+                        Some((PaneTarget::Pane(session), edge))
                     );
                 })
                 .unwrap();
@@ -947,8 +947,8 @@ mod tests {
                 let saved = serde_json::to_string(&shell.workspace).unwrap();
                 let sessions: Vec<_> = shell
                     .sessions
-                    .iter()
-                    .map(|(id, s)| (*id, s.read(cx).summary.cwd.clone()))
+                    .live_views()
+                    .map(|(id, s)| (id, s.read(cx).summary.cwd.clone()))
                     .collect();
                 let restored =
                     Workspace::restore(Some(&saved), &sessions, &shell.workspace.project);
@@ -1031,8 +1031,8 @@ mod tests {
                 let saved = serde_json::to_string(&shell.workspace).unwrap();
                 let sessions: Vec<_> = shell
                     .sessions
-                    .iter()
-                    .map(|(id, s)| (*id, s.read(cx).summary.cwd.clone()))
+                    .live_views()
+                    .map(|(id, s)| (id, s.read(cx).summary.cwd.clone()))
                     .collect();
                 let restored =
                     Workspace::restore(Some(&saved), &sessions, &shell.workspace.project);

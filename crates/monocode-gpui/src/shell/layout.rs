@@ -776,7 +776,7 @@ impl Shell {
                                     .size_full()
                                     .child(self.mono_bounds.layout_probe())
                                     .child(monos)
-                                    .children(self.drop_hint(super::mono_panes::MONO_VIEW, cx))
+                                    .children(self.drop_hint(super::PaneTarget::MonoView, cx))
                                     .children(linked.map(|notice| {
                                         div()
                                             .absolute()
@@ -866,14 +866,14 @@ impl Shell {
         }
         let mut sessions: HashMap<i64, SessionInfo> = self
             .sessions
-            .iter()
+            .live_views()
             .map(|(id, session)| {
                 let summary = &session.read(cx).summary;
                 let info = SessionInfo {
                     title: summary.title.clone().into(),
                     provider: summary.provider.clone(),
                 };
-                (*id, info)
+                (id, info)
             })
             .collect();
         if let Some(m) = &self.monos {

@@ -27,11 +27,11 @@ impl Shell {
             cx.propagate();
             return;
         }
-        let Some(id) = self.workspace.active else {
+        let Some(id) = self.active_session() else {
             cx.propagate();
             return;
         };
-        let Some(session) = self.sessions.get(&id).map(|view| view.read(cx)) else {
+        let Some(session) = self.sessions.view(id).map(|view| view.read(cx)) else {
             cx.propagate();
             return;
         };
@@ -118,7 +118,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, _, _| {
-                assert!(shell.session_summaries[&next].archived);
+                assert!(shell.sessions.summary(next).unwrap().archived);
             })
             .unwrap();
     }

@@ -268,7 +268,7 @@ fn operator_children_are_visible_durable_and_do_not_navigate_by_default(cx: &mut
         .update(cx, |shell, _, cx| {
             assert_eq!(shell.workspace.active, Some(caller));
             assert!(shell.sidebar_session_ids(cx).contains(&child));
-            assert!(!shell.sidebar_hidden_sessions.contains(&child));
+            assert!(!shell.sessions.is_sidebar_hidden(child));
             assert!(!shell.monos.as_ref().unwrap().read(cx).hidden_session(child));
             let view = shell.sessions[&child].read(cx);
             assert_eq!(
@@ -403,8 +403,8 @@ fn operator_archive_delete_and_folder_actions_settle_after_persistence(cx: &mut 
     );
     window
         .update(cx, |shell, _, _| {
-            assert!(shell.session_summaries[&archived].archived);
-            assert!(!shell.session_summaries.contains_key(&deleted));
+            assert!(shell.sessions.summary(archived).unwrap().archived);
+            assert!(!shell.sessions.contains(deleted));
             assert!(shell.workspace.tab_of(deleted).is_none());
             assert!(
                 shell
@@ -460,14 +460,7 @@ fn operator_retries_use_durable_receipts_and_reject_changed_input(cx: &mut TestA
     );
     window
         .update(cx, |shell, _, _| {
-            assert_eq!(
-                shell
-                    .started_by
-                    .values()
-                    .filter(|id| **id == caller)
-                    .count(),
-                1
-            )
+            assert!(shell.sessions.started_by(child) == Some(caller));
         })
         .unwrap();
 }

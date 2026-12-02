@@ -361,7 +361,10 @@ impl Shell {
             if self.rails.children.contains(id) {
                 continue;
             }
-            let label = age_label(self.session_metadata(*id, cx).summary.updated_at, now);
+            let Some(meta) = self.session_metadata(*id, cx) else {
+                continue;
+            };
+            let label = age_label(meta.summary.updated_at, now);
             if previous != Some(label) {
                 rows.push(Row::Heading { label, first });
                 previous = Some(label);
@@ -445,7 +448,7 @@ impl Shell {
                 | Row::ClassicGroupMember { id, .. },
             ) = self.sidebar_list.rows.get(ix)
                 && (self.rails.started.contains_key(id)
-                    || self.orchestration_summaries.contains_key(id))
+                    || self.sessions.orchestration_summary(*id).is_some())
             {
                 self.sidebar_list.state.remeasure_items(ix..ix + 1);
             }
@@ -748,8 +751,8 @@ impl Shell {
             && self.app_search.is_none()
             && !self.mono_active(cx)
             && self.workspace.active.is_some_and(|id| {
-                self.session_summaries.contains_key(&id)
-                    && !self.session_metadata(id, cx).summary.has_messages
+                self.session_metadata(id, cx)
+                    .is_some_and(|m| !m.summary.has_messages)
             })
     }
     pub(super) fn sidebar_filter_button(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -914,7 +917,13 @@ mod tests {
         window
             .update(visual, |shell, _, cx| {
                 assert_eq!(shell.workspace.active, Some(active));
-                assert!(!shell.session_metadata(active, cx).summary.has_messages);
+                assert!(
+                    !shell
+                        .session_metadata(active, cx)
+                        .unwrap()
+                        .summary
+                        .has_messages
+                );
             })
             .unwrap();
         assert!(selected(visual));
@@ -956,7 +965,7 @@ mod tests {
                 summary.title =
                     "A detailed session with a long title that must stay inside its card".into();
                 let id = summary.id;
-                shell.session_details.insert(
+                shell.sessions.set_details(
                     id,
                     monocode_core::store::MobileSessionMetadata {
                         model: Some("gpt-6.1-sol".into()),
@@ -964,10 +973,10 @@ mod tests {
                         ..Default::default()
                     },
                 );
-                shell.session_summaries.insert(id, summary);
+                shell.sessions.register_summary(summary);
                 shell.order.insert(0, id);
                 shell.notify_sidebar(cx);
-                (id, shell.sessions.len())
+                (id, shell.sessions.live_count())
             })
             .unwrap();
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
@@ -1013,8 +1022,8 @@ mod tests {
             visual.run_until_parked();
             window
                 .update(visual, |shell, _, _| {
-                    assert_eq!(shell.sessions.len(), loaded);
-                    assert!(!shell.sessions.contains_key(&id));
+                    assert_eq!(shell.sessions.live_count(), loaded);
+                    assert!(!shell.sessions.is_live(id));
                     let saved = shell.latest_state.lock().unwrap().clone();
                     let restored = Workspace::restore(Some(&saved), &[], "/work/monocode");
                     assert!(!restored.compact_session_cards);
@@ -1436,7 +1445,7 @@ mod tests {
                 let last = summaries[0].id;
                 for summary in summaries {
                     shell.order.push(summary.id);
-                    shell.session_summaries.insert(summary.id, summary);
+                    shell.sessions.register_summary(summary);
                 }
                 shell.workspace.open(first);
                 shell.select_project("/work/many-sessions".into(), window, cx);
@@ -1457,7 +1466,7 @@ mod tests {
                 );
                 assert!(laid_out > 0);
                 assert!(
-                    shell.sessions.len() < 10,
+                    shell.sessions.live_count() < 10,
                     "scrolling the sidebar must not construct off-screen conversations"
                 );
                 assert!(

@@ -137,7 +137,8 @@ impl Shell {
             [id] => (
                 format!(
                     "Delete “{}”?",
-                    self.session_metadata(*id, cx).display_title()
+                    self.session_metadata(*id, cx)
+                        .map_or_else(|| "this conversation".into(), |m| m.display_title())
                 ),
                 "This conversation and its saved settings will be removed permanently.",
             ),
@@ -167,10 +168,10 @@ impl Shell {
     }
 
     fn project_sessions(&self, path: &str) -> Vec<i64> {
-        self.session_summaries
-            .values()
-            .filter(|summary| summary.cwd == path)
-            .map(|summary| summary.id)
+        self.sessions
+            .summaries()
+            .filter(|(_, summary)| summary.cwd == path)
+            .map(|(id, _)| id)
             .collect()
     }
     /// Closes the project's panes and moves to another project if it was current.

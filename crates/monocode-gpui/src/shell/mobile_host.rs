@@ -210,7 +210,7 @@ fn visual_tree(body: &str) -> Result<Value, String> {
     serde_json::to_value(tree).map_err(|e| e.to_string())
 }
 
-fn project_id(path: &str) -> String {
+pub(super) fn project_id(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     for byte in path.bytes() {
         if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
@@ -555,9 +555,9 @@ impl Shell {
     fn mobile_catalog_sessions(&self, paths: &[String], cx: &App) -> Vec<CatalogEntry> {
         self.order
             .iter()
-            .filter(|id| !self.sidebar_hidden_sessions.contains(id))
+            .filter(|id| !self.sessions.is_sidebar_hidden(**id))
             .filter_map(|&id| {
-                let metadata = self.session_metadata(id, cx);
+                let metadata = self.session_metadata(id, cx)?;
                 let summary = metadata.summary;
                 if summary.archived
                     || !summary.has_messages
@@ -573,7 +573,7 @@ impl Shell {
                 let project = paths
                     .iter()
                     .find(|path| monocode_core::files::path_key(path) == key)?;
-                let live = self.sessions.get(&id).map(|view| {
+                let live = self.sessions.view(id).map(|view| {
                     let view = view.read(cx);
                     mobile_catalog::LiveSession {
                         loaded: view.history_loaded(),
@@ -705,7 +705,7 @@ impl Shell {
             .iter()
             .filter(|(_, live)| live.is_none())
             .filter_map(|(mono, _)| mono.session_id)
-            .map(|id| (id, self.session_summaries.get(&id).map(|s| s.updated_at)))
+            .map(|id| (id, self.sessions.summary(id).map(|s| s.updated_at)))
             .collect();
         let mut previews = self.mobile.mono_previews.clone();
         for (mono, live) in &monos {
@@ -884,7 +884,7 @@ impl Shell {
             .find(|(_, persisted)| *persisted == id)
             .map(|(id, _)| *id)
             .or_else(|| self.store.resolve_existing_session_id_cached(id))
-            .filter(|id| self.session_summaries.contains_key(id))
+            .filter(|id| self.sessions.contains(*id))
             .ok_or("Session is no longer available")?;
         Ok(Target::Session(session))
     }
@@ -971,7 +971,7 @@ impl Shell {
         cards
     }
 
-    fn mobile_session_id(&mut self, id: i64) -> String {
+    pub(super) fn mobile_session_id(&mut self, id: i64) -> String {
         if let Some(value) = self.mobile.ids.get(&id) {
             return value.clone();
         }
@@ -1240,7 +1240,7 @@ impl Shell {
                 model: s.model.clone(),
             })
             .unwrap_or_else(|| {
-                let summary = self.session_summaries.get(&session).cloned();
+                let summary = self.sessions.summary(session).cloned();
                 PageLook {
                     mono: name,
                     launches: self.mobile_launches(target, cx),
@@ -1266,7 +1266,7 @@ impl Shell {
         f: impl FnOnce(&Snapshot) -> T,
     ) -> Option<T> {
         let (view, mono) = match target {
-            Target::Session(id) => (self.sessions.get(id)?.clone(), None),
+            Target::Session(id) => (self.sessions.view(*id)?.clone(), None),
             Target::Mono(id) => {
                 let manager = self.monos.as_ref()?.read(cx);
                 let name = manager.roster.get(id).map(|m| m.label());
@@ -1315,7 +1315,7 @@ impl Shell {
                 (found.and_then(|m| m.session_id), found.map(|m| m.label()))
             }
         };
-        let summary = id.and_then(|id| self.session_summaries.get(&id).cloned());
+        let summary = id.and_then(|id| self.sessions.summary(id).cloned());
         let launches = self.mobile_launches(target, cx);
         let store = self.store.clone();
         cx.background_executor().spawn(async move {
@@ -1483,7 +1483,7 @@ impl Shell {
             return;
         };
         let view = match &watch.target {
-            Target::Session(session) => self.sessions.get(session).cloned(),
+            Target::Session(session) => self.sessions.view(*session).cloned(),
             Target::Mono(mono) => self.monos.as_ref().and_then(|m| m.read(cx).open_chat(mono)),
         };
         let Some(view) = view else {
@@ -1721,7 +1721,7 @@ impl Shell {
         let reply = json!({"sessionId": conversation});
         match (method, &target) {
             (AppMethod::SessionCancel, Target::Session(id)) => {
-                if let Some(view) = self.sessions.get(id) {
+                if let Some(view) = self.sessions.view(*id).cloned() {
                     view.update(cx, |v, cx| v.stop_if_busy(cx));
                 }
                 Ok(reply)
@@ -1796,10 +1796,10 @@ impl Shell {
                     return Err("Enter a title under 200 characters".into());
                 }
                 let id = *id;
-                if let Some(summary) = self.session_summaries.get_mut(&id) {
+                if let Some(summary) = self.sessions.summary_mut(id) {
                     summary.title = title.clone();
                 }
-                if let Some(view) = self.sessions.get(&id) {
+                if let Some(view) = self.sessions.view(id).cloned() {
                     view.update(cx, |v, cx| v.rename(title.clone(), cx));
                 }
                 self.remote_write("rename the session", cx, move |s| s.set_title(id, &title));
@@ -1808,7 +1808,10 @@ impl Shell {
                 Ok(reply)
             }
             (AppMethod::SessionArchive, Target::Session(id)) => {
-                if !self.session_metadata(*id, cx).summary.archived {
+                if self
+                    .session_metadata(*id, cx)
+                    .is_some_and(|m| !m.summary.archived)
+                {
                     self.toggle_archive(*id, cx);
                 }
                 Ok(reply)
@@ -1819,7 +1822,7 @@ impl Shell {
             }
             (AppMethod::SessionAnswerQuestion | AppMethod::SessionKeepQuestionOpen, target) => {
                 let view = match target {
-                    Target::Session(id) => self.sessions.get(id).cloned(),
+                    Target::Session(id) => self.sessions.view(*id).cloned(),
                     Target::Mono(mono) => {
                         self.monos.as_ref().and_then(|m| m.read(cx).open_chat(mono))
                     }
@@ -1901,7 +1904,7 @@ impl Shell {
 
     /// A new session from the phone, set up as a new desktop tab would be and
     /// to the phone's model sheet choice, then sent its first message.
-    fn mobile_start(
+    pub(super) fn mobile_start(
         &mut self,
         request: Request,
         finish: impl FnOnce(&mut Shell, Request, Result<Value, String>) + 'static,
@@ -1935,10 +1938,15 @@ impl Shell {
             Ok(prepared) => prepared,
             Err(error) => return finish(self, request, Err(error)),
         };
-        let effort = crate::pickers::preferred_effort(kind.id(), cx);
-        let mut chosen_settings = model_settings(&params);
+        let defaults = session_loading::NewSessionDefaults::read(
+            new_chat_choice::NewChatChoice { kind, model },
+            &cwd,
+            cx,
+        );
+        let chosen_settings = model_settings(&params);
         let stage = self.stage_mobile_attachments(&params, cx);
         let store = self.store.clone();
+        let new_worktree = params["workspaceMode"] == "worktree";
         let work = cx.background_executor().spawn(async move {
             let attachments = stage.await?;
             let root = PathBuf::from(&cwd);
@@ -1951,28 +1959,19 @@ impl Shell {
                 None => None,
             };
             let store = locked(&store)?;
-            let summary = store.create(kind.id(), &cwd)?;
-            let mut settings = session_loading::new_session_settings(
-                store
-                    .desktop_preferences()
-                    .session_defaults(kind.id(), &cwd),
-                model,
-            );
-            settings.access = access;
-            settings.account = account;
-            let effort = session_loading::chosen_effort(&mut chosen_settings).or(effort);
-            session_loading::start_effort(kind, &mut settings, effort);
-            if let Some(fast) = chosen_settings.remove("fast") {
-                settings.fast = fast == "true";
-            }
-            if let Some(thinking) = chosen_settings.remove("thinking") {
-                settings.thinking = Some(thinking == "true");
-            }
-            settings.model_settings.extend(chosen_settings);
-            settings.worktree_cwd = worktree;
-            // A new worktree off HEAD is made on the first send, as automations do.
-            settings.new_worktree = params["workspaceMode"] == "worktree";
-            store.save_agent_settings(summary.id, &settings)?;
+            let (summary, settings) = defaults.create_with(
+                &store,
+                &cwd,
+                session_loading::NewSessionOverrides {
+                    access: Some(access),
+                    account: Some(account),
+                    model_settings: Some(chosen_settings),
+                    merge_model_settings: true,
+                    new_worktree,
+                    worktree_cwd: worktree,
+                    ..Default::default()
+                },
+            )?;
             Ok::<_, String>((summary, settings, attachments))
         });
         cx.spawn(async move |this, cx| {
@@ -1982,7 +1981,7 @@ impl Shell {
                     let id = summary.id;
                     this.mobile.started.insert(id);
                     this.add(summary, cx);
-                    if let Some(view) = this.sessions.get(&id) {
+                    if let Some(view) = this.sessions.view(id).cloned() {
                         view.update(cx, |v, cx| {
                             v.install_transfer(settings, None, cx);
                             v.mobile_submit(text, attachments, cx);
@@ -2043,7 +2042,7 @@ impl Shell {
                 // A habit run's question is in its own session, not the
                 // Mono's chat: the phone opens it as it does a Mono's
                 // sessions, in any project.
-                data: if habit && self.session_summaries.contains_key(&id) {
+                data: if habit && self.sessions.contains(id) {
                     let mut data = self.mobile_notice_session(summary, cx);
                     data["monoId"] = json!(mono);
                     data
@@ -2224,7 +2223,7 @@ impl Shell {
         let resolved = match string(&params, "conversationId") {
             Some(conversation) => self.mobile_target(&conversation, cx).and_then(|target| {
                 let view = match &target {
-                    Target::Session(id) => self.sessions.get(id).cloned(),
+                    Target::Session(id) => self.sessions.view(*id).cloned(),
                     Target::Mono(mono) => {
                         self.monos.as_ref().and_then(|m| m.read(cx).open_chat(mono))
                     }
@@ -2244,8 +2243,8 @@ impl Shell {
                     None => match target {
                         Target::Session(id) => {
                             let summary = self
-                                .session_summaries
-                                .get(&id)
+                                .sessions
+                                .summary(id)
                                 .ok_or("Session is no longer available")?;
                             Ok(ResolvedTarget::SavedSession {
                                 id,
@@ -2262,7 +2261,7 @@ impl Shell {
                                 .ok_or(
                                     "This conversation is still opening on desktop; try again",
                                 )?;
-                            if let Some(summary) = self.session_summaries.get(&id) {
+                            if let Some(summary) = self.sessions.summary(id) {
                                 Ok(ResolvedTarget::SavedSession {
                                     id,
                                     cwd: summary.cwd.clone(),
@@ -2952,7 +2951,8 @@ mod tests {
                     vec![saved],
                     "empty tabs must stay out of the phone's history"
                 );
-                let view = shell.sessions.remove(&saved).unwrap();
+                let summary = shell.sessions.summary(saved).unwrap().clone();
+                shell.sessions.evict_view(saved, cx);
                 let entries = shell.mobile_catalog_sessions(&paths, cx);
                 assert_eq!(entries.len(), 1);
                 assert_eq!(entries[0].id, saved);
@@ -2960,10 +2960,11 @@ mod tests {
                     entries[0].live.is_none(),
                     "history must not need an open desktop view"
                 );
-                shell.sessions.insert(saved, view.clone());
-                shell.sidebar_hidden_sessions.insert(saved);
+                shell.add_loaded(summary, cx);
+                let view = shell.sessions[&saved].clone();
+                shell.sessions.set_sidebar_hidden(saved, true);
                 assert!(ids(shell, cx).is_empty());
-                shell.sidebar_hidden_sessions.remove(&saved);
+                shell.sessions.set_sidebar_hidden(saved, false);
                 view.update(cx, |chat, _| chat.summary.archived = true);
                 assert!(ids(shell, cx).is_empty());
                 shell.sessions[&blank].update(cx, |chat, _| chat.summary.has_messages = true);
@@ -3010,7 +3011,7 @@ mod tests {
         cx.run_until_parked();
         window.update(cx, |shell, window, cx| {
             let store = locked(&shell.store).unwrap();
-            let summary = shell.session_summaries[&id].clone();
+            let summary = shell.sessions.summary(id).unwrap().clone();
             let saved = Saved { id, settings: store.agent_settings(id).unwrap().unwrap(), receipts: Default::default(), rows: store.load(id).unwrap().rows, harness: summary.provider, cwd: summary.cwd, history: None, mono: None, launches: HashMap::new() };
             drop(store);
             let from_disk = saved_snapshot(&saved).usage_limit;
@@ -3029,7 +3030,8 @@ mod tests {
             shell.mobile_session_command(AppMethod::SessionResumeUsage, &params, window, cx).unwrap();
             assert!(shell.sessions[&id].read(cx).settings.usage_limit.is_none());
             assert!(shell.mobile_session_command(AppMethod::SessionResumeUsage, &params, window, cx).unwrap_err().contains("no longer paused"));
-            shell.session_summaries.remove(&id);
+            shell.close_pane(id, window, cx);
+            shell.forget_session(id, cx);
             assert!(shell.mobile_session_command(AppMethod::SessionResumeUsage, &params, window, cx).unwrap_err().contains("no longer available"));
         }).unwrap();
     }
@@ -3282,7 +3284,7 @@ mod tests {
         let (conv_id, mut frames, watch_id) = window
             .update(cx, |shell, _, cx| {
                 // Close/unload the session from `shell.sessions` so the watch starts cold.
-                shell.sessions.remove(&saved_id);
+                shell.sessions.evict_view(saved_id, cx);
                 {
                     let store = locked(&shell.store).unwrap();
                     store

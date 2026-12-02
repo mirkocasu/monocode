@@ -255,7 +255,7 @@ impl Shell {
     fn sync_folder_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((id, anchor)) = self.pending_folder.take()
             && self.workspace.active == Some(id)
-            && self.sessions.contains_key(&id)
+            && self.sessions.is_live(id)
         {
             self.open_folder_picker(id, anchor, window, cx);
         }

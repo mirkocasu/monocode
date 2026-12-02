@@ -198,12 +198,13 @@ pub(super) struct Open {
 }
 impl Shell {
     pub(super) fn observe_session_folders(
-        &mut self,
+        &self,
         view: &Entity<Conversation>,
         id: i64,
         cx: &mut Context<Self>,
+        subscriptions: &mut Vec<Subscription>,
     ) {
-        self.observations.push(cx.subscribe(
+        subscriptions.push(cx.subscribe(
             view,
             move |this, _, event: &crate::conversation::ChooseFolder, cx| {
                 this.pending_folder = Some((id, event.0.clone()));
@@ -218,7 +219,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let project = self.sessions[&id].read(cx).summary.cwd.clone();
+        let Some(project) = self.session_metadata(id, cx).map(|s| s.summary.cwd.clone()) else {
+            return;
+        };
         let folders = self
             .groups
             .get(&project)
@@ -230,7 +233,7 @@ impl Shell {
             &picker,
             window,
             move |this, _, target: &Target, window, cx| {
-                if !matches!(target, Target::Dismiss) && this.sessions.contains_key(&id) {
+                if !matches!(target, Target::Dismiss) && this.sessions.contains(id) {
                     this.update_project_groups(&project, cx, |groups| match target {
                         Target::Existing(folder) => groups.add_to_folder(folder, id),
                         Target::New(name) => {
@@ -240,7 +243,9 @@ impl Shell {
                         }
                         Target::Dismiss => {}
                     });
-                    this.sessions[&id].update(cx, |session, cx| session.folder_chosen(cx));
+                    if let Some(session) = this.sessions.view(id) {
+                        session.update(cx, |session, cx| session.folder_chosen(cx));
+                    }
                     this.invalidate_chrome(cx);
                 }
                 this.close_folder_picker(window, cx);
@@ -258,7 +263,7 @@ impl Shell {
     pub(super) fn close_folder_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(open) = self.folder_picker.take() {
             if self.workspace.active == Some(open.session)
-                && let Some(session) = self.sessions.get(&open.session)
+                && let Some(session) = self.sessions.view(open.session)
             {
                 window.focus(&session.read(cx).input.focus_handle(cx), cx);
             }

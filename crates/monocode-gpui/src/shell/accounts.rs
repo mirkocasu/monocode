@@ -13,7 +13,9 @@ impl Shell {
                             session,
                         } => this.select_provider_account(*kind, id, project, *session, cx),
                         AccountEvent::Removing(kind, id) => {
-                            for view in this.sessions.values() {
+                            let views: Vec<_> =
+                                this.sessions.live_views().map(|(_, v)| v.clone()).collect();
+                            for view in views {
                                 if view.read(cx).summary.provider == kind.id()
                                     && view.read(cx).settings.account.id == *id
                                 {
@@ -25,7 +27,9 @@ impl Shell {
                             }
                         }
                         AccountEvent::Authenticated(kind, id) => {
-                            for view in this.sessions.values() {
+                            let views: Vec<_> =
+                                this.sessions.live_views().map(|(_, v)| v.clone()).collect();
+                            for view in views {
                                 if view.read(cx).summary.provider == kind.id()
                                     && view.read(cx).settings.account.id == *id
                                 {
@@ -71,7 +75,7 @@ impl Shell {
         }
         let profile = center.read(cx).profile(id);
         let view = session
-            .and_then(|id| self.sessions.get(&id).cloned())
+            .and_then(|id| self.sessions.view(id).cloned())
             .or_else(|| {
                 self.monos
                     .as_ref()
@@ -125,13 +129,26 @@ impl Shell {
         }
         let settings = current.settings.for_new_session(profile);
         let cwd = current.summary.cwd.clone();
+        let defaults = session_loading::NewSessionDefaults::read(
+            new_chat_choice::NewChatChoice {
+                kind,
+                model: settings.model.clone(),
+            },
+            &cwd,
+            cx,
+        );
         let store = self.store.clone();
         let revision = self.navigation_revision;
         let work = cx.background_executor().spawn(async move {
             let store = locked(&store)?;
-            let summary = store.create(kind.id(), &cwd)?;
-            store.save_agent_settings(summary.id, &settings)?;
-            Ok::<_, String>((summary, settings))
+            defaults.create_with(
+                &store,
+                &cwd,
+                session_loading::NewSessionOverrides {
+                    base_settings: Some(settings),
+                    ..Default::default()
+                },
+            )
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -139,7 +156,9 @@ impl Shell {
                 Ok((summary, settings)) => {
                     let id = summary.id;
                     this.add(summary, cx);
-                    this.sessions[&id].update(cx, |v, cx| v.install_transfer(settings, None, cx));
+                    if let Some(view) = this.sessions.view(id).cloned() {
+                        view.update(cx, |v, cx| v.install_transfer(settings, None, cx));
+                    }
                     if this.navigation_revision == revision {
                         this.activate_session(id, window, cx);
                     } else {
@@ -246,7 +265,7 @@ mod tests {
                 let state = (
                     target.id.clone(),
                     destination,
-                    shell.sessions.len(),
+                    shell.sessions.live_count(),
                     shell.workspace.active,
                     shell.workspace.tabs().len(),
                 );
@@ -265,7 +284,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, _, cx| {
-                assert_eq!(shell.sessions.len(), original_count);
+                assert_eq!(shell.sessions.live_count(), original_count);
                 assert_eq!(
                     locked(&shell.store).unwrap().sessions().unwrap().len(),
                     original_count
@@ -347,7 +366,7 @@ mod tests {
                     .unwrap()
                     .save_provider_accounts(center.read(cx).book())
                     .unwrap();
-                let count = shell.sessions.len();
+                let count = shell.sessions.live_count();
                 shell.select_provider_account(
                     Kind::Claude,
                     &account.id,
@@ -355,7 +374,7 @@ mod tests {
                     Some(id),
                     cx,
                 );
-                assert_eq!(shell.sessions.len(), count);
+                assert_eq!(shell.sessions.live_count(), count);
                 assert_eq!(shell.sessions[&id].read(cx).settings.account.id, account.id);
                 shell.sessions[&id].update(cx, |v, _| v.summary.has_messages = true);
                 shell.select_provider_account(
@@ -374,7 +393,7 @@ mod tests {
                 let view = shell.sessions[&id].read(cx);
                 assert_eq!(view.settings.account.id, monocode_core::accounts::DEFAULT);
                 assert!(view.settings.usage_limit.is_none());
-                assert_eq!(shell.sessions.len(), count);
+                assert_eq!(shell.sessions.live_count(), count);
             })
             .unwrap();
     }

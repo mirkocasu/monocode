@@ -125,7 +125,7 @@ impl Shell {
     /// The session a pulled-out terminal borrows its scope from: the
     /// focused chat, else the project's last focused one.
     fn terminal_owner(&self) -> Option<i64> {
-        let known = |id: i64| self.session_summaries.contains_key(&id).then_some(id);
+        let known = |id: i64| self.sessions.contains(id).then_some(id);
         self.workspace
             .active
             .and_then(|id| known(self.workspace.session_for_pane(id)))
@@ -140,7 +140,7 @@ impl Shell {
     pub(super) fn drop_dock_terminal(
         &mut self,
         ix: usize,
-        over: Option<(i64, Edge)>,
+        over: Option<(PaneTarget, Edge)>,
         insert: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -155,7 +155,8 @@ impl Shell {
         let Some((term_id, terminal)) = self.dock_terminal_at(&project, ix) else {
             return;
         };
-        let over = over.map(|(target, edge)| (self.resolve_mono_target(target, cx), edge));
+        let over = over
+            .and_then(|(target, edge)| self.resolve_mono_target(target, cx).map(|id| (id, edge)));
         // Never take the shell out of the dock without somewhere to put it:
         // a terminal pane no tab holds is pruned, and its shell stops.
         if insert.is_none()
@@ -613,7 +614,7 @@ mod tests {
                     // Onto the title strip, then onto the chat's right edge.
                     let (over, insert) = match edge {
                         None => (None, Some(shell.visible_tabs(cx).len())),
-                        Some(edge) => (Some((b, edge)), None),
+                        Some(edge) => (Some((PaneTarget::Pane(b), edge)), None),
                     };
                     shell.drop_dock_terminal(0, over, insert, w, cx);
                     assert!(shell.terminal_pane_views.values().any(|t| *t == pulled));

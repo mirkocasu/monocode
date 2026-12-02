@@ -95,7 +95,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         appearance.normalize();
-        for session in self.sessions.values() {
+        for (_, session) in self.sessions.live_views() {
             if session.read(cx).summary.cwd == path {
                 session.update(cx, |session, cx| {
                     session.set_project_appearance(&appearance, cx)

@@ -57,9 +57,7 @@ impl Shell {
                         window.dispatch_action(Box::new(ToggleWorkspaceStyle), cx)
                     }
                     Command::Plan | Command::Operator | Command::Orchestrator => {
-                        if let Some(view) =
-                            this.workspace.active.and_then(|id| this.sessions.get(&id))
-                        {
+                        if let Some(view) = this.active_chat(cx) {
                             view.update(cx, |v, cx| {
                                 v.toggle_mode(
                                     match command {
@@ -226,6 +224,44 @@ mod tests {
                         .text(),
                     ">"
                 )
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn quick_open_mode_toggles_apply_to_host_chat_when_non_chat_pane_is_focused(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _, active) = crate::shell::tests::window(cx);
+        let picker = window
+            .update(cx, |shell, window, cx| {
+                let pane = shell
+                    .workspace
+                    .add_terminal_pane(active, shell.workspace.project.clone());
+                shell.workspace.open(pane);
+                assert_eq!(shell.workspace.active, Some(pane));
+                assert!(shell.sessions.view(pane).is_none());
+                assert!(shell.active_chat(cx).is_some());
+                shell.open_quick_open(true, window, cx);
+                shell.quick_open.as_ref().unwrap().picker.clone()
+            })
+            .unwrap();
+        picker.update(cx, |_, cx| cx.emit(Picked::Command(Command::Plan)));
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, window, cx| {
+                assert!(shell.sessions[&active].read(cx).settings.plan);
+                assert!(!shell.sessions[&active].read(cx).settings.operator);
+                shell.open_quick_open(true, window, cx);
+                shell.quick_open.as_ref().unwrap().picker.clone()
+            })
+            .unwrap()
+            .update(cx, |_, cx| cx.emit(Picked::Command(Command::Operator)));
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(shell.sessions[&active].read(cx).settings.operator);
+                assert!(!shell.sessions[&active].read(cx).settings.plan);
             })
             .unwrap();
     }

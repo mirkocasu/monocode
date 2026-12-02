@@ -15,7 +15,7 @@ mod live_agents;
 mod mobile_host;
 mod mono_panes;
 pub(crate) mod monos;
-mod new_chat_choice;
+pub(crate) mod new_chat_choice;
 #[cfg(test)]
 mod new_chat_choice_tests;
 mod notifications;
@@ -413,14 +413,19 @@ enum DragSource {
     /// A dock terminal pulled off the dock's strip; it has no pane yet.
     DockTerminal(usize),
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PaneTarget {
+    Pane(i64),
+    MonoView,
+}
 impl DragSource {
-    fn session(self) -> i64 {
+    fn session(self) -> Option<i64> {
         match self {
             DragSource::Pane(id)
             | DragSource::Review(id)
             | DragSource::Tab(id)
-            | DragSource::Session(id) => id,
-            DragSource::MonoTab | DragSource::DockTerminal(_) => i64::MIN,
+            | DragSource::Session(id) => Some(id),
+            DragSource::MonoTab | DragSource::DockTerminal(_) => None,
         }
     }
 }
@@ -430,7 +435,7 @@ struct PaneDrag {
     start: Point<Pixels>,
     position: Point<Pixels>,
     active: bool,
-    over: Option<(i64, Edge)>,
+    over: Option<(PaneTarget, Edge)>,
     /// A pane pulled onto the title strip becomes a tab at this index.
     insert: Option<usize>,
 }
@@ -525,11 +530,6 @@ pub(crate) struct Shell {
     app_bridge: Option<monocode_core::mono::bridge::Server>,
     mobile: mobile_host::Mobile,
     app_ledger: monocode_core::app_access::ledger::Ledger,
-    orchestrations: HashMap<i64, orchestration::Run>,
-    /// Each lead's last orchestration, whose agents hang under it in the sidebar.
-    orchestration_summaries: HashMap<i64, monocode_core::orchestration::Summary>,
-    /// Sessions an /operator thread started, by the session that started them.
-    started_by: HashMap<i64, i64>,
     /// The sidebar rails under orchestrators and /operator threads.
     rails: rails::Rails,
     usage_footer: Entity<UsageFooter>,
@@ -572,27 +572,16 @@ pub(crate) struct Shell {
     remote: Arc<monocode_core::remote::Connections>,
     remote_project_picker: Option<remote_projects::Open>,
     remote_refreshing: bool,
-    remote_marks: HashMap<i64, (bool, bool)>,
-    sessions: HashMap<i64, Entity<Conversation>>,
-    /// Lightweight history index; only opened or previewed chats own GPUI entities.
-    session_summaries: HashMap<i64, Session>,
-    draft_sessions: HashSet<i64>,
-    history_recency: HashMap<i64, u64>,
+    sessions: session_loading::SessionRegistry,
     history_clock: u64,
-    session_marks: HashMap<i64, Entity<SessionMark>>,
-    tab_marks: HashMap<i64, Entity<SessionMark>>,
-    /// The live agents card's spinners, apart from the sidebar rows' marks.
-    live_marks: HashMap<i64, Entity<SessionMark>>,
     live_agents_expanded: bool,
     /// Repaints the live agents card when one of its elapsed times changes.
     live_tick: Option<schedule::JobId>,
     /// Milliseconds until the next elapsed label in the live agents card changes.
     live_next_change: u64,
-    busy_sessions: HashSet<i64>,
     notification_state: notifications::State,
     github_star: github_star::State,
     quick: crate::quick_composer::Controller,
-    unseen_finished: HashSet<i64>,
     archiving: HashSet<i64>,
     archive_shortcut_held: bool,
     /// Editors offered by a project's "Open in editor"; `None` while scanning.
@@ -682,9 +671,6 @@ pub(crate) struct Shell {
     pending_project_blanks: HashSet<String>,
     new_tab_task: Option<gpui::Task<()>>,
     worktree_focus: HashMap<String, crate::worktree_switcher::WorktreeFocus>,
-    session_worktrees: HashMap<i64, Option<String>>,
-    session_details: HashMap<i64, monocode_core::store::MobileSessionMetadata>,
-    sidebar_hidden_sessions: HashSet<i64>,
     worktree_returns: HashMap<(String, String), i64>,
     tab_drag: Option<TabDrag>,
     /// Tabs sliding between slots: neighbours making room for a drag and,
@@ -886,7 +872,7 @@ impl Shell {
                     return;
                 }
                 let cwd = git.read(cx).project().to_owned();
-                for view in this.sessions.values() {
+                for (_, view) in this.sessions.live_views() {
                     view.update(cx, |view, cx| view.git_changed(&cwd, cx));
                 }
             },
@@ -894,14 +880,15 @@ impl Shell {
         let resources = cx.new(ResourceMonitor::new);
         let resource_observation = cx.observe(&resources, |_, _, cx| cx.notify());
         let resource_stops = cx.subscribe(&resources, |this, _, StopSession(id), cx| {
-            if let Some(session) = this.sessions.get(id) {
+            if let Some(session) = this.sessions.view(*id) {
                 session.update(cx, |session, cx| session.stop_if_busy(cx));
             } else if let Some(m) = this.monos.clone() {
                 m.update(cx, |m, cx| m.stop_session(*id, cx));
             }
         });
         let worktree_focus = workspace.worktree_focus.clone();
-        let session_worktrees = sidebar_metadata.worktrees;
+        let (sessions, groups, reminders) =
+            session_loading::SessionRegistry::from_metadata(sidebar_metadata);
         let notification_state = notifications::State::new(&workspace, store.clone(), cx);
         let classic_session_search = classic_sidebar::session_search(cx);
         let classic_search_subscription =
@@ -922,9 +909,6 @@ impl Shell {
                 256,
                 monocode_core::store::keys::operator_receipt,
             ),
-            orchestrations: HashMap::new(),
-            orchestration_summaries: sidebar_metadata.orchestrations,
-            started_by: sidebar_metadata.started_by,
             rails: Default::default(),
             usage_footer: cx.new(|cx| UsageFooter::new(active_kind, cx)),
             resources,
@@ -957,28 +941,19 @@ impl Shell {
             remote,
             remote_project_picker: None,
             remote_refreshing: false,
-            remote_marks: HashMap::new(),
-            sessions: HashMap::new(),
-            session_summaries: HashMap::new(),
-            draft_sessions: sidebar_metadata.drafts,
-            history_recency: HashMap::new(),
+            sessions,
             history_clock: 0,
-            session_marks: HashMap::new(),
-            tab_marks: HashMap::new(),
-            live_marks: HashMap::new(),
             live_agents_expanded: false,
             live_tick: None,
             live_next_change: 1000,
-            busy_sessions: HashSet::new(),
             notification_state,
             github_star: Default::default(),
             quick: Default::default(),
-            unseen_finished: HashSet::new(),
             archiving: HashSet::new(),
             archive_shortcut_held: false,
             external_editors: None,
-            groups: sidebar_metadata.groups,
-            reminders: sidebar_metadata.reminders,
+            groups,
+            reminders,
             renaming: None,
             link_dialog: None,
             action_dialog: None,
@@ -1049,9 +1024,6 @@ impl Shell {
             pending_project_blanks: HashSet::new(),
             new_tab_task: None,
             worktree_focus,
-            session_worktrees,
-            session_details: sidebar_metadata.details,
-            sidebar_hidden_sessions: sidebar_metadata.sidebar_hidden,
             worktree_returns: HashMap::new(),
             tab_drag: None,
             tab_shifts: Shifts::default(),
@@ -1212,7 +1184,7 @@ impl Shell {
                 continue;
             }
             this.order.push(summary.id);
-            this.session_summaries.insert(summary.id, summary);
+            this.sessions.register_summary(summary);
         }
         this.init_mobile_host(cx);
         if let Some(id) = this.workspace.active {
@@ -1280,9 +1252,14 @@ impl Shell {
         for &id in &shown {
             self.ensure_session(id, cx);
             self.history_clock += 1;
-            self.history_recency.insert(id, self.history_clock);
+            self.sessions.mark_recency(id, self.history_clock);
         }
-        for (&id, view) in &self.sessions {
+        let live: Vec<_> = self
+            .sessions
+            .live_views()
+            .map(|(id, view)| (id, view.clone()))
+            .collect();
+        for (id, view) in live {
             view.update(cx, |v, cx| {
                 if shown.contains(&id) {
                     v.load(cx);
@@ -1301,22 +1278,19 @@ impl Shell {
     /// Loading history must not turn every session directory into a rail project.
     fn add_loaded(&mut self, summary: Session, cx: &mut Context<Self>) {
         let id = summary.id;
-        if self.sessions.contains_key(&id) {
+        if self.sessions.is_live(id) {
             return;
         }
-        self.session_summaries.insert(id, summary.clone());
-        self.session_marks
-            .insert(id, cx.new(|_| SessionMark::new(summary.provider.clone())));
-        self.tab_marks
-            .insert(id, cx.new(|_| SessionMark::tab(summary.provider.clone())));
+        self.sessions.register_summary(summary.clone());
         let appearance = self.appearance(&summary.cwd);
-        let worktree = self.session_worktrees.get(&id).cloned().flatten();
+        let worktree = self.sessions.worktree(id).flatten().map(str::to_owned);
+        let draft_hint = self.sessions.is_draft(id);
         let view = cx.new(|cx| Conversation::new(summary, self.store.clone(), cx));
         view.update(cx, |view, cx| {
             // Events may arrive before the first asynchronous agent load. Seed
             // the indexed working directory so those events cannot erase it.
             view.restore_worktree(worktree, None, cx);
-            view.draft_hint = self.draft_sessions.contains(&id);
+            view.draft_hint = draft_hint;
             if let Some(bridge) = &self.app_bridge {
                 view.set_app_environment(bridge.environment(id));
             }
@@ -1325,15 +1299,28 @@ impl Shell {
                 transcript.apply_preferences(&self.workspace.preferences, cx)
             });
         });
-        self.observations
-            .push(cx.subscribe(&view, move |this, _, _: &SessionChanged, cx| {
-                let Some(view) = this.sessions.get(&id) else {
+        self.wire_session(view, cx);
+    }
+    pub(super) fn wire_session(&mut self, view: Entity<Conversation>, cx: &mut Context<Self>) {
+        let summary = view.read(cx).summary.clone();
+        let id = summary.id;
+        if self.sessions.is_live(id) {
+            return;
+        }
+        self.sessions.register_summary(summary.clone());
+        let marks = session_loading::SessionMarks {
+            sidebar: cx.new(|_| SessionMark::new(summary.provider.clone())),
+            tab: cx.new(|_| SessionMark::tab(summary.provider.clone())),
+        };
+        let mut subscriptions = vec![
+            cx.subscribe(&view, move |this, _, _: &SessionChanged, cx| {
+                let Some(view) = this.sessions.view(id) else {
                     return;
                 };
-                this.session_worktrees
-                    .insert(id, view.read(cx).settings.worktree_cwd.clone());
+                this.sessions
+                    .set_worktree(id, view.read(cx).settings.worktree_cwd.clone());
                 // A finished turn may have edited files or moved to a worktree.
-                if this.workspace.active == Some(id) {
+                if this.active_session() == Some(id) {
                     this.sync_git(cx);
                     this.git.update(cx, |git, cx| git.nudge(cx));
                 }
@@ -1347,22 +1334,20 @@ impl Shell {
                 this.update_chat_visibility(cx);
                 this.invalidate_chrome(cx);
                 cx.notify();
-            }));
-        self.observations
-            .push(cx.subscribe(&view, |this, _, transfer: &Transfer, cx| {
+            }),
+            cx.subscribe(&view, |this, _, transfer: &Transfer, cx| {
                 this.transfer_response(transfer.clone(), cx)
-            }));
-        self.observations.push(cx.subscribe(
-            &view,
-            move |this, _, event: &crate::conversation::OpenSessionChanges, cx| {
-                let tab = event.0.clone();
-                // The card's pane takes focus, so its review opens beside it.
-                this.pending_review = Some((id, tab));
-                cx.notify();
-            },
-        ));
-        self.observations
-            .push(cx.observe(&view, move |this, _, cx| {
+            }),
+            cx.subscribe(
+                &view,
+                move |this, _, event: &crate::conversation::OpenSessionChanges, cx| {
+                    let tab = event.0.clone();
+                    // The card's pane takes focus, so its review opens beside it.
+                    this.pending_review = Some((id, tab));
+                    cx.notify();
+                },
+            ),
+            cx.observe(&view, move |this, _, cx| {
                 if this
                     .session_preview
                     .as_ref()
@@ -1370,10 +1355,12 @@ impl Shell {
                 {
                     this.sidebar_frame.update(cx, |_, cx| cx.notify());
                 }
-            }));
-        self.observe_orchestration(&view, id, cx);
-        self.observe_session_folders(&view, id, cx);
-        self.sessions.insert(id, view);
+            }),
+        ];
+        self.observe_orchestration(&view, id, cx, &mut subscriptions);
+        self.observe_session_folders(&view, id, cx, &mut subscriptions);
+        self.sessions.wire_view(id, view, marks, subscriptions);
+        self.refresh_session_mark(id, cx);
         self.arm_mobile_watches_for_session(id, cx);
         if !self.order.contains(&id) {
             self.order.push(id);
@@ -1384,12 +1371,16 @@ impl Shell {
     fn sync_review_locks(&mut self, cx: &mut Context<Self>) {
         let running: Vec<(i64, String)> = self
             .sessions
-            .iter()
+            .live_views()
             .filter(|(_, view)| view.read(cx).busy)
-            .map(|(&id, view)| (id, view.read(cx).review.read(cx).session().1.to_owned()))
+            .map(|(id, view)| (id, view.read(cx).review.read(cx).session().1.to_owned()))
             .collect();
-        for (&id, view) in &self.sessions {
-            let review = view.read(cx).review.clone();
+        let reviews: Vec<_> = self
+            .sessions
+            .live_views()
+            .map(|(id, view)| (id, view.read(cx).review.clone()))
+            .collect();
+        for (id, review) in reviews {
             let cwd = review.read(cx).session().1.to_owned();
             let locked = running
                 .iter()
@@ -1399,29 +1390,29 @@ impl Shell {
     }
     fn refresh_session_mark(&mut self, id: i64, cx: &mut Context<Self>) {
         let id = self.workspace.session_for_pane(id);
-        let Some(view) = self.sessions.get(&id) else {
+        let Some(view) = self.sessions.view(id) else {
             return;
         };
         let session = view.read(cx);
         let busy = session.responding();
-        let focused = !self.app_view_open() && self.workspace.active == Some(id);
+        let focused = !self.app_view_open() && self.active_session() == Some(id);
         if busy {
-            self.busy_sessions.insert(id);
-            self.unseen_finished.remove(&id);
+            self.sessions.set_busy(id, true);
+            self.sessions.set_unseen_finished(id, false);
         } else if session.busy {
             // Explicit cancellation is already idle in the UI. The worker is
             // only finishing its save, so it must not announce a completed turn.
-            self.busy_sessions.remove(&id);
-            self.unseen_finished.remove(&id);
-        } else if self.busy_sessions.remove(&id) && !focused && !session.summary.archived {
-            self.unseen_finished.insert(id);
+            self.sessions.set_busy(id, false);
+            self.sessions.set_unseen_finished(id, false);
+        } else if self.sessions.set_busy(id, false) && !focused && !session.summary.archived {
+            self.sessions.set_unseen_finished(id, true);
         }
         if focused || session.summary.archived {
-            self.unseen_finished.remove(&id);
+            self.sessions.set_unseen_finished(id, false);
         }
         let state = if busy {
             MarkState::Working
-        } else if self.unseen_finished.contains(&id) {
+        } else if self.sessions.is_unseen_finished(id) {
             MarkState::Done
         } else {
             MarkState::Idle
@@ -1434,15 +1425,23 @@ impl Shell {
             state
         };
         let provider = session.summary.provider.clone();
-        self.session_marks[&id].update(cx, |mark, cx| mark.set(&provider, state, cx));
-        self.tab_marks[&id].update(cx, |mark, cx| mark.set(&provider, tab_state, cx));
+        if let Some(marks) = self.sessions.marks(id) {
+            let (sidebar, tab) = (marks.sidebar.clone(), marks.tab.clone());
+            sidebar.update(cx, |mark, cx| mark.set(&provider, state, cx));
+            tab.update(cx, |mark, cx| mark.set(&provider, tab_state, cx));
+        }
     }
     fn toggle_archive(&mut self, id: i64, cx: &mut Context<Self>) {
+        let Some(archived) = self
+            .session_metadata(id, cx)
+            .map(|meta| !meta.summary.archived)
+        else {
+            return;
+        };
         if !self.archiving.insert(id) {
             return;
         }
         self.close_preview(cx);
-        let archived = !self.session_metadata(id, cx).summary.archived;
         let store = self.store.clone();
         let work = cx
             .background_executor()
@@ -1453,10 +1452,10 @@ impl Shell {
                 this.archiving.remove(&id);
                 match result {
                     Ok(()) => {
-                        if let Some(summary) = this.session_summaries.get_mut(&id) {
+                        if let Some(summary) = this.sessions.summary_mut(id) {
                             summary.archived = archived;
                         }
-                        if let Some(view) = this.sessions.get(&id) {
+                        if let Some(view) = this.sessions.view(id).cloned() {
                             view.update(cx, |session, cx| {
                                 session.summary.archived = archived;
                                 if archived {
@@ -1468,8 +1467,8 @@ impl Shell {
                         if archived {
                             this.finish_linked_cleanup(id, true, cx);
                         } else if this
-                            .session_summaries
-                            .get(&id)
+                            .sessions
+                            .summary(id)
                             .is_some_and(crate::notifications::github_activity::has_linked_item)
                         {
                             this.ensure_linked_polling(cx);
@@ -1540,8 +1539,9 @@ impl Shell {
                 Ok((summary, settings, prompt)) => {
                     let id = summary.id;
                     this.add(summary, cx);
-                    this.sessions[&id]
-                        .update(cx, |view, cx| view.install_transfer(settings, prompt, cx));
+                    if let Some(view) = this.sessions.view(id).cloned() {
+                        view.update(cx, |view, cx| view.install_transfer(settings, prompt, cx));
+                    }
                     this.order.retain(|s| *s != id);
                     this.order.insert(0, id);
                     if this.navigation_revision == navigation_revision {
@@ -1619,9 +1619,8 @@ impl Shell {
     /// Sidebar.tsx's `gitRoot`: the active session's worktree or folder.
     fn sync_git(&mut self, cx: &mut Context<Self>) {
         let session = self
-            .workspace
-            .active
-            .and_then(|id| self.sessions.get(&self.workspace.session_for_pane(id)))
+            .active_session()
+            .and_then(|id| self.sessions.view(id))
             .map(|view| {
                 let view = view.read(cx);
                 (
@@ -2021,9 +2020,8 @@ impl Shell {
         cx: &App,
     ) -> (Vec<std::path::PathBuf>, Vec<monocode_core::transcript::Row>) {
         let transcript = self
-            .workspace
-            .active
-            .and_then(|id| self.sessions.get(&id))
+            .active_session()
+            .and_then(|id| self.sessions.view(id))
             .map(|session| session.read(cx).transcript.read(cx));
         let mut bases: Vec<std::path::PathBuf> = transcript
             .and_then(|transcript| transcript.file_link_base.as_ref())
@@ -2090,7 +2088,7 @@ impl Shell {
     ) -> AnyElement {
         let title = self
             .sessions
-            .get(&id)
+            .view(id)
             .map(|s| s.read(cx).display_title())
             .or_else(|| self.mono_pane_title(id, cx))
             .or_else(|| self.terminal_pane_title(id, cx))
@@ -2218,7 +2216,7 @@ impl Shell {
             return self.pane_tree(tab, leaves, window, cx);
         }
         drop(layout);
-        let hint = self.drop_hint(id, cx);
+        let hint = self.drop_hint(PaneTarget::Pane(id), cx);
         div()
             .size_full()
             .relative()
@@ -2259,7 +2257,7 @@ impl Shell {
             .pane_drag
             .as_ref()
             .filter(|d| d.active && !matches!(d.source, DragSource::Review(_)))
-            .map(|d| d.source.session());
+            .and_then(|d| d.source.session());
         let (header, leaving) = match (motion, self.pane_motion.as_ref()) {
             (Some(_), Some(m)) => (m.header, m.leaving.clone()),
             _ => (None, Vec::new()),
@@ -2341,7 +2339,7 @@ impl Shell {
                         cx.listener(move |this, _, window, cx| this.focus_pane(id, window, cx)),
                     )
                     .child(content)
-                    .children(self.drop_hint(id, cx))
+                    .children(self.drop_hint(PaneTarget::Pane(id), cx))
                     .into_any_element(),
             );
         }
@@ -2416,7 +2414,7 @@ impl Shell {
             .into_any_element()
     }
     /// PaneDropHint: half the pane washed toward the edge it will take.
-    fn drop_hint(&self, id: i64, cx: &App) -> Option<AnyElement> {
+    fn drop_hint(&self, id: PaneTarget, cx: &App) -> Option<AnyElement> {
         let drag = self.pane_drag.as_ref().filter(|d| d.active)?;
         let (target, edge) = drag.over?;
         if target != id {
@@ -2442,11 +2440,13 @@ impl Shell {
                 line.left_0().right_0().bottom_0().h(px(2.)),
             ),
         };
-        let review_ratio = (drag.source == DragSource::Pane(id))
-            .then(|| self.review_state(id, cx))
-            .flatten()
-            .filter(|state| !state.chat_hidden)
-            .map(|state| state.ratio);
+        let review_ratio = match id {
+            PaneTarget::Pane(id) if drag.source == DragSource::Pane(id) => self
+                .review_state(id, cx)
+                .filter(|state| !state.chat_hidden)
+                .map(|state| state.ratio),
+            _ => None,
+        };
         Some(
             div()
                 .absolute()
@@ -2478,7 +2478,7 @@ impl Shell {
             return self.terminal_pane_surface(id, split, cx);
         }
         let in_split = split.is_some();
-        let chat = self.sessions.get(&id).cloned();
+        let chat = self.sessions.view(id).cloned();
         let now = crate::motion::now(cx);
         let sliding = self
             .review_slide
@@ -2781,9 +2781,8 @@ impl Shell {
     /// newTerminalCwd: the focused session's worktree, else its folder, else
     /// the project.
     fn terminal_cwd(&self, cx: &App) -> String {
-        self.workspace
-            .active
-            .and_then(|id| self.sessions.get(&id))
+        self.active_session()
+            .and_then(|id| self.sessions.view(id))
             .map(|view| {
                 let view = view.read(cx);
                 view.settings
@@ -3244,7 +3243,7 @@ impl Shell {
         self.navigation_revision += 1;
         self.history.record(id);
         self.workspace.open(id);
-        if let Some(view) = self.sessions.get(&id) {
+        if let Some(view) = self.sessions.view(id).cloned() {
             self.workspace.project = view.read(cx).summary.cwd.clone();
             self.workspace
                 .project_focus
@@ -3306,9 +3305,8 @@ impl Shell {
             return;
         }
         let kind = self
-            .workspace
-            .active
-            .and_then(|id| self.sessions.get(&id))
+            .active_session()
+            .and_then(|id| self.sessions.view(id))
             .and_then(|s| Kind::parse(&s.read(cx).summary.provider))
             .unwrap_or(Kind::Codex);
         let defaults = session_loading::NewSessionDefaults::read(
@@ -3339,7 +3337,7 @@ impl Shell {
                 Ok((summary, settings)) => {
                     let id = summary.id;
                     this.add(summary, cx);
-                    if let Some(view) = this.sessions.get(&id) {
+                    if let Some(view) = this.sessions.view(id).cloned() {
                         view.update(cx, |view, cx| view.seed_new_settings(settings, cx));
                     }
                     this.seed_worktree(id, worktree.as_ref(), cx);
@@ -3420,7 +3418,7 @@ impl Shell {
             .filter(|old| {
                 !after.iter().any(|leaf| leaf.id == old.id)
                     && !open.contains(&old.id)
-                    && self.sessions.contains_key(&old.id)
+                    && self.sessions.is_live(old.id)
             })
             .map(|old| {
                 let (edge, to) = enter_from(old);
@@ -3447,7 +3445,7 @@ impl Shell {
         });
     }
     /// The pane under a point and the edge it would take, in the active tab.
-    fn pane_hit(&self, position: Point<Pixels>, cx: &App) -> Option<(i64, Edge)> {
+    fn pane_hit(&self, position: Point<Pixels>, cx: &App) -> Option<(PaneTarget, Edge)> {
         if self.app_view_open() {
             return None;
         }
@@ -3476,8 +3474,12 @@ impl Shell {
                     w: leaf.rect.w * w,
                     h: leaf.rect.h * h,
                 };
-                (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
-                    .then(|| (leaf.id, crate::pane_layout::edge_from_point(x, y, r)))
+                (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h).then(|| {
+                    (
+                        PaneTarget::Pane(leaf.id),
+                        crate::pane_layout::edge_from_point(x, y, r),
+                    )
+                })
             })
     }
     /// titleTabDropFromPoint: the strip slot nearest the pointer.
@@ -3527,16 +3529,19 @@ impl Shell {
             None
         } else {
             self.pane_hit(event.position, cx)
-                .and_then(|(id, edge)| {
-                    if id != source.session()
-                        || matches!(source, DragSource::Review(id) if self.review_state(id, cx).is_some_and(|r| !r.chat_hidden))
-                    {
-                        Some((id, edge))
-                    } else if matches!(source, DragSource::Pane(_)) {
-                        self.session_review_hit(id, event.position, cx)
-                            .map(|edge| (id, edge))
-                    } else {
-                        None
+                .and_then(|(target, edge)| match target {
+                    PaneTarget::MonoView => Some((target, edge)),
+                    PaneTarget::Pane(id) => {
+                        if Some(id) != source.session()
+                            || matches!(source, DragSource::Review(id) if self.review_state(id, cx).is_some_and(|r| !r.chat_hidden))
+                        {
+                            Some((target, edge))
+                        } else if matches!(source, DragSource::Pane(_)) {
+                            self.session_review_hit(id, event.position, cx)
+                                .map(|edge| (target, edge))
+                        } else {
+                            None
+                        }
                     }
                 })
         };
@@ -3554,10 +3559,10 @@ impl Shell {
             drag.insert = insert;
             self.tabs_frame.update(cx, |_, cx| cx.notify());
         }
-        let drop = if matches!(source, DragSource::Session(_)) {
+        let drop = if let DragSource::Session(id) = source {
             let targets = match self.drop_targets.take() {
                 Some(targets) => targets,
-                None => self.sidebar_drop_targets(source.session(), cx),
+                None => self.sidebar_drop_targets(id, cx),
             };
             let drop = self.sidebar_drop_at(event.position, &targets);
             self.drop_targets = Some(targets);
@@ -3593,8 +3598,8 @@ impl Shell {
         if !drag.active {
             return;
         }
-        if let Some(target) = self.sidebar_drop.take() {
-            self.apply_sidebar_drop(drag.source.session(), target, window, cx);
+        if let (Some(id), Some(target)) = (drag.source.session(), self.sidebar_drop.take()) {
+            self.apply_sidebar_drop(id, target, window, cx);
             return;
         }
         let mono = match drag.source {
@@ -3607,9 +3612,11 @@ impl Shell {
         }
         let mut over = drag
             .over
-            .map(|(target, edge)| (self.resolve_mono_target(target, cx), edge));
+            .and_then(|(target, edge)| self.resolve_mono_target(target, cx).map(|id| (id, edge)));
         let mut before = self.active_leaves();
-        let id = drag.source.session();
+        let Some(id) = drag.source.session() else {
+            return;
+        };
         if matches!(drag.source, DragSource::Pane(_))
             && (over.is_some() || drag.insert.is_some())
             && let Some(review) = self.separate_session_review(id, cx)
@@ -3908,19 +3915,26 @@ impl Shell {
             cx.notify();
         }
     }
+    pub(super) fn active_session(&self) -> Option<i64> {
+        self.workspace
+            .active
+            .filter(|id| !self.workspace.is_mono_pane(*id))
+            .map(|id| self.workspace.session_for_pane(id))
+    }
+    pub(super) fn active_chat(&self, cx: &App) -> Option<Entity<Conversation>> {
+        if let Some(monos) = self.monos.as_ref().filter(|m| m.read(cx).active.is_some()) {
+            return monos.read(cx).chat();
+        }
+        let active = self.workspace.active?;
+        if let Some(mono_id) = self.mono_pane_id(active) {
+            return self.monos.as_ref()?.read(cx).open_chat(mono_id);
+        }
+        self.sessions
+            .view(self.workspace.session_for_pane(active))
+            .cloned()
+    }
     fn update_usage_provider(&self, cx: &mut Context<Self>) {
-        let view = self
-            .monos
-            .as_ref()
-            .filter(|_| self.mono_active(cx))
-            .and_then(|m| m.read(cx).chat())
-            .or_else(|| {
-                self.workspace.active.and_then(|id| {
-                    self.sessions
-                        .get(&self.workspace.session_for_pane(id))
-                        .cloned()
-                })
-            });
+        let view = self.active_chat(cx);
         if let Some(view) = view {
             let view = view.read(cx);
             let kind = Kind::from_id(&view.summary.provider);
@@ -3956,7 +3970,7 @@ impl Shell {
             review.update(cx, |r, cx| r.focus_active(window, cx));
             return;
         }
-        if let Some(view) = self.workspace.active.and_then(|id| self.sessions.get(&id)) {
+        if let Some(view) = self.active_session().and_then(|id| self.sessions.view(id)) {
             let focus = view.read(cx).input.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
         } else {
@@ -3976,7 +3990,7 @@ impl Shell {
             self.open_terminal_pane(id, window, cx);
             return;
         }
-        if !self.session_summaries.contains_key(&id) || self.deleting.contains(&id) {
+        if !self.sessions.contains(id) || self.deleting.contains(&id) {
             return;
         }
         self.navigation_revision += 1;
@@ -3987,30 +4001,33 @@ impl Shell {
     /// active tab instead of adding a tab, as in the desktop app.
     fn replace_blank_pane(&mut self, id: i64, cx: &mut Context<Self>) {
         if self.workspace.tab_of(id).is_some()
-            || !self.session_metadata(id, cx).summary.has_messages
+            || !self
+                .session_metadata(id, cx)
+                .is_some_and(|meta| meta.summary.has_messages)
         {
             return;
         }
         let Some(tab) = self.workspace.active_tab() else {
             return;
         };
-        let cwd = &self.session_metadata(id, cx).summary.cwd;
+        let Some(cwd) = self
+            .session_metadata(id, cx)
+            .map(|meta| meta.summary.cwd.clone())
+        else {
+            return;
+        };
         let working_copy = monocode_core::files::path_key(self.session_working_copy(id, cx));
         let blank = |pane: i64| {
-            if self.workspace.is_review_pane(pane) || !self.session_summaries.contains_key(&pane) {
+            if self.workspace.is_review_pane(pane) {
                 return false;
             }
-            let s = self.session_metadata(pane, cx);
-            &s.summary.cwd == cwd
+            let Some(s) = self.session_metadata(pane, cx) else {
+                return false;
+            };
+            s.summary.cwd == cwd
                 && monocode_core::files::path_key(self.session_working_copy(pane, cx))
                     == working_copy
-                && !s.summary.has_messages
-                && !s.busy
-                && !s.has_saved_draft()
-                && self
-                    .sessions
-                    .get(&pane)
-                    .is_none_or(|v| v.read(cx).input.read(cx).text().is_empty())
+                && self.is_blank_session(pane, cx)
         };
         let focused = self.workspace.tab_focus(tab);
         let Some(pane) = std::iter::once(focused)
@@ -4244,18 +4261,7 @@ impl Shell {
         if let Some(id) = self.order.iter().copied().find(|id| {
             self.workspace.tab_of(*id).is_none()
                 && self.pane_in_project_scope(*id, &self.workspace.project, cx)
-                && {
-                    let s = self.session_metadata(*id, cx);
-                    !s.summary.archived
-                        && !s.summary.has_messages
-                        && !s.busy
-                        && !s.has_saved_draft()
-                }
-                && self
-                    .sessions
-                    .get(id)
-                    .is_none_or(|v| v.read(cx).input.read(cx).text().is_empty())
-                && self.review_state(*id, cx).is_none_or(|r| r.tabs.is_empty())
+                && self.is_blank_session(*id, cx)
         }) {
             self.activate_session(id, window, cx);
         } else {
@@ -4342,7 +4348,7 @@ impl Shell {
                                 groups.add_to_folder(folder, id)
                             });
                         }
-                        if let Some(view) = this.sessions.get(&id) {
+                        if let Some(view) = this.sessions.view(id).cloned() {
                             view.update(cx, |view, cx| view.seed_new_settings(settings, cx));
                         }
                         this.seed_worktree(id, copy.as_ref(), cx);
@@ -5127,9 +5133,8 @@ impl Shell {
             return menu;
         }
         let title = |id: &i64| {
-            self.session_summaries
-                .get(id)
-                .map(|_| self.session_metadata(*id, cx).display_title())
+            self.session_metadata(*id, cx)
+                .map(|m| m.display_title())
                 .unwrap_or_default()
         };
         match target {
@@ -5206,21 +5211,16 @@ impl Shell {
                 ];
                 // Closing a tab keeps its session; archive also hides it from
                 // the active history while preserving everything on disk.
-                if let Some(id) = tab.session().filter(|id| {
-                    self.session_summaries.contains_key(id)
-                        && self.session_metadata(*id, cx).summary.has_messages
-                }) {
+                if let Some((_id, meta)) = tab
+                    .session()
+                    .and_then(|id| self.session_metadata(id, cx).map(|m| (id, m)))
+                    .filter(|(_, m)| m.summary.has_messages)
+                {
+                    let archived = meta.summary.archived;
                     items.extend([
                         MenuItem::Separator,
-                        MenuAction::new(
-                            "archive",
-                            if self.session_metadata(id, cx).summary.archived {
-                                "Unarchive"
-                            } else {
-                                "Archive"
-                            },
-                        )
-                        .into(),
+                        MenuAction::new("archive", if archived { "Unarchive" } else { "Archive" })
+                            .into(),
                         MenuAction::new("delete", "Delete").danger().into(),
                     ]);
                 }
@@ -5711,7 +5711,7 @@ impl Shell {
             let Ok(Some(store)) = this.update_in(cx, |this, window, cx| {
                 if this.session_hover != Some(id)
                     || this.menu.is_some()
-                    || !this.session_summaries.contains_key(&id)
+                    || !this.sessions.contains(id)
                     || !anchor
                         .get()
                         .is_some_and(|bounds| bounds.contains(&window.mouse_position()))
@@ -5726,7 +5726,7 @@ impl Shell {
                 });
                 this.sidebar_frame.update(cx, |_, cx| cx.notify());
                 // An already-open conversation has its own live metadata.
-                (!this.sessions.contains_key(&id)).then(|| this.store.clone())
+                (!this.sessions.is_live(id)).then(|| this.store.clone())
             }) else {
                 return;
             };
@@ -5875,14 +5875,16 @@ impl Shell {
         };
         let compact = nested || self.workspace.compact_session_cards;
         let side = if nested || !compact { 14. } else { 16. };
-        if let Some(mark) = self.session_marks.get(&id) {
+        if let Some(mark) = self.sessions.sidebar_mark(id) {
             mark.update(cx, |mark, cx| mark.set_size(side, cx));
         }
         let work_item = self.work_item_badge(id, compact, cx);
         let has_badges = work_item.is_some()
             || mode.is_some()
             || self.automation_state.session_automations.contains_key(&id);
-        let session = self.session_metadata(id, cx);
+        let Some(session) = self.session_metadata(id, cx) else {
+            return div().into_any_element();
+        };
         let active = self.selected_sessions.contains(&id)
             || (self.workspace.active == Some(id)
                 && !self.mono_active(cx)
@@ -5897,10 +5899,10 @@ impl Shell {
         let (model, branch, workspace_label) = if compact {
             (SharedString::default(), None, String::new())
         } else {
-            let saved = self.session_details.get(&id);
+            let saved = self.sessions.details(id);
             let live = self
                 .sessions
-                .get(&id)
+                .view(id)
                 .and_then(|view| view.read(cx).sidebar_details());
             let (model, branch) = live.unwrap_or_else(|| {
                 (
@@ -5912,9 +5914,9 @@ impl Shell {
                 )
             });
             let cwd = self
-                .session_worktrees
-                .get(&id)
-                .and_then(|cwd| cwd.as_deref())
+                .sessions
+                .worktree(id)
+                .flatten()
                 .unwrap_or(&session.summary.cwd);
             let branch = branch
                 .or_else(|| saved.and_then(|data| data.branch.clone()))
@@ -5928,8 +5930,9 @@ impl Shell {
             (model, branch, workspace_label)
         };
         let pinned = session.summary.pinned;
+        let unseen = self.sessions.is_unseen_finished(id);
         let mark = {
-            let mark = match self.session_marks.get(&id) {
+            let mark = match self.sessions.sidebar_mark(id) {
                 Some(mark) if self.sidebar_uncached() => div()
                     .size(px(side))
                     .flex_shrink_0()
@@ -5938,6 +5941,12 @@ impl Shell {
                 Some(mark) => mark
                     .clone()
                     .cached(StyleRefinement::default().size(px(side)).flex_shrink_0())
+                    .into_any_element(),
+                None if unseen => div()
+                    .id(("session-done", id as usize))
+                    .role(Role::Image)
+                    .aria_label("Done")
+                    .child(icon("check-circle-2", 14.).text_color(rgb(crate::ui::DONE)))
                     .into_any_element(),
                 None => provider_icon(&session.summary.provider, side).into_any_element(),
             };
@@ -6273,10 +6282,10 @@ impl Shell {
                     .items_center()
                     .gap_1()
                     .text_color(content(0.5))
-                    .children(self.session_marks.get(&id).cloned())
+                    .children(self.sessions.sidebar_mark(id).cloned())
                     .child("Working…")
                     .into_any()
-            } else if detailed && self.unseen_finished.contains(&id) {
+            } else if detailed && self.sessions.is_unseen_finished(id) {
                 div()
                     .flex()
                     .items_center()
@@ -6323,9 +6332,9 @@ impl Shell {
             .start(monocode_core::time::now_ms());
         let monos = self.monos.as_ref().map(|m| m.read(cx));
         let workers: HashSet<i64> = self
-            .orchestration_summaries
-            .values()
-            .flat_map(|summary| summary.tasks.iter().filter_map(|task| task.session))
+            .sessions
+            .orchestration_summaries()
+            .flat_map(|(_, summary)| summary.tasks.iter().filter_map(|task| task.session))
             .collect();
         // No selected worktree means the whole project, as in the desktop
         // sidebar. Tab restoration still uses the stricter execution scope.
@@ -6337,7 +6346,7 @@ impl Shell {
             .filter_map(|&id| {
                 #[cfg(test)]
                 self.sidebar_list.count_listable_check();
-                let summary = self.session_metadata(id, cx).summary;
+                let summary = self.session_metadata(id, cx)?.summary;
                 (summary.cwd == self.workspace.project
                     && summary.has_messages
                     && !workers.contains(&id)
@@ -6349,25 +6358,27 @@ impl Shell {
         let shown: HashSet<_> = listed
             .iter()
             .map(|&(_, id)| id)
-            .filter(|id| !self.sidebar_hidden_sessions.contains(id))
+            .filter(|id| !self.sessions.is_sidebar_hidden(*id))
             .collect();
         let mut ids: Vec<_> = listed
             .into_iter()
             .filter(|&(_, id)| {
                 (shown.contains(&id)
                     || self
-                        .started_by
-                        .get(&id)
-                        .is_some_and(|caller| shown.contains(caller)))
+                        .sessions
+                        .started_by(id)
+                        .is_some_and(|caller| shown.contains(&caller)))
                     && self.filter_session(id, start, cx)
                     && (self.query.is_empty()
                         || if self.workspace.classic_layout {
                             self.classic_session_matches_query(id, cx)
-                        } else {
-                            let s = self.session_metadata(id, cx).summary;
+                        } else if let Some(meta) = self.session_metadata(id, cx) {
+                            let s = meta.summary;
                             format!("{} {}", s.title, s.provider)
                                 .to_lowercase()
                                 .contains(&self.query)
+                        } else {
+                            false
                         })
             })
             .collect();
@@ -6883,7 +6894,7 @@ impl Shell {
             .iter()
             .copied()
             .filter(|id| !review(id).is_some_and(|r| r.chat_hidden))
-            .filter(|id| self.session_summaries.contains_key(id))
+            .filter(|id| self.sessions.contains(*id))
             .collect();
         let mut files = Vec::new();
         for id in &leaves {
@@ -6907,7 +6918,10 @@ impl Shell {
         let file_focused =
             !session_focused || (self.tab_review_focused(tab, cx) && review(&focus).is_some());
         let title = |id: &i64| {
-            let title = self.session_metadata(*id, cx).display_title();
+            let title = self
+                .session_metadata(*id, cx)
+                .map(|m| m.display_title())
+                .unwrap_or_default();
             if title == "New session" {
                 String::new()
             } else {
@@ -6949,11 +6963,14 @@ impl Shell {
                     mark,
                 });
             }
-            if sessions.contains(&id) {
-                let session = self.session_metadata(id, cx);
+            if let Some(session) = sessions
+                .contains(&id)
+                .then(|| self.session_metadata(id, cx))
+                .flatten()
+            {
                 let lit = session.responding()
                     || session.needs_approval()
-                    || self.unseen_finished.contains(&id);
+                    || self.sessions.is_unseen_finished(id);
                 let title = title(&id);
                 panes.push(TabPane {
                     key: (id, false),
@@ -6990,15 +7007,17 @@ impl Shell {
     fn pane_mark(&self, mark: &PaneMark, active: bool) -> AnyElement {
         let ink = content(if active { 1. } else { 0.5 });
         let mark = match mark {
-            PaneMark::Session(provider, lit) => match lit.and_then(|id| self.tab_marks.get(&id)) {
-                Some(mark) => mark
-                    .clone()
-                    .cached(StyleRefinement::default().size(px(14.)))
-                    .into_any_element(),
-                None => provider_icon(provider, 14.)
-                    .opacity(if active { 1. } else { 0.55 })
-                    .into_any_element(),
-            },
+            PaneMark::Session(provider, lit) => {
+                match lit.and_then(|id| self.sessions.tab_mark(id)) {
+                    Some(mark) => mark
+                        .clone()
+                        .cached(StyleRefinement::default().size(px(14.)))
+                        .into_any_element(),
+                    None => provider_icon(provider, 14.)
+                        .opacity(if active { 1. } else { 0.55 })
+                        .into_any_element(),
+                }
+            }
             PaneMark::File(Some(name)) => {
                 crate::file_icons::file_type_icon(name, false, false, 14.)
             }
@@ -7164,7 +7183,10 @@ impl Shell {
     fn pane_tile(&self, mark: &PaneMark, live: bool) -> (Face, AnyElement) {
         match mark {
             PaneMark::Session(provider, lit) => {
-                match lit.filter(|_| live).and_then(|id| self.tab_marks.get(&id)) {
+                match lit
+                    .filter(|_| live)
+                    .and_then(|id| self.sessions.tab_mark(id))
+                {
                     Some(view) => (
                         Face::Neutral,
                         view.clone()
@@ -7200,15 +7222,14 @@ impl Shell {
         if let Some(title) = self.dragged_terminal_title(drag.source, cx) {
             return Some(terminal_drag_ghost(drag.position, title));
         }
-        let id = drag.source.session();
+        let id = drag.source.session()?;
         let review = (matches!(drag.source, DragSource::Review(_))
             || self.workspace.is_review_pane(id))
         .then(|| self.review_state(id, cx))
         .flatten()
         .and_then(|r| r.tabs.get(r.active));
         let owner = self.workspace.session_for_pane(id);
-        self.session_summaries.get(&owner)?;
-        let session = self.session_metadata(owner, cx);
+        let session = self.session_metadata(owner, cx)?;
         let title = if let Some(tab) = review {
             tab.label()
         } else if self.workspace.is_review_pane(id) {
@@ -7268,18 +7289,12 @@ impl Shell {
         tabs > 1
             || self.workspace.is_split(tab)
             || self.workspace.iter_tab_leaf_ids(tab).any(|id| {
-                self.session_summaries.contains_key(&id) && {
-                    let s = self.session_metadata(id, cx);
-                    s.summary.has_messages
-                        || s.busy
-                        || s.has_saved_draft()
-                        || self
-                            .sessions
-                            .get(&id)
-                            .is_some_and(|v| !v.read(cx).input.read(cx).text().is_empty())
-                } || self
-                    .review_state(id, cx)
-                    .is_some_and(|r| !r.tabs.is_empty())
+                if self.sessions.contains(id) {
+                    !self.is_blank_session(id, cx)
+                } else {
+                    self.review_state(id, cx)
+                        .is_some_and(|r| !r.tabs.is_empty())
+                }
             })
     }
     fn start_tab_drag(&mut self, id: TitleTab, event: &MouseDownEvent, cx: &mut Context<Self>) {
@@ -7596,10 +7611,7 @@ impl Shell {
             .retain(|id, _| self.workspace.tabs().contains(id));
         let mut copies = HashMap::new();
         for id in tabs.iter().filter_map(|tab| tab.session()) {
-            if self
-                .session_summaries
-                .contains_key(&self.workspace.session_for_pane(id))
-            {
+            if self.sessions.contains(self.workspace.session_for_pane(id)) {
                 let copy = self.tab_copy(id, cx);
                 // Moving focus inside a tab rolls its title and shuffles its
                 // tiles whatever the open/close Tab animations setting says;
@@ -7619,8 +7631,8 @@ impl Shell {
             .enumerate()
             .filter_map(|(ix, tab)| {
                 tab.session().and_then(|id| {
-                    self.session_summaries
-                        .contains_key(&self.workspace.session_for_pane(id))
+                    self.sessions
+                        .contains(self.workspace.session_for_pane(id))
                         .then_some((ix, id))
                 })
             })
@@ -7655,8 +7667,8 @@ impl Shell {
                 let draft = self
                     .workspace
                     .iter_tab_leaf_ids(id)
-                    .filter(|pane| self.session_summaries.contains_key(pane))
-                    .any(|pane| self.session_metadata(pane, cx).has_saved_draft());
+                    .filter_map(|pane| self.session_metadata(pane, cx))
+                    .any(|meta| meta.has_saved_draft());
                 let tab = div()
                     .id(("tab", id as usize))
                     .debug_selector(move || format!("title-tab-{id}"))
@@ -7923,10 +7935,7 @@ impl Shell {
                     // A closed conversation stays loaded, so its copy still reads.
                     let headline = key
                         .session()
-                        .filter(|id| {
-                            self.session_summaries
-                                .contains_key(&self.workspace.session_for_pane(*id))
-                        })
+                        .filter(|id| self.sessions.contains(self.workspace.session_for_pane(*id)))
                         .map(|id| {
                             let copy = self.tab_copy(id, cx);
                             [
@@ -8125,12 +8134,8 @@ impl Shell {
     }
     fn render_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(id) = self.pending_composer_focus.take()
-            && self
-                .workspace
-                .active
-                .map(|pane| self.workspace.session_for_pane(pane))
-                == Some(id)
-            && let Some(view) = self.sessions.get(&id)
+            && self.active_session() == Some(id)
+            && let Some(view) = self.sessions.view(id)
         {
             self.review_focused = false;
             window.focus(&view.read(cx).input.focus_handle(cx), cx);
@@ -8447,7 +8452,11 @@ impl Shell {
                 cx.listener(|this, _: &MoveProjectForward, _, cx| this.move_current_project(1, cx)),
             )
             .on_action(cx.listener(|this, _: &SwitchModel, window, cx| {
-                if let Some(view) = this.workspace.active.and_then(|id| this.sessions.get(&id)) {
+                if let Some(view) = this
+                    .active_session()
+                    .and_then(|id| this.sessions.view(id))
+                    .cloned()
+                {
                     view.update(cx, |v, cx| v.toggle_recent_models(window, cx));
                 }
             }))
@@ -8515,7 +8524,10 @@ impl Shell {
                 }
                 // `Session: Stop` when no menu is open to close.
                 if this.menu.is_none()
-                    && let Some(view) = this.workspace.active.and_then(|id| this.sessions.get(&id))
+                    && let Some(view) = this
+                        .active_session()
+                        .and_then(|id| this.sessions.view(id))
+                        .cloned()
                 {
                     view.update(cx, |v, cx| v.stop_if_busy(cx));
                 }
@@ -8888,12 +8900,12 @@ mod tests {
         window
             .update(cx, |shell, window, cx| {
                 assert!(
-                    shell.unseen_finished.contains(&a),
+                    shell.sessions.is_unseen_finished(a),
                     "a reply completed in the background"
                 );
                 shell.open(a, window, cx);
                 assert!(
-                    !shell.unseen_finished.contains(&a),
+                    !shell.sessions.is_unseen_finished(a),
                     "opening it restores the provider mark"
                 );
             })
@@ -8913,13 +8925,13 @@ mod tests {
                 summary.has_messages = true;
                 let id = summary.id;
                 shell.order.push(id);
-                shell.session_summaries.insert(id, summary);
+                shell.sessions.register_summary(summary);
                 let anchor = AnchorSlot::default();
                 anchor.set(Some(Bounds::new(
                     window.mouse_position() - gpui::point(px(5.), px(5.)),
                     gpui::size(px(20.), px(20.)),
                 )));
-                let count = shell.sessions.len();
+                let count = shell.sessions.live_count();
                 shell.hover_session(id, anchor, true, true, window, cx);
                 assert!(shell.session_preview.is_none());
                 (id, count)
@@ -8935,8 +8947,8 @@ mod tests {
                     shell.session_preview.as_ref().map(|preview| preview.id),
                     Some(id)
                 );
-                assert_eq!(shell.sessions.len(), count);
-                assert!(!shell.sessions.contains_key(&id));
+                assert_eq!(shell.sessions.live_count(), count);
+                assert!(!shell.sessions.is_live(id));
             })
             .unwrap();
     }
@@ -9134,7 +9146,7 @@ mod tests {
                 let active = shell.workspace.active.unwrap();
                 assert!(![a, b].contains(&active));
                 assert!(!shell.sessions[&active].read(cx).summary.has_messages);
-                assert!(shell.sessions.contains_key(&a) && shell.sessions.contains_key(&b));
+                assert!(shell.sessions.is_live(a) && shell.sessions.is_live(b));
                 assert!(shell.history.back.iter().all(|id| *id == b));
                 assert!(shell.history.forward.is_empty());
                 let saved = locked(&shell.store).unwrap().ui_state().unwrap().unwrap();
@@ -9226,8 +9238,8 @@ mod tests {
                 assert_eq!(
                     shell
                         .sessions
-                        .values()
-                        .filter(|s| s.read(cx).summary.cwd == "/work/empty")
+                        .live_views()
+                        .filter(|(_, s)| s.read(cx).summary.cwd == "/work/empty")
                         .count(),
                     1
                 );
@@ -9392,8 +9404,8 @@ mod tests {
                 let saved = serde_json::to_string(&shell.workspace).unwrap();
                 let summaries: Vec<_> = shell
                     .sessions
-                    .iter()
-                    .map(|(id, s)| (*id, s.read(cx).summary.cwd.clone()))
+                    .live_views()
+                    .map(|(id, s)| (id, s.read(cx).summary.cwd.clone()))
                     .collect();
                 let restored = Workspace::restore(Some(&saved), &summaries, "/work/monocode");
                 assert_eq!(restored.project_focus["/work/monocode"], b);
@@ -9465,14 +9477,14 @@ mod tests {
                 shell.close(id, w, cx);
                 shell.open(b, w, cx);
                 shell.select_project("/work/empty".into(), w, cx);
-                (id, shell.sessions.len())
+                (id, shell.sessions.live_count())
             })
             .unwrap();
         cx.run_until_parked();
         window
             .update(cx, |shell, _, cx| {
                 assert_eq!(blank(shell, cx), first);
-                assert_eq!(shell.sessions.len(), count);
+                assert_eq!(shell.sessions.live_count(), count);
                 assert!(shell.workspace.tabs().contains(&first));
             })
             .unwrap();
@@ -10014,11 +10026,9 @@ mod tests {
             .update(cx, |shell, _, cx| {
                 // One entity drawn in both the sidebar and the cached tab strip
                 // only repaints along one path, freezing the tab's spinner.
-                assert_ne!(
-                    shell.tab_marks[&a].entity_id(),
-                    shell.session_marks[&a].entity_id()
-                );
-                assert!(shell.tab_marks[&a].read(cx).state() == MarkState::Working);
+                let marks = shell.sessions.marks(a).unwrap();
+                assert_ne!(marks.tab.entity_id(), marks.sidebar.entity_id());
+                assert!(marks.tab.read(cx).state() == MarkState::Working);
             })
             .unwrap();
     }
@@ -12259,7 +12269,7 @@ mod tests {
         window
             .update(cx, |shell, _, _| {
                 let drag = shell.pane_drag.as_ref().unwrap();
-                assert_eq!(drag.over, Some((new, Edge::Bottom)));
+                assert_eq!(drag.over, Some((PaneTarget::Pane(new), Edge::Bottom)));
             })
             .unwrap();
         cx.simulate_mouse_up(below, MouseButton::Left, Modifiers::default());
@@ -13077,7 +13087,7 @@ mod tests {
                 shell.close(b, w, cx);
                 assert!(shell.workspace.tabs().is_empty());
                 assert!(shell.workspace.active.is_none());
-                assert_eq!(shell.sessions.len(), 2);
+                assert_eq!(shell.sessions.live_count(), 2);
                 shell.open(b, w, cx);
                 assert_eq!(shell.workspace.tabs(), vec![b]);
             })

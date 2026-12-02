@@ -729,7 +729,10 @@ impl Shell {
             .order
             .iter()
             .copied()
-            .filter(|id| self.session_metadata(*id, cx).summary.cwd == project)
+            .filter(|id| {
+                self.session_metadata(*id, cx)
+                    .is_some_and(|m| m.summary.cwd == project)
+            })
             .collect();
         let sessions = self
             .workspace
@@ -741,10 +744,7 @@ impl Shell {
                     .leaf_ids()
                     .into_iter()
                     .filter_map(|id| {
-                        if !self.session_summaries.contains_key(&id) {
-                            return None;
-                        }
-                        let session = self.session_metadata(id, cx);
+                        let session = self.session_metadata(id, cx)?;
                         (session.summary.cwd == project).then(|| TabSession {
                             id,
                             tab: *tab,
@@ -771,12 +771,12 @@ impl Shell {
             match event {
                 Event::Metadata(paths) => {
                     for (id, path) in paths {
-                        this.session_worktrees.insert(*id, path.clone());
-                        if let Some(session) = this.sessions.get(id) {
+                        this.sessions.set_worktree(*id, path.clone());
+                        if let Some(session) = this.sessions.view(*id).cloned() {
                             let path = session.update(cx, |session, cx| {
                                 session.restore_worktree(path.clone(), None, cx)
                             });
-                            this.session_worktrees.insert(*id, path);
+                            this.sessions.set_worktree(*id, path);
                         }
                     }
                     this.sync_git(cx);
@@ -865,15 +865,19 @@ impl Shell {
                                 this.schedule_preview_close(window, cx);
                             }
                         }))
-                        .child(self.sessions.get(&id).map_or_else(
+                        .child(self.sessions.view(id).map_or_else(
                             || {
-                                session_preview::render(
-                                    self.session_metadata(id, cx).summary,
-                                    preview.data.as_ref(),
-                                    self.unseen_finished.contains(&id),
-                                )
+                                self.session_metadata(id, cx)
+                                    .map(|meta| {
+                                        session_preview::render(
+                                            meta.summary,
+                                            preview.data.as_ref(),
+                                            self.sessions.is_unseen_finished(id),
+                                        )
+                                    })
+                                    .unwrap_or_else(|| div().into_any_element())
                             },
-                            |view| view.read(cx).preview(self.unseen_finished.contains(&id)),
+                            |view| view.read(cx).preview(self.sessions.is_unseen_finished(id)),
                         )),
                 )
                 .into_any_element(),

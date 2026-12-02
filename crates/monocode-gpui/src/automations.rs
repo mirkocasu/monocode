@@ -398,20 +398,20 @@ impl Automations {
         .detach();
     }
     fn begin(&mut self, template: Option<Template>, cx: &mut Context<Self>) {
-        let preferences = cx.try_global::<crate::settings::Preferences>();
-        let kind = preferences
-            .and_then(|p| p.project_providers.get(&self.cwd))
-            .and_then(|p| p.provider.as_deref())
-            .or_else(|| preferences.and_then(|p| p.default_provider.as_deref()))
-            .and_then(Kind::parse)
-            .unwrap_or(Kind::Codex);
-        let model = preferences
-            .and_then(|p| p.project_providers.get(&self.cwd))
-            .and_then(|p| p.models.get(kind.id()))
-            .or_else(|| preferences.and_then(|p| p.default_models.get(kind.id())))
-            .cloned()
-            .unwrap_or_default();
-        let mut draft = Automation::new(self.cwd.clone(), kind.id().into(), model);
+        let choice = cx
+            .try_global::<crate::settings::Preferences>()
+            .map(|prefs| crate::shell::new_chat_choice::resolve(prefs, &self.cwd))
+            .unwrap_or_else(|| {
+                crate::shell::new_chat_choice::resolve(
+                    &crate::settings::Preferences::default(),
+                    &self.cwd,
+                )
+            });
+        let mut draft = Automation::new(
+            self.cwd.clone(),
+            choice.kind.id().into(),
+            choice.model.unwrap_or_default(),
+        );
         if let Some(template) = template {
             draft.name = template.name;
             draft.prompt = template.prompt;
@@ -1498,5 +1498,23 @@ mod tests {
             .unwrap();
         assert_eq!(saved.id, legacy_id);
         assert_eq!(saved.triggers[0].actor, "anyone");
+    }
+
+    #[gpui::test]
+    fn begin_uses_new_chat_choice_and_skips_hidden_providers(cx: &mut TestAppContext) {
+        let (window, _) = open(cx);
+        cx.update(|cx| {
+            let mut prefs = crate::settings::Preferences::default();
+            prefs.hidden_providers = vec!["codex".into()];
+            cx.set_global(prefs);
+        });
+        window
+            .update(cx, |view, _, cx| {
+                view.begin(None, cx);
+                let editor = view.editor.as_ref().expect("draft editor opened");
+                assert_ne!(editor.draft.harness, "codex");
+                assert_eq!(editor.draft.harness, "claude");
+            })
+            .unwrap();
     }
 }
