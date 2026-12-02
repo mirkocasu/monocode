@@ -1,4 +1,5 @@
-//! Small perspective scene renderer. Geometry stays in Rust and paints through GPUI paths.
+//! Small perspective scene renderer. Geometry stays in Rust and paints through
+//! GPUI paths.
 use gpui::{Path, PathBuilder, Pixels, Point, point, px};
 use monocode_core::visual::{Camera, Geometry, SceneObject, ThemeColor};
 

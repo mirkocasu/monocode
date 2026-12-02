@@ -1,5 +1,5 @@
-//! Native counterpart of AutomationsView: persisted list, example gallery,
-//! trigger editor and run history. All scheduling lives in monocode-core.
+//! Automations: persisted list, example gallery, trigger editor and run
+//! history. All scheduling lives in monocode-core.
 use crate::ui::AnchorSlot;
 use crate::ui::{icon, icon_button, provider_icon};
 use crate::{

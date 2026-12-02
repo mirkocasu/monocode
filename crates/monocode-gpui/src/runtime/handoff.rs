@@ -1,4 +1,4 @@
-//! App.tsx / handoffTurn.ts's bounded recap from the outgoing bound provider.
+//! The bounded recap a provider switch takes from the outgoing provider.
 use super::*;
 use monocode_core::agent::{AccessMode, Decision, Handoff, ProviderSwitch};
 use monocode_core::transcript::edited_paths;
@@ -80,9 +80,9 @@ pub(super) fn prepare(
             for event in events {
                 match event {
                     Event::Text(text) => {
-                        // The retained packet is at most 1,800 characters.
-                        // Ignore an unhelpful oversized recap without
-                        // introducing another provider failure condition.
+                        // Read at most 64 KiB of the recap; the brief kept from it is
+                        // limited to 1,800 characters. An oversized recap is cut,
+                        // not failed, so the switch adds no provider failure.
                         if brief.len() < 64 * 1024 {
                             let mut end = text.len().min(64 * 1024 - brief.len());
                             while !text.is_char_boundary(end) {

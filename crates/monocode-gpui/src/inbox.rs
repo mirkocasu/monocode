@@ -1,5 +1,5 @@
-//! Inbox: the original provider rail and work-item detail surface, backed by
-//! the native adapters and the desktop app's existing credential files.
+//! Inbox: the provider rail and work-item detail surface, backed by the native
+//! adapters and the desktop app's existing credential files.
 mod actions;
 mod avatar;
 mod connections;

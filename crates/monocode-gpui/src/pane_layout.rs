@@ -1,8 +1,7 @@
-//! Port of src/features/workspace/model/layout.ts: a tab's split tree.
-//! Same-direction splits share a group so new panes divide space equally
-//! until a sash moves. A pane dropped on another pane's edge reorders
-//! same-axis siblings, nests a perpendicular split, or relocates into the
-//! target's group. Splits are addressed by their child-index path.
+//! A tab's split tree. Same-direction splits share a group so new panes divide
+//! space equally until a sash moves. A pane dropped on another pane's edge
+//! reorders same-axis siblings, nests a perpendicular split, or relocates into
+//! the target's group. Splits are addressed by their child-index path.
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

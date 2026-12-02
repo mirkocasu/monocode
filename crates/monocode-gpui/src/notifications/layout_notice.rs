@@ -1,4 +1,4 @@
-//! Native counterpart of NewLayoutNotice.tsx rendered directly from shell workspace state.
+//! The new-layout notice, rendered directly from the shell's workspace state.
 use crate::theme::*;
 use gpui::{AnyElement, App, ClickEvent, FontWeight, Role, Window, div, prelude::*, px};
 

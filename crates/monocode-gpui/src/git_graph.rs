@@ -1,7 +1,6 @@
-//! Port of src/features/source-control/model/gitGraph.ts, itself derived from
-//! Visual Studio Code's `scmHistory.ts` (MIT, Copyright (c) Microsoft
-//! Corporation). Previous row `output` lanes become the next row's `input`;
-//! curves are SVG arcs, not cubics.
+//! The commit graph's lanes, derived from Visual Studio Code's `scmHistory.ts`
+//! (MIT, Copyright (c) Microsoft Corporation). Previous row `output` lanes
+//! become the next row's `input`; curves are SVG arcs, not cubics.
 use gpui::{Hsla, Path, PathBuilder, Pixels, Point, Window, point, px};
 use std::collections::HashMap;
 
@@ -100,8 +99,8 @@ fn current_ref_ids(commits: &[GraphCommit]) -> (Option<String>, Option<String>) 
         remote.map(|(n, k)| ref_id(n, k)),
     )
 }
-/// The TS color map: every ref, colorless ones kept, with the current branch
-/// and its upstream colored.
+/// Every ref, colorless ones kept, with the current branch and its upstream
+/// colored.
 fn build_color_map(commits: &[GraphCommit]) -> HashMap<String, Option<u32>> {
     let mut map = HashMap::new();
     let (local, remote) = current_ref_ids(commits);

@@ -1,4 +1,4 @@
-//! MediaPreview's PDF reader: a continuous column of pages. Only the pages
+//! The PDF reader: a continuous column of pages. Only the pages
 //! near the viewport are rasterised, at the pixel size they are shown, and a
 //! rebuilt file replaces them in place without losing the reader's position.
 use super::{

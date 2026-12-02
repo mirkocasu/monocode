@@ -1385,7 +1385,7 @@ fn paint_rail(
             cursor_color,
         ));
         let (add, del) = crate::theme::diff_markers();
-        // Git's layer is above the cursor/diagnostic layer in editorGit.ts.
+        // Git's layer sits above the cursor and diagnostic layers.
         for change in &code.analysis.changes {
             let row = code.row(change.from);
             let top = code.top(row, i.line_height);

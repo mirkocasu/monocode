@@ -503,7 +503,7 @@ impl Accounts {
             }))
             .into_any_element()
     }
-    /// ProviderAccountSubtitle: "Pro · email", the email blurred until clicked.
+    /// "Pro · email", the email blurred until clicked.
     pub(crate) fn subtitle(&self, kind: Kind, id: &str, cx: &mut Context<Self>) -> Option<Div> {
         let identity = self.data.read(cx).identity_for(kind, id)?;
         if identity.plan.is_none() && identity.email.is_none() {
@@ -791,7 +791,7 @@ pub(crate) struct PickerTarget<'a> {
     pub session: Option<i64>,
 }
 
-/// Back arrow and title, as at the top of React's account popovers.
+/// Back arrow and title at the top of an account popover.
 fn back_header(
     id: &'static str,
     label: &'static str,
@@ -826,7 +826,7 @@ fn back_header(
         )
 }
 
-/// identityOrganizationTag: "Jane's Organization" is a personal workspace.
+/// "Jane's Organization" is a personal workspace.
 fn organization_tag(identity: &accounts::Identity) -> Option<String> {
     let name = identity.organization.as_deref()?.trim();
     if name.is_empty() {
@@ -838,7 +838,8 @@ fn organization_tag(identity: &accounts::Identity) -> Option<String> {
     }
 }
 
-/// React's barClass, shared with the footer chip and usage cards.
+/// The colour of a usage bar: danger from 90%, warning from 80%. Shared by
+/// the footer chip and the account cards.
 pub(crate) fn bar_color(used: f64) -> gpui::Hsla {
     if used >= 90. {
         gpui::rgb(crate::ui::DANGER).into()
@@ -849,7 +850,7 @@ pub(crate) fn bar_color(used: f64) -> gpui::Hsla {
     }
 }
 
-/// AccountStatusLabel: "● Ready" or "● Exhausted back in 31m".
+/// The account status: "● Ready" or "● Exhausted back in 31m".
 pub(crate) fn status_label(status: &Status) -> Div {
     let (dot, ink) = match status.tone {
         Tone::Ready => (crate::ui::tinted(crate::ui::SUCCESS, 1.), content(0.6)),
@@ -890,7 +891,7 @@ pub(crate) fn status_label(status: &Status) -> Div {
         }))
 }
 
-/// UsageMeter with React's short "5h · 3h 10m" title for account rows.
+/// A usage meter with the short "5h · 3h 10m" title used in account rows.
 fn meter(w: &usage::Window, now: i64, show_remaining: bool) -> Div {
     let presentation = WindowPresentation::new(w, now, show_remaining);
     let reset = match w.resets_at {

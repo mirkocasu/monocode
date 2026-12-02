@@ -296,7 +296,6 @@ fn tile_lifted(
         .child(mark)
 }
 
-/// A single mark on a tile.
 pub(crate) fn mark_tile(size: &TileSize, face: Face, mark: impl IntoElement) -> Div {
     tile_lifted(size, 0., face, mark.into_any_element(), 0., 0.).flex_shrink_0()
 }
@@ -467,7 +466,8 @@ pub(crate) fn title_tab_plate(selected: bool, hovered: bool) -> Div {
         .bg(title_tab_fill(selected, hovered))
 }
 
-/// A file tab's tile: its type icon on a neutral tile, or the compare mark for a diff.
+/// A file tab's tile: its type icon on a neutral tile, or the compare mark
+/// for a diff.
 pub(crate) fn file_tile(name: Option<&str>) -> Div {
     neutral_tile(match name {
         Some(name) => crate::file_icons::file_type_glyph(name, 14., tile_ink()),

@@ -29,8 +29,8 @@ impl DisclosureMotion {
             rotation_from: if opening { 0. } else { 1. },
         }
     }
-    /// .zen-phase-body: the whole body reveals over 320ms, with an
-    /// independent 220ms CSS `ease` fade.
+    /// The whole body reveals over 320ms, with an independent 220ms `ease`
+    /// fade.
     pub fn phase(group: usize, opening: bool, now: Instant) -> Self {
         Self {
             group: Some(group),

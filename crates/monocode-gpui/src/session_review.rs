@@ -1,4 +1,4 @@
-//! SessionReview.tsx: the latest turn's recorded workspace changes, under its
+//! The latest turn's recorded workspace changes, under its
 //! reply, with Undo, Keep and Review. The checkpoint runs off the UI thread.
 use crate::ui::icon;
 use crate::{
@@ -103,7 +103,7 @@ impl SessionReview {
         self.reread = false;
         self._load = None;
     }
-    /// sessionReviewCache.startTurn: a new turn clears the card until it settles.
+    /// A new turn clears the card until it settles.
     pub(crate) fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
         if self.busy == busy {
             return;
@@ -211,7 +211,7 @@ impl SessionReview {
     }
 }
 
-/// The header's text buttons: h-7 px-2.5 at 11px, ink 50%.
+/// The header's text buttons: 28px high at 11px, ink 50%.
 fn text_button(id: &'static str, label: &'static str, enabled: bool) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
@@ -232,7 +232,7 @@ fn text_button(id: &'static str, label: &'static str, enabled: bool) -> gpui::St
         .child(label)
 }
 
-/// DiffCounts: `+a -d` at 11px semibold, both shown even when zero.
+/// `+a -d` at 11px semibold, both shown even when zero.
 fn counts(additions: i64, deletions: i64, gap: f32) -> gpui::Div {
     div()
         .flex_shrink_0()

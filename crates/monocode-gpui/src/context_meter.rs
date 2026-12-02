@@ -1,7 +1,7 @@
 use crate::theme::*;
 use gpui::{Bounds, PathBuilder, canvas, div, fill, point, prelude::*, px, size};
 
-/// ContextMeter.tsx: 14px, 2px stroke, 25% track, clockwise from twelve.
+/// A 14px ring with a 2px stroke over a 25% track, filling clockwise from twelve.
 pub(crate) fn ring(ratio: f32) -> impl IntoElement {
     let color = if ratio >= 0.9 {
         gpui::rgb(crate::ui::DANGER).into()

@@ -31,8 +31,8 @@ enum Capture {
     Color(SyntaxKind),
 }
 
-/// Tree-sitter capture names → the editor's syntax kinds, matching the Lezer
-/// tag groups in editorLanguage.ts.
+/// Tree-sitter capture names → the editor's syntax kinds, matching the tag
+/// groups of the QuickJS highlighter.
 fn capture(name: &str, attribute_is_property: bool) -> Capture {
     let group = |name: &str| name.split('.').next().unwrap_or(name).to_owned();
     Capture::Color(match name {
@@ -450,8 +450,8 @@ fn folds(tree: &Tree, text: &str) -> Vec<Fold> {
     folds
 }
 
-/// Error and missing nodes left by the parser's recovery, worded as
-/// editorLint.ts words Lezer's.
+/// Error and missing nodes left by the parser's recovery, worded like the
+/// QuickJS linter's diagnostics.
 fn diagnostics(tree: &Tree, text: &str) -> Vec<Diagnostic> {
     let mut found = Vec::new();
     if text.len() > crate::file_editor::limits::MAX_LINT_BYTES || !tree.root_node().has_error() {
@@ -1089,7 +1089,7 @@ pub fn fence() void {
         // Fixing it clears them on the incremental pass.
         let fixed = "const a = {\n  b: 1,\n};\nfunction g() {}\n";
         assert!(session.analyze(fixed, None).diagnostics.is_empty());
-        // Rust is highlighted but, as in editorLint.ts, not linted.
+        // Rust is highlighted but, as with the QuickJS linter, not linted.
         assert!(
             Session::new("a.rs")
                 .unwrap()

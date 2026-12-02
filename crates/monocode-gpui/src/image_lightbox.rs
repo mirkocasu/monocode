@@ -1,4 +1,4 @@
-//! Native port of `src/shared/ui/ImageLightbox.tsx`.
+//! The image lightbox: zoom, pan and close for one image.
 use crate::motion::zoom;
 use crate::theme::{black, white};
 use crate::ui::icon;
@@ -633,7 +633,7 @@ mod tests {
             })
             .unwrap();
         visual.simulate_keystrokes(&format!("{modifier}-0"));
-        // Double-click a real image hitbox, then drag without a CSS transition.
+        // Double-click a real image hitbox, then drag with no easing in between.
         visual.simulate_event(gpui::MouseDownEvent {
             button: MouseButton::Left,
             position: pointer,

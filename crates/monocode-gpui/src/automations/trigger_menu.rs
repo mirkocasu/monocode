@@ -1,4 +1,4 @@
-//! The searchable, two-level trigger picker from AutomationsView.
+//! The searchable, two-level trigger picker of the automations editor.
 //! Connection state comes from the retained Inbox snapshot; opening this menu
 //! never authenticates a provider or performs a network request.
 use super::*;

@@ -149,8 +149,8 @@ impl ProjectPreference {
 }
 
 impl ProjectRule {
-    /// Read the exact React preference schema, including indefinite null mutes.
-    /// Invalid fields are ignored, as in loadNotificationPreferences.
+    /// Read the shared preference schema, including indefinite null mutes.
+    /// Invalid fields are ignored.
     pub fn from_preferences(preferences: &Value, project: &str, category: &str) -> Self {
         ProjectPreference::from_json(&preferences[project]).rule(category)
     }
@@ -385,7 +385,8 @@ impl Target {
 }
 
 /// First nonempty paragraph with collapsed whitespace, capped at 240 UTF-16
-/// code units like the web UI. Never split a Unicode scalar while truncating.
+/// code units (JavaScript's string length). Never split a Unicode scalar while
+/// truncating.
 pub fn clip_body(text: &str) -> String {
     let mut paragraph = Vec::new();
     for line in text.lines() {

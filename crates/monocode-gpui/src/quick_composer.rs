@@ -1,7 +1,7 @@
-//! QuickComposer.tsx: the Spotlight-style panel opened by the global shortcut
-//! and the menu bar. It floats over other apps without activating MonoCode,
-//! keeps its draft across a dismiss, and opens its pickers below the toolbar
-//! so the prompt never moves.
+//! The Spotlight-style panel opened by the global shortcut and the menu bar.
+//! It floats over other apps without activating MonoCode, keeps its draft
+//! across a dismiss, and opens its pickers below the toolbar so the prompt
+//! never moves.
 use crate::composer_attachments::Attachments;
 use crate::ui::AnchorSlot;
 use crate::ui::{icon, provider_icon};
@@ -31,7 +31,7 @@ const MAX_HEIGHT: f32 = 520.;
 const RADIUS: f32 = 16.;
 /// Tallest the prompt grows before it scrolls.
 const PROMPT_MAX_HEIGHT: f32 = 220.;
-/// useQuickPickerMotion: the card's height tween, and the picker's fade-in.
+/// The card's height tween, and the picker's fade-in.
 const PICKER_RESIZE: f32 = 0.24;
 const PICKER_FADE_DELAY: f32 = 0.04;
 const PICKER_FADE: f32 = 0.18;
@@ -195,7 +195,7 @@ enum Picker {
     Branch,
 }
 
-/// quickWorkspace.ts: the working copy a launch starts in.
+/// The working copy a launch starts in.
 #[derive(Clone, Default)]
 struct Workspace {
     new_worktree: bool,
@@ -232,8 +232,8 @@ pub(crate) struct QuickComposer {
     busy: bool,
     shown: bool,
     card: AnchorSlot,
-    /// useQuickPickerMotion: the card's painted height, and the picker and
-    /// start of the tween that carries it to the newly measured height.
+    /// The card's painted height, and the picker and start of the tween that
+    /// carries it to the newly measured height.
     height: f32,
     motion_picker: Option<Picker>,
     motion: Option<(std::time::Instant, f32)>,
@@ -565,8 +565,8 @@ impl QuickComposer {
                 self.picker_events =
                     Some(
                         cx.subscribe_in(&list, window, |this, _, picked: &ModelPicked, _, cx| {
-                            // As Tauri's selector: picking keeps it open, so the
-                            // effort beneath can follow the new model.
+                            // Picking keeps it open, so the effort beneath can
+                            // follow the new model.
                             this.set_model(picked.0, picked.1.clone(), cx);
                             if let Some(list) = this.models.clone() {
                                 let (kind, model) = (this.kind, this.model.clone());
@@ -721,7 +721,6 @@ impl QuickComposer {
         self.close_picker(window, cx);
     }
 
-    // useQuickAttachments: files, pasted images and screenshots.
     fn attaching(&self) -> bool {
         self.capturing || self.attachments.reading
     }
@@ -809,7 +808,7 @@ impl QuickComposer {
     /// Returns the card's height this frame, the picker's fade, and whether
     /// the card is mid-tween and must be held to that height.
     fn picker_motion(&mut self, window: &mut Window, cx: &App) -> (f32, f32, bool) {
-        // The probe sits inside the 1px border on each side.
+        // The probe sits inside the card's 1px border, so add it back.
         let natural = self.card.get().map(|b| f32::from(b.size.height) + 2.);
         if self.motion_picker != self.picker {
             self.motion_picker = self.picker;
@@ -1591,7 +1590,7 @@ impl QuickComposer {
             )
             .into_any_element()
     }
-    /// QuickModelSelector.tsx's footer: fast mode, the effort, and a reset.
+    /// The footer: fast mode, the effort, and a reset.
     fn effort(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let model = self
             .models

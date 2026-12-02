@@ -260,7 +260,6 @@ impl Notes {
         cx.notify();
     }
 
-    /// How many notes the list holds, once it has loaded.
     pub(crate) fn count(&self) -> Option<usize> {
         (!self.loading).then_some(self.notes.len())
     }

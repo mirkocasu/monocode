@@ -1,4 +1,4 @@
-//! FileTree.tsx: the Explorer header, project root row and lazily listed
+//! The Explorer: its header, project root row and lazily listed
 //! tree with Git colours, inline create/rename, clipboard, context menu,
 //! dropped files and VS Code-style keyboard navigation. Directory reads and
 //! every file operation run off the UI thread.
@@ -187,9 +187,10 @@ pub(crate) struct Explorer {
     show_excluded: bool,
     expanded: HashSet<String>,
     selected: Option<String>,
-    /// loadExpanded / loadSelected: remembered per project for the session.
+    /// Expanded folders and the selection, remembered per project for the
+    /// session.
     saved: HashMap<String, Saved>,
-    /// listCachedDir: the last listing of each folder, or its error.
+    /// The last listing of each folder, or its error.
     dirs: HashMap<String, Result<Vec<DirEntry>, String>>,
     reading: HashSet<String>,
     naming: Option<NameMode>,
@@ -367,7 +368,7 @@ impl Explorer {
         cx.notify();
         true
     }
-    /// notifyDirsChanged on window focus.
+    /// Re-reads the loaded folders when the window gets focus.
     pub(crate) fn resume(&mut self, cx: &mut Context<Self>) {
         if self.enabled {
             self.refresh_loaded(cx);
@@ -611,7 +612,7 @@ impl Explorer {
             self.push_children(&entry.path, depth + 1, lines, cx);
         }
     }
-    /// NameRow and its NameIssueView.
+    /// The name field's row and its issue line.
     fn push_name(&self, depth: usize, is_dir: bool, lines: &mut Vec<Line>, cx: &App) {
         lines.push(Line::Name { depth, is_dir });
         let value = self.name_input.read(cx).text().to_string();
@@ -972,7 +973,7 @@ impl Explorer {
     fn paste(&mut self, at: String, window: &mut Window, cx: &mut Context<Self>) {
         let dest = self.create_parent(Some(&at));
         let Some(clip) = self.clip.clone() else {
-            // clipboardFilePaths: files copied in Finder.
+            // Files copied in Finder.
             let paths: Vec<PathBuf> = cx
                 .read_from_clipboard()
                 .map(|item| {

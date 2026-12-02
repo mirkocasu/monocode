@@ -33,7 +33,6 @@ pub(super) fn plain_action(
         .cursor_pointer()
         .child(label)
 }
-/// The green of the tick that confirms a copy.
 pub(super) const COPIED: Hsla = Hsla {
     h: 0.396,
     s: 0.72,

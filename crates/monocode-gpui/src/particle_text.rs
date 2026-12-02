@@ -1,4 +1,4 @@
-//! ParticleText.tsx: reveal the new title while the previous glyphs drift away.
+//! Reveals the new title while the previous glyphs drift away.
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Element, ElementId, Font, Global, GlobalElementId, Hsla,
     InspectorElementId, LayoutId, Pixels, PlatformTextSystem, RenderGlyphParams, ShapedLine, Size,
@@ -139,7 +139,7 @@ fn fit_text(text: &str, style: &LabelStyle, window: &Window) -> ShapedLine {
 }
 
 /// Rasterization happens once per changed title, never on animation frames.
-/// Composite glyph alpha before sampling the same 1.5 CSS-pixel grid as canvas.
+/// Composite glyph alpha before sampling a 1.5-pixel grid.
 fn sample_text(
     line: &ShapedLine,
     size: Size<Pixels>,
@@ -244,7 +244,7 @@ impl State {
         }
         if changed {
             let previous = std::mem::replace(&mut self.shown, text.to_owned());
-            // A second change restarts from the last target, as shownRef does.
+            // A second change restarts from the last target.
             self.transition = None;
             if !cx.reduce_motion() && bounds.size.width > px(0.) && bounds.size.height > px(0.) {
                 let previous = fit_text(&previous, &style, window);

@@ -1,4 +1,4 @@
-//! Stationary notification glass, matching GlassBackdrop and the native popover.
+//! Stationary notification glass, matching the native popover.
 use crate::theme::*;
 use gpui::{Div, canvas, div, prelude::*, px};
 

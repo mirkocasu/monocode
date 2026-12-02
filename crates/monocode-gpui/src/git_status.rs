@@ -1,8 +1,7 @@
 //! The project's Git status, shared by the right panel and the title bar:
-//! GitChangesPanel's `useDiffIndex`, useGitFileStatuses and
-//! useProjectDiffStats over one off-thread reader. Reads never overlap; a
-//! read requested meanwhile runs once the current one returns, and only a
-//! changed snapshot notifies.
+//! the diff index, file statuses and diff stats over one off-thread reader.
+//! Reads never overlap; a read requested meanwhile runs once the current one
+//! returns, and only a changed snapshot notifies.
 //!
 //! A [`GitChanged`] says what changed, so a view that shows only branches
 //! ignores a saved file and one that lists folders ignores a stage. What the
@@ -135,8 +134,7 @@ pub(crate) struct StatusMap {
     pub files: HashMap<String, FileStatus>,
     pub dirs: HashMap<String, FileStatus>,
 }
-/// useGitFileStatuses's `buildStatusMaps`: each folder takes its most
-/// significant descendant status.
+/// Each folder takes its most significant descendant status.
 pub(crate) fn status_maps(index: &DiffIndex, root: &str) -> StatusMap {
     let mut map = StatusMap::default();
     for file in &index.files {
@@ -161,8 +159,7 @@ fn parent(path: &str) -> &str {
 type Versions = HashMap<String, scm::FileDiffVersion>;
 
 pub(crate) struct ProjectGit {
-    /// The active session's working folder (its worktree, if it has one):
-    /// Sidebar.tsx's `gitRoot`.
+    /// The active session's working folder (its worktree, if it has one).
     project: String,
     pub index: Option<Arc<DiffIndex>>,
     pub statuses: StatusMap,

@@ -213,7 +213,7 @@ fn gate(key: &str) -> Arc<Mutex<()>> {
 pub(crate) fn index(cwd: &str) -> Option<Arc<DiffIndex>> {
     with(|memory| memory.index(cwd)).flatten()
 }
-/// rememberIndex: recent checkouts open on their last snapshot, within
+/// Recent checkouts open on their last snapshot, within
 /// [`LIMIT`] checkouts and 20,000 files.
 pub(crate) fn remember_index(cwd: &str, index: Arc<DiffIndex>) {
     with(|memory| memory.put_index(cwd, index));

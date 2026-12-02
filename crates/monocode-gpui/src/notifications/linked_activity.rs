@@ -1,4 +1,5 @@
-//! LinkedWorkItemUpdateNotice: shell-local card on the active session surface.
+//! The linked work item update notice: shell-local card on the active session
+//! surface.
 use super::github_activity::GithubActivity;
 use crate::{
     schedule::{self, Next, Rule},

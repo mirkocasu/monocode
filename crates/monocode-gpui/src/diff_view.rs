@@ -1,8 +1,8 @@
-//! UnifiedDiffView.tsx and unifiedDiffDocument.ts: every file's hunks in one
-//! virtualized review, with sticky file headers, a fixed gutter beside code
-//! lanes that scroll horizontally together, hunk navigation, per-file and
-//! per-hunk staging, and line comments for the chat. Highlighting runs off
-//! the UI thread, one file at a time, only for files that are on screen.
+//! Every file's hunks in one virtualized review, with sticky file headers, a
+//! fixed gutter beside code lanes that scroll horizontally together, hunk
+//! navigation, per-file and per-hunk staging, and line comments for the chat.
+//! Highlighting runs off the UI thread, one file at a time, only for files
+//! that are on screen.
 use crate::ui::AnchorSlot;
 use crate::ui::icon;
 use crate::{
@@ -38,7 +38,6 @@ const OVERDRAW: f32 = 600.;
 /// Drawn lines stay cached this many rows around the viewport, more than the
 /// list draws, so hovering never lays one out again.
 const KEEP_DRAWN_ROWS: usize = 2 * (OVERDRAW / LINE) as usize;
-/// `--code-font-size`.
 const CODE_SIZE: f32 = 12.5;
 
 actions!(diff_review, [PreviousHunk, NextHunk]);
@@ -50,7 +49,7 @@ pub(crate) fn bind(cx: &mut App) {
     ]);
 }
 
-/// UnifiedDiffFileModel.
+/// One file of the review.
 #[derive(Clone)]
 pub(crate) struct DiffFile {
     pub id: SharedString,
@@ -263,7 +262,7 @@ type DrawnLine = (
     Arc<[(std::ops::Range<usize>, HighlightStyle)]>,
 );
 
-/// highlightDiffFile: the old and new sides as two documents, mapped back
+/// The old and new sides as two documents, mapped back
 /// to their lines. Indexed by block, then line.
 fn highlight_file(path: &str, blocks: &[Block]) -> Option<Vec<Vec<Vec<HighlightSpan>>>> {
     let mut old: Vec<(usize, usize, String)> = Vec::new();
@@ -380,7 +379,7 @@ impl DiffView {
         let weak = cx.weak_entity();
         list.set_scroll_handler(move |_, _, cx| {
             let _ = weak.update(cx, |this, cx| {
-                // A wheel or drag ends a pending jump, as React's capture does.
+                // A wheel or drag ends a pending jump.
                 this.pending = None;
                 cx.notify();
             });
@@ -712,7 +711,7 @@ impl DiffView {
             }))
             .into_any_element()
     }
-    /// currentHunkIndex.
+    /// The hunk at the top of the view.
     fn current_hunk(&self) -> Option<usize> {
         let top = self.top_px() + FILE_HEADER + 8.;
         let mut found = None;
@@ -778,7 +777,7 @@ impl DiffView {
         self.char_width.set(Some(width));
         width
     }
-    /// `--diff-code-min-width`: `calc((maxColumns + 2)ch + 24px)`.
+    /// The code lane's minimum width: the longest line plus two columns and 24px.
     fn code_width(&self) -> f32 {
         (self.max_columns as f32 + 2.) * self.char_width.get().unwrap_or(7.5) + 24.
     }
@@ -793,8 +792,8 @@ impl DiffView {
     fn clamp_scroll_x(&mut self) {
         self.scroll_x = self.scroll_x.clamp(0., self.max_scroll_x());
     }
-    /// Runs before the list sees the wheel. Any wheel ends a pending jump,
-    /// as React's `stopJump`. Each gesture keeps to the axis it started on:
+    /// Runs before the list sees the wheel. Any wheel ends a pending jump.
+    /// Each gesture keeps to the axis it started on:
     /// a sideways one scrolls the code lanes and never the list, a vertical
     /// one never drifts the lanes. Returns whether it took the event.
     fn wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) -> bool {
@@ -1476,7 +1475,7 @@ fn blur() -> impl IntoElement {
     .size_full()
 }
 
-/// DiffCounts: `+a −d` at 11px medium, nothing when unchanged.
+/// `+a −d` at 11px medium, nothing when unchanged.
 pub(crate) fn diff_counts(additions: u32, deletions: u32) -> AnyElement {
     if additions == 0 && deletions == 0 {
         return div().into_any_element();
@@ -1506,7 +1505,7 @@ pub(crate) fn diff_counts(additions: u32, deletions: u32) -> AnyElement {
         .into_any_element()
 }
 
-/// UnifiedDiffView's IconButton: 24px, 45% ink, 30% when disabled.
+/// A 24px icon button: 45% ink, 30% when disabled.
 fn tool_button(
     id: impl Into<gpui::ElementId>,
     label: &'static str,

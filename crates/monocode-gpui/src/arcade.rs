@@ -1,4 +1,4 @@
-//! React's Pac-man and Snake engines, painted with GPUI rather than a web view.
+//! The Pac-man and Snake boards, run by the arcade engine and painted with GPUI.
 use crate::js_service::{ArcadeEngine, BoardStep};
 use crate::theme::*;
 use crate::ui::AnchorSlot;

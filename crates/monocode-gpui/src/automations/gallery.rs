@@ -150,7 +150,7 @@ impl Automations {
                     .into_any_element(),
             );
         }
-        // CSS's two-column card grid, with the same 1024px content cap.
+        // Two columns of cards, under a 1024px content cap.
         let mut grid = div().flex().flex_col().gap(px(12.));
         let mut iter = cards.into_iter();
         while let Some(left) = iter.next() {

@@ -1,4 +1,4 @@
-//! Sidebar.tsx's inset `RightPanel`: the project tools beside the card, with
+//! The inset layout's right panel: the project tools beside the card, with
 //! reorderable Explorer / Changes / History tabs in the title bar, and a
 //! trailing Terminal tab when the terminal lives in the panel.
 use crate::{
@@ -54,7 +54,7 @@ impl RightTab {
             Self::Terminal => "Terminal",
         }
     }
-    /// loadRightPanelTabOrder: unique known tabs, the missing ones appended.
+    /// Unique known tabs, the missing ones appended.
     /// Changes has no tab; the title bar's diff stat opens it.
     pub(crate) fn normalize(order: &[RightTab]) -> Vec<RightTab> {
         let mut out = Vec::new();

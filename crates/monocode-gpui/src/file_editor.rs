@@ -1,4 +1,4 @@
-//! Native FileEditor/FilePane previews. Disk work and syntax parsing stay off
+//! The file editor and its previews. Disk work and syntax parsing stay off
 //! the UI thread; drafts, selections and scrolling belong to each live tab.
 use crate::{
     git_status::{GitChanged, ProjectGit, checkout},

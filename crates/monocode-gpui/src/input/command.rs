@@ -1,5 +1,5 @@
-//! modeCommands.tsx's inline icon, tinted command name and first-line spacing.
-//! The editor keeps the original `/command` bytes for clipboard, IME and edits.
+//! A slash command's inline icon, tinted name and first-line spacing. The
+//! editor keeps the original `/command` bytes for clipboard, IME and edits.
 use super::*;
 
 // A 1.5-em blank replaces the slash when shaping. Its byte mapping is shared by

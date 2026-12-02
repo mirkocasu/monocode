@@ -123,7 +123,7 @@ pub(crate) struct Workspace {
     layouts: HashMap<i64, PaneNode>,
     /// The pane each split tab returns to when it is activated.
     focused: HashMap<i64, i64>,
-    /// Each project's terminal dock (ProjectTerminalDock), by project path.
+    /// Each project's terminal dock, by project path.
     docks: HashMap<String, TerminalDock>,
     /// Each project's saved commands, run from the footer's Actions button.
     pub actions: HashMap<String, Vec<ProjectAction>>,
@@ -178,7 +178,7 @@ impl ProjectAction {
     }
 }
 
-/// Port of src/features/projects/model/projectTerminal.ts.
+/// The edge of the workspace the terminal dock sits on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum DockSide {
@@ -192,11 +192,10 @@ impl DockSide {
     pub fn vertical(self) -> bool {
         matches!(self, DockSide::Top | DockSide::Bottom)
     }
-    /// DOCK_SIZE_DEFAULT.
     pub fn default_size(self) -> f32 {
         if self.vertical() { 220. } else { 360. }
     }
-    /// clampDockSize: at least a usable strip, at most 70% of the window.
+    /// At least a usable strip, at most 70% of the window.
     pub fn clamp(self, value: f32, viewport: (f32, f32)) -> f32 {
         if !value.is_finite() {
             return self.default_size();
@@ -384,7 +383,7 @@ impl TerminalDock {
     pub fn cwds(&self) -> Vec<&str> {
         self.entries.iter().map(|e| e.cwd.as_str()).collect()
     }
-    /// addTerminalToDock: the new terminal is active and the dock opens.
+    /// The new terminal is active and the dock opens.
     pub fn add(&mut self, cwd: String) -> DockTerminalId {
         let id = DockTerminalId::next();
         self.entries.push(DockTerminal { id, cwd });
@@ -392,7 +391,7 @@ impl TerminalDock {
         self.open = true;
         id
     }
-    /// closeTerminalInDock: the next tab takes over a closed active one.
+    /// The next tab takes over a closed active one.
     /// False once the last terminal is gone.
     pub fn close_id(&mut self, id: DockTerminalId) -> bool {
         let Some(ix) = self.entries.iter().position(|e| e.id == id) else {
@@ -410,7 +409,7 @@ impl TerminalDock {
         }
         true
     }
-    /// onReorderTerminals: the active terminal stays active wherever it lands.
+    /// The active terminal stays active wherever it lands.
     pub fn reorder(&mut self, from: usize, to: usize) {
         let len = self.entries.len();
         if from >= len || to >= len || from == to {
@@ -419,7 +418,7 @@ impl TerminalDock {
         let entry = self.entries.remove(from);
         self.entries.insert(to, entry);
     }
-    /// onCloseOtherProjectTerminals: `keep` is left, and active.
+    /// `keep` is left, and active.
     pub fn keep_only(&mut self, keep: DockTerminalId) -> Vec<DockTerminalId> {
         let mut removed = Vec::new();
         let Some(ix) = self.entries.iter().position(|e| e.id == keep) else {
@@ -1612,8 +1611,8 @@ impl Workspace {
     }
 }
 
-/// Port of src/features/workspace/model/tabVisitHistory.ts. Closed tabs are
-/// pruned rather than reopened by Back, and a new visit discards Forward.
+/// Closed tabs are pruned rather than reopened by Back, and a new visit
+/// discards Forward.
 #[derive(Default)]
 pub(crate) struct VisitHistory {
     pub back: Vec<i64>,

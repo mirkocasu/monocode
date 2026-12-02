@@ -31,7 +31,7 @@ impl AssetSource for Assets {
    "gauge"=>include_bytes!("../assets/hugeicons/gauge.svg"),
    "chatting"=>include_bytes!("../assets/hugeicons/chatting.svg"),
    "check-circle"=>include_bytes!("../assets/hugeicons/check-circle.svg"),
-   // The title tab's done check, at the React tab's 2 stroke.
+   // The title tab's done check, at a 2 stroke.
    "check-circle-2"=>include_bytes!("../assets/hugeicons/check-circle-2.svg"),
    "circle-x"=>include_bytes!("../assets/hugeicons/circle-x.svg"),
    "loader-03"=>include_bytes!("../assets/hugeicons/loader-03.svg"),
@@ -79,8 +79,8 @@ impl AssetSource for Assets {
    "zap"=>include_bytes!("../assets/zap.svg"),
    "filter"=>include_bytes!("../assets/filter.svg"),
    "settings"=>include_bytes!("../assets/settings.svg"),
-   // Hugeicons as the React app draws them: their own caps and joins,
-   // at its 1.75 stroke (checks at 2 and 2.25).
+   // Hugeicons with their own caps and joins, at a 1.75 stroke (checks at 2
+   // and 2.25).
    "ai-idea"=>include_bytes!("../assets/hugeicons/ai-idea.svg"),
    "app-window"=>include_bytes!("../assets/hugeicons/app-window.svg"),
    "archive"=>include_bytes!("../assets/hugeicons/archive.svg"),
@@ -137,7 +137,7 @@ impl AssetSource for Assets {
    "fold-vertical"=>include_bytes!("../assets/hugeicons/fold-vertical.svg"),
    "git-branch-2"=>include_bytes!("../assets/hugeicons/git-branch-2.svg"),
    "git-branch-hi"=>include_bytes!("../assets/hugeicons/git-branch-hi.svg"),
-   // Settings: its rail, rows and page actions (SettingsRail.tsx, SettingsView.tsx).
+   // Settings: its rail, rows and page actions.
    "internet"=>include_bytes!("../assets/hugeicons/internet.svg"),
    "palette"=>include_bytes!("../assets/hugeicons/palette.svg"),
    "keyboard"=>include_bytes!("../assets/hugeicons/keyboard.svg"),
@@ -194,10 +194,10 @@ fn icon_body(path: &str) -> Option<&'static str> {
         }
         // Hugeicons ArrowUp01 at the composer submit's 2.25 stroke.
         "send" => "<path d='M18 15s-4.42-6-6-6-6 6-6 6' stroke-width='2.25'/>",
-        // ContextMeter's empty 14px ring (radius 6, stroke 2) on a 24 grid.
+        // The context meter's empty 14px ring (radius 6, stroke 2) on a 24 grid.
         "context-ring" => "<circle cx='12' cy='12' r='10.29' stroke-width='3.43'/>",
         "window" => "<rect x='3' y='4' width='18' height='16' rx='3'/><path d='M3 9h18'/>",
-        // lucide's Maximize2, Shield and Pencil, as in QuickComposer.tsx.
+        // lucide's Maximize2, Shield and Pencil.
         "maximize-2" => "<path d='M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7'/>",
         "shield" => {
             "<path d='M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z'/>"

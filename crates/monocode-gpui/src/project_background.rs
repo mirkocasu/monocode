@@ -1,4 +1,4 @@
-//! Prepare the React worker's texture once. Cover cropping, corner clipping and
+//! Prepares the background's texture once. Cover cropping, corner clipping and
 //! view-relative masks happen while painting, including during live resize.
 use crate::ui::AnchorSlot;
 #[cfg(any(target_os = "macos", test))]
@@ -99,8 +99,8 @@ async fn prepare_texture(
         request.key.empty,
         request.key.preview,
     );
-    // Effects run at the artwork's resolution, as React's do; only the
-    // finished texture is resampled.
+    // Effects run at the artwork's resolution; only the finished texture is
+    // resampled.
     if let Some((width, height)) = covering_size(pixels.dimensions(), screen) {
         pixels = image::imageops::resize(
             &pixels,

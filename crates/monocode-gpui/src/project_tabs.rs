@@ -13,7 +13,7 @@ pub(crate) struct TabReveal<T = RightTab> {
     reveal: Tween,
 }
 
-/// TabButton's duration-200 ease-out on the label's grid track.
+/// The ease-out of the label's grid track.
 fn label_curve(t: f32) -> f32 {
     bezier(t, 0., 0., 0.58, 1.)
 }

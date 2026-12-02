@@ -1,13 +1,11 @@
-//! useTabCloseMotion.ts with ClosingTab.tsx's TabWidthMotion: with Tab
-//! animations on, an opened tab's slot grows from nothing and a closed one
-//! collapses in place before it leaves the strip.
+//! With Tab animations on, an opened tab's slot grows from nothing and a closed
+//! one collapses in place before it leaves the strip.
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::time::{Duration, Instant};
 
-/// `--motion-tab-close-duration`.
 pub(crate) const DURATION: Duration = super::MOTION;
-/// The strips' 2px gap, which a collapsed slot gives back (`-0.125rem`).
+/// The strips' 2px gap, which a collapsed slot gives back.
 pub(crate) const GAP: f32 = 2.;
 
 /// How far a motion that began at `start` has eased, 0 to 1.
@@ -140,8 +138,7 @@ impl<K: Clone + Eq + Hash, G: Clone> TabMotion<K, G> {
     }
 }
 
-/// `orderWithClosingTabs`: closing tabs keep their place after the live tab
-/// that preceded them.
+/// Closing tabs keep their place after the live tab that preceded them.
 fn order_with_closing<K: Clone + Eq>(
     old: &[K],
     live: &[K],
