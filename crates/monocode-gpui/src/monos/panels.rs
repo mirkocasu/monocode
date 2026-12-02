@@ -1726,8 +1726,9 @@ impl Monos {
             }
             hasher.finish()
         };
+        let turn = self.activity_turn.unwrap();
         match &mut self.activity {
-            Some(shown) if shown.start == start => {
+            Some(shown) if shown.mono == mono.id && shown.turn == turn => {
                 if shown.key != key {
                     shown.key = key;
                     let rows = steps().cloned().collect::<Vec<_>>();
@@ -1739,7 +1740,8 @@ impl Monos {
             _ => {
                 let rows = steps().cloned().collect::<Vec<_>>();
                 self.activity = Some(Activity {
-                    start,
+                    mono: mono.id.clone(),
+                    turn,
                     key,
                     view: cx.new(|cx| crate::transcript::TranscriptView::activity(rows, cx)),
                 });

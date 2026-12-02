@@ -816,6 +816,109 @@ fn the_activity_tab_keeps_its_turn_when_older_turns_load(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn the_activity_tab_keeps_its_view_across_prepend_and_switches_across_monos(
+    cx: &mut TestAppContext,
+) {
+    let s = setup(cx);
+    let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
+    visual.run_until_parked();
+    let row = |role: &str, text: &str| monocode_core::transcript::Row {
+        role: role.into(),
+        text: text.into(),
+        first: true,
+        sent_at: None,
+        action: None,
+    };
+    let transcript = s
+        .manager
+        .read_with(visual, |m, cx| m.chats[&s.id].read(cx).transcript.clone());
+    transcript.update(visual, |t, cx| {
+        t.replace_history(
+            vec![
+                row("user", "Newest question"),
+                row("tool", "Read the file"),
+                row("assistant", "Done"),
+            ],
+            cx,
+        );
+        let older = vec![
+            row("user", "Older question"),
+            row("assistant", "Older answer"),
+        ];
+        t.set_history_pager(
+            Some(1),
+            Some(Arc::new(move |_, _| {
+                Ok(monocode_core::store::HistoryPage {
+                    rows: older.clone(),
+                    turns: Default::default(),
+                    before: None,
+                })
+            })),
+        );
+        cx.emit(crate::transcript::MonoResponseAction::Activity(0));
+    });
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    let first_view_id = s
+        .manager
+        .read_with(visual, |m, _| m.activity.as_ref().unwrap().view.entity_id());
+
+    transcript.update(visual, |t, cx| t.reveal_saved_search(0, "", cx));
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    s.manager.read_with(visual, |m, cx| {
+        let shown = m.activity.as_ref().unwrap();
+        assert_eq!(shown.mono, s.id);
+        assert_eq!(shown.turn, 0);
+        assert_eq!(m.activity_start(cx), Some(2));
+        assert_eq!(
+            shown.view.entity_id(),
+            first_view_id,
+            "prepending older turns keeps the Activity TranscriptView"
+        );
+    });
+
+    let handle: gpui::AnyWindowHandle = s.window.into();
+    handle
+        .update(visual, |_, w, cx| {
+            s.manager
+                .update(cx, |m, cx| m.create(vec![s.project.clone()], w, cx))
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let (second_id, second_transcript) = s.manager.read_with(visual, |m, cx| {
+        let id = m.current().unwrap().id.clone();
+        (id.clone(), m.chats[&id].read(cx).transcript.clone())
+    });
+    assert_ne!(second_id, s.id);
+    s.manager
+        .read_with(visual, |m, _| assert!(m.activity.is_none()));
+
+    second_transcript.update(visual, |t, cx| {
+        t.replace_history(
+            vec![
+                row("user", "Second question"),
+                row("tool", "Read the file"),
+                row("assistant", "Done"),
+            ],
+            cx,
+        );
+        cx.emit(crate::transcript::MonoResponseAction::Activity(0));
+    });
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    s.manager.read_with(visual, |m, _| {
+        let shown = m.activity.as_ref().unwrap();
+        assert_eq!(shown.mono, second_id);
+        assert_ne!(
+            shown.view.entity_id(),
+            first_view_id,
+            "switching Monos builds a separate Activity TranscriptView even for matching content"
+        );
+    });
+}
+
+#[gpui::test]
 fn saving_again_after_a_conflict_keeps_the_editors_text(cx: &mut TestAppContext) {
     let s = setup(cx);
     cx.run_until_parked();

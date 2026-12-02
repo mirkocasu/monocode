@@ -140,10 +140,11 @@ impl Writes {
         }));
     }
 }
-/// The step list of the Activity tab: its turn, a fingerprint of the rows
-/// it shows, and the view drawing them.
+/// The step list of the Activity tab: its Mono and turn offset, a fingerprint
+/// of the rows it shows, and the view drawing them.
 struct Activity {
-    start: usize,
+    mono: String,
+    turn: isize,
     key: u64,
     view: Entity<crate::transcript::TranscriptView>,
 }
@@ -1188,6 +1189,7 @@ impl Monos {
             self.details.update(cx, |details, cx| details.reset(cx));
             self.fields.retain(|k, _| matches!(k, Field::File(_)));
             self.files = None;
+            self.activity = None;
             self.activity_turn = None;
             self.memory_adding = false;
             self.memory_edit = None;
