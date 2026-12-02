@@ -109,9 +109,7 @@ mod tests {
 
     #[gpui::test]
     fn hint_rows_are_copied_only_for_a_file_that_has_to_be_found(cx: &mut TestAppContext) {
-        let folder =
-            std::env::temp_dir().join(format!("monocode-link-hints-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = crate::shell::scratch_dir::ScratchDir::new("link-hints");
         let existing = folder.join("present.rs");
         std::fs::write(&existing, "fn main() {}").unwrap();
         let missing = folder.join("absent.rs");
@@ -128,6 +126,5 @@ mod tests {
             assert!(view.hint_rows_for(&existing.to_string_lossy()).is_empty());
             assert_eq!(view.hint_rows_for(&missing.to_string_lossy()).len(), 2);
         });
-        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

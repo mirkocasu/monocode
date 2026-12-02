@@ -158,7 +158,8 @@ struct HostFixture {
     requests: Arc<Mutex<Vec<serde_json::Value>>>,
     stop: Arc<AtomicBool>,
     server: Option<std::thread::JoinHandle<()>>,
-    directory: PathBuf,
+    address: std::net::SocketAddr,
+    _directory: crate::shell::scratch_dir::ScratchDir,
     /// A running host turn goes idle after this many syncs.
     idle_after: Arc<std::sync::atomic::AtomicUsize>,
     /// From this sync on (0: never) the host reports a title it chose itself.
@@ -177,10 +178,10 @@ impl HostFixture {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
         let environment = format!("remote-ui-{}-{nonce}-{serial}", std::process::id());
-        let directory = std::env::temp_dir().join(&environment);
+        let directory = crate::shell::scratch_dir::ScratchDir::new("remote-ui");
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let address = listener.local_addr().unwrap();
+        let url = format!("http://{address}");
         let descriptor = json!({"protocolVersion": 1, "environmentId": environment, "name": "UI test host", "providers": ["codex"], "capabilities": ["sessions.draft", "sessions.plan", "attachments.upload", "sessions.sync"]});
         let snapshot = json!({"projectId": "project", "revision": 1, "status": if running {"running"} else {"idle"}, "runId": if running {json!("host-run")} else {serde_json::Value::Null}, "updatedAt": 42,
             "session": {"id": "host-session", "title": "Conversation on host", "harness": "codex", "model": "codex:gpt-test", "runtimeMode": "supervised", "modelSettings": {}, "blocks": if saved_draft { json!([{ "id": "host-saved-draft", "role": "user", "draft": true, "text": "Saved host draft" }]) } else {json!([])} }
@@ -200,15 +201,10 @@ impl HostFixture {
             let mut snapshot = snapshot;
             let mut syncs = 0;
             while !done.load(Ordering::Relaxed) {
-                let (mut stream, _) = match listener.accept() {
-                    Ok(value) => value,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                        continue;
-                    }
-                    Err(error) => panic!("host accept: {error}"),
-                };
-                stream.set_nonblocking(false).unwrap();
+                let (mut stream, _) = listener.accept().expect("host accept");
+                if done.load(Ordering::Relaxed) {
+                    break;
+                }
                 stream
                     .set_read_timeout(Some(std::time::Duration::from_secs(2)))
                     .unwrap();
@@ -280,7 +276,8 @@ impl HostFixture {
             requests,
             stop,
             server: Some(server),
-            directory,
+            address,
+            _directory: directory,
             idle_after,
             rename_at,
             refusing,
@@ -300,21 +297,15 @@ impl HostFixture {
         })
     }
     fn wait(&self, view: &Entity<Conversation>, cx: &mut TestAppContext, settled: bool) {
-        for _ in 0..1000 {
-            cx.run_until_parked();
-            if cx.update(|cx| {
-                let view = view.read(cx);
-                view.turn.loaded()
-                    && (!settled || (!view.turn.busy() && !view.remote_state.refreshing_for_test()))
-            }) {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        cx.run_until_parked();
         cx.update(|cx| {
-            panic!(
+            let view = view.read(cx);
+            assert!(
+                view.turn.loaded()
+                    && (!settled
+                        || (!view.turn.busy() && !view.remote_state.refreshing_for_test())),
                 "remote conversation did not settle: {}",
-                view.read(cx).turn.status().to_owned()
+                view.turn.status()
             )
         });
     }
@@ -322,13 +313,14 @@ impl HostFixture {
 impl Drop for HostFixture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // Unblocks the server thread's pending accept.
+        let _ = std::net::TcpStream::connect(self.address);
         if let Some(server) = self.server.take() {
             let result = server.join();
             if !std::thread::panicking() {
                 result.unwrap();
             }
         }
-        let _ = std::fs::remove_dir_all(&self.directory);
     }
 }
 

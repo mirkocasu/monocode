@@ -27,7 +27,7 @@ mod quick_open;
 mod remote_projects;
 mod remote_sessions;
 #[cfg(test)]
-mod scratch_dir;
+pub(crate) mod scratch_dir;
 mod search;
 mod session_loading;
 mod session_shortcuts;

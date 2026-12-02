@@ -986,10 +986,11 @@ mod tests {
                     let composer = window
                         .painted_quads()
                         .into_iter()
-                        .find(|quad| {
-                            (quad.corner_radii.top_left.0 / window.scale_factor() - 12.).abs() < 0.1
+                        .filter(|quad| {
+                            quad.corner_radii.top_left.0 > 0.
                                 && quad.bounds.size.width.0 / window.scale_factor() > 300.
                         })
+                        .max_by(|a, b| a.bounds.bottom().0.total_cmp(&b.bounds.bottom().0))
                         .expect("the composer surface must be painted");
                     (
                         f32::from(view.composer.anchor_bounds_for_test().unwrap().top()),

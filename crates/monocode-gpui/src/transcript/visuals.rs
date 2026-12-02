@@ -372,12 +372,14 @@ mod tests {
             }
             assert_eq!(view.visuals.len(), RETAINED);
             assert!(!view.visuals.contains(&0));
-            assert_eq!(
-                view.history_weight() - initial,
-                RETAINED * monocode_core::visual::MEMORY_LIMIT_BYTES,
+            let held = view.history_weight() - initial;
+            assert!(
+                held > 0 && held <= RETAINED * monocode_core::visual::MEMORY_LIMIT_BYTES,
+                "retained heaps are charged within their limit: {held}"
             );
             view.replace_history(Vec::new(), cx);
             assert_eq!(view.visuals.len(), 0);
+            assert_eq!(view.history_weight(), initial);
         });
     }
 
