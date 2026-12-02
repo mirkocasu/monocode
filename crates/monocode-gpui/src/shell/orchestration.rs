@@ -152,11 +152,16 @@ impl Shell {
     pub(super) fn orchestration_session_changed(&mut self, id: i64, cx: &mut Context<Self>) {
         let leads = self.sessions.orchestration_leads_for(id);
         for lead in leads {
+            let running = self.sessions.orchestration(lead).is_some_and(|run| {
+                run.tasks
+                    .iter()
+                    .any(|t| t.session == Some(id) && t.state == State::Running)
+            });
             let outcome = self
                 .sessions
                 .view(id)
                 .map(|view| view.read(cx))
-                .filter(|view| !view.busy)
+                .filter(|view| running && !view.busy)
                 .map(|view| view.external_outcome(cx));
             if let Some((success, report)) = outcome
                 && let Some(run) = self.sessions.orchestration_mut(lead)
