@@ -19,7 +19,7 @@ use gpui::{
 };
 use monocode_core::{agent::AccessMode, git::Snapshot, provider::Kind};
 use std::path::PathBuf;
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(target_os = "macos")]
 mod hotkey;
 
 pub(crate) const WIDTH: f32 = 680.;
