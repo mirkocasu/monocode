@@ -7,11 +7,6 @@ pub(crate) const MOD: &str = if cfg!(target_os = "macos") {
 } else {
     "Ctrl+"
 };
-pub(crate) const SHIFT: &str = if cfg!(target_os = "macos") {
-    "⇧"
-} else {
-    "Shift+"
-};
 
 /// `1234567` as `1,234,567`.
 pub(crate) fn format_integer(value: i64) -> String {

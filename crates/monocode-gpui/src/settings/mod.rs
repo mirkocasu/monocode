@@ -2,7 +2,6 @@
 //! src/app/shell/SettingsRail.tsx: the Settings pages, their rail and the
 //! breadcrumb, search and actions the inset layout puts in its title bar.
 mod data;
-mod keymap;
 #[cfg(test)]
 mod layout_tests;
 mod management;
@@ -17,9 +16,8 @@ pub(crate) use slider::SliderKind;
 pub(crate) mod widgets;
 
 pub(crate) use crate::theme::{DiffPalette, ThemeMode};
-pub(crate) use keymap::apply as apply_keybindings;
 pub(crate) use model::Section;
-pub(crate) use pages::{ACCENTS, command_shortcut, swatch};
+pub(crate) use pages::{ACCENTS, swatch};
 pub(crate) use preferences::{
     DiffViewMode, EmptySession, FileTabMode, FileViewMode, FollowUpMode, ModelChoice,
     ModelControls, Preferences, TerminalPlacement, TranscriptLayout, UI_SCALE_PERCENTS,

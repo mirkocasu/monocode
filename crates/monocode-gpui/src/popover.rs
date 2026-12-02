@@ -989,6 +989,12 @@ impl Menu {
             cx.notify();
         }
     }
+    /// Whether picking `id` leaves the menu open, as checkbox rows do.
+    pub(crate) fn keeps_open(&self, id: &str) -> bool {
+        self.items.iter().any(|item| {
+            matches!(item, MenuItem::Action(action) if action.id.as_ref() == id && action.keep_open)
+        })
+    }
     pub(crate) fn toggle_state(&self, id: &str) -> Option<bool> {
         self.items.iter().find_map(|item| match item {
             MenuItem::Action(action) if action.id.as_ref() == id && action.switch => {

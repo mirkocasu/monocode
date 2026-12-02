@@ -1,6 +1,6 @@
 //! Icons, icon buttons and the small labelled blocks panels are made of.
 use crate::theme::*;
-use gpui::{Div, MouseButton, Role, Stateful, Svg, div, img, prelude::*, px, svg};
+use gpui::{Div, MouseButton, Role, SharedString, Stateful, Svg, div, img, prelude::*, px, svg};
 
 /// Attachment previews keep a fixed crop, independent of image dimensions.
 pub(crate) fn attachment_thumbnail(source: impl Into<gpui::ImageSource>) -> gpui::AnyElement {
@@ -85,7 +85,7 @@ pub(crate) fn provider_icon(provider: &str, side: f32) -> Div {
 
 pub(crate) fn icon_button(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     path: &'static str,
 ) -> Stateful<Div> {
     icon_button_hover(id, label, path, 0.1)
@@ -93,7 +93,7 @@ pub(crate) fn icon_button(
 
 pub(crate) fn icon_button_hover(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     path: &'static str,
     hover_alpha: f32,
 ) -> Stateful<Div> {
@@ -102,7 +102,7 @@ pub(crate) fn icon_button_hover(
 
 pub(crate) fn icon_button_enabled(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     path: &'static str,
     enabled: bool,
 ) -> Stateful<Div> {
@@ -111,7 +111,7 @@ pub(crate) fn icon_button_enabled(
 
 fn chrome_button(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     path: &'static str,
     enabled: bool,
     hover_alpha: f32,

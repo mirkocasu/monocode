@@ -22,17 +22,11 @@ pub(crate) struct Open {
     pub alt: SharedString,
 }
 
-actions!(image_lightbox, [Close, ZoomIn, ZoomOut, ResetZoom]);
+actions!(image_lightbox, [Close]);
+use crate::commands::actions::lightbox::{ResetZoom, ZoomIn, ZoomOut};
 
 pub(crate) fn bind(cx: &mut App) {
-    for modifier in ["cmd", "ctrl"] {
-        cx.bind_keys([
-            KeyBinding::new(&format!("{modifier}-+"), ZoomIn, Some("ImageLightbox")),
-            KeyBinding::new(&format!("{modifier}-="), ZoomIn, Some("ImageLightbox")),
-            KeyBinding::new(&format!("{modifier}--"), ZoomOut, Some("ImageLightbox")),
-            KeyBinding::new(&format!("{modifier}-0"), ResetZoom, Some("ImageLightbox")),
-        ]);
-    }
+    crate::commands::bind(crate::commands::Scope::ImageLightbox, cx);
     cx.bind_keys([KeyBinding::new("escape", Close, Some("ImageLightbox"))]);
 }
 
@@ -683,7 +677,7 @@ mod tests {
             prefs
                 .keybindings
                 .insert("View: Zoom In".into(), Some("alt-z".into()));
-            crate::settings::apply_keybindings(&prefs, cx);
+            crate::commands::apply(&prefs.keybindings, cx);
         });
         visual.simulate_keystrokes(&format!("{modifier}-="));
         window

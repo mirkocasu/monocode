@@ -140,8 +140,13 @@ impl Shell {
             path: self.workspace.project.clone(),
             rail: false,
         };
-        let (label, items, width, style) = self.menu_items(&target, events, window, cx);
-        let menu = cx.new(|cx| Menu::embedded(label, items, cx).width(width).style(style));
+        let spec = self.menu_items(&target, events, window, cx);
+        let width = spec.width;
+        let menu = cx.new(|cx| {
+            Menu::embedded(spec.label, spec.items, cx)
+                .width(spec.width)
+                .style(spec.style)
+        });
         let surface = menu.read(cx).surface_region();
         let focus = menu.read(cx).content_focus();
         events.push(cx.subscribe_in(

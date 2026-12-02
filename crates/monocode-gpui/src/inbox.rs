@@ -23,8 +23,8 @@ use crate::{
 };
 use detail::Tab;
 use gpui::{
-    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, ListAlignment,
-    ListState, MouseButton, Role, Subscription, Window, div, prelude::*, px,
+    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyBinding,
+    ListAlignment, ListState, MouseButton, Role, Subscription, Window, div, prelude::*, px,
 };
 use list::poll_due;
 use monocode_core::inbox::{Item, Service, Snapshot, ViewState};
@@ -34,6 +34,14 @@ use std::{
     time::{Duration, Instant},
 };
 use ui::error;
+
+gpui::actions!(inbox, [Dismiss]);
+
+/// Escape steps back one level: the connection dialog, a confirmation, open
+/// menus, then the Inbox itself.
+pub(crate) fn bind(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("escape", Dismiss, Some("Inbox"))]);
+}
 
 /// How long a change to the view state waits, so a run of them is one write.
 const SAVE_DELAY: Duration = Duration::from_millis(400);
@@ -432,27 +440,25 @@ impl gpui::Render for Inbox {
             .size_full()
             .flex()
             .flex_col()
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    if this.connections.provider.is_some() && !this.connections.connecting {
-                        this.connections.provider = None;
-                    } else if this.actions.confirm_action.is_some() && !this.actions.acting {
-                        this.actions.confirm_action = None;
-                    } else if this.list.filters_open
-                        || this.connections.menu_open
-                        || this.actions.project_picker
-                        || this.actions.action_menu
-                    {
-                        this.list.filters_open = false;
-                        this.connections.menu_open = false;
-                        this.actions.project_picker = false;
-                        this.actions.action_menu = false;
-                    } else {
-                        cx.emit(Event::Close);
-                    }
-                    cx.stop_propagation();
-                    cx.notify();
+            .key_context("Inbox")
+            .on_action(cx.listener(|this, _: &Dismiss, _, cx| {
+                if this.connections.provider.is_some() && !this.connections.connecting {
+                    this.connections.provider = None;
+                } else if this.actions.confirm_action.is_some() && !this.actions.acting {
+                    this.actions.confirm_action = None;
+                } else if this.list.filters_open
+                    || this.connections.menu_open
+                    || this.actions.project_picker
+                    || this.actions.action_menu
+                {
+                    this.list.filters_open = false;
+                    this.connections.menu_open = false;
+                    this.actions.project_picker = false;
+                    this.actions.action_menu = false;
+                } else {
+                    cx.emit(Event::Close);
                 }
+                cx.notify();
             }))
             .on_mouse_move(
                 cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
@@ -651,6 +657,53 @@ mod tests {
             merged.items.iter().map(|i| i.number).collect::<Vec<_>>(),
             [1, 2]
         );
+    }
+
+    #[gpui::test]
+    fn escape_closes_open_menus_before_the_inbox(cx: &mut TestAppContext) {
+        cx.update(bind);
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let store = Database::new(store);
+        let (window, inbox) = crate::ui::testing::open_under_workspace(cx, |window, cx| {
+            cx.new(|cx| {
+                Inbox::new_inner(
+                    store,
+                    cx.new(|_| InboxService::default()),
+                    vec![],
+                    PathBuf::from("/private/tmp/inbox-p66"),
+                    false,
+                    window,
+                    cx,
+                )
+            })
+        });
+        let closed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = closed.clone();
+        let subscription = cx.update(|cx| {
+            cx.subscribe(&inbox, move |_, event: &Event, _| {
+                if matches!(event, Event::Close) {
+                    seen.set(true);
+                }
+            })
+        });
+        window
+            .update(cx, |_, window, cx| {
+                inbox.update(cx, |inbox, cx| {
+                    inbox.list.filters_open = true;
+                    window.focus(&inbox.focus, cx);
+                    cx.notify();
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.into(), "escape");
+        assert!(!inbox.read_with(cx, |inbox, _| inbox.list.filters_open));
+        assert!(!closed.get());
+        cx.simulate_keystrokes(window.into(), "escape");
+        assert!(closed.get());
+        let dismissed = window.read_with(cx, |host, _| host.dismissed).unwrap();
+        assert!(!dismissed, "the shell's Escape never ran");
+        drop(subscription);
     }
 
     fn open(cx: &mut TestAppContext) -> WindowHandle<Inbox> {

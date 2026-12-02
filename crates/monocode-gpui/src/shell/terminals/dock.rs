@@ -8,7 +8,7 @@ use crate::schedule::{self, Next, Rule};
 use crate::shell::{DragSource, MenuTarget, PaneDrag, ResizeTarget, Shell, resize_border};
 use crate::ui::{icon, icon_button};
 use crate::{
-    popover::{Anchor, MenuAction, MenuItem, MenuStyle},
+    popover::{Anchor, MenuAction, MenuItem},
     terminal::Terminal,
     theme::*,
     workspace::{DockSide, TerminalDock},
@@ -374,7 +374,7 @@ impl Shell {
         }
         self.toggle_dock(window, cx);
     }
-    fn running_terminals_menu(&self, cx: &App) -> Vec<MenuItem> {
+    pub(in crate::shell) fn running_terminals_menu(&self, cx: &App) -> Vec<MenuItem> {
         self.running_terminals(cx)
             .into_iter()
             .map(|r| {
@@ -394,7 +394,7 @@ impl Shell {
             self.toggle_running_terminal(ix, window, cx);
         }
     }
-    fn terminal_tab_menu(&self, ix: usize) -> Vec<MenuItem> {
+    pub(in crate::shell) fn terminal_tab_menu(&self, ix: usize) -> Vec<MenuItem> {
         let count = self
             .workspace
             .dock(&self.workspace.project)
@@ -862,7 +862,9 @@ impl Shell {
                                 .debug_selector(|| "new-terminal".into())
                                 .group("new-terminal")
                                 .role(Role::Button)
-                                .aria_label(NEW_TERMINAL_LABEL)
+                                .aria_label(
+                                    self.titled("New Terminal", &crate::commands::NEW_TERMINAL),
+                                )
                                 .cursor_pointer()
                                 .size(px(TAB_PLATE_HEIGHT))
                                 .flex_shrink_0()
@@ -895,7 +897,12 @@ impl Shell {
                         .gap(px(2.))
                         .pr(px(6.))
                         .child(
-                            icon_button("new-terminal", NEW_TERMINAL_LABEL, "plus").on_click(
+                            icon_button(
+                                "new-terminal",
+                                self.titled("New Terminal", &crate::commands::NEW_TERMINAL),
+                                "plus",
+                            )
+                            .on_click(
                                 cx.listener(|this, _, window, cx| this.new_terminal(window, cx)),
                             ),
                         )
@@ -919,7 +926,12 @@ impl Shell {
                                 })),
                         )
                         .child(
-                            icon_button("hide-terminal", HIDE_TERMINAL_LABEL, hide).on_click(
+                            icon_button(
+                                "hide-terminal",
+                                self.titled("Hide Terminal", &crate::commands::TOGGLE_TERMINAL),
+                                hide,
+                            )
+                            .on_click(
                                 cx.listener(|this, _, window, cx| this.toggle_dock(window, cx)),
                             ),
                         ),
@@ -966,7 +978,8 @@ impl Shell {
             let label: SharedString = if has_terminals {
                 "Terminal".into()
             } else {
-                NEW_TERMINAL_LABEL.into()
+                self.titled("New Terminal", &crate::commands::NEW_TERMINAL)
+                    .into()
             };
             return Some(
                 group
@@ -1091,27 +1104,6 @@ impl Shell {
                 .into_any_element(),
         )
     }
-    pub(in crate::shell) fn terminal_menu_items(
-        &self,
-        target: &MenuTarget,
-        cx: &App,
-    ) -> Option<(SharedString, Vec<MenuItem>, f32, MenuStyle)> {
-        match target {
-            MenuTarget::TerminalTab(ix) => Some((
-                "Terminal tab actions".into(),
-                self.terminal_tab_menu(*ix),
-                160.,
-                MenuStyle::Explorer,
-            )),
-            MenuTarget::RunningTerminals => Some((
-                "Running terminals".into(),
-                self.running_terminals_menu(cx),
-                192.,
-                MenuStyle::Explorer,
-            )),
-            _ => None,
-        }
-    }
 }
 
 /// The space between the footer's right-hand buttons: the resource chip,
@@ -1129,17 +1121,6 @@ pub(in crate::shell) fn footer_separator() -> gpui::Div {
         .rounded_full()
         .bg(content(0.12))
 }
-const NEW_TERMINAL_LABEL: &str = if cfg!(target_os = "macos") {
-    "New Terminal (⌘`)"
-} else {
-    "New Terminal (Ctrl+`)"
-};
-const HIDE_TERMINAL_LABEL: &str = if cfg!(target_os = "macos") {
-    "Hide Terminal (⌘J)"
-} else {
-    "Hide Terminal (Ctrl+J)"
-};
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1320,11 +1301,10 @@ mod tests {
     fn the_terminal_tab_menu_is_labelled_as_a_terminal_menu(cx: &mut gpui::TestAppContext) {
         let (window, _, _) = crate::shell::tests::window(cx);
         window
-            .update(cx, |shell, _, cx| {
-                let (label, _, _, _) = shell
-                    .terminal_menu_items(&MenuTarget::TerminalTab(0), cx)
-                    .unwrap();
-                assert_eq!(label, "Terminal tab actions");
+            .update(cx, |shell, window, cx| {
+                let menu =
+                    shell.menu_items(&MenuTarget::TerminalTab(0), &mut Vec::new(), window, cx);
+                assert_eq!(menu.label, "Terminal tab actions");
             })
             .unwrap();
     }

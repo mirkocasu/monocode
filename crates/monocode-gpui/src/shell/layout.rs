@@ -107,13 +107,13 @@ fn card_corner_mask(begin: bool) -> impl IntoElement {
 }
 
 /// The right panel toggle: chrome_button's 24px square.
-fn panel_button(enabled: bool, dot: bool) -> gpui::Stateful<gpui::Div> {
+fn panel_button(enabled: bool, dot: bool, label: String) -> gpui::Stateful<gpui::Div> {
     let id = "toggle-right-panel";
     div()
         .id(id)
         .debug_selector(move || id.into())
         .role(Role::Button)
-        .aria_label(super::TOGGLE_RIGHT_PANEL_LABEL)
+        .aria_label(label)
         .group(id)
         .cursor_pointer()
         .size(px(24.))
@@ -603,7 +603,12 @@ impl Shell {
             .child(self.file_search_button(cx).mx(px(CORNER_CONTROL_GAP)))
             .child(
                 // Closed, the toggle carries the changes dot itself.
-                panel_button(!panel_off, !open && changes).when(!panel_off, |d| {
+                panel_button(
+                    !panel_off,
+                    !open && changes,
+                    self.toggle_right_panel_label(false),
+                )
+                .when(!panel_off, |d| {
                     d.on_click(
                         cx.listener(|this, _, window, cx| this.toggle_right_panel(window, cx)),
                     )

@@ -36,7 +36,7 @@ mod sync;
 mod tabs;
 mod terminals;
 use crate::ui::AnchorSlot;
-use crate::ui::MOD;
+
 use crate::ui::{DismissMenu, client_controls_width, corner_controls_width, titlebar_drag_area};
 use crate::ui::{icon, icon_button, icon_button_enabled};
 use monocode_core::util::paths::is_remote_path;
@@ -50,6 +50,7 @@ use terminals::Placement;
 mod worktrees;
 
 use crate::{
+    commands,
     conversation::{Conversation, SessionChanged, Transfer},
     motion::slide::PaneSlide,
     notes::Notes,
@@ -72,7 +73,7 @@ use crate::{
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, DispatchPhase, Entity, FocusHandle, Focusable,
     KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
-    Pixels, Point, Role, SharedString, StyleRefinement, Subscription, Window, actions, canvas, div,
+    Pixels, Point, Role, SharedString, StyleRefinement, Subscription, Window, canvas, div,
     prelude::*, px,
 };
 use monocode_core::util::paths::basename;
@@ -85,62 +86,7 @@ use std::{
     },
 };
 
-actions!(
-    workspace,
-    [
-        NewCodex,
-        NewClaude,
-        OpenProject,
-        CloseTab,
-        CloseAllTabs,
-        ArchiveSession,
-        VisitBack,
-        VisitForward,
-        NextTab,
-        PreviousTab,
-        ToggleSidebar,
-        FocusSearch,
-        SearchFiles,
-        FocusNext,
-        FocusPrevious,
-        CloseOtherTabs,
-        PreviousSession,
-        NextSession,
-        PreviousSessionInTab,
-        NextSessionInTab,
-        PreviousProject,
-        NextProject,
-        MoveProjectBack,
-        MoveProjectForward,
-        SwitchModel,
-        ToggleRightPanel,
-        SplitRight,
-        SplitDown,
-        FocusPaneLeft,
-        FocusPaneRight,
-        FocusPaneUp,
-        FocusPaneDown,
-        ToggleTerminal,
-        NewTerminal,
-        SplitTerminal,
-        ToggleLayout,
-        ToggleWorkspaceStyle,
-        OpenSettings,
-        GoToFile,
-        OpenCommandPalette,
-        OpenInbox,
-        OpenNotes,
-        CheckForUpdates,
-        MinimizeWindow,
-        ZoomWindow,
-        ZoomIn,
-        ZoomOut,
-        ResetZoom,
-        Reload,
-        SidebarAppearance,
-        About
-    ]
-);
+pub(crate) use crate::commands::actions::*;
 
 #[derive(Clone, Copy, Debug)]
 enum ChromeKind {
@@ -186,92 +132,17 @@ impl Render for Chrome {
     }
 }
 
-/// `Tab: Activate 1–8` with the slot, or `Tab: Activate Last` with -1.
-#[derive(Clone, Debug, PartialEq, gpui::Action)]
-#[action(namespace = workspace, no_json)]
-pub(crate) struct ActivateTab(pub isize);
-
-/// The workspace's keys, after TitleBar/App's `tabCommand` and the settings
-/// keybinding table: tabs, history, sessions, projects and the sidebar.
+/// The workspace's own keys; the command table binds the rest.
 pub(crate) fn bind_keys(cx: &mut App) {
     session_groups::bind(cx);
     session_folders::bind(cx);
-    let modifier = if cfg!(target_os = "macos") {
-        "cmd"
-    } else {
-        "ctrl"
-    };
-    // Scoped to the shell, so the focused composer, menus and pickers outrank
-    // these: GPUI ranks an unscoped binding above every context.
     let context = Some("Workspace");
     cx.bind_keys([
-        KeyBinding::new(&format!("{modifier}-n"), NewCodex, context),
-        KeyBinding::new(&format!("{modifier}-t"), NewCodex, context),
-        KeyBinding::new(&format!("{modifier}-shift-n"), NewClaude, context),
-        KeyBinding::new(&format!("{modifier}-o"), OpenProject, context),
-        KeyBinding::new(&format!("{modifier}-p"), GoToFile, context),
-        KeyBinding::new(&format!("{modifier}-shift-p"), OpenCommandPalette, context),
-        KeyBinding::new(&format!("{modifier}-,"), OpenSettings, context),
-        KeyBinding::new(&format!("{modifier}-w"), CloseTab, context),
-        KeyBinding::new(&format!("{modifier}-shift-w"), CloseAllTabs, context),
-        KeyBinding::new(
-            &format!("{modifier}-shift-a"),
-            ArchiveSession,
-            Some("Session > (Composer || TranscriptSelection) && !CodeEditor && !Completion && !PopoverMenu && !Prompt"),
-        ),
-        KeyBinding::new(&format!("{modifier}-["), VisitBack, context),
-        KeyBinding::new(&format!("{modifier}-]"), VisitForward, context),
         KeyBinding::new("escape", DismissMenu, context),
-        KeyBinding::new(&format!("{modifier}-b"), ToggleSidebar, context),
-        KeyBinding::new(&format!("{modifier}-k"), FocusSearch, context),
-        KeyBinding::new(&format!("{modifier}-shift-f"), SearchFiles, context),
-        KeyBinding::new(&format!("{modifier}-alt-t"), CloseOtherTabs, context),
-        KeyBinding::new(&format!("{modifier}-shift-]"), NextTab, context),
-        KeyBinding::new(&format!("{modifier}-}}"), NextTab, context),
-        KeyBinding::new(&format!("{modifier}-shift-["), PreviousTab, context),
-        KeyBinding::new(&format!("{modifier}-{{"), PreviousTab, context),
-        KeyBinding::new(&format!("{modifier}-1"), ActivateTab(0), context),
-        KeyBinding::new(&format!("{modifier}-2"), ActivateTab(1), context),
-        KeyBinding::new(&format!("{modifier}-3"), ActivateTab(2), context),
-        KeyBinding::new(&format!("{modifier}-4"), ActivateTab(3), context),
-        KeyBinding::new(&format!("{modifier}-5"), ActivateTab(4), context),
-        KeyBinding::new(&format!("{modifier}-6"), ActivateTab(5), context),
-        KeyBinding::new(&format!("{modifier}-7"), ActivateTab(6), context),
-        KeyBinding::new(&format!("{modifier}-8"), ActivateTab(7), context),
-        KeyBinding::new(&format!("{modifier}-9"), ActivateTab(-1), context),
-        KeyBinding::new(&format!("{modifier}-shift-up"), PreviousSession, context),
-        KeyBinding::new(&format!("{modifier}-shift-down"), NextSession, context),
-        KeyBinding::new(&format!("{modifier}-up"), PreviousSessionInTab, context),
-        KeyBinding::new(&format!("{modifier}-down"), NextSessionInTab, context),
-        KeyBinding::new(&format!("{modifier}-shift-left"), PreviousProject, context),
-        KeyBinding::new(&format!("{modifier}-shift-right"), NextProject, context),
-        KeyBinding::new(&format!("{modifier}-alt-shift-left"), MoveProjectBack, context),
-        KeyBinding::new(&format!("{modifier}-alt-shift-right"), MoveProjectForward, context),
-        KeyBinding::new(&format!("{modifier}-."), SwitchModel, context),
-        KeyBinding::new(&format!("{modifier}-shift-b"), ToggleRightPanel, context),
-        KeyBinding::new(&format!("{modifier}-d"), SplitRight, context),
-        KeyBinding::new(&format!("{modifier}-j"), ToggleTerminal, context),
-        KeyBinding::new(&format!("{modifier}-shift-j"), SplitTerminal, context),
-        KeyBinding::new(&format!("{modifier}-`"), NewTerminal, context),
-        // Switch between the original two-sidebar layout and the new layout.
-        KeyBinding::new(&format!("{modifier}-shift-l"), ToggleLayout, context),
-        // Switch the Focused layout between its rounded and boxy workspace.
-        KeyBinding::new(&format!("{modifier}-alt-l"), ToggleWorkspaceStyle, context),
-        KeyBinding::new(&format!("{modifier}-shift-d"), SplitDown, context),
-        KeyBinding::new(&format!("{modifier}-="), ZoomIn, context),
-        KeyBinding::new(&format!("{modifier}-+"), ZoomIn, context),
-        KeyBinding::new(&format!("{modifier}--"), ZoomOut, context),
-        KeyBinding::new(&format!("{modifier}-0"), ResetZoom, context),
-        KeyBinding::new(&format!("{modifier}-shift-r"), Reload, context),
-        KeyBinding::new(&format!("{modifier}-alt-left"), FocusPaneLeft, context),
-        KeyBinding::new(&format!("{modifier}-alt-right"), FocusPaneRight, context),
-        KeyBinding::new(&format!("{modifier}-alt-up"), FocusPaneUp, context),
-        KeyBinding::new(&format!("{modifier}-alt-down"), FocusPaneDown, context),
-        KeyBinding::new("ctrl-tab", NextTab, context),
-        KeyBinding::new("ctrl-shift-tab", PreviousTab, context),
         KeyBinding::new("tab", FocusNext, context),
         KeyBinding::new("shift-tab", FocusPrevious, context),
     ]);
+    crate::commands::bind(crate::commands::Scope::Workspace, cx);
 }
 
 /// tabKeys.ts's `adjacentItemId`: the next or previous item, wrapping; from
@@ -324,7 +195,47 @@ pub(crate) struct ShellMenu {
     pub(crate) target: MenuTarget,
     anchor: Anchor,
     menu: Entity<Menu>,
+    side: Option<Side>,
+    align: Option<Align>,
+    gap: Option<f32>,
     _events: Vec<Subscription>,
+}
+/// What a target's menu holds and where its popover opens.
+struct MenuSpec {
+    label: SharedString,
+    items: Vec<MenuItem>,
+    width: f32,
+    style: MenuStyle,
+    side: Option<Side>,
+    align: Option<Align>,
+    gap: Option<f32>,
+}
+impl MenuSpec {
+    fn new(label: SharedString, items: Vec<MenuItem>, width: f32, style: MenuStyle) -> Self {
+        Self {
+            label,
+            items,
+            width,
+            style,
+            side: None,
+            align: None,
+            gap: None,
+        }
+    }
+    /// Footer menus open upward, flush with their button's end.
+    fn above(self) -> Self {
+        Self {
+            side: Some(Side::Top),
+            align: Some(Align::End),
+            ..self
+        }
+    }
+    fn beside(self) -> Self {
+        Self {
+            side: Some(Side::Right),
+            ..self
+        }
+    }
 }
 /// The gap the traffic lights take in the title bar (`w-[78px]`, or `w-2.5`
 /// where the window has none, as in macOS fullscreen).
@@ -333,40 +244,6 @@ const NO_TRAFFIC_LIGHTS: f32 = 10.;
 const CORNER_TABS_LEAD: f32 = 7.;
 const CORNER_CONTROL_GAP: f32 = 4.;
 const CORNER_BUTTONS_WIDTH: f32 = 48. + 2. * CORNER_CONTROL_GAP;
-// TitleBar.tsx's labels, with their shortcuts.
-const TOGGLE_SIDEBAR_LABEL: &str = if cfg!(target_os = "macos") {
-    "Toggle Sidebar (⌘B)"
-} else {
-    "Toggle Sidebar (Ctrl+B)"
-};
-const BACK_LABEL: &str = if cfg!(target_os = "macos") {
-    "Back (⌘[)"
-} else {
-    "Back (Ctrl+[)"
-};
-const FORWARD_LABEL: &str = if cfg!(target_os = "macos") {
-    "Forward (⌘])"
-} else {
-    "Forward (Ctrl+])"
-};
-const TOGGLE_RIGHT_PANEL_LABEL: &str = if cfg!(target_os = "macos") {
-    "Toggle right sidebar (⌘⇧B)"
-} else {
-    "Toggle right sidebar (Ctrl+Shift+B)"
-};
-const TOGGLE_RIGHT_PANEL_DOT_LABEL: &str = if cfg!(target_os = "macos") {
-    "Toggle right sidebar (⌘⇧B, uncommitted changes)"
-} else {
-    "Toggle right sidebar (Ctrl+Shift+B, uncommitted changes)"
-};
-const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
-    "Reveal in Finder"
-} else if cfg!(target_os = "windows") {
-    "Reveal in File Explorer"
-} else {
-    "Open Containing Folder"
-};
-
 /// Something the user resizes by dragging its edge.
 #[derive(Clone, PartialEq)]
 enum ResizeTarget {
@@ -2588,7 +2465,7 @@ impl Shell {
             .child(
                 icon_button_enabled(
                     "visit-back",
-                    BACK_LABEL,
+                    self.titled("Back", &commands::VISIT_BACK),
                     "chevron-left",
                     self.settings.is_some()
                         || (self.layout_mode().is_classic() && self.mono_active(cx))
@@ -2601,7 +2478,7 @@ impl Shell {
             .child(
                 icon_button_enabled(
                     "visit-forward",
-                    FORWARD_LABEL,
+                    self.titled("Forward", &commands::VISIT_FORWARD),
                     "chevron-right",
                     !self.history.forward.is_empty(),
                 )
@@ -2621,7 +2498,7 @@ impl Shell {
                 .size(px(24.))
                 .child(self.peek_toggle_bounds.probe());
         }
-        icon_button("toggle-sidebar", TOGGLE_SIDEBAR_LABEL, "sidebar")
+        icon_button("toggle-sidebar", self.toggle_sidebar_label(), "sidebar")
             .debug_selector(|| "toggle-sidebar".into())
             .child(self.peek_toggle_bounds.probe())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2967,11 +2844,7 @@ impl Shell {
                                 .debug_selector(|| "toggle-right-panel".into())
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .role(Role::Button)
-                                .aria_label(if dot {
-                                    TOGGLE_RIGHT_PANEL_DOT_LABEL
-                                } else {
-                                    TOGGLE_RIGHT_PANEL_LABEL
-                                })
+                                .aria_label(self.toggle_right_panel_label(dot))
                                 .aria_toggled(if panel_active {
                                     gpui::Toggled::True
                                 } else {
@@ -3086,12 +2959,33 @@ impl Shell {
                 .into_any_element()
         })
     }
-    fn file_search_button(&self, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let label = if cfg!(target_os = "macos") {
-            "Search files (⌘P)"
+    /// `text (keys)` with the command's shortcut in effect, if any.
+    fn titled(&self, text: &str, command: &commands::Command) -> String {
+        command.titled(text, &self.workspace.preferences.keybindings)
+    }
+    fn hinted(&self, action: MenuAction, command: &commands::Command) -> MenuAction {
+        match command.label(&self.workspace.preferences.keybindings) {
+            Some(keys) => action.shortcut(keys),
+            None => action,
+        }
+    }
+    fn toggle_sidebar_label(&self) -> String {
+        self.titled("Toggle Sidebar", &commands::TOGGLE_SIDEBAR)
+    }
+    fn toggle_right_panel_label(&self, dot: bool) -> String {
+        let keys = commands::TOGGLE_RIGHT_PANEL.label(&self.workspace.preferences.keybindings);
+        let detail = keys
+            .into_iter()
+            .chain(dot.then(|| "uncommitted changes".to_owned()))
+            .collect::<Vec<_>>();
+        if detail.is_empty() {
+            "Toggle right sidebar".into()
         } else {
-            "Search files (Ctrl+P)"
-        };
+            format!("Toggle right sidebar ({})", detail.join(", "))
+        }
+    }
+    fn file_search_button(&self, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let label = self.titled("Search files", &commands::GO_TO_FILE);
         icon_button("titlebar-file-search", label, "search")
             .debug_selector(|| "titlebar-file-search".into())
             .flex_shrink_0()
@@ -3197,36 +3091,22 @@ impl Shell {
         // that was there before either opened.
         self.menu = None;
         let mut events = Vec::new();
-        let (label, items, width, style) = self.menu_items(&target, &mut events, window, cx);
+        let spec = self.menu_items(&target, &mut events, window, cx);
         let menu = cx.new(|cx| {
-            Menu::new(label, items, window, cx)
-                .width(width)
-                .style(style)
+            Menu::new(spec.label, spec.items, window, cx)
+                .width(spec.width)
+                .style(spec.style)
         });
         events.push(
             cx.subscribe_in(&menu, window, |this, _, event: &MenuEvent, window, cx| {
-                if let MenuEvent::Picked(id, _) = event
-                    && let Some(open) = this
-                        .menu
-                        .as_ref()
-                        .filter(|m| m.target == MenuTarget::SidebarOptions)
+                // A pick that keeps its menu open updates the menu in place.
+                if let MenuEvent::Picked(id, row) = event
+                    && let Some(open) = this.menu.as_ref()
+                    && open.menu.read(cx).keeps_open(id)
                 {
-                    let menu = open.menu.clone();
-                    this.change_sidebar_option(id, cx);
-                    let items = this.sidebar_options_menu_items();
-                    menu.update(cx, |menu, cx| menu.replace_items(items, cx));
-                    return;
-                }
-                if let MenuEvent::Picked(id, _) = event
-                    && id != "archived"
-                    && let Some(open) = this
-                        .menu
-                        .as_ref()
-                        .filter(|m| m.target == MenuTarget::SessionFilter)
-                {
-                    let menu = open.menu.clone();
-                    this.change_session_filter(id, cx);
-                    let items = this.filter_menu_items(cx);
+                    let (menu, target) = (open.menu.clone(), open.target.clone());
+                    this.run_menu(target.clone(), id, *row, window, cx);
+                    let items = this.menu_items(&target, &mut Vec::new(), window, cx).items;
                     menu.update(cx, |menu, cx| menu.replace_items(items, cx));
                     return;
                 }
@@ -3251,6 +3131,9 @@ impl Shell {
             target,
             anchor,
             menu,
+            side: spec.side,
+            align: spec.align,
+            gap: spec.gap,
             _events: events,
         });
         self.repaint_chrome(cx);
@@ -3262,37 +3145,46 @@ impl Shell {
         events: &mut Vec<Subscription>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (SharedString, Vec<MenuItem>, f32, MenuStyle) {
-        if let Some(menu) = self.terminal_menu_items(target, cx) {
-            return menu;
-        }
+    ) -> MenuSpec {
         let title = |id: &i64| {
             self.session_metadata(*id, cx)
                 .map(|m| m.display_title())
                 .unwrap_or_default()
         };
         match target {
-            // Answered by terminal_menu_items above.
-            MenuTarget::TerminalTab(_) | MenuTarget::RunningTerminals => {
-                ("".into(), Vec::new(), 160., MenuStyle::Explorer)
-            }
-            MenuTarget::Actions => (
+            MenuTarget::TerminalTab(ix) => MenuSpec::new(
+                "Terminal tab actions".into(),
+                self.terminal_tab_menu(*ix),
+                160.,
+                MenuStyle::Explorer,
+            ),
+            MenuTarget::RunningTerminals => MenuSpec::new(
+                "Running terminals".into(),
+                self.running_terminals_menu(cx),
+                192.,
+                MenuStyle::Explorer,
+            )
+            .above(),
+            MenuTarget::Actions => MenuSpec::new(
                 "Actions".into(),
                 self.actions_menu(),
                 200.,
                 MenuStyle::Explorer,
-            ),
-            MenuTarget::NewTab => (
+            )
+            .above(),
+            MenuTarget::NewTab => MenuSpec::new(
                 "New tab".into(),
                 vec![
-                    MenuAction::new("session", "New Session")
-                        .icon("plus")
-                        .shortcut(format!("{MOD}N"))
-                        .into(),
-                    MenuAction::new("terminal", "New Terminal")
-                        .icon("terminal")
-                        .shortcut(format!("{MOD}J"))
-                        .into(),
+                    self.hinted(
+                        MenuAction::new("session", "New Session").icon("plus"),
+                        &commands::NEW_SESSION,
+                    )
+                    .into(),
+                    self.hinted(
+                        MenuAction::new("terminal", "New Terminal").icon("terminal"),
+                        &commands::TOGGLE_TERMINAL,
+                    )
+                    .into(),
                 ],
                 200.,
                 MenuStyle::Explorer,
@@ -3320,10 +3212,11 @@ impl Shell {
                     )
                     .into(),
                     MenuItem::Separator,
-                    MenuAction::new("close", "Close Tab")
-                        .shortcut(format!("{MOD}W"))
-                        .disabled(!closable)
-                        .into(),
+                    self.hinted(
+                        MenuAction::new("close", "Close Tab").disabled(!closable),
+                        &commands::CLOSE_PANE,
+                    )
+                    .into(),
                     MenuItem::Separator,
                     MenuAction::new("others", "Close Other Tabs")
                         .disabled(count < 2)
@@ -3334,14 +3227,11 @@ impl Shell {
                     MenuAction::new("left", "Close Tabs to the Left")
                         .disabled(ix == 0)
                         .into(),
-                    MenuAction::new("all", "Close All Tabs")
-                        .shortcut(if cfg!(target_os = "macos") {
-                            "⌘⇧W"
-                        } else {
-                            "Ctrl+Shift+W"
-                        })
-                        .disabled(count < 2 && !closable)
-                        .into(),
+                    self.hinted(
+                        MenuAction::new("all", "Close All Tabs").disabled(count < 2 && !closable),
+                        &commands::CLOSE_ALL_TABS,
+                    )
+                    .into(),
                 ];
                 // Closing a tab keeps its session; archive also hides it from
                 // the active history while preserving everything on disk.
@@ -3358,7 +3248,7 @@ impl Shell {
                         MenuAction::new("delete", "Delete").danger().into(),
                     ]);
                 }
-                (
+                MenuSpec::new(
                     format!(
                         "Tab actions for {}",
                         match &tab {
@@ -3378,13 +3268,13 @@ impl Shell {
                     MenuStyle::Explorer,
                 )
             }
-            MenuTarget::Session(id) => (
+            MenuTarget::Session(id) => MenuSpec::new(
                 format!("Session actions for {}", title(id)).into(),
                 self.session_menu_items(*id, cx),
                 228.,
                 MenuStyle::Explorer,
             ),
-            MenuTarget::Folder(folder) => (
+            MenuTarget::Folder(folder) => MenuSpec::new(
                 "Folder actions".into(),
                 self.folder_menu_items(folder, events, cx),
                 228.,
@@ -3395,7 +3285,7 @@ impl Shell {
                     .workspace
                     .dock(&self.workspace.project)
                     .map_or(DockSide::Bottom, |d| d.side);
-                (
+                MenuSpec::new(
                     "Move terminal".into(),
                     [
                         ("bottom", "Dock Bottom", DockSide::Bottom),
@@ -3410,19 +3300,33 @@ impl Shell {
                     MenuStyle::Explorer,
                 )
             }
-            MenuTarget::SessionFilter => (
-                "Filter sessions".into(),
-                self.filter_menu_items(cx),
-                228.,
-                MenuStyle::Filter,
-            ),
-            MenuTarget::SidebarOptions => (
-                "Sidebar options".into(),
-                self.sidebar_options_menu_items(),
-                184.,
-                MenuStyle::Filter,
-            ),
-            MenuTarget::ProjectRailAdd => (
+            MenuTarget::SessionFilter => {
+                let spec = MenuSpec::new(
+                    "Filter sessions".into(),
+                    self.filter_menu_items(cx),
+                    228.,
+                    MenuStyle::Filter,
+                );
+                if self.layout_mode().is_classic() {
+                    MenuSpec {
+                        align: Some(Align::End),
+                        gap: Some(2.),
+                        ..spec
+                    }
+                } else {
+                    spec
+                }
+            }
+            MenuTarget::SidebarOptions => MenuSpec {
+                align: Some(Align::Start),
+                ..MenuSpec::new(
+                    "Sidebar options".into(),
+                    self.sidebar_options_menu_items(),
+                    184.,
+                    MenuStyle::Filter,
+                )
+            },
+            MenuTarget::ProjectRailAdd => MenuSpec::new(
                 "Open project".into(),
                 vec![
                     MenuAction::new("open-project", "Open folder…")
@@ -3480,7 +3384,7 @@ impl Shell {
                     },
                 ));
                 let focus = picker.read(cx).search_focus(cx);
-                (
+                MenuSpec::new(
                     "Switch project".into(),
                     vec![MenuItem::Custom(picker.into(), focus)],
                     286.,
@@ -3529,7 +3433,7 @@ impl Shell {
                 let worktree = MenuAction::new("switch-worktree", "Switch worktree")
                     .icon("folder-tree")
                     .flyout(self.worktree_flyout(events, window, cx));
-                (
+                MenuSpec::new(
                     format!("{} menu", self.project_label(&self.workspace.project, cx)).into(),
                     vec![
                         match branch {
@@ -3557,10 +3461,11 @@ impl Shell {
                         MenuAction::new("open-remote-project", "Open folder on a machine…")
                             .icon("globe")
                             .into(),
-                        MenuAction::new("settings", "Settings")
-                            .icon("settings")
-                            .shortcut(format!("{MOD},"))
-                            .into(),
+                        self.hinted(
+                            MenuAction::new("settings", "Settings").icon("settings"),
+                            &commands::SETTINGS,
+                        )
+                        .into(),
                     ],
                     240.,
                     MenuStyle::Switcher,
@@ -3568,7 +3473,7 @@ impl Shell {
             }
             MenuTarget::ProjectRailGroup(id) => {
                 let controls = self.project_rail_group_controls(id, events, window, cx);
-                (
+                MenuSpec::new(
                     "Project group actions".into(),
                     vec![
                         MenuItem::Custom(controls.clone().into(), controls.read(cx).focus(cx)),
@@ -3635,22 +3540,20 @@ impl Shell {
                     } else {
                         ("Move left", "Move right")
                     };
-                    let shortcut = |command| {
-                        crate::settings::command_shortcut(&self.workspace.preferences, command)
-                    };
                     let step = |id, label, command, disabled| {
-                        let action = MenuAction::new(id, label).disabled(disabled);
-                        match shortcut(command) {
-                            Some(keys) => action.shortcut(keys),
-                            None => action,
-                        }
+                        self.hinted(MenuAction::new(id, label).disabled(disabled), command)
                     };
                     items.push(
                         MenuAction::new("move", "Move")
                             .icon("chevrons-up-down")
                             .submenu(vec![
-                                step("move:back", back, "Project: Move Back", first),
-                                step("move:forward", forward, "Project: Move Forward", last),
+                                step("move:back", back, &commands::MOVE_PROJECT_BACK, first),
+                                step(
+                                    "move:forward",
+                                    forward,
+                                    &commands::MOVE_PROJECT_FORWARD,
+                                    last,
+                                ),
                                 MenuAction::new("move:start", "Move to start").disabled(first),
                                 MenuAction::new("move:end", "Move to end").disabled(last),
                             ])
@@ -3658,7 +3561,7 @@ impl Shell {
                     );
                 }
                 items.extend([
-                    MenuAction::new("reveal", REVEAL_LABEL)
+                    MenuAction::new("reveal", commands::REVEAL_LABEL)
                         .icon("folder-open")
                         .into(),
                     self.external_editor_menu(path).into(),
@@ -3671,12 +3574,13 @@ impl Shell {
                         .danger()
                         .into(),
                 ]);
-                (
+                MenuSpec::new(
                     format!("Project actions for {}", basename(path)).into(),
                     items,
                     260.,
                     MenuStyle::Group,
                 )
+                .beside()
             }
         }
     }
@@ -3688,13 +3592,6 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let MenuTarget::Tab(id) = target {
-            match action {
-                "archive" => return self.toggle_archive(id, cx),
-                "delete" => return self.confirm_delete_sessions(vec![id], window, cx),
-                _ => {}
-            }
-        }
         match target {
             MenuTarget::TerminalTab(ix) => self.run_terminal_tab_menu(ix, action, window, cx),
             MenuTarget::RunningTerminals => self.run_running_terminals_menu(action, window, cx),
@@ -3714,9 +3611,11 @@ impl Shell {
             }
             MenuTarget::SessionFilter => self.change_session_filter(action, cx),
             MenuTarget::SidebarOptions => self.change_sidebar_option(action, cx),
-            MenuTarget::Tab(id) => {
-                self.run_title_tab_menu(TitleTab::Session(id), action, window, cx)
-            }
+            MenuTarget::Tab(id) => match action {
+                "archive" => self.toggle_archive(id, cx),
+                "delete" => self.confirm_delete_sessions(vec![id], window, cx),
+                _ => self.run_title_tab_menu(TitleTab::Session(id), action, window, cx),
+            },
             MenuTarget::MonoTab(id) => {
                 self.run_title_tab_menu(self.mono_tab(id), action, window, cx)
             }
@@ -4444,25 +4343,13 @@ impl Shell {
             .child(self.notices_overlay(cx))
             .children(self.menu.as_ref().map(|open| {
                 let point = matches!(open.anchor, Anchor::Point(_));
-                let beside = matches!(open.target, MenuTarget::Project { .. });
                 // Context menus open at the pointer, as ExplorerMenu
                 // does; TabGroupMenu hangs its top-left corner there.
                 menu_popover(&open.menu, open.anchor.clone(), cx)
-                    .when(
-                        self.layout_mode().is_classic() && open.target == MenuTarget::SessionFilter,
-                        |p| p.align(Align::End).gap(2.),
-                    )
+                    .when_some(open.gap, |p, gap| p.gap(gap))
                     .when(point, |p| p.gap(0.))
-                    .when(beside, |p| p.side(Side::Right))
-                    .when(open.target == MenuTarget::SidebarOptions, |p| {
-                        p.align(Align::Start)
-                    })
-                    .when(open.target == MenuTarget::Actions, |p| {
-                        p.side(Side::Top).align(crate::popover::Align::End)
-                    })
-                    .when(open.target == MenuTarget::RunningTerminals, |p| {
-                        p.side(Side::Top).align(crate::popover::Align::End)
-                    })
+                    .when_some(open.side, |p, side| p.side(side))
+                    .when_some(open.align, |p, align| p.align(align))
             }))
             .children(self.drag_ghost(cx))
             .children(self.background_modal(window, cx))

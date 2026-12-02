@@ -42,8 +42,6 @@ actions!(
         ToggleWordWrap,
         ReloadFile,
         Save,
-        Find,
-        Replace,
         FindNext,
         FindPrevious,
         DismissSearch,
@@ -55,6 +53,7 @@ actions!(
         NextChange
     ]
 );
+pub(crate) use crate::commands::actions::editor::{Find, Replace};
 pub(crate) fn bind(cx: &mut App) {
     let m = if cfg!(target_os = "macos") {
         "cmd"
@@ -63,8 +62,6 @@ pub(crate) fn bind(cx: &mut App) {
     };
     cx.bind_keys([
         KeyBinding::new(&format!("{m}-s"), Save, Some("FileEditor")),
-        KeyBinding::new(&format!("{m}-f"), Find, Some("FileEditor")),
-        KeyBinding::new(&format!("{m}-alt-f"), Replace, Some("FileEditor")),
         KeyBinding::new("alt-shift-f", Format, Some("FileEditor")),
         KeyBinding::new("alt-z", ToggleWordWrap, Some("FileEditor")),
         KeyBinding::new("alt-c", MatchCase, Some("FileEditor")),
@@ -78,6 +75,7 @@ pub(crate) fn bind(cx: &mut App) {
         KeyBinding::new(&format!("{m}-shift-g"), FindPrevious, Some("FileEditor")),
         KeyBinding::new("escape", DismissSearch, Some("FileEditor")),
     ]);
+    crate::commands::bind(crate::commands::Scope::FileEditor, cx);
 }
 #[derive(Clone, Debug, PartialEq, gpui::Action)]
 #[action(namespace = file_editor, no_json)]

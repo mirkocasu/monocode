@@ -28,24 +28,22 @@ impl Terminal {
             .read_from_clipboard()
             .and_then(|item| item.text())
             .is_some_and(|s| !s.is_empty());
-        let modifier = if cfg!(target_os = "macos") {
-            "⌘"
-        } else {
-            "Ctrl+Shift+"
-        };
+        let hinted =
+            |item: MenuAction, action: &dyn gpui::Action| match crate::commands::action_hint(
+                action, cx,
+            ) {
+                Some(keys) => item.shortcut(keys),
+                None => item,
+            };
         let items = vec![
-            MenuAction::new("copy", "Copy")
-                .shortcut(format!("{modifier}C"))
-                .disabled(!selected)
-                .into(),
-            MenuAction::new("paste", "Paste")
-                .shortcut(format!("{modifier}V"))
-                .disabled(!clipboard || self.exited)
-                .into(),
+            hinted(MenuAction::new("copy", "Copy").disabled(!selected), &Copy).into(),
+            hinted(
+                MenuAction::new("paste", "Paste").disabled(!clipboard || self.exited),
+                &Paste,
+            )
+            .into(),
             crate::popover::MenuItem::Separator,
-            MenuAction::new("select-all", "Select All")
-                .shortcut(format!("{modifier}A"))
-                .into(),
+            hinted(MenuAction::new("select-all", "Select All"), &SelectAll).into(),
         ];
         let menu = cx.new(|cx| Menu::new("Terminal editing", items, window, cx));
         let events = cx.subscribe_in(&menu, window, |this, _, event, window, cx| {

@@ -19,7 +19,7 @@ use gpui::{
 };
 use monocode_core::{agent::AccessMode, git::Snapshot, provider::Kind};
 use std::path::PathBuf;
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(target_os = "macos")]
 mod hotkey;
 
 pub(crate) const WIDTH: f32 = 680.;
@@ -35,22 +35,6 @@ const PROMPT_MAX_HEIGHT: f32 = 220.;
 const PICKER_RESIZE: f32 = 0.24;
 const PICKER_FADE_DELAY: f32 = 0.04;
 const PICKER_FADE: f32 = 0.18;
-/// Commands the floating composer offers after a leading `/`.
-const COMMANDS: [(Command, &str); 4] = [
-    (
-        Command::Plan,
-        "Create a reviewable implementation plan before changing files.",
-    ),
-    (
-        Command::Operator,
-        "Give this thread access to MonoCode sessions, folders, and notes.",
-    ),
-    (Command::Orchestrator, "Plan and coordinate agent work."),
-    (
-        Command::Draft,
-        "Save this message without starting the agent.",
-    ),
-];
 #[derive(Clone)]
 pub(crate) struct Launch {
     pub cwd: String,
@@ -155,11 +139,9 @@ impl Controller {
         &mut self,
         prefs: &crate::settings::Preferences,
     ) -> Option<async_channel::Receiver<()>> {
-        let shortcut = match prefs.keybindings.get("App: Quick Composer") {
-            Some(Some(v)) => v.clone(),
-            Some(None) => String::new(),
-            None => "cmd-shift-space".into(),
-        };
+        let shortcut = crate::commands::QUICK_COMPOSER
+            .external_shortcut(&prefs.keybindings)
+            .unwrap_or_default();
         let config = format!("{}:{shortcut}", prefs.quick_composer);
         if self.config == config {
             return None;
@@ -652,16 +634,16 @@ impl QuickComposer {
         }
         cx.notify();
     }
-    fn command_options(&self, cx: &App) -> Vec<(Command, &'static str)> {
+    fn command_options(&self, cx: &App) -> Vec<Command> {
         let content = self.input.read(cx).text().clone();
         let query = content.strip_prefix('/').unwrap_or("").to_lowercase();
-        COMMANDS
+        Command::ALL
             .into_iter()
-            .filter(|(command, _)| command.name().contains(&query))
+            .filter(|command| command.name().contains(&query))
             .collect()
     }
     fn choose_command(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let Some((command, _)) = self.command_options(cx).get(ix).copied() else {
+        let Some(command) = self.command_options(cx).get(ix).copied() else {
             return;
         };
         self.input.update(cx, |input, cx| {
@@ -1330,40 +1312,36 @@ impl QuickComposer {
                         .child("No matching commands"),
                 )
             })
-            .children(
-                options
-                    .into_iter()
-                    .enumerate()
-                    .map(|(ix, (command, description))| {
-                        let name = command.name();
-                        let label = format!("{}{}", name[..1].to_uppercase(), &name[1..]);
-                        self.option_row(("quick-command", ix), ix == self.highlight, cx)
-                            .aria_label(label.clone())
+            .children(options.into_iter().enumerate().map(|(ix, command)| {
+                let description = command.summary();
+                let name = command.name();
+                let label = format!("{}{}", name[..1].to_uppercase(), &name[1..]);
+                self.option_row(("quick-command", ix), ix == self.highlight, cx)
+                    .aria_label(label.clone())
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(2.))
+                    .child(
+                        div()
                             .flex()
-                            .flex_col()
-                            .items_start()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(icon(command.icon(), 14.).text_color(command.color()))
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .line_height(px(16.))
-                                    .text_color(content(0.5))
-                                    .child(description),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.choose_command(ix, cx);
-                                window.focus(&this.input.focus_handle(cx), cx);
-                            }))
-                    }),
-            )
+                            .items_center()
+                            .gap(px(6.))
+                            .child(icon(command.icon(), 14.).text_color(command.color()))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .line_height(px(16.))
+                            .text_color(content(0.5))
+                            .child(description),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.choose_command(ix, cx);
+                        window.focus(&this.input.focus_handle(cx), cx);
+                    }))
+            }))
             .into_any_element()
     }
     fn permissions(&mut self, cx: &mut Context<Self>) -> AnyElement {

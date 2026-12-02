@@ -1,7 +1,7 @@
 //! Only construct and lay out sidebar cards near the viewport.
 use super::{rails, session_groups};
+use crate::commands;
 use crate::theme::*;
-use crate::ui::MOD;
 use crate::ui::{icon, icon_button, section_label};
 use crate::{
     popover::{Anchor, MenuAction, MenuItem},
@@ -715,7 +715,9 @@ impl Shell {
                     navigation_row(label, glyph, selected, unread)
                         .when_some(
                             match label {
-                                "New" => Some(format!("{MOD}T").into_any_element()),
+                                "New" => commands::NEW_TAB
+                                    .label(&self.workspace.preferences.keybindings)
+                                    .map(IntoElement::into_any_element),
                                 "Notes" => self
                                     .note_count
                                     .map(|count| count.to_string().into_any_element()),
