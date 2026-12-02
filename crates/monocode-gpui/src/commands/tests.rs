@@ -121,6 +121,24 @@ fn bindings_added_after_an_apply_survive_the_next_one(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_shortcut_stored_for_a_fixed_command_leaves_its_keys_bound(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        bind(Scope::Workspace, cx);
+        for stored in [Some("alt-shift-1".to_owned()), None] {
+            let mut overrides = Overrides::new();
+            overrides.insert(ACTIVATE_TAB.name.into(), stored);
+            apply(&overrides, cx);
+            assert_eq!(keys_of(&ActivateTab(0), cx), [canonical("secondary-1")]);
+            assert_eq!(keys_of(&ActivateTab(7), cx), [canonical("secondary-8")]);
+            assert_eq!(
+                ACTIVATE_TAB.label(&overrides),
+                ACTIVATE_TAB.label(&Overrides::new())
+            );
+        }
+    });
+}
+
+#[gpui::test]
 fn conflicts_come_from_the_live_keymap_in_the_commands_contexts(cx: &mut TestAppContext) {
     cx.update(|cx| {
         bind_all(cx);

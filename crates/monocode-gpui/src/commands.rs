@@ -464,6 +464,15 @@ impl Command {
     pub(crate) fn named(name: &str) -> Option<&'static Command> {
         ALL.iter().copied().find(|command| command.name == name)
     }
+    /// The user's rebinding, if any. A fixed command keeps its defaults even
+    /// when an older version stored one for it.
+    fn rebinding<'a>(&self, overrides: &'a Overrides) -> Option<&'a Option<String>> {
+        if self.fixed {
+            None
+        } else {
+            overrides.get(self.name)
+        }
+    }
     fn default_keys(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.external
             .into_iter()
@@ -472,14 +481,14 @@ impl Command {
     /// The keys in effect: the user's shortcut, or every default key.
     /// Empty once the user disabled the command.
     pub(crate) fn shortcuts(&self, overrides: &Overrides) -> Vec<String> {
-        match overrides.get(self.name) {
+        match self.rebinding(overrides) {
             Some(shortcut) => shortcut.iter().cloned().collect(),
             None => self.default_keys().map(str::to_owned).collect(),
         }
     }
     /// The quick composer's hotkey, which macOS registers outside the keymap.
     pub(crate) fn external_shortcut(&self, overrides: &Overrides) -> Option<String> {
-        match overrides.get(self.name) {
+        match self.rebinding(overrides) {
             Some(shortcut) => shortcut.clone(),
             None => self.external.map(str::to_owned),
         }
@@ -487,7 +496,7 @@ impl Command {
     /// The shortcut as shown, honouring the user's rebinding; `None` once
     /// they have disabled it.
     pub(crate) fn label(&self, overrides: &Overrides) -> Option<String> {
-        if let Some(shortcut) = overrides.get(self.name) {
+        if let Some(shortcut) = self.rebinding(overrides) {
             return shortcut.as_deref().map(keys_label);
         }
         if let Some(keys) = self.external {

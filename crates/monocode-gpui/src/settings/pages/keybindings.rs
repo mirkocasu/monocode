@@ -99,8 +99,8 @@ impl SettingsView {
         for row in rows {
             let command = row.name;
             let recording = self.keybindings.recording.as_deref() == Some(command);
-            let modified = self.prefs.keybindings.contains_key(command);
-            let disabled = self.prefs.keybindings.get(command) == Some(&None);
+            let modified = !row.fixed && self.prefs.keybindings.contains_key(command);
+            let disabled = !row.fixed && self.prefs.keybindings.get(command) == Some(&None);
             let label = if recording {
                 if self.keybindings.preview.is_empty() {
                     "Record…".into()

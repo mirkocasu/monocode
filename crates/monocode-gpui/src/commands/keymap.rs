@@ -74,7 +74,7 @@ fn bound(command: &Command, bind: &Bind, overrides: &Overrides) -> Vec<KeyBindin
             .ok()
             .map(|binding| binding.with_meta(TABLE))
     };
-    match overrides.get(command.name) {
+    match command.rebinding(overrides) {
         None => bind
             .keys
             .iter()
