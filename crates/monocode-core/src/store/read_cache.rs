@@ -97,11 +97,10 @@ impl ReadCache {
 
     pub fn upsert_note(&self, note: Note) {
         let mut guard = self.notes.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(notes) = guard.as_mut() {
-            notes.retain(|existing| existing.id != note.id);
-            notes.push(note);
-            notes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
-        }
+        let notes = guard.get_or_insert_with(Vec::new);
+        notes.retain(|existing| existing.id != note.id);
+        notes.push(note);
+        notes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
     }
 
     pub fn remove_note(&self, id: &str) {

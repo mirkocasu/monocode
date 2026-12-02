@@ -1990,3 +1990,140 @@ fn context_owner_matches_and_targeted_session_queries_avoid_full_scans() {
     assert_eq!(linked.len(), 1);
     assert_eq!(linked[0].0, s);
 }
+
+#[test]
+fn block_cache_merges_continuation_chunks_and_zero_row_drafts_identically() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let session = store.create("codex", "/project").unwrap().id;
+    let mut t = Transcript::default();
+    t.begin(Role::User);
+    t.append("Prompt");
+    t.begin(Role::Assistant);
+    t.append("first chunk");
+    store.write_rows(session, 0, &t.rows).unwrap();
+
+    // Append a continuation chunk (first = false) starting at the previous block's end.
+    let cont_at = t.rows.len();
+    t.rows.push(Row {
+        role: Role::Assistant,
+        text: " second chunk".into(),
+        first: false,
+        sent_at: None,
+        action: None,
+    });
+    store
+        .write_rows(session, cont_at, &t.rows[cont_at..])
+        .unwrap();
+    let reloaded = store.load(session).unwrap().rows;
+    assert_eq!(reloaded.len(), 2);
+    assert_eq!(reloaded[1].text, "first chunk second chunk");
+
+    // A zero-row draft block at the tail must not block merging into the user prompt.
+    let s2 = store.create("codex", "/project").unwrap().id;
+    let mut t2 = Transcript::default();
+    t2.begin(Role::User);
+    t2.append("Hello");
+    store.write_rows(s2, 0, &t2.rows).unwrap();
+    store
+        .save_follow_ups(
+            s2,
+            &crate::follow_up::State {
+                draft: Some(crate::follow_up::Message {
+                    id: "d1".into(),
+                    text: "draft".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let cont2 = t2.rows.len();
+    t2.rows.push(Row {
+        role: Role::User,
+        text: " continued".into(),
+        first: false,
+        sent_at: None,
+        action: None,
+    });
+    store.load(s2).unwrap();
+    store.write_rows(s2, cont2, &t2.rows[cont2..]).unwrap();
+    let reloaded2 = store.load(s2).unwrap().rows;
+    assert_eq!(reloaded2.len(), 1);
+    assert_eq!(reloaded2[0].text, "Hello continued");
+}
+
+#[test]
+fn search_prefilter_finds_synthetic_tool_labels_and_indexed_native_input() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let blob = store.create("codex", "/project").unwrap().id;
+    let mut t_blob = Transcript::default();
+    t_blob.begin(Role::User);
+    t_blob.append("check files");
+    let glob = serde_json::to_string(&crate::tool::ToolCall {
+        id: "call-1".into(),
+        name: "Glob".into(),
+        input: r#"{"pattern":"*.rs"}"#.into(),
+        output: "".into(),
+        state: crate::tool::ToolState::Completed,
+        panel: None,
+        display: None,
+    })
+    .unwrap();
+    let tool_ix = t_blob.begin(Role::Tool);
+    t_blob.rows[tool_ix].text = glob;
+    store.write_rows(blob, 0, &t_blob.rows).unwrap();
+
+    let (hits, _) = store.search_sessions("List", Default::default()).unwrap();
+    assert_eq!(hits.len(), 1);
+
+    desktop_contract::tests::create_mono_tables(&store.conn);
+    let mono = store.create("codex", "/project").unwrap().id;
+    let original = store.persisted_session_id(mono).unwrap();
+    store
+        .conn
+        .execute("INSERT INTO mono_transcripts VALUES(?1)", [&original])
+        .unwrap();
+    let user = json!({
+        "id": "u1",
+        "role": "user",
+        "text": "check secret"
+    });
+    let block = json!({
+        "id": "b1",
+        "role": "tool",
+        "text": "Read",
+        "tool": {
+            "callId": "c1",
+            "nativeName": "Read",
+            "nativeInput": "{\"file_path\":\"/secret/unique-flag-xyz.rs\"}",
+            "title": "Read",
+            "status": "completed",
+            "kind": "read"
+        }
+    });
+    store.store_blocks(mono, &[user, block]).unwrap();
+    let (hits, _) = store
+        .search_sessions("unique-flag-xyz", Default::default())
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+}
+
+#[test]
+fn read_cache_upsert_note_populates_when_uninitialized() {
+    let cache = super::super::ReadCache::default();
+    let note = crate::notes::Note {
+        id: "n1".into(),
+        slug: "runbook".into(),
+        slug_pending: false,
+        title: "Runbook".into(),
+        body: "Step 1".into(),
+        tags: vec![],
+        source_session_id: None,
+        source_cwd: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    cache.upsert_note(note);
+    let applied = cache.apply_notes_to_turn("Use @note/runbook").unwrap();
+    assert!(applied.contains("Step 1"));
+}

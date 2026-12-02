@@ -291,7 +291,6 @@ impl Inbox {
             .unwrap_or_else(|| cwd.clone());
         let mut state = ViewState::default();
         state.scope_to(&projects, &cwd);
-        let scope_cwd = cwd.clone();
         let load_store = store.clone();
         let loaded_state = cx.background_executor().spawn(async move {
             load_store
@@ -303,12 +302,14 @@ impl Inbox {
             let _ = this.update(cx, |this, cx| {
                 if !this.save_dirty {
                     this.state = loaded;
-                    this.state.scope_to(&this.projects, &scope_cwd);
+                    let cwd = this.service.cwd.clone();
+                    this.state.scope_to(&this.projects, &cwd);
                 } else {
                     for (key, seen) in loaded.seen.items {
                         this.state.seen.items.entry(key).or_insert(seen);
                     }
                 }
+                this.recount_unread();
                 if poll {
                     this.refresh_on_open(cx);
                 }

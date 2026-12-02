@@ -124,9 +124,7 @@ fn prepare_heartbeat(
         heartbeat::update(root, &mono.id, |s| s.last_run_at = now)?;
         return Ok(None);
     }
-    // The store is shared with the UI thread: each read below takes it alone.
-    let (rows, idle, notes) = {
-        let db = locked(store)?;
+    let Some((rows, idle, notes)) = store.read(|db| {
         let chat = mono
             .session_id
             .map(|id| db.mono_session(id))
@@ -157,11 +155,14 @@ fn prepare_heartbeat(
         .cloned()
         .collect();
         let notes = heartbeat::changed_notes(&db.list_notes()?, &mono.projects, since, now);
-        (rows, idle, notes)
+        Ok(Some((rows, idle, notes)))
+    })?
+    else {
+        return Ok(None);
     };
     let mut sessions = Vec::new();
     for s in idle {
-        let rows = locked(store)?.recent_turns(s.id, 1)?;
+        let rows = store.read(|db| db.recent_turns(s.id, 1))?;
         let (user, agent) = heartbeat::last_exchange(&rows);
         sessions.push(heartbeat::SessionLead {
             id: s.id,

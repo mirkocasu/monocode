@@ -361,6 +361,13 @@ impl Store {
     pub fn open_read_only(path: &Path) -> Result<Self, String> {
         Self::open_with(path, true, None)
     }
+    pub fn open_read_only_shared(
+        path: &Path,
+        preferences: std::sync::Arc<crate::desktop_preferences::DesktopPreferences>,
+        read_cache: std::sync::Arc<super::ReadCache>,
+    ) -> Result<Self, String> {
+        Self::open_internal(path, true, Some(preferences), Some(read_cache), true)
+    }
     #[cfg(test)]
     pub(crate) fn open_with_preferences(
         path: &Path,
@@ -373,19 +380,20 @@ impl Store {
         path: &Path,
         preferences: std::sync::Arc<crate::desktop_preferences::DesktopPreferences>,
     ) -> Result<Self, String> {
-        Self::open_internal(path, true, Some(preferences), false)
+        Self::open_internal(path, true, Some(preferences), None, false)
     }
     fn open_with(
         path: &Path,
         read_only: bool,
         preferences: Option<std::sync::Arc<crate::desktop_preferences::DesktopPreferences>>,
     ) -> Result<Self, String> {
-        Self::open_internal(path, read_only, preferences, true)
+        Self::open_internal(path, read_only, preferences, None, true)
     }
     fn open_internal(
         path: &Path,
         read_only: bool,
         preferences: Option<std::sync::Arc<crate::desktop_preferences::DesktopPreferences>>,
+        read_cache: Option<std::sync::Arc<super::ReadCache>>,
         open_sidecar: bool,
     ) -> Result<Self, String> {
         let memory = path == Path::new(":memory:");
@@ -462,7 +470,8 @@ impl Store {
                     )
                 }),
                 read_only,
-                read_cache: std::sync::Arc::new(super::ReadCache::default()),
+                read_cache: read_cache
+                    .unwrap_or_else(|| std::sync::Arc::new(super::ReadCache::default())),
                 remote_index: RefCell::new(None),
                 #[cfg(test)]
                 remote_index_builds: std::cell::Cell::new(0),
@@ -1573,13 +1582,19 @@ impl Store {
                 prefix_rows += block.rows_len;
                 prefix_blocks += 1;
             }
-            if prefix_blocks > 0
+            if prefix_rows == start
                 && rows
                     .first()
-                    .is_some_and(|r| r.role == crate::transcript::Role::Attachments)
+                    .is_some_and(|r| !r.first || r.role == crate::transcript::Role::Attachments)
             {
-                prefix_blocks -= 1;
-                prefix_rows -= cached.blocks[prefix_blocks].rows_len;
+                while prefix_blocks > 0 {
+                    prefix_blocks -= 1;
+                    let len = cached.blocks[prefix_blocks].rows_len;
+                    prefix_rows -= len;
+                    if len > 0 {
+                        break;
+                    }
+                }
             }
             let tail_values: Vec<Value> = cached.blocks[prefix_blocks..]
                 .iter()
@@ -2049,9 +2064,9 @@ impl Store {
                 }
                 let original = self.persisted_session_id(summary.id)?;
                 let blocks = if self.is_indexed(&original)? {
-                    if can_prefilter {
+                    if can_prefilter && query.is_ascii() {
                         let matched: bool = sql(self.conn.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM mono_blocks WHERE session_id=?1 AND instr(search_text,?2)>0)",
+                            "SELECT EXISTS(SELECT 1 FROM mono_blocks WHERE session_id=?1 AND (instr(search_text,?2)>0 OR instr(block_json,'\\u')>0 OR instr(lower(block_json),?2)>0))",
                             params![&original, &query_lower],
                             |r| r.get(0),
                         ))?;
@@ -2133,10 +2148,11 @@ impl Store {
 }
 
 fn might_match_synthetic_tool_label(query_lower: &str) -> bool {
-    const LABELS: [&str; 17] = [
+    const LABELS: [&str; 29] = [
         "read",
         "write",
         "edit",
+        "list",
         "grep",
         "bash",
         "run",
@@ -2146,13 +2162,36 @@ fn might_match_synthetic_tool_label(query_lower: &str) -> bool {
         "tool",
         "agent",
         "tasks",
+        "files",
         "update_plan",
         "subagent",
         "terminal",
         "web",
         "command",
+        "compacting context…",
+        "context compacted",
+        "context compaction failed",
+        "context compaction cancelled",
+        "transferring from",
+        "transferred from",
+        "transfer from",
+        "planning",
+        "planned",
+        "a chart",
     ];
-    LABELS.iter().any(|label| label.contains(query_lower))
+    if LABELS.iter().any(|label| label.contains(query_lower))
+        || ["checking", "checked", "drawing", "drew"]
+            .iter()
+            .any(|label| label.contains(query_lower))
+    {
+        return true;
+    }
+    crate::mono::api::ACTIONS.iter().any(|spec| {
+        let c = spec.caption;
+        c.doing.to_lowercase().contains(query_lower)
+            || c.done.to_lowercase().contains(query_lower)
+            || c.target.to_lowercase().contains(query_lower)
+    })
 }
 
 fn contains_ignore_case(haystack: &str, query: &str, query_lower: &str) -> bool {

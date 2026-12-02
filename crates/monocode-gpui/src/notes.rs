@@ -392,6 +392,7 @@ impl Notes {
             };
         }
         let note_id = draft.id.clone();
+        self.revision = self.revision.wrapping_add(1);
         let save_revision = self.revision;
         let upsert = draft.upsert(finalize);
         self.dirty = false;
@@ -419,7 +420,6 @@ impl Notes {
                             this.notes.sort_by(|a, b| {
                                 b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id))
                             });
-                            this.revision = this.revision.wrapping_add(1);
                             if finalize && this.selected.as_deref() == Some(&note_id) {
                                 this.title.update(cx, |input, cx| {
                                     input.set_text_silently(saved.title.clone(), cx)
@@ -1580,5 +1580,45 @@ mod tests {
         assert!(edited.body.contains("Body"));
         assert_ne!(edited.body.trim(), "Body");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn queued_autosave_followed_by_finalize_applies_final_title(cx: &mut gpui::TestAppContext) {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let note = store.create_note(Some("/work".into())).unwrap();
+        let db = Database::new(store);
+        let window = cx.update(|cx| {
+            crate::input::bind(cx);
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| Notes::new(db.clone(), window, cx))
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+
+        window
+            .update(cx, |notes, _, cx| {
+                notes.select(note.id.clone(), cx);
+                notes.title.update(cx, |input, cx| {
+                    input.set_text(String::new(), cx);
+                });
+                notes.body.update(cx, |input, cx| {
+                    input.set_text("# Derived Title\nContent".into(), cx);
+                });
+            })
+            .unwrap();
+        window
+            .update(cx, |notes, _, cx| {
+                notes.persist(false, cx);
+                notes.persist(true, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .read_with(cx, |notes, cx| {
+                assert_eq!(notes.title.read(cx).text().as_ref(), "Derived Title");
+            })
+            .unwrap();
     }
 }

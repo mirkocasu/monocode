@@ -164,17 +164,20 @@ impl Database {
 
     /// Resolves once all writes currently queued on this database have finished.
     pub(crate) fn flush_writes(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let prev = self
-            .inner
-            .writer
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let prev = self.pending_write();
         async move {
             if let Some(prev) = prev {
                 let _ = prev.recv().await;
             }
         }
+    }
+
+    pub(crate) fn pending_write(&self) -> Option<async_channel::Receiver<()>> {
+        self.inner
+            .writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub(crate) fn app_start_session(
@@ -199,7 +202,11 @@ impl Database {
             .lock()
             .map_err(|_| "Native session reader unavailable".to_string())?;
         if reader.is_none() {
-            *reader = Some(Store::open_read_only(&self.inner.path)?);
+            *reader = Some(Store::open_read_only_shared(
+                &self.inner.path,
+                self.inner.preferences.clone(),
+                self.inner.read_cache.clone(),
+            )?);
         }
         op(reader.as_ref().unwrap())
     }

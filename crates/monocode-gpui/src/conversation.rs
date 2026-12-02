@@ -857,14 +857,10 @@ impl Conversation {
         let work = cx.background_executor().spawn(async move {
             let opened = locked(&store).and_then(|s| s.open_conversation(id, !mono));
             opened.map(|opened| {
-                let mut settings = opened.settings;
-                if let Some(settings) = settings.as_mut() {
-                    settings.operator_enabled |= !opened.receipts.is_empty();
-                }
                 (
                     crate::transcript::PreparedHistory::new(opened.transcript.rows, mono),
                     opened.edits,
-                    settings,
+                    opened.settings,
                     opened.receipts,
                     opened.context,
                     opened.follow_ups,
@@ -1340,23 +1336,35 @@ impl Conversation {
             .and_then(|turn| turn.model_id.clone())
             .or_else(|| settings.model.clone());
         let remote = self.is_remote().then(|| self.remote_state.client.clone());
-        spawn_worker(cx, move || {
-            if let Some(brief) = handoff_brief
-                && let Some(handoff) = &mut settings.handoff
-                && handoff.brief.is_empty()
-            {
-                handoff.brief = brief.text().to_owned();
-            }
-            if let Some(client) = remote {
-                crate::runtime::remote::run(
-                    client, summary, prompt, settings, request, control_rx, store, cancel, tx,
-                );
-            } else {
-                run_turn(
-                    summary, prompt, settings, request, control_rx, store, cancel, tx,
-                );
-            }
-        });
+        let pending_write = store.pending_write();
+        let launch_worker = move |cx: &gpui::App| {
+            spawn_worker(cx, move || {
+                if let Some(brief) = handoff_brief
+                    && let Some(handoff) = &mut settings.handoff
+                    && handoff.brief.is_empty()
+                {
+                    handoff.brief = brief.text().to_owned();
+                }
+                if let Some(client) = remote {
+                    crate::runtime::remote::run(
+                        client, summary, prompt, settings, request, control_rx, store, cancel, tx,
+                    );
+                } else {
+                    run_turn(
+                        summary, prompt, settings, request, control_rx, store, cancel, tx,
+                    );
+                }
+            });
+        };
+        if let Some(pending) = pending_write {
+            cx.spawn(async move |_, cx| {
+                let _ = pending.recv().await;
+                let _ = cx.update(|cx| launch_worker(cx));
+            })
+            .detach();
+        } else {
+            launch_worker(cx);
+        }
         cx.spawn(async move |this, cx| {
             let mut run = run;
             while let Ok(first) = rx.recv().await {
@@ -1788,31 +1796,32 @@ impl Conversation {
             .as_nanos() as u64;
         let mut settings = self.settings.clone();
         settings.model = self.model.clone();
-        let store = self.store.clone();
         let id = self.summary.id;
         let provider = self.summary.provider.clone();
         let remote = self.is_remote();
         let title = (!self.summary.has_messages).then(|| self.summary.title.clone());
-        cx.background_executor()
-            .spawn(async move {
-                let saved = locked(&store)
-                    .and_then(|s| {
-                        s.configure_agent(id, &provider, &settings)?;
-                        let Some(title) = title else {
-                            return Ok(None);
-                        };
-                        let current = s
-                            .agent_settings(id)?
-                            .is_some_and(|saved| saved.revision == settings.revision);
-                        Ok(current.then_some(title))
-                    })
-                    .and_then(|title| match title {
-                        Some(title) => store.remote().set_title(id, &title),
-                        None => Ok(()),
-                    });
-                if saved.is_ok() && remote {
+        self.store
+            .write_db(cx, move |store| {
+                let title = {
+                    let s = locked(&store)?;
+                    s.configure_agent(id, &provider, &settings)?;
+                    match title {
+                        Some(title) => {
+                            let current = s
+                                .agent_settings(id)?
+                                .is_some_and(|saved| saved.revision == settings.revision);
+                            current.then_some(title)
+                        }
+                        None => None,
+                    }
+                };
+                if let Some(title) = title {
+                    store.remote().set_title(id, &title)?;
+                }
+                if remote {
                     let _ = crate::runtime::remote::configure_saved(store, id);
                 }
+                Ok(())
             })
             .detach();
     }
@@ -4519,5 +4528,54 @@ mod menu_tests {
             .update(cx, |c, _, _| assert!(c.menu.is_none()))
             .unwrap();
         assert!(input_focused(window, cx));
+    }
+
+    #[gpui::test]
+    fn loading_regular_conversation_with_receipts_does_not_enable_operator(
+        cx: &mut TestAppContext,
+    ) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let summary = store.create("codex", "/work/monocode").unwrap();
+        let mut transcript = monocode_core::transcript::Transcript::default();
+        transcript.begin_prompt(RowRole::User, Some(100), "Normal question");
+        transcript.begin(RowRole::Assistant);
+        transcript.append("Answer");
+        store.write_rows(summary.id, 0, &transcript.rows).unwrap();
+        store
+            .save_turn_receipts(
+                summary.id,
+                &monocode_core::agent::TurnReceipts::from([(
+                    1,
+                    monocode_core::agent::TurnInfo {
+                        provider: "codex".into(),
+                        model: "GPT-5".into(),
+                        duration_ms: 12,
+                        duration_known: true,
+                        ..Default::default()
+                    },
+                )]),
+            )
+            .unwrap();
+        let store = Database::new(store);
+        let window = cx.update(|cx| {
+            input::bind(cx);
+            crate::popover::bind(cx);
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = Conversation::new(summary, store, cx);
+                    view.load(cx);
+                    view
+                })
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        window
+            .read_with(cx, |c, _| {
+                assert!(c.loaded);
+                assert!(!c.receipts.is_empty());
+                assert!(!c.settings.operator_enabled);
+            })
+            .unwrap();
     }
 }
