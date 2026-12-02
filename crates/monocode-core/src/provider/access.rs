@@ -96,8 +96,8 @@ pub(super) fn decide(kind: Kind, settings: &Settings, asked: Asked) -> Option<De
     }
 }
 
-/// codexProtocol.ts::runtimeModeToCodexConfig: approval policy, sandbox,
-/// sandbox policy and approvals reviewer.
+/// The access mode as Codex config: approval policy, sandbox, sandbox policy
+/// and approvals reviewer.
 pub(super) fn codex(mode: AccessMode) -> (Value, &'static str, Value, &'static str) {
     match mode {
         AccessMode::ReadOnly => (

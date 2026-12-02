@@ -1,4 +1,4 @@
-//! The same live model catalogs the React model picker queries. No inference.
+//! The live model catalogs each provider publishes. No inference.
 mod claude;
 pub(crate) mod devin;
 mod model_id;
@@ -297,7 +297,7 @@ pub fn display_name(kind: Kind, id: &str) -> String {
         .or_else(|| builtin_name(id))
         .unwrap_or_else(|| id.into())
 }
-/// The React model picker's built-in labels, for ids no cached catalog lists.
+/// Built-in labels for ids no cached catalog lists.
 pub fn builtin_name(id: &str) -> Option<String> {
     if let Some(name) = desktop_model_name(id) {
         return Some(name.into());

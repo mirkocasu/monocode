@@ -1,4 +1,4 @@
-//! Generated sidebar titles, following sessions/model/sessionTitle.ts.
+//! Generated sidebar titles.
 use crate::{
     agent::Settings,
     provider::{self, Kind, Request},
@@ -9,7 +9,7 @@ use std::{
     sync::{atomic::AtomicBool, Arc},
 };
 
-/// Tauri's sessionDisplayTitle; persistence retains its canonical provider prefix.
+/// The title without its provider prefix. Persistence keeps the prefix.
 pub fn display_title<'a>(title: &'a str, provider: &str) -> &'a str {
     let prefix = format!("{provider} · ");
     if let Some(title) = title.strip_prefix(&prefix) {

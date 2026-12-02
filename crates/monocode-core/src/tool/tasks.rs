@@ -290,7 +290,7 @@ impl AgentRun {
             .or_else(|| self.brief.lines().next().filter(|s| !s.is_empty()))
             .unwrap_or("Subagent")
     }
-    /// The entire brief belongs on the row's tooltip, as in the React transcript.
+    /// The entire brief belongs on the row's tooltip.
     pub fn display_brief(&self) -> String {
         let brief = self
             .name
@@ -322,7 +322,8 @@ impl AgentRun {
         if name.encode_utf16().count() <= LIMIT {
             return name.into();
         }
-        // Keep React's UTF-16 length while never cutting a surrogate pair in half.
+        // Cut by UTF-16 length (the desktop app's measure) without ever
+        // splitting a surrogate pair.
         let mut units = 0;
         let cut: String = name
             .chars()
@@ -427,7 +428,7 @@ fn is_false(value: &bool) -> bool {
 }
 
 /// Codex reports task names as paths in both collaboration item formats.
-/// Match the retained Tauri adapter's leaf formatting and "subagent" suffix.
+/// The path's leaf as a title-cased label with a "subagent" suffix.
 fn agent_path_name(input: &Value) -> Option<String> {
     let path = as_text(&input["agentPath"]).or_else(|| as_text(&input["agent_path"]))?;
     let leaf = path.split(['/', '\\']).rfind(|part| !part.is_empty())?;
@@ -458,7 +459,7 @@ fn agent_prefix_end(title: &str) -> Option<usize> {
         })
 }
 
-/// Match the React transcript's delegated-tool recognition, including old rows.
+/// Whether a tool is a delegated agent run, including old rows.
 pub(crate) fn is_agent_tool(kind: Option<&str>, title: &str) -> bool {
     match kind.unwrap_or("").trim().to_lowercase().as_str() {
         "agent" | "task" | "subagent" => true,

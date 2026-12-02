@@ -397,7 +397,7 @@ impl Book {
         Ok(())
     }
 }
-/// The desktop's `selectionKey`: an empty project selects for `~`.
+/// The key the desktop app stores a project's selection under: an empty project selects for `~`.
 fn project_key(project: &str) -> String {
     let project = project.trim();
     crate::util::paths::path_key(if project.is_empty() { "~" } else { project })

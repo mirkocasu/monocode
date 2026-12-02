@@ -39,7 +39,7 @@ struct Cached {
 }
 
 impl Connections {
-    /// Uses the same connection store as the Tauri desktop.
+    /// Uses the connection store the desktop app also reads and writes.
     pub fn new(data_dir: impl AsRef<Path>) -> Self {
         Self {
             data_dir: data_dir.as_ref().to_owned(),
@@ -233,8 +233,8 @@ fn write(path: &Path, machines: &[StoredMachine]) -> Result<(), String> {
     crate::util::fsx::write_private(path, &bytes).map_err(|e| e.to_string())
 }
 
-/// Hosts split large session syncs into pieces below this cap
-/// (`host/sync-transfer.ts`), so it bounds memory without limiting transcripts.
+/// Hosts split large session syncs into pieces below this cap, so it bounds
+/// memory without limiting transcripts.
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 
 fn rpc(

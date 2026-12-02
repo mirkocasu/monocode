@@ -1,5 +1,5 @@
-//! Response actions use the same prose and recap rules as transcriptActivity.ts,
-//! secondOpinion.ts and handoff.ts. Tool chrome and private reasoning aren't copied.
+//! Response actions (copy, recap, second opinion, handoff) work from the prose
+//! of a turn. Tool chrome and private reasoning aren't copied.
 use crate::{
     transcript::{tool_calls, Role, Row},
     util::text::limit,

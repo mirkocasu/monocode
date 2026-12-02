@@ -1518,9 +1518,9 @@ impl Service<'_> {
     }
 }
 
-/// Matches the original Inbox appeared-event filters before using the durable
-/// claim ledger. Polling, restarting and overlapping refreshes cannot rerun an
-/// item. A failed match leaves its Inbox item retryable while successful claims are
+/// Matches the Inbox appeared-event filters before using the durable claim
+/// ledger. Polling, restarting and overlapping refreshes cannot rerun an item.
+/// A failed match leaves its Inbox item retryable while successful claims are
 /// still returned for dispatch. The ledger makes retries of partial batches safe.
 pub fn claim_inbox_events_retry(
     service: &mut Service<'_>,

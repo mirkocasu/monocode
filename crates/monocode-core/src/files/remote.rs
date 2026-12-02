@@ -1,4 +1,3 @@
-//! The native equivalent of `connections/model/remoteCommands.ts`.
 //! Keep host paths behind `remote://` paths at every workspace API boundary.
 pub use crate::remote::commands::Command;
 use serde::de::DeserializeOwned;

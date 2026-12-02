@@ -1,13 +1,12 @@
-//! The unified review's diff model: unifiedDiff.ts, lineDiff.ts and the hunk
-//! staging in editorGit.ts. Files are compared line by line (each line with
-//! its newline, as git and lineDiff.ts do), then grouped into chunks exactly
-//! as CodeMirror's `Chunk.build` with `presentableDiff` does: changes less
+//! The unified review's diff model and hunk staging. Files are compared line
+//! by line (each line with its newline, as git does), then grouped into chunks
+//! the way CodeMirror's `Chunk.build` with `presentableDiff` does: changes less
 //! than three UTF-16 units apart merge, and chunks cover whole lines.
 use similar::{capture_diff_deadline, Algorithm, DiffOp};
 use std::time::{Duration, Instant};
 
 pub const CONTEXT_DEFAULT: usize = 3;
-/// lineDiff.ts's line pass budget.
+/// Time budget of the line-level pass.
 const LINE_PASS_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -24,8 +23,8 @@ pub struct Line {
     pub text: String,
     pub old_number: Option<u32>,
     pub new_number: Option<u32>,
-    /// The change chunk an added or deleted line belongs to: what TS keeps
-    /// as `pos` to stage that hunk.
+    /// The change chunk an added or deleted line belongs to; staging that hunk
+    /// is addressed by it.
     pub chunk: Option<usize>,
 }
 
@@ -133,14 +132,14 @@ pub fn fold_unified_lines(lines: Vec<Line>, context: usize) -> Vec<Block> {
     blocks
 }
 
-/// stageChunkText: `original` with only that chunk of `current` applied.
+/// `original` with only that chunk of `current` applied.
 /// The chunk comes from the diff that was shown: diffing again could split
 /// the files differently once the line pass runs out of time.
 pub fn stage_chunk(original: &str, current: &str, chunk: Chunk) -> String {
     let old = Doc::new(original);
     let new = Doc::new(current);
     let range = chunk.0;
-    // applySide: the chunk's lines without their last newline, plus one
+    // The chunk's lines without their last newline, plus one
     // when the replaced range ends inside the original.
     let mut insert = new.slice(range.from_b, range.from_b.max(range.to_b.saturating_sub(1)));
     if range.from_b != range.to_b && range.to_a <= old.len {
@@ -151,7 +150,7 @@ pub fn stage_chunk(original: &str, current: &str, chunk: Chunk) -> String {
     format!("{}{}{}", &original[..from], insert, &original[to..])
 }
 
-/// diffComment.ts's `diffCommentLocation`: `path:line`.
+/// `path:line`.
 pub fn comment_location(path: &str, line: &Line) -> String {
     let number = if line.kind == LineKind::Del {
         line.old_number
@@ -164,7 +163,7 @@ pub fn comment_location(path: &str, line: &Line) -> String {
     }
 }
 
-/// formatDiffComment: a quoted line and the comment, for the composer.
+/// A quoted line and the comment, for the composer.
 pub fn format_comment(path: &str, line: &Line, comment: &str) -> String {
     let body = comment.replace("\r\n", "\n").replace('\r', "\n");
     let body = body.trim();
@@ -262,7 +261,7 @@ impl<'a> Doc<'a> {
     fn slice(&self, from: usize, to: usize) -> String {
         self.source[self.byte(from)..self.byte(to.min(self.len))].to_owned()
     }
-    /// linesInRange: 1-based numbers and texts of the lines `from..to` touches.
+    /// 1-based numbers and texts of the lines `from..to` touches.
     fn lines_in_range(&self, from: usize, to: usize) -> Vec<(u32, &'a str)> {
         if from >= to || self.len == 0 {
             return Vec::new();
@@ -287,8 +286,8 @@ struct Change {
     to_b: usize,
 }
 
-/// lineDiff.ts: each line with its newline is one symbol; the result maps
-/// back to UTF-16 offsets.
+/// Each line with its newline is one symbol; the result maps back to UTF-16
+/// offsets.
 fn line_changes(old: &Doc, new: &Doc) -> Vec<Change> {
     fn tokens(source: &str) -> Vec<&str> {
         source.split_inclusive('\n').collect()
@@ -362,7 +361,7 @@ thread_local! {
     static LINE_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// `presentableDiff`'s final `mergeAdjacent(changes, 3)`.
+/// Merges changes less than `min_gap` apart, as CodeMirror's `presentableDiff`.
 fn merge_adjacent(changes: &mut Vec<Change>, min_gap: usize) {
     let mut kept = 0;
     for i in 0..changes.len() {
@@ -381,7 +380,7 @@ fn merge_adjacent(changes: &mut Vec<Change>, min_gap: usize) {
     changes.truncate(kept);
 }
 
-/// `toChunks`: changes widened to whole lines, merging those that touch.
+/// Changes widened to whole lines, merging those that touch.
 fn chunks(old: &Doc, new: &Doc) -> Vec<Change> {
     let mut changes = line_changes(old, new);
     merge_adjacent(&mut changes, 3);
@@ -427,7 +426,7 @@ fn chunks(old: &Doc, new: &Doc) -> Vec<Change> {
     out
 }
 
-/// unifiedLinesFromTexts, with the chunks its lines name.
+/// The unified lines of the two texts, with the chunks they name.
 fn unified(original: &str, current: &str) -> (Vec<Line>, Vec<Change>) {
     let old = Doc::new(original);
     let new = Doc::new(current);

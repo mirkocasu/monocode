@@ -53,7 +53,7 @@ pub fn same_model(provider: &str, left: &str, right: &str) -> bool {
     normalize(left) == normalize(right)
 }
 
-/// The id the phone and the Tauri app use, which keeps the dotted spelling
+/// The id the phone and the desktop app use, which keeps the dotted spelling
 /// their saved choices have for the four Claude models that predate the
 /// dashed ids.
 pub fn phone_model(model: Option<&str>, provider: &str) -> String {
@@ -150,8 +150,8 @@ mod tests {
         }
     }
 
-    /// remoteModels.ts `comparable`: how the desktop matches a saved id to
-    /// its catalog across id schemes.
+    /// How the desktop app matches a saved id to its catalog across id
+    /// schemes.
     fn desktop_comparable(id: &str) -> String {
         let id = id.split_once(':').map_or(id, |(_, model)| model);
         let id = id.to_lowercase();

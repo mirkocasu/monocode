@@ -235,7 +235,7 @@ impl Store {
     pub fn change_provider(&self, id: i64, provider: &str) -> Result<(), String> {
         if let Some(mut remote) = self.remote_session(id)? {
             if remote.summary.provider != provider {
-                // The host fixes the harness at creation, as React's remote view does.
+                // The host fixes the harness at creation.
                 if remote.session_id.is_some() {
                     return Err("Start a new remote conversation to change provider".into());
                 }

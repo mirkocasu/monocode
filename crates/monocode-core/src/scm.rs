@@ -1,5 +1,5 @@
-//! Source control for the Changes and History panes, ported from
-//! src-tauri/src/fs.rs. Synchronous: callers run these on a background executor.
+//! Source control for the Changes and History panes. Synchronous: callers run
+//! these on a background executor.
 mod review;
 pub(crate) mod text;
 
@@ -197,7 +197,6 @@ pub fn discard_file(cwd: &Path, relative: &str) -> Result<(), String> {
     discard_file_for(&expand_home(cwd), relative)
 }
 
-/// Stage every changed file in the repo.
 pub fn stage_all(cwd: &Path) -> Result<(), String> {
     if remote_workspace::is_remote(cwd) {
         return remote_workspace::command(
@@ -208,7 +207,6 @@ pub fn stage_all(cwd: &Path) -> Result<(), String> {
     run(git(&expand_home(cwd)).args(["add", "-A", "--", "."]))
 }
 
-/// Unstage every staged file.
 pub fn unstage_all(cwd: &Path) -> Result<(), String> {
     if remote_workspace::is_remote(cwd) {
         return remote_workspace::command(
@@ -415,7 +413,7 @@ pub fn pr_status(cwd: &Path) -> Result<Option<Pr>, String> {
     Ok(pr_status_for(&expand_home(cwd)))
 }
 
-/// The working copy's GitHub `owner/name`, via `gh` (Tauri's git_github_repo).
+/// The working copy's GitHub `owner/name`, via `gh`.
 pub fn github_repo(cwd: &Path) -> Result<String, String> {
     if remote_workspace::is_remote(cwd) {
         return Err("GitHub repository lookup is local only".into());

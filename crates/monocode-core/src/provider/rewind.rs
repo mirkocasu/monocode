@@ -1,5 +1,5 @@
 //! Explicit provider rollback. This never starts a prompt or edits local history.
-//! The methods and message shapes mirror the checked-in Codex and Pi adapters.
+//! The methods and message shapes are the ones Codex and Pi define for rewinding.
 use super::*;
 
 #[derive(Debug)]

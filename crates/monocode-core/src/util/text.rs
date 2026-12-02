@@ -1,5 +1,5 @@
-//! Text helpers: JavaScript string semantics for ports of TypeScript code, and
-//! cutting text to a length.
+//! Text helpers: JavaScript string semantics, which the desktop app and the
+//! mobile host measure text by, and cutting text to a length.
 
 /// JavaScript `\s`: Unicode white space plus the BOM.
 pub fn js_space(ch: char) -> bool {

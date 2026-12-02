@@ -1,4 +1,4 @@
-//! Commit-message and PR prompts, ported from gitText.ts and jsonText.ts.
+//! Commit-message and PR prompts.
 //! Lengths count UTF-16 code units, like the JavaScript originals.
 use serde_json::{Map, Value};
 

@@ -1,4 +1,4 @@
-//! The React Mono habit schedule, claiming and run-history policy.
+//! The Mono habit schedule, claiming and run-history policy.
 use super::files;
 use crate::schedule;
 use chrono::{DateTime, Local};

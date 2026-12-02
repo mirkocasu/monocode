@@ -1,4 +1,4 @@
-//! Unix file-name checks for the explorer, ported from fileName.ts.
+//! Unix file-name checks for the explorer.
 use serde::{Deserialize, Serialize};
 
 use crate::util::text::{js_len, js_space};
@@ -93,7 +93,6 @@ pub fn validate_file_name(raw: &str, siblings: &[String]) -> Option<NameIssue> {
     None
 }
 
-/// Last path segment of `raw`, or empty.
 pub fn leaf_name(raw: &str) -> String {
     path_segments(raw).pop().unwrap_or_default()
 }

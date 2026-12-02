@@ -1,4 +1,4 @@
-//! Branch and worktree RPCs shared with the original remote project pickers.
+//! Branch and worktree RPCs of a remote host.
 use super::{Branch, Snapshot, Worktree};
 use crate::remote::{default_connections, Connections};
 use crate::util::paths::{parse_remote_path, remote_path};

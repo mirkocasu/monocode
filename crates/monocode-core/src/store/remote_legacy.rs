@@ -1,4 +1,4 @@
-//! Read-only bindings for the original desktop's remote shell tabs. Original
+//! Read-only bindings for the desktop app's remote shell tabs. Original
 //! session IDs, metadata, block history, and WebKit preferences stay intact.
 use super::{desktop_session_handle, RemoteSession, Session, Store};
 use rusqlite::OptionalExtension;

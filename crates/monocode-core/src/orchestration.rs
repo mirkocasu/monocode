@@ -6,8 +6,8 @@ use std::{
     path::{Component, Path},
 };
 
-/// orchestrationSummary.ts: what the sidebar shows of a lead's run, kept after
-/// it ends so the lead still lists its agents.
+/// What the sidebar shows of a lead's run, kept after it ends so the lead
+/// still lists its agents.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Summary {
@@ -26,7 +26,7 @@ pub struct SummaryTask {
     pub status: String,
 }
 impl SummaryTask {
-    /// orchestrationTaskLabel, given whether the worker needs input.
+    /// The task's state label, given whether the worker needs input.
     pub fn label(&self, summary: &Summary, needs_input: bool) -> &'static str {
         if needs_input {
             return "Needs input";

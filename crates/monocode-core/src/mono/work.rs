@@ -208,7 +208,7 @@ pub(crate) fn is_candidate(block: &Value) -> bool {
 }
 
 /// One receipt list per source block. Listings supply details for accepted sends
-/// but never create launch cards by themselves (monoSpawnedSessions.ts).
+/// but never create launch cards by themselves.
 pub(crate) fn block_launches(blocks: &[Value]) -> Vec<Vec<Value>> {
     let mut result = Vec::new();
     let mut known = HashMap::new();

@@ -1,6 +1,6 @@
 //! ACP lifecycle shared by Cursor, Grok, Antigravity, fx, Hermes and Devin.
-//! Mirrors the ACP adapters in src/integrations/harness/providers. Providers own
-//! filesystem/terminal access; we never claim client capabilities we cannot serve.
+//! Providers own filesystem/terminal access; we never claim client
+//! capabilities we cannot serve.
 use super::*;
 use std::collections::VecDeque;
 use std::io::Seek;
@@ -363,8 +363,8 @@ impl Protocol {
                     "code"
                 }
             }
-            // Cursor's Tauri adapter enforces planning in request_permission;
-            // it does not require or change the server's session mode.
+            // Cursor enforces planning in request_permission; it does not
+            // require or change the server's session mode.
             _ => "",
         };
         let modes = setup["modes"]["availableModes"].as_array();

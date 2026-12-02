@@ -124,7 +124,7 @@ impl DesktopPreferences {
             .collect()
     }
 
-    /// Reconcile current desktop project settings on every workspace read.
+    /// Reconciles current desktop project settings into `workspace`.
     /// Baselines distinguish deliberate native changes from stale sidecar data.
     pub fn apply_workspace(&self, workspace: &mut Value) {
         if !self.available {
