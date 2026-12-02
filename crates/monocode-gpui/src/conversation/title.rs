@@ -87,6 +87,7 @@ impl Conversation {
         let message = message.to_owned();
         let id = self.summary.id;
         let store = self.store.clone();
+        let outside = crate::outside::get(cx);
         let expected = seed.clone();
         let flag = cancel.clone();
         let work = cx.background_executor().spawn(async move {
@@ -96,24 +97,19 @@ impl Conversation {
                 .remote()
                 .replace_title(id, &placeholder, &expected)
                 .unwrap_or(false);
-            // GPUI unit tests use synthetic conversations. Live-provider checks
-            // are opt-in; the core runner is tested with isolated CLI fixtures.
-            let generated = if !titled || cfg!(test) {
-                None
-            } else {
-                monocode_core::session_title::generate_for(text, Path::new(&cwd), &message, flag)
-            };
+            let generated = outside
+                .as_ref()
+                .filter(|_| titled)
+                .and_then(|outside| outside.title(text, Path::new(&cwd), &message, flag));
             // Tauri's resolveLinkedWorkItem: a pasted issue or PR links the
-            // session even when a manual name kept the title. Tests never shell
-            // out to `gh`, so they only see pasted URLs.
-            let linked = if cfg!(test) {
-                monocode_core::session_groups::parse_github_work_item(&message)
-            } else {
-                monocode_core::session_groups::resolve_work_item(
+            // session even when a manual name kept the title.
+            let linked = match &outside {
+                Some(outside) => outside.work_item(
                     &message,
                     Path::new(&cwd),
                     generated.as_ref().and_then(|g| g.work_item.as_ref()),
-                )
+                ),
+                None => monocode_core::session_groups::parse_github_work_item(&message),
             };
             (generated, linked)
         });
@@ -210,6 +206,53 @@ mod tests {
         for title in ["codex", "Codex", "New Codex session"] {
             assert_eq!(display_title(title, "codex"), "New session");
         }
+    }
+    #[gpui::test]
+    fn a_named_title_and_linked_issue_come_from_the_outside_services(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
+        let summary = locked(&store).unwrap().create("codex", "/tmp").unwrap();
+        cx.update(|cx| {
+            crate::outside::install(
+                Arc::new(crate::outside::fake::Fake {
+                    title: Some("Fix the login redirect".into()),
+                    ..Default::default()
+                }),
+                cx,
+            )
+        });
+        let view = cx.new(|cx| Conversation::new(summary, store.clone(), cx));
+        view.update(cx, |v, cx| {
+            v.generate_title("login sends me home https://github.com/a/b/issues/7", cx);
+            assert_eq!(
+                v.summary.title,
+                "login sends me home https://github.com/a/b"
+            );
+        });
+        cx.run_until_parked();
+        view.update(cx, |v, _| {
+            assert_eq!(v.summary.title, "Fix the login redirect");
+            assert_eq!(v.summary.work_item.as_ref().map(|i| i.number), Some(7));
+        });
+    }
+    #[gpui::test]
+    fn without_the_outside_services_the_seed_stays_and_only_pasted_links_attach(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
+        let summary = locked(&store).unwrap().create("codex", "/tmp").unwrap();
+        let view = cx.new(|cx| Conversation::new(summary, store.clone(), cx));
+        view.update(cx, |v, cx| {
+            v.generate_title("see https://github.com/a/b/pull/9", cx)
+        });
+        cx.run_until_parked();
+        view.update(cx, |v, _| {
+            assert_eq!(v.summary.title, "see https://github.com/a/b/pull/9");
+            assert_eq!(v.summary.work_item.as_ref().map(|i| i.number), Some(9));
+        });
     }
     #[gpui::test]
     fn late_generated_titles_preserve_manual_names_and_conversation_history(

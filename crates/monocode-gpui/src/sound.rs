@@ -6,10 +6,13 @@ pub(crate) enum Cue {
     Input,
     LinkedActivity,
 }
-pub(crate) fn play(cue: Cue, data_dir: &std::path::Path) {
-    #[cfg(all(target_os = "macos", not(test)))]
-    let directory = data_dir.join("sounds");
-    #[cfg(all(target_os = "macos", not(test)))]
+pub(crate) fn play(cue: Cue, cx: &gpui::App) {
+    if !crate::outside::live(cx) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let directory = crate::services::data_dir(cx).join("sounds");
+    #[cfg(target_os = "macos")]
     std::thread::spawn(move || {
         if std::fs::create_dir_all(&directory).is_err() {
             return;
@@ -31,8 +34,8 @@ pub(crate) fn play(cue: Cue, data_dir: &std::path::Path) {
         monocode_core::process::configure_child(&mut command);
         let _ = command.status();
     });
-    #[cfg(any(not(target_os = "macos"), test))]
-    let _ = (cue, data_dir);
+    #[cfg(not(target_os = "macos"))]
+    let _ = cue;
 }
 #[cfg(any(target_os = "macos", test))]
 fn wave(cue: Cue) -> Vec<u8> {

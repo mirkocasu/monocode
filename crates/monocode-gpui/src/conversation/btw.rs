@@ -1069,10 +1069,10 @@ impl Btw {
                 cx.notify();
             },
         ));
-        if !cfg!(test) {
+        if let Some(outside) = crate::outside::get(cx) {
             let work = cx
                 .background_executor()
-                .spawn(async move { catalog::models_for_blocking(provider, &account) });
+                .spawn(async move { outside.models(provider, &account) });
             let weak_menu = menu.downgrade();
             cx.spawn(async move |this, cx| {
                 let result = work.await;

@@ -391,13 +391,14 @@ impl QuickComposer {
             .unwrap_or_else(|| self.cwd.clone());
         self.git = crate::git_status::get(&cwd);
         self.git_settled = false;
-        if cwd.is_empty() || cfg!(test) {
+        let outside = crate::outside::get(cx);
+        let Some(outside) = outside.filter(|_| !cwd.is_empty()) else {
             self.git_settled = true;
             return;
-        }
+        };
         let work = cx
             .background_executor()
-            .spawn(async move { crate::git_status::load(std::path::Path::new(&cwd)) });
+            .spawn(async move { outside.git_status(std::path::Path::new(&cwd)) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -495,10 +496,13 @@ impl QuickComposer {
     pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_picker_state(cx);
         self.shown = false;
-        #[cfg(all(target_os = "macos", not(test)))]
-        crate::appkit::hide(window);
-        #[cfg(any(not(target_os = "macos"), test))]
-        window.remove_window();
+        #[cfg(target_os = "macos")]
+        let hidden = crate::appkit::hide(window);
+        #[cfg(not(target_os = "macos"))]
+        let hidden = false;
+        if !hidden {
+            window.remove_window();
+        }
         cx.notify();
     }
     fn close_picker_state(&mut self, _cx: &mut Context<Self>) {
@@ -760,7 +764,7 @@ impl QuickComposer {
     fn take_screenshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_picker_state(cx);
         self.capturing = true;
-        #[cfg(all(target_os = "macos", not(test)))]
+        #[cfg(target_os = "macos")]
         crate::appkit::hide(window);
         let path = paste_staging_dir().join(format!(
             "screenshot-{}.png",
@@ -827,12 +831,14 @@ impl QuickComposer {
             return;
         }
         let height = height.clamp(1., MAX_HEIGHT);
-        #[cfg(all(target_os = "macos", not(test)))]
-        crate::appkit::fit_height(window, cx, height as f64);
-        #[cfg(any(not(target_os = "macos"), test))]
-        let _ = cx;
-        #[cfg(any(not(target_os = "macos"), test))]
-        {
+        #[cfg(target_os = "macos")]
+        let fitted = crate::appkit::fit_height(window, cx, height as f64);
+        #[cfg(not(target_os = "macos"))]
+        let fitted = {
+            let _ = cx;
+            false
+        };
+        if !fitted {
             let size = window.bounds().size;
             if (f32::from(size.height) - height).abs() > 0.5 {
                 window.resize(gpui::size(size.width, px(height)));

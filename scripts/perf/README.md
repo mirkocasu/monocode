@@ -18,7 +18,10 @@ scripts/perf/stream-profile.sh                                   # the installed
 scripts/perf/stream-profile.sh target/release/monocode-gpui 30   # a local build
 ```
 
-- `frame-run.sh [binary] [seconds]` does the same hands-off:
+- `frame-run.sh [binary] [seconds]` needs a binary built with the `dev`
+  feature (`cargo build --release --features dev` in `crates/monocode-gpui`):
+  the hooks that send the prompt and scroll the transcript are left out of
+  release builds without it. It does the same hands-off:
   `MONOCODE_PERF_PROMPT` makes the first chat switch to the replayed Claude
   and send a message by itself, and `MONOCODE_FRAME_LOG` writes one line per
   second. It prints the log and its averages. `PROFILE=1` also samples stacks

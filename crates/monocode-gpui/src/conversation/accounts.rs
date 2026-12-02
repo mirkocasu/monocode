@@ -776,6 +776,50 @@ mod tests {
     use monocode_core::{provider::Kind, usage::Limit};
     use std::{path::Path, sync::Arc};
 
+    fn model(id: &str, default: bool) -> monocode_core::catalog::Model {
+        monocode_core::catalog::Model {
+            id: id.into(),
+            name: id.into(),
+            alias_target: None,
+            efforts: vec![],
+            default_effort: None,
+            fast: false,
+            thinking: false,
+            default,
+            tiers: vec![],
+            controls: vec![],
+        }
+    }
+
+    #[gpui::test]
+    fn the_model_catalog_comes_from_the_outside_services_and_only_when_they_exist(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
+        let summary = locked(&store).unwrap().create("codex", "/tmp").unwrap();
+        let view = cx.new(|cx| Conversation::new(summary, store.clone(), cx));
+        view.update(cx, |v, cx| v.refresh_catalog(cx));
+        cx.run_until_parked();
+        view.update(cx, |v, _| assert!(v.accounts.catalog().is_empty()));
+        cx.update(|cx| {
+            crate::outside::install(
+                Arc::new(crate::outside::fake::Fake {
+                    models: vec![model("fast", false), model("deep", true)],
+                    ..Default::default()
+                }),
+                cx,
+            )
+        });
+        view.update(cx, |v, cx| v.refresh_catalog(cx));
+        cx.run_until_parked();
+        view.update(cx, |v, _| {
+            let ids: Vec<_> = v.accounts.catalog().iter().map(|m| m.id.as_str()).collect();
+            assert_eq!(ids, ["fast", "deep"]);
+            assert_eq!(v.accounts.default_model_id().as_deref(), Some("deep"));
+        });
+    }
+
     #[gpui::test]
     fn account_recovery_uses_the_terminal_limit_without_reviving_an_older_failure(
         cx: &mut gpui::TestAppContext,

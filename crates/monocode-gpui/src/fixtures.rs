@@ -1,9 +1,68 @@
-//! Local reference layout for the chat presentation.
+//! Sample sessions for local runs, seeded into isolated development data.
+#[cfg(feature = "dev")]
+use monocode_core::store::Store;
 use monocode_core::transcript::Role as RowRole;
 use monocode_core::{
     tool::{ToolCall, ToolState},
     transcript::Transcript,
 };
+#[cfg(feature = "dev")]
+use std::time::Instant;
+
+#[cfg(feature = "dev")]
+#[derive(Default)]
+pub(crate) struct Seeds {
+    pub stress: bool,
+    pub chat: bool,
+    pub visual: bool,
+}
+
+#[cfg(feature = "dev")]
+impl Seeds {
+    pub(crate) fn any(&self) -> bool {
+        self.stress || self.chat || self.visual
+    }
+
+    /// Adds the chosen samples to `db`; whether it added any.
+    pub(crate) fn seed(&self, db: &Store, cwd: &str) -> bool {
+        if self.stress {
+            let s = db.create("codex", cwd).expect("create fixture");
+            db.title(s.id, "Scroll lab · 10,000 messages").unwrap();
+            let mut t = Transcript::default();
+            let started = Instant::now();
+            for i in 0..10_000 {
+                t.begin(if i % 2 == 0 {
+                    RowRole::User
+                } else {
+                    RowRole::Assistant
+                });
+                t.append(&format!("Message {i:05} · Native transcript stress fixture.\nUnicode stays intact: 🙂 漢字 café. Scroll up while another session streams.\nThis message is local fixture data; sending resumes a new real provider conversation."));
+            }
+            db.write_rows(s.id, 0, &t.rows).unwrap();
+            eprintln!("Seeded {} rows in {:?}", t.rows.len(), started.elapsed());
+        }
+        if self.chat {
+            let s = db.create("codex", cwd).expect("create chat fixture");
+            db.title(s.id, "Native chat · Markdown and tools").unwrap();
+            db.write_rows(s.id, 0, &chat().rows).unwrap();
+        }
+        if self.visual {
+            let s = db.create("codex", cwd).expect("create visual fixture");
+            db.title(s.id, "Native visuals · Controls, charts and 3D")
+                .unwrap();
+            db.write_rows(s.id, 0, &visuals().rows).unwrap();
+            let s = db
+                .create("claude", cwd)
+                .expect("create visual story fixture");
+            db.title(s.id, "Native visuals · Charts inside an answer")
+                .unwrap();
+            db.write_rows(s.id, 0, &visual_story().rows).unwrap();
+        }
+        self.any()
+    }
+}
+
+#[cfg(feature = "dev")]
 pub(crate) fn chat() -> Transcript {
     let mut t = Transcript::default();
     t.begin(RowRole::Assistant);

@@ -364,10 +364,11 @@ impl Monos {
         notice_region: AnchorSlot,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (roster, root, roster_error, session_filters) = match store.read(|db| {
-            let (roster, root, roster_error) = match Roster::load(db) {
-                Ok(roster) => (roster, mono::root(db), None),
-                Err(error) => (Roster::default(), mono::root(db), Some(error)),
+        let root = crate::services::data_dir(cx).join("monos");
+        let (roster, roster_error, session_filters) = match store.read(|db| {
+            let (roster, roster_error) = match Roster::load(db) {
+                Ok(roster) => (roster, None),
+                Err(error) => (Roster::default(), Some(error)),
             };
             let session_filters = db
                 .setting("mono-session-filters")
@@ -375,17 +376,12 @@ impl Monos {
                 .flatten()
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
-            Ok((roster, root, roster_error, session_filters))
+            Ok((roster, roster_error, session_filters))
         }) {
             Ok(loaded) => loaded,
-            Err(error) => (
-                Roster::default(),
-                std::env::temp_dir().join(monocode_core::util::ids::new_id()),
-                Some(error),
-                Default::default(),
-            ),
+            Err(error) => (Roster::default(), Some(error), Default::default()),
         };
-        let (bridge, rx) = if cx.is_test() {
+        let (bridge, rx) = if !crate::outside::live(cx) {
             (None, None)
         } else {
             match mono::bridge::Server::start() {

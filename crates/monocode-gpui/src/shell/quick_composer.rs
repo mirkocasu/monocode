@@ -97,7 +97,7 @@ impl Shell {
                 ..Default::default()
             },
             move |window, cx| {
-                #[cfg(all(target_os = "macos", not(test)))]
+                #[cfg(target_os = "macos")]
                 crate::appkit::floating_panel(window, false);
                 let view =
                     cx.new(|cx| crate::quick_composer::QuickComposer::new(projects, choice, cx));

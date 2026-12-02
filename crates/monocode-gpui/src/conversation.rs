@@ -646,11 +646,14 @@ impl Conversation {
                 }
             })
         });
+        #[cfg(feature = "dev")]
         let initial_model = std::env::var(format!(
             "MONOCODE_{}_MODEL",
             summary.provider.to_uppercase()
         ))
         .ok();
+        #[cfg(not(feature = "dev"))]
+        let initial_model = None;
         let composer = composer::State::new(
             input,
             completion,
@@ -663,6 +666,7 @@ impl Conversation {
                 alternate_submission,
             },
         );
+        #[cfg(feature = "dev")]
         perf_prompt(cx);
         Self {
             editing_last_turn: Default::default(),
@@ -1232,6 +1236,7 @@ impl Conversation {
             .is_remote()
             .then(|| self.remote_state.client().cloned());
         let pending_write = store.pending_write();
+        let outside = crate::outside::get(cx);
         let launch_worker = move |cx: &gpui::App| {
             spawn_worker(cx, move || {
                 if let Some(brief) = handoff_brief
@@ -1246,7 +1251,15 @@ impl Conversation {
                     );
                 } else {
                     run_turn(
-                        summary, prompt, settings, request, control_rx, store, cancel, tx,
+                        summary,
+                        prompt,
+                        settings,
+                        request,
+                        control_rx,
+                        store,
+                        cancel,
+                        tx,
+                        |kind| outside?.binary(kind),
                     );
                 }
             });
@@ -1603,9 +1616,9 @@ impl Conversation {
         true
     }
     fn refresh_catalog(&mut self, cx: &mut Context<Self>) {
-        if cfg!(test) {
+        let Some(outside) = crate::outside::get(cx) else {
             return;
-        }
+        };
         let kind = Kind::from_id(&self.summary.provider);
         self.attach_account(cx);
         let epoch = self.accounts.bump_catalog_epoch();
@@ -1614,9 +1627,9 @@ impl Conversation {
             let remote_project = self.is_remote().then(|| self.summary.cwd.clone());
             async move {
                 if let Some(project) = remote_project {
-                    monocode_core::catalog::remote_models_blocking(&project, kind.id())
+                    outside.remote_models(&project, kind)
                 } else {
-                    catalog::models_for_blocking(kind, &account)
+                    outside.models(kind, &account)
                 }
             }
         });
@@ -1715,6 +1728,7 @@ impl Conversation {
             }
             return;
         }
+        #[cfg(feature = "dev")]
         if std::env::var_os("MONOCODE_NATIVE_TRACE").is_some() {
             eprintln!("native settings session={} action={id}", self.summary.id);
         }
@@ -1905,6 +1919,7 @@ impl Conversation {
         }
         let changed_model =
             self.summary.provider != picked.0.id() || self.composer.model() != picked.1.as_deref();
+        #[cfg(feature = "dev")]
         if std::env::var_os("MONOCODE_NATIVE_TRACE").is_some() {
             eprintln!(
                 "native model session={} provider={} model={:?}",
@@ -2948,6 +2963,7 @@ impl Conversation {
 /// seconds after launch. scripts/perf/frame-run.sh sets it. It only runs
 /// while `MONOCODE_CLAUDE_BINARY` replaces `claude`, so it never reaches a
 /// real provider.
+#[cfg(feature = "dev")]
 fn perf_prompt(cx: &mut Context<Conversation>) {
     static SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let Some(prompt) = std::env::var("MONOCODE_PERF_PROMPT")

@@ -333,8 +333,7 @@ fn build_mobile_models_payload(
 
 impl Shell {
     pub(super) fn init_mobile_host(&mut self, cx: &mut Context<Self>) {
-        // GPUI's deterministic executor cannot be woken by the link's threads.
-        if cx.is_test() {
+        if !crate::outside::live(cx) {
             return;
         }
         let Some(path) = self

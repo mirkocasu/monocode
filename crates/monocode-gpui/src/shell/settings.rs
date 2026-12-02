@@ -316,7 +316,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if section == Section::Inbox && !cfg!(test) {
+        if section == Section::Inbox && crate::outside::live(cx) {
             self.ensure_background_inbox(window, cx);
         }
     }

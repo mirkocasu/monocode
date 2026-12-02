@@ -36,7 +36,7 @@ pub(super) fn same_project(a: &str, b: &str) -> bool {
 
 impl Shell {
     pub(super) fn init_app_bridge(&mut self, cx: &mut Context<Self>) {
-        if cx.is_test() {
+        if !crate::outside::live(cx) {
             return;
         }
         match Server::start() {

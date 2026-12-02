@@ -115,7 +115,7 @@ test("file saves never rebuild, including edits during a requested build", { tim
 test("manual restart keeps the app on a failed build and shuts it down after a successful retry", { timeout: 20_000 }, async (t) => {
   const f = await fixture(t);
   await f.until((events) => f.starts(events) === 1);
-  assert.deepEqual(f.calls.find((call) => call.args[0] === "build").args, ["build", "--manifest-path", "crates/monocode-gpui/Cargo.toml", "--locked", "-p", "monocode-gpui", "--bin", "monocode-gpui", "--profile", "native-dev"]);
+  assert.deepEqual(f.calls.find((call) => call.args[0] === "build").args, ["build", "--manifest-path", "crates/monocode-gpui/Cargo.toml", "--locked", "-p", "monocode-gpui", "--bin", "monocode-gpui", "--profile", "native-dev", "--features", "dev"]);
   const launch = f.calls.find((call) => call.command !== "cargo");
   assert.ok(launch.command.startsWith(join(f.root, "custom-target")));
   assert.equal(launch.options.env.MONOCODE_DEV_RELOAD, "1");

@@ -295,9 +295,7 @@ impl Terminal {
         let size = INITIAL_SIZE;
         let (term, listener, rx) = fresh_term(size);
         let id = cx.entity_id().as_u64();
-        // GPUI's deterministic test scheduler rejects wakeups from the
-        // PTY thread; UI tests run the dock without a shell behind it.
-        let starting = !cfg!(test);
+        let starting = crate::outside::live(cx);
         if starting {
             let (term, light) = (term.clone(), is_light());
             let cwd = cwd.clone();

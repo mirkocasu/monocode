@@ -11,6 +11,8 @@ pub(crate) mod git_turns;
 mod history;
 mod indexed;
 mod keys;
+#[cfg(test)]
+mod long_history_tests;
 pub(crate) use history::{HistoryPager, PreparedHistory};
 use keys::PromptAnchor;
 pub(crate) use keys::{RowKey, Slot};
@@ -20,6 +22,7 @@ mod mascot;
 mod measurements;
 mod mono_divider;
 mod outline;
+#[cfg(feature = "dev")]
 mod perf_scroll;
 pub(crate) mod phases;
 pub(crate) mod presented;
@@ -292,8 +295,6 @@ struct Follow {
     grown: f32,
     measured: Option<FollowMeasure>,
     last_frame: Option<Instant>,
-    #[cfg(test)]
-    frame_elapsed: Option<f32>,
     last_step: Option<Instant>,
     settled_at: Option<Instant>,
     /// Growth keeps easing this long after a reply ends.
@@ -880,6 +881,7 @@ pub(crate) struct TranscriptView {
     working_clock: Option<crate::schedule::JobId>,
     #[cfg(test)]
     working_ticks: usize,
+    #[cfg(feature = "dev")]
     perf_scroll: perf_scroll::PerfScroll,
     smooth_reveal: bool,
     /// Tool groups open only when clicked, even while running.
@@ -933,6 +935,7 @@ pub(crate) struct TranscriptView {
     /// A row is being built only to be measured, which must leave nothing
     /// behind: no highlight work, no retained tile or scroll state.
     measuring: bool,
+    #[cfg(test)]
     render_passes: usize,
     #[cfg(test)]
     rebuild_passes: usize,
@@ -1721,7 +1724,7 @@ impl TranscriptView {
     /// Measures the live turn's tail before the list lays it out, so growth
     /// the list follows is painted as an offset that eases away.
     fn update_follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let now = Instant::now();
+        let now = crate::motion::now(cx);
         let animated = self.streaming || self.follow.until.is_some_and(|until| now < until);
         let mono = self.mode.is_mono();
         if self.mode.is_document_like() || !self.visible || cx.reduce_motion() {
@@ -1830,10 +1833,6 @@ impl TranscriptView {
             .last_frame
             .map_or(0., |at| now.duration_since(at).as_secs_f32() * 1000.)
             .min(64.);
-        #[cfg(test)]
-        if let Some(frame_elapsed) = self.follow.frame_elapsed {
-            elapsed = frame_elapsed;
-        }
         self.follow.last_frame = Some(now);
         if animated && shift.abs() > 0. {
             if self.follow.offset.abs() < 0.25 {
@@ -2740,6 +2739,7 @@ impl TranscriptView {
             working_clock: None,
             #[cfg(test)]
             working_ticks: 0,
+            #[cfg(feature = "dev")]
             perf_scroll: Default::default(),
             smooth_reveal: true,
             collapse_groups: false,
@@ -2791,6 +2791,7 @@ impl TranscriptView {
             },
             rendered: 0,
             measuring: false,
+            #[cfg(test)]
             render_passes: 0,
             #[cfg(test)]
             rebuild_passes: 0,
@@ -2916,7 +2917,8 @@ impl TranscriptView {
             if let Some(clock) = self.working_clock.take() {
                 crate::schedule::cancel(clock, cx);
             }
-            self.follow.until = Some(Instant::now() + std::time::Duration::from_millis(1200));
+            self.follow.until =
+                Some(crate::motion::now(cx) + std::time::Duration::from_millis(1200));
             if let Some(started) = self.started.take()
                 && let Some(turn) = self.active_turn()
             {
@@ -5933,6 +5935,7 @@ impl TranscriptView {
 impl gpui::EventEmitter<ResponseRequest> for TranscriptView {}
 impl Render for TranscriptView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "dev")]
         self.perf_scroll(window, cx);
         let top = self.list.logical_scroll_top();
         // Rows that don't fill the viewport can't scroll, so their top being
@@ -5984,7 +5987,10 @@ impl Render for TranscriptView {
             }
         }
         self.rendered = 0;
-        self.render_passes += 1;
+        #[cfg(test)]
+        {
+            self.render_passes += 1;
+        }
         let view = cx.entity().downgrade();
         let after = cx.entity().downgrade();
         div()

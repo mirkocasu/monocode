@@ -31,9 +31,9 @@ impl Shell {
     /// Checks once at launch, and again on each window focus when `force`,
     /// so starring in the browser hides the prompt on return.
     pub(super) fn check_github_star(&mut self, force: bool, cx: &mut Context<Self>) {
-        if cfg!(test) {
+        let Some(outside) = crate::outside::get(cx) else {
             return;
-        }
+        };
         let state = &mut self.github_star;
         if self.workspace.github_star_prompt_dismissed {
             state.phase = Phase::Hidden;
@@ -45,7 +45,7 @@ impl Shell {
         let initial = state.phase == Phase::Loading;
         let work = cx
             .background_executor()
-            .spawn(async move { github_star::status_blocking() });
+            .spawn(async move { outside.github_star() });
         state.task = Some(cx.spawn(async move |this, cx| {
             let status = work.await;
             let _ = this.update(cx, |this, cx| {

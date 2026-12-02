@@ -48,15 +48,21 @@ pub(crate) fn reconfigure(prefs: &Preferences) {
     monocode_core::accounts::set_claude_entrypoint(prefs.claude_entrypoint);
 }
 
-/// The services that need the running app: the data folder, the shared
-/// accounts, the remote transport (shut down on quit), the preferences and the
-/// glyph rasterizer. Tests pass no rasterizer and get titles without particles.
+/// The services that need the running app: what it reaches outside (providers,
+/// `git`, the network, real threads; tests stay isolated from all of it), the
+/// data folder, the shared accounts, the remote transport (shut down on quit),
+/// the preferences and the glyph rasterizer. Tests pass no rasterizer and get
+/// titles without particles.
 pub(crate) fn install(
     store: &Database,
     prefs: &Preferences,
     raster: Option<GlyphRaster>,
+    live: bool,
     cx: &mut App,
 ) -> Services {
+    if live {
+        crate::outside::go_live(cx);
+    }
     let store_dir = store.data_dir().map(Path::to_path_buf);
     if let Some(dir) = &store_dir {
         cx.set_global(DataDir(dir.clone()));
@@ -115,7 +121,7 @@ mod tests {
         let store = Database::new(Store::open(&dir.join("chosen.db")).unwrap());
         let prefs = Preferences::default();
         cx.update(|cx| {
-            install(&store, &prefs, None, cx);
+            install(&store, &prefs, None, false, cx);
             assert_eq!(data_dir(cx), dir);
         });
         std::fs::remove_dir_all(dir).ok();
@@ -126,7 +132,7 @@ mod tests {
         let store = Database::new(Store::open(Path::new(":memory:")).unwrap());
         let prefs = Preferences::default();
         cx.update(|cx| {
-            install(&store, &prefs, None, cx);
+            install(&store, &prefs, None, false, cx);
             assert!(monocode_core::remote::default_connections().is_ok());
             assert!(crate::accounts::get(cx).is_some());
             assert!(cx.try_global::<Preferences>().is_some());
