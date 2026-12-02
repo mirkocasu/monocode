@@ -1367,7 +1367,6 @@ impl Accounts {
         if self
             .data
             .update(cx, |data, cx| data.start_auth(kind, id, adding, cx))
-            && self.editor.is_none()
         {
             self.modal_auth = true;
             self.footer_auth = None;
@@ -1390,18 +1389,25 @@ impl Accounts {
     }
 
     pub(crate) fn clear_footer_auth(&mut self, cx: &mut Context<Self>) {
-        self.footer_auth = None;
-        self.data.update(cx, |data, cx| {
-            if !self.modal_auth
-                && data
-                    .signin
-                    .as_ref()
-                    .is_some_and(|s| s.adding.is_none() && (s.complete || s.error.is_some()))
-            {
-                data.signin = None;
-                cx.notify();
-            }
-        });
+        if self.modal_auth {
+            self.footer_auth = None;
+            return;
+        }
+        let clear = self
+            .data
+            .read(cx)
+            .signin
+            .as_ref()
+            .is_none_or(|s| s.adding.is_none() && (s.complete || s.error.is_some()));
+        if clear {
+            self.footer_auth = None;
+            self.data.update(cx, |data, cx| {
+                if data.signin.is_some() {
+                    data.signin = None;
+                    cx.notify();
+                }
+            });
+        }
     }
 
     pub(crate) fn hide_emails(&mut self) {

@@ -414,4 +414,45 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[gpui::test]
+    fn clear_footer_auth_keeps_inflight_signin_and_begin_auth_opens_modal_over_editor(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| Accounts::new(PathBuf::from("/fixture"), Book::default(), store, cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |accounts, _, cx| {
+                accounts.begin_footer_auth(Kind::Codex, accounts::DEFAULT, cx);
+                accounts.clear_footer_auth(cx);
+                assert!(
+                    accounts.has_footer_auth(Kind::Codex, accounts::DEFAULT, cx),
+                    "dismissing footer while sign-in is waiting must preserve footer auth state"
+                );
+                accounts.data.update(cx, |data, _| {
+                    data.signin.as_mut().unwrap().complete = true;
+                });
+                accounts.clear_footer_auth(cx);
+                assert!(!accounts.has_footer_auth(Kind::Codex, accounts::DEFAULT, cx));
+                assert!(accounts.data.read(cx).signin.is_none());
+            })
+            .unwrap();
+        window
+            .update(cx, |accounts, window, cx| {
+                accounts.start_edit(Kind::Codex, None, false, window, cx);
+                accounts.begin_auth(Kind::Codex, accounts::DEFAULT, None, cx);
+                assert!(
+                    accounts.has_modal_auth(cx),
+                    "begin_auth must open modal auth even if an editor is open"
+                );
+            })
+            .unwrap();
+    }
 }
