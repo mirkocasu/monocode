@@ -1359,7 +1359,7 @@ impl Conversation {
         if let Some(pending) = pending_write {
             cx.spawn(async move |_, cx| {
                 let _ = pending.recv().await;
-                let _ = cx.update(|cx| launch_worker(cx));
+                cx.update(|cx| launch_worker(cx));
             })
             .detach();
         } else {
