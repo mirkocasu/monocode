@@ -50,9 +50,7 @@ impl Shell {
         self.workspace.right_panel_open
     }
     pub(super) fn mono_active(&self, cx: &App) -> bool {
-        self.monos
-            .as_ref()
-            .is_some_and(|m| m.read(cx).active.is_some())
+        self.monos.as_ref().is_some_and(|m| m.read(cx).has_active())
     }
     /// A session as a Mono's panels show it. A Mono's launches are usually
     /// hidden from the sidebar, so most are known by summary only.

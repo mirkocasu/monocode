@@ -1,10 +1,28 @@
-use super::*;
+use super::{
+    Monos, panels,
+    panels::{OverviewTab, Route},
+};
+use crate::conversation::Conversation;
+use crate::theme::*;
 use crate::transcript::CardAction;
 use crate::ui::{icon, provider_icon};
-use gpui::{Div, ElementId, Stateful};
-use monocode_core::mono::cards::LaunchState;
+use gpui::{
+    AnyElement, App, Context, Div, ElementId, Role, SharedString, Stateful, div, prelude::*, px,
+    rgb,
+};
+use monocode_core::mono::{
+    self,
+    cards::LaunchState,
+    habits::{self, Habit},
+};
 use monocode_core::transcript::Role as RowRole;
 use serde_json::{Value, json};
+use std::collections::HashMap;
+
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) refresh: HashMap<String, u64>,
+}
 
 /// What the Mono feature draws in its chat.
 pub(crate) const CARDS: crate::transcript::Cards = crate::transcript::Cards {
@@ -477,7 +495,12 @@ impl Monos {
                     value["cwd"] = json!(session.summary.cwd);
                 }
             } else if value["type"] == "habit" {
-                value["started"] = json!(self.habits.iter().any(|h| h.id == format!("card-{id}")));
+                value["started"] = json!(
+                    self.scheduler
+                        .habits
+                        .iter()
+                        .any(|h| h.id == format!("card-{id}"))
+                );
             } else if value["type"] == "document" {
                 if let Some(document) = mono
                     .documents
@@ -492,13 +515,14 @@ impl Monos {
                 // A merged or closed pull request no longer changes.
                 if ["MERGED", "CLOSED"].contains(&value["state"].as_str().unwrap_or_default())
                     || self
-                        .card_refresh
+                        .cards
+                        .refresh
                         .get(&id)
                         .is_some_and(|at| now.saturating_sub(*at) < 60000)
                 {
                     continue;
                 }
-                self.card_refresh.insert(id.clone(), now);
+                self.cards.refresh.insert(id.clone(), now);
                 let cwd = mono.projects.first().cloned().unwrap_or_else(|| ".".into());
                 let repo = value["repo"].as_str().map(str::to_owned);
                 let number = value["number"].as_u64().unwrap_or(0);
@@ -527,7 +551,7 @@ impl Monos {
     }
 
     pub(super) fn hold_card(&mut self, session: i64, mono: &str, value: Value) {
-        if let Some(run) = self.running.get_mut(&session) {
+        if let Some(run) = self.scheduler.running.get_mut(&session) {
             run.cards.push(value);
         } else if let Some(mono) = self.roster.get_mut(mono) {
             mono.pending_reports.push(format!("mono-card:{value}"));
@@ -536,7 +560,7 @@ impl Monos {
 
     pub(super) fn card_action(&mut self, mono: &str, value: &Value, cx: &mut Context<Self>) {
         if value["type"] != "choice" {
-            self.active = Some(mono.into());
+            self.roster.active = Some(mono.into());
             if let Some(handle) = self.parent_window {
                 let app: &mut App = cx;
                 app.defer(move |cx| {
@@ -552,26 +576,26 @@ impl Monos {
             }
             "session" => {
                 if let Some(id) = value["sessionId"].as_i64() {
-                    self.route = Some(Route::Session(id));
+                    self.surfaces.overview.route = Some(Route::Session(id));
                     self.show_overview(cx);
-                    self.overview_tab = OverviewTab::Sessions;
+                    self.surfaces.overview.tab = OverviewTab::Sessions;
                     cx.notify();
                 }
             }
             "document" => {
                 if let Some(id) = value["documentId"].as_str() {
                     self.open_document(id, cx);
-                    self.route = Some(Route::Document(id.into()));
+                    self.surfaces.overview.route = Some(Route::Document(id.into()));
                     self.show_overview(cx);
-                    self.overview_tab = OverviewTab::Documents;
+                    self.surfaces.overview.tab = OverviewTab::Documents;
                     cx.notify();
                 }
             }
             "habit" => {
                 if value["started"] == true {
                     self.show_overview(cx);
-                    self.overview_tab = OverviewTab::Habits;
-                    self.route = Some(Route::Habit(format!(
+                    self.surfaces.overview.tab = OverviewTab::Habits;
+                    self.surfaces.overview.route = Some(Route::Habit(format!(
                         "card-{}",
                         value["id"].as_str().unwrap_or_default()
                     )));
@@ -606,8 +630,8 @@ impl Monos {
                             cx,
                         );
                         self.show_overview(cx);
-                        self.overview_tab = OverviewTab::Habits;
-                        self.route = None;
+                        self.surfaces.overview.tab = OverviewTab::Habits;
+                        self.surfaces.overview.route = None;
                     }
                     Err(e) => self.error = Some(e),
                 }

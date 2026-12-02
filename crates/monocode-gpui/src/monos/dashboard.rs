@@ -1,9 +1,10 @@
 //! The Overview tab: who the Mono is and what it is doing, its code
 //! contributions as a dithered calendar, today's numbers, what runs next and
 //! what it made today.
-use super::*;
+use super::{MonoStatus, Monos, avatar, panels::Route};
 use crate::shell::monos::MonoSession;
 use crate::store::{Database, locked};
+use crate::theme::*;
 use crate::ui::icon;
 use crate::ui::{format_integer, tabular};
 use crate::visuals::{
@@ -11,8 +12,12 @@ use crate::visuals::{
     halftone::{CELL, Grid, glow, inked},
 };
 use chrono::{DateTime, Datelike, Duration as Days, Local, NaiveDate};
-use gpui::{Bounds, Div, FontWeight, Hsla, Pixels, point, size};
+use gpui::{
+    AnyElement, App, Bounds, Context, Div, FontWeight, Hsla, Pixels, Role, SharedString, Window,
+    div, point, prelude::*, px, rgb, size,
+};
 use monocode_core::contributions::{self, Contribution, Kind};
+use monocode_core::mono::{Mono, habits::Habit};
 use monocode_core::time::{local_day, now_ms, relative};
 use monocode_core::transcript::{Role as RowRole, message_text, tool_call};
 use std::collections::HashSet;
@@ -439,7 +444,7 @@ impl Monos {
         cx: &App,
     ) -> Profile<'a> {
         let busy: Vec<_> = sessions.iter().filter(|v| v.busy).collect();
-        let state = match MonoStatus::of(self.chats.get(&mono.id), cx) {
+        let state = match MonoStatus::of(self.roster.chats.get(&mono.id), cx) {
             MonoStatus::Idle if !busy.is_empty() => MonoStatus::Working,
             state => state,
         };
@@ -579,9 +584,15 @@ impl Monos {
         today: NaiveDate,
         cx: &mut Context<Self>,
     ) -> (Arc<Vec<Day>>, usize) {
-        let loaded = self.contributions.get(&mono.id);
+        let loaded = self.surfaces.overview.contributions.get(&mono.id);
         let stale = loaded.is_none_or(|l| l.at.elapsed() > FRESH);
-        if stale && self.contributions_loading.insert(mono.id.clone()) {
+        if stale
+            && self
+                .surfaces
+                .overview
+                .contributions_loading
+                .insert(mono.id.clone())
+        {
             let landed = loaded.is_none_or(|l| l.landed_checked.elapsed() > LANDED_EVERY);
             let mut sessions: Vec<i64> = mono.session_id.into_iter().collect();
             sessions.extend(mono.launches.iter().map(|l| l.session_id));
@@ -611,12 +622,12 @@ impl Monos {
             cx.spawn(async move |this, cx| {
                 let (days, merged_today, landed) = work.await;
                 let _ = this.update(cx, |this, cx| {
-                    this.contributions_loading.remove(&id);
-                    let landed_checked = match this.contributions.get(&id) {
+                    this.surfaces.overview.contributions_loading.remove(&id);
+                    let landed_checked = match this.surfaces.overview.contributions.get(&id) {
                         Some(old) if !landed => old.landed_checked,
                         _ => Instant::now(),
                     };
-                    this.contributions.insert(
+                    this.surfaces.overview.contributions.insert(
                         id,
                         Loaded {
                             at: Instant::now(),
@@ -630,7 +641,7 @@ impl Monos {
             })
             .detach();
         }
-        match self.contributions.get(&mono.id) {
+        match self.surfaces.overview.contributions.get(&mono.id) {
             Some(l) => (l.days.clone(), l.merged_today),
             None => (Arc::new(days_from(&[], today)), 0),
         }
@@ -642,11 +653,11 @@ impl Monos {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let shown = match &self.dashboard_shown {
+        let shown = match &self.surfaces.overview.dashboard_shown {
             Some((id, at)) if *id == mono.id => *at,
             _ => {
                 let at = Instant::now();
-                self.dashboard_shown = Some((mono.id.clone(), at));
+                self.surfaces.overview.dashboard_shown = Some((mono.id.clone(), at));
                 at
             }
         };
@@ -667,7 +678,7 @@ impl Monos {
             habits_ran: ran_today,
             habits_due: still_today,
             upcoming,
-        } = self.profile(mono, &mine, &self.habits, now, today, cx);
+        } = self.profile(mono, &mine, &self.scheduler.habits, now, today, cx);
         let header = div()
             .flex_shrink_0()
             .w_full()
@@ -901,7 +912,7 @@ impl Monos {
                         .child(when),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.route = Some(Route::Habit(id.clone()));
+                    this.surfaces.overview.route = Some(Route::Habit(id.clone()));
                     cx.notify();
                 }))
         }));
@@ -978,7 +989,7 @@ impl Monos {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.open_document(&id, cx);
-                    this.route = Some(Route::Document(id.clone()));
+                    this.surfaces.overview.route = Some(Route::Document(id.clone()));
                     cx.notify();
                 }))
         }));

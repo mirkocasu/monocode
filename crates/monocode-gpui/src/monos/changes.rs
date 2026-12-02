@@ -1,9 +1,22 @@
 //! MonoChangesView: assigned-project tabs with a retained commit/review surface
 //! per checkout. Only the selected checkout owns a live Git poller.
-use super::*;
-use crate::popover::{MenuAction, MenuItem};
-use crate::ui::icon;
-use std::{path::Path, time::Instant};
+use super::{
+    Monos,
+    panels::{OpenPicker, Route},
+};
+use crate::{
+    popover::{Anchor, Menu, MenuAction, MenuEvent, MenuItem},
+    store::locked,
+    theme::*,
+    ui::{AnchorSlot, icon},
+};
+use gpui::{AnyElement, Context, Entity, Role, Subscription, Window, div, prelude::*, px, rgb};
+use monocode_core::{mono::Mono, provider::Kind};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Checkout {
@@ -220,7 +233,7 @@ impl Monos {
     }
 
     pub(super) fn ensure_changes_summary(&mut self, mono: &Mono, cx: &mut Context<Self>) {
-        let chat = self.chats.get(&mono.id).map(|v| v.read(cx));
+        let chat = self.roster.chats.get(&mono.id).map(|v| v.read(cx));
         let source = Source {
             session: chat.as_ref().map(|v| v.summary.id).or(mono.session_id),
             cwd: chat
@@ -237,6 +250,7 @@ impl Monos {
             projects: mono.projects.clone(),
         };
         let summary = self
+            .surfaces
             .project_changes
             .summaries
             .entry(mono.id.clone())
@@ -267,7 +281,7 @@ impl Monos {
         summary.loading = true;
         #[cfg(test)]
         {
-            self.project_changes.summary_loads += 1;
+            self.surfaces.project_changes.summary_loads += 1;
         }
         let revision = summary.revision;
         let previous = summary.projects.clone();
@@ -302,7 +316,7 @@ impl Monos {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                let Some(summary) = this.project_changes.summaries.get_mut(&id) else {
+                let Some(summary) = this.surfaces.project_changes.summaries.get_mut(&id) else {
                     return;
                 };
                 summary.loading = false;
@@ -336,7 +350,7 @@ impl Monos {
 
     /// Stops watching git while nothing shows the Changes tab.
     pub(crate) fn pause_changes(&mut self, cx: &mut Context<Self>) {
-        for surface in self.project_changes.surfaces.values_mut() {
+        for surface in self.surfaces.project_changes.surfaces.values_mut() {
             if surface.enabled {
                 surface.enabled = false;
                 surface.git.update(cx, |v, _| v.stop_watching());
@@ -351,32 +365,34 @@ impl Monos {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let projects = self.project_changes.projects(mono);
+        let projects = self.surfaces.project_changes.projects(mono);
         // Checkouts that left this Mono take their models with them.
         let roots: HashSet<&str> = projects
             .iter()
             .flat_map(|p| &p.checkouts)
             .map(|c| c.root.as_str())
             .collect();
-        self.project_changes
+        self.surfaces
+            .project_changes
             .surfaces
             .retain(|(m, r), _| m != &mono.id || roots.contains(r.as_str()));
-        let Some(root) = self.project_changes.selected_root(mono, &projects) else {
+        let Some(root) = self.surfaces.project_changes.selected_root(mono, &projects) else {
             self.pause_changes(cx);
             return;
         };
-        self.project_changes
+        self.surfaces
+            .project_changes
             .selected
             .insert(mono.id.clone(), root.clone());
         let key = (mono.id.clone(), root.clone());
-        for (other, surface) in &mut self.project_changes.surfaces {
+        for (other, surface) in &mut self.surfaces.project_changes.surfaces {
             if other != &key && surface.enabled {
                 surface.enabled = false;
                 surface.git.update(cx, |v, _| v.stop_watching());
                 surface.changes.update(cx, |v, cx| v.set_enabled(false, cx));
             }
         }
-        if !self.project_changes.surfaces.contains_key(&key) {
+        if !self.surfaces.project_changes.surfaces.contains_key(&key) {
             let git = cx.new(|cx| crate::git_status::ProjectGit::new(root, cx));
             let provider = self
                 .chat()
@@ -406,7 +422,9 @@ impl Monos {
                     if !(changed.project || changed.status || changed.refs) {
                         return;
                     }
-                    if let Some(summary) = this.project_changes.summaries.get_mut(&summary_id) {
+                    if let Some(summary) =
+                        this.surfaces.project_changes.summaries.get_mut(&summary_id)
+                    {
                         summary.loaded = None;
                         summary.revision += 1;
                     }
@@ -416,7 +434,7 @@ impl Monos {
                     cx.notify();
                 },
             );
-            self.project_changes.surfaces.insert(
+            self.surfaces.project_changes.surfaces.insert(
                 key.clone(),
                 Surface {
                     git,
@@ -427,7 +445,12 @@ impl Monos {
                 },
             );
         }
-        let surface = self.project_changes.surfaces.get_mut(&key).unwrap();
+        let surface = self
+            .surfaces
+            .project_changes
+            .surfaces
+            .get_mut(&key)
+            .unwrap();
         if !surface.enabled {
             surface.enabled = true;
             surface.changes.update(cx, |v, cx| v.set_enabled(true, cx));
@@ -444,12 +467,12 @@ impl Monos {
         cx: &mut Context<Self>,
     ) {
         // A retained surface never follows another Mono's current selection.
-        if self.active.as_ref() != Some(&key.0)
-            || self.project_changes.selected.get(&key.0) != Some(&key.1)
+        if self.roster.active.as_ref() != Some(&key.0)
+            || self.surfaces.project_changes.selected.get(&key.0) != Some(&key.1)
         {
             return;
         }
-        let Some(surface) = self.project_changes.surfaces.get(key) else {
+        let Some(surface) = self.surfaces.project_changes.surfaces.get(key) else {
             return;
         };
         let review = surface.review.clone().unwrap_or_else(|| {
@@ -469,16 +492,16 @@ impl Monos {
                     match event {
                         crate::review::ReviewEvent::Empty => {
                             if let Some(surface) =
-                                this.project_changes.surfaces.get_mut(&review_key)
+                                this.surfaces.project_changes.surfaces.get_mut(&review_key)
                             {
                                 surface.review = None;
                             }
-                            if this.active.as_ref() == Some(&review_key.0)
-                                && this.project_changes.selected.get(&review_key.0)
+                            if this.roster.active.as_ref() == Some(&review_key.0)
+                                && this.surfaces.project_changes.selected.get(&review_key.0)
                                     == Some(&review_key.1)
                             {
-                                this.review = None;
-                                this.route = None;
+                                this.surfaces.overview.review = None;
+                                this.surfaces.overview.route = None;
                             }
                         }
                         crate::review::ReviewEvent::Comment(text) => {
@@ -489,7 +512,8 @@ impl Monos {
                     cx.notify();
                 },
             );
-            self.project_changes
+            self.surfaces
+                .project_changes
                 .surfaces
                 .get_mut(key)
                 .unwrap()
@@ -506,9 +530,14 @@ impl Monos {
                 cx,
             )
         });
-        self.project_changes.surfaces.get_mut(key).unwrap().review = Some(review.clone());
-        self.review = Some(review);
-        self.route = Some(Route::Review);
+        self.surfaces
+            .project_changes
+            .surfaces
+            .get_mut(key)
+            .unwrap()
+            .review = Some(review.clone());
+        self.surfaces.overview.review = Some(review);
+        self.surfaces.overview.route = Some(Route::Review);
         cx.notify();
     }
 
@@ -523,17 +552,19 @@ impl Monos {
         let Some(m) = self.roster.get(mono).cloned() else {
             return;
         };
-        let projects = self.project_changes.projects(&m);
+        let projects = self.surfaces.project_changes.projects(&m);
         if !projects
             .iter()
             .any(|p| p.path == project && p.checkouts.iter().any(|c| c.root == root))
         {
             return;
         }
-        self.project_changes
+        self.surfaces
+            .project_changes
             .selected
             .insert(mono.into(), root.into());
-        self.project_changes
+        self.surfaces
+            .project_changes
             .last_roots
             .insert((mono.into(), project.into()), root.into());
         self.ensure_changes(&m, window, cx);
@@ -549,7 +580,7 @@ impl Monos {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let selected = self.project_changes.selected.get(&mono);
+        let selected = self.surfaces.project_changes.selected.get(&mono);
         let items: Vec<MenuItem> = checkouts
             .iter()
             .enumerate()
@@ -570,7 +601,7 @@ impl Monos {
             .collect();
         let menu = cx.new(|cx| Menu::new("Working copies", items, window, cx).width(280.));
         let event = cx.subscribe(&menu, move |this, _, event: &MenuEvent, cx| {
-            this.picker = None;
+            this.surfaces.overlays.picker = None;
             if let MenuEvent::Picked(action, _) = event
                 && let Some(checkout) = action
                     .strip_prefix("checkout:")
@@ -584,10 +615,12 @@ impl Monos {
                     .get(&mono)
                     .is_some_and(|m| m.projects.contains(&project))
                 {
-                    this.project_changes
+                    this.surfaces
+                        .project_changes
                         .selected
                         .insert(mono.clone(), checkout.root.clone());
-                    this.project_changes
+                    this.surfaces
+                        .project_changes
                         .last_roots
                         .insert((mono.clone(), project.clone()), checkout.root.clone());
                     this.pause_changes(cx);
@@ -595,7 +628,7 @@ impl Monos {
             }
             cx.notify();
         });
-        self.picker = Some(panels::OpenPicker {
+        self.surfaces.overlays.picker = Some(OpenPicker {
             schedule: None,
             menu,
             anchor: Anchor::Slot(anchor),
@@ -607,7 +640,7 @@ impl Monos {
     }
 
     pub(super) fn changes_list(&self, mono: &Mono, cx: &mut Context<Self>) -> AnyElement {
-        let projects = self.project_changes.projects(mono);
+        let projects = self.surfaces.project_changes.projects(mono);
         if projects.is_empty() {
             return div()
                 .px_4()
@@ -620,7 +653,7 @@ impl Monos {
                 ))
                 .into_any_element();
         }
-        let selected = self.project_changes.selected_root(mono, &projects);
+        let selected = self.surfaces.project_changes.selected_root(mono, &projects);
         let tabs = div()
             .id("mono-changes-projects")
             .debug_selector(|| "mono-changes-projects".into())
@@ -654,6 +687,7 @@ impl Monos {
                 let label = appearance.label(&project.path);
                 let count = project.count();
                 let remembered = self
+                    .surfaces
                     .project_changes
                     .last_roots
                     .get(&(mono.id.clone(), project.path.clone()));
@@ -754,12 +788,17 @@ impl Monos {
             .overflow_hidden()
             .child(tabs)
             .when_some(
-                selected
-                    .and_then(|root| self.project_changes.surfaces.get(&(mono.id.clone(), root))),
+                selected.and_then(|root| {
+                    self.surfaces
+                        .project_changes
+                        .surfaces
+                        .get(&(mono.id.clone(), root))
+                }),
                 |d, surface| d.child(div().flex_1().min_h_0().child(surface.changes.clone())),
             )
             .when_some(
-                self.project_changes
+                self.surfaces
+                    .project_changes
                     .summaries
                     .get(&mono.id)
                     .and_then(|s| s.error.clone()),

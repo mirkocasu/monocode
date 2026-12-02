@@ -417,7 +417,7 @@ impl Shell {
         let monos = self
             .monos
             .as_ref()
-            .map_or(0, |monos| monos.read(cx).roster.monos.len());
+            .map_or(0, |monos| monos.read(cx).count());
         self.project_rail_list.update(rows, monos);
     }
     fn project_rail_list_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -663,7 +663,7 @@ impl Shell {
             if self.workspace.project_rail_monos_pinned && self.workspace.preferences.monos {
                 self.monos
                     .clone()
-                    .filter(|m| !m.read(cx).roster.monos.is_empty())
+                    .filter(|m| m.read(cx).has_monos())
                     .map(|m| m.update(cx, |m, cx| m.project_navigation_rail(true, cx)))
             } else {
                 None
@@ -672,17 +672,12 @@ impl Shell {
             .monos
             .as_ref()
             .filter(|_| self.workspace.preferences.monos)
-            .and_then(|manager| {
-                let manager = manager.read(cx);
-                manager.current().map(|mono| {
-                    let status = manager
-                        .chat()
-                        .map_or("idle", |chat| chat.read(cx).mono_status());
-                    (
-                        mono.label(),
-                        crate::monos::avatar::avatar(&mono.mascot, mono.color, status, 16., true),
-                    )
-                })
+            .and_then(|manager| manager.read(cx).active_rail_badge(cx))
+            .map(|(label, mascot, color, status)| {
+                (
+                    label,
+                    crate::monos::avatar::avatar(&mascot, color, &status, 16., true),
+                )
             });
         let (picker_label, picker_mark) = active_mono.map_or_else(
             || {

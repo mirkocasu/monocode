@@ -1,4 +1,8 @@
-use super::*;
+use super::Monos;
+use crate::conversation::Conversation;
+use gpui::{App, Context, Entity, EventEmitter, Window};
+use monocode_core::{mono::Mono, store::Session};
+use std::collections::HashSet;
 
 /// Forward request-level changes even when the attention boolean is unchanged.
 pub(crate) struct NotificationChanged;
@@ -25,15 +29,16 @@ impl EventEmitter<NotificationPosted> for Monos {}
 impl Monos {
     pub(crate) fn dismiss_error(&mut self, cx: &mut Context<Self>) {
         self.error = None;
-        self.failed_reports.clear();
+        self.roster.failed_reports.clear();
         cx.notify();
     }
 
     pub(crate) fn all_notification_chats(&self, cx: &App) -> Vec<Entity<Conversation>> {
         let mut seen = HashSet::new();
-        self.chats
+        self.roster
+            .chats
             .values()
-            .chain(self.running.values().map(|run| &run.view))
+            .chain(self.scheduler.running.values().map(|run| &run.view))
             .filter(|view| seen.insert(view.read(cx).summary.id))
             .cloned()
             .collect()
@@ -41,20 +46,22 @@ impl Monos {
     /// The Mono a session belongs to: its own chat or one of its habit runs.
     pub(crate) fn notification_mono(&self, id: i64) -> Option<&Mono> {
         self.roster
+            .data
             .monos
             .iter()
             .find(|m| m.session_id == Some(id) || m.habit_sessions.contains(&id))
     }
     pub(crate) fn active_notification_session(&self, cx: &App) -> Option<i64> {
-        if self.settings.is_some() {
+        if self.surfaces.editor.section.is_some() {
             return None;
         }
         self.chat().map(|chat| chat.read(cx).summary.id)
     }
     pub(crate) fn notification_entity(&self, id: i64, cx: &App) -> Option<Entity<Conversation>> {
-        self.chats
+        self.roster
+            .chats
             .values()
-            .chain(self.running.values().map(|run| &run.view))
+            .chain(self.scheduler.running.values().map(|run| &run.view))
             .find(|view| view.read(cx).summary.id == id)
             .cloned()
     }
@@ -69,11 +76,11 @@ impl Monos {
         if !self.prefs.monos {
             return false;
         }
-        let Some(mono) = self.roster.of_session(id).map(|mono| mono.id.clone()) else {
+        let Some(mono) = self.roster.data.of_session(id).map(|mono| mono.id.clone()) else {
             return false;
         };
-        self.settings = None;
-        self.route = None;
+        self.surfaces.editor.section = None;
+        self.surfaces.overview.route = None;
         self.open(&mono, window, cx);
         true
     }

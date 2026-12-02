@@ -130,16 +130,18 @@ impl Shell {
                 (face, mark, copy.headline.clone().into())
             }
             TitleTab::Mono { id, .. } => {
-                let mono = self
-                    .monos
-                    .as_ref()
-                    .and_then(|m| m.read(cx).roster.get(id).cloned());
+                let mono = self.monos.as_ref().and_then(|m| {
+                    let monos = m.read(cx);
+                    let (mascot, color) = monos.pane_mark(id)?;
+                    let label = monos.label(id)?;
+                    Some((mascot, color, label))
+                });
                 match mono {
-                    Some(mono) => (
+                    Some((mascot, color, label)) => (
                         Face::Neutral,
-                        crate::monos::avatar::avatar(&mono.mascot, mono.color, "idle", 14., true)
+                        crate::monos::avatar::avatar(&mascot, color, "idle", 14., true)
                             .into_any_element(),
-                        mono.label().into(),
+                        label.into(),
                     ),
                     None => (Face::Neutral, div().into_any_element(), "Mono".into()),
                 }

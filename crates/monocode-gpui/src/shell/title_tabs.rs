@@ -114,10 +114,7 @@ impl Shell {
                         && *project == self.workspace.project
                         && path_key(worktree) == path_key(self.working_copy())
                         && self.workspace.preferences.monos
-                        && self
-                            .monos
-                            .as_ref()
-                            .is_some_and(|m| m.read(cx).roster.get(id).is_some())
+                        && self.monos.as_ref().is_some_and(|m| m.read(cx).contains(id))
                 }
             })
             .cloned()
@@ -133,7 +130,7 @@ impl Shell {
         }
         self.monos
             .as_ref()
-            .and_then(|m| m.read(cx).active.clone())
+            .and_then(|m| m.read(cx).active_id().map(str::to_owned))
             .map(|id| self.mono_tab(id))
             .or_else(|| self.workspace.active_tab().map(TitleTab::Session))
     }
@@ -159,7 +156,7 @@ impl Shell {
         if !self
             .monos
             .as_ref()
-            .is_some_and(|m| m.read(cx).active.as_deref() == Some(&id))
+            .is_some_and(|m| m.read(cx).is_active(&id))
             || self.redirect_mono_to_pane(&id, cx)
         {
             return;
@@ -233,7 +230,7 @@ impl Shell {
             if self
                 .monos
                 .as_ref()
-                .is_some_and(|m| m.read(cx).active.as_deref() == Some(id))
+                .is_some_and(|m| m.read(cx).is_active(id))
             {
                 self.classic_rail_back(window, cx);
             }

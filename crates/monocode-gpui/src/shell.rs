@@ -1169,7 +1169,7 @@ impl Shell {
                         if this
                             .monos
                             .as_ref()
-                            .is_some_and(|m| m.read(cx).active.as_ref() == Some(&id))
+                            .is_some_and(|m| m.read(cx).is_active(&id))
                         {
                             this.set_right_panel_open(true, window, cx);
                         }
@@ -1179,7 +1179,7 @@ impl Shell {
             },
         ));
         let mut mono_chrome = monos.read(cx).overview_chrome();
-        let mut mono_error = monos.read(cx).error.clone();
+        let mut mono_error = monos.read(cx).error().map(str::to_owned);
         let mut mono_session = monos.read(cx).routed_session();
         this.observations
             .push(cx.observe(&monos, move |this, monos, cx| {
@@ -1194,9 +1194,9 @@ impl Shell {
                     this.invalidate_chrome(cx);
                     cx.notify();
                 }
-                let error = &monos.read(cx).error;
-                if *error != mono_error {
-                    mono_error = error.clone();
+                let error = monos.read(cx).error();
+                if error != mono_error.as_deref() {
+                    mono_error = error.map(str::to_owned);
                     cx.notify();
                 }
             }));
@@ -1731,8 +1731,8 @@ impl Shell {
             return;
         }
         let details_focus =
-            if let Some(monos) = self.monos.as_ref().filter(|m| m.read(cx).active.is_some()) {
-                Some(monos.read(cx).details.focus_handle(cx))
+            if let Some(monos) = self.monos.as_ref().filter(|m| m.read(cx).has_active()) {
+                Some(monos.read(cx).details_focus_handle(cx))
             } else {
                 self.right_panel.as_ref().map(|p| p.focus_handle(cx))
             };
@@ -3942,7 +3942,7 @@ impl Shell {
         if self.focus_app_view(window, cx) {
             return;
         }
-        if let Some(monos) = self.monos.clone().filter(|m| m.read(cx).active.is_some()) {
+        if let Some(monos) = self.monos.clone().filter(|m| m.read(cx).has_active()) {
             monos.update(cx, |m, cx| m.focus_active(window, cx));
             return;
         }
@@ -4496,29 +4496,28 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let content =
-            if let Some(monos) = self.monos.as_ref().filter(|m| m.read(cx).active.is_some()) {
-                let manager = monos.read(cx);
-                let details = manager.details.clone();
-                let html = manager.native_detail_content(cx);
-                // Native artifact views must update their frames and clipping
-                // on every paint; replaying cached GPU quads skips that work.
-                if html {
-                    details.into_any_element()
-                } else {
-                    details
-                        .cached(StyleRefinement::default().size_full())
-                        .into_any_element()
-                }
-            } else if self.terminal_in_panel(cx)
-                && panel.read(cx).tab(cx) == crate::right_panel::RightTab::Terminal
-            {
-                self.panel_terminal(window, cx)
+        let content = if let Some(monos) = self.monos.as_ref().filter(|m| m.read(cx).has_active()) {
+            let manager = monos.read(cx);
+            let details = manager.details_view();
+            let html = manager.native_detail_content(cx);
+            // Native artifact views must update their frames and clipping
+            // on every paint; replaying cached GPU quads skips that work.
+            if html {
+                details.into_any_element()
             } else {
-                panel
+                details
                     .cached(StyleRefinement::default().size_full())
                     .into_any_element()
-            };
+            }
+        } else if self.terminal_in_panel(cx)
+            && panel.read(cx).tab(cx) == crate::right_panel::RightTab::Terminal
+        {
+            self.panel_terminal(window, cx)
+        } else {
+            panel
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element()
+        };
         div()
             .id("right-panel-frame")
             .debug_selector(|| "right-panel-frame".into())
@@ -5234,8 +5233,7 @@ impl Shell {
                             TitleTab::Mono { id, .. } => self
                                 .monos
                                 .as_ref()
-                                .and_then(|m| m.read(cx).roster.get(id))
-                                .map(|m| m.label())
+                                .and_then(|m| m.read(cx).label(id))
                                 .unwrap_or_default(),
                         }
                     )
@@ -5309,18 +5307,10 @@ impl Shell {
                     .filter(|_| self.workspace.classic_layout && self.workspace.preferences.monos)
                     .map(|manager| {
                         let manager = manager.read(cx);
-                        let monos = manager
-                            .roster
-                            .monos
-                            .iter()
-                            .map(|mono| crate::pickers::PickerMono {
-                                id: mono.id.clone(),
-                                name: mono.label(),
-                                mascot: mono.mascot.clone(),
-                                color: mono.color,
-                            })
-                            .collect();
-                        (monos, manager.active.clone())
+                        (
+                            manager.picker_monos(),
+                            manager.active_id().map(str::to_owned),
+                        )
                     })
                     .unwrap_or_default();
                 let picker = cx.new(|cx| {
@@ -10275,7 +10265,7 @@ mod tests {
             .update(cx, |shell, w, cx| {
                 let manager = shell.mono_manager();
                 manager.update(cx, |m, cx| m.create(Vec::new(), w, cx));
-                manager.read(cx).active.clone().unwrap()
+                manager.read(cx).active_id().unwrap().to_owned()
             })
             .unwrap();
         let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);

@@ -25,10 +25,10 @@ impl Surface {
                 let project = shell.workspace.project.clone();
                 let session = shell.workspace.active;
                 shell.mono_manager().update(cx, |monos, cx| {
-                    let id = monos.roster.create(vec![project]).id.clone();
-                    let mono = monos.roster.get_mut(&id).unwrap();
+                    let mono = monos.create_test_mono(vec![project]);
                     mono.name = "Parity Mono".into();
                     mono.session_id = session;
+                    let id = mono.id.clone();
                     monos.open(&id, window, cx);
                 });
             }
@@ -144,9 +144,9 @@ fn original_collapsed_picker_selects_monos_and_projects_with_search_and_keyboard
                     ("Alpha assistant", "/work/monocode"),
                     ("Beta helper", "/work/another-project"),
                 ] {
-                    let id = manager.roster.create(vec![project.into()]).id.clone();
-                    manager.roster.get_mut(&id).unwrap().name = name.into();
-                    ids.push(id);
+                    let mono = manager.create_test_mono(vec![project.into()]);
+                    mono.name = name.into();
+                    ids.push(mono.id.clone());
                 }
                 cx.notify();
                 ids
@@ -183,7 +183,10 @@ fn original_collapsed_picker_selects_monos_and_projects_with_search_and_keyboard
     window
         .read_with(visual, |shell, cx| {
             assert!(shell.menu.is_none());
-            assert_eq!(shell.mono_manager().read(cx).active.as_ref(), Some(&ids[1]));
+            assert_eq!(
+                shell.mono_manager().read(cx).active_id(),
+                Some(ids[1].as_str())
+            );
             assert_eq!(shell.workspace.project, "/work/monocode");
             assert!(
                 shell
@@ -210,7 +213,10 @@ fn original_collapsed_picker_selects_monos_and_projects_with_search_and_keyboard
     visual.run_until_parked();
     window
         .read_with(visual, |shell, cx| {
-            assert_eq!(shell.mono_manager().read(cx).active.as_ref(), Some(&ids[0]));
+            assert_eq!(
+                shell.mono_manager().read(cx).active_id(),
+                Some(ids[0].as_str())
+            );
         })
         .unwrap();
 }
@@ -405,7 +411,12 @@ fn project_clicks_leave_monos_in_original_layout(cx: &mut TestAppContext) {
                         .iter()
                         .position(|p| p == path)
                         .unwrap();
-                    let mono = shell.mono_manager().read(cx).active.clone().unwrap();
+                    let mono = shell
+                        .mono_manager()
+                        .read(cx)
+                        .active_id()
+                        .unwrap()
+                        .to_owned();
                     let project_selector = format!("rail-project-button-{ix}");
                     (
                         path,
@@ -444,7 +455,10 @@ fn project_clicks_leave_monos_in_original_layout(cx: &mut TestAppContext) {
                     visual.run_until_parked();
                     window
                         .read_with(visual, |shell, cx| {
-                            assert_eq!(shell.mono_manager().read(cx).active.as_ref(), Some(mono));
+                            assert_eq!(
+                                shell.mono_manager().read(cx).active_id(),
+                                Some(mono.as_str())
+                            );
                         })
                         .unwrap();
                 }
@@ -466,7 +480,12 @@ fn new_layout_projects_restore_the_last_session_or_mono_tab(cx: &mut TestAppCont
                     shell.select_project(path.into(), window, cx);
                     let session = shell.workspace.active.unwrap();
                     Surface::Mono.open(shell, window, cx);
-                    let mono = shell.mono_manager().read(cx).active.clone().unwrap();
+                    let mono = shell
+                        .mono_manager()
+                        .read(cx)
+                        .active_id()
+                        .unwrap()
+                        .to_owned();
                     let ix = shell
                         .workspace
                         .projects()
@@ -490,8 +509,8 @@ fn new_layout_projects_restore_the_last_session_or_mono_tab(cx: &mut TestAppCont
             window
                 .read_with(visual, |shell, cx| {
                     assert_eq!(
-                        shell.mono_manager().read(cx).active.as_ref(),
-                        Some(&targets[ix].2)
+                        shell.mono_manager().read(cx).active_id(),
+                        Some(targets[ix].2.as_str())
                     );
                     assert!(
                         shell
@@ -542,7 +561,12 @@ fn original_monos_leave_project_tabs_unchanged_and_close_as_surfaces(cx: &mut Te
                 let order = shell.workspace.title_order().to_vec();
                 let focus = shell.workspace.scope_focus_map().clone();
                 Surface::Mono.open(shell, window, cx);
-                let mono = shell.mono_manager().read(cx).active.clone().unwrap();
+                let mono = shell
+                    .mono_manager()
+                    .read(cx)
+                    .active_id()
+                    .unwrap()
+                    .to_owned();
                 let ix = shell
                     .workspace
                     .projects()
@@ -627,7 +651,12 @@ fn original_layout_hides_saved_mono_tabs_until_returning_to_new_layout(cx: &mut 
         visual.run_until_parked();
         let (mono_tab, mono_selector) = window
             .update(visual, |shell, _, cx| {
-                let id = shell.mono_manager().read(cx).active.clone().unwrap();
+                let id = shell
+                    .mono_manager()
+                    .read(cx)
+                    .active_id()
+                    .unwrap()
+                    .to_owned();
                 let tab = shell.mono_tab(id.clone());
                 assert!(shell.visible_tabs(cx).contains(&tab));
                 shell.toggle_layout(cx);

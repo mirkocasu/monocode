@@ -1,5 +1,12 @@
 //! Read selected Mono work metadata in the background, once per source revision.
-use super::*;
+use super::{Changed, Monos, panels::Route};
+use crate::store::locked;
+use gpui::Context;
+use monocode_core::mono;
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 type Revision = (u64, u64, u64);
 #[derive(Default)]
 pub(super) struct Cache {
@@ -29,10 +36,10 @@ impl Monos {
             )
         });
         // A native body changes only through artifacts.write, which drops its copy.
-        if visual || (written.is_some() && self.work.documents.contains_key(id)) {
+        if visual || (written.is_some() && self.surfaces.docs.work.documents.contains_key(id)) {
             return;
         }
-        if !self.work.loading_documents.insert(id.into()) {
+        if !self.surfaces.docs.work.loading_documents.insert(id.into()) {
             return;
         }
         let store = self.store.clone();
@@ -51,15 +58,19 @@ impl Monos {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.work.loading_documents.remove(&id);
+                this.surfaces.docs.work.loading_documents.remove(&id);
                 match result {
                     Ok(Some(document)) => {
-                        this.work.documents.insert(id.clone(), document);
-                        this.documents.remove(&id);
-                        this.html_documents.remove(&id);
+                        this.surfaces
+                            .docs
+                            .work
+                            .documents
+                            .insert(id.clone(), document);
+                        this.surfaces.docs.markdown.remove(&id);
+                        this.surfaces.docs.html.remove(&id);
                     }
                     Ok(None) => {
-                        this.work.documents.remove(&id);
+                        this.surfaces.docs.work.documents.remove(&id);
                         this.error = Some("Document unavailable. It may have been deleted.".into());
                     }
                     Err(error) => {
@@ -73,14 +84,16 @@ impl Monos {
     }
     /// Drops every copy and view of a document, so it next opens as written.
     pub(super) fn forget_document(&mut self, id: &str) {
-        self.work.documents.remove(id);
-        self.documents.remove(id);
-        self.html_documents.remove(id);
-        self.visual_documents.remove(id);
+        self.surfaces.docs.work.documents.remove(id);
+        self.surfaces.docs.markdown.remove(id);
+        self.surfaces.docs.html.remove(id);
+        self.surfaces.docs.visuals.remove(id);
     }
     pub(super) fn refresh_work(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.work.pending.contains(id)
+        if self.surfaces.docs.work.pending.contains(id)
             || self
+                .surfaces
+                .docs
                 .work
                 .checked
                 .get(id)
@@ -91,11 +104,13 @@ impl Monos {
         let Some(session) = self.roster.get(id).and_then(|m| m.session_id) else {
             return;
         };
-        self.work.pending.insert(id.into());
-        self.work
+        self.surfaces.docs.work.pending.insert(id.into());
+        self.surfaces
+            .docs
+            .work
             .checked
             .insert(id.into(), std::time::Instant::now());
-        let previous = self.work.revisions.get(id).copied();
+        let previous = self.surfaces.docs.work.revisions.get(id).copied();
         let store = self.store.clone();
         let id = id.to_owned();
         let work = cx.background_executor().spawn(async move {
@@ -111,7 +126,7 @@ impl Monos {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.work.pending.remove(&id);
+                this.surfaces.docs.work.pending.remove(&id);
                 let (revision, data) = match result {
                     Ok(value) => value,
                     Err(error) => {
@@ -121,16 +136,16 @@ impl Monos {
                     }
                 };
                 if let Some(revision) = revision {
-                    this.work.revisions.insert(id.clone(), revision);
+                    this.surfaces
+                        .docs
+                        .work
+                        .revisions
+                        .insert(id.clone(), revision);
                 }
                 let Some((documents, launches)) = data else {
                     return;
                 };
-                let Some(mono) = this
-                    .roster
-                    .get_mut(&id)
-                    .filter(|m| m.session_id == Some(session))
-                else {
+                let Some(mono) = self_roster_mut(&mut this.roster, &id, session) else {
                     return;
                 };
                 let old_documents = mono.desktop_document_ids.clone();
@@ -141,13 +156,14 @@ impl Monos {
                         .iter()
                         .chain(mono.documents.iter().map(|d| &d.id))
                     {
-                        this.documents.remove(id);
-                        this.html_documents.remove(id);
-                        this.visual_documents.remove(id);
-                        this.work.documents.remove(id);
+                        this.surfaces.docs.markdown.remove(id);
+                        this.surfaces.docs.html.remove(id);
+                        this.surfaces.docs.visuals.remove(id);
+                        this.surfaces.docs.work.documents.remove(id);
                     }
-                    if this.active.as_deref() == Some(&id)
-                        && let Some(Route::Document(document)) = this.route.clone()
+                    if this.roster.active.as_deref() == Some(&id)
+                        && let Some(Route::Document(document)) =
+                            this.surfaces.overview.route.clone()
                     {
                         this.open_document(&document, cx);
                     }
@@ -160,4 +176,11 @@ impl Monos {
         })
         .detach();
     }
+}
+fn self_roster_mut<'a>(
+    roster: &'a mut super::roster::State,
+    id: &str,
+    session: i64,
+) -> Option<&'a mut mono::Mono> {
+    roster.get_mut(id).filter(|m| m.session_id == Some(session))
 }

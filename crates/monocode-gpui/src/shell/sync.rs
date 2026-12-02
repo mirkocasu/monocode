@@ -67,10 +67,7 @@ impl Shell {
                     #[cfg(all(target_os = "macos", not(test)))]
                     if shell.workspace.preferences.close_to_tray
                         && shell.workspace.preferences.mono_menu_bar_icon
-                        && shell
-                            .monos
-                            .as_ref()
-                            .is_some_and(|m| !m.read(cx).roster.monos.is_empty())
+                        && shell.monos.as_ref().is_some_and(|m| m.read(cx).has_monos())
                         && !shell.unsaved_files(cx)
                     {
                         crate::appkit::hide(window);
@@ -349,13 +346,13 @@ impl Shell {
         if let Some(monos) = self.monos.clone() {
             let classic = self.workspace.classic_layout;
             monos.update(cx, |monos, cx| monos.set_original_chrome(classic, cx));
-            let details = monos.read(cx).details.clone();
             let inset = if self.workspace.boxy_layout() && !self.workspace.classic_layout {
                 TITLE_BAR_HEIGHT
             } else {
                 0.
             };
-            details.update(cx, |view, cx| view.set_top_inset(inset, cx));
+            let details = monos.read(cx).details_view();
+            details.update(cx, |details, cx| details.set_top_inset(inset, cx));
         }
     }
 }
@@ -386,7 +383,7 @@ mod tests {
         let ran = |cx: &mut TestAppContext| {
             window
                 .update(cx, |shell, _, cx| {
-                    let monos = shell.monos.as_ref().unwrap().read(cx).status_syncs;
+                    let monos = shell.monos.as_ref().unwrap().read(cx).status_syncs();
                     let probe = &shell.probe;
                     (probe.agents, probe.theme, probe.settings, monos)
                 })

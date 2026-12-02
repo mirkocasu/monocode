@@ -141,22 +141,7 @@ impl Shell {
             monos: self
                 .monos
                 .as_ref()
-                .map(|m| {
-                    m.read(cx)
-                        .roster
-                        .monos
-                        .iter()
-                        .map(|m| crate::settings::MonoSetting {
-                            id: m.id.clone(),
-                            name: m.label(),
-                            mascot: m.mascot.clone(),
-                            color: m.color,
-                            projects: m.projects.iter().map(|p| self.project_label(p)).collect(),
-                            show: m.show_started_sessions_in_sidebar,
-                            folders: m.use_sidebar_folders,
-                        })
-                        .collect()
-                })
+                .map(|m| m.read(cx).settings_monos(|p| self.project_label(p)))
                 .unwrap_or_default(),
             catalogs,
             classic: self.workspace.classic_layout,

@@ -1,6 +1,13 @@
 //! ColorPickerPopover.tsx's saturation/value surface, hue track and hex field.
-use super::*;
-use gpui::{DispatchPhase, canvas, linear_color_stop, linear_gradient};
+use crate::{
+    input::{self, Input},
+    theme::*,
+    ui::AnchorSlot,
+};
+use gpui::{
+    AnyElement, Context, DispatchPhase, Entity, EventEmitter, MouseButton, Role, Subscription,
+    Window, canvas, div, linear_color_stop, linear_gradient, prelude::*, px, rgb,
+};
 
 pub(super) struct Picked(pub u32);
 #[derive(Clone, Copy)]

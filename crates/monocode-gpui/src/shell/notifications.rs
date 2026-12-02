@@ -1062,9 +1062,8 @@ impl Shell {
         let mono_error = self.monos.as_ref().and_then(|monos| {
             monos
                 .read(cx)
-                .error
-                .clone()
-                .map(|message| (monos.clone(), message))
+                .error()
+                .map(|message| (monos.clone(), message.to_owned()))
         });
         let stack = div()
             .id("notification-stack")
