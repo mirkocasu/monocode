@@ -610,6 +610,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| crate::git::git(dir.path(), args).unwrap();
         git(&["init", "-q"]);
+        git(&["config", "commit.gpgsign", "false"]);
         git(&["config", "user.email", "mono@example.com"]);
         git(&["config", "user.name", "Mono"]);
         std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();

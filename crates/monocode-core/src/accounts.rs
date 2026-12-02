@@ -143,7 +143,15 @@ impl Profile {
             .ok_or_else(|| format!("Could not find the {} home directory", kind.label()))
     }
     pub fn apply(&self, kind: Kind, command: &mut Command) -> Result<(), String> {
-        if kind == Kind::Claude && claude_entrypoint() {
+        self.apply_labelled(kind, command, claude_entrypoint())
+    }
+    fn apply_labelled(
+        &self,
+        kind: Kind,
+        command: &mut Command,
+        label_entrypoint: bool,
+    ) -> Result<(), String> {
+        if kind == Kind::Claude && label_entrypoint {
             command.env("CLAUDE_CODE_ENTRYPOINT", "monocode");
         }
         let Some(dir) = self.directory(kind)? else {

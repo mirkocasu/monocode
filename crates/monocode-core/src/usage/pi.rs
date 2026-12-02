@@ -291,19 +291,12 @@ mod tests {
     use serde_json::json;
     use std::fs;
 
-    struct Fixture(std::path::PathBuf);
+    struct Fixture(tempfile::TempDir);
     impl Fixture {
         fn new(value: serde_json::Value) -> Self {
-            let dir = std::env::temp_dir()
-                .join(format!("monocode-pi-usage-{}", crate::util::ids::new_id()));
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("auth.json"), value.to_string()).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("auth.json"), value.to_string()).unwrap();
             Self(dir)
-        }
-    }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
         }
     }
     fn auth() -> serde_json::Value {
@@ -323,15 +316,15 @@ mod tests {
     #[test]
     fn reads_only_the_selected_pi_credential_without_writing() {
         let f = Fixture::new(auth());
-        let before = fs::read(f.0.join("auth.json")).unwrap();
-        let result = read_usage(&f.0, PiUsageProvider::OpenaiCodex, |credential| {
+        let before = fs::read(f.0.path().join("auth.json")).unwrap();
+        let result = read_usage(f.0.path(), PiUsageProvider::OpenaiCodex, |credential| {
             assert_eq!(credential.access, "pi-codex");
             assert_eq!(credential.account_id.as_deref(), Some("pi-account"));
             ok()
         });
         assert!(result.is_ok());
-        assert_eq!(fs::read(f.0.join("auth.json")).unwrap(), before);
-        assert_eq!(fs::read_dir(&f.0).unwrap().count(), 1);
+        assert_eq!(fs::read(f.0.path().join("auth.json")).unwrap(), before);
+        assert_eq!(fs::read_dir(f.0.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -344,7 +337,7 @@ mod tests {
             json!({"type":"oauth","access":"bad\r\nheader","expires":9999999999999_u64}),
         ] {
             let f = Fixture::new(json!({"anthropic":entry}));
-            let result = read_usage(&f.0, PiUsageProvider::Anthropic, |_| {
+            let result = read_usage(f.0.path(), PiUsageProvider::Anthropic, |_| {
                 panic!("must not fetch")
             });
             assert!(result.is_err());
@@ -354,8 +347,8 @@ mod tests {
     #[test]
     fn custom_directory_missing_auth_does_not_fall_back() {
         let f = Fixture::new(auth());
-        fs::remove_file(f.0.join("auth.json")).unwrap();
-        let result = read_usage(&f.0, PiUsageProvider::Anthropic, |_| {
+        fs::remove_file(f.0.path().join("auth.json")).unwrap();
+        let result = read_usage(f.0.path(), PiUsageProvider::Anthropic, |_| {
             panic!("must not fetch")
         });
         assert!(unavailable(&result));
@@ -364,10 +357,10 @@ mod tests {
     #[test]
     fn changed_credentials_discard_the_response() {
         let f = Fixture::new(auth());
-        let result = read_usage(&f.0, PiUsageProvider::Anthropic, |_| {
+        let result = read_usage(f.0.path(), PiUsageProvider::Anthropic, |_| {
             let mut replacement = auth();
             replacement["anthropic"]["access"] = json!("different-account");
-            fs::write(f.0.join("auth.json"), replacement.to_string()).unwrap();
+            fs::write(f.0.path().join("auth.json"), replacement.to_string()).unwrap();
             ok()
         });
         assert!(failed(&result));
@@ -377,11 +370,11 @@ mod tests {
     fn known_provider_auth_overrides_are_not_mistaken_for_oauth() {
         let f = Fixture::new(auth());
         fs::write(
-            f.0.join("models.json"),
+            f.0.path().join("models.json"),
             r#"{"providers":{"anthropic":{"apiKey":"other-account"}}}"#,
         )
         .unwrap();
-        let result = read_usage(&f.0, PiUsageProvider::Anthropic, |_| {
+        let result = read_usage(f.0.path(), PiUsageProvider::Anthropic, |_| {
             panic!("must not fetch")
         });
         assert!(unavailable(&result));
@@ -390,9 +383,9 @@ mod tests {
     #[test]
     fn per_model_auth_overrides_are_not_mistaken_for_saved_oauth() {
         let f = Fixture::new(auth());
-        fs::write(f.0.join("models.json"), r#"{"providers":{"anthropic":{"modelOverrides":{"claude-sonnet-5":{"headers":{"Authorization":"other-account"}}}}}}"#).unwrap();
+        fs::write(f.0.path().join("models.json"), r#"{"providers":{"anthropic":{"modelOverrides":{"claude-sonnet-5":{"headers":{"Authorization":"other-account"}}}}}}"#).unwrap();
         assert!(unavailable(&read_usage(
-            &f.0,
+            f.0.path(),
             PiUsageProvider::Anthropic,
             |_| panic!("must not fetch")
         )));
@@ -412,7 +405,7 @@ mod tests {
             .unwrap()
             .remove("accountId");
         let f = Fixture::new(value);
-        let result = read_usage(&f.0, PiUsageProvider::OpenaiCodex, |_| {
+        let result = read_usage(f.0.path(), PiUsageProvider::OpenaiCodex, |_| {
             panic!("must not fetch")
         });
         assert!(result.is_err());
@@ -557,9 +550,13 @@ mod tests {
     #[test]
     fn oversized_auth_and_responses_are_rejected() {
         let f = Fixture::new(auth());
-        fs::write(f.0.join("auth.json"), " ".repeat(MAX_BYTES as usize + 1)).unwrap();
+        fs::write(
+            f.0.path().join("auth.json"),
+            " ".repeat(MAX_BYTES as usize + 1),
+        )
+        .unwrap();
         assert!(failed(&read_usage(
-            &f.0,
+            f.0.path(),
             PiUsageProvider::Anthropic,
             |_| panic!("must not fetch")
         )));

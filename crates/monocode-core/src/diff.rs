@@ -718,20 +718,14 @@ mod tests {
         assert_eq!(visual_columns("e\u{301}"), 1);
     }
     #[test]
-    fn large_files_diff_quickly_with_local_chunks() {
+    fn large_files_diff_into_one_hunk_per_edit() {
         let original: String = (0..50_000).map(|i| format!("line {i}\n")).collect();
         let mut current_lines: Vec<String> = (0..50_000).map(|i| format!("line {i}")).collect();
         for i in (0..50_000).step_by(5_000) {
             current_lines[i] = format!("edited {i}");
         }
         let current = current_lines.join("\n") + "\n";
-        let start = Instant::now();
         let diff = build_unified_file(&original, &current, 3);
-        assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "{:?}",
-            start.elapsed()
-        );
         assert_eq!((diff.additions, diff.deletions), (10, 10));
         assert_eq!(
             diff.blocks

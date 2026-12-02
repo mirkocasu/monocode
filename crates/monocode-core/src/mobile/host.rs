@@ -1242,13 +1242,13 @@ mod tests {
         async_channel::Receiver<Event>,
         Identity,
         Identity,
+        tempfile::TempDir,
     ) {
         let join = Identity::generate().unwrap();
         let phone = Identity::generate().unwrap();
         let key = join.fingerprint().unwrap();
-        let dir =
-            std::env::temp_dir().join(format!("monocode-mobile-test-{}", uuid::Uuid::new_v4()));
-        let (host, events) = MobileHost::open(dir.join("mobile-access.json")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (host, events) = MobileHost::open(dir.path().join("mobile-access.json")).unwrap();
         host.gate.allow(key.clone(), Some(now() + 900));
         {
             let mut inner = host.inner.lock().unwrap();
@@ -1261,11 +1261,11 @@ mod tests {
                 },
             );
         }
-        (host, events, join, phone)
+        (host, events, join, phone, dir)
     }
 
     fn check_pending_start_stays_stopped(shutdown: bool) {
-        let (host, _events, _join, _phone) = fixture();
+        let (host, _events, _join, _phone, _dir) = fixture();
         host.inner.lock().unwrap().config.open_router = false;
         let loading = host.identity_load.lock().unwrap();
         let starting = host.clone();
@@ -1284,9 +1284,6 @@ mod tests {
         let result = worker.join().unwrap();
         let listening = host.status().listening;
         host.shutdown();
-        if host.path.exists() {
-            std::fs::remove_dir_all(host.path.parent().unwrap()).unwrap();
-        }
         result.unwrap();
         assert!(!listening, "listener started after shutdown={shutdown}");
     }
@@ -1305,18 +1302,17 @@ mod tests {
     #[test]
     fn paired_phones_are_saved_readable_only_by_the_owner() {
         use std::os::unix::fs::PermissionsExt;
-        let (host, _events, join, phone) = fixture();
+        let (host, _events, join, phone, _dir) = fixture();
         let key = join.fingerprint().unwrap();
         let params = json!({"certificate":phone.certificate,"proof":phone.proof(&key).unwrap(),"name":"iPhone"});
         host.enroll(&key, &params).unwrap();
         let mode = std::fs::metadata(&host.path).unwrap().permissions().mode() & 0o777;
-        std::fs::remove_dir_all(host.path.parent().unwrap()).unwrap();
         assert_eq!(mode, 0o600);
     }
 
     #[test]
     fn invitation_is_consumed_once_and_only_public_device_metadata_is_persisted() {
-        let (host, _events, join, phone) = fixture();
+        let (host, _events, join, phone, _dir) = fixture();
         let key = join.fingerprint().unwrap();
         let params = json!({"certificate":phone.certificate,"proof":phone.proof(&key).unwrap(),"name":"iPhone"});
         let result = host.enroll(&key, &params).unwrap();
@@ -1327,12 +1323,11 @@ mod tests {
         let saved = std::fs::read_to_string(&host.path).unwrap();
         assert!(!saved.contains("privateKey") && !saved.contains(&phone.private_key));
         assert_eq!(host.inner.lock().unwrap().config.devices.len(), 1);
-        std::fs::remove_dir_all(host.path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn invalid_proof_or_expiration_does_not_consume_an_invitation_or_enroll_a_device() {
-        let (host, _events, join, phone) = fixture();
+        let (host, _events, join, phone, _dir) = fixture();
         let key = join.fingerprint().unwrap();
         let params = json!({"certificate":phone.certificate,"proof":phone.proof("different-invitation").unwrap()});
         assert!(host.enroll(&key, &params).is_err());
@@ -1347,7 +1342,7 @@ mod tests {
     }
 
     fn paired() -> (MobileHost, async_channel::Receiver<Event>, String) {
-        let (host, events, join, phone) = fixture();
+        let (host, events, join, phone, _dir) = fixture();
         let key = join.fingerprint().unwrap();
         let params = json!({"certificate":phone.certificate,"proof":phone.proof(&key).unwrap()});
         host.enroll(&key, &params).unwrap();
@@ -1408,7 +1403,6 @@ mod tests {
             )
             .await
             .is_err());
-        std::fs::remove_dir_all(host.path.parent().unwrap()).unwrap();
     }
 
     #[tokio::test]
@@ -1437,7 +1431,6 @@ mod tests {
             .unwrap();
         assert_eq!(catalog["sessions"][0]["id"], "s");
         assert!(catalog["addresses"].is_array());
-        std::fs::remove_dir_all(host.path.parent().unwrap()).unwrap();
     }
 
     #[tokio::test]
@@ -1466,7 +1459,6 @@ mod tests {
             .unwrap();
         assert_eq!(catalog["projects"][0]["id"], "pulled");
         responder.await.unwrap();
-        std::fs::remove_dir_all(host.path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -1493,12 +1485,11 @@ mod tests {
         assert!(dropped.is_err());
         assert_eq!(host.pending.load(Ordering::SeqCst), 0);
         let _ = events.try_recv();
-        std::fs::remove_dir_all(host.path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn failed_revoke_keeps_device_in_gate_and_config() {
-        let (host, _events, join, phone) = fixture();
+        let (host, _events, join, phone, _dir) = fixture();
         let key = join.fingerprint().unwrap();
         let params = json!({"certificate":phone.certificate,"proof":phone.proof(&key).unwrap()});
         let device_id = host.enroll(&key, &params).unwrap()["deviceId"]
@@ -1513,7 +1504,6 @@ mod tests {
         assert!(host.revoke(&device_id).is_err());
         assert!(host.gate.admits(&fp));
         assert_eq!(host.status().devices.len(), 1);
-        std::fs::remove_dir_all(host.path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -1565,7 +1555,6 @@ mod tests {
         host.forget_push_tokens(&["ExponentPushToken[abc]".into()])
             .unwrap();
         assert!(host.push_tokens("agentInput").is_empty());
-        std::fs::remove_dir_all(host.path.parent().unwrap()).unwrap();
     }
 }
 

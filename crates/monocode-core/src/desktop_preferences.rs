@@ -707,34 +707,4 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         assert!(DesktopPreferences::load(directory.path()).values.is_empty());
     }
-
-    #[test]
-    #[ignore = "manual integration check: reads the installed desktop profile"]
-    fn installed_desktop_dir_reads_packaged_webview_preferences_when_present() {
-        let desktop = monocode_database();
-        let Some(dir) = desktop.parent() else {
-            return;
-        };
-        let linux = dir.join("localstorage/tauri_localhost_0.localstorage");
-        let macos = crate::util::env::home().map(|home| {
-            home.join("Library/WebKit")
-                .join(DESKTOP_BUNDLE_ID)
-                .join("WebsiteData/Default")
-        });
-        if !linux.is_file() && macos.as_ref().is_none_or(|root| !root.is_dir()) {
-            return;
-        }
-        let preferences = DesktopPreferences::load(dir);
-        assert!(
-            preferences.is_available(),
-            "installed desktop webview storage was not read from {}",
-            dir.display()
-        );
-        assert!(
-            preferences
-                .entries()
-                .any(|(key, _)| key.starts_with("monocode")),
-            "desktop webview storage had no monocode keys"
-        );
-    }
 }

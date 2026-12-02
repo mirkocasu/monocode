@@ -1077,10 +1077,17 @@ mod tests {
         assert!(job.answer("old", "yes".into()).is_err());
         let waiter = job.clone();
         let thread = std::thread::spawn(move || waiter.prompt("Trust this host?".into(), true));
-        while job.view().prompt.is_none() {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let prompt = loop {
+            if let Some(prompt) = job.view().prompt {
+                break prompt;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the prompt never appeared"
+            );
             std::thread::sleep(Duration::from_millis(5));
-        }
-        let prompt = job.view().prompt.unwrap();
+        };
         assert!(job.answer(&prompt.id, "arbitrary".into()).is_err());
         job.answer(&prompt.id, "yes".into()).unwrap();
         assert_eq!(thread.join().unwrap(), Some("yes".into()));

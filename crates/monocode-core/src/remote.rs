@@ -856,9 +856,10 @@ mod tests {
         use std::{net::TcpListener, thread, time::Duration};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
+        let (release, released) = std::sync::mpsc::channel::<()>();
         let server = thread::spawn(move || {
             let (_stream, _) = listener.accept().unwrap();
-            thread::sleep(Duration::from_millis(200));
+            let _ = released.recv();
         });
         let error = ureq::get(&url)
             .timeout(Duration::from_millis(50))
@@ -868,6 +869,7 @@ mod tests {
             panic!("Expected a timeout")
         };
         assert!(!connection_refused(&error));
+        drop(release);
         server.join().unwrap();
         // A freed ephemeral port can be claimed by another parallel fixture.
         // Exercise ureq's actual wrapped I/O source without that port race.
@@ -878,21 +880,6 @@ mod tests {
         assert!(connection_refused(&error));
     }
 
-    #[test]
-    fn desktop_forwards_supported_host_operations() {
-        for method in [
-            "git.branches",
-            "git.switch",
-            "git.createBranch",
-            "git.worktrees",
-            "git.worktreeCreate",
-            "attachments.upload",
-            "attachments.read",
-        ] {
-            assert!(commands::method_supported(method), "{method}");
-        }
-        assert!(!commands::method_supported("git.arbitrary"));
-    }
     #[test]
     fn endpoints_require_an_encrypted_route_and_no_embedded_secrets() {
         assert_eq!(

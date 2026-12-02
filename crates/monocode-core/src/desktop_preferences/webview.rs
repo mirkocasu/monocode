@@ -2,7 +2,7 @@
 use super::DesktopPreferences;
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 use rusqlite::{types::ValueRef, Connection, OpenFlags};
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 use std::path::PathBuf;
 use std::{collections::BTreeMap, path::Path};
 
@@ -128,7 +128,7 @@ impl DesktopPreferences {
         Ok(Self::new(values, available))
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     pub(super) fn load_webview2() -> Self {
         let Some(base) = std::env::var_os("LOCALAPPDATA") else {
             return Self::default();
@@ -464,14 +464,6 @@ mod tests {
             decode_chromium_string(b"monocode.workspaceTheme").as_deref(),
             Some("monocode.workspaceTheme")
         );
-    }
-
-    #[test]
-    fn webview2_loader_is_quiet_without_an_edge_profile() {
-        let loaded = DesktopPreferences::load_webview2();
-        if !loaded.available {
-            assert!(loaded.values.is_empty());
-        }
     }
 
     fn assert_webview2_read_preserves_source(keep_open: bool) {

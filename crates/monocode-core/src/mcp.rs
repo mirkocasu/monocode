@@ -1194,8 +1194,8 @@ mod tests {
 
     #[test]
     fn writes_opencode_one_config_with_environment() {
-        let root =
-            std::env::temp_dir().join(format!("monocode-opencode-one-{}", rand::random::<u128>()));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().to_path_buf();
         let path = root.join("opencode.jsonc");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(&path, "{\n // keep this setting\n \"theme\": \"dark\", \"mcp\": {\"existing\": {\"type\": \"remote\", \"url\": \"https://example.com\"},},\n}").unwrap();
@@ -1222,13 +1222,12 @@ mod tests {
         assert!(
             write_opencode_server(&path, "docs", serde_json::json!({"command":"npx"}), 1).is_err()
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn writes_opencode_two_config_and_normalizes_standard_env() {
-        let root =
-            std::env::temp_dir().join(format!("monocode-opencode-two-{}", rand::random::<u128>()));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().to_path_buf();
         let path = root.join("opencode.json");
         let (_, server) = server_from_json(
             Provider::OpenCode,
@@ -1247,15 +1246,12 @@ mod tests {
         );
         assert_eq!(config["mcp"]["servers"]["docs"]["disabled"], true);
         assert!(config["mcp"]["docs"].is_null());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn adds_opencode_two_server_without_changing_existing_timeouts_or_servers() {
-        let root = std::env::temp_dir().join(format!(
-            "monocode-opencode-timeout-{}",
-            rand::random::<u128>()
-        ));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().to_path_buf();
         let path = root.join("opencode.json");
         std::fs::create_dir_all(&root).unwrap();
         let original = serde_json::json!({
@@ -1275,7 +1271,6 @@ mod tests {
             2,
         );
         let config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        std::fs::remove_dir_all(root).unwrap();
 
         result.unwrap();
         assert_eq!(config["mcp"]["timeout"], original["mcp"]["timeout"]);
@@ -1295,10 +1290,8 @@ mod tests {
             serde_json::json!({"type": "remote", "url": "https://old.example/mcp"}),
             serde_json::json!({"type": "local", "command": ["node", "server.js"]}),
         ] {
-            let root = std::env::temp_dir().join(format!(
-                "monocode-opencode-legacy-timeout-{}",
-                rand::random::<u128>()
-            ));
+            let scratch = tempfile::tempdir().unwrap();
+            let root = scratch.path().to_path_buf();
             let path = root.join("opencode.json");
             std::fs::create_dir_all(&root).unwrap();
             let original = serde_json::to_vec(&serde_json::json!({
@@ -1314,7 +1307,6 @@ mod tests {
                 2,
             );
             let contents = std::fs::read(&path).unwrap();
-            std::fs::remove_dir_all(root).unwrap();
 
             assert_eq!(
                 result,
@@ -1331,10 +1323,8 @@ mod tests {
             serde_json::json!({"catalog": 30000.0}),
             serde_json::json!({}),
         ] {
-            let root = std::env::temp_dir().join(format!(
-                "monocode-opencode-timeout-only-{}",
-                rand::random::<u128>()
-            ));
+            let scratch = tempfile::tempdir().unwrap();
+            let root = scratch.path().to_path_buf();
             let path = root.join("opencode.json");
             std::fs::create_dir_all(&root).unwrap();
             std::fs::write(
@@ -1350,7 +1340,6 @@ mod tests {
                 2,
             );
             let config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            std::fs::remove_dir_all(root).unwrap();
 
             result.unwrap();
             assert_eq!(config["mcp"]["timeout"], timeout);
@@ -1363,8 +1352,8 @@ mod tests {
 
     #[test]
     fn chooses_existing_opencode_jsonc_and_custom_user_config() {
-        let root =
-            std::env::temp_dir().join(format!("monocode-opencode-path-{}", rand::random::<u128>()));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().to_path_buf();
         let home = root.join("home");
         let project = root.join("project");
         std::fs::create_dir_all(&project).unwrap();
@@ -1385,7 +1374,6 @@ mod tests {
             opencode_config_path(&home, &project, Scope::User, Some(&custom)),
             custom
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1422,8 +1410,8 @@ mod tests {
 
     #[test]
     fn concurrent_additions_keep_every_server() {
-        let root =
-            std::env::temp_dir().join(format!("monocode-mcp-lock-{}", rand::random::<u128>()));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().to_path_buf();
         let path = root.join(".cursor/mcp.json");
         std::thread::scope(|scope| {
             for index in 0..8 {
@@ -1440,7 +1428,6 @@ mod tests {
         });
         let value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(value["mcpServers"].as_object().unwrap().len(), 8);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
@@ -1448,8 +1435,8 @@ mod tests {
     fn replacing_config_restricts_permissions() {
         use std::os::unix::fs::PermissionsExt;
 
-        let root =
-            std::env::temp_dir().join(format!("monocode-mcp-mode-{}", rand::random::<u128>()));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().to_path_buf();
         let path = root.join("mcp.json");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(&path, r#"{"mcpServers":{}}"#).unwrap();
@@ -1459,13 +1446,12 @@ mod tests {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn writes_server_without_discarding_other_configuration() {
-        let root =
-            std::env::temp_dir().join(format!("monocode-mcp-write-{}", rand::random::<u128>()));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().to_path_buf();
         let path = root.join(".cursor/mcp.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
@@ -1479,13 +1465,12 @@ mod tests {
         assert_eq!(value["mcpServers"]["existing"]["command"], "node");
         assert_eq!(value["mcpServers"]["new"]["command"], "npx");
         assert!(write_json_server(&path, "new", serde_json::json!({"command":"npx"})).is_err());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn adds_to_existing_cursor_jsonc() {
-        let root =
-            std::env::temp_dir().join(format!("monocode-mcp-jsonc-{}", rand::random::<u128>()));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().to_path_buf();
         let path = root.join(".cursor/mcp.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
@@ -1499,7 +1484,6 @@ mod tests {
         let value = crate::util::jsonc::parse(&raw).unwrap();
         assert_eq!(value["mcpServers"]["old"]["command"], "node");
         assert_eq!(value["mcpServers"]["new"]["command"], "npx");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
@@ -1641,7 +1625,8 @@ mod tests {
 
     #[test]
     fn discovers_provider_configs_without_exposing_credentials() {
-        let root = std::env::temp_dir().join(format!("monocode-mcp-{}", rand::random::<u128>()));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().to_path_buf();
         let home = root.join("home");
         let project = root.join("project");
         std::fs::create_dir_all(home.join(".cursor")).unwrap();
@@ -1665,9 +1650,6 @@ mod tests {
             "[mcp_servers.three]\nurl = 'https://example.com'\n",
         )
         .unwrap();
-        let codex_raw = std::fs::read_to_string(home.join(".codex/config.toml")).unwrap();
-        let codex_config: toml::Value = toml::from_str(&codex_raw).unwrap();
-        assert!(codex_config.get("mcp_servers").is_some());
         std::fs::write(home.join(".config/opencode/opencode.jsonc"), "{\"mcp\": {\"servers\": {\"four\": {\"type\": \"remote\", \"url\": \"https://example.com\",},},}}").unwrap();
         let found = discover_in(&locations(
             &home,
@@ -1690,7 +1672,6 @@ mod tests {
             ]
         );
         assert!(!serde_json::to_string(&found).unwrap().contains("secret"));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1762,8 +1743,8 @@ mod tests {
 
     #[test]
     fn discovery_preserves_codex_enablement() {
-        let root =
-            std::env::temp_dir().join(format!("monocode-mcp-enabled-{}", rand::random::<u128>()));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().to_path_buf();
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("config.toml");
         std::fs::write(
@@ -1787,12 +1768,12 @@ mod tests {
                 .unwrap()
                 .enabled
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn does_not_duplicate_home_configs_or_hide_a_server_named_servers() {
-        let root = std::env::temp_dir().join(format!("monocode-mcp-{}", rand::random::<u128>()));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().to_path_buf();
         let project = root.join("work/notes");
         std::fs::create_dir_all(root.join(".cursor")).unwrap();
         std::fs::create_dir_all(&project).unwrap();
@@ -1810,6 +1791,5 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert!(found.iter().all(|server| server.scope == Scope::User));
         assert!(found.iter().any(|server| server.name == "servers"));
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

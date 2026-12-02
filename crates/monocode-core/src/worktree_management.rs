@@ -54,7 +54,9 @@ mod tests {
     fn repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| crate::git::git(dir.path(), args).unwrap();
-        git(&["init", "-b", "main"]);
+        git(&["init", "-q"]);
+        git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+        git(&["config", "commit.gpgsign", "false"]);
         git(&["config", "user.email", "fixture@example.invalid"]);
         git(&["config", "user.name", "Fixture"]);
         std::fs::write(dir.path().join("file"), "before").unwrap();

@@ -604,9 +604,8 @@ mod tests {
     }
     #[test]
     fn atomic_saves_preserve_crlf_bom_permissions_and_reject_external_changes() {
-        let root = std::env::temp_dir().join(format!("monocode-document-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        let path = root.join("source.rs");
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("source.rs");
         std::fs::write(&path, b"\xef\xbb\xbffn main() {}\r\n").unwrap();
         #[cfg(unix)]
         {
@@ -635,12 +634,11 @@ mod tests {
             .unwrap_err()
             .contains("changed on disk"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "external");
-        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn editor_saves_keep_each_line_ending_convention() {
-        let path =
-            std::env::temp_dir().join(format!("monocode-line-endings-{}.txt", std::process::id()));
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("line-endings.txt");
         for eol in ["\n", "\r\n", "\r"] {
             std::fs::write(&path, format!("first{eol}second{eol}")).unwrap();
             let Document::Text(doc) = read_document(&path).unwrap() else {
@@ -653,12 +651,11 @@ mod tests {
                 format!("🙂{eol}changed{eol}")
             );
         }
-        std::fs::remove_file(path).unwrap();
     }
     #[test]
     fn pdfs_are_previewed_by_extension_or_signature() {
-        let root = std::env::temp_dir().join(format!("monocode-pdf-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
         let named = root.join("paper.PDF");
         std::fs::write(&named, b"not even a pdf yet").unwrap();
         let Document::Pdf { size, source, .. } = read_document(&named).unwrap() else {
@@ -672,7 +669,6 @@ mod tests {
             read_document(&unnamed).unwrap(),
             Document::Pdf { .. }
         ));
-        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn a_remote_pdf_or_video_is_downloaded_again_only_when_the_host_reports_a_new_time() {
