@@ -167,7 +167,7 @@ impl Shell {
         if !self.workspace.classic_layout {
             0.
         } else if self.workspace.project_rail_open || self.settings.is_some() {
-            self.workspace.project_rail_width
+            self.workspace.project_rail_width()
         } else {
             ICON_RAIL_WIDTH
         }
@@ -177,7 +177,7 @@ impl Shell {
             + if !self.session_sidebar_available(cx) {
                 0.
             } else {
-                self.workspace.sidebar_width * self.sidebar_fraction
+                self.workspace.sidebar_width() * self.sidebar_fraction
             }
     }
     pub(super) fn toggle_primary_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -190,7 +190,7 @@ impl Shell {
             self.workspace.project_rail_open = !self.workspace.project_rail_open;
             self.project_resize = None;
             self.fit_sidebar(cx);
-            self.persist(cx);
+            self.save(cx);
             self.invalidate_chrome(cx);
             cx.notify();
         } else {
@@ -234,16 +234,16 @@ impl Shell {
                                 MouseButton::Left,
                                 cx.listener(|this, e: &MouseDownEvent, _, cx| {
                                     this.project_resize =
-                                        Some((e.position.x, this.workspace.project_rail_width));
+                                        Some((e.position.x, this.workspace.project_rail_width()));
                                     cx.stop_propagation();
                                     cx.notify();
                                 }),
                             )
                             .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
                                 if event.click_count() == 2 {
-                                    this.workspace.project_rail_width = 220.;
+                                    this.workspace.reset_project_rail_width();
                                     this.fit_sidebar(cx);
-                                    this.persist(cx);
+                                    this.save(cx);
                                     this.invalidate_chrome(cx);
                                     cx.notify();
                                 }
@@ -354,10 +354,10 @@ impl Shell {
         if self.workspace.preferences.monos {
             rows.push(ProjectRailRow::Monos);
         }
-        let projects = &self.workspace.projects;
+        let projects = self.workspace.projects();
         let pinned: Vec<_> = projects
             .iter()
-            .filter(|p| self.workspace.project_rail_pinned.contains(*p))
+            .filter(|p| self.workspace.project_rail_pinned().contains(*p))
             .cloned()
             .collect();
         if !pinned.is_empty() {
@@ -368,14 +368,14 @@ impl Shell {
             }));
             rows.push(ProjectRailRow::Gap);
         }
-        if !self.workspace.project_rail_groups.is_empty() {
+        if !self.workspace.project_rail_groups().is_empty() {
             rows.push(ProjectRailRow::Heading("Groups"));
-            for group in &self.workspace.project_rail_groups {
+            for group in self.workspace.project_rail_groups() {
                 let items: Vec<_> = projects
                     .iter()
                     .filter(|p| {
-                        !self.workspace.project_rail_pinned.contains(*p)
-                            && self.workspace.project_rail_assignments.get(*p) == Some(&group.id)
+                        !self.workspace.project_rail_pinned().contains(*p)
+                            && self.workspace.project_rail_assignments().get(*p) == Some(&group.id)
                     })
                     .cloned()
                     .collect();
@@ -394,15 +394,15 @@ impl Shell {
         for path in projects {
             let grouped = self
                 .workspace
-                .project_rail_assignments
+                .project_rail_assignments()
                 .get(path)
                 .is_some_and(|id| {
                     self.workspace
-                        .project_rail_groups
+                        .project_rail_groups()
                         .iter()
                         .any(|g| &g.id == id)
                 });
-            if !self.workspace.project_rail_pinned.contains(path) && !grouped {
+            if !self.workspace.project_rail_pinned().contains(path) && !grouped {
                 count += 1;
                 rows.push(ProjectRailRow::Project {
                     path: path.clone(),
@@ -410,7 +410,7 @@ impl Shell {
                 });
             }
         }
-        if count == 0 && self.workspace.project_rail_groups.is_empty() {
+        if count == 0 && self.workspace.project_rail_groups().is_empty() {
             rows.push(ProjectRailRow::Empty);
         }
         rows.push(ProjectRailRow::Gap);
@@ -862,7 +862,7 @@ impl Shell {
     fn project_rail_group_header(&mut self, id: String, cx: &mut Context<Self>) -> AnyElement {
         let Some(group) = self
             .workspace
-            .project_rail_groups
+            .project_rail_groups()
             .iter()
             .find(|g| g.id == id)
         else {
@@ -1019,15 +1019,8 @@ impl Shell {
                         if std::mem::take(&mut this.project_rail_list.skip_click) {
                             return;
                         }
-                        if let Some(g) = this
-                            .workspace
-                            .project_rail_groups
-                            .iter_mut()
-                            .find(|g| g.id == id)
-                        {
-                            g.collapsed = !g.collapsed;
-                        }
-                        this.persist(cx);
+                        this.workspace.toggle_project_rail_group_collapsed(&id);
+                        this.save(cx);
                         this.projects_frame.update(cx, |_, cx| cx.notify());
                     })),
             )
@@ -1048,7 +1041,7 @@ impl Shell {
         use crate::project_settings::{AppearanceControls, Event};
         let group = self
             .workspace
-            .project_rail_groups
+            .project_rail_groups()
             .iter()
             .find(|g| g.id == id)
             .cloned()
@@ -1076,12 +1069,7 @@ impl Shell {
             window,
             move |this, _, event: &Event, window, cx| match event {
                 Event::Changed(appearance) => {
-                    if let Some(group) = this
-                        .workspace
-                        .project_rail_groups
-                        .iter_mut()
-                        .find(|g| g.id == id)
-                    {
+                    this.workspace.update_project_rail_group(&id, |group| {
                         if !appearance.name.trim().is_empty() {
                             group.name = appearance.name.trim().into();
                         }
@@ -1095,8 +1083,8 @@ impl Shell {
                             .color
                             .filter(|_| group.color_index.is_none())
                             .map(|c| format!("#{c:06x}"));
-                    }
-                    this.persist(cx);
+                    });
+                    this.save(cx);
                     this.projects_frame.update(cx, |_, cx| cx.notify());
                 }
                 Event::Close => {
@@ -1117,7 +1105,7 @@ impl Shell {
     ) -> AnyElement {
         let ix = self
             .workspace
-            .projects
+            .projects()
             .iter()
             .position(|p| p == &path)
             .unwrap_or(ix);
@@ -1129,7 +1117,7 @@ impl Shell {
         let options_path = path.clone();
         let pin_path = path.clone();
         let drag_path = path.clone();
-        let pinned = self.workspace.project_rail_pinned.contains(&path);
+        let pinned = self.workspace.project_rail_pinned().contains(&path);
         let now = crate::motion::now(cx);
         let offset = self.project_rail_project_offset(&path, now);
         let raised = self.project_rail_project_raised(&path, now);
@@ -1344,10 +1332,8 @@ impl Shell {
         }
     }
     pub(super) fn toggle_project_rail_pin(&mut self, path: &str, cx: &mut Context<Self>) {
-        if !self.workspace.project_rail_pinned.remove(path) {
-            self.workspace.project_rail_pinned.insert(path.into());
-        }
-        self.persist(cx);
+        self.workspace.toggle_project_rail_pin(path);
+        self.save(cx);
         self.projects_frame.update(cx, |_, cx| cx.notify());
     }
     pub(super) fn assign_project_rail_group(
@@ -1356,14 +1342,9 @@ impl Shell {
         group: &str,
         cx: &mut Context<Self>,
     ) {
-        if group.is_empty() {
-            self.workspace.project_rail_assignments.remove(path);
-        } else {
-            self.workspace
-                .project_rail_assignments
-                .insert(path.into(), group.into());
-        }
-        self.persist(cx);
+        self.workspace
+            .assign_project_rail_group(path, (!group.is_empty()).then_some(group));
+        self.save(cx);
         self.projects_frame.update(cx, |_, cx| cx.notify());
     }
     pub(super) fn create_project_rail_group(
@@ -1378,19 +1359,15 @@ impl Shell {
                 .unwrap_or_default()
                 .as_nanos()
         );
-        self.workspace
-            .project_rail_groups
-            .push(workspace::ProjectRailGroup {
+        self.workspace.create_project_rail_group(
+            path,
+            workspace::ProjectRailGroup {
                 id: id.clone(),
                 name: "New group".into(),
                 ..Default::default()
-            });
-        if let Some(path) = path {
-            self.workspace
-                .project_rail_assignments
-                .insert(path.into(), id.clone());
-        }
-        self.persist(cx);
+            },
+        );
+        self.save(cx);
         self.projects_frame.update(cx, |_, cx| cx.notify());
         id
     }
@@ -1408,13 +1385,13 @@ impl Shell {
     }
     fn project_rail_project_offset(&self, path: &str, now: Instant) -> f32 {
         let project = self.project_rail_item_offset(path, false, now);
-        if self.workspace.project_rail_pinned.contains(path) {
+        if self.workspace.project_rail_pinned().contains(path) {
             return project;
         }
         project
             + self
                 .workspace
-                .project_rail_assignments
+                .project_rail_assignments()
                 .get(path)
                 .map_or(0., |group| self.project_rail_item_offset(group, true, now))
     }
@@ -1432,10 +1409,10 @@ impl Shell {
     }
     fn project_rail_project_raised(&self, path: &str, now: Instant) -> bool {
         self.project_rail_item_raised(path, false, now)
-            || !self.workspace.project_rail_pinned.contains(path)
+            || !self.workspace.project_rail_pinned().contains(path)
                 && self
                     .workspace
-                    .project_rail_assignments
+                    .project_rail_assignments()
                     .get(path)
                     .is_some_and(|id| self.project_rail_item_raised(id, true, now))
     }
@@ -1463,7 +1440,7 @@ impl Shell {
         let now = crate::motion::now(cx);
         let items: Vec<(String, Bounds<Pixels>)> = if group {
             self.workspace
-                .project_rail_groups
+                .project_rail_groups()
                 .iter()
                 .filter_map(|candidate| {
                     let mut bounds = self
@@ -1472,9 +1449,9 @@ impl Shell {
                         .get(&candidate.id)?
                         .get()?;
                     if !candidate.collapsed {
-                        for path in &self.workspace.projects {
-                            if !self.workspace.project_rail_pinned.contains(path)
-                                && self.workspace.project_rail_assignments.get(path)
+                        for path in self.workspace.projects() {
+                            if !self.workspace.project_rail_pinned().contains(path)
+                                && self.workspace.project_rail_assignments().get(path)
                                     == Some(&candidate.id)
                                 && let Some(row) = self
                                     .project_rail_list
@@ -1494,7 +1471,7 @@ impl Shell {
                 .collect()
         } else {
             self.workspace
-                .projects
+                .projects()
                 .iter()
                 .filter(|path| self.workspace.project_rail_peers(path, &id))
                 .filter_map(|path| {
@@ -1591,33 +1568,14 @@ impl Shell {
             .settle(settling.collect::<Vec<_>>(), cx.reduce_motion(), now);
         self.project_rail_list.settling = Some(rail_shift_key(&drag.path, drag.group));
         let subset: HashSet<String> = drag.order.iter().cloned().collect();
-        let mut order = reordered.into_iter();
         if drag.group {
-            let groups: HashMap<_, _> = self
-                .workspace
-                .project_rail_groups
-                .iter()
-                .map(|g| (g.id.clone(), g.clone()))
-                .collect();
-            for group in &mut self.workspace.project_rail_groups {
-                if subset.contains(&group.id)
-                    && let Some(id) = order.next()
-                    && let Some(next) = groups.get(&id)
-                {
-                    *group = next.clone();
-                }
-            }
+            self.workspace
+                .reorder_project_rail_group_subset(&subset, reordered);
         } else {
-            for path in &mut self.workspace.projects {
-                if subset.contains(path.as_str())
-                    && let Some(id) = order.next()
-                {
-                    *path = id;
-                }
-            }
+            self.workspace.reorder_project_subset(&subset, reordered);
         }
         self.project_rail_list.skip_click = true;
-        self.persist(cx);
+        self.save(cx);
         self.projects_frame.update(cx, |_, cx| cx.notify());
     }
     pub(super) fn cancel_project_rail_drag(&mut self, cx: &mut Context<Self>) -> bool {
@@ -1713,7 +1671,7 @@ impl Shell {
     /// Only the checkout the git observer follows gets change events; the
     /// other rows are reread from here, and rows of removed projects dropped.
     pub(super) fn refresh_project_rail_stats(&mut self, cx: &mut Context<Self>) {
-        let projects = &self.workspace.projects;
+        let projects = self.workspace.projects();
         self.project_rail_stats
             .values
             .retain(|path, _| projects.contains(path));
@@ -1816,7 +1774,7 @@ mod tests {
         );
         window
             .update(cx, |shell, _, cx| {
-                shell.workspace.projects.retain(|path| path != &other);
+                shell.workspace.retain_projects(|path| path != &other);
                 shell.refresh_project_rail_stats(cx);
                 assert!(!shell.project_rail_stats.values.contains_key(&other));
             })
@@ -1839,8 +1797,7 @@ mod tests {
                 }
                 shell
                     .workspace
-                    .projects
-                    .retain(|p| p != "/work/another-project");
+                    .retain_projects(|p| p != "/work/another-project");
                 shell.prepare_project_rail(cx);
                 let kept: Vec<_> = shell.project_rail_list.bounds.keys().collect();
                 assert_eq!(kept, ["/work/monocode"]);
@@ -1946,27 +1903,33 @@ mod tests {
                 shell.workspace.project_rail_open = true;
                 shell.workspace.preferences.monos = false;
                 shell.workspace.project = "/rail/a".into();
-                shell.workspace.projects = ["/rail/a", "/rail/b", "/rail/c", "/rail/d"]
+                shell.workspace.set_projects(
+                    ["/rail/a", "/rail/b", "/rail/c", "/rail/d"]
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                );
+                shell.workspace.set_project_rail_groups(
+                    [("first", "First"), ("second", "Second")]
+                        .into_iter()
+                        .map(|(id, name)| workspace::ProjectRailGroup {
+                            id: id.into(),
+                            name: name.into(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                );
+                shell.workspace.set_project_rail_assignments(
+                    [
+                        ("/rail/a", "first"),
+                        ("/rail/b", "first"),
+                        ("/rail/c", "second"),
+                        ("/rail/d", "second"),
+                    ]
                     .into_iter()
-                    .map(str::to_owned)
-                    .collect();
-                shell.workspace.project_rail_groups = [("first", "First"), ("second", "Second")]
-                    .into_iter()
-                    .map(|(id, name)| workspace::ProjectRailGroup {
-                        id: id.into(),
-                        name: name.into(),
-                        ..Default::default()
-                    })
-                    .collect();
-                shell.workspace.project_rail_assignments = [
-                    ("/rail/a", "first"),
-                    ("/rail/b", "first"),
-                    ("/rail/c", "second"),
-                    ("/rail/d", "second"),
-                ]
-                .into_iter()
-                .map(|(p, g)| (p.into(), g.into()))
-                .collect();
+                    .map(|(p, g)| (p.into(), g.into()))
+                    .collect(),
+                );
                 shell.invalidate_chrome(cx);
                 cx.notify();
             })
@@ -2010,13 +1973,14 @@ mod tests {
             "the group's members must travel with its header"
         );
         visual.simulate_mouse_up(second.center(), MouseButton::Left, Default::default());
+        visual.executor().advance_clock(super::Shell::SAVE_DEBOUNCE);
         visual.run_until_parked();
         window
             .update(visual, |shell, w, cx| {
                 assert_eq!(
                     shell
                         .workspace
-                        .project_rail_groups
+                        .project_rail_groups()
                         .iter()
                         .map(|g| g.id.as_str())
                         .collect::<Vec<_>>(),
@@ -2027,10 +1991,13 @@ mod tests {
                     "reduced motion must settle immediately"
                 );
                 assert!(shell.project_rail_drag.is_none());
-                assert_eq!(shell.workspace.project_rail_assignments["/rail/a"], "first");
+                assert_eq!(
+                    shell.workspace.project_rail_assignments()["/rail/a"],
+                    "first"
+                );
                 let saved = locked(&shell.store).unwrap().ui_state().unwrap().unwrap();
                 let restored = workspace::Workspace::restore(Some(&saved), &[], "/rail/a");
-                assert_eq!(restored.project_rail_groups[0].id, "second");
+                assert_eq!(restored.project_rail_groups()[0].id, "second");
                 shell.focus_workspace(w, cx);
             })
             .unwrap();
@@ -2039,16 +2006,17 @@ mod tests {
         visual.simulate_mouse_down(a.center(), MouseButton::Left, Default::default());
         visual.simulate_mouse_move(b.center(), MouseButton::Left, Default::default());
         visual.simulate_mouse_up(b.center(), MouseButton::Left, Default::default());
+        visual.executor().advance_clock(super::Shell::SAVE_DEBOUNCE);
         visual.run_until_parked();
         window
             .update(visual, |shell, _, _| {
                 assert_eq!(
-                    shell.workspace.projects,
+                    shell.workspace.projects(),
                     vec!["/rail/b", "/rail/a", "/rail/c", "/rail/d"]
                 );
                 let saved = locked(&shell.store).unwrap().ui_state().unwrap().unwrap();
                 let restored = workspace::Workspace::restore(Some(&saved), &[], "/rail/a");
-                assert_eq!(restored.projects, shell.workspace.projects);
+                assert_eq!(restored.projects(), shell.workspace.projects());
             })
             .unwrap();
         let second = visual.debug_bounds("rail-group-second").unwrap();
@@ -2063,7 +2031,7 @@ mod tests {
                 assert_eq!(
                     shell
                         .workspace
-                        .project_rail_groups
+                        .project_rail_groups()
                         .iter()
                         .map(|g| g.id.as_str())
                         .collect::<Vec<_>>(),

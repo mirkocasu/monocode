@@ -419,7 +419,7 @@ impl Shell {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        for path in self.workspace.projects.iter().cloned().chain(monos) {
+        for path in self.workspace.projects().iter().cloned().chain(monos) {
             if !path.is_empty()
                 && path != "~"
                 && !paths.iter().any(|p| {
@@ -1887,7 +1887,7 @@ impl Shell {
                     this.order.retain(|s| *s != id);
                     this.order.insert(0, id);
                     this.invalidate_chrome(cx);
-                    this.persist(cx);
+                    this.save(cx);
                     cx.notify();
                     json!({"sessionId": this.mobile_session_id(id)})
                 });

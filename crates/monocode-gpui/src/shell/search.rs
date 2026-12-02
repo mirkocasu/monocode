@@ -89,7 +89,8 @@ impl Shell {
             if let Some(tab) = self.active_title_tab(cx) {
                 self.remember_title_tab(tab);
             }
-            self.persist(cx);
+            self.sync_right_panel(cx);
+            self.save(cx);
             self.invalidate_chrome(cx);
             cx.notify();
         }
@@ -154,7 +155,7 @@ impl Shell {
             .collect();
         let cwd = self.working_copy().to_owned();
         let store = self.store.clone();
-        let projects = self.workspace.projects.clone();
+        let projects = self.workspace.projects().to_vec();
         let recent = self
             .workspace
             .recent_files
@@ -237,7 +238,8 @@ impl Shell {
         self.remember_title_tab(TitleTab::Search);
         self.reveal_active_tab(cx);
         self.update_chat_visibility(cx);
-        self.persist(cx);
+        self.sync_right_panel(cx);
+        self.save(cx);
         self.invalidate_chrome(cx);
         cx.notify();
     }
@@ -483,7 +485,7 @@ mod tests {
                 assert_eq!(shell.visible_tabs(cx), vec![TitleTab::Search]);
                 assert!(shell.app_search.is_some());
                 shell.close_search_tab(w, cx);
-                assert!(!shell.workspace.title_order.contains(&TitleTab::Search));
+                assert!(!shell.workspace.title_order().contains(&TitleTab::Search));
                 assert!(shell.app_search.is_none() && shell.saved_search.is_none());
             })
             .unwrap();
@@ -518,7 +520,7 @@ mod tests {
             .update(visual, |shell, _, cx| {
                 assert!(!shell.search_page());
                 assert_eq!(shell.visible_tabs(cx), tabs);
-                assert!(!shell.workspace.title_order.contains(&TitleTab::Search));
+                assert!(!shell.workspace.title_order().contains(&TitleTab::Search));
                 assert_eq!(shell.active_title_tab(cx), Some(TitleTab::Session(active)));
             })
             .unwrap();

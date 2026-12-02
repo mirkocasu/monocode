@@ -62,7 +62,7 @@ impl Shell {
     /// strip's own. Shortcuts and cycling walk this order.
     pub(super) fn visible_tabs(&self, cx: &App) -> Vec<TitleTab> {
         let mut tabs = self.scoped_tabs(cx);
-        let pinned = &self.workspace.pinned_tabs;
+        let pinned = self.workspace.pinned_tabs();
         // Stable, so the strip keeps its own order behind the pins.
         tabs.sort_by_key(|tab| pinned.iter().position(|p| p == tab).unwrap_or(usize::MAX));
         tabs
@@ -73,16 +73,23 @@ impl Shell {
     pub(super) fn strip_tabs(&self, cx: &App) -> Vec<TitleTab> {
         self.scoped_tabs(cx)
             .into_iter()
-            .filter(|tab| !self.workspace.pinned_tabs.contains(tab))
+            .filter(|tab| !self.workspace.is_pinned(tab))
             .collect()
+    }
+
+    pub(super) fn pane_in_project_scope(&self, id: i64, project: &str, cx: &App) -> bool {
+        let session = self.workspace.session_for_pane(id);
+        self.session_summaries.contains_key(&session)
+            && self.session_metadata(session, cx).summary.cwd == project
+            && self.in_worktree_scope(id, cx)
     }
 
     fn scoped_tabs(&self, cx: &App) -> Vec<TitleTab> {
         #[cfg(test)]
         self.scoped_tab_walks.set(self.scoped_tab_walks.get() + 1);
-        let open: HashSet<i64> = self.workspace.tabs.iter().copied().collect();
+        let open: HashSet<i64> = self.workspace.tabs().iter().copied().collect();
         self.workspace
-            .title_order
+            .title_order()
             .iter()
             .filter(|tab| match tab {
                 TitleTab::Search => !self.workspace.preferences.search_panel,
@@ -91,17 +98,12 @@ impl Shell {
                         && (*view != app_views::AppView::Notes || self.workspace.preferences.notes)
                 }
                 TitleTab::Session(tab) => {
-                    open.contains(tab) && {
-                        let id = self.workspace.scope_pane(*tab);
-                        self.session_summaries
-                            .contains_key(&self.workspace.session_for_pane(id))
-                            && self
-                                .session_metadata(self.workspace.session_for_pane(id), cx)
-                                .summary
-                                .cwd
-                                == self.workspace.project
-                            && self.in_worktree_scope(id, cx)
-                    }
+                    open.contains(tab)
+                        && self.pane_in_project_scope(
+                            self.workspace.scope_pane(*tab),
+                            &self.workspace.project,
+                            cx,
+                        )
                 }
                 TitleTab::Mono {
                     id,
@@ -149,13 +151,8 @@ impl Shell {
     }
 
     pub(super) fn remember_title_tab(&mut self, tab: TitleTab) {
-        if self.workspace.classic_layout && matches!(tab, TitleTab::Mono { .. }) {
-            return;
-        }
-        if !self.workspace.title_order.contains(&tab) {
-            self.workspace.title_order.push(tab.clone());
-        }
-        self.workspace.scope_focus.insert(self.tab_scope(), tab);
+        let scope = self.tab_scope();
+        self.workspace.remember_title_tab(scope, tab);
     }
 
     pub(super) fn mono_opened(&mut self, id: String, cx: &mut Context<Self>) {
@@ -178,7 +175,7 @@ impl Shell {
         self.review_focused = false;
         self.remember_title_tab(self.mono_tab(id));
         self.reveal_active_tab(cx);
-        self.persist(cx);
+        self.reconcile_navigation(cx);
         cx.notify();
     }
 
@@ -220,7 +217,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let tab = self.workspace.scope_focus.get(&self.tab_scope()).cloned();
+        let tab = self.workspace.scope_focus(&self.tab_scope()).cloned();
         if let Some(tab) = tab.filter(|tab| self.visible_tabs(cx).contains(tab)) {
             if matches!(tab, TitleTab::Mono { .. }) {
                 self.workspace.active = None;
@@ -272,7 +269,7 @@ impl Shell {
         let closing = tabs
             .into_iter()
             .enumerate()
-            .filter(|(_, entry)| !self.workspace.pinned_tabs.contains(entry))
+            .filter(|(_, entry)| !self.workspace.is_pinned(entry))
             .filter(|(ix, entry)| match action {
                 "others" => *entry != tab,
                 "right" => *ix > index,
@@ -294,9 +291,9 @@ impl Shell {
     ) {
         let panes = tabs
             .iter()
-            .filter(|tab| self.workspace.title_order.contains(tab))
+            .filter(|tab| self.workspace.title_order().contains(tab))
             .filter_map(TitleTab::session)
-            .flat_map(|id| self.workspace.layout(id).leaf_ids())
+            .flat_map(|id| self.workspace.iter_tab_leaf_ids(id))
             .collect::<Vec<_>>();
         let tabs = tabs.to_vec();
         self.confirm_close_terminal_panes(&panes, window, cx, move |this, window, cx| {
@@ -314,7 +311,7 @@ impl Shell {
         let before = self.visible_tabs(cx);
         let closing: HashSet<_> = tabs
             .iter()
-            .filter(|tab| self.workspace.title_order.contains(tab))
+            .filter(|tab| self.workspace.title_order().contains(tab))
             .cloned()
             .collect();
         if closing.is_empty() {
@@ -326,10 +323,10 @@ impl Shell {
         // them: closing its last falls back to a blank session, not a pin.
         let strip_left = before
             .iter()
-            .any(|tab| !closing.contains(tab) && !self.workspace.pinned_tabs.contains(tab));
+            .any(|tab| !closing.contains(tab) && !self.workspace.is_pinned(tab));
         let pins_left = before
             .iter()
-            .any(|tab| !closing.contains(tab) && self.workspace.pinned_tabs.contains(tab));
+            .any(|tab| !closing.contains(tab) && self.workspace.is_pinned(tab));
         let next = if replace && pins_left && !strip_left {
             None
         } else if replace {
@@ -364,17 +361,9 @@ impl Shell {
                 self.leave_app_search(cx);
                 self.saved_search = None;
             }
-            if let TitleTab::Session(id) = tab {
-                self.workspace.close(*id);
-            }
         }
-        self.workspace
-            .title_order
-            .retain(|tab| !closing.contains(tab));
-        self.workspace
-            .scope_focus
-            .retain(|_, tab| !closing.contains(tab));
-        self.workspace.prune_pinned_tabs();
+        self.workspace.close_title_tabs(&closing);
+        self.prune_terminal_panes();
         if replace {
             if let Some(monos) = self.monos.clone() {
                 monos.update(cx, |m, cx| m.close(cx));
@@ -398,31 +387,14 @@ impl Shell {
         if self.workspace.active.is_none() && !self.mono_active(cx) && !self.app_view_open() {
             self.focus_active(window, cx);
         }
-        self.persist(cx);
+        self.reconcile_navigation(cx);
         cx.notify();
     }
 
     /// Moves `tab` to strip slot `to`; pinned tabs keep their places.
     pub(super) fn reorder_title_tab(&mut self, tab: &TitleTab, to: usize, cx: &App) {
-        let mut visible = self.strip_tabs(cx);
-        let Some(from) = visible.iter().position(|entry| entry == tab) else {
-            return;
-        };
-        let entry = visible.remove(from);
-        visible.insert(to.min(visible.len()), entry);
-        let set: HashSet<_> = visible.iter().cloned().collect();
-        let mut ordered = visible.into_iter();
-        for entry in &mut self.workspace.title_order {
-            if set.contains(entry) {
-                *entry = ordered.next().unwrap();
-            }
-        }
-        self.workspace.tabs = self
-            .workspace
-            .title_order
-            .iter()
-            .filter_map(TitleTab::session)
-            .collect();
+        let visible = self.strip_tabs(cx);
+        self.workspace.reorder_title_subset(&visible, tab, to);
     }
 }
 
@@ -501,7 +473,7 @@ mod tests {
                 shell.close(second, w, cx);
                 assert_eq!(shell.workspace.active, Some(first));
                 assert_eq!(shell.workspace.project, "/work/monocode");
-                assert!(shell.workspace.tabs.contains(&other_project));
+                assert!(shell.workspace.tabs().contains(&other_project));
             })
             .unwrap();
     }
@@ -604,8 +576,8 @@ mod tests {
                     shell.visible_tabs(cx).as_slice(),
                     std::slice::from_ref(&mono_feature)
                 );
-                assert!(shell.workspace.tabs.contains(&main));
-                assert!(shell.workspace.tabs.contains(&other_project));
+                assert!(shell.workspace.tabs().contains(&main));
+                assert!(shell.workspace.tabs().contains(&other_project));
                 shell.select_worktree(None, w, cx);
             })
             .unwrap();
@@ -633,8 +605,8 @@ mod tests {
                 assert_eq!(shell.workspace.project, "/work/monocode");
                 assert_eq!(shell.working_copy(), "/work/feature");
                 assert_eq!(shell.visible_tabs(cx).len(), 1);
-                assert!(shell.workspace.title_order.contains(&mono_main));
-                assert!(shell.workspace.tabs.contains(&other_project));
+                assert!(shell.workspace.title_order().contains(&mono_main));
+                assert!(shell.workspace.tabs().contains(&other_project));
             })
             .unwrap();
     }

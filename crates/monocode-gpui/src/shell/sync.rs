@@ -63,6 +63,7 @@ impl Shell {
             shell
                 .update(cx, |shell, cx| {
                     shell.save_window_state(window, cx);
+                    shell.flush_save(cx);
                     #[cfg(all(target_os = "macos", not(test)))]
                     if shell.workspace.preferences.close_to_tray
                         && shell.workspace.preferences.mono_menu_bar_icon
@@ -278,15 +279,16 @@ impl Shell {
             self.app_view_open(),
             self.terminals
                 .values()
-                .flatten()
                 .map(|terminal| terminal.entity_id())
                 .collect::<Vec<_>>(),
         );
         if self.terminals_shown.as_ref() != Some(&shown) {
-            for (path, live) in &self.terminals {
-                let shown = *path == project && !self.app_view_open();
-                for terminal in live {
-                    terminal.update(cx, |t, cx| t.set_visible(shown, cx));
+            for (path, dock) in self.workspace.docks_iter() {
+                let shown = path == project && !self.app_view_open();
+                for entry in dock.entries() {
+                    if let Some(terminal) = self.terminals.get(&entry.id) {
+                        terminal.update(cx, |t, cx| t.set_visible(shown, cx));
+                    }
                 }
             }
             self.terminals_shown = Some(shown);
@@ -312,8 +314,7 @@ impl Shell {
             .is_some_and(|(slid, _)| *slid == project);
         if self
             .workspace
-            .docks
-            .get(&project)
+            .dock(&project)
             .is_some_and(|dock| dock.open || sliding)
         {
             self.ensure_terminals(&project, cx);
@@ -517,9 +518,13 @@ mod tests {
         let mut state = Workspace::default();
         state.add_project("/work/monocode");
         state.open(summary.id);
-        let dock = state.docks.entry("/work/monocode".into()).or_default();
         for _ in 0..4 {
-            dock.add("/work/monocode".into());
+            state.dock_add_terminal(
+                "/work/monocode",
+                "/work/monocode".into(),
+                (1200., 800.),
+                true,
+            );
         }
         let saved = serde_json::to_string(&state).unwrap();
         let store = Arc::new(Mutex::new(store));
@@ -541,7 +546,7 @@ mod tests {
         let started = |cx: &mut TestAppContext| {
             window
                 .update(cx, |shell, _, _| {
-                    shell.terminals.get("/work/monocode").map_or(0, Vec::len)
+                    shell.live_terminals_for("/work/monocode").len()
                 })
                 .unwrap()
         };

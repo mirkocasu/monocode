@@ -166,13 +166,13 @@ impl Shell {
             archived,
             archived_projects: self
                 .workspace
-                .archived_projects
+                .archived_projects()
                 .iter()
                 .map(|path| (path.clone(), self.project_label(path)))
                 .collect(),
             projects: self
                 .workspace
-                .projects
+                .projects()
                 .iter()
                 .map(|path| (path.clone(), self.project_label(path)))
                 .collect(),
@@ -233,7 +233,7 @@ impl Shell {
                         window.request_decorations(decorations);
                     }
                     this.set_preferences(*prefs.clone(), cx);
-                    this.persist(cx);
+                    this.save(cx);
                     this.invalidate_chrome(cx);
                     cx.notify();
                 }
@@ -363,7 +363,7 @@ impl Shell {
             let old = std::mem::replace(&mut this.workspace.preferences, prefs);
             this.apply_preferences(Some(&old), cx);
             this.sync_settings(cx);
-            this.persist(cx);
+            this.save(cx);
             cx.notify();
         });
         self.observations.push(observer);
@@ -569,7 +569,7 @@ impl Shell {
     }
     fn apply_chat_background(&mut self, path: String, cx: &mut Context<Self>) {
         self.update_preferences(cx, |p| p.chat_background = Some(path));
-        self.persist(cx);
+        self.save(cx);
         self.sync_settings(cx);
         cx.notify();
     }
@@ -587,14 +587,12 @@ impl Shell {
         use monocode_core::files::is_equal_or_inside;
         self.terminals
             .values()
-            .flatten()
             .chain(self.terminal_pane_views.values())
             .any(|t| is_equal_or_inside(&t.read(cx).cwd, path))
             || self
                 .workspace
-                .terminal_panes
-                .values()
-                .any(|pane| is_equal_or_inside(&pane.cwd, path))
+                .terminal_panes()
+                .any(|(_, pane)| is_equal_or_inside(&pane.cwd, path))
     }
     fn any_busy(&self, ids: &[i64], cx: &App) -> bool {
         ids.iter()
@@ -807,7 +805,7 @@ mod tests {
             .update(cx, |shell, _, cx| {
                 let terminal = shell.spawn_terminal(tree.clone(), cx);
                 let pane = shell.workspace.next_pane_id();
-                shell.workspace.terminal_panes.insert(
+                shell.workspace.insert_terminal_pane_for_test(
                     pane,
                     crate::workspace::TerminalPane {
                         owner,
@@ -824,7 +822,7 @@ mod tests {
         // Closed, the same removal goes through.
         window
             .update(cx, |shell, _, cx| {
-                shell.workspace.terminal_panes.remove(&pane);
+                shell.workspace.remove_terminal_pane(pane);
                 shell.terminal_pane_views.remove(&pane);
                 shell.remove_settings_worktree(project.clone(), tree.clone(), false, cx);
             })
@@ -1068,7 +1066,7 @@ mod tests {
             .update(visual, |shell, _, _| {
                 assert!(shell.settings.is_none());
                 assert_eq!(shell.workspace.active, Some(active));
-                assert_eq!(shell.workspace.tabs.len(), 2);
+                assert_eq!(shell.workspace.tabs().len(), 2);
             })
             .unwrap();
         assert!(visual.debug_bounds("sidebar-content").is_some());
@@ -1136,6 +1134,7 @@ mod tests {
         visual.run_until_parked();
         let light = visual.debug_bounds("settings-theme-light").unwrap();
         visual.simulate_click(light.center(), Default::default());
+        visual.executor().advance_clock(super::Shell::SAVE_DEBOUNCE);
         visual.run_until_parked();
         window
             .update(visual, |shell, _, _| {
@@ -1282,6 +1281,7 @@ mod tests {
                 prefs.favorite_models.push(favorite.clone());
             });
         });
+        cx.executor().advance_clock(super::Shell::SAVE_DEBOUNCE);
         cx.run_until_parked();
         window
             .update(cx, |shell, _, _| {
@@ -1297,6 +1297,7 @@ mod tests {
                 prefs.favorite_models.clear();
             });
         });
+        cx.executor().advance_clock(super::Shell::SAVE_DEBOUNCE);
         cx.run_until_parked();
         window
             .update(cx, |shell, _, _| {

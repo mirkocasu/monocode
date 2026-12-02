@@ -4,7 +4,6 @@
 //! terminal pane borrows its owner session's project and worktree scope.
 use super::*;
 use crate::ui::icon;
-use crate::workspace::TerminalPane;
 
 /// The pointer's ghost while a terminal is dragged.
 pub(super) fn terminal_drag_ghost(position: Point<Pixels>, title: String) -> AnyElement {
@@ -31,6 +30,11 @@ pub(super) fn terminal_drag_ghost(position: Point<Pixels>, title: String) -> Any
 }
 
 impl Shell {
+    pub(super) fn prune_terminal_panes(&mut self) {
+        for pane in self.workspace.prune_terminal_panes() {
+            self.terminal_pane_views.remove(&pane);
+        }
+    }
     /// Pane and title-tab closes must ask before dropping a running shell,
     /// just like closing a terminal in the dock.
     pub(super) fn confirm_close_terminal_panes(
@@ -89,14 +93,14 @@ impl Shell {
         if let Some(view) = self.terminal_pane_views.get(&pane) {
             return Some(view.clone());
         }
-        let cwd = self.workspace.terminal_panes.get(&pane)?.cwd.clone();
+        let cwd = self.workspace.terminal_pane(pane)?.cwd.clone();
         let view = self.spawn_terminal(cwd, cx);
         self.terminal_pane_views.insert(pane, view.clone());
         Some(view)
     }
 
     pub(super) fn terminal_pane_title(&self, pane: i64, cx: &App) -> Option<String> {
-        let state = self.workspace.terminal_panes.get(&pane)?;
+        let state = self.workspace.terminal_pane(pane)?;
         Some(
             self.terminal_pane_views
                 .get(&pane)
@@ -111,10 +115,8 @@ impl Shell {
     pub(super) fn dragged_terminal_title(&self, source: DragSource, cx: &App) -> Option<String> {
         match source {
             DragSource::DockTerminal(ix) => self
-                .terminals
-                .get(&self.workspace.project)?
-                .get(ix)
-                .map(|t| t.read(cx).title.clone()),
+                .dock_terminal_at(&self.workspace.project, ix)
+                .map(|(_, t)| t.read(cx).title.clone()),
             DragSource::Pane(id) => self.terminal_pane_title(id, cx),
             _ => None,
         }
@@ -150,12 +152,7 @@ impl Shell {
             return;
         };
         let project = self.workspace.project.clone();
-        let Some(terminal) = self
-            .terminals
-            .get(&project)
-            .and_then(|t| t.get(ix))
-            .cloned()
-        else {
+        let Some((term_id, terminal)) = self.dock_terminal_at(&project, ix) else {
             return;
         };
         let over = over.map(|(target, edge)| (self.resolve_mono_target(target, cx), edge));
@@ -167,14 +164,9 @@ impl Shell {
             return;
         }
         let before = self.active_leaves();
-        if let Some(live) = self.terminals.get_mut(&project) {
-            live.remove(ix);
-        }
+        self.terminals.remove(&term_id);
         self.dock_shifts.remove(&terminal.entity_id());
-        if let Some(dock) = self.workspace.docks.get_mut(&project)
-            && !dock.close(ix)
-        {
-            dock.open = false;
+        if self.workspace.dock_close_terminal(&project, term_id) == Some(false) {
             self.slide_dock(false, cx);
             // The panel's Terminal tab is never left empty: a fresh shell
             // takes the place of the one pulled out, and the panel stays.
@@ -183,10 +175,7 @@ impl Shell {
             }
         }
         let cwd = terminal.read(cx).cwd.clone();
-        let pane = self.workspace.next_pane_id();
-        self.workspace
-            .terminal_panes
-            .insert(pane, TerminalPane { owner, cwd });
+        let pane = self.workspace.add_terminal_pane(owner, cwd);
         self.terminal_pane_views.insert(pane, terminal);
         if let Some(to) = insert {
             self.workspace.open(pane);
@@ -209,10 +198,7 @@ impl Shell {
         };
         let cwd = self.terminal_cwd(cx);
         let terminal = self.spawn_terminal(cwd.clone(), cx);
-        let pane = self.workspace.next_pane_id();
-        self.workspace
-            .terminal_panes
-            .insert(pane, TerminalPane { owner, cwd });
+        let pane = self.workspace.add_terminal_pane(owner, cwd);
         self.terminal_pane_views.insert(pane, terminal);
         self.workspace.open(pane);
         self.pane_motion = None;
@@ -236,10 +222,7 @@ impl Shell {
         };
         let cwd = self.terminal_cwd(cx);
         let terminal = self.spawn_terminal(cwd.clone(), cx);
-        let pane = self.workspace.next_pane_id();
-        self.workspace
-            .terminal_panes
-            .insert(pane, TerminalPane { owner, cwd });
+        let pane = self.workspace.add_terminal_pane(owner, cwd);
         self.terminal_pane_views.insert(pane, terminal);
         let before = self.active_leaves();
         self.workspace.split(pane, SplitDir::Right);
@@ -255,7 +238,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(owner) = self.workspace.terminal_panes.get(&pane).map(|t| t.owner) else {
+        let Some(owner) = self.workspace.terminal_pane(pane).map(|t| t.owner) else {
             return;
         };
         let Some(tab) = self.workspace.tab_of(pane) else {
@@ -280,7 +263,7 @@ impl Shell {
         self.remember_title_tab(TitleTab::Session(tab));
         self.reveal_active_tab(cx);
         self.focus_terminal_pane(window, cx);
-        self.persist(cx);
+        self.reconcile_navigation(cx);
         cx.notify();
     }
 
@@ -293,7 +276,7 @@ impl Shell {
         let Some(pane) = self
             .workspace
             .active
-            .filter(|id| self.workspace.terminal_panes.contains_key(id))
+            .filter(|id| self.workspace.is_terminal_pane(*id))
         else {
             return false;
         };
@@ -335,11 +318,7 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        pane_layout::{SplitDir, leaf},
-        shell::tests::window,
-        workspace::Workspace,
-    };
+    use crate::{pane_layout::Edge, shell::tests::window, workspace::Workspace};
     use gpui::{EntityId, Modifiers, TestAppContext, VisualTestContext, WindowHandle, point};
 
     /// Opens the dock on session `b` and returns the visual context, the
@@ -367,7 +346,7 @@ mod tests {
         let (project, shell_id) = window
             .update(&mut visual, |shell, _, _| {
                 let project = shell.workspace.project.clone();
-                (project.clone(), shell.terminals[&project][0].entity_id())
+                (project.clone(), shell.live_terminals()[0].entity_id())
             })
             .unwrap();
         (visual, project, shell_id)
@@ -448,7 +427,7 @@ mod tests {
                 window
                     .update(&mut visual, |shell, _, _| {
                         let kept = answer == "Cancel";
-                        assert_eq!(shell.workspace.terminal_panes.contains_key(&pane), kept);
+                        assert_eq!(shell.workspace.is_terminal_pane(pane), kept);
                         assert_eq!(shell.terminal_pane_views.contains_key(&pane), kept);
                         assert_eq!(terminal.upgrade().is_some(), kept);
                         assert!(shell.workspace.tab_of(owner).is_some());
@@ -467,7 +446,7 @@ mod tests {
             assert!(!visual.has_pending_prompt());
             window
                 .update(&mut visual, |shell, _, _| {
-                    assert!(!shell.workspace.terminal_panes.contains_key(&pane));
+                    assert!(!shell.workspace.is_terminal_pane(pane));
                     assert!(!shell.terminal_pane_views.contains_key(&pane));
                     assert!(shell.workspace.tab_of(owner).is_some());
                 })
@@ -514,7 +493,7 @@ mod tests {
                         assert_eq!(shell.workspace.active, Some(other));
                         assert_eq!(shell.terminal_pane_views.len(), 2);
                     } else {
-                        assert!(shell.workspace.terminal_panes.is_empty());
+                        assert_eq!(shell.workspace.terminal_panes().count(), 0);
                         assert!(shell.terminal_pane_views.is_empty());
                         assert!(shell.workspace.tab_of(pane).is_none());
                         assert!(shell.workspace.tab_of(other).is_none());
@@ -555,13 +534,13 @@ mod tests {
         pull_dock_tab(&mut visual, right);
         let pane = window
             .update(&mut visual, |shell, _, _| {
-                assert_eq!(shell.workspace.terminal_panes.len(), 1);
-                let (&pane, state) = shell.workspace.terminal_panes.iter().next().unwrap();
+                assert_eq!(shell.workspace.terminal_panes().count(), 1);
+                let (&pane, state) = shell.workspace.terminal_panes().next().unwrap();
                 assert_eq!(state.owner, b);
                 // The very shell moved; nothing was respawned.
                 assert_eq!(shell.terminal_pane_views[&pane].entity_id(), shell_id);
-                assert!(shell.terminals[&project].is_empty());
-                assert!(!shell.workspace.docks[&project].open);
+                assert!(shell.live_terminals().is_empty());
+                assert!(!shell.workspace.dock(&project).unwrap().open);
                 let tab = shell.workspace.tab_of(pane).unwrap();
                 assert_eq!(shell.workspace.tab_of(b), Some(tab));
                 assert_eq!(shell.workspace.layout(tab).leaf_ids(), [b, pane]);
@@ -575,7 +554,7 @@ mod tests {
         window
             .update(&mut visual, |shell, w, cx| {
                 shell.close_pane(pane, w, cx);
-                assert!(shell.workspace.terminal_panes.is_empty());
+                assert_eq!(shell.workspace.terminal_panes().count(), 0);
                 assert!(shell.terminal_pane_views.is_empty());
                 assert_eq!(
                     shell
@@ -591,16 +570,16 @@ mod tests {
     #[gpui::test]
     fn a_dock_tab_pulled_onto_the_title_strip_becomes_its_own_tab(cx: &mut TestAppContext) {
         let (window, _, b) = window(cx);
-        let (mut visual, project, shell_id) = dock_with_one_terminal(window, b, cx);
+        let (mut visual, _project, shell_id) = dock_with_one_terminal(window, b, cx);
         let strip = window
             .update(&mut visual, |shell, _, _| shell.tab_scroll.bounds())
             .unwrap();
         pull_dock_tab(&mut visual, point(strip.right() - px(4.), strip.center().y));
         window
             .update(&mut visual, |shell, _, cx| {
-                let (&pane, _) = shell.workspace.terminal_panes.iter().next().unwrap();
+                let (&pane, _) = shell.workspace.terminal_panes().next().unwrap();
                 assert_eq!(shell.terminal_pane_views[&pane].entity_id(), shell_id);
-                assert!(shell.terminals[&project].is_empty());
+                assert!(shell.live_terminals().is_empty());
                 assert_eq!(shell.workspace.tab_of(pane), Some(pane));
                 assert!(!shell.workspace.layout(pane).is_split());
                 let visible = shell.visible_tabs(cx);
@@ -629,8 +608,8 @@ mod tests {
                     shell.open(b, w, cx);
                     shell.show_panel_terminal(w, cx);
                     let project = shell.workspace.project.clone();
-                    assert_eq!(shell.terminals[&project].len(), 1);
-                    let pulled = shell.terminals[&project][0].clone();
+                    assert_eq!(shell.live_terminals().len(), 1);
+                    let pulled = shell.live_terminals()[0].clone();
                     // Onto the title strip, then onto the chat's right edge.
                     let (over, insert) = match edge {
                         None => (None, Some(shell.visible_tabs(cx).len())),
@@ -642,9 +621,9 @@ mod tests {
                     assert!(shell.workspace.right_panel_open);
                     let panel = shell.right_panel.clone().unwrap();
                     assert_eq!(panel.read(cx).tab(cx), RightTab::Terminal);
-                    assert_eq!(shell.terminals[&project].len(), 1);
-                    assert_ne!(shell.terminals[&project][0], pulled);
-                    assert_eq!(shell.workspace.docks[&project].terminals.len(), 1);
+                    assert_eq!(shell.live_terminals().len(), 1);
+                    assert_ne!(shell.live_terminals()[0], pulled);
+                    assert_eq!(shell.workspace.dock(&project).unwrap().entries().len(), 1);
                 })
                 .unwrap();
         }
@@ -671,15 +650,18 @@ mod tests {
         visual.run_until_parked();
         window
             .update(&mut visual, |shell, _, _| {
-                let project = shell.workspace.project.clone();
-                assert!(shell.terminals.get(&project).is_none_or(|t| t.is_empty()));
-                let panes: Vec<i64> = shell.workspace.terminal_panes.keys().copied().collect();
+                assert!(shell.live_terminals().is_empty());
+                let panes: Vec<i64> = shell
+                    .workspace
+                    .terminal_panes()
+                    .map(|(&id, _)| id)
+                    .collect();
                 assert_eq!(panes.len(), 1);
                 let pane = panes[0];
                 // Shares the chat's title tab rather than opening its own.
                 assert_eq!(shell.workspace.tab_of(pane), shell.workspace.tab_of(b));
                 assert_eq!(shell.workspace.active, Some(pane));
-                assert_eq!(shell.workspace.terminal_panes[&pane].owner, b);
+                assert_eq!(shell.workspace.terminal_pane(pane).unwrap().owner, b);
             })
             .unwrap();
     }
@@ -708,14 +690,17 @@ mod tests {
         visual.run_until_parked();
         let first = window
             .update(&mut visual, |shell, _, cx| {
-                let project = shell.workspace.project.clone();
-                assert!(shell.terminals.get(&project).is_none_or(|t| t.is_empty()));
-                assert_eq!(shell.workspace.terminal_panes.len(), 2);
-                let mut panes: Vec<i64> = shell.workspace.terminal_panes.keys().copied().collect();
+                assert!(shell.live_terminals().is_empty());
+                assert_eq!(shell.workspace.terminal_panes().count(), 2);
+                let mut panes: Vec<i64> = shell
+                    .workspace
+                    .terminal_panes()
+                    .map(|(&id, _)| id)
+                    .collect();
                 panes.sort();
                 for pane in &panes {
                     assert_eq!(shell.workspace.tab_of(*pane), Some(*pane));
-                    assert_eq!(shell.workspace.terminal_panes[pane].owner, b);
+                    assert_eq!(shell.workspace.terminal_pane(*pane).unwrap().owner, b);
                 }
                 let active = shell.active_title_tab(cx).unwrap();
                 assert!(matches!(active, TitleTab::Session(id) if panes.contains(&id)));
@@ -734,12 +719,8 @@ mod tests {
                 assert!(shell.menu_open(&MenuTarget::NewTab));
                 shell.close_menu(cx);
                 shell.run_menu(MenuTarget::NewTab, "terminal", None, window, cx);
-                assert_eq!(shell.workspace.terminal_panes.len(), 3);
-                assert!(
-                    first
-                        .iter()
-                        .all(|p| shell.workspace.terminal_panes.contains_key(p))
-                );
+                assert_eq!(shell.workspace.terminal_panes().count(), 3);
+                assert!(first.iter().all(|p| shell.workspace.is_terminal_pane(*p)));
                 // Back at the bottom, cmd-j toggles the dock again.
                 shell.workspace.preferences.set_terminal_placement("bottom");
                 assert!(!shell.terminal_in_title());
@@ -756,40 +737,43 @@ mod tests {
         pull_dock_tab(&mut visual, point(tab.x + px(30.), tab.y + px(20.)));
         window
             .update(&mut visual, |shell, _, _| {
-                assert!(shell.workspace.terminal_panes.is_empty());
-                assert_eq!(shell.terminals[&project][0].entity_id(), shell_id);
-                assert!(shell.workspace.docks[&project].open);
+                assert_eq!(shell.workspace.terminal_panes().count(), 0);
+                assert_eq!(shell.live_terminals()[0].entity_id(), shell_id);
+                assert!(shell.workspace.dock(&project).unwrap().open);
             })
             .unwrap();
     }
 
     #[test]
     fn restore_keeps_terminal_panes_of_known_sessions_in_open_tabs() {
-        let mut state = Workspace {
-            tabs: vec![1, -2],
-            title_order: vec![TitleTab::Session(1), TitleTab::Session(-2)],
-            ..Workspace::default()
-        };
-        state
-            .layouts
-            .insert(1, leaf(1).split_pane(1, SplitDir::Right, -1));
-        let pane = |owner| TerminalPane {
-            owner,
-            cwd: "/w".into(),
-        };
-        state.terminal_panes.insert(-1, pane(1));
-        // Its own tab, but its owner is gone.
-        state.terminal_panes.insert(-2, pane(9));
-        // No tab holds it.
-        state.terminal_panes.insert(-3, pane(1));
-        let saved = serde_json::to_string(&state).unwrap();
+        let saved = serde_json::json!({
+            "tabs": [1, -2],
+            "title_order": [{"Session": 1}, {"Session": -2}],
+            "layouts": {
+                "1": {
+                    "type": "split",
+                    "dir": "right",
+                    "children": [{"type": "leaf", "id": 1}, {"type": "leaf", "id": -1}],
+                    "sizes": [0.5, 0.5]
+                }
+            },
+            "terminal_panes": {
+                "-1": {"owner": 1, "cwd": "/w"},
+                "-2": {"owner": 9, "cwd": "/w"},
+                "-3": {"owner": 1, "cwd": "/w"}
+            }
+        })
+        .to_string();
         let restored = Workspace::restore(Some(&saved), &[(1, "/w".into())], "/w");
         assert_eq!(
-            restored.terminal_panes.keys().copied().collect::<Vec<_>>(),
+            restored
+                .terminal_panes()
+                .map(|(&id, _)| id)
+                .collect::<Vec<_>>(),
             [-1]
         );
         assert_eq!(restored.layout(1).leaf_ids(), [1, -1]);
-        assert_eq!(restored.tabs, [1]);
+        assert_eq!(restored.tabs(), [1]);
         assert_eq!(restored.next_pane_id(), -2);
     }
 }

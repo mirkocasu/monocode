@@ -2606,7 +2606,7 @@ impl Monos {
         let projects = self
             .owner
             .upgrade()
-            .map(|owner| owner.read(cx).workspace.projects.clone())
+            .map(|owner| owner.read(cx).workspace.projects().to_vec())
             .unwrap_or_default();
         let mono = id.to_string();
         let paths = projects.clone();

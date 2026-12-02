@@ -3,6 +3,25 @@
 use super::*;
 
 impl Shell {
+    pub(super) fn review_state<'a>(
+        &'a self,
+        id: i64,
+        cx: &'a App,
+    ) -> Option<&'a crate::review::ReviewState> {
+        self.reviews
+            .get(&id)
+            .map(|r| r.read(cx).state())
+            .or_else(|| self.workspace.review_state(id))
+    }
+
+    pub(super) fn non_empty_review_state<'a>(
+        &'a self,
+        id: i64,
+        cx: &'a App,
+    ) -> Option<&'a crate::review::ReviewState> {
+        self.review_state(id, cx).filter(|r| !r.tabs.is_empty())
+    }
+
     pub(super) fn independent_file_pane(&mut self, id: i64, cx: &mut Context<Self>) -> Option<i64> {
         let pane = self.take_review_pane(id, cx)?;
         self.workspace.open(pane);
@@ -16,7 +35,7 @@ impl Shell {
         id: i64,
         cx: &mut Context<Self>,
     ) -> Option<i64> {
-        if self.workspace.reviews.get(&id)?.chat_hidden {
+        if self.review_state(id, cx)?.chat_hidden {
             return None;
         }
         let pane = self.take_review_pane(id, cx)?;
@@ -26,8 +45,13 @@ impl Shell {
     }
 
     /// A chat can be dropped on its attached file, but never on itself.
-    pub(super) fn session_review_hit(&self, id: i64, position: Point<Pixels>) -> Option<Edge> {
-        let state = self.workspace.reviews.get(&id)?;
+    pub(super) fn session_review_hit(
+        &self,
+        id: i64,
+        position: Point<Pixels>,
+        cx: &App,
+    ) -> Option<Edge> {
+        let state = self.review_state(id, cx)?;
         if state.chat_hidden {
             return None;
         }
@@ -46,30 +70,20 @@ impl Shell {
     }
 
     fn take_review_pane(&mut self, id: i64, cx: &mut Context<Self>) -> Option<i64> {
-        if self.workspace.review_owners.contains_key(&id)
-            || self
-                .workspace
-                .reviews
-                .get(&id)
-                .is_some_and(|r| r.chat_hidden)
+        if self.workspace.is_review_pane(id)
+            || self.review_state(id, cx).is_some_and(|r| r.chat_hidden)
         {
             return Some(id);
         }
         let review = self.reviews.remove(&id)?;
-        let pane = self.workspace.next_pane_id();
-        self.workspace.review_owners.insert(pane, id);
-        self.workspace.reviews.remove(&id);
-        self.reviews.insert(pane, review.clone());
         self.review_slide = None;
         review.update(cx, |r, cx| {
-            r.state.chat_hidden = true;
             r.set_deferred(false, cx);
-            cx.emit(crate::review::ReviewEvent::Changed);
-            cx.notify();
+            r.set_chat_hidden(true, cx);
         });
-        self.workspace
-            .reviews
-            .insert(pane, review.read(cx).state.clone());
+        let state = review.read(cx).state().clone();
+        let pane = self.workspace.allocate_review_pane(id, state);
+        self.reviews.insert(pane, review);
         Some(pane)
     }
 
@@ -81,9 +95,9 @@ impl Shell {
         if let Some(review) = self.reviews.get(&id) {
             return Some(review.clone());
         }
-        let state = self.workspace.reviews.get(&id)?.clone();
+        let state = self.workspace.review_state(id)?.clone();
         if state.tabs.is_empty() {
-            self.workspace.reviews.remove(&id);
+            self.workspace.remove_review(id);
             return None;
         }
         Some(self.make_review(id, state, cx))
@@ -113,13 +127,14 @@ impl Shell {
                 };
                 match event {
                     ReviewEvent::Changed => {
-                        let state = review.read(cx).state.clone();
+                        let state = review.read(cx).state().clone();
                         // A closed last tab never comes back as an empty pane.
                         if state.tabs.is_empty() {
                             return;
                         }
-                        this.workspace.reviews.insert(id, state);
-                        this.persist(cx);
+                        this.workspace.set_review(id, state);
+                        this.repaint_chrome(cx);
+                        this.save(cx);
                     }
                     ReviewEvent::Comment(text) => {
                         let owner = this.workspace.session_for_pane(id);
@@ -170,18 +185,14 @@ impl Shell {
         }
         // Closing a title tab retains its pane, like a conversation tab.
         // Reopening one of its files must recover the existing dirty editor.
-        let retained = self.workspace.review_owners.keys().copied().find(|pane| {
-            self.workspace.tab_of(*pane).is_none()
+        let project = self.workspace.project.clone();
+        let retained = self.workspace.review_panes().find_map(|(pane, _)| {
+            (self.workspace.tab_of(pane).is_none()
+                && self.pane_in_project_scope(pane, &project, cx)
                 && self
-                    .sessions
-                    .get(&self.workspace.session_for_pane(*pane))
-                    .is_some_and(|s| s.read(cx).summary.cwd == self.workspace.project)
-                && self.in_worktree_scope(*pane, cx)
-                && self
-                    .workspace
-                    .reviews
-                    .get(pane)
-                    .is_some_and(|r| r.tabs.iter().any(|existing| existing.same_tab(&tab)))
+                    .review_state(pane, cx)
+                    .is_some_and(|r| r.tabs.iter().any(|existing| existing.same_tab(&tab))))
+            .then_some(pane)
         });
         if let Some(pane) = retained {
             self.open_file_pane(pane, window, cx);
@@ -194,7 +205,7 @@ impl Shell {
             None => {
                 let review = self.make_review(id, Default::default(), cx);
                 if !cx.reduce_motion() {
-                    let ratio = review.read(cx).state.ratio;
+                    let ratio = review.read(cx).state().ratio;
                     let distance = self.split_width() * ratio;
                     let previous = self
                         .review_slide
@@ -233,9 +244,11 @@ impl Shell {
             return;
         };
         review.update(cx, |r, cx| r.cache_closed(cx));
-        let chat_hidden = review.read(cx).state.chat_hidden;
-        let ratio = review.read(cx).state.ratio;
-        self.workspace.reviews.remove(&id);
+        let (chat_hidden, ratio) = {
+            let state = review.read(cx).state();
+            (state.chat_hidden, state.ratio)
+        };
+        self.workspace.remove_review(id);
         if self.workspace.active == Some(id) {
             self.review_focused = false;
             if !chat_hidden {
@@ -255,7 +268,7 @@ impl Shell {
                     if this.reviews.contains_key(&id) {
                         return;
                     }
-                    if this.workspace.layout(tab).is_split() {
+                    if this.workspace.is_split(tab) {
                         this.close_pane(id, window, cx);
                     } else {
                         this.close_tabs(&[id], None, window, cx);
@@ -274,7 +287,8 @@ impl Shell {
             self.review_slide = Some((id, slide, review));
         }
         self.fit_sidebar(cx);
-        self.persist(cx);
+        self.repaint_chrome(cx);
+        self.save(cx);
         cx.notify();
     }
 
@@ -305,7 +319,7 @@ impl Shell {
         }
         self.remember_title_tab(TitleTab::Session(self.workspace.tab_of(id).unwrap()));
         self.reveal_active_tab(cx);
-        self.persist(cx);
+        self.reconcile_navigation(cx);
         cx.notify();
     }
 }
@@ -358,6 +372,7 @@ mod tests {
                 );
             })
             .unwrap();
+        visual.executor().advance_clock(super::Shell::SAVE_DEBOUNCE);
         visual.run_until_parked();
         assert!(
             visual.debug_bounds("review-tab-strip").is_some(),
@@ -488,6 +503,7 @@ mod tests {
                 );
             })
             .unwrap();
+        visual.executor().advance_clock(super::Shell::SAVE_DEBOUNCE);
         visual.run_until_parked();
         let (store, summaries, saved, project) = window
             .update(visual, |shell, _, cx| {
@@ -578,8 +594,7 @@ mod tests {
                         file
                     } else {
                         shell.reviews[&first].update(cx, |r, cx| {
-                            r.state.chat_hidden = true;
-                            cx.emit(crate::review::ReviewEvent::Changed);
+                            r.set_chat_hidden(true, cx);
                         });
                         first
                     };
@@ -599,7 +614,7 @@ mod tests {
                         .update(visual, |shell, _, _| {
                             // A restored tab has saved state before its pane is mounted.
                             shell.reviews.remove(&file);
-                            shell.workspace.reviews.get_mut(&file).unwrap().active = nested_tab;
+                            shell.workspace.review_mut(file).unwrap().active = nested_tab;
                         })
                         .unwrap();
                 }
@@ -705,7 +720,7 @@ mod tests {
         visual.simulate_mouse_up(before, MouseButton::Left, Default::default());
         window
             .update(visual, |shell, _, _| {
-                assert!(shell.workspace.review_owners.is_empty());
+                assert_eq!(shell.workspace.review_panes().count(), 0);
                 assert_eq!(shell.reviews[&session], review);
                 assert!(shell.pane_drag.is_none());
             })
@@ -718,7 +733,7 @@ mod tests {
         visual.run_until_parked();
         let file = window
             .update(visual, |shell, w, cx| {
-                let file = *shell.workspace.review_owners.keys().next().unwrap();
+                let file = shell.workspace.review_panes().next().unwrap().0;
                 assert_eq!(
                     shell.visible_tabs(cx),
                     [TitleTab::Session(session), TitleTab::Session(file)]
@@ -778,7 +793,10 @@ mod tests {
                     Workspace::restore(Some(&saved), &sessions, &shell.workspace.project);
                 assert_eq!(restored.layout(file), shell.workspace.layout(file));
                 assert_eq!(restored.active, Some(session));
-                assert_eq!(restored.review_owners, shell.workspace.review_owners);
+                assert_eq!(
+                    restored.review_panes().collect::<Vec<_>>(),
+                    shell.workspace.review_panes().collect::<Vec<_>>()
+                );
             })
             .unwrap();
         std::fs::remove_file(path).unwrap();
@@ -830,7 +848,7 @@ mod tests {
             visual.run_until_parked();
             window
                 .update(visual, |shell, _, _| {
-                    let file = *shell.workspace.review_owners.keys().next().unwrap();
+                    let file = shell.workspace.review_panes().next().unwrap().0;
                     let tab = shell.workspace.tab_of(session).unwrap();
                     let leaves = shell.workspace.layout(tab).leaves();
                     let chat_rect = leaves.iter().find(|l| l.id == session).unwrap().rect;
@@ -892,7 +910,7 @@ mod tests {
         visual.run_until_parked();
         window
             .update(visual, |shell, _, _| {
-                assert!(shell.workspace.review_owners.is_empty());
+                assert_eq!(shell.workspace.review_panes().count(), 0);
                 assert_eq!(shell.reviews[&session], review);
             })
             .unwrap();
@@ -935,8 +953,11 @@ mod tests {
                 let restored =
                     Workspace::restore(Some(&saved), &sessions, &shell.workspace.project);
                 assert_eq!(restored.active, Some(pane));
-                assert_eq!(restored.tabs, shell.workspace.tabs);
-                assert_eq!(restored.review_owners, shell.workspace.review_owners);
+                assert_eq!(restored.tabs(), shell.workspace.tabs());
+                assert_eq!(
+                    restored.review_panes().collect::<Vec<_>>(),
+                    shell.workspace.review_panes().collect::<Vec<_>>()
+                );
                 pane
             })
             .unwrap();
@@ -1022,8 +1043,8 @@ mod tests {
                     .filter(|(id, _)| *id != session)
                     .collect();
                 let pruned = Workspace::restore(Some(&saved), &remaining, &shell.workspace.project);
-                assert!(!pruned.review_owners.contains_key(&pane));
-                assert!(!pruned.reviews.contains_key(&pane));
+                assert!(!pruned.is_review_pane(pane));
+                assert!(pruned.review_state(pane).is_none());
                 assert!(pruned.tab_of(pane).is_none());
             })
             .unwrap();
@@ -1070,7 +1091,7 @@ mod tests {
                     ["b.rs", "c.rs", "a.rs"]
                 );
                 assert_eq!(state.active, 2);
-                assert_eq!(shell.workspace.reviews[&session].active, 2);
+                assert_eq!(shell.workspace.review_state(session).unwrap().active, 2);
                 assert_eq!(review.read(cx).active_editor().unwrap(), editor);
             })
             .unwrap();
@@ -1117,9 +1138,9 @@ mod tests {
             window
                 .update(visual, |shell, _, _| {
                     let pane = shell.workspace.active.unwrap();
-                    assert_eq!(shell.workspace.review_owners.len(), 1);
+                    assert_eq!(shell.workspace.review_panes().count(), 1);
                     assert_eq!(shell.reviews[&pane], review);
-                    assert!(!shell.workspace.reviews.contains_key(&session));
+                    assert!(shell.workspace.review_state(session).is_none());
                     let leaves = shell.workspace.layout(session).leaves();
                     let chat = leaves.iter().find(|l| l.id == session).unwrap().rect;
                     let file = leaves.iter().find(|l| l.id == pane).unwrap().rect;

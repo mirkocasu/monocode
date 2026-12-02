@@ -9,8 +9,8 @@ pub(super) const MONO_VIEW: i64 = i64::MIN + 1;
 
 impl Shell {
     pub(super) fn mono_pane_id(&self, id: i64) -> Option<&str> {
-        match self.workspace.mono_panes.get(&id)? {
-            TitleTab::Mono { id, .. } => Some(id),
+        match self.workspace.mono_pane_tab(id)? {
+            TitleTab::Mono { id, .. } => Some(id.as_str()),
             _ => None,
         }
     }
@@ -103,7 +103,7 @@ impl Shell {
         self.remember_title_tab(TitleTab::Session(tab));
         self.reveal_active_tab(cx);
         self.focus_active(window, cx);
-        self.persist(cx);
+        self.reconcile_navigation(cx);
         cx.notify();
     }
 
@@ -140,31 +140,27 @@ impl Shell {
     }
 
     pub(super) fn mono_panes_unsettled(&self, cx: &App) -> bool {
-        self.workspace.mono_panes.keys().any(|pane| {
-            self.workspace.tab_of(*pane).is_none_or(|tab| {
-                self.workspace
-                    .layouts
-                    .get(&tab)
-                    .is_none_or(|layout| !layout.is_split())
-            }) || self.mono_pane_id(*pane).is_none_or(|id| {
-                self.monos
-                    .as_ref()
-                    .is_none_or(|m| m.read(cx).roster.get(id).is_none())
-            })
+        self.workspace.mono_pane_ids().any(|pane| {
+            self.workspace
+                .tab_of(pane)
+                .is_none_or(|tab| !self.workspace.is_split(tab))
+                || self.mono_pane_id(pane).is_none_or(|id| {
+                    self.monos
+                        .as_ref()
+                        .is_none_or(|m| m.read(cx).roster.get(id).is_none())
+                })
         })
     }
 
     /// Panes whose Mono was deleted close; a Mono left alone in its tab
     /// becomes its Mono tab again, shown when it had focus.
     pub(super) fn settle_mono_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.mono_panes.is_empty() {
+        if !self.workspace.has_mono_panes() {
             return;
         }
         let gone: Vec<i64> = self
             .workspace
-            .mono_panes
-            .keys()
-            .copied()
+            .mono_pane_ids()
             .filter(|pane| {
                 self.mono_pane_id(*pane).is_none_or(|id| {
                     self.monos
@@ -175,14 +171,14 @@ impl Shell {
             .collect();
         for pane in gone {
             self.workspace.close_pane(pane);
-            self.workspace.mono_panes.remove(&pane);
+            self.workspace.remove_mono_pane(pane);
         }
         let Some(mono) = self.workspace.settle_mono_panes() else {
             return;
         };
         self.pane_motion = None;
         self.open_title_tab(&mono, window, cx);
-        self.persist(cx);
+        self.save(cx);
     }
 
     /// A Mono pane: its split header over the Mono's chat.
@@ -321,7 +317,7 @@ mod tests {
         visual.run_until_parked();
         window
             .update(visual, |shell, _, cx| {
-                assert!(shell.workspace.mono_panes.is_empty());
+                assert!(!shell.workspace.has_mono_panes());
                 assert_eq!(shell.active_title_tab(cx), Some(mono.clone()));
                 assert!(shell.visible_tabs(cx).contains(&mono));
             })
@@ -404,7 +400,7 @@ mod tests {
         visual.run_until_parked();
         window
             .update(visual, |shell, _, cx| {
-                assert!(shell.workspace.mono_panes.is_empty());
+                assert!(!shell.workspace.has_mono_panes());
                 let key = shell.workspace.tab_of(first).unwrap();
                 assert!(!shell.workspace.layout(key).is_split());
                 assert_eq!(

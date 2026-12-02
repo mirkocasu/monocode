@@ -129,7 +129,7 @@ impl Shell {
     fn peek_contains(&self, position: Point<Pixels>) -> bool {
         let (x, y) = (position.x.as_f32(), position.y.as_f32());
         x >= PEEK_INSET
-            && x <= PEEK_INSET + self.workspace.sidebar_width
+            && x <= PEEK_INSET + self.workspace.sidebar_width()
             && y >= TITLE_BAR_HEIGHT
             && y <= self.viewport_height - PEEK_INSET
     }
@@ -276,7 +276,7 @@ impl Shell {
             .left(px(PEEK_INSET - PEEK_DRIFT * (1. - progress)))
             .top(px(TITLE_BAR_HEIGHT))
             .bottom(px(PEEK_INSET))
-            .w(px(self.workspace.sidebar_width))
+            .w(px(self.workspace.sidebar_width()))
             .opacity(progress)
             .rounded(px(10.))
             .overflow_hidden()

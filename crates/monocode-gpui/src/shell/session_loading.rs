@@ -300,7 +300,7 @@ mod tests {
                 assert!(
                     !shell
                         .workspace
-                        .projects
+                        .projects()
                         .contains(&"/work/unlisted-other-project".into()),
                     "a session cwd must not invent a project rail entry"
                 );

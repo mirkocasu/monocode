@@ -113,7 +113,7 @@ impl Shell {
                             && this.active_app_view.is_none()
                             && this.settings.is_none()
                         {
-                            let saved = this.workspace.scope_focus.get(&this.tab_scope()).cloned();
+                            let saved = this.workspace.scope_focus(&this.tab_scope()).cloned();
                             if let Some(tab @ TitleTab::App(_)) = saved {
                                 this.open_title_tab(&tab, window, cx);
                             }
@@ -560,10 +560,7 @@ impl Shell {
                             this.persist_automation_folder(&due.automation.cwd, cx);
                         }
                         // Background runs append a tab without changing the focused project.
-                        if !this.workspace.tabs.contains(&id) {
-                            this.workspace.tabs.push(id);
-                            this.workspace.title_order.push(TitleTab::Session(id));
-                        }
+                        this.workspace.ensure_tab(id);
                         let prompt = due
                             .run
                             .prompt
@@ -578,7 +575,7 @@ impl Shell {
                         if reveal && this.navigation_revision == revision {
                             this.activate_session(id, window, cx);
                         }
-                        this.persist(cx);
+                        this.reconcile_navigation(cx);
                     }
                     Err(error) => {
                         this.update_automation_run(

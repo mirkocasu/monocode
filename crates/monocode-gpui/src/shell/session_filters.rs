@@ -105,7 +105,7 @@ impl Shell {
         self.selected_sessions.retain(|id| visible.contains(id));
         self.selection_anchor = self.selection_anchor.filter(|id| visible.contains(id));
         self.invalidate_chrome(cx);
-        self.persist(cx);
+        self.save(cx);
         cx.notify();
     }
 
@@ -164,6 +164,7 @@ mod tests {
         visual.run_until_parked();
         let row = visual.debug_bounds("menu-action-working").unwrap();
         visual.simulate_click(row.center(), Default::default());
+        visual.executor().advance_clock(super::Shell::SAVE_DEBOUNCE);
         visual.run_until_parked();
         window
             .update(visual, |shell, _, cx| {

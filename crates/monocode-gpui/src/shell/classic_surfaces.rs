@@ -147,7 +147,7 @@ impl Shell {
                 self.remember_title_tab(tab);
             }
             self.invalidate_chrome(cx);
-            self.persist(cx);
+            self.save(cx);
             cx.notify();
         } else {
             self.visit(-1, window, cx);

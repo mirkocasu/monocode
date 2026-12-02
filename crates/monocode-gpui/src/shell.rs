@@ -730,8 +730,8 @@ pub(crate) struct Shell {
     pane_sash: Option<SashDrag>,
     pane_motion: Option<PaneMotion>,
     skip_session_click: bool,
-    /// Live terminals of each project's dock, in the dock's tab order.
-    terminals: HashMap<String, Vec<Entity<Terminal>>>,
+    /// Live terminals of each project's dock, keyed by `DockTerminalId`.
+    terminals: HashMap<crate::workspace::DockTerminalId, Entity<Terminal>>,
     /// The project, app view and terminals the docks last showed, see
     /// `with_dock`.
     terminals_shown: Option<(String, bool, Vec<gpui::EntityId>)>,
@@ -763,6 +763,10 @@ pub(crate) struct Shell {
     observations: Vec<Subscription>,
     generation: Arc<AtomicU64>,
     latest_state: Arc<Mutex<String>>,
+    save_debounce: Option<gpui::Task<()>>,
+    save_dirty: bool,
+    #[cfg(test)]
+    save_flushes: usize,
     pub(crate) render_passes: usize,
     #[cfg(test)]
     scoped_tab_walks: std::cell::Cell<usize>,
@@ -806,14 +810,29 @@ impl Shell {
             },
         );
         let latest_state = Arc::new(Mutex::new(serde_json::to_string(&workspace).unwrap()));
+        let quit_owner = cx.weak_entity();
         let quit_state = latest_state.clone();
         let quit_store = store.clone();
         // This application-level hook survives the last window/entity being released.
         let app: &mut App = cx;
         app.on_app_quit(move |cx| {
-            let state = quit_state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let snapshot = quit_owner
+                .update(cx, |this, cx| this.take_dirty_snapshot(cx))
+                .ok()
+                .flatten();
+            let quit_state = quit_state.clone();
             let store = quit_store.clone();
             cx.background_executor().spawn(async move {
+                let state = match snapshot {
+                    Some(snapshot) => {
+                        let Ok(state) = serde_json::to_string(&snapshot) else {
+                            return;
+                        };
+                        *quit_state.lock().unwrap_or_else(|e| e.into_inner()) = state.clone();
+                        state
+                    }
+                    None => quit_state.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+                };
                 let _ = locked(&store).and_then(|s| s.save_ui_state(&state));
             })
         })
@@ -1096,6 +1115,10 @@ impl Shell {
             ],
             generation: Arc::new(AtomicU64::new(0)),
             latest_state,
+            save_debounce: None,
+            save_dirty: false,
+            #[cfg(test)]
+            save_flushes: 0,
             render_passes: 0,
             #[cfg(test)]
             scoped_tab_walks: std::cell::Cell::new(0),
@@ -1107,14 +1130,13 @@ impl Shell {
         this.load_note_count(cx);
         this.observe_preferences(cx);
         let mono_owner = cx.weak_entity();
-        let mono_active =
-            this.workspace
-                .scope_focus
-                .get(&this.tab_scope())
-                .and_then(|tab| match tab {
-                    TitleTab::Mono { id, .. } => Some(id.clone()),
-                    _ => None,
-                });
+        let mono_active = this
+            .workspace
+            .scope_focus(&this.tab_scope())
+            .and_then(|tab| match tab {
+                TitleTab::Mono { id, .. } => Some(id.clone()),
+                _ => None,
+            });
         let monos = cx.new(|cx| {
             crate::monos::Monos::new(
                 this.store.clone(),
@@ -1212,7 +1234,7 @@ impl Shell {
             cx.spawn(async move |this, cx| {
                 let _ = this.update_in(cx, |this, window, cx| {
                     this.ensure_project_session(window, cx);
-                    this.persist(cx);
+                    this.save(cx);
                 });
             })
             .detach();
@@ -1235,7 +1257,7 @@ impl Shell {
                     && !self.search_page()
                     && !self.mono_active(cx) =>
             {
-                self.workspace.layout(tab).leaf_ids().into_iter().collect()
+                self.workspace.iter_tab_leaf_ids(tab).collect()
             }
             _ => HashSet::new(),
         };
@@ -1255,7 +1277,7 @@ impl Shell {
         }
         // Hidden tabs keep their prepared image and any in-flight load. Only
         // closing a tab/pane should discard its background.
-        let open: HashSet<i64> = self.workspace.open_sessions().into_iter().collect();
+        let open: HashSet<i64> = self.workspace.iter_open_sessions().collect();
         self.backgrounds.retain(|id, _| open.contains(id));
         for &id in &shown {
             self.ensure_session(id, cx);
@@ -1588,14 +1610,16 @@ impl Shell {
             self.tab_scroll.scroll_to_item(ix);
         }
     }
-    /// Sidebar.tsx's `gitRoot`: the active session's worktree or folder.
-    fn sync_git(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn sync_classic_sidebar_tab(&mut self) {
         self.classic_sidebar_tab = self
             .workspace
             .classic_sidebar_tabs
             .get(&self.workspace.project)
             .map(|id| classic_sidebar::ClassicSidebarTab::from_id(id))
             .unwrap_or_default();
+    }
+    /// Sidebar.tsx's `gitRoot`: the active session's worktree or folder.
+    fn sync_git(&mut self, cx: &mut Context<Self>) {
         let session = self
             .workspace
             .active
@@ -1676,7 +1700,7 @@ impl Shell {
         self.set_sidebar_visible(true, cx);
         self.sync_right_panel(cx);
         self.notify_sidebar(cx);
-        self.persist(cx);
+        self.save(cx);
         cx.notify();
     }
     fn classic_tool_pane(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1739,7 +1763,8 @@ impl Shell {
             panel.update(cx, |p, cx| p.focus_pane(window, cx));
         }
         self.fit_sidebar(cx);
-        self.persist(cx);
+        self.repaint_chrome(cx);
+        self.save(cx);
         cx.notify();
     }
     fn ensure_right_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1749,7 +1774,7 @@ impl Shell {
         let git = self.git.clone();
         let (tab, order, view) = (
             self.workspace.right_panel_tab,
-            self.workspace.right_panel_tabs.clone(),
+            self.workspace.right_panel_tabs().to_vec(),
             self.workspace.changes_view,
         );
         let terminal_tab = self.terminal_in_panel(cx);
@@ -1815,9 +1840,9 @@ impl Shell {
                             this.ensure_panel_terminal(cx);
                         }
                     }
-                    PanelEvent::Reordered(order) => this.workspace.right_panel_tabs = order.clone(),
+                    PanelEvent::Reordered(order) => this.workspace.set_right_panel_tabs(order),
                 }
-                this.persist(cx);
+                this.save(cx);
             }));
         self.observations.push(cx.subscribe_in(
             &changes,
@@ -1825,7 +1850,7 @@ impl Shell {
             |this, _, event: &crate::changes::ChangesEvent, window, cx| match event {
                 crate::changes::ChangesEvent::View(view) => {
                     this.workspace.changes_view = *view;
-                    this.persist(cx);
+                    this.save(cx);
                 }
                 crate::changes::ChangesEvent::OpenDiff { cwd, path, staged } => {
                     this.open_review(
@@ -1887,7 +1912,7 @@ impl Shell {
         }
         self.update_preferences(cx, |p| p.ui_scale = next);
         self.sync_settings(cx);
-        self.persist(cx);
+        self.save(cx);
         cx.notify();
     }
     /// The interface scale as a window zoom, applied after the frame that
@@ -2050,12 +2075,7 @@ impl Shell {
     }
     fn chat_hidden_off(&mut self, id: i64, cx: &mut Context<Self>) {
         if let Some(review) = self.reviews.get(&id) {
-            review.update(cx, |r, cx| {
-                if r.state.chat_hidden {
-                    r.state.chat_hidden = false;
-                    cx.emit(crate::review::ReviewEvent::Changed);
-                }
-            });
+            review.update(cx, |r, cx| r.set_chat_hidden(false, cx));
         }
     }
     /// The session pane's split header (SessionPane.tsx): grip, focus dot,
@@ -2169,9 +2189,8 @@ impl Shell {
                         } else if let Some(review) = this.reviews.get(&id).cloned() {
                             this.review_focused = true;
                             review.update(cx, |r, cx| {
-                                r.state.chat_hidden = true;
+                                r.set_chat_hidden(true, cx);
                                 r.focus_active(window, cx);
-                                cx.emit(crate::review::ReviewEvent::Changed);
                             });
                         }
                     })),
@@ -2196,9 +2215,12 @@ impl Shell {
         let tab = self.workspace.tab_of(id).unwrap_or(id);
         let layout = self.workspace.layout(tab);
         if layout.is_split() || self.pane_motion.as_ref().is_some_and(|m| m.tab == tab) {
-            return self.pane_tree(tab, layout.leaves(), window, cx);
+            let leaves = layout.leaves();
+            drop(layout);
+            return self.pane_tree(tab, leaves, window, cx);
         }
-        let hint = self.drop_hint(id);
+        drop(layout);
+        let hint = self.drop_hint(id, cx);
         div()
             .size_full()
             .relative()
@@ -2313,11 +2335,7 @@ impl Shell {
                 frame(id, rect)
                     .when(
                         dragging == Some(id)
-                            && self
-                                .workspace
-                                .reviews
-                                .get(&id)
-                                .is_none_or(|r| r.chat_hidden),
+                            && self.review_state(id, cx).is_none_or(|r| r.chat_hidden),
                         |d| d.opacity(0.4),
                     )
                     .on_mouse_down(
@@ -2325,7 +2343,7 @@ impl Shell {
                         cx.listener(move |this, _, window, cx| this.focus_pane(id, window, cx)),
                     )
                     .child(content)
-                    .children(self.drop_hint(id))
+                    .children(self.drop_hint(id, cx))
                     .into_any_element(),
             );
         }
@@ -2400,7 +2418,7 @@ impl Shell {
             .into_any_element()
     }
     /// PaneDropHint: half the pane washed toward the edge it will take.
-    fn drop_hint(&self, id: i64) -> Option<AnyElement> {
+    fn drop_hint(&self, id: i64, cx: &App) -> Option<AnyElement> {
         let drag = self.pane_drag.as_ref().filter(|d| d.active)?;
         let (target, edge) = drag.over?;
         if target != id {
@@ -2427,7 +2445,7 @@ impl Shell {
             ),
         };
         let review_ratio = (drag.source == DragSource::Pane(id))
-            .then(|| self.workspace.reviews.get(&id))
+            .then(|| self.review_state(id, cx))
             .flatten()
             .filter(|state| !state.chat_hidden)
             .map(|state| state.ratio);
@@ -2455,10 +2473,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.workspace.mono_panes.contains_key(&id) {
+        if self.workspace.is_mono_pane(id) {
             return self.mono_pane_surface(id, split, cx);
         }
-        if self.workspace.terminal_panes.contains_key(&id) {
+        if self.workspace.is_terminal_pane(id) {
             return self.terminal_pane_surface(id, split, cx);
         }
         let in_split = split.is_some();
@@ -2501,13 +2519,16 @@ impl Shell {
                 .child(self.chat_with_background(id, chat, cx))
                 .into_any_element();
         };
-        let state = review.read(cx).state.clone();
+        let (state_ratio, chat_hidden) = {
+            let state = review.read(cx).state();
+            (state.ratio, state.chat_hidden)
+        };
         let (ratio, deferred) = match sliding {
             Some((width, _, opening, _)) => {
                 window.request_animation_frame();
                 (width, opening)
             }
-            None => (state.ratio, false),
+            None => (state_ratio, false),
         };
         self.mounted_reviews.insert(id);
         // Mount the body once the pane has arrived; cold file reads and diff
@@ -2516,11 +2537,10 @@ impl Shell {
             r.set_visible(true, cx);
             r.set_deferred(deferred, cx);
         });
-        let chat_hidden = state.chat_hidden;
         let header = if in_split {
             1.
-        } else if state.ratio > 0. {
-            (ratio / state.ratio).clamp(0., 1.)
+        } else if state_ratio > 0. {
+            (ratio / state_ratio).clamp(0., 1.)
         } else {
             1.
         };
@@ -2529,7 +2549,7 @@ impl Shell {
         let bounds = self.split_bounds.entry(id).or_default().clone();
         let full_width = bounds
             .get()
-            .map_or(600., |b| b.size.width.as_f32() * state.ratio);
+            .map_or(600., |b| b.size.width.as_f32() * state_ratio);
         let dragging = self.review_drag && self.workspace.active == Some(id);
         let moving = self
             .pane_drag
@@ -2651,7 +2671,9 @@ impl Shell {
         }
         if event.pressed_button != Some(MouseButton::Left) {
             self.review_drag = false;
-            self.persist(cx);
+            if let Some(review) = self.active_review(cx) {
+                review.update(cx, |r, cx| r.commit_state(cx));
+            }
             return;
         }
         let bounds = self
@@ -2664,10 +2686,7 @@ impl Shell {
         };
         let width = bounds.size.width.as_f32().max(1.);
         let ratio = (1. - (event.position.x - bounds.left()).as_f32() / width).clamp(0.15, 0.85);
-        review.update(cx, |r, cx| {
-            r.state.ratio = ratio;
-            cx.notify();
-        });
+        review.update(cx, |r, cx| r.set_ratio(ratio, cx));
         cx.notify();
     }
     /// The narrowest chat column the active tab would have, with or without
@@ -2676,7 +2695,7 @@ impl Shell {
         // The card's inset and border.
         let mut main = self.viewport_width - 10. - self.project_rail_drawn_width();
         if sidebar && self.session_sidebar_available(cx) {
-            main -= self.workspace.sidebar_width;
+            main -= self.workspace.sidebar_width();
         }
         if self.right_panel_shown(cx) {
             main -= self.right_panel_width();
@@ -2684,11 +2703,11 @@ impl Shell {
         if self.mono_active(cx) {
             return main;
         }
-        if let Some(dock) = self.workspace.docks.get(&self.workspace.project)
+        if let Some(dock) = self.workspace.dock(&self.workspace.project)
             && dock.open
             && !dock.side.vertical()
         {
-            main -= dock.size;
+            main -= dock.size();
         }
         let Some(tab) = self
             .workspace
@@ -2697,25 +2716,17 @@ impl Shell {
         else {
             return main;
         };
-        self.workspace
-            .layout(tab)
-            .leaves()
-            .iter()
-            .map(|leaf| {
-                let width = leaf.rect.w * main;
-                let review = self
-                    .reviews
-                    .get(&leaf.id)
-                    .map(|r| r.read(cx).state.clone())
-                    .or_else(|| self.workspace.reviews.get(&leaf.id).cloned())
-                    .filter(|r| !r.tabs.is_empty());
-                match review {
-                    Some(r) if r.chat_hidden => f32::INFINITY,
-                    Some(r) => width * (1. - r.ratio),
-                    None => width,
-                }
-            })
-            .fold(f32::INFINITY, f32::min)
+        let mut narrowest = f32::INFINITY;
+        self.workspace.visit_layout_leaves(tab, &mut |leaf| {
+            let width = leaf.rect.w * main;
+            let leaf_width = match self.non_empty_review_state(leaf.id, cx) {
+                Some(r) if r.chat_hidden => f32::INFINITY,
+                Some(r) => width * (1. - r.ratio),
+                None => width,
+            };
+            narrowest = narrowest.min(leaf_width);
+        });
+        narrowest
     }
     /// A panel or pane that would squeeze a chat below a readable width
     /// collapses the sidebar as it opens. A sidebar collapsed that way comes
@@ -2762,7 +2773,8 @@ impl Shell {
                 let visible = this.workspace.sidebar_visible;
                 this.fit_sidebar(cx);
                 if visible != this.workspace.sidebar_visible {
-                    this.persist(cx);
+                    this.repaint_chrome(cx);
+                    this.save(cx);
                     cx.notify();
                 }
             });
@@ -2794,38 +2806,41 @@ impl Shell {
         if is_remote_path(project) {
             return;
         }
-        let Some(dock) = self.workspace.docks.get(project) else {
+        let Some(entries) = self
+            .workspace
+            .dock(project)
+            .map(|dock| dock.entries().to_vec())
+        else {
             return;
         };
-        let wanted = dock.terminals.clone();
-        let have = self.terminals.get(project).map_or(0, Vec::len);
-        for cwd in wanted.into_iter().skip(have) {
-            let terminal = self.spawn_terminal(cwd, cx);
-            self.terminals
-                .entry(project.to_owned())
-                .or_default()
-                .push(terminal);
+        for entry in entries {
+            if !self.terminals.contains_key(&entry.id) {
+                let terminal = self.spawn_terminal(entry.cwd, cx);
+                self.terminals.insert(entry.id, terminal);
+            }
         }
     }
     /// The focused terminal of the current project's dock.
     fn dock_focused(&self, window: &Window, cx: &App) -> Option<usize> {
-        self.terminals
-            .get(&self.workspace.project)?
+        self.workspace
+            .dock(&self.workspace.project)?
+            .entries()
             .iter()
-            .position(|t| t.focus_handle(cx).contains_focused(window, cx))
+            .position(|entry| {
+                self.terminals
+                    .get(&entry.id)
+                    .is_some_and(|t| t.focus_handle(cx).contains_focused(window, cx))
+            })
     }
     fn focus_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let project = &self.workspace.project;
-        if let Some(dock) = self.workspace.docks.get(project)
-            && let Some(terminal) = self.terminals.get(project).and_then(|t| t.get(dock.active))
-        {
+        if let Some(terminal) = self.active_dock_terminal(&self.workspace.project) {
             let focus = terminal.focus_handle(cx);
             window.focus(&focus, cx);
         }
     }
     fn slide_dock(&mut self, open: bool, cx: &mut Context<Self>) {
         let project = self.workspace.project.clone();
-        let Some(size) = self.workspace.docks.get(&project).map(|d| d.size) else {
+        let Some(size) = self.workspace.dock(&project).map(|d| d.size()) else {
             return;
         };
         if cx.reduce_motion() {
@@ -2858,23 +2873,24 @@ impl Shell {
         let cwd = self.terminal_cwd(cx);
         let was_open = self
             .workspace
-            .docks
-            .get(&project)
-            .is_some_and(|d| d.open && !d.terminals.is_empty());
+            .dock(&project)
+            .is_some_and(|d| d.open && !d.is_empty());
         self.ensure_terminals(&project, cx);
         let viewport = (self.viewport_width, self.viewport_height);
-        let dock = self.workspace.docks.entry(project.clone()).or_default();
-        dock.size = dock.side.clamp(dock.size, viewport);
-        let added = dock.add(cwd.clone());
-        self.dock_tab_scroll.scroll_to_item(added);
+        let in_panel = self.terminal_in_panel(cx);
+        let id = self
+            .workspace
+            .dock_add_terminal(&project, cwd.clone(), viewport, !in_panel);
+        let active = self
+            .workspace
+            .dock(&project)
+            .map_or(0, |dock| dock.active_index());
+        self.dock_tab_scroll.scroll_to_item(active);
         let terminal = self.spawn_terminal(cwd, cx);
-        self.terminals.entry(project).or_default().push(terminal);
-        if self.terminal_in_panel(cx) {
-            if let Some(dock) = self.workspace.docks.get_mut(&self.workspace.project) {
-                dock.open = false;
-            }
+        self.terminals.insert(id, terminal);
+        if in_panel {
             self.show_panel_terminal(window, cx);
-            self.persist(cx);
+            self.save(cx);
             return;
         }
         if !was_open {
@@ -2882,7 +2898,7 @@ impl Shell {
         }
         self.focus_terminal(window, cx);
         self.fit_sidebar(cx);
-        self.persist(cx);
+        self.save(cx);
         cx.notify();
     }
     /// Terminal: Toggle (cmd-j).
@@ -2901,17 +2917,16 @@ impl Shell {
             return;
         }
         let project = self.workspace.project.clone();
-        let Some(dock) = self
+        let Some(open) = self
             .workspace
-            .docks
-            .get_mut(&project)
-            .filter(|d| !d.terminals.is_empty())
+            .dock(&project)
+            .filter(|d| !d.is_empty())
+            .map(|d| !d.open)
         else {
             self.new_terminal(window, cx);
             return;
         };
-        dock.open = !dock.open;
-        let open = dock.open;
+        self.workspace.dock_set_open(&project, open);
         self.slide_dock(open, cx);
         if open {
             self.ensure_terminals(&project, cx);
@@ -2920,27 +2935,22 @@ impl Shell {
             self.focus_active(window, cx);
         }
         self.fit_sidebar(cx);
-        self.persist(cx);
+        self.save(cx);
         cx.notify();
     }
     fn select_terminal(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(dock) = self.workspace.docks.get_mut(&self.workspace.project) {
-            dock.active = ix.min(dock.terminals.len().saturating_sub(1));
-            self.dock_tab_scroll.scroll_to_item(dock.active);
+        let project = self.workspace.project.clone();
+        if let Some(active) = self.workspace.dock_set_active_index(&project, ix) {
+            self.dock_tab_scroll.scroll_to_item(active);
         }
         self.focus_terminal(window, cx);
-        self.persist(cx);
+        self.save(cx);
         cx.notify();
     }
     /// confirmCloseTerminal: a terminal running something asks first.
     fn close_terminal(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let project = self.workspace.project.clone();
-        let Some(terminal) = self
-            .terminals
-            .get(&project)
-            .and_then(|t| t.get(ix))
-            .cloned()
-        else {
+        let Some((_, terminal)) = self.dock_terminal_at(&project, ix) else {
             return;
         };
         let (process, label) = {
@@ -2949,7 +2959,11 @@ impl Shell {
         };
         // The panel's last terminal stays: closing it hides the panel, and
         // stops whatever it was running.
-        if self.terminal_in_panel(cx) && self.terminals.get(&project).is_some_and(|t| t.len() == 1)
+        if self.terminal_in_panel(cx)
+            && self
+                .workspace
+                .dock(&project)
+                .is_some_and(|d| d.entries().len() == 1)
         {
             let Some(process) = process else {
                 self.set_right_panel_open(false, window, cx);
@@ -2987,11 +3001,11 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             if matches!(answer.await, Ok(0)) {
                 let _ = this.update_in(cx, |this, window, cx| {
-                    if let Some(ix) = this
-                        .terminals
-                        .get(&project)
-                        .and_then(|t| t.iter().position(|e| *e == terminal))
-                    {
+                    if let Some(ix) = this.workspace.dock(&project).and_then(|dock| {
+                        dock.entries()
+                            .iter()
+                            .position(|entry| this.terminals.get(&entry.id) == Some(&terminal))
+                    }) {
                         this.remove_terminal(&project, ix, window, cx);
                     }
                 });
@@ -3007,17 +3021,20 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let had_focus = self.dock_focused(window, cx).is_some();
-        if let Some(live) = self.terminals.get_mut(project)
-            && ix < live.len()
-        {
-            live.remove(ix);
-        }
-        let Some(dock) = self.workspace.docks.get_mut(project) else {
+        let Some(term_id) = self
+            .workspace
+            .dock(project)
+            .and_then(|d| d.entries().get(ix))
+            .map(|e| e.id)
+        else {
             return;
         };
-        if !dock.close(ix) {
+        self.terminals.remove(&term_id);
+        let Some(has_more) = self.workspace.dock_close_terminal(project, term_id) else {
+            return;
+        };
+        if !has_more {
             // The last terminal closes the dock; it slides shut empty.
-            dock.open = false;
             self.slide_dock(false, cx);
             if had_focus {
                 self.focus_active(window, cx);
@@ -3026,18 +3043,16 @@ impl Shell {
         } else if had_focus {
             self.focus_terminal(window, cx);
         }
-        self.persist(cx);
+        self.save(cx);
         cx.notify();
     }
     fn set_dock_side(&mut self, side: DockSide, cx: &mut Context<Self>) {
         let viewport = (self.viewport_width, self.viewport_height);
-        if let Some(dock) = self.workspace.docks.get_mut(&self.workspace.project) {
-            dock.set_side(side);
-            dock.size = side.clamp(dock.size, viewport);
-        }
+        let project = self.workspace.project.clone();
+        self.workspace.dock_set_side(&project, side, viewport);
         self.dock_slide = None;
         self.fit_sidebar(cx);
-        self.persist(cx);
+        self.save(cx);
         cx.notify();
     }
     fn drag_dock(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
@@ -3048,7 +3063,7 @@ impl Shell {
             self.release_resizes(cx);
             return;
         }
-        let Some(dock) = self.workspace.docks.get(&self.workspace.project) else {
+        let Some(dock) = self.workspace.dock(&self.workspace.project) else {
             return;
         };
         let at = if dock.side.vertical() {
@@ -3079,7 +3094,7 @@ impl Shell {
         if self.terminal_in_panel(cx) {
             return body;
         }
-        let Some(dock) = self.workspace.docks.get(&project).cloned() else {
+        let Some(dock) = self.workspace.dock(&project).cloned() else {
             return body;
         };
         let progress = match self.dock_slide.as_ref().filter(|(p, _)| *p == project) {
@@ -3099,10 +3114,11 @@ impl Shell {
         if !shown {
             return body;
         }
-        let size = dock.size;
+        let size = dock.size();
         let track = size * progress.unwrap_or(1.);
         let vertical = dock.side.vertical();
         let leading = matches!(dock.side, DockSide::Top | DockSide::Left);
+        let active_terminal = self.active_dock_terminal(&project);
         let surface = div()
             .absolute()
             .flex()
@@ -3123,12 +3139,10 @@ impl Shell {
             .child(self.dock_header(&dock, false, window, cx))
             .child(
                 div().flex_1().min_h_0().min_w_0().children(
-                    self.terminals
-                        .get(&project)
-                        .and_then(|t| t.get(dock.active))
+                    active_terminal
                         // The grid shapes every line; redraw it only when the
                         // terminal itself changes.
-                        .map(|t| t.clone().cached(StyleRefinement::default().size_full())),
+                        .map(|t| t.cached(StyleRefinement::default().size_full())),
                 ),
             );
         let sash = div()
@@ -3156,10 +3170,9 @@ impl Shell {
                     cx.stop_propagation();
                     // A double click restores the side's default size.
                     if event.click_count == 2 {
-                        if let Some(dock) = this.workspace.docks.get_mut(&this.workspace.project) {
-                            dock.size = dock.side.default_size();
-                        }
-                        this.persist(cx);
+                        let project = this.workspace.project.clone();
+                        this.workspace.dock_reset_size(&project);
+                        this.save(cx);
                         cx.notify();
                         return;
                     }
@@ -3213,17 +3226,17 @@ impl Shell {
     }
     /// A click anywhere in a pane focuses it (PaneTree's onFocus).
     fn focus_pane(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.review_owners.contains_key(&id) {
+        if self.workspace.is_review_pane(id) {
             self.open_file_pane(id, window, cx);
             return;
         }
-        if self.workspace.mono_panes.contains_key(&id) {
+        if self.workspace.is_mono_pane(id) {
             if self.workspace.active != Some(id) {
                 self.open_mono_pane(id, window, cx);
             }
             return;
         }
-        if self.workspace.terminal_panes.contains_key(&id) {
+        if self.workspace.is_terminal_pane(id) {
             self.open_terminal_pane(id, window, cx);
             return;
         }
@@ -3244,7 +3257,7 @@ impl Shell {
         if !self.review_focused {
             self.focus_active(window, cx);
         }
-        self.persist(cx);
+        self.reconcile_navigation(cx);
         cx.notify();
     }
     /// Close one pane of a split tab; the tab's only pane closes the tab.
@@ -3252,7 +3265,7 @@ impl Shell {
         if !self
             .workspace
             .tab_of(id)
-            .is_some_and(|tab| self.workspace.layout(tab).is_split())
+            .is_some_and(|tab| self.workspace.is_split(tab))
         {
             self.close(id, window, cx);
             return;
@@ -3268,6 +3281,7 @@ impl Shell {
             self.close(id, window, cx);
             return;
         }
+        self.prune_terminal_panes();
         self.history
             .prune(&self.workspace.open_sessions(), self.workspace.active);
         self.navigation_revision += 1;
@@ -3283,7 +3297,7 @@ impl Shell {
                 self.open(active, window, cx);
             }
         } else {
-            self.persist(cx);
+            self.reconcile_navigation(cx);
             cx.notify();
         }
     }
@@ -3517,11 +3531,12 @@ impl Shell {
             self.pane_hit(event.position, cx)
                 .and_then(|(id, edge)| {
                     if id != source.session()
-                        || matches!(source, DragSource::Review(id) if self.workspace.reviews.get(&id).is_some_and(|r| !r.chat_hidden))
+                        || matches!(source, DragSource::Review(id) if self.review_state(id, cx).is_some_and(|r| !r.chat_hidden))
                     {
                         Some((id, edge))
                     } else if matches!(source, DragSource::Pane(_)) {
-                        self.session_review_hit(id, event.position).map(|edge| (id, edge))
+                        self.session_review_hit(id, event.position, cx)
+                            .map(|edge| (id, edge))
                     } else {
                         None
                     }
@@ -3585,7 +3600,7 @@ impl Shell {
             return;
         }
         let mono = match drag.source {
-            DragSource::Pane(pane) => self.workspace.mono_panes.get(&pane).cloned(),
+            DragSource::Pane(pane) => self.workspace.mono_pane_tab(pane).cloned(),
             _ => None,
         };
         if let DragSource::DockTerminal(ix) = drag.source {
@@ -3619,7 +3634,7 @@ impl Shell {
                     return;
                 };
                 if let Some(to) = insert {
-                    self.workspace.detach(id, self.workspace.tabs.len());
+                    self.workspace.detach(id, self.workspace.tabs().len());
                     self.reorder_title_tab(&TitleTab::Session(id), to, cx);
                     self.pane_motion = None;
                 } else if let Some((target, edge)) = over {
@@ -3632,8 +3647,8 @@ impl Shell {
                 let session_index = tabs
                     .get(to)
                     .and_then(TitleTab::session)
-                    .and_then(|next| self.workspace.tabs.iter().position(|id| *id == next))
-                    .unwrap_or(self.workspace.tabs.len());
+                    .and_then(|next| self.workspace.tabs().iter().position(|id| *id == next))
+                    .unwrap_or(self.workspace.tabs().len());
                 self.workspace.detach(id, session_index);
                 self.reorder_title_tab(&TitleTab::Session(id), to, cx);
                 self.pane_motion = None;
@@ -3654,12 +3669,12 @@ impl Shell {
         // A Mono pulled out of its split onto the strip is its tab again.
         self.settle_mono_panes(window, cx);
         if let (Some(mono), Some(to)) = (mono, drag.insert)
-            && self.workspace.title_order.contains(&mono)
+            && self.workspace.title_order().contains(&mono)
         {
             self.reorder_title_tab(&mono, to, cx);
         }
         if self.mono_active(cx) {
-            self.persist(cx);
+            self.reconcile_navigation(cx);
             return;
         }
         if let Some(active) = self.workspace.active {
@@ -3703,14 +3718,23 @@ impl Shell {
     /// The range the target rests in.
     fn resize_limits(&self, target: &ResizeTarget) -> Option<(f32, f32)> {
         Some(match target {
-            ResizeTarget::Projects => (176., 360.),
-            ResizeTarget::Sidebar => (200., (self.viewport_width * 0.5).clamp(200., 560.)),
+            ResizeTarget::Projects => (
+                crate::workspace::PROJECT_RAIL_WIDTH_MIN,
+                crate::workspace::PROJECT_RAIL_WIDTH_MAX,
+            ),
+            ResizeTarget::Sidebar => {
+                let min = crate::workspace::SIDEBAR_WIDTH_MIN;
+                (
+                    min,
+                    (self.viewport_width * 0.5).clamp(min, crate::workspace::SIDEBAR_WIDTH_MAX),
+                )
+            }
             ResizeTarget::RightPanel => {
                 let (min, max) = (self.right_panel_min, crate::right_panel::WIDTH_MAX);
                 (min, max.min((self.viewport_width * 0.5).floor()).max(min))
             }
             ResizeTarget::Dock(project) => {
-                let dock = self.workspace.docks.get(project)?;
+                let dock = self.workspace.dock(project)?;
                 dock.side
                     .limits((self.viewport_width, self.viewport_height))
             }
@@ -3722,13 +3746,11 @@ impl Shell {
     }
     fn set_resize(&mut self, target: &ResizeTarget, value: f32) {
         match target {
-            ResizeTarget::Projects => self.workspace.project_rail_width = value,
-            ResizeTarget::Sidebar => self.workspace.sidebar_width = value,
-            ResizeTarget::RightPanel => self.workspace.right_panel_width = value,
+            ResizeTarget::Projects => self.workspace.set_project_rail_width(value),
+            ResizeTarget::Sidebar => self.workspace.set_sidebar_width(value),
+            ResizeTarget::RightPanel => self.workspace.set_right_panel_width_raw(value),
             ResizeTarget::Dock(project) => {
-                if let Some(dock) = self.workspace.docks.get_mut(project) {
-                    dock.size = value;
-                }
+                self.workspace.dock_set_size(project, value);
             }
             ResizeTarget::Sash { tab, path, index } => {
                 self.workspace.place_sash(*tab, path, *index, value)
@@ -3760,7 +3782,8 @@ impl Shell {
         ]
         .contains(&true);
         if any {
-            self.persist(cx);
+            self.invalidate_chrome(cx);
+            self.save(cx);
             cx.notify();
         }
         any
@@ -3779,7 +3802,7 @@ impl Shell {
             history.update(cx, |h, cx| h.resume(cx));
         }
     }
-    fn persist(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn reconcile_navigation(&mut self, cx: &mut Context<Self>) {
         // A terminal pane closed with its tab or pane stops its shell.
         for pane in self.workspace.prune_terminal_panes() {
             self.terminal_pane_views.remove(&pane);
@@ -3787,14 +3810,14 @@ impl Shell {
         if let Some(id) = self.workspace.active {
             self.refresh_session_mark(id, cx);
         }
-        self.workspace.worktree_focus = self.worktree_focus.clone();
         self.workspace.normalize_title_order();
+        self.sync_classic_sidebar_tab();
         self.sync_git(cx);
         self.update_chat_visibility(cx);
         self.update_usage_provider(cx);
         self.sync_right_panel(cx);
         self.invalidate_chrome(cx);
-        self.save_state(cx);
+        self.save(cx);
     }
     fn save_window_state(&mut self, window: &Window, cx: &mut Context<Self>) {
         let bounds = window.inner_window_bounds();
@@ -3805,31 +3828,87 @@ impl Shell {
             bounds
         };
         if self.workspace.window.update(bounds) {
-            self.save_state(cx);
+            self.save(cx);
         }
     }
-    fn save_state(&mut self, cx: &mut Context<Self>) {
-        let state = serde_json::to_string(&self.workspace).unwrap();
-        *self.latest_state.lock().unwrap_or_else(|e| e.into_inner()) = state.clone();
+    pub(super) const SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
+
+    fn workspace_snapshot(&self, cx: &App) -> Workspace {
+        let mut snapshot = self.workspace.clone();
+        for (id, review) in &self.reviews {
+            let state = review.read(cx).state();
+            if state.tabs.is_empty() {
+                snapshot.remove_review(*id);
+            } else {
+                snapshot.set_review(*id, state.clone());
+            }
+        }
+        snapshot
+    }
+    pub(super) fn save(&mut self, cx: &mut Context<Self>) {
+        self.save_dirty = true;
         let revision = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let generation = self.generation.clone();
         let store = self.store.clone();
-        let work = cx.background_executor().spawn(async move {
-            let store = locked(&store)?;
-            if generation.load(Ordering::SeqCst) == revision {
-                store.save_ui_state(&state)?;
-            }
-            Ok::<_, String>(())
-        });
-        cx.spawn(async move |this, cx| {
-            if let Err(error) = work.await {
-                let _ = this.update(cx, |this, cx| {
+        let latest_state = self.latest_state.clone();
+        self.save_debounce = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Self::SAVE_DEBOUNCE).await;
+            let snapshot = match this.update(cx, |this, cx| {
+                this.save_dirty = false;
+                #[cfg(test)]
+                {
+                    this.save_flushes += 1;
+                }
+                this.workspace_snapshot(cx)
+            }) {
+                Ok(snapshot) => snapshot,
+                Err(_) => return,
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let state =
+                        serde_json::to_string(&snapshot).map_err(|error| error.to_string())?;
+                    let store = locked(&store)?;
+                    if generation.load(Ordering::SeqCst) == revision {
+                        *latest_state.lock().unwrap_or_else(|e| e.into_inner()) = state.clone();
+                        store.save_ui_state(&state)?;
+                    }
+                    Ok::<_, String>(())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.save_debounce = None;
+                if let Err(error) = result {
                     this.error = Some(format!("Could not save workspace: {error}"));
                     cx.notify();
-                });
-            }
-        })
-        .detach();
+                }
+            });
+        }));
+    }
+    pub(super) fn take_dirty_snapshot(&mut self, cx: &App) -> Option<Workspace> {
+        let pending = self.save_debounce.take().is_some();
+        if !self.save_dirty && !pending {
+            return None;
+        }
+        self.save_dirty = false;
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        Some(self.workspace_snapshot(cx))
+    }
+    pub(super) fn flush_save(&mut self, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.take_dirty_snapshot(cx) else {
+            return;
+        };
+        #[cfg(test)]
+        {
+            self.save_flushes += 1;
+        }
+        let state = serde_json::to_string(&snapshot).unwrap();
+        *self.latest_state.lock().unwrap_or_else(|e| e.into_inner()) = state.clone();
+        if let Err(error) = locked(&self.store).and_then(|store| store.save_ui_state(&state)) {
+            self.error = Some(format!("Could not save workspace: {error}"));
+            cx.notify();
+        }
     }
     fn update_usage_provider(&self, cx: &mut Context<Self>) {
         let view = self
@@ -3887,15 +3966,15 @@ impl Shell {
         }
     }
     pub(crate) fn open(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.review_owners.contains_key(&id) {
+        if self.workspace.is_review_pane(id) {
             self.open_file_pane(id, window, cx);
             return;
         }
-        if self.workspace.mono_panes.contains_key(&id) {
+        if self.workspace.is_mono_pane(id) {
             self.open_mono_pane(id, window, cx);
             return;
         }
-        if self.workspace.terminal_panes.contains_key(&id) {
+        if self.workspace.is_terminal_pane(id) {
             self.open_terminal_pane(id, window, cx);
             return;
         }
@@ -3920,9 +3999,7 @@ impl Shell {
         let cwd = &self.session_metadata(id, cx).summary.cwd;
         let working_copy = monocode_core::files::path_key(self.session_working_copy(id, cx));
         let blank = |pane: i64| {
-            if self.workspace.review_owners.contains_key(&pane)
-                || !self.session_summaries.contains_key(&pane)
-            {
+            if self.workspace.is_review_pane(pane) || !self.session_summaries.contains_key(&pane) {
                 return false;
             }
             let s = self.session_metadata(pane, cx);
@@ -3939,7 +4016,7 @@ impl Shell {
         };
         let focused = self.workspace.tab_focus(tab);
         let Some(pane) = std::iter::once(focused)
-            .chain(self.workspace.layout(tab).leaf_ids())
+            .chain(self.workspace.iter_tab_leaf_ids(tab))
             .find(|pane| blank(*pane))
         else {
             return;
@@ -3950,15 +4027,15 @@ impl Shell {
         }
     }
     fn activate_session(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.review_owners.contains_key(&id) {
+        if self.workspace.is_review_pane(id) {
             self.open_file_pane(id, window, cx);
             return;
         }
-        if self.workspace.mono_panes.contains_key(&id) {
+        if self.workspace.is_mono_pane(id) {
             self.open_mono_pane(id, window, cx);
             return;
         }
-        if self.workspace.terminal_panes.contains_key(&id) {
+        if self.workspace.is_terminal_pane(id) {
             self.open_terminal_pane(id, window, cx);
             return;
         }
@@ -3984,12 +4061,10 @@ impl Shell {
         self.remember_title_tab(TitleTab::Session(self.workspace.tab_of(id).unwrap()));
         self.reveal_active_tab(cx);
         self.review_focused = self
-            .workspace
-            .reviews
-            .get(&id)
+            .review_state(id, cx)
             .is_some_and(|review| review.chat_hidden);
         self.focus_active(window, cx);
-        self.persist(cx);
+        self.reconcile_navigation(cx);
         cx.notify();
     }
     pub(crate) fn close(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
@@ -4076,7 +4151,8 @@ impl Shell {
         }
         self.sidebar_auto_hidden = false;
         self.set_sidebar_visible(!self.workspace.sidebar_visible, cx);
-        self.persist(cx);
+        self.invalidate_chrome(cx);
+        self.save(cx);
         cx.notify();
     }
     fn set_sidebar_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
@@ -4097,7 +4173,7 @@ impl Shell {
                 self.sidebar_slide.take(),
                 1. - to,
                 to,
-                self.workspace.sidebar_width,
+                self.workspace.sidebar_width(),
                 crate::motion::now(cx),
             ))
         };
@@ -4129,8 +4205,7 @@ impl Shell {
         // The new layout restores each project's selected tab, including Monos.
         let remembered_session = self
             .workspace
-            .scope_focus
-            .get(&self.tab_scope())
+            .scope_focus(&self.tab_scope())
             .is_some_and(|tab| matches!(tab, TitleTab::Session(_)));
         if (!self.workspace.classic_layout || remembered_session)
             && self.restore_scope_tab(window, cx)
@@ -4143,37 +4218,15 @@ impl Shell {
             .get(&path)
             .copied()
             .filter(|id| {
-                self.workspace.tab_of(*id).is_some()
-                    && self
-                        .session_summaries
-                        .contains_key(&self.workspace.session_for_pane(*id))
-                    && self
-                        .session_metadata(self.workspace.session_for_pane(*id), cx)
-                        .summary
-                        .cwd
-                        == path
-                    && self.in_worktree_scope(*id, cx)
+                self.workspace.tab_of(*id).is_some() && self.pane_in_project_scope(*id, &path, cx)
             })
             .or_else(|| {
                 self.workspace
-                    .tabs
+                    .tabs()
                     .iter()
                     .rev()
                     .find(|id| {
-                        self.session_summaries.contains_key(
-                            &self
-                                .workspace
-                                .session_for_pane(self.workspace.scope_pane(**id)),
-                        ) && self
-                            .session_metadata(
-                                self.workspace
-                                    .session_for_pane(self.workspace.scope_pane(**id)),
-                                cx,
-                            )
-                            .summary
-                            .cwd
-                            == path
-                            && self.in_worktree_scope(self.workspace.scope_pane(**id), cx)
+                        self.pane_in_project_scope(self.workspace.scope_pane(**id), &path, cx)
                     })
                     .map(|tab| self.workspace.tab_focus(*tab))
             });
@@ -4183,7 +4236,7 @@ impl Shell {
             self.ensure_project_session(window, cx);
         }
         self.focus_active(window, cx);
-        self.persist(cx);
+        self.reconcile_navigation(cx);
         cx.notify();
     }
     fn ensure_project_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4191,24 +4244,20 @@ impl Shell {
             return;
         }
         if let Some(id) = self.order.iter().copied().find(|id| {
-            let s = self.session_metadata(*id, cx);
-            s.summary.cwd == self.workspace.project
-                && monocode_core::files::path_key(self.session_working_copy(*id, cx))
-                    == monocode_core::files::path_key(self.working_copy())
-                && !s.summary.archived
-                && !s.summary.has_messages
-                && !s.busy
-                && !s.has_saved_draft()
+            self.workspace.tab_of(*id).is_none()
+                && self.pane_in_project_scope(*id, &self.workspace.project, cx)
+                && {
+                    let s = self.session_metadata(*id, cx);
+                    !s.summary.archived
+                        && !s.summary.has_messages
+                        && !s.busy
+                        && !s.has_saved_draft()
+                }
                 && self
                     .sessions
                     .get(id)
                     .is_none_or(|v| v.read(cx).input.read(cx).text().is_empty())
-                && self.workspace.tab_of(*id).is_none()
-                && self
-                    .workspace
-                    .reviews
-                    .get(id)
-                    .is_none_or(|r| r.tabs.is_empty())
+                && self.review_state(*id, cx).is_none_or(|r| r.tabs.is_empty())
         }) {
             self.activate_session(id, window, cx);
         } else {
@@ -4349,7 +4398,7 @@ impl Shell {
                 closed
             };
         }
-        closed + (self.workspace.sidebar_width.max(closed + 6.) - closed) * self.sidebar_fraction
+        closed + (self.workspace.sidebar_width().max(closed + 6.) - closed) * self.sidebar_fraction
     }
     /// Classic: the strip's room before its tabs, wherever the navigation
     /// overhangs the sidebar.
@@ -4540,8 +4589,9 @@ impl Shell {
             .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
                 if event.click_count() == 2 {
                     this.right_resize = None;
-                    this.workspace.right_panel_width = crate::right_panel::WIDTH_DEFAULT;
-                    this.persist(cx);
+                    this.workspace.reset_right_panel_width();
+                    this.invalidate_chrome(cx);
+                    this.save(cx);
                     cx.notify();
                 }
             }))
@@ -4598,7 +4648,7 @@ impl Shell {
     /// controls need room beside the corner's tools. The stored width stays
     /// as the user set it, so closing a Mono gives it back.
     pub(super) fn right_panel_width(&self) -> f32 {
-        self.workspace.right_panel_width.max(self.right_panel_min)
+        self.workspace.right_panel_width().max(self.right_panel_min)
     }
     fn titlebar_controls_space(&self, bar: AnyElement, window: &Window) -> AnyElement {
         let room = client_controls_width(window) - corner_controls_width(window);
@@ -5212,8 +5262,7 @@ impl Shell {
             MenuTarget::TerminalDock => {
                 let side = self
                     .workspace
-                    .docks
-                    .get(&self.workspace.project)
+                    .dock(&self.workspace.project)
                     .map_or(DockSide::Bottom, |d| d.side);
                 (
                     "Move terminal".into(),
@@ -5277,7 +5326,7 @@ impl Shell {
                     })
                     .unwrap_or_default();
                 let picker = cx.new(|cx| {
-                    ProjectPicker::new(&self.workspace.projects, &self.workspace.project, cx)
+                    ProjectPicker::new(self.workspace.projects(), &self.workspace.project, cx)
                         .appearance(self.workspace.project_appearance.clone())
                         .allow_remote()
                         .monos(monos, active, cx)
@@ -5318,7 +5367,7 @@ impl Shell {
             // SidebarWorktreeSwitcher's menu under the project header.
             MenuTarget::Header => {
                 let picker = cx.new(|cx| {
-                    ProjectPicker::new(&self.workspace.projects, &self.workspace.project, cx)
+                    ProjectPicker::new(self.workspace.projects(), &self.workspace.project, cx)
                         .appearance(self.workspace.project_appearance.clone())
                         .allow_remote()
                 });
@@ -5426,17 +5475,17 @@ impl Shell {
                 ];
                 if *rail {
                     let mut groups = vec![MenuAction::new("project-group:new", "New group…")];
-                    if self.workspace.project_rail_assignments.contains_key(path) {
+                    if self.workspace.project_rail_assignments().contains_key(path) {
                         groups.push(MenuAction::new("project-group:", "No group"));
                     }
-                    groups.extend(self.workspace.project_rail_groups.iter().map(|group| {
+                    groups.extend(self.workspace.project_rail_groups().iter().map(|group| {
                         MenuAction::new(format!("project-group:{}", group.id), group.name.clone())
                             .checked(
-                                self.workspace.project_rail_assignments.get(path)
+                                self.workspace.project_rail_assignments().get(path)
                                     == Some(&group.id),
                             )
                     }));
-                    let pinned = self.workspace.project_rail_pinned.contains(path);
+                    let pinned = self.workspace.project_rail_pinned().contains(path);
                     items.extend([
                         MenuAction::new("project-group", "Move to group")
                             .icon("folder-tree")
@@ -5562,11 +5611,8 @@ impl Shell {
             MenuTarget::CompactProjectPicker => {}
             MenuTarget::ProjectRailGroup(id) => {
                 if action == "delete-project-group" {
-                    self.workspace.project_rail_groups.retain(|g| g.id != id);
-                    self.workspace
-                        .project_rail_assignments
-                        .retain(|_, group| group != &id);
-                    self.persist(cx);
+                    self.workspace.delete_project_rail_group(&id);
+                    self.save(cx);
                     self.projects_frame.update(cx, |_, cx| cx.notify());
                 }
             }
@@ -6375,7 +6421,7 @@ impl Shell {
     /// Saves a new project order and keeps the moved project in view.
     fn project_order_changed(&mut self, path: &str, cx: &mut Context<Self>) {
         self.reveal_space(path);
-        self.persist(cx);
+        self.save(cx);
         self.invalidate_chrome(cx);
         self.projects_frame.update(cx, |_, cx| cx.notify());
         cx.notify();
@@ -6439,7 +6485,7 @@ impl Shell {
                     this.delete_sidebar_selection(window, cx)
                 },
             ))
-            .w(px(self.workspace.sidebar_width))
+            .w(px(self.workspace.sidebar_width()))
             .flex_shrink_0()
             .h_full()
             .flex()
@@ -6601,7 +6647,7 @@ impl Shell {
 
     /// Pages the spaces bar just far enough to show `path`.
     fn reveal_space(&mut self, path: &str) {
-        if let Some(ix) = self.workspace.projects.iter().position(|p| p == path) {
+        if let Some(ix) = self.workspace.projects().iter().position(|p| p == path) {
             if ix < self.spaces_start {
                 self.spaces_start = ix;
             } else if ix >= self.spaces_start + VISIBLE_SPACES {
@@ -6621,13 +6667,13 @@ impl Shell {
 
     fn project_spaces(&mut self, cx: &mut Context<Self>) -> AnyElement {
         // Sidebar.tsx's ProjectSpacesBar: five equal spaces, paged by chevrons.
-        let shown = self.workspace.projects.len().min(VISIBLE_SPACES);
-        let last = self.workspace.projects.len().saturating_sub(shown);
+        let shown = self.workspace.projects().len().min(VISIBLE_SPACES);
+        let last = self.workspace.projects().len().saturating_sub(shown);
         self.spaces_start = self.spaces_start.min(last);
         let first = self.spaces_start;
         let projects: Vec<_> = self
             .space_reorder
-            .order(&self.workspace.projects)
+            .order(self.workspace.projects())
             .into_iter()
             .enumerate()
             .skip(first)
@@ -6827,12 +6873,7 @@ impl Shell {
     /// on a second line.
     fn tab_copy(&self, tab: i64, cx: &App) -> TabCopy {
         let focus = self.workspace.tab_focus(tab);
-        let review = |id: &i64| {
-            self.workspace
-                .reviews
-                .get(id)
-                .filter(|r| !r.tabs.is_empty())
-        };
+        let review = |id: &i64| self.non_empty_review_state(*id, cx);
         let mut leaves = self.workspace.layout(tab).leaf_ids();
         // Focused first, as harnesses and files are ordered.
         if let Some(ix) = leaves.iter().position(|id| *id == focus) {
@@ -6861,10 +6902,7 @@ impl Shell {
         let file_panes = leaves.iter().filter(|id| review(id).is_some()).count();
         let mono_panes = leaves
             .iter()
-            .filter(|id| {
-                self.workspace.mono_panes.contains_key(id)
-                    || self.workspace.terminal_panes.contains_key(id)
-            })
+            .filter(|id| self.workspace.is_mono_pane(**id) || self.workspace.is_terminal_pane(**id))
             .count();
         let multi_pane = sessions.len() + file_panes + mono_panes > 1;
         let session_focused = sessions.first() == Some(&focus);
@@ -6897,14 +6935,13 @@ impl Shell {
         // Layout order, a chat before the file beside it, so moving focus
         // right or down rolls the headline up.
         let mut panes = Vec::new();
-        for id in self.workspace.layout(tab).leaf_ids() {
+        for id in self.workspace.iter_tab_leaf_ids(tab) {
             if let (Some(title), Some(mark)) = (
                 self.mono_pane_title(id, cx)
                     .or_else(|| self.terminal_pane_title(id, cx)),
                 self.mono_pane_mark(id, cx).or_else(|| {
                     self.workspace
-                        .terminal_panes
-                        .contains_key(&id)
+                        .is_terminal_pane(id)
                         .then_some(PaneMark::Terminal)
                 }),
             ) {
@@ -7167,8 +7204,8 @@ impl Shell {
         }
         let id = drag.source.session();
         let review = (matches!(drag.source, DragSource::Review(_))
-            || self.workspace.review_owners.contains_key(&id))
-        .then(|| self.workspace.reviews.get(&id))
+            || self.workspace.is_review_pane(id))
+        .then(|| self.review_state(id, cx))
         .flatten()
         .and_then(|r| r.tabs.get(r.active));
         let owner = self.workspace.session_for_pane(id);
@@ -7176,7 +7213,7 @@ impl Shell {
         let session = self.session_metadata(owner, cx);
         let title = if let Some(tab) = review {
             tab.label()
-        } else if self.workspace.review_owners.contains_key(&id) {
+        } else if self.workspace.is_review_pane(id) {
             self.tab_copy(id, cx).headline
         } else {
             session.display_title()
@@ -7230,23 +7267,20 @@ impl Shell {
         let Some(tab) = self.workspace.tab_of(id) else {
             return false;
         };
-        let layout = self.workspace.layout(tab);
         tabs > 1
-            || layout.is_split()
-            || layout.leaf_ids().iter().any(|id| {
-                self.session_summaries.contains_key(id) && {
-                    let s = self.session_metadata(*id, cx);
+            || self.workspace.is_split(tab)
+            || self.workspace.iter_tab_leaf_ids(tab).any(|id| {
+                self.session_summaries.contains_key(&id) && {
+                    let s = self.session_metadata(id, cx);
                     s.summary.has_messages
                         || s.busy
                         || s.has_saved_draft()
                         || self
                             .sessions
-                            .get(id)
+                            .get(&id)
                             .is_some_and(|v| !v.read(cx).input.read(cx).text().is_empty())
                 } || self
-                    .workspace
-                    .reviews
-                    .get(id)
+                    .review_state(id, cx)
                     .is_some_and(|r| !r.tabs.is_empty())
             })
     }
@@ -7369,7 +7403,7 @@ impl Shell {
                     self.tab_shifts.clear();
                 }
                 self.skip_tab_click = true;
-                self.persist(cx);
+                self.reconcile_navigation(cx);
             }
             self.tabs_frame.update(cx, |_, cx| cx.notify());
         }
@@ -7561,7 +7595,7 @@ impl Shell {
         // Keep inactive headlines on their last pane. Only an in-tab focus
         // change rolls the title; selecting a tab settles it in the same frame.
         self.pane_ticks
-            .retain(|id, _| self.workspace.tabs.contains(id));
+            .retain(|id, _| self.workspace.tabs().contains(id));
         let mut copies = HashMap::new();
         for id in tabs.iter().filter_map(|tab| tab.session()) {
             if self
@@ -7622,9 +7656,7 @@ impl Shell {
                 // the sidebar card does.
                 let draft = self
                     .workspace
-                    .layout(id)
-                    .leaf_ids()
-                    .into_iter()
+                    .iter_tab_leaf_ids(id)
                     .filter(|pane| self.session_summaries.contains_key(pane))
                     .any(|pane| self.session_metadata(pane, cx).has_saved_draft());
                 let tab = div()
@@ -8159,7 +8191,7 @@ impl Shell {
         if self.settings.is_some() && self.workspace.classic_layout {
             self.sidebar_fraction = 1.;
         }
-        let sidebar_width = self.workspace.sidebar_width * self.sidebar_fraction;
+        let sidebar_width = self.workspace.sidebar_width() * self.sidebar_fraction;
         let full = self.right_panel_width();
         let right_width = match &self.right_slide {
             Some(slide) => {
@@ -8308,7 +8340,7 @@ impl Shell {
             .on_action(
                 cx.listener(|this, _: &crate::file_editor::ToggleAutosave, _, cx| {
                     this.update_preferences(cx, |p| p.autosave = !p.autosave);
-                    this.persist(cx);
+                    this.save(cx);
                     cx.notify();
                 }),
             )
@@ -8630,7 +8662,7 @@ impl Shell {
                     if std::mem::take(&mut this.review_drag)
                         && let Some(review) = this.active_review(cx)
                     {
-                        review.update(cx, |_, cx| cx.emit(crate::review::ReviewEvent::Changed));
+                        review.update(cx, |r, cx| r.commit_state(cx));
                     }
                 }),
             )
@@ -8717,6 +8749,7 @@ mod tests {
         cx.run_until_parked();
         let dimensions = gpui::size(px(1440.), px(900.));
         cx.simulate_window_resize(window.into(), dimensions);
+        cx.executor().advance_clock(Shell::SAVE_DEBOUNCE);
         cx.run_until_parked();
         window
             .update(cx, |shell, _, cx| {
@@ -8739,6 +8772,7 @@ mod tests {
             .update(cx, |_, window, _| window.toggle_fullscreen())
             .unwrap();
         cx.simulate_window_resize(window.into(), gpui::size(px(1920.), px(1080.)));
+        cx.executor().advance_clock(Shell::SAVE_DEBOUNCE);
         cx.run_until_parked();
         window
             .update(cx, |shell, window, cx| {
@@ -8790,7 +8824,7 @@ mod tests {
                     Some(b),
                     "the archive click must not select its row"
                 );
-                assert!(!shell.workspace.tabs.contains(&a));
+                assert!(!shell.workspace.tabs().contains(&a));
                 assert!(shell.sessions[&a].read(cx).summary.archived);
                 assert!(!shell.sidebar_session_ids(cx).contains(&a));
                 assert!(
@@ -9074,8 +9108,8 @@ mod tests {
         visual.run_until_parked();
         window
             .update(visual, |shell, _, _| {
-                assert_eq!(shell.workspace.tabs, [a, b]);
-                assert_eq!(shell.workspace.pinned_tabs, [TitleTab::Session(b)]);
+                assert_eq!(shell.workspace.tabs(), [a, b]);
+                assert_eq!(shell.workspace.pinned_tabs(), [TitleTab::Session(b)]);
                 assert_eq!(shell.workspace.active, Some(a));
                 assert!(shell.menu.is_none());
             })
@@ -9090,12 +9124,13 @@ mod tests {
                 shell.run_menu(MenuTarget::Tab(a), "all", None, w, cx);
             })
             .unwrap();
+        cx.executor().advance_clock(Shell::SAVE_DEBOUNCE);
         cx.run_until_parked();
         window
             .update(cx, |shell, _, cx| {
                 assert_eq!(shell.workspace.project, "/work/another-project");
                 assert_eq!(shell.visible_tabs(cx).len(), 1);
-                assert_eq!(shell.workspace.tabs.len(), 2);
+                assert_eq!(shell.workspace.tabs().len(), 2);
                 let active = shell.workspace.active.unwrap();
                 assert!(![a, b].contains(&active));
                 assert!(!shell.sessions[&active].read(cx).summary.has_messages);
@@ -9105,7 +9140,7 @@ mod tests {
                 let saved = locked(&shell.store).unwrap().ui_state().unwrap().unwrap();
                 let saved: Workspace = serde_json::from_str(&saved).unwrap();
                 assert_eq!(saved.project, shell.workspace.project);
-                assert_eq!(saved.tabs, shell.workspace.tabs);
+                assert_eq!(saved.tabs(), shell.workspace.tabs());
                 assert_eq!(saved.active, shell.workspace.active);
             })
             .unwrap();
@@ -9132,8 +9167,8 @@ mod tests {
                 .update(cx, |shell, _, _| {
                     assert_eq!(shell.workspace.project, "/work/another-project");
                     assert_eq!(shell.workspace.active, Some(a));
-                    assert_eq!(shell.workspace.tabs, [a, b]);
-                    assert!(shell.workspace.layouts.is_empty());
+                    assert_eq!(shell.workspace.tabs(), [a, b]);
+                    assert!(!shell.workspace.is_split(a) && !shell.workspace.is_split(b));
                 })
                 .unwrap();
         }
@@ -9169,7 +9204,7 @@ mod tests {
                 shell.close_pane(a, w, cx);
                 assert!(shell.notes.is_some());
                 assert_eq!(shell.workspace.active, Some(b));
-                assert_eq!(shell.workspace.tabs, [c, b]);
+                assert_eq!(shell.workspace.tabs(), [c, b]);
                 assert_eq!(shell.workspace.project, "/work/monocode");
             })
             .unwrap();
@@ -9218,7 +9253,7 @@ mod tests {
             .update(cx, |shell, _, cx| {
                 assert_eq!(shell.workspace.project, "/work/another-project");
                 assert_eq!(shell.visible_tabs(cx).len(), 1);
-                assert_eq!(shell.workspace.tabs.len(), 2);
+                assert_eq!(shell.workspace.tabs().len(), 2);
                 let active = shell.workspace.active.unwrap();
                 assert!(!shell.sessions[&active].read(cx).summary.has_messages);
             })
@@ -9244,8 +9279,8 @@ mod tests {
             cx.run_until_parked();
             window
                 .update(cx, |shell, _, cx| {
-                    assert!(shell.workspace.tabs.contains(&b), "{keys} closed the pin");
-                    assert_eq!(shell.workspace.pinned_tabs, [TitleTab::Session(b)]);
+                    assert!(shell.workspace.tabs().contains(&b), "{keys} closed the pin");
+                    assert_eq!(shell.workspace.pinned_tabs(), [TitleTab::Session(b)]);
                     assert!(shell.visible_tabs(cx).contains(&TitleTab::Session(b)));
                 })
                 .unwrap();
@@ -9272,7 +9307,7 @@ mod tests {
                 assert_eq!(shell.workspace.project, "/work/monocode");
                 let blank = shell.workspace.active.unwrap();
                 assert_ne!(blank, b);
-                assert_eq!(shell.workspace.tabs, [a, blank]);
+                assert_eq!(shell.workspace.tabs(), [a, blank]);
                 assert!(!shell.sessions[&blank].read(cx).summary.has_messages);
                 assert!(shell.sessions[&b].read(cx).busy);
                 shell.open(b, w, cx);
@@ -9296,9 +9331,9 @@ mod tests {
         window
             .update(cx, |shell, w, cx| {
                 let blank = shell.workspace.active.unwrap();
-                assert_eq!(shell.workspace.tabs, [a, blank]);
+                assert_eq!(shell.workspace.tabs(), [a, blank]);
                 shell.open(b, w, cx);
-                assert_eq!(shell.workspace.tabs, [a, b]);
+                assert_eq!(shell.workspace.tabs(), [a, b]);
                 assert_eq!(shell.workspace.active, Some(b));
             })
             .unwrap();
@@ -9324,14 +9359,14 @@ mod tests {
                 assert_eq!(shell.workspace.active, Some(d));
                 shell.close(b, w, cx);
                 assert_eq!(shell.workspace.active, Some(d));
-                let before = shell.workspace.tabs.clone();
+                let before = shell.workspace.tabs().to_vec();
                 shell.close(c, w, cx);
                 shell.run_menu(MenuTarget::Tab(c), "others", None, w, cx);
                 shell.run_menu(MenuTarget::Tab(d), "unknown", None, w, cx);
-                assert_eq!(shell.workspace.tabs, before);
+                assert_eq!(shell.workspace.tabs(), before.as_slice());
                 assert_eq!(shell.workspace.active, Some(d));
                 shell.run_menu(MenuTarget::Tab(a), "others", None, w, cx);
-                assert_eq!(shell.workspace.tabs, [a, d]);
+                assert_eq!(shell.workspace.tabs(), [a, d]);
                 assert_eq!(shell.workspace.active, Some(d));
                 assert_eq!(shell.workspace.project, "/work/monocode");
             })
@@ -9393,7 +9428,7 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 assert_eq!(shell.workspace.project, "/work/monocode");
-                assert!(shell.workspace.tabs.contains(&a));
+                assert!(shell.workspace.tabs().contains(&a));
                 assert!(!shell.reviews.contains_key(&b));
                 let active = shell.workspace.active.unwrap();
                 assert_eq!(
@@ -9438,7 +9473,7 @@ mod tests {
             .update(cx, |shell, _, cx| {
                 assert_eq!(blank(shell, cx), first);
                 assert_eq!(shell.sessions.len(), count);
-                assert!(shell.workspace.tabs.contains(&first));
+                assert!(shell.workspace.tabs().contains(&first));
             })
             .unwrap();
     }
@@ -10013,7 +10048,7 @@ mod tests {
                 shell.focus_active(w, cx);
                 shell.toggle_right_panel(w, cx);
                 for _ in 0..30 {
-                    shell.workspace.tabs.extend([a, b]);
+                    shell.workspace.extend_tabs_for_test([a, b]);
                 }
                 shell.invalidate_chrome(cx);
                 cx.notify();
@@ -10032,7 +10067,7 @@ mod tests {
         // text cache. A subsequent uncached slide must not replay old indices.
         window
             .update(cx, |shell, _, cx| {
-                shell.workspace.tabs.truncate(2);
+                shell.workspace.truncate_tabs_for_test(2);
                 shell.tabs_frame.update(cx, |_, cx| cx.notify());
                 cx.notify();
             })
@@ -10146,7 +10181,7 @@ mod tests {
         ] {
             window
                 .update(cx, |shell, _, cx| {
-                    shell.workspace.right_panel_width = width;
+                    shell.workspace.set_right_panel_width(width);
                     cx.notify();
                 })
                 .unwrap();
@@ -10178,7 +10213,7 @@ mod tests {
         window
             .update(cx, |shell, _, _| {
                 assert_eq!(
-                    shell.workspace.right_panel_width,
+                    shell.workspace.right_panel_width(),
                     crate::right_panel::WIDTH_DEFAULT + 40.
                 );
                 assert!(shell.right_resize.is_none());
@@ -10401,7 +10436,7 @@ mod tests {
         let width = window
             .update(cx, |shell, _, _| {
                 assert!(shell.workspace.sidebar_visible);
-                shell.workspace.sidebar_width
+                shell.workspace.sidebar_width()
             })
             .unwrap();
         let open_toggle = cx.debug_bounds("toggle-sidebar").unwrap();
@@ -10448,7 +10483,7 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         let width = window
-            .update(cx, |shell, _, _| shell.workspace.sidebar_width)
+            .update(cx, |shell, _, _| shell.workspace.sidebar_width())
             .unwrap();
         let open = |cx: &mut gpui::VisualTestContext| {
             window.update(cx, |shell, _, _| shell.peek_open()).unwrap()
@@ -10776,6 +10811,7 @@ mod tests {
         visual.simulate_mouse_down(sessions.center(), MouseButton::Left, Default::default());
         visual.simulate_mouse_move(changes.center(), MouseButton::Left, Default::default());
         visual.simulate_mouse_up(changes.center(), MouseButton::Left, Default::default());
+        visual.executor().advance_clock(Shell::SAVE_DEBOUNCE);
         visual.run_until_parked();
         let files = visual.debug_bounds("classic-workspace-tab-files").unwrap();
         let changes = visual
@@ -10884,7 +10920,7 @@ mod tests {
         ] {
             window
                 .update(cx, |shell, _, cx| {
-                    shell.workspace.right_panel_width = width;
+                    shell.workspace.set_right_panel_width(width);
                     cx.notify();
                 })
                 .unwrap();
@@ -10984,7 +11020,7 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 for _ in 0..30 {
-                    shell.workspace.tabs.extend([a, b]);
+                    shell.workspace.extend_tabs_for_test([a, b]);
                 }
                 shell.invalidate_chrome(cx);
                 cx.notify();
@@ -10994,7 +11030,7 @@ mod tests {
         // The strip shrinks while the sidebar replays its cached frame.
         window
             .update(cx, |shell, _, cx| {
-                shell.workspace.tabs.truncate(2);
+                shell.workspace.truncate_tabs_for_test(2);
                 shell.tabs_frame.update(cx, |_, cx| cx.notify());
                 cx.notify();
             })
@@ -11034,8 +11070,9 @@ mod tests {
                         q.background == content(0.1).into()
                             && q.bounds.size.height.0 == 32. * w.scale_factor()
                             && q.bounds.size.width.0
-                                > shell.workspace.sidebar_width / 2. * w.scale_factor()
-                            && q.bounds.right().0 < shell.workspace.sidebar_width * w.scale_factor()
+                                > shell.workspace.sidebar_width() / 2. * w.scale_factor()
+                            && q.bounds.right().0
+                                < shell.workspace.sidebar_width() * w.scale_factor()
                     })
                     .expect("selected session has a painted background")
                     .bounds
@@ -11086,7 +11123,7 @@ mod tests {
                             fraction < previous
                         });
                         previous = fraction;
-                        assert_eq!(content.size.width, px(shell.workspace.sidebar_width));
+                        assert_eq!(content.size.width, px(shell.workspace.sidebar_width()));
                         let quad = w.painted_quads().into_iter().find(|q| q.bounds == row);
                         if clip.right().as_f32() * w.scale_factor() <= row.left().0 {
                             assert!(quad.is_none(), "fully covered rows are culled");
@@ -11252,7 +11289,7 @@ mod tests {
             window
                 .update(visual, |shell, _, _| {
                     assert_eq!(shell.workspace.active, Some(expected));
-                    assert_eq!(shell.workspace.tabs.len(), 2);
+                    assert_eq!(shell.workspace.tabs().len(), 2);
                 })
                 .unwrap();
         }
@@ -11467,17 +11504,17 @@ mod tests {
                     shell.tab_scroll.bounds_for_item(0),
                     shell
                         .tab_scroll
-                        .bounds_for_item(shell.workspace.tabs.len() - 1)
+                        .bounds_for_item(shell.workspace.tabs().len() - 1)
                 );
                 let id = shell.workspace.active.unwrap();
                 let anchor = Anchor::Point(gpui::point(px(400.), px(30.)));
                 shell.open_menu(MenuTarget::Tab(id), anchor, w, cx);
                 // Closing every tab preserves one fresh blank tab, as in Monocode.
-                for id in shell.workspace.tabs.clone() {
+                for id in shell.workspace.tabs().to_vec() {
                     shell.close(id, w, cx);
                 }
-                assert_eq!(shell.workspace.tabs.len(), 1);
-                assert!(!shell.tab_can_close(shell.workspace.tabs[0], cx));
+                assert_eq!(shell.workspace.tabs().len(), 1);
+                assert!(!shell.tab_can_close(shell.workspace.tabs()[0], cx));
             })
             .unwrap();
         cx.run_until_parked();
@@ -11535,10 +11572,8 @@ mod tests {
         a.has_messages = true;
         let ids = (a.id, b.id);
         // Layout tests start from the rounded frame and opt into boxy.
-        let mut state = Workspace {
-            new_layout_boxy: false,
-            ..Default::default()
-        };
+        let mut state = Workspace::default();
+        state.new_layout_boxy = false;
         state.add_project("/work/another-project");
         state.add_project("/work/monocode");
         state.open(a.id);
@@ -11753,7 +11788,7 @@ mod tests {
             let content = visual.debug_bounds("right-panel-content").unwrap();
             assert!((content.left() - clip.left()).abs() < px(2.));
             let full = window
-                .update(visual, |shell, _, _| shell.workspace.right_panel_width)
+                .update(visual, |shell, _, _| shell.workspace.right_panel_width())
                 .unwrap();
             assert!((content.size.width - px(full - 1.)).abs() < px(1.));
             assert!(content.size.width > clip.size.width);
@@ -12147,7 +12182,7 @@ mod tests {
         let new = window
             .update(cx, |shell, _, _| {
                 let new = shell.workspace.active.unwrap();
-                assert_eq!(shell.workspace.tabs, [a, b]);
+                assert_eq!(shell.workspace.tabs(), [a, b]);
                 assert_eq!(shell.workspace.layout(b).leaf_ids(), [b, new]);
                 new
             })
@@ -12231,7 +12266,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, _, _| {
-                assert_eq!(shell.workspace.tabs, [b]);
+                assert_eq!(shell.workspace.tabs(), [b]);
                 assert_eq!(shell.workspace.layout(b).leaf_ids(), [b, new, a]);
                 assert_eq!(shell.workspace.active, Some(a));
                 assert!(shell.pane_drag.is_none());
@@ -12260,7 +12295,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, _, _| {
-                assert_eq!(shell.workspace.tabs, [a, b]);
+                assert_eq!(shell.workspace.tabs(), [a, b]);
                 assert_eq!(shell.workspace.layout(b).leaf_ids(), [b, new]);
                 assert_eq!(shell.workspace.active, Some(a));
             })
@@ -12338,7 +12373,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, _, _| {
-                assert_eq!(shell.workspace.tabs, [b]);
+                assert_eq!(shell.workspace.tabs(), [b]);
                 assert_eq!(shell.workspace.layout(b).leaf_ids(), [a, b, new]);
                 assert_eq!(shell.workspace.active, Some(a));
             })
@@ -12349,7 +12384,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, _, _| {
-                assert_eq!(shell.workspace.tabs, [b]);
+                assert_eq!(shell.workspace.tabs(), [b]);
                 assert_eq!(shell.workspace.layout(b).leaf_ids(), [b, new]);
                 assert_eq!(shell.workspace.active, Some(b));
             })
@@ -12805,7 +12840,7 @@ mod tests {
         );
         window
             .update(cx, |shell, _, _| {
-                assert_eq!(shell.workspace.tabs, [b, a]);
+                assert_eq!(shell.workspace.tabs(), [b, a]);
                 // Released short of its slot, the tab glides the rest of
                 // the way rather than snapping there.
                 let shift = *shell.tab_shifts.get(&TitleTab::Session(a)).unwrap();
@@ -12842,7 +12877,7 @@ mod tests {
             .update(cx, |shell, _, _| {
                 let drag = shell.tab_drag.as_ref().expect("the press started a drag");
                 assert_eq!((drag.reorder.from, drag.reorder.to), (0, 1));
-                assert_eq!(shell.workspace.tabs, [a, b]);
+                assert_eq!(shell.workspace.tabs(), [a, b]);
             })
             .unwrap();
         // An automation, transfer or phone adds a tab while the pointer is down.
@@ -12851,7 +12886,7 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         let tabs = window
-            .update(cx, |shell, _, _| shell.workspace.tabs.clone())
+            .update(cx, |shell, _, _| shell.workspace.tabs().to_vec())
             .unwrap();
         assert_eq!(tabs.len(), 3);
         assert_eq!(tabs[..2], [a, b]);
@@ -12863,7 +12898,11 @@ mod tests {
         window
             .update(cx, |shell, _, _| {
                 assert!(shell.tab_drag.is_none());
-                assert_eq!(shell.workspace.tabs, tabs, "the order stays as it was");
+                assert_eq!(
+                    shell.workspace.tabs(),
+                    tabs.as_slice(),
+                    "the order stays as it was"
+                );
                 assert!(shell.tab_shifts.get(&TitleTab::Session(a)).is_none());
             })
             .unwrap();
@@ -12890,10 +12929,10 @@ mod tests {
         let project = window
             .update(cx, |shell, w, cx| {
                 let project = shell.workspace.project.clone();
-                let dock = &shell.workspace.docks[&project];
+                let dock = shell.workspace.dock(&project).unwrap();
                 assert!(dock.open);
-                assert_eq!(dock.terminals.as_slice(), std::slice::from_ref(&project));
-                assert_eq!(shell.terminals[&project].len(), 1);
+                assert_eq!(dock.cwds(), vec![project.as_str()]);
+                assert_eq!(shell.live_terminals().len(), 1);
                 // The new terminal has the keys.
                 assert_eq!(shell.dock_focused(w, cx), Some(0));
                 project
@@ -12902,14 +12941,17 @@ mod tests {
         let dock = cx.debug_bounds("terminal-dock").unwrap();
         assert!((dock.size.height - px(220.)).abs() < px(2.));
         // ⌘T in the dock opens another terminal, not a session tab.
-        let tabs = window.update(cx, |s, _, _| s.workspace.tabs.len()).unwrap();
+        let tabs = window
+            .update(cx, |s, _, _| s.workspace.tabs().len())
+            .unwrap();
         cx.simulate_keystrokes("cmd-t");
         cx.run_until_parked();
         window
             .update(cx, |shell, w, cx| {
-                assert_eq!(shell.workspace.tabs.len(), tabs);
-                assert_eq!(shell.workspace.docks[&project].terminals.len(), 2);
-                assert_eq!(shell.workspace.docks[&project].active, 1);
+                assert_eq!(shell.workspace.tabs().len(), tabs);
+                let dock = shell.workspace.dock(&project).unwrap();
+                assert_eq!(dock.entries().len(), 2);
+                assert_eq!(dock.active_index(), 1);
                 assert_eq!(shell.dock_focused(w, cx), Some(1));
             })
             .unwrap();
@@ -12919,9 +12961,9 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, _, _| {
-                assert_eq!(shell.workspace.tabs.len(), tabs);
-                assert_eq!(shell.workspace.docks[&project].terminals.len(), 1);
-                assert_eq!(shell.terminals[&project].len(), 1);
+                assert_eq!(shell.workspace.tabs().len(), tabs);
+                assert_eq!(shell.workspace.dock(&project).unwrap().entries().len(), 1);
+                assert_eq!(shell.live_terminals().len(), 1);
             })
             .unwrap();
         // Docked right, it takes width: a narrow window gives up its sidebar.
@@ -12929,7 +12971,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, _, cx| {
-                shell.workspace.docks.get_mut(&project).unwrap().size = 360.;
+                shell.workspace.dock_set_size(&project, 360.);
                 shell.set_dock_side(DockSide::Right, cx);
                 assert!(!shell.workspace.sidebar_visible);
             })
@@ -12945,7 +12987,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, w, cx| {
-                assert!(!shell.workspace.docks[&project].open);
+                assert!(!shell.workspace.dock(&project).unwrap().open);
                 assert_eq!(shell.dock_focused(w, cx), None);
                 assert!(shell.workspace.sidebar_visible);
             })
@@ -12975,10 +13017,10 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 assert!(shell.reviews.contains_key(&b));
-                assert_eq!(shell.workspace.reviews[&b].tabs.len(), 1);
+                assert_eq!(shell.review_state(b, cx).unwrap().tabs.len(), 1);
                 // A chat with a file beside it: the chat's line, then the
                 // file's, which heads the tab while it has focus.
-                let label = shell.workspace.reviews[&b].tabs[0].label();
+                let label = shell.review_state(b, cx).unwrap().tabs[0].label();
                 let copy = shell.tab_copy(b, cx);
                 assert_eq!(copy.headline, label);
                 let keys: Vec<_> = copy.panes.iter().map(|p| p.key).collect();
@@ -12996,7 +13038,7 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 assert!(!shell.reviews.contains_key(&b));
-                assert!(!shell.workspace.reviews.contains_key(&b));
+                assert!(shell.review_state(b, cx).is_none());
                 // Rendering again never rebuilds an empty pane.
                 assert!(shell.review_for(b, cx).is_none());
             })
@@ -13033,19 +13075,20 @@ mod tests {
                 );
                 shell.close(a, w, cx);
                 shell.close(b, w, cx);
-                assert!(shell.workspace.tabs.is_empty());
+                assert!(shell.workspace.tabs().is_empty());
                 assert!(shell.workspace.active.is_none());
                 assert_eq!(shell.sessions.len(), 2);
                 shell.open(b, w, cx);
-                assert_eq!(shell.workspace.tabs, vec![b]);
+                assert_eq!(shell.workspace.tabs(), vec![b]);
             })
             .unwrap();
+        cx.executor().advance_clock(Shell::SAVE_DEBOUNCE);
         cx.run_until_parked();
         window
             .update(cx, |shell, _, cx| {
                 let saved = locked(&shell.store).unwrap().ui_state().unwrap().unwrap();
                 let saved: Workspace = serde_json::from_str(&saved).unwrap();
-                assert_eq!(saved.tabs, vec![b]);
+                assert_eq!(saved.tabs(), vec![b]);
                 assert_eq!(
                     shell.sessions[&a]
                         .read(cx)
@@ -13131,26 +13174,24 @@ mod tests {
     #[gpui::test]
     fn another_projects_terminal_output_does_not_redraw_the_window(cx: &mut TestAppContext) {
         let (window, _, _) = window(cx);
-        let terminal = window
+        let (term_id, terminal) = window
             .update(cx, |shell, _, cx| {
+                let term_id = shell.workspace.dock_add_terminal(
+                    "/work/another-project",
+                    "/tmp".into(),
+                    (shell.viewport_width, shell.viewport_height),
+                    true,
+                );
                 let terminal = cx.new(|cx| crate::terminal::Terminal::new("/tmp".into(), cx));
-                shell
-                    .terminals
-                    .entry("/work/another-project".into())
-                    .or_default()
-                    .push(terminal.clone());
+                shell.terminals.insert(term_id, terminal.clone());
                 cx.notify();
-                terminal
+                (term_id, terminal)
             })
             .unwrap();
         cx.run_until_parked();
         window
             .update(cx, |shell, _, cx| {
-                assert!(
-                    !shell.terminals["/work/another-project"][0]
-                        .read(cx)
-                        .is_visible()
-                );
+                assert!(!shell.terminals[&term_id].read(cx).is_visible());
                 cx.notify();
             })
             .unwrap();
@@ -13283,5 +13324,207 @@ mod tests {
             transcript.read_with(cx, |view, _| view.render_passes),
             before.2
         );
+    }
+
+    #[gpui::test]
+    fn dragging_review_sash_without_mouse_up_saves_new_ratio(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, point};
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (window, _, b) = window(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(visual, |shell, w, cx| {
+                shell.open(b, w, cx);
+                shell.open_review(
+                    crate::review::ReviewTab::Changes {
+                        cwd: "/work/monocode".into(),
+                        path: None,
+                        staged: None,
+                    },
+                    w,
+                    cx,
+                );
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let start = window
+            .read_with(visual, |shell, cx| {
+                let bounds = shell.split_bounds[&b].get().unwrap();
+                let ratio = shell.review_state(b, cx).unwrap().ratio;
+                point(
+                    bounds.left() + bounds.size.width * (1. - ratio),
+                    bounds.center().y,
+                )
+            })
+            .unwrap();
+        let dragged = start + point(px(120.), px(0.));
+        visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        visual.simulate_mouse_move(dragged, Some(MouseButton::Left), Modifiers::default());
+        let expected_ratio = window
+            .read_with(visual, |shell, cx| {
+                assert!(shell.review_drag);
+                shell.review_state(b, cx).unwrap().ratio
+            })
+            .unwrap();
+        assert!((expected_ratio - 0.5).abs() > 0.05);
+        // Pointer move after release outside the window has no pressed button.
+        visual.simulate_mouse_move(dragged + point(px(40.), px(0.)), None, Modifiers::default());
+        window
+            .read_with(visual, |shell, _| assert!(!shell.review_drag))
+            .unwrap();
+        visual.executor().advance_clock(Shell::SAVE_DEBOUNCE);
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                let saved = locked(&shell.store).unwrap().ui_state().unwrap().unwrap();
+                let restored = Workspace::restore(
+                    Some(&saved),
+                    &[(b, "/work/monocode".into())],
+                    "/work/monocode",
+                );
+                let saved_ratio = restored.review_state(b).unwrap().ratio;
+                assert!((saved_ratio - expected_ratio).abs() < 0.001);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn window_bounds_and_toggle_updates_debounce_persistence_and_skip_reconcile(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _, _) = window(cx);
+        cx.refresh().unwrap();
+        cx.executor().advance_clock(Shell::SAVE_DEBOUNCE);
+        cx.run_until_parked();
+        let flushes_before = window.read_with(cx, |shell, _| shell.save_flushes).unwrap();
+        for w in [1100., 1200., 1300., 1400., 1440.] {
+            cx.simulate_window_resize(window.into(), gpui::size(px(w), px(880.)));
+        }
+        cx.run_until_parked();
+        let (tabs_frame, sidebar_frame, tabs_before, sidebar_before) = window
+            .read_with(cx, |shell, cx| {
+                (
+                    shell.tabs_frame.clone(),
+                    shell.sidebar_frame.clone(),
+                    shell.tabs_frame.read(cx).renders,
+                    shell.sidebar_frame.read(cx).renders,
+                )
+            })
+            .unwrap();
+        window
+            .update(cx, |_, w, cx| {
+                w.dispatch_action(Box::new(crate::file_editor::ToggleAutosave), cx);
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        // Rapid resizes + small toggle queue one deferred flush without rebuilding chrome.
+        window
+            .read_with(cx, |shell, _| {
+                assert!(shell.save_dirty);
+                assert_eq!(shell.save_flushes, flushes_before);
+            })
+            .unwrap();
+        assert_eq!(tabs_frame.read_with(cx, |v, _| v.renders), tabs_before);
+        assert_eq!(
+            sidebar_frame.read_with(cx, |v, _| v.renders),
+            sidebar_before
+        );
+        cx.executor().advance_clock(Shell::SAVE_DEBOUNCE);
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                assert_eq!(shell.save_flushes, flushes_before + 1);
+                assert!(!shell.save_dirty);
+                let saved = locked(&shell.store).unwrap().ui_state().unwrap().unwrap();
+                let restored = Workspace::restore(Some(&saved), &[], "/work/monocode");
+                assert_eq!(
+                    restored.window.bounds(cx).get_bounds().size,
+                    gpui::size(px(1440.), px(880.))
+                );
+                assert_eq!(
+                    restored.preferences.autosave,
+                    shell.workspace.preferences.autosave
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn project_appearance_keystrokes_update_live_and_debounce_persistence(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        cx.executor().advance_clock(Shell::SAVE_DEBOUNCE);
+        cx.run_until_parked();
+        let flushes_before = window.read_with(cx, |shell, _| shell.save_flushes).unwrap();
+        let path = "/work/monocode".to_owned();
+        window
+            .update(cx, |shell, _, cx| {
+                for ch in ["M", "Mo", "Mon", "Mono"] {
+                    let mut appearance = shell.appearance(&path);
+                    appearance.name = ch.into();
+                    shell.save_project_appearance(path.clone(), appearance, cx);
+                }
+                assert_eq!(shell.project_label(&path), "Mono");
+                assert_eq!(shell.save_flushes, flushes_before);
+                assert!(shell.save_dirty);
+            })
+            .unwrap();
+        cx.executor().advance_clock(Shell::SAVE_DEBOUNCE);
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                assert_eq!(shell.save_flushes, flushes_before + 1);
+                let saved = locked(&shell.store).unwrap().ui_state().unwrap().unwrap();
+                let restored = Workspace::restore(Some(&saved), &[], "/work/monocode");
+                assert_eq!(restored.project_appearance[&path].name, "Mono");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn sync_git_preserves_classic_sidebar_tab(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        window
+            .update(cx, |shell, w, cx| {
+                shell.workspace.classic_layout = true;
+                shell.layout_changed(cx);
+                shell.select_classic_sidebar_tab(
+                    crate::shell::classic_sidebar::ClassicSidebarTab::Files,
+                    w,
+                    cx,
+                );
+                assert_eq!(
+                    shell.classic_sidebar_tab,
+                    crate::shell::classic_sidebar::ClassicSidebarTab::Files
+                );
+                shell.sync_git(cx);
+                assert_eq!(
+                    shell.classic_sidebar_tab,
+                    crate::shell::classic_sidebar::ClassicSidebarTab::Files
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn flush_save_persists_pending_changes_without_waiting_for_debounce(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        cx.executor().advance_clock(Shell::SAVE_DEBOUNCE);
+        cx.run_until_parked();
+        let flushes_before = window.read_with(cx, |shell, _| shell.save_flushes).unwrap();
+        window
+            .update(cx, |shell, _, cx| {
+                shell.workspace.sidebar_visible = false;
+                shell.save(cx);
+                assert!(shell.save_dirty);
+                assert_eq!(shell.save_flushes, flushes_before);
+                shell.flush_save(cx);
+                assert!(!shell.save_dirty);
+                assert_eq!(shell.save_flushes, flushes_before + 1);
+                let saved = locked(&shell.store).unwrap().ui_state().unwrap().unwrap();
+                let restored = Workspace::restore(Some(&saved), &[], "/work/monocode");
+                assert!(!restored.sidebar_visible);
+            })
+            .unwrap();
     }
 }

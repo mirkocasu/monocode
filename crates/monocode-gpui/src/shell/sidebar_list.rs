@@ -653,7 +653,8 @@ impl Shell {
         }
         self.close_preview(cx);
         self.sidebar_list.remeasure();
-        self.persist(cx);
+        self.invalidate_chrome(cx);
+        self.save(cx);
         cx.notify();
     }
 
@@ -1008,6 +1009,8 @@ mod tests {
                     && workspace.right() <= row.right()
                     && title.right() <= row.right()
             );
+            visual.executor().advance_clock(super::Shell::SAVE_DEBOUNCE);
+            visual.run_until_parked();
             window
                 .update(visual, |shell, _, _| {
                     assert_eq!(shell.sessions.len(), loaded);
@@ -1090,6 +1093,8 @@ mod tests {
                     .is_some()
             );
         }
+        visual.executor().advance_clock(super::Shell::SAVE_DEBOUNCE);
+        visual.run_until_parked();
         window
             .update(visual, |shell, _, cx| {
                 assert_eq!(shell.active_app_view, Some(app_views::AppView::Notes));
@@ -1191,6 +1196,7 @@ mod tests {
             visual.run_until_parked();
             let activity = visual.debug_bounds("menu-action-sidebar-activity").unwrap();
             visual.simulate_click(activity.center(), Default::default());
+            visual.executor().advance_clock(super::Shell::SAVE_DEBOUNCE);
             visual.run_until_parked();
             assert!(visual.debug_bounds("sidebar-activity-card").is_none());
             window
@@ -1208,6 +1214,7 @@ mod tests {
                 .unwrap();
             let activity = visual.debug_bounds("menu-action-sidebar-activity").unwrap();
             visual.simulate_click(activity.center(), Default::default());
+            visual.executor().advance_clock(super::Shell::SAVE_DEBOUNCE);
             visual.run_until_parked();
             assert!(visual.debug_bounds("sidebar-activity-card").is_some());
             window

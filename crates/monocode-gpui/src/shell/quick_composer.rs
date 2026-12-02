@@ -42,7 +42,7 @@ impl Shell {
             .quick
             .last
             .clone()
-            .filter(|v| self.workspace.projects.contains(&v.cwd))
+            .filter(|v| self.workspace.projects().contains(&v.cwd))
             .unwrap_or(initial);
         choice.access = crate::pickers::default_access(cx);
         choice
@@ -51,7 +51,7 @@ impl Shell {
     /// than dismissing it, and never raises the workspace window.
     pub(super) fn show_quick_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let choice = self.quick_choice(cx);
-        let projects = self.workspace.projects.clone();
+        let projects = self.workspace.projects().to_vec();
         let appearance = self.workspace.project_appearance.clone();
         if let Some(handle) = self.quick.window
             && handle
@@ -168,9 +168,7 @@ impl Shell {
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok((summary, settings, attachments)) => {
                     let id = summary.id;
-                    if !this.workspace.projects.contains(&launch.cwd) {
-                        this.workspace.projects.push(launch.cwd.clone());
-                    }
+                    this.workspace.add_project(&launch.cwd);
                     this.add(summary, cx);
                     this.sessions[&id].update(cx, |v, cx| {
                         v.quick_attach(attachments, cx);
@@ -186,7 +184,7 @@ impl Shell {
                         cx.activate(true);
                     }
                     this.invalidate_chrome(cx);
-                    this.persist(cx);
+                    this.save(cx);
                     cx.notify();
                 }
                 Err(e) => {

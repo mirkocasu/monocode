@@ -74,26 +74,23 @@ struct PinCard {
 
 impl Shell {
     pub(super) fn tab_pinned(&self, tab: &TitleTab) -> bool {
-        self.workspace.pinned_tabs.contains(tab)
+        self.workspace.is_pinned(tab)
     }
 
     /// Pins `tab` to the end of the deck, or puts it back at the strip's
     /// left end.
     pub(super) fn toggle_pin_tab(&mut self, tab: TitleTab, cx: &mut Context<Self>) {
-        if !self.workspace.title_order.contains(&tab) {
+        let Some(pinned) = self.workspace.toggle_pin_tab(tab.clone()) else {
             return;
-        }
-        if self.tab_pinned(&tab) {
-            self.workspace.pinned_tabs.retain(|t| *t != tab);
+        };
+        if !pinned {
             // Unpinned, it rejoins the strip where the deck let go of it.
             self.reorder_title_tab(&tab, 0, cx);
-        } else {
-            self.workspace.pinned_tabs.push(tab);
         }
         self.tab_drag = None;
         self.tab_shifts.clear();
         self.pin_card_hover = None;
-        self.persist(cx);
+        self.save(cx);
         self.tabs_frame.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
@@ -464,7 +461,7 @@ mod tests {
                 shell.run_menu(MenuTarget::Tab(first), "others", None, w, cx);
                 assert_eq!(shell.visible_tabs(cx), [c.clone(), b.clone(), a.clone()]);
                 shell.run_menu(MenuTarget::Tab(second), "unpin", None, w, cx);
-                assert_eq!(shell.workspace.pinned_tabs, std::slice::from_ref(&c));
+                assert_eq!(shell.workspace.pinned_tabs(), std::slice::from_ref(&c));
                 assert_eq!(shell.strip_tabs(cx), [b.clone(), a.clone()]);
                 let db = locked(&shell.store).unwrap();
                 (
@@ -492,9 +489,9 @@ mod tests {
         cx.run_until_parked();
         restored
             .update(cx, |shell, w, cx| {
-                assert_eq!(shell.workspace.pinned_tabs, [TitleTab::Session(third)]);
+                assert_eq!(shell.workspace.pinned_tabs(), [TitleTab::Session(third)]);
                 shell.close(third, w, cx);
-                assert!(shell.workspace.pinned_tabs.is_empty());
+                assert!(shell.workspace.pinned_tabs().is_empty());
             })
             .unwrap();
     }
@@ -580,7 +577,7 @@ mod tests {
         visual.run_until_parked();
         window
             .update(visual, |shell, w, cx| {
-                assert_eq!(shell.workspace.pinned_tabs, [TitleTab::Session(first)]);
+                assert_eq!(shell.workspace.pinned_tabs(), [TitleTab::Session(first)]);
                 assert_eq!(shell.active_title_tab(cx), Some(TitleTab::Session(first)));
                 // Closing the strip's last tab leaves a blank one, not the pin.
                 shell.open(second, w, cx);

@@ -72,7 +72,7 @@ impl SpaceReorder {
 impl Shell {
     pub(super) fn start_space_drag(&mut self, path: &str, event: &MouseDownEvent) {
         self.space_reorder.skip_click = false;
-        let projects = &self.workspace.projects;
+        let projects = self.workspace.projects();
         let (Some(from), Some(strip)) = (
             projects.iter().position(|p| p == path),
             self.space_reorder.strip.get(),
@@ -171,7 +171,11 @@ impl Shell {
             drag.paging = false;
             return false;
         }
-        let last = self.workspace.projects.len().saturating_sub(VISIBLE_SPACES);
+        let last = self
+            .workspace
+            .projects()
+            .len()
+            .saturating_sub(VISIBLE_SPACES);
         let next = self.spaces_start.saturating_add_signed(edge).min(last);
         if next != self.spaces_start {
             self.spaces_start = next;
@@ -183,7 +187,7 @@ impl Shell {
 
     /// Points the drag at the visible slot nearest to the dragged space.
     fn retarget_space_drag(&mut self) {
-        let len = self.workspace.projects.len();
+        let len = self.workspace.projects().len();
         let first = self.spaces_start;
         let Some(drag) = self.space_reorder.drag.as_mut() else {
             return;
@@ -202,7 +206,7 @@ impl Shell {
             return;
         }
         if self.workspace.move_project(&drag.path, drag.to) {
-            self.persist(cx);
+            self.save(cx);
         }
         self.invalidate_chrome(cx);
     }
@@ -241,7 +245,9 @@ mod tests {
         window
             .update(&mut visual, |shell, _, cx| {
                 shell.workspace.classic_layout = false;
-                shell.workspace.projects = PROJECTS.map(str::to_owned).to_vec();
+                shell
+                    .workspace
+                    .set_projects(PROJECTS.map(str::to_owned).to_vec());
                 shell.workspace.project = "/work/a".into();
                 shell.spaces_start = 0;
                 shell.invalidate_chrome(cx);
@@ -254,7 +260,7 @@ mod tests {
 
     fn projects(window: WindowHandle<super::Shell>, visual: &mut VisualTestContext) -> Vec<String> {
         window
-            .update(visual, |shell, _, _| shell.workspace.projects.clone())
+            .update(visual, |shell, _, _| shell.workspace.projects().to_vec())
             .unwrap()
     }
 
@@ -284,6 +290,7 @@ mod tests {
             "the dragged space follows the pointer into its new slot"
         );
         visual.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        visual.executor().advance_clock(super::Shell::SAVE_DEBOUNCE);
         visual.run_until_parked();
         assert_eq!(
             projects(window, visual),
@@ -299,7 +306,7 @@ mod tests {
                 );
                 let saved = locked(&shell.store).unwrap().ui_state().unwrap().unwrap();
                 let restored = Workspace::restore(Some(&saved), &[], "/work/a");
-                assert_eq!(restored.projects, shell.workspace.projects);
+                assert_eq!(restored.projects(), shell.workspace.projects());
             })
             .unwrap();
 
@@ -324,6 +331,7 @@ mod tests {
         visual.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
         visual.simulate_keystrokes("escape");
         visual.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        visual.executor().advance_clock(super::Shell::SAVE_DEBOUNCE);
         visual.run_until_parked();
         assert_eq!(projects(window, visual), PROJECTS.map(str::to_owned));
         window
@@ -374,9 +382,9 @@ mod tests {
                     rail: false,
                 };
                 shell.run_menu(target.clone(), "move:start", None, window, cx);
-                assert_eq!(shell.workspace.projects[0], "/work/c");
+                assert_eq!(shell.workspace.projects()[0], "/work/c");
                 shell.run_menu(target, "move:end", None, window, cx);
-                assert_eq!(shell.workspace.projects[6], "/work/c");
+                assert_eq!(shell.workspace.projects()[6], "/work/c");
                 shell.select_project("/work/c".into(), window, cx);
             })
             .unwrap();
@@ -384,13 +392,14 @@ mod tests {
         window
             .update(visual, |shell, _, cx| shell.move_current_project(-1, cx))
             .unwrap();
+        visual.executor().advance_clock(super::Shell::SAVE_DEBOUNCE);
         visual.run_until_parked();
         assert_eq!(projects(window, visual)[5], "/work/c");
         window
             .update(visual, |shell, _, _| {
                 let saved = locked(&shell.store).unwrap().ui_state().unwrap().unwrap();
                 let restored = Workspace::restore(Some(&saved), &[], "/work/c");
-                assert_eq!(restored.projects, shell.workspace.projects);
+                assert_eq!(restored.projects(), shell.workspace.projects());
             })
             .unwrap();
     }
