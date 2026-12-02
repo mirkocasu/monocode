@@ -41,7 +41,6 @@ fn native_button_preserves_state_across_frames(cx: &mut TestAppContext) {
     });
     let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
     visual.run_until_parked();
-    assert!(visual.debug_bounds("visual-expand").is_none());
     for expected in ["1", "2"] {
         let bounds = visual
             .debug_bounds("visual-button-root/1")

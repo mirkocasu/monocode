@@ -128,13 +128,34 @@ fn wave(cue: Cue) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn cues_are_bounded_pcm() {
-        for cue in [super::Cue::Finished, super::Cue::Input] {
+    fn every_cue_is_a_well_formed_unclipped_wav() {
+        for cue in [
+            super::Cue::Finished,
+            super::Cue::Input,
+            super::Cue::LinkedActivity,
+        ] {
             let wav = super::wave(cue);
+            let field =
+                |at: usize| u32::from_le_bytes(wav[at..at + 4].try_into().unwrap()) as usize;
             assert_eq!(&wav[..4], b"RIFF");
             assert_eq!(&wav[8..12], b"WAVE");
-            assert_eq!(wav.len(), 192044);
-            assert!(wav[44..].iter().any(|v| *v != 0));
+            assert_eq!(field(4), wav.len() - 8, "the RIFF size covers the file");
+            assert_eq!(
+                field(40),
+                wav.len() - 44,
+                "the data size covers the samples"
+            );
+            let samples: Vec<i16> = wav[44..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| i16::from_le_bytes(*pair))
+                .collect();
+            assert!(samples.iter().any(|v| *v != 0), "the cue is audible");
+            assert!(
+                samples.iter().all(|v| v.unsigned_abs() < i16::MAX as u16),
+                "the cue never clips"
+            );
         }
     }
 }

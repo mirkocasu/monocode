@@ -129,9 +129,9 @@ mod tests {
         for text in ["One ", "two ", "three"] {
             pending.changed(transcript.append(text));
         }
-        assert!(!pending.due(false, now + Duration::from_millis(200)));
-        assert!(!pending.due(false, now + Duration::from_millis(600)));
-        assert!(pending.due(true, now + Duration::from_millis(200)));
+        assert!(!pending.due(false, now + SAVE_INTERVAL / 2));
+        assert!(!pending.due(false, now + SAVE_INTERVAL - Duration::from_millis(1)));
+        assert!(pending.due(true, now));
         assert!(pending.due(false, now + SAVE_INTERVAL));
         assert!(
             locked(&store).unwrap().load(id).unwrap().rows[1]
@@ -320,6 +320,8 @@ mod tests {
             ],
         ] {
             let result = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .current_dir(&repo)
                 .args(args)
                 .output()

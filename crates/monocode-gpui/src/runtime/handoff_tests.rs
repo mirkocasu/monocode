@@ -1,14 +1,7 @@
+use super::mock_provider::Fixture;
 use super::*;
 use monocode_core::tool::{ToolCall, ToolState};
 use monocode_core::transcript::Role as RowRole;
-use std::{os::unix::fs::PermissionsExt, path::PathBuf};
-
-struct Fixture(PathBuf);
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn transfer(rows: &[Row]) -> Option<ToolCall> {
     rows.iter()
@@ -19,20 +12,9 @@ fn transfer(rows: &[Row]) -> Option<ToolCall> {
 
 #[test]
 fn a_provider_switch_shows_its_transfer_before_the_new_provider_answers() {
-    let fixture = Fixture(std::env::temp_dir().join(format!(
-        "monocode-runtime-handoff-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    )));
-    std::fs::create_dir_all(&fixture.0).unwrap();
-    let binary = fixture.0.join("mock-provider");
-    std::fs::write(
-        &binary,
-        r#"#!/usr/bin/env python3
-import json, sys
+    let fixture = Fixture::new("handoff");
+    let binary = fixture.mock_provider(
+        r#"import json, sys
 def send(value):
     print(json.dumps(value), flush=True)
 for line in sys.stdin:
@@ -48,9 +30,7 @@ for line in sys.stdin:
         send({'method': 'turn/completed', 'params': {'turn': {'status': 'completed'}}})
         break
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let store = Store::open(&fixture.0.join("sessions.db")).unwrap();
     let summary = store.create("codex", fixture.0.to_str().unwrap()).unwrap();
     let session = summary.id;

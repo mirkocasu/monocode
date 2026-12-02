@@ -1,31 +1,13 @@
+use super::mock_provider::Fixture;
 use super::*;
 use monocode_core::transcript::Role as RowRole;
 use monocode_core::{agent::Decision, follow_up::Message};
-use std::{os::unix::fs::PermissionsExt, path::PathBuf};
-
-struct Fixture(PathBuf);
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 #[test]
 fn accepted_steer_publishes_its_working_receipt_before_provider_output() {
-    let fixture = Fixture(std::env::temp_dir().join(format!(
-        "monocode-runtime-steer-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    )));
-    std::fs::create_dir_all(&fixture.0).unwrap();
-    let binary = fixture.0.join("mock-provider");
-    std::fs::write(
-        &binary,
-        r#"#!/usr/bin/env python3
-import json, os, sys, time
+    let fixture = Fixture::new("steer");
+    let binary = fixture.mock_provider(
+        r#"import json, os, sys, time
 def send(value):
     print(json.dumps(value), flush=True)
 for line in sys.stdin:
@@ -49,9 +31,7 @@ for line in sys.stdin:
         send({'method': 'turn/completed', 'params': {'turn': {'status': 'completed'}}})
         break
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let store = Store::open(&fixture.0.join("sessions.db")).unwrap();
     let summary = store.create("codex", fixture.0.to_str().unwrap()).unwrap();
     let session = summary.id;

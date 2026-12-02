@@ -1,13 +1,6 @@
+use super::mock_provider::Fixture;
 use super::*;
 use monocode_core::transcript::Role as RowRole;
-use std::{os::unix::fs::PermissionsExt, path::PathBuf};
-
-struct Fixture(PathBuf);
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 #[test]
 fn silent_provider_visual_is_saved_and_acknowledged_before_streaming_resumes() {
@@ -21,12 +14,7 @@ fn visualize_command_sends_required_workflow_and_keeps_the_visible_request() {
 }
 
 fn visual_turn(request: Option<&str>) {
-    let fixture = Fixture(std::env::temp_dir().join(format!(
-        "monocode-runtime-visual-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
-    )));
-    std::fs::create_dir_all(&fixture.0).unwrap();
+    let fixture = Fixture::new("visual");
     let prompt = match request {
         Some("") => "/visualize".to_owned(),
         Some(request) => format!("/visualize {request}"),
@@ -38,9 +26,7 @@ fn visual_turn(request: Option<&str>) {
         prepared_prompt.as_ref().unwrap_or(&prompt),
     )
     .unwrap();
-    let binary = fixture.0.join("mock-provider");
-    std::fs::write(&binary, r#"#!/usr/bin/env python3
-import json, os, socket, sys, time
+    let binary = fixture.mock_provider(r#"import json, os, socket, sys, time
 def send(value):
     print(json.dumps(value), flush=True)
 for line in sys.stdin:
@@ -83,8 +69,7 @@ for line in sys.stdin:
         send({'method': 'item/agentMessage/delta', 'params': {'itemId': 'after', 'delta': 'After the visual.'}})
         send({'method': 'turn/completed', 'params': {'turn': {'status': 'completed'}}})
         break
-"#).unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+"#);
     let store = Store::open(&fixture.0.join("sessions.db")).unwrap();
     let summary = store.create("codex", fixture.0.to_str().unwrap()).unwrap();
     let session = summary.id;
