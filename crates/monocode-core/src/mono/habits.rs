@@ -1,6 +1,7 @@
 //! The React Mono habit schedule, claiming and run-history policy.
 use super::files;
-use chrono::{DateTime, Datelike, Duration, Local, Timelike};
+use crate::schedule;
+use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 pub const MAX: usize = 20;
@@ -25,92 +26,54 @@ pub struct Schedule {
     pub schedule_kind: String,
     #[serde(default)]
     pub minute: u32,
-    #[serde(default = "nine")]
+    #[serde(default = "schedule::default_time")]
     pub time: String,
-    #[serde(default = "monday")]
+    #[serde(default = "schedule::default_day_of_week")]
     pub day_of_week: u32,
-}
-fn nine() -> String {
-    "09:00".into()
-}
-fn monday() -> u32 {
-    1
 }
 impl Default for Schedule {
     fn default() -> Self {
         Self {
-            schedule_kind: "daily".into(),
+            schedule_kind: schedule::ScheduleKind::Daily.id().into(),
             minute: 0,
-            time: nine(),
-            day_of_week: 1,
+            time: schedule::default_time(),
+            day_of_week: schedule::DEFAULT_DAY_OF_WEEK,
         }
     }
 }
 impl Schedule {
     pub fn validate(&self) -> Result<(), String> {
-        let (h, m) = self.time.split_once(':').ok_or("Time must be HH:MM")?;
-        if !["hourly", "daily", "weekdays", "weekly"].contains(&self.schedule_kind.as_str())
-            || h.len() != 2
-            || m.len() != 2
-            || h.parse::<u32>().ok().is_none_or(|h| h > 23)
-            || m.parse::<u32>().ok().is_none_or(|m| m > 59)
-            || self.minute > 59
-            || self.day_of_week > 6
-        {
-            return Err("Choose hourly, daily, weekdays or weekly, a valid 24-hour time, minute 0–59 and weekday 0–6".into());
-        }
+        schedule::validate(
+            &self.schedule_kind,
+            i64::from(self.minute),
+            &self.time,
+            i64::from(self.day_of_week),
+        )?;
         Ok(())
     }
     pub fn label(&self) -> String {
-        match self.schedule_kind.as_str() {
-            "hourly" => format!("Hourly at :{:02}", self.minute),
-            "weekdays" => format!("Weekdays at {}", self.time),
-            "weekly" => format!(
-                "{} at {}",
-                [
-                    "Sunday",
-                    "Monday",
-                    "Tuesday",
-                    "Wednesday",
-                    "Thursday",
-                    "Friday",
-                    "Saturday"
-                ][self.day_of_week.min(6) as usize],
-                self.time
-            ),
-            _ => format!("Daily at {}", self.time),
-        }
+        schedule::label(
+            &self.schedule_kind,
+            self.minute,
+            &self.time,
+            self.day_of_week,
+        )
     }
     pub fn next(&self, after: u64) -> Result<u64, String> {
         self.validate()?;
-        let start = DateTime::from_timestamp_millis(after as i64)
-            .ok_or("Invalid schedule date")?
-            .with_timezone(&Local);
-        let hour = self.time[..2].parse::<u32>().unwrap();
-        let minute = self.time[3..].parse::<u32>().unwrap();
-        // Iterate real minutes across DST transitions. Wall-clock predicates
-        // avoid invalid or duplicated local-time arithmetic.
-        let mut at =
-            start.with_second(0).unwrap().with_nanosecond(0).unwrap() + Duration::minutes(1);
-        for _ in 0..8 * 24 * 60 {
-            let day = at.weekday().num_days_from_sunday();
-            let matches = if self.schedule_kind == "hourly" {
-                at.minute() == self.minute
-            } else {
-                at.hour() == hour
-                    && at.minute() == minute
-                    && match self.schedule_kind.as_str() {
-                        "weekdays" => (1..=5).contains(&day),
-                        "weekly" => day == self.day_of_week,
-                        _ => true,
-                    }
-            };
-            if matches {
-                return Ok(at.timestamp_millis().max(0) as u64);
-            }
-            at += Duration::minutes(1);
-        }
-        Err("No next habit run found".into())
+        let after = i64::try_from(after).map_err(|_| "Invalid schedule date")?;
+        DateTime::from_timestamp_millis(after).ok_or("Invalid schedule date")?;
+        Ok(self.next_in_tz(&Local, after).max(0) as u64)
+    }
+    pub fn next_in_tz<Tz: chrono::TimeZone>(&self, tz: &Tz, after: i64) -> i64 {
+        schedule::next_at_in_tz(
+            tz,
+            &self.schedule_kind,
+            i64::from(self.minute),
+            &self.time,
+            i64::from(self.day_of_week),
+            after,
+        )
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

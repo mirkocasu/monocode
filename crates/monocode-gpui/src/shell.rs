@@ -13095,10 +13095,6 @@ mod tests {
         let (window, _, _) = window(cx);
         window
             .update(cx, |shell, w, cx| {
-                shell.automation_state.service = Some(Arc::new(Mutex::new(
-                    monocode_core::automations::Service::open(std::path::Path::new(":memory:"))
-                        .unwrap(),
-                )));
                 shell.open_automations(w, cx);
             })
             .unwrap();

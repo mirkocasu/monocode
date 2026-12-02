@@ -266,6 +266,35 @@ pub fn changed_notes(
     found
 }
 
+/// Unfiltered open-item view used by heartbeat digests so Inbox UI filters
+/// ("assigned to me", hidden teams/projects, status toggles) never hide work.
+pub fn digest_view_state() -> crate::inbox::ViewState {
+    let mut state = crate::inbox::ViewState::default();
+    state.filters.status.open = true;
+    state.filters.status.draft = true;
+    state
+}
+
+/// Fetches open non-tracker Inbox items for a Mono's assigned projects without
+/// reading the Inbox UI's persisted `ViewState`.
+pub fn fetch_inbox(data_dir: &Path, projects: &[String]) -> Vec<crate::inbox::Item> {
+    let Some(cwd) = projects.first() else {
+        return Vec::new();
+    };
+    let providers: Vec<_> = crate::inbox::Provider::ALL
+        .into_iter()
+        .filter(|provider| !provider.is_tracker())
+        .collect();
+    let service = crate::inbox::Service {
+        data_dir: data_dir.to_path_buf(),
+        cwd: cwd.into(),
+    };
+    let paths: Vec<std::path::PathBuf> = projects.iter().map(Into::into).collect();
+    service
+        .list_providers(&providers, &paths, &digest_view_state())
+        .items
+}
+
 /// One line per changed inbox item; a large PR still costs one line. Only items
 /// tied to an assigned checkout: tracker issues (Linear, Jira) have none.
 pub fn changed_inbox(
@@ -672,5 +701,16 @@ mod tests {
         assert!(text.contains("(sessionId 7) · idle 3h"));
         assert!(text.contains("+2 more"));
         assert!(text.contains("Proposed fixing clippy"));
+    }
+
+    #[test]
+    fn digest_view_state_is_unfiltered_and_open_only() {
+        let state = digest_view_state();
+        assert!(!state.filters.assigned_to_me);
+        assert!(state.filters.hidden_projects.is_empty());
+        assert!(state.hidden_linear_teams.is_empty());
+        assert!(state.hidden_jira_projects.is_empty());
+        assert_eq!(state.filters.fetch_state(), "open");
+        assert!(fetch_inbox(Path::new("/nonexistent"), &[]).is_empty());
     }
 }

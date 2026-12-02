@@ -4,16 +4,7 @@
 use super::*;
 use crate::popover::{Menu, MenuAction, MenuEvent, MenuItem, Popover, menu_popover};
 use crate::ui::icon;
-use monocode_core::inbox::Provider;
-
-/// Scheduled first, then one entry per Inbox provider.
-fn categories() -> impl Iterator<Item = (&'static str, &'static str, Option<Provider>)> {
-    std::iter::once(("time", "Scheduled", None)).chain(
-        Provider::ALL
-            .into_iter()
-            .map(|provider| (provider.id(), provider.name(), Some(provider))),
-    )
-}
+use monocode_core::{automations::TriggerKind, inbox::Provider};
 
 struct SearchHeader {
     input: Entity<Input>,
@@ -55,7 +46,13 @@ impl TriggerMenu {
             search.clone().into(),
             header.input.read(cx).focus_handle(cx),
         )];
-        for (kind, label, provider) in categories() {
+        for trigger_kind in TriggerKind::all() {
+            let kind = trigger_kind.id();
+            let label = trigger_kind.label();
+            let provider = match trigger_kind {
+                TriggerKind::Time => None,
+                TriggerKind::Provider(provider) => Some(provider),
+            };
             if !label.to_lowercase().contains(&query) {
                 continue;
             }
@@ -154,12 +151,10 @@ impl Automations {
         self.trigger_connections = connected;
     }
     pub(super) fn open_trigger_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.is_none()
-            || self
-                .editor
-                .as_ref()
-                .and_then(|editor| editor.draft.triggers.as_ref())
-                .is_some_and(|triggers| triggers.len() >= 20)
+        if self
+            .editor
+            .as_ref()
+            .is_none_or(|editor| editor.draft.triggers.len() >= automations::MAX_TRIGGERS)
         {
             return;
         }

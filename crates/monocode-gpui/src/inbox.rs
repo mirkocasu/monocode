@@ -54,34 +54,21 @@ struct PollDue {
     detail: bool,
 }
 
-/// None while the app is hidden, which polls only for the event automations
-/// that need the Inbox's items.
-fn poll_due(
-    visibility: Visibility,
-    background: bool,
-    active: bool,
-    since_refresh: Duration,
-) -> Option<PollDue> {
-    if !visibility.is_visible() && !background {
+/// None while the app is hidden: event automations poll on their own.
+fn poll_due(visibility: Visibility, active: bool, since_refresh: Duration) -> Option<PollDue> {
+    if !visibility.is_visible() {
         return None;
     }
     Some(PollDue {
         list: since_refresh >= Duration::from_secs(if active { 120 } else { 300 }),
-        detail: active && visibility.is_visible(),
+        detail: active,
     })
-}
-
-/// Whether the Inbox has ever been fed by a provider, so it is worth polling
-/// before anyone opens it.
-pub(crate) fn used_before(store: &Database) -> bool {
-    locked(store).is_ok_and(|db| ViewState::load(&db).seen.seeded)
 }
 
 pub(crate) enum Event {
     Close,
     OpenSession(i64),
     StartSession { item: Box<Item>, prompt: String },
-    ItemsChanged(Vec<Item>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -147,8 +134,6 @@ pub(crate) struct Inbox {
     tab: Tab,
     loading: bool,
     detail_loading: bool,
-    /// Event automations need the Inbox's items even while the app is hidden.
-    background: bool,
     /// What the last detail load showed changed, or failed.
     detail_stale: bool,
     extra_loading: bool,
@@ -186,7 +171,6 @@ pub(crate) struct Inbox {
     resize_start: Option<(f32, f32)>,
     active: bool,
     refresh_queued: bool,
-    notifications: model::NotificationTracker,
     last_refresh: Instant,
     /// Whether a view-state change still needs to be written.
     save_dirty: bool,
@@ -386,12 +370,9 @@ impl Inbox {
                 Duration::from_secs(30),
                 Rule::Always,
                 |this: &mut Self, tick, cx| {
-                    let Some(due) = poll_due(
-                        tick.visibility,
-                        this.background,
-                        this.active,
-                        this.last_refresh.elapsed(),
-                    ) else {
+                    let Some(due) =
+                        poll_due(tick.visibility, this.active, this.last_refresh.elapsed())
+                    else {
                         return Next::Idle;
                     };
                     if due.list {
@@ -447,7 +428,6 @@ impl Inbox {
             tab: Tab::Summary,
             loading: false,
             detail_loading: false,
-            background: false,
             detail_stale: true,
             extra_loading: false,
             posting: false,
@@ -484,7 +464,6 @@ impl Inbox {
             resize_start: None,
             active: false,
             refresh_queued: false,
-            notifications: model::NotificationTracker::default(),
             last_refresh: Instant::now(),
             save_dirty: false,
             save_timer: None,
@@ -559,11 +538,6 @@ impl Inbox {
         cx.notify();
     }
 
-    /// Whether the app polls the Inbox while hidden.
-    pub(crate) fn set_background(&mut self, background: bool) {
-        self.background = background;
-    }
-
     pub(crate) fn unread_count(&self) -> usize {
         self.unread
     }
@@ -626,7 +600,6 @@ impl Inbox {
                     return;
                 }
                 let snapshot = merge(&this.snapshot, snapshot);
-                let appeared = this.notifications.observe(&snapshot, scope);
                 this.state.seen.seed(&snapshot.items);
                 this.set_snapshot(snapshot);
                 this.connections
@@ -658,7 +631,6 @@ impl Inbox {
                     this.state.source = source;
                 }
                 this.save(cx);
-                cx.emit(Event::ItemsChanged(appeared));
                 if this.selected.is_some()
                     && this
                         .item()
@@ -1261,25 +1233,17 @@ impl Inbox {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_hidden_app_polls_the_inbox_only_for_event_automations() {
+    fn a_hidden_app_does_not_poll_the_inbox_view() {
         let waited = Duration::from_secs(400);
-        assert_eq!(poll_due(Visibility::Hidden, false, true, waited), None);
+        assert_eq!(poll_due(Visibility::Hidden, true, waited), None);
         assert_eq!(
-            poll_due(Visibility::Hidden, true, true, waited),
-            Some(PollDue {
-                list: true,
-                detail: false
-            }),
-            "the list for automations, never the open item's details"
-        );
-        assert_eq!(
-            poll_due(Visibility::Inactive, false, true, Duration::from_secs(60)),
+            poll_due(Visibility::Inactive, true, Duration::from_secs(60)),
             Some(PollDue {
                 list: false,
                 detail: true
             })
         );
-        let closed = poll_due(Visibility::Active, false, false, Duration::from_secs(200));
+        let closed = poll_due(Visibility::Active, false, Duration::from_secs(200));
         assert_eq!(
             closed,
             Some(PollDue {
@@ -1288,20 +1252,6 @@ mod tests {
             }),
             "a closed Inbox refreshes every five minutes"
         );
-    }
-
-    #[test]
-    fn an_inbox_nobody_fed_is_not_polled_before_it_is_opened() {
-        let store = std::sync::Arc::new(std::sync::Mutex::new(
-            monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
-        ));
-        assert!(!used_before(&store));
-        let mut state = ViewState::default();
-        state
-            .seen
-            .seed(&[item("github", 1, "2026-01-01T00:00:00Z")]);
-        state.save(&store.lock().unwrap()).unwrap();
-        assert!(used_before(&store));
     }
 
     use super::*;

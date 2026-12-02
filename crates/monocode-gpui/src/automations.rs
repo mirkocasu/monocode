@@ -15,18 +15,12 @@ use gpui::{
 };
 use monocode_core::{
     agent::control,
-    automations::{
-        self, Automation, AutomationRun, AutomationTrigger, AutomationUpsert, DueAutomationRun,
-        Service,
-    },
+    automations::{self, Automation, AutomationRun, AutomationTrigger, DueAutomationRun},
     provider::Kind,
     session_groups::Folder,
 };
 use serde::Deserialize;
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
+use std::collections::HashMap;
 
 mod editor;
 mod gallery;
@@ -67,16 +61,19 @@ struct Template {
     name: String,
     description: String,
     prompt: String,
-    trigger: serde_json::Value,
-    trigger_label: String,
+    trigger: AutomationTrigger,
 }
 struct TriggerFields {
     id: String,
     repos: Entity<Input>,
-    actor: Entity<Input>,
+}
+struct RefreshData {
+    list: Vec<Automation>,
+    runs: Vec<AutomationRun>,
+    warning: Option<String>,
 }
 struct Editor {
-    draft: AutomationUpsert,
+    draft: Automation,
     name: Entity<Input>,
     prompt: Entity<Input>,
     completion: Entity<crate::composer_completion::Completion>,
@@ -118,8 +115,7 @@ struct ChoiceMenu {
 }
 
 pub(crate) struct Automations {
-    service: Arc<Mutex<Service>>,
-    database: Option<Database>,
+    database: Database,
     cwd: String,
     projects: Vec<String>,
     appearances: HashMap<String, monocode_core::project_appearance::ProjectAppearance>,
@@ -166,7 +162,7 @@ impl Focusable for Automations {
 }
 impl Automations {
     pub(crate) fn new(
-        service: Arc<Mutex<Service>>,
+        database: Database,
         cwd: String,
         projects: Vec<String>,
         cx: &mut Context<Self>,
@@ -177,8 +173,7 @@ impl Automations {
         // The model settings follow where Preferences place the model controls.
         let preferences = cx.observe_global::<crate::settings::Preferences>(|_, cx| cx.notify());
         let mut this = Self {
-            service,
-            database: None,
+            database,
             cwd,
             projects,
             appearances: HashMap::new(),
@@ -228,11 +223,6 @@ impl Automations {
     fn report(&mut self, error: String) {
         self.error = Some(error);
         self.refresh_failed = false;
-    }
-    /// The folders load with the next [`Self::set_context`], which every
-    /// open sends.
-    pub(crate) fn set_database(&mut self, database: Database) {
-        self.database = Some(database);
     }
     pub(crate) fn set_appearances(
         &mut self,
@@ -310,20 +300,23 @@ impl Automations {
         cx.notify();
     }
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
-        let service = self.service.clone();
+        let database = self.database.clone();
         let selected = self.selected.clone();
         let selected_for_work = selected.clone();
         let work = cx.background_executor().spawn(async move {
-            let mut service = service
-                .lock()
-                .map_err(|_| "Automations unavailable".to_string())?;
-            let list = service.list()?;
+            let mut db = locked(&database)?;
+            let mut service = db.automations()?;
+            let (list, warning) = service.list_report()?;
             let runs = selected_for_work
                 .as_deref()
                 .map(|id| service.runs(id))
                 .transpose()?
                 .unwrap_or_default();
-            Ok::<_, String>((list, runs))
+            Ok::<_, String>(RefreshData {
+                list,
+                runs,
+                warning,
+            })
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -334,19 +327,22 @@ impl Automations {
     fn refreshed(
         &mut self,
         selected: Option<String>,
-        result: Result<(Vec<Automation>, Vec<AutomationRun>), String>,
+        result: Result<RefreshData, String>,
         cx: &mut Context<Self>,
     ) {
         self.loading = false;
         match result {
-            Ok((list, runs)) => {
-                if self.refresh_failed {
+            Ok(data) => {
+                if let Some(warning) = data.warning {
+                    self.report(warning);
+                    self.refresh_failed = true;
+                } else if self.refresh_failed {
                     self.error = None;
                     self.refresh_failed = false;
                 }
-                self.automations = list;
+                self.automations = data.list;
                 if self.selected == selected {
-                    self.runs = runs;
+                    self.runs = data.runs;
                 }
                 if self
                     .selected
@@ -368,9 +364,7 @@ impl Automations {
         cx.notify();
     }
     fn load_folders(&mut self, cx: &mut Context<Self>) {
-        let Some(database) = self.database.clone() else {
-            return;
-        };
+        let database = self.database.clone();
         let cwd = self
             .editor
             .as_ref()
@@ -417,23 +411,15 @@ impl Automations {
             .or_else(|| preferences.and_then(|p| p.default_models.get(kind.id())))
             .cloned()
             .unwrap_or_default();
-        let mut draft = AutomationUpsert::new(self.cwd.clone(), kind.id().into(), model);
+        let mut draft = Automation::new(self.cwd.clone(), kind.id().into(), model);
         if let Some(template) = template {
             draft.name = template.name;
             draft.prompt = template.prompt;
-            let kind = template.trigger["kind"].as_str().unwrap_or("time");
-            let event = template.trigger["event"].as_str().unwrap_or("weekdays");
-            let mut trigger = AutomationTrigger::new(kind, event);
-            if let Some(value) = template.trigger["time"].as_str() {
-                trigger.time = value.into();
+            let mut trigger = template.trigger;
+            if trigger.id.is_empty() {
+                trigger.id = monocode_core::util::ids::new_id();
             }
-            if let Some(value) = template.trigger["dayOfWeek"].as_i64() {
-                trigger.day_of_week = value;
-            }
-            if let Some(value) = template.trigger["minute"].as_i64() {
-                trigger.minute = value;
-            }
-            draft.triggers = Some(vec![trigger]);
+            draft.triggers = vec![trigger];
         }
         self.selected = None;
         self.runs.clear();
@@ -443,13 +429,13 @@ impl Automations {
         let Some(automation) = self.automations.iter().find(|a| a.id == id) else {
             return;
         };
-        let draft = AutomationUpsert::from_automation(automation);
+        let draft = automation.clone();
         self.selected = Some(id);
         self.runs.clear();
         self.set_editor(draft, true, cx);
         self.refresh(cx);
     }
-    fn set_editor(&mut self, draft: AutomationUpsert, saved: bool, cx: &mut Context<Self>) {
+    fn set_editor(&mut self, draft: Automation, saved: bool, cx: &mut Context<Self>) {
         let name = cx.new(|cx| {
             let mut input = Input::new(cx)
                 .single_line(25.)
@@ -472,14 +458,9 @@ impl Automations {
             input
         });
         let completion = cx.new(|cx| {
-            let completion =
-                crate::composer_completion::Completion::new(prompt.clone(), draft.cwd.clone(), cx)
-                    .inline_field();
-            if let Some(store) = &self.database {
-                completion.with_store(store.clone())
-            } else {
-                completion
-            }
+            crate::composer_completion::Completion::new(prompt.clone(), draft.cwd.clone(), cx)
+                .inline_field()
+                .with_store(self.database.clone())
         });
         completion.update(cx, |completion, cx| {
             completion.set_provider(&draft.harness, cx)
@@ -521,7 +502,7 @@ impl Automations {
         let Some(editor) = &mut self.editor else {
             return;
         };
-        let triggers = editor.draft.triggers.clone().unwrap_or_default();
+        let triggers = editor.draft.triggers.clone();
         editor
             .fields
             .retain(|fields| triggers.iter().any(|t| t.id == fields.id));
@@ -529,51 +510,35 @@ impl Automations {
             if editor.fields.iter().any(|f| f.id == trigger.id) {
                 continue;
             }
-            let field = |label: &str, placeholder: &str, text: String, cx: &mut Context<Self>| {
-                cx.new(|cx| {
-                    let mut input = Input::field(
-                        label.to_string(),
-                        placeholder.to_string(),
-                        content(0.35),
-                        cx,
-                    );
-                    input.set_text_silently(text, cx);
-                    input
-                })
-            };
-            let repos = field(
-                "Trigger repositories",
-                "Any repository",
-                trigger
-                    .repos
-                    .iter()
-                    .chain(std::iter::once(&trigger.repo))
-                    .filter(|s| !s.is_empty())
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                cx,
-            );
-            let actor = field("Trigger actor", "Anyone", trigger.actor, cx);
-            for input in [&repos, &actor] {
-                editor._subscriptions.push(cx.subscribe(
-                    input,
-                    |this, _, _: &input::Changed, cx| {
-                        if let Some(e) = &mut this.editor {
-                            e.edit();
-                        }
-                        cx.notify();
-                    },
-                ));
-            }
+            let repos_text = trigger
+                .repos
+                .iter()
+                .chain(std::iter::once(&trigger.repo))
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let repos = cx.new(|cx| {
+                let mut input =
+                    Input::field("Trigger repositories", "Any repository", content(0.35), cx);
+                input.set_text_silently(repos_text, cx);
+                input
+            });
+            editor
+                ._subscriptions
+                .push(cx.subscribe(&repos, |this, _, _: &input::Changed, cx| {
+                    if let Some(e) = &mut this.editor {
+                        e.edit();
+                    }
+                    cx.notify();
+                }));
             editor.fields.push(TriggerFields {
                 id: trigger.id,
                 repos,
-                actor,
             });
         }
     }
-    fn collected(&self, cx: &App) -> Option<AutomationUpsert> {
+    fn collected(&self, cx: &App) -> Option<Automation> {
         let editor = self.editor.as_ref()?;
         let mut draft = editor.draft.clone();
         draft.name = editor.name.read(cx).text().trim().to_string();
@@ -582,8 +547,9 @@ impl Automations {
             .completion
             .read(cx)
             .expand_mentions(editor.prompt.read(cx).text());
-        for trigger in draft.triggers.get_or_insert_with(Vec::new) {
+        for trigger in &mut draft.triggers {
             trigger.time = trigger.time.trim().to_string();
+            trigger.actor = "anyone".into();
             if let Some(fields) = editor.fields.iter().find(|f| f.id == trigger.id) {
                 trigger.repo.clear();
                 trigger.repos = fields
@@ -595,7 +561,6 @@ impl Automations {
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
                     .collect();
-                trigger.actor = fields.actor.read(cx).text().trim().to_string();
             }
         }
         draft.sync_triggers(monocode_core::time::now_ms() as i64);
@@ -611,13 +576,10 @@ impl Automations {
         let revision = self.editor.as_ref().map_or(0, |editor| editor.revision);
         self.saving = true;
         self.error = None;
-        let service = self.service.clone();
-        let work = cx.background_executor().spawn(async move {
-            service
-                .lock()
-                .map_err(|_| "Automations unavailable".to_string())?
-                .upsert(draft)
-        });
+        let database = self.database.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { locked(&database)?.automations()?.upsert(draft) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| this.saved(revision, result, cx));
@@ -635,11 +597,11 @@ impl Automations {
                 if let Some(editor) = &mut self.editor {
                     editor.saved = true;
                     if editor.revision == revision {
-                        editor.draft = AutomationUpsert::from_automation(&saved);
+                        editor.draft = saved;
                         editor.dirty = false;
                         editor.edited = false;
                     } else {
-                        editor.draft.id = saved.id.clone();
+                        editor.draft.id = saved.id;
                     }
                 }
                 self.rebuild_trigger_fields(cx);
@@ -650,13 +612,10 @@ impl Automations {
         cx.notify();
     }
     fn toggle(&mut self, id: String, enabled: bool, cx: &mut Context<Self>) {
-        let service = self.service.clone();
-        let work = cx.background_executor().spawn(async move {
-            service
-                .lock()
-                .map_err(|_| "Automations unavailable".to_string())?
-                .set_enabled(&id, enabled)
-        });
+        let database = self.database.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { locked(&database)?.automations()?.set_enabled(&id, enabled) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| this.toggled(result, cx));
@@ -690,11 +649,10 @@ impl Automations {
             return;
         };
         self.running = true;
-        let service = self.service.clone();
+        let database = self.database.clone();
         let work = cx.background_executor().spawn(async move {
-            let run = service
-                .lock()
-                .map_err(|_| "Automations unavailable".to_string())?
+            let run = locked(&database)?
+                .automations()?
                 .run_now(&automation.id, monocode_core::time::now_ms() as i64)?;
             Ok::<_, String>(DueAutomationRun { automation, run })
         });
@@ -735,13 +693,10 @@ impl Automations {
         let Some(id) = self.selected.clone() else {
             return;
         };
-        let service = self.service.clone();
-        let work = cx.background_executor().spawn(async move {
-            service
-                .lock()
-                .map_err(|_| "Automations unavailable".to_string())?
-                .delete(&id)
-        });
+        let database = self.database.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { locked(&database)?.automations()?.delete(&id) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -1280,22 +1235,28 @@ mod tests {
     use gpui::{TestAppContext, WindowHandle};
 
     fn open(cx: &mut TestAppContext) -> (WindowHandle<Automations>, Vec<Automation>) {
-        let mut service = Service::open(std::path::Path::new(":memory:")).unwrap();
+        let database: Database = std::sync::Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        ));
         let saved = ["Nightly review", "Weekly digest"]
             .into_iter()
             .map(|name| {
-                let mut draft =
-                    AutomationUpsert::new("/work/app".into(), "codex".into(), "".into());
+                let mut draft = Automation::new("/work/app".into(), "codex".into(), "".into());
                 draft.name = name.into();
                 draft.prompt = format!("{name} prompt");
-                draft.triggers = Some(vec![AutomationTrigger::new("time", "weekdays")]);
-                service.upsert(draft).unwrap()
+                draft.triggers = vec![AutomationTrigger::new("time", "weekdays")];
+                draft.sync_triggers(monocode_core::time::now_ms() as i64);
+                locked(&database)
+                    .unwrap()
+                    .automations()
+                    .unwrap()
+                    .upsert(draft)
+                    .unwrap()
             })
             .collect();
-        let service = Arc::new(Mutex::new(service));
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |_, cx| {
-                cx.new(|cx| Automations::new(service, "/work/app".into(), vec![], cx))
+                cx.new(|cx| Automations::new(database, "/work/app".into(), vec![], cx))
             })
             .unwrap()
         });
@@ -1306,8 +1267,9 @@ mod tests {
     #[gpui::test]
     fn each_open_reads_the_folders_and_says_when_it_cannot(cx: &mut TestAppContext) {
         let (window, _) = open(cx);
-        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
-        let database: Database = Arc::new(Mutex::new(store));
+        let database = window
+            .read_with(cx, |view, _| view.database.clone())
+            .unwrap();
         let reopen = |cx: &mut TestAppContext| {
             window
                 .update(cx, |view, _, cx| {
@@ -1316,9 +1278,6 @@ mod tests {
                 .unwrap();
             cx.run_until_parked();
         };
-        window
-            .update(cx, |view, _, _| view.set_database(database.clone()))
-            .unwrap();
         reopen(cx);
         window
             .update(cx, |view, _, _| assert!(view.folders.is_empty()))
@@ -1362,6 +1321,21 @@ mod tests {
             .update(cx, |view, _, _| {
                 assert!(!view.templates.is_empty());
                 assert!(view.error.is_none());
+                for template in &view.templates {
+                    assert!(
+                        automations::TriggerKind::parse(&template.trigger.kind).is_some(),
+                        "unknown trigger kind in {}",
+                        template.id
+                    );
+                    let choices = automations::trigger_choices(&template.trigger.kind);
+                    assert!(
+                        choices.iter().any(|(id, _)| id == &template.trigger.event),
+                        "unknown trigger event {} in {}",
+                        template.trigger.event,
+                        template.id
+                    );
+                    assert!(!template.trigger.label().is_empty());
+                }
             })
             .unwrap();
     }
@@ -1427,7 +1401,15 @@ mod tests {
         window
             .update(cx, |view, _, cx| {
                 view.toggled(Err("database busy".into()), cx);
-                view.refreshed(None, Ok((saved.clone(), vec![])), cx);
+                view.refreshed(
+                    None,
+                    Ok(RefreshData {
+                        list: saved.clone(),
+                        runs: vec![],
+                        warning: None,
+                    }),
+                    cx,
+                );
                 assert_eq!(
                     view.error.as_deref(),
                     Some("database busy"),
@@ -1438,7 +1420,15 @@ mod tests {
 
                 view.refreshed(None, Err("busy".into()), cx);
                 assert_eq!(view.error.as_deref(), Some("busy"));
-                view.refreshed(None, Ok((saved.clone(), vec![])), cx);
+                view.refreshed(
+                    None,
+                    Ok(RefreshData {
+                        list: saved.clone(),
+                        runs: vec![],
+                        warning: None,
+                    }),
+                    cx,
+                );
                 assert!(view.error.is_none(), "so does the next good refresh");
             })
             .unwrap();
@@ -1473,5 +1463,40 @@ mod tests {
                 assert!(!editor.dirty && !editor.edited);
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn saving_legacy_automation_with_hidden_actor_normalizes_it_to_anyone(cx: &mut TestAppContext) {
+        let (window, _) = open(cx);
+        let legacy_id = window
+            .update(cx, |view, _, cx| {
+                let mut legacy = Automation::new("/work/app".into(), "codex".into(), "".into());
+                legacy.name = "Legacy actor".into();
+                legacy.prompt = "Review PR".into();
+                let mut trigger = AutomationTrigger::new("github", "pull_request_opened");
+                trigger.actor = "alice".into();
+                legacy.triggers = vec![trigger];
+                legacy.sync_triggers(monocode_core::time::now_ms() as i64);
+                let id = legacy.id.clone();
+                view.automations.push(legacy);
+                view.select(id.clone(), cx);
+                let collected = view.collected(cx).unwrap();
+                assert_eq!(collected.triggers[0].actor, "anyone");
+                id
+            })
+            .unwrap();
+        let saved = window
+            .update(cx, |view, _, cx| {
+                let draft = view.collected(cx).unwrap();
+                locked(&view.database)
+                    .unwrap()
+                    .automations()
+                    .unwrap()
+                    .upsert(draft)
+                    .unwrap()
+            })
+            .unwrap();
+        assert_eq!(saved.id, legacy_id);
+        assert_eq!(saved.triggers[0].actor, "anyone");
     }
 }

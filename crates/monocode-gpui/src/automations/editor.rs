@@ -37,30 +37,7 @@ fn options(values: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 pub(super) fn events(kind: &str) -> Vec<(String, String)> {
-    options(match kind {
-        "time" => &[
-            ("hourly", "Hourly"),
-            ("daily", "Daily"),
-            ("weekdays", "Weekdays"),
-            ("weekly", "Weekly"),
-        ],
-        "github" => &[
-            ("draft_opened", "Draft opened"),
-            ("pull_request_opened", "Pull request opened"),
-            ("issue_opened", "Issue opened"),
-        ],
-        "gitlab" => &[
-            ("merge_request_opened", "Merge request opened"),
-            ("issue_opened", "Issue opened"),
-        ],
-        "linear" => &[("issue_created", "Issue created")],
-        "jira" => &[("issue_created", "Issue appeared")],
-        "azuredevops" => &[
-            ("pull_request_appeared", "Pull request appeared"),
-            ("work_item_appeared", "Work item appeared"),
-        ],
-        _ => &[],
-    })
+    automations::trigger_choices(kind)
 }
 fn section(label: &'static str) -> gpui::Div {
     div()
@@ -175,25 +152,26 @@ impl Automations {
             }
             Choice::Conversation => editor.draft.reuse_session = value == "reuse",
             Choice::Folder => editor.draft.session_folder_id = value,
-            Choice::Grace => editor.draft.missed_run_grace_minutes = value.parse().unwrap_or(720),
+            Choice::Grace => {
+                editor.draft.missed_run_grace_minutes = value
+                    .parse()
+                    .unwrap_or(automations::DEFAULT_MISSED_RUN_GRACE_MINUTES)
+            }
             Choice::ModelSetting(key) => {
                 set_control_value(&mut editor.draft, key, value);
             }
             Choice::AddTrigger => {
-                if let Some((kind, event)) = value.split_once(':') {
-                    let triggers = editor.draft.triggers.get_or_insert_with(Vec::new);
-                    if triggers.len() < 20 {
-                        triggers.push(AutomationTrigger::new(kind, event));
-                    }
+                if let Some((kind, event)) = value.split_once(':')
+                    && editor.draft.triggers.len() < automations::MAX_TRIGGERS
+                {
+                    editor
+                        .draft
+                        .triggers
+                        .push(AutomationTrigger::new(kind, event));
                 }
             }
             Choice::TriggerEvent(id) => {
-                if let Some(trigger) = editor
-                    .draft
-                    .triggers
-                    .as_mut()
-                    .and_then(|ts| ts.iter_mut().find(|t| t.id == id))
-                {
+                if let Some(trigger) = editor.draft.triggers.iter_mut().find(|t| t.id == id) {
                     trigger.event = value.clone();
                     if trigger.kind == "time" {
                         trigger.schedule_kind = value;
@@ -201,32 +179,17 @@ impl Automations {
                 }
             }
             Choice::Minute(id) => {
-                if let Some(trigger) = editor
-                    .draft
-                    .triggers
-                    .as_mut()
-                    .and_then(|ts| ts.iter_mut().find(|t| t.id == id))
-                {
+                if let Some(trigger) = editor.draft.triggers.iter_mut().find(|t| t.id == id) {
                     trigger.minute = value.parse().unwrap_or(0);
                 }
             }
             Choice::Time(id) => {
-                if let Some(trigger) = editor
-                    .draft
-                    .triggers
-                    .as_mut()
-                    .and_then(|ts| ts.iter_mut().find(|t| t.id == id))
-                {
+                if let Some(trigger) = editor.draft.triggers.iter_mut().find(|t| t.id == id) {
                     trigger.time = value;
                 }
             }
             Choice::Weekday(id) => {
-                if let Some(trigger) = editor
-                    .draft
-                    .triggers
-                    .as_mut()
-                    .and_then(|ts| ts.iter_mut().find(|t| t.id == id))
-                {
+                if let Some(trigger) = editor.draft.triggers.iter_mut().find(|t| t.id == id) {
                     trigger.day_of_week = value.parse().unwrap_or(1);
                 }
             }
@@ -394,28 +357,13 @@ impl Automations {
                         )),
                 );
         } else {
-            sentence = sentence
-                .child(self.select_control(
-                    ("trigger-event", index),
-                    automations::event_label(&trigger.kind, &trigger.event),
-                    Choice::TriggerEvent(id.clone()),
-                    events(&trigger.kind),
-                    cx,
-                ))
-                .child("by");
-            if let Some(fields) = fields {
-                sentence = sentence.child(
-                    div()
-                        .w(px(80.))
-                        .h(px(28.))
-                        .rounded(px(6.))
-                        .bg(content(0.1))
-                        .px(px(8.))
-                        .flex()
-                        .items_center()
-                        .child(fields.actor.clone()),
-                );
-            }
+            sentence = sentence.child(self.select_control(
+                ("trigger-event", index),
+                automations::event_label(&trigger.kind, &trigger.event),
+                Choice::TriggerEvent(id.clone()),
+                events(&trigger.kind),
+                cx,
+            ));
         }
         let row = div()
             .group("automation-trigger")
@@ -444,11 +392,7 @@ impl Automations {
                     .child(icon("close", 14.))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(editor) = &mut this.editor {
-                            editor
-                                .draft
-                                .triggers
-                                .get_or_insert_with(Vec::new)
-                                .retain(|t| t.id != id);
+                            editor.draft.triggers.retain(|t| t.id != id);
                             editor.edit();
                         }
                         this.rebuild_trigger_fields(cx);
@@ -692,7 +636,7 @@ impl Automations {
     fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let editor = self.editor.as_ref().expect("editor");
         let draft = &editor.draft;
-        let triggers = draft.triggers.clone().unwrap_or_default();
+        let triggers = &draft.triggers;
         let triggers_section = div().child(section("Triggers")).child(
             div()
                 .mt(px(12.))
@@ -727,7 +671,9 @@ impl Automations {
                         .child(self.trigger_anchor.probe())
                         .child(icon("plus", 14.))
                         .child("Add Trigger")
-                        .when(triggers.len() >= 20, |d| d.opacity(0.4))
+                        .when(triggers.len() >= automations::MAX_TRIGGERS, |d| {
+                            d.opacity(0.4)
+                        })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_trigger_menu(window, cx);
                         })),
@@ -1041,7 +987,12 @@ impl Automations {
                     .child(div().w(px(108.)).child("Status"))
                     .child(div().w(px(56.)).text_right().child("Duration")),
             );
-            for (index, run) in self.runs.iter().take(100).enumerate() {
+            for (index, run) in self
+                .runs
+                .iter()
+                .take(automations::MAX_RUNS_PER_AUTOMATION)
+                .enumerate()
+            {
                 let session = run.session_id.clone();
                 let trigger = if run.trigger == "manual" {
                     "Test run".into()
@@ -1053,8 +1004,7 @@ impl Automations {
                 } else {
                     self.editor
                         .as_ref()
-                        .and_then(|e| e.draft.triggers.as_ref())
-                        .and_then(|ts| ts.iter().find(|t| t.kind == "time"))
+                        .and_then(|e| e.draft.triggers.iter().find(|t| t.is_time()))
                         .map(|t| format!("Scheduled · {}", t.label()))
                         .unwrap_or_else(|| "Scheduled".into())
                 };
@@ -1178,10 +1128,7 @@ impl Automations {
             .into_any_element()
     }
 }
-fn control_label(
-    control: &monocode_core::catalog::ModelControl,
-    draft: &AutomationUpsert,
-) -> String {
+fn control_label(control: &monocode_core::catalog::ModelControl, draft: &Automation) -> String {
     let value = control_value(control, draft);
     let label = control
         .choices
@@ -1193,7 +1140,7 @@ fn control_label(
 }
 fn control_value<'a>(
     control: &'a monocode_core::catalog::ModelControl,
-    draft: &'a AutomationUpsert,
+    draft: &'a Automation,
 ) -> &'a String {
     let aliases: &[&str] = if control::is_effort(&control.id) {
         &control::EFFORT_KEYS
@@ -1208,7 +1155,7 @@ fn control_value<'a>(
         .or_else(|| draft.model_settings.get(&control.id))
         .unwrap_or(&control.current)
 }
-fn set_control_value(draft: &mut AutomationUpsert, key: String, value: String) {
+fn set_control_value(draft: &mut Automation, key: String, value: String) {
     let (canonical, aliases): (&str, &[&str]) = if control::is_effort(&key) {
         (
             if key == "variant" {
@@ -1306,8 +1253,8 @@ mod tests {
     use super::*;
     use monocode_core::{agent::Effort, catalog::ModelControl};
 
-    fn draft() -> AutomationUpsert {
-        AutomationUpsert::new("/work/app".into(), "codex".into(), String::new())
+    fn draft() -> Automation {
+        Automation::new("/work/app".into(), "codex".into(), String::new())
     }
     fn control(id: &str, choices: &[&str]) -> ModelControl {
         ModelControl {

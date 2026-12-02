@@ -141,11 +141,8 @@ impl Automations {
                             .gap(px(6.))
                             .text_size(px(11.))
                             .text_color(content(0.45))
-                            .child(trigger_mark(
-                                template.trigger["kind"].as_str().unwrap_or("time"),
-                                12.,
-                            ))
-                            .child(template.trigger_label.clone()),
+                            .child(trigger_mark(&template.trigger.kind, 12.))
+                            .child(template.trigger.label()),
                     )
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.begin(Some(selected.clone()), cx)),
