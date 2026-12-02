@@ -126,7 +126,7 @@ impl Shell {
             Err(e) => self.quick.error = Some(e.to_string()),
         }
     }
-    fn launch_quick_composer(
+    pub(super) fn launch_quick_composer(
         &mut self,
         launch: crate::quick_composer::Launch,
         _window: &mut Window,

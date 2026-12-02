@@ -210,7 +210,7 @@ fn visual_tree(body: &str) -> Result<Value, String> {
     serde_json::to_value(tree).map_err(|e| e.to_string())
 }
 
-fn project_id(path: &str) -> String {
+pub(super) fn project_id(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     for byte in path.bytes() {
         if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
@@ -971,7 +971,7 @@ impl Shell {
         cards
     }
 
-    fn mobile_session_id(&mut self, id: i64) -> String {
+    pub(super) fn mobile_session_id(&mut self, id: i64) -> String {
         if let Some(value) = self.mobile.ids.get(&id) {
             return value.clone();
         }
@@ -1904,7 +1904,7 @@ impl Shell {
 
     /// A new session from the phone, set up as a new desktop tab would be and
     /// to the phone's model sheet choice, then sent its first message.
-    fn mobile_start(
+    pub(super) fn mobile_start(
         &mut self,
         request: Request,
         finish: impl FnOnce(&mut Shell, Request, Result<Value, String>) + 'static,

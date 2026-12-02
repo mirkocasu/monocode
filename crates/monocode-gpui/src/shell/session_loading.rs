@@ -160,6 +160,12 @@ impl SessionRegistry {
             entry.summary = chat.summary.clone();
             entry.draft = chat.has_saved_draft();
             entry.worktree = Some(chat.settings.worktree_cwd.clone());
+            // The sidebar row falls back to these once the live view is gone.
+            if let Some((_, branch)) = chat.sidebar_details() {
+                let details = entry.details.get_or_insert_with(Default::default);
+                details.model = chat.mobile_model().map(str::to_owned);
+                details.branch = branch;
+            }
         }
         entry.subscriptions.clear();
         entry.marks = None;
@@ -719,8 +725,56 @@ impl NewSessionDefaults {
         self,
         store: &monocode_core::store::Store,
         cwd: &str,
-        overrides: NewSessionOverrides,
+        mut overrides: NewSessionOverrides,
     ) -> Result<(Session, monocode_core::agent::Settings), String> {
+        let mut summary = store.create(self.kind.id(), cwd)?;
+        if let Some(title) = overrides.title.take() {
+            store.title(summary.id, &title)?;
+            summary.title = title;
+        }
+        if let Some(automation_id) = overrides.automation_id.take() {
+            store.set_automation_id(summary.id, &automation_id)?;
+        }
+        if let Some(item) = overrides.work_item.take() {
+            store.set_work_item(summary.id, Some(&item))?;
+            summary.work_item = Some(item);
+        }
+        let base_given = overrides.base_settings.is_some();
+        let source = if base_given {
+            None
+        } else {
+            store
+                .desktop_preferences()
+                .session_defaults(self.kind.id(), cwd)
+        };
+        let settings = self.starting_settings(source, overrides);
+        if base_given
+            || settings.model.is_some()
+            || settings.effort.is_some()
+            || !settings.model_settings.is_empty()
+            || settings.fast
+            || settings.service_tier.is_some()
+            || settings.thinking.is_some()
+            || settings.new_worktree
+            || settings.worktree_base.is_some()
+            || settings.worktree_cwd.is_some()
+            || settings.account.id != monocode_core::accounts::DEFAULT
+            || settings.access != Default::default()
+            || settings.handoff.is_some()
+            || settings.revision != 0
+        {
+            store.save_agent_settings(summary.id, &settings)?;
+        }
+        Ok((summary, settings))
+    }
+
+    /// The settings a new session starts with: the caller's own base, or the
+    /// remembered `source` controls under the user's defaults and overrides.
+    fn starting_settings(
+        self,
+        source: Option<monocode_core::agent::Settings>,
+        overrides: NewSessionOverrides,
+    ) -> monocode_core::agent::Settings {
         let Self {
             kind,
             model,
@@ -728,25 +782,10 @@ impl NewSessionDefaults {
             access,
             effort,
         } = self;
-        let mut summary = store.create(kind.id(), cwd)?;
-        if let Some(title) = overrides.title {
-            store.title(summary.id, &title)?;
-            summary.title = title;
-        }
-        if let Some(automation_id) = overrides.automation_id {
-            store.set_automation_id(summary.id, &automation_id)?;
-        }
-        if let Some(item) = overrides.work_item {
-            store.set_work_item(summary.id, Some(&item))?;
-            summary.work_item = Some(item);
-        }
         let mut settings = if let Some(base) = overrides.base_settings {
             base
         } else {
-            let mut settings = new_session_settings(
-                store.desktop_preferences().session_defaults(kind.id(), cwd),
-                model,
-            );
+            let mut settings = new_session_settings(source, model);
             settings.access = overrides.access.unwrap_or(access);
             settings.account = overrides.account.unwrap_or(account);
             let mut chosen = None;
@@ -764,11 +803,16 @@ impl NewSessionDefaults {
                     settings.model_settings = extra;
                 }
             }
-            let next_effort = match overrides.effort {
-                Some(explicit) => explicit,
-                None => chosen.or(effort),
-            };
-            start_effort(kind, &mut settings, next_effort);
+            match overrides.effort {
+                Some(Some(explicit)) => start_effort(kind, &mut settings, Some(explicit)),
+                Some(None) => {
+                    settings.effort = None;
+                    settings
+                        .model_settings
+                        .retain(|key, _| !monocode_core::agent::control::is_effort(key));
+                }
+                None => start_effort(kind, &mut settings, chosen.or(effort)),
+            }
             if let Some(fast) = overrides.fast {
                 settings.fast = fast;
             }
@@ -794,23 +838,7 @@ impl NewSessionDefaults {
         if let Some(worktree) = overrides.worktree_cwd {
             settings.worktree_cwd = Some(worktree);
         }
-        if settings.model.is_some()
-            || settings.effort.is_some()
-            || !settings.model_settings.is_empty()
-            || settings.fast
-            || settings.service_tier.is_some()
-            || settings.thinking.is_some()
-            || settings.new_worktree
-            || settings.worktree_base.is_some()
-            || settings.worktree_cwd.is_some()
-            || settings.account.id != monocode_core::accounts::DEFAULT
-            || settings.access != Default::default()
-            || settings.handoff.is_some()
-            || settings.revision != 0
-        {
-            store.save_agent_settings(summary.id, &settings)?;
-        }
-        Ok((summary, settings))
+        settings
     }
 }
 
@@ -1284,5 +1312,247 @@ mod tests {
                 assert!(!mobile_settings.model_settings.contains_key("fast"));
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn session_creation_paths_share_defaults_and_eviction_keeps_details(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!(
+            "monocode-p58-defaults-{}",
+            monocode_core::util::ids::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().to_string();
+        let (window, _, _) = super::super::tests::window(cx);
+        let project_id = super::mobile_host::project_id(&cwd);
+
+        let baseline_ids: HashSet<i64> = window
+            .update(cx, |shell, _, cx| {
+                shell.workspace.add_project(&cwd);
+                shell.workspace.project = cwd.clone();
+                let mut prefs = shell.workspace.preferences.clone();
+                prefs.default_provider = Some("claude".into());
+                prefs
+                    .default_models
+                    .insert("claude".into(), "claude-sonnet-4-6".into());
+                prefs.default_access = Some("full-access".into());
+                prefs
+                    .provider_efforts
+                    .insert("claude".into(), "medium".into());
+                shell.set_preferences(prefs, cx);
+                shell.sessions.summary_ids().collect()
+            })
+            .unwrap();
+
+        window
+            .update(cx, |shell, _, cx| {
+                shell.new_chat(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let mobile_override_sid = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let mobile_override_sid_cb = mobile_override_sid.clone();
+        window
+            .update(cx, |shell, window, cx| {
+                shell.split_session(SplitDir::Right, cx);
+                shell.note_to_chat(
+                    monocode_core::notes::Note {
+                        id: "note-1".into(),
+                        slug: "note-1".into(),
+                        title: "Note chat".into(),
+                        body: "body".into(),
+                        tags: Vec::new(),
+                        source_session_id: None,
+                        source_cwd: Some(cwd.clone()),
+                        slug_pending: false,
+                        created_at: 1,
+                        updated_at: 1,
+                    },
+                    window,
+                    cx,
+                );
+                shell.start_inbox_session(
+                    monocode_core::inbox::Item {
+                        provider: monocode_core::inbox::Provider::GitHub,
+                        kind: "issue".into(),
+                        id: "1".into(),
+                        identifier: "#1".into(),
+                        number: 1,
+                        title: "Inbox item".into(),
+                        url: "https://github.com/org/repo/issues/1".into(),
+                        state: "open".into(),
+                        state_type: "open".into(),
+                        state_reason: String::new(),
+                        created_at: String::new(),
+                        updated_at: String::new(),
+                        labels: Vec::new(),
+                        assignees: Vec::new(),
+                        draft: false,
+                        repo: "org/repo".into(),
+                        team_id: String::new(),
+                        team_name: String::new(),
+                        project_id: String::new(),
+                        project_name: String::new(),
+                        project_path: cwd.clone(),
+                        attention_reason: String::new(),
+                    },
+                    "fix issue".into(),
+                    cx,
+                );
+                shell.launch_quick_composer(
+                    crate::quick_composer::Launch {
+                        cwd: cwd.clone(),
+                        kind: Kind::Claude,
+                        model: Some("claude-sonnet-4-6".into()),
+                        effort: Some("medium".into()),
+                        fast: false,
+                        access: monocode_core::agent::AccessMode::FullAccess,
+                        prompt: "from quick composer".into(),
+                        attachments: Vec::new(),
+                        staged_attachments: Vec::new(),
+                        new_worktree: false,
+                        worktree_base: None,
+                        worktree_cwd: None,
+                        foreground: false,
+                    },
+                    window,
+                    cx,
+                );
+                let (default_req, _rx) = monocode_core::mobile::Request::channel(
+                    "mobile-start-default",
+                    monocode_core::mobile::AppMethod::SessionStart,
+                    serde_json::json!({
+                        "projectId": project_id,
+                        "text": "from phone default",
+                    }),
+                );
+                shell.mobile_start(default_req, |_, _, _| {}, cx);
+                let (override_req, _rx) = monocode_core::mobile::Request::channel(
+                    "mobile-start-override",
+                    monocode_core::mobile::AppMethod::SessionStart,
+                    serde_json::json!({
+                        "projectId": project_id,
+                        "text": "from phone override",
+                        "modelSettings": { "reasoning_effort": "high" }
+                    }),
+                );
+                shell.mobile_start(
+                    override_req,
+                    move |_, _, res| {
+                        let val = res.expect("mobile_start succeeds");
+                        *mobile_override_sid_cb.lock().unwrap() =
+                            val["sessionId"].as_str().map(str::to_owned);
+                    },
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |shell, _, cx| {
+                let created: Vec<i64> = shell
+                    .sessions
+                    .summary_ids()
+                    .filter(|id| !baseline_ids.contains(id))
+                    .collect();
+                assert_eq!(created.len(), 7);
+                let mobile_override_sid = mobile_override_sid
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("mobile_start response sessionId");
+                let mobile_override_id = created
+                    .iter()
+                    .copied()
+                    .find(|&id| shell.mobile_session_id(id) == mobile_override_sid)
+                    .expect("mobile_start created session");
+                let store = locked(&shell.store).unwrap();
+                for &id in &created {
+                    let summary = shell.sessions.summary(id).unwrap();
+                    assert_eq!(summary.provider, "claude");
+                    let settings = store.agent_settings(id).unwrap().unwrap();
+                    assert_eq!(settings.model.as_deref(), Some("claude-sonnet-4-6"));
+                    assert_eq!(
+                        settings.access,
+                        monocode_core::agent::AccessMode::FullAccess
+                    );
+                    if id == mobile_override_id {
+                        assert_eq!(settings.effort.as_deref(), Some("high"));
+                        assert!(
+                            !settings.model_settings.contains_key("reasoning_effort"),
+                            "conflicting mobile effort key must be stripped"
+                        );
+                    } else {
+                        assert_eq!(settings.effort.as_deref(), Some("medium"));
+                    }
+                }
+                assert!(shell.sessions.evict_view(mobile_override_id, cx));
+                let details = shell
+                    .sessions
+                    .details(mobile_override_id)
+                    .expect("eviction keeps the sidebar details");
+                assert_eq!(details.model.as_deref(), Some("claude-sonnet-4-6"));
+            })
+            .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_explicit_default_effort_drops_the_remembered_one() {
+        let defaults = NewSessionDefaults {
+            kind: Kind::Codex,
+            model: None,
+            account: Default::default(),
+            access: Default::default(),
+            effort: Some("medium".into()),
+        };
+        let remembered = Settings {
+            effort: Some("xhigh".into()),
+            model_settings: HashMap::from([
+                ("reasoningEffort".into(), "xhigh".into()),
+                ("serviceTier".into(), "default".into()),
+            ]),
+            ..Default::default()
+        };
+        let settings = defaults.starting_settings(
+            Some(remembered),
+            NewSessionOverrides {
+                effort: Some(None),
+                ..Default::default()
+            },
+        );
+        assert_eq!(settings.effort, None);
+        assert_eq!(
+            settings.model_settings,
+            HashMap::from([("serviceTier".into(), "default".into())])
+        );
+    }
+
+    #[test]
+    fn a_caller_base_is_saved_even_when_it_looks_default() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let defaults = NewSessionDefaults {
+            kind: Kind::Codex,
+            model: None,
+            account: Default::default(),
+            access: Default::default(),
+            effort: None,
+        };
+        let (summary, _) = defaults
+            .create_with(
+                &store,
+                "/work/base",
+                NewSessionOverrides {
+                    base_settings: Some(Settings {
+                        plan: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(store.agent_settings(summary.id).unwrap().unwrap().plan);
     }
 }

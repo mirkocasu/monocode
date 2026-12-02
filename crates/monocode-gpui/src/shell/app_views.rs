@@ -468,7 +468,7 @@ impl Shell {
         self.show_app_view(AppView::Automations, window, cx);
     }
 
-    fn note_to_chat(
+    pub(super) fn note_to_chat(
         &mut self,
         note: monocode_core::notes::Note,
         window: &mut Window,
@@ -528,7 +528,7 @@ impl Shell {
         self.focus_active(window, cx);
     }
 
-    fn start_inbox_session(
+    pub(super) fn start_inbox_session(
         &mut self,
         item: monocode_core::inbox::Item,
         prompt: String,
