@@ -883,4 +883,59 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn a_site_is_a_credential_free_https_origin() {
+        for (typed, site) in [
+            ("team", "https://team.atlassian.net"),
+            (" Team.Example.COM/ ", "https://team.example.com"),
+            (
+                "https://jira.example.com:8443/",
+                "https://jira.example.com:8443",
+            ),
+        ] {
+            assert_eq!(normalize_jira_site(typed).unwrap(), site, "{typed}");
+        }
+        for refused in [
+            "",
+            "http://team.atlassian.net",
+            "https://me:secret@team.atlassian.net",
+            "ftp://team.atlassian.net",
+        ] {
+            assert!(normalize_jira_site(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn rich_text_becomes_markdown_with_its_structure() {
+        let doc = json!({"type":"doc","content":[
+            {"type":"heading","attrs":{"level":2},"content":[{"type":"text","text":"Plan"}]},
+            {"type":"paragraph","content":[
+                {"type":"text","text":"Run "},
+                {"type":"text","text":"make","marks":[{"type":"code"}]},
+                {"type":"text","text":" then "},
+                {"type":"text","text":"docs","marks":[{"type":"link","attrs":{"href":"https://x.example"}},{"type":"strong"}]}
+            ]},
+            {"type":"orderedList","attrs":{"order":3},"content":[
+                {"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"one"}]},
+                    {"type":"bulletList","content":[{"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"inner"}]}]}]}]},
+                {"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"two"}]}]}
+            ]},
+            {"type":"codeBlock","attrs":{"language":"rust"},"content":[{"type":"text","text":"let a = 1;"}]},
+            {"type":"mediaSingle","content":[{"type":"media"}]},
+            {"type":"table","content":[
+                {"type":"tableRow","content":[
+                    {"type":"tableHeader","content":[{"type":"paragraph","content":[{"type":"text","text":"a|b"}]}]},
+                    {"type":"tableHeader","content":[{"type":"paragraph","content":[{"type":"text","text":"c"}]}]}]},
+                {"type":"tableRow","content":[
+                    {"type":"tableCell","content":[{"type":"paragraph","content":[{"type":"text","text":"1"}]}]}]}
+            ]}
+        ]});
+        assert_eq!(
+            adf_to_markdown(&doc),
+            "## Plan\n\nRun `make` then **[docs](https://x.example)**\n\n3. one\n   - inner\n4. two\n\n```rust\nlet a = 1;\n```\n\n| a\\|b | c |\n| --- | --- |\n| 1 |  |"
+        );
+        assert_eq!(rich_text(Some(&json!("  plain  "))), "plain");
+        assert_eq!(rich_text(None), "");
+    }
 }

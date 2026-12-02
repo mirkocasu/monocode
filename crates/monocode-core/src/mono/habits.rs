@@ -326,10 +326,8 @@ mod tests {
         );
     }
 
-    fn temp_root() -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!("habits-{}", crate::util::ids::new_id()));
-        std::fs::create_dir_all(&root).unwrap();
-        root
+    fn temp_root() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
     }
 
     #[test]
@@ -339,7 +337,7 @@ mod tests {
         let loose = r#"{"id":"l","name":"Loose","instructions":"Report","schedule":{"scheduleKind":"daily","time":"9:00"}}"#;
         let known = r#"{"id":"k","name":"Known","instructions":"Report","schedule":{"scheduleKind":"daily"}}"#;
         files::save(
-            &root,
+            root.path(),
             "m",
             None,
             "habits.json",
@@ -347,8 +345,8 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(load(&root, "m").unwrap().len(), 1);
-        update(&root, "m", |all| {
+        assert_eq!(load(root.path(), "m").unwrap().len(), 1);
+        update(root.path(), "m", |all| {
             all[0].enabled = false;
             all.push(Habit::new(
                 "New".into(),
@@ -359,7 +357,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let text = files::read(&root, "m", None, "habits.json")
+        let text = files::read(root.path(), "m", None, "habits.json")
             .unwrap()
             .text
             .unwrap();
@@ -378,7 +376,6 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(loose).unwrap()
         );
         assert_eq!(saved[1]["enabled"], false);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -391,40 +388,38 @@ mod tests {
             })
             .collect();
         let text = serde_json::to_string(&entries).unwrap();
-        files::save(&root, "m", None, "habits.json", &text, None).unwrap();
-        update(&root, "m", |all| {
+        files::save(root.path(), "m", None, "habits.json", &text, None).unwrap();
+        update(root.path(), "m", |all| {
             assert_eq!(all.len(), MAX);
             all[0].run_requested = true;
             Ok(())
         })
         .unwrap();
-        let text = files::read(&root, "m", None, "habits.json")
+        let text = files::read(root.path(), "m", None, "habits.json")
             .unwrap()
             .text
             .unwrap();
         let saved: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
         assert_eq!(saved.len(), MAX + 2);
         assert_eq!(saved[MAX + 1]["id"], format!("h{}", MAX + 1));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn an_update_that_changes_nothing_writes_nothing() {
         let root = temp_root();
-        update(&root, "m", |_| Ok(())).unwrap();
-        let path = root.join("m").join("habits.json");
+        update(root.path(), "m", |_| Ok(())).unwrap();
+        let path = root.path().join("m").join("habits.json");
         assert!(!path.exists());
         let compact = r#"[{"id":"k","name":"Known","instructions":"Report","schedule":{"scheduleKind":"daily"}}]"#;
-        files::save(&root, "m", None, "habits.json", compact, None).unwrap();
-        update(&root, "m", |all| Ok(all.len())).unwrap();
+        files::save(root.path(), "m", None, "habits.json", compact, None).unwrap();
+        update(root.path(), "m", |all| Ok(all.len())).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), compact);
-        update(&root, "m", |all| {
+        update(root.path(), "m", |all| {
             all[0].run_requested = true;
             Ok(())
         })
         .unwrap();
         assert_ne!(std::fs::read_to_string(&path).unwrap(), compact);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

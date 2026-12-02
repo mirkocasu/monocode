@@ -1,7 +1,7 @@
-//! Rules the desktop app (src-tauri/src/mono_transcript.rs) applies when it
-//! writes an indexed Mono's blocks. Native writes the same tables, so a block
-//! saved here must page, search and count as a draft exactly as one saved there.
-//! The tests read the desktop source and fail when either side drifts.
+//! Rules the desktop app applies when it writes an indexed Mono's blocks.
+//! Native writes the same tables, so a block saved here must page, search and
+//! count as a draft exactly as one saved there. The desktop's tables are kept
+//! as fixtures under store/fixtures.
 use serde_json::Value;
 
 /// Roles whose block text the desktop indexes for search.
@@ -57,57 +57,34 @@ pub(in crate::store) mod tests {
     use rusqlite::Connection;
     use serde_json::json;
 
-    const MONO_TRANSCRIPT: &str = include_str!("../../../../src-tauri/src/mono_transcript.rs");
-    const SESSION_STORE: &str = include_str!("../../../../src-tauri/src/session_store.rs");
-
-    /// The text between two markers of a desktop source file.
-    fn between<'a>(source: &'a str, from: &str, to: &str) -> &'a str {
-        let rest = source
-            .split(from)
-            .nth(1)
-            .unwrap_or_else(|| panic!("desktop source no longer has {from:?}"));
-        rest.split(to).next().unwrap()
-    }
-
     /// The desktop's tables for an indexed Mono, created in a native fixture.
     pub(in crate::store) fn create_mono_tables(conn: &Connection) {
-        let tables = between(MONO_TRANSCRIPT, "pub(crate) fn ensure_tables", "\",\n");
-        let sql = tables.split_once("\"").unwrap().1;
-        conn.execute_batch(sql).unwrap();
+        conn.execute_batch(include_str!("fixtures/desktop_mono_tables.sql"))
+            .unwrap();
     }
 
     /// The first desktop schema, for databases that predate the native app.
     pub(in crate::store) fn original_desktop_schema() -> &'static str {
-        between(SESSION_STORE, "const MIGRATION_V1: &str = r#\"", "\"#;")
-    }
-
-    fn quoted(text: &str) -> Vec<&str> {
-        text.split('"').skip(1).step_by(2).collect()
+        include_str!("fixtures/desktop_v1_schema.sql")
     }
 
     #[test]
-    fn search_roles_and_fields_match_the_desktop_index() {
-        let function = between(MONO_TRANSCRIPT, "fn search_text(", ".to_lowercase()");
-        let roles = between(function, "Some(", ")\n    ) {");
-        assert_eq!(quoted(roles), SEARCH_ROLES);
-        let fields: Vec<Vec<&str>> = function
-            .lines()
-            .filter(|line| line.contains("].as_str()"))
-            .map(|line| quoted(line.trim()))
-            .filter(|path| path[0] != "role")
-            .collect();
-        let ours: Vec<Vec<&str>> = SEARCH_FIELDS.iter().map(|path| path.to_vec()).collect();
-        assert_eq!(fields, ours);
-    }
-
-    #[test]
-    fn turn_roles_and_draft_rule_match_the_desktop_writer() {
-        let writer = between(MONO_TRANSCRIPT, "fn insert_blocks(", "fn search_text(");
-        let roles = between(writer, "matches!(role, ", ")");
-        assert_eq!(quoted(roles), TURN_ROLES);
-        assert!(writer.contains("block.get(\"monoHabit\").is_some()"));
-        assert!(writer.contains("user && block[\"draft\"].as_bool().unwrap_or(false)"));
-        assert!(writer.contains("after_handoff = role == \"handoff\""));
+    fn search_text_joins_every_indexed_field_in_order_and_lowercases() {
+        let block = json!({
+            "role": "tool",
+            "text": "Ran",
+            "tool": {
+                "title": "Shell",
+                "detail": "Detail",
+                "preview": {"query": "Q", "path": "P", "output": "Out", "title": "T"},
+            },
+            "image": {"name": "Name", "alt": "Alt"},
+        });
+        assert_eq!(
+            search_text(&block),
+            "ran\nshell\nname\nalt\ndetail\nq\np\nout\nt"
+        );
+        assert_eq!(search_text(&json!({"role":"user","text":"Hi"})), "hi");
     }
 
     #[test]
@@ -146,26 +123,5 @@ pub(in crate::store) mod tests {
         assert!(is_draft(&json!({"role":"user","draft":true})));
         assert!(!is_draft(&json!({"role":"assistant","draft":true})));
         assert!(!is_draft(&json!({"role":"user"})));
-    }
-
-    #[test]
-    fn every_column_of_the_native_schema_copy_is_one_the_desktop_defines() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(include_str!("shared_schema.sql"))
-            .unwrap();
-        let columns: Vec<String> = conn
-            .prepare("SELECT name FROM pragma_table_info('sessions')")
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert!(columns.len() > 20);
-        for column in columns {
-            assert!(
-                SESSION_STORE.contains(&column),
-                "the desktop schema no longer mentions sessions.{column}"
-            );
-        }
     }
 }

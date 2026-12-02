@@ -1467,6 +1467,28 @@ mod tests {
         let text = String::from_utf8(std::mem::take(out)).unwrap();
         serde_json::from_str(text.lines().last().unwrap()).unwrap()
     }
+    /// Answers the handshake on the wire until the prompt is out, returning
+    /// the methods the provider was asked for on the way.
+    fn prompting(mut p: Protocol) -> (Protocol, Vec<String>) {
+        let mut out = Vec::new();
+        let mut methods = Vec::new();
+        p.acp_session(&mut out).unwrap();
+        loop {
+            let request = last(&mut out);
+            let method = request["method"].as_str().unwrap().to_owned();
+            methods.push(method.clone());
+            if method == "session/prompt" {
+                return (p, methods);
+            }
+            let result = if methods.len() == 1 {
+                json!({"sessionId":"s","modes":{"availableModes":[{"id":"agent"},{"id":"plan"}]}})
+            } else {
+                json!({})
+            };
+            p.frame(json!({"id":request["id"],"result":result}), &mut out)
+                .unwrap();
+        }
+    }
     #[test]
     fn every_acp_provider_runs_its_native_session_lifecycle() {
         for kind in Kind::ALL.into_iter().filter(|k| k.is_acp()) {
@@ -1577,21 +1599,27 @@ mod tests {
     }
     #[test]
     fn tool_updates_preserve_identity_input_and_partial_results() {
-        let mut p = protocol(Kind::Cursor);
-        p.acp.stage = Stage::Prompt;
-        p.acp.session = "s".into();
+        let (mut p, _) = prompting(protocol(Kind::Cursor));
+        let mut last_tool = None;
         for update in [
             json!({"sessionUpdate":"tool_call","toolCallId":"t","title":"Read","kind":"read","rawInput":{"path":"file.rs"}}),
             json!({"sessionUpdate":"tool_call_update","toolCallId":"t","content":[{"type":"content","content":{"type":"text","text":"contents"}}]}),
             json!({"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed"}),
         ] {
-            p.frame(
-                json!({"method":"session/update","params":{"sessionId":"s","update":update}}),
-                &mut Vec::new(),
-            )
-            .unwrap();
+            let events = p
+                .frame(
+                    json!({"method":"session/update","params":{"sessionId":"s","update":update}}),
+                    &mut Vec::new(),
+                )
+                .unwrap();
+            for event in events {
+                if let Event::Tool(tool) = event {
+                    last_tool = Some(tool);
+                }
+            }
         }
-        let tool = &p.tools["t"];
+        let tool = last_tool.expect("the tool call was never reported");
+        assert_eq!(tool.id, "t");
         assert_eq!(tool.name, "Read");
         assert!(tool.input.contains("file.rs"));
         assert_eq!(tool.output, "contents");
@@ -1630,9 +1658,9 @@ mod tests {
     #[test]
     fn planning_denies_execution_even_in_full_access() {
         let mut p = protocol(Kind::Antigravity);
-        p.acp.stage = Stage::Prompt;
         p.request.settings.plan = true;
         p.request.settings.access = AccessMode::FullAccess;
+        let (mut p, _) = prompting(p);
         let mut out = Vec::new();
         let events = p.frame(json!({"id":"permission","method":"session/request_permission","params":{"toolCall":{"kind":"execute"},"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]}}),&mut out).unwrap();
         assert!(events.is_empty());
@@ -1640,15 +1668,20 @@ mod tests {
     }
     #[test]
     fn sparse_permission_requests_keep_the_tool_preview() {
-        let mut p = protocol(Kind::Devin);
-        p.acp.stage = Stage::Prompt;
-        let mut tool = ToolCall::new("t", "Write example.rs");
-        tool.input = "{\"path\":\"example.rs\"}".into();
-        tool.output = "+ new content".into();
-        p.tools.insert("t".into(), tool);
-        p.acp.tool_kinds.insert("t".into(), "edit".into());
+        let (mut p, _) = prompting(protocol(Kind::Devin));
+        p.frame(
+            json!({"method":"session/update","params":{"sessionId":"s","update":{
+                "sessionUpdate":"tool_call","toolCallId":"t","title":"Write example.rs","kind":"edit",
+                "rawInput":{"path":"example.rs"},
+                "content":[{"type":"content","content":{"type":"text","text":"+ new content"}}]
+            }}}),
+            &mut Vec::new(),
+        )
+        .unwrap();
         let events = p.frame(json!({"id":99,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"t"},"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]}}),&mut Vec::new()).unwrap();
-        let Event::Approval(request) = &events[0] else {
+        let Some(Event::Approval(request)) =
+            events.iter().find(|e| matches!(e, Event::Approval(_)))
+        else {
             panic!("expected approval")
         };
         assert_eq!(request.title, "Allow file changes?");
@@ -1724,16 +1757,8 @@ mod tests {
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect();
             assert_eq!(args, vec!["acp"]);
-            p.acp.session = "saved".into();
-            p.acp_options(&json!({})).unwrap();
-            p.acp_options(&json!({"modes":{"availableModes":[{"id":"agent"},{"id":"plan"}]}}))
-                .unwrap();
-            assert!(p
-                .acp
-                .options
-                .iter()
-                .all(|(method, _)| *method != "session/set_mode"));
-            p.acp.stage = Stage::Prompt;
+            let (mut p, methods) = prompting(p);
+            assert!(!methods.iter().any(|method| method == "session/set_mode"));
             let mut out = Vec::new();
             let events = p.frame(json!({"id":"permission","method":"session/request_permission","params":{"toolCall":{"kind":"execute"},"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]}}), &mut out).unwrap();
             assert!(events.is_empty());

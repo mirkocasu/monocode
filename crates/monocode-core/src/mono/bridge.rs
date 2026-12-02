@@ -353,17 +353,14 @@ mod capability_tests {
             .is_none());
         assert!(rx.try_recv().is_err());
         let request = send(&server, 7, credential);
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        let call = loop {
-            if let Ok(call) = rx.try_recv() {
-                break call;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "authenticated request was not dispatched"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        };
+        let (arrived, waiting) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = arrived.send(rx.recv_blocking());
+        });
+        let call = waiting
+            .recv_timeout(Duration::from_secs(10))
+            .expect("authenticated request was not dispatched")
+            .unwrap();
         assert_eq!(call.session, 7);
         call.reply.send(Ok(json!({"models":[]}))).unwrap();
         assert_eq!(request.join().unwrap().unwrap()["ok"], true);

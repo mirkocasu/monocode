@@ -973,4 +973,33 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn an_instance_url_loses_its_api_suffix_and_refuses_credentials_and_climbing_paths() {
+        for (typed, url) in [
+            ("", "https://gitlab.com"),
+            ("git.example.com", "https://git.example.com"),
+            ("https://git.example.com/api/v4/", "https://git.example.com"),
+            ("https://example.com/gitlab/", "https://example.com/gitlab"),
+        ] {
+            assert_eq!(normalize_gitlab_url(typed).unwrap(), url, "{typed:?}");
+        }
+        for refused in [
+            "ssh://git.example.com",
+            "https://me:secret@git.example.com",
+            "https://git.example.com/a/../b",
+            "https://git.example.com/%2e%2e/b",
+            "https://git.example.com?x=1",
+            "https://git.example.com/a b",
+        ] {
+            assert!(normalize_gitlab_url(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn diff_counts_ignore_the_file_headers() {
+        let diff = "--- a/x\n+++ b/x\n@@ -1,2 +1,3 @@\n keep\n-old\n+new\n+more\n";
+        assert_eq!(diff_counts(diff), (2, 1));
+        assert_eq!(diff_counts(""), (0, 0));
+    }
 }

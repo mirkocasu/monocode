@@ -432,11 +432,9 @@ impl Kind {
 mod tests {
     use super::*;
     #[test]
-    fn registry_matches_the_react_harnesses() {
-        let source = include_str!("../../../../src/integrations/harness/core/register.ts");
+    fn every_kind_parses_from_its_own_id() {
         for kind in Kind::ALL {
             assert_eq!(Kind::parse(kind.id()), Some(kind));
-            assert!(source.contains(&format!("../providers/{}/", kind.id())));
         }
         assert_eq!(Kind::parse("unknown"), None);
         assert_eq!(Kind::Cursor.binary_name(), "cursor-agent");
@@ -555,7 +553,7 @@ mod tests {
         assert!(Kind::Unknown.unavailable_hint().contains("does not know"));
     }
     #[test]
-    fn unavailable_hint_matches_the_react_copy() {
+    fn unavailable_hint_names_the_install_command_when_there_is_one() {
         assert_eq!(
             Kind::Antigravity.unavailable_hint(),
             "Antigravity ACP server (agy_acp_server.par) not found. Install it, or restart MonoCode if it is already installed."
@@ -568,26 +566,5 @@ mod tests {
             Kind::Codex.unavailable_hint(),
             "Codex CLI not found. Install it, or restart MonoCode if it is already installed."
         );
-    }
-    #[test]
-    fn hints_match_the_react_source() {
-        let source = include_str!("../../../../src/integrations/harness/core/availability.ts");
-        for kind in Kind::ALL {
-            assert!(
-                source.contains(&format!("\"{}\"", kind.facts().install_name)),
-                "React is missing the install name for {}",
-                kind.id()
-            );
-            if let Some(install) = kind.facts().install_command {
-                assert!(
-                    source.contains(install),
-                    "React is missing the install command for {}",
-                    kind.id()
-                );
-            }
-        }
-        assert!(source.contains(
-            "not found${how}. Install it, or restart MonoCode if it is already installed."
-        ));
     }
 }

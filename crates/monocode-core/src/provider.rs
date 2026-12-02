@@ -1630,34 +1630,57 @@ for line in sys.stdin:
             "a configured bridge with nothing queued is not polled through the consumer"
         );
     }
+    fn alive(pid: i32) -> bool {
+        // A killed child that nobody waited for is still a zombie and answers.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+    fn wait_until_gone(pid: i32) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while alive(pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        !alive(pid)
+    }
     #[test]
-    fn cancellation_reaps_child_and_descendant_promptly() {
+    fn cancellation_reaps_the_child_and_its_descendant() {
+        // The provider gets a grace period before it is killed, so every kind
+        // is stopped first and the processes are checked together after.
+        let mut left = Vec::new();
         for kind in Kind::ALL {
-            let (_tmp, mut request) =
-                fixture("#!/bin/sh\nsleep 30 &\nprintf ready > ready\nwait\n");
+            let (tmp, mut request) = fixture(
+                "#!/bin/sh\nsleep 30 &\nprintf '%s' $$ > pids.tmp\nprintf ' %s' $! >> pids.tmp\nmv pids.tmp pids\nwait\n",
+            );
             request.kind = kind;
             request.settings.access = AccessMode::ReadOnly;
-            let ready = request.cwd.join("ready");
+            let pids = request.cwd.join("pids");
             let cancel = Arc::new(AtomicBool::new(false));
+            let (done, result) = mpsc::channel();
             let stop = cancel.clone();
-            let timer = thread::spawn(move || {
-                // Wait until the descendant exists, then measure cancellation
-                // independently of provider startup and test-runner load.
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while !ready.exists() && Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                let started = ready.exists();
-                let stopped_at = Instant::now();
-                stop.store(true, Ordering::Relaxed);
-                (started, stopped_at)
+            thread::spawn(move || {
+                let _ = done.send(run(request, stop, |_| Ok(())));
             });
-            assert_eq!(run(request, cancel, |_| Ok(())).unwrap_err(), "Stopped");
-            let (started, stopped_at) = timer.join().unwrap();
-            assert!(started, "{} fixture did not start", kind.label());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !pids.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let written = std::fs::read_to_string(&pids)
+                .unwrap_or_else(|_| panic!("{} fixture did not start", kind.label()));
+            cancel.store(true, Ordering::Relaxed);
+            let outcome = result
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| {
+                    panic!("{} cancellation waited on provider output", kind.label())
+                });
+            assert_eq!(outcome.unwrap_err(), "Stopped");
+            for pid in written.split(' ') {
+                left.push((kind, pid.parse::<i32>().unwrap()));
+            }
+            drop(tmp);
+        }
+        for (kind, pid) in left {
             assert!(
-                stopped_at.elapsed() < Duration::from_secs(2),
-                "{} cancellation must not wait on provider output",
+                wait_until_gone(pid),
+                "{} left process {pid} running after cancellation",
                 kind.label()
             );
         }
@@ -1666,13 +1689,6 @@ for line in sys.stdin:
     fn perf_replay_streams_a_whole_claude_turn() {
         // scripts/perf/fake-claude-stream.py stands in for `claude` when
         // profiling; it has to keep speaking the protocol this parser reads.
-        if std::process::Command::new("python3")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            return;
-        }
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../scripts/perf/fake-claude-stream.py");
         let tmp = tempfile::tempdir().unwrap();

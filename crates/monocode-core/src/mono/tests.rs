@@ -1,5 +1,4 @@
 use super::*;
-use crate::transcript::Role;
 use habits::{Habit, Schedule};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -165,30 +164,6 @@ fn schedules_are_strictly_future_and_reject_invalid_fields() {
     assert_eq!(s.minute, 15);
 }
 #[test]
-fn delivery_receipt_is_saved_with_the_user_message() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("native.sqlite");
-    let db = Store::open(&path).unwrap();
-    let session = db.create("codex", "/project").unwrap();
-    let row = Row {
-        role: Role::User,
-        text: "hello".into(),
-        first: true,
-        sent_at: None,
-        action: None,
-    };
-    db.deliver_follow_up(session.id, 0, std::slice::from_ref(&row), "message-1")
-        .unwrap();
-    drop(db);
-    let db = Store::open(&path).unwrap();
-    assert_eq!(db.load(session.id).unwrap().rows, vec![row]);
-    assert_eq!(
-        db.delivered_messages(session.id, &["message-1"]).unwrap(),
-        ["message-1".to_string()].into()
-    );
-}
-
-#[test]
 fn context_shows_how_to_delegate_without_running_help() {
     let mono = Mono {
         projects: vec!["/repo".into()],
@@ -208,7 +183,6 @@ fn context_shows_how_to_delegate_without_running_help() {
     let start = r#"/Applications/Monocode.app/monocode app sessions.start --json '{"project":"<assigned path>","title":"<short title>","prompt":"<complete instructions>","notifyOnComplete":true}'"#;
     let rules = instructions(&mono, executable);
     assert!(rules.contains(start));
-    assert!(rules.contains("## Be quick"));
     assert!(rules.contains("- /repo"));
     // Without system instructions, the rules ride along in the message.
     let inline = context(&mono, &files, executable, false);

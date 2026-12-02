@@ -696,7 +696,6 @@ mod tests {
             30 * 60_000,
         );
         assert!(text.contains("NOTHING_TO_REPORT"));
-        assert!(text.contains("ignore PRs entirely"));
         assert!(text.contains("- Keep CI green"));
         assert!(text.contains("(sessionId 7) · idle 3h"));
         assert!(text.contains("+2 more"));

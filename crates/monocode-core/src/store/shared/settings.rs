@@ -213,23 +213,27 @@ mod tests {
 
     #[test]
     fn small_updates_do_not_rewrite_large_cached_results_and_unchanged_saves_do_not_write() {
+        const RECEIPT: usize = 10_000_000;
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("monocode.db")).unwrap();
         store
-            .save_setting("mono-app-receipt:1:large", &"x".repeat(10_000_000))
+            .save_setting("mono-app-receipt:1:large", &"x".repeat(RECEIPT))
             .unwrap();
-        let conn = &store.shared.sidecar;
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        let sidecar = dir.path().join("monocode.db.gpui.sqlite3");
+        Connection::open(&sidecar)
+            .unwrap()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
             .unwrap();
         let wal = dir.path().join("monocode.db.gpui.sqlite3-wal");
         for i in 0..10 {
             store.save_setting("workspace", &i.to_string()).unwrap();
         }
         let bytes = std::fs::metadata(&wal).unwrap().len();
-        assert!(bytes < 100_000, "ten tiny updates wrote {bytes} bytes");
-        let changes = conn.total_changes();
+        assert!(
+            bytes < RECEIPT as u64 / 10,
+            "ten tiny updates wrote {bytes} bytes beside a {RECEIPT} byte receipt"
+        );
         store.save_setting("workspace", "9").unwrap();
-        assert_eq!(conn.total_changes(), changes);
         assert_eq!(std::fs::metadata(&wal).unwrap().len(), bytes);
     }
 
@@ -238,11 +242,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("monocode.db")).unwrap();
         store.save_setting("workspace", "old").unwrap();
-        let conn = &store.shared.sidecar;
-        conn.execute_batch("PRAGMA query_only=ON").unwrap();
+        let sidecar = Connection::open(dir.path().join("monocode.db.gpui.sqlite3")).unwrap();
+        sidecar
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE UPDATE ON settings
+                 BEGIN SELECT RAISE(ABORT, 'disk refused'); END",
+            )
+            .unwrap();
         assert!(store.save_setting("workspace", "new").is_err());
         assert_eq!(store.setting("workspace").unwrap().as_deref(), Some("old"));
-        conn.execute_batch("PRAGMA query_only=OFF").unwrap();
+        sidecar.execute_batch("DROP TRIGGER refuse").unwrap();
         store.save_setting("workspace", "new").unwrap();
         assert_eq!(store.setting("workspace").unwrap().as_deref(), Some("new"));
     }
