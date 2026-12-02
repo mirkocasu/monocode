@@ -328,11 +328,13 @@ mod tests {
             monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
         );
         let center = cx.new(|cx| {
-            AccountData::new(
+            AccountData::new_with_fetchers(
                 Some(PathBuf::from("/fixture")),
                 Book::default(),
                 None,
                 store,
+                None,
+                None,
                 cx,
             )
         });
@@ -369,15 +371,14 @@ mod tests {
                 |_, _| (Ok(usage::ResetOutcome::Reset), Ok(snapshot(0))),
                 cx,
             );
-            // Match sign-out's generation change while the old account request is pending.
-            let cached = accounts.usage.get_mut(&key).unwrap();
-            cached.generation += 1;
-            cached.complete(Ok(snapshot(4)));
-            accounts.reset_actions.remove(&key);
+            accounts.invalidate(Kind::Codex, accounts::DEFAULT, cx);
         });
         cx.run_until_parked();
         center.update(cx, |accounts, _| {
-            assert_eq!(rows(accounts.usage[&key].snapshot.as_ref()).len(), 4);
+            assert!(
+                accounts.usage[&key].snapshot.is_none(),
+                "the claim sent before the sign-out cannot bring its snapshot back"
+            );
             assert!(!accounts.reset_actions.contains_key(&key));
         });
     }

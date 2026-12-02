@@ -513,4 +513,65 @@ mod tests {
             Some("local:/work/other".into())
         );
     }
+
+    #[test]
+    fn a_null_mute_is_forever_and_a_timestamp_suppresses_through_the_millisecond_before_it() {
+        let forever = ProjectPreference::from_json(&json!({"mutedUntil": null}));
+        assert_eq!(forever.mute, Mute::Indefinite);
+        assert!(!forever.rule("agentInput").enabled);
+        assert_eq!(forever.muted_until(), None);
+
+        let timed = ProjectPreference::from_json(&json!({"mutedUntil": 5_000}));
+        assert_eq!(timed.muted_until(), Some(5_000));
+        let rule = timed.rule("agentInput");
+        assert!(rule.enabled);
+        assert_eq!(rule.after, 4_999);
+        assert!(!rule.allows(4_999, 6_000), "raised before the deadline");
+        assert!(rule.allows(5_000, 6_000));
+
+        let none = ProjectPreference::from_json(&json!({}));
+        assert_eq!(none.mute, Mute::None);
+        assert!(none.rule("agentInput").allows(1, 2));
+    }
+
+    #[test]
+    fn a_banner_tag_names_its_target_again() {
+        for target in [
+            Target::Session(42),
+            Target::Reminder {
+                session_id: 7,
+                due_at: 1_700_000_000_000,
+            },
+        ] {
+            assert_eq!(Target::from_tag(&target.tag(3)), Some(target));
+        }
+        assert_ne!(Target::Session(1).tag(1), Target::Session(1).tag(2));
+        for bad in [
+            "",
+            "monocode-session:x:1",
+            "monocode-session:1",
+            "monocode-session:1:x",
+            "monocode-reminder:1",
+            "other:1:2",
+        ] {
+            assert_eq!(Target::from_tag(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_banner_body_is_the_first_paragraph_cut_at_240_utf16_units() {
+        assert_eq!(
+            clip_body("\n\n  Fix   the\n build \n\nSecond"),
+            "Fix the build"
+        );
+        assert_eq!(clip_body("   \n"), "");
+        let exact = "a".repeat(240);
+        assert_eq!(clip_body(&exact), exact);
+        let long = "a".repeat(300);
+        assert_eq!(clip_body(&long), format!("{}…", "a".repeat(239)));
+        let astral = "😀".repeat(200);
+        let clipped = clip_body(&astral);
+        assert_eq!(clipped, format!("{}…", "😀".repeat(119)));
+        assert!(clipped.chars().count() < 240 && clipped.ends_with('…'));
+    }
 }

@@ -733,6 +733,18 @@ fn jobs() -> std::sync::MutexGuard<'static, Jobs> {
 /// thread, a chunk at a time, for the phone to collect with `file_highlight`.
 /// None for a file without colours (judged by its first lines).
 fn highlight_in_background(path: &str, text: String) -> Option<String> {
+    let (id, work) = begin_highlight(path, text)?;
+    let spawned = std::thread::Builder::new()
+        .name("mobile-highlight".into())
+        .spawn(work);
+    if spawned.is_err() {
+        jobs().jobs.remove(&id);
+        return None;
+    }
+    Some(id)
+}
+/// Registers the job and returns its id with the work that fills it in.
+fn begin_highlight(path: &str, text: String) -> Option<(String, impl FnOnce() + Send + 'static)> {
     let syntax = Syntax::for_path(path)?;
     let mut probe = Palette::default();
     let head: Vec<&str> = text.split('\n').take(PROBE_LINES).collect();
@@ -754,50 +766,42 @@ fn highlight_in_background(path: &str, text: String) -> Option<String> {
         id
     };
     let job = id.clone();
-    let spawned = std::thread::Builder::new()
-        .name("mobile-highlight".into())
-        .spawn(move || {
-            let mut palette = Palette::default();
-            // One highlighter for the whole file: a comment or string that
-            // spans a chunk boundary keeps its colour.
-            let mut highlighter = LineHighlighter::new(&syntax);
-            let lines: Vec<&str> = text.split('\n').collect();
-            let mut start = 0;
-            while start < lines.len() {
-                // A phone that stopped asking: the job was dropped, so stop.
-                if !jobs().jobs.contains_key(&job) {
-                    return;
-                }
-                let mut end = start;
-                let mut bytes = 0;
-                while end < lines.len() && (end == start || bytes + lines[end].len() < CHUNK_BYTES)
-                {
-                    bytes += lines[end].len() + 1;
-                    end += 1;
-                }
-                // What was highlighted stays; the rest of the file stays plain.
-                let Some(chunk) =
-                    highlight_lines(&mut highlighter, &lines[start..end], &mut palette)
-                else {
-                    break;
-                };
-                let mut jobs = jobs();
-                let Some(entry) = jobs.jobs.get_mut(&job) else {
-                    return;
-                };
-                entry.palette.clone_from(&palette.colors);
-                entry.lines.extend(chunk);
-                start = end;
+    let work = move || {
+        let mut palette = Palette::default();
+        // One highlighter for the whole file: a comment or string that
+        // spans a chunk boundary keeps its colour.
+        let mut highlighter = LineHighlighter::new(&syntax);
+        let lines: Vec<&str> = text.split('\n').collect();
+        let mut start = 0;
+        while start < lines.len() {
+            // A phone that stopped asking: the job was dropped, so stop.
+            if !jobs().jobs.contains_key(&job) {
+                return;
             }
-            if let Some(entry) = jobs().jobs.get_mut(&job) {
-                entry.done = true;
+            let mut end = start;
+            let mut bytes = 0;
+            while end < lines.len() && (end == start || bytes + lines[end].len() < CHUNK_BYTES) {
+                bytes += lines[end].len() + 1;
+                end += 1;
             }
-        });
-    if spawned.is_err() {
-        jobs().jobs.remove(&id);
-        return None;
-    }
-    Some(id)
+            // What was highlighted stays; the rest of the file stays plain.
+            let Some(chunk) = highlight_lines(&mut highlighter, &lines[start..end], &mut palette)
+            else {
+                break;
+            };
+            let mut jobs = jobs();
+            let Some(entry) = jobs.jobs.get_mut(&job) else {
+                return;
+            };
+            entry.palette.clone_from(&palette.colors);
+            entry.lines.extend(chunk);
+            start = end;
+        }
+        if let Some(entry) = jobs().jobs.get_mut(&job) {
+            entry.done = true;
+        }
+    };
+    Some((id, work))
 }
 
 /// A background highlight's palette and the lines finished from `from` on.
@@ -844,6 +848,8 @@ mod tests {
 
     fn run_git(dir: &Path, args: &[&str]) {
         let out = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .current_dir(dir)
             .args(["-c", "user.name=Test", "-c", "user.email=t@example.com"])
             .args(["-c", "commit.gpgsign=false"])
@@ -1091,13 +1097,9 @@ mod tests {
     fn large_files_highlight_in_the_background() {
         let text = "fn main() { let s = \"x\"; }\n".repeat(8_000);
         assert!(text.len() > MAX_HIGHLIGHT_BYTES);
-        let job = highlight_in_background("big.rs", text.clone()).unwrap();
-        let started = std::time::Instant::now();
-        let mut progress = file_highlight(&job, 0);
-        while progress["done"] != true && started.elapsed().as_secs() < 60 {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            progress = file_highlight(&job, 0);
-        }
+        let (job, work) = begin_highlight("big.rs", text.clone()).unwrap();
+        work();
+        let progress = file_highlight(&job, 0);
         assert_eq!(progress["done"], true);
         let lines = progress["lines"].as_array().unwrap();
         assert_eq!(lines.len(), text.split('\n').count());
@@ -1115,11 +1117,8 @@ mod tests {
     #[test]
     fn a_finished_highlight_is_dropped_once_the_phone_has_read_it() {
         let text = "fn main() { let s = \"x\"; }\n".repeat(8_000);
-        let job = highlight_in_background("big.rs", text).unwrap();
-        let started = std::time::Instant::now();
-        while !jobs().jobs.get(&job).is_some_and(|j| j.done) && started.elapsed().as_secs() < 60 {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        let (job, work) = begin_highlight("big.rs", text).unwrap();
+        work();
         assert!(jobs().jobs.contains_key(&job), "kept until it is read");
         assert_eq!(file_highlight(&job, 0)["done"], true);
         assert!(!jobs().jobs.contains_key(&job));
