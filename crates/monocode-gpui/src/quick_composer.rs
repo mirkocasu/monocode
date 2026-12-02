@@ -514,10 +514,13 @@ impl QuickComposer {
     pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_picker_state(cx);
         self.shown = false;
-        #[cfg(all(target_os = "macos", not(test)))]
-        crate::appkit::hide(window);
-        #[cfg(any(not(target_os = "macos"), test))]
-        window.remove_window();
+        #[cfg(target_os = "macos")]
+        let hidden = crate::appkit::hide(window);
+        #[cfg(not(target_os = "macos"))]
+        let hidden = false;
+        if !hidden {
+            window.remove_window();
+        }
         cx.notify();
     }
     fn close_picker_state(&mut self, _cx: &mut Context<Self>) {
@@ -779,7 +782,7 @@ impl QuickComposer {
     fn take_screenshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_picker_state(cx);
         self.capturing = true;
-        #[cfg(all(target_os = "macos", not(test)))]
+        #[cfg(target_os = "macos")]
         crate::appkit::hide(window);
         let path = paste_staging_dir().join(format!(
             "screenshot-{}.png",
@@ -846,12 +849,14 @@ impl QuickComposer {
             return;
         }
         let height = height.clamp(1., MAX_HEIGHT);
-        #[cfg(all(target_os = "macos", not(test)))]
-        crate::appkit::fit_height(window, cx, height as f64);
-        #[cfg(any(not(target_os = "macos"), test))]
-        let _ = cx;
-        #[cfg(any(not(target_os = "macos"), test))]
-        {
+        #[cfg(target_os = "macos")]
+        let fitted = crate::appkit::fit_height(window, cx, height as f64);
+        #[cfg(not(target_os = "macos"))]
+        let fitted = {
+            let _ = cx;
+            false
+        };
+        if !fitted {
             let size = window.bounds().size;
             if (f32::from(size.height) - height).abs() > 0.5 {
                 window.resize(gpui::size(size.width, px(height)));

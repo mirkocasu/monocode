@@ -32,10 +32,13 @@ struct Floating {
     _observe: Subscription,
 }
 fn hide(window: &mut Window) {
-    #[cfg(all(target_os = "macos", not(test)))]
-    crate::appkit::hide(window);
-    #[cfg(any(not(target_os = "macos"), test))]
-    window.remove_window();
+    #[cfg(target_os = "macos")]
+    let hidden = crate::appkit::hide(window);
+    #[cfg(not(target_os = "macos"))]
+    let hidden = false;
+    if !hidden {
+        window.remove_window();
+    }
 }
 /// Blank chrome moves the panel, as `data-tauri-drag-region` does.
 fn drag(window: &mut Window) {
@@ -577,9 +580,9 @@ impl Monos {
         app.defer(move |cx| {
             let window_owner = owner.clone();
             let result = cx.open_window(options, |window, cx| {
-                #[cfg(all(target_os = "macos", not(test)))]
+                #[cfg(target_os = "macos")]
                 crate::appkit::floating_panel(window, true);
-                #[cfg(any(not(target_os = "macos"), test))]
+                #[cfg(not(target_os = "macos"))]
                 let _ = window;
                 cx.new(|cx| {
                     let observation = cx.observe(&window_owner, |_, _, cx| cx.notify());

@@ -107,16 +107,17 @@ pub(crate) fn focus_content(window: &Window) {
         window.makeFirstResponder(Some(view));
     }
 }
-#[cfg(not(test))]
-pub(crate) fn hide(window: &Window) {
-    if let Some(window) = ns_window(window) {
-        window.orderOut(None);
-    }
+/// Orders the window out; false when no AppKit window backs it, as in tests.
+pub(crate) fn hide(window: &Window) -> bool {
+    let Some(window) = ns_window(window) else {
+        return false;
+    };
+    window.orderOut(None);
+    true
 }
 /// mono_chat.rs's floating panel: GPUI's pop-up is already a non-activating
 /// panel on every Space. It hides the window buttons, resizes, and floats at
 /// the status level instead of above menus.
-#[cfg(not(test))]
 pub(crate) fn floating_panel(window: &Window, resizable: bool) {
     use objc2_app_kit::{NSWindowCollectionBehavior, NSWindowStyleMask};
     // NSStatusWindowLevel.
@@ -150,13 +151,13 @@ pub(crate) fn floating_panel(window: &Window, resizable: bool) {
 /// Called while rendering, so the resize waits for the frame to finish: GPUI
 /// reports AppKit's new size by updating the window, which fails mid-render
 /// and would leave the enlarged panel showing a stale, unpainted frame.
-#[cfg(not(test))]
-pub(crate) fn fit_height(window: &Window, cx: &gpui::App, height: f64) {
+/// False when no AppKit window backs `window`, as in tests.
+pub(crate) fn fit_height(window: &Window, cx: &gpui::App, height: f64) -> bool {
     let Some(window) = ns_window(window) else {
-        return;
+        return false;
     };
     if (window.frame().size.height - height).abs() < 0.5 {
-        return;
+        return true;
     }
     cx.foreground_executor()
         .spawn(async move {
@@ -171,4 +172,5 @@ pub(crate) fn fit_height(window: &Window, cx: &gpui::App, height: f64) {
             window.invalidateShadow();
         })
         .detach();
+    true
 }

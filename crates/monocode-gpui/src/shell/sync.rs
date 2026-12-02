@@ -69,13 +69,13 @@ impl Shell {
                 .update(cx, |shell, cx| {
                     shell.save_window_state(window, cx);
                     shell.flush_save(cx);
-                    #[cfg(all(target_os = "macos", not(test)))]
+                    #[cfg(target_os = "macos")]
                     if shell.workspace.preferences.close_to_tray
                         && shell.workspace.preferences.mono_menu_bar_icon
                         && shell.monos.as_ref().is_some_and(|m| m.read(cx).has_monos())
                         && !shell.unsaved_files(cx)
+                        && crate::appkit::hide(window)
                     {
-                        crate::appkit::hide(window);
                         return false;
                     }
                     if shell.unsaved_files(cx) {
