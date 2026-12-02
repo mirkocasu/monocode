@@ -684,9 +684,9 @@ impl Shell {
                 (
                     format!(
                         "Switch project, {}",
-                        self.project_label(&self.workspace.project)
+                        self.project_label(&self.workspace.project, cx)
                     ),
-                    self.project_mark(&self.workspace.project, 16.),
+                    self.project_mark(&self.workspace.project, 16., cx),
                 )
             },
             |(name, mark)| (format!("Switch project, current mono {name}"), mark),
@@ -1106,7 +1106,7 @@ impl Shell {
             .unwrap_or(ix);
         let selected =
             self.workspace.project == path && !self.app_view_open() && !self.mono_active(cx);
-        let label = self.project_label(&path);
+        let label = self.project_label(&path, cx);
         let tooltip = label.clone();
         let menu_path = path.clone();
         let options_path = path.clone();
@@ -1130,10 +1130,10 @@ impl Shell {
             .get(&path)
             .and_then(Option::as_ref)
             .cloned();
-        let appearance = self.appearance(&path);
+        let appearance = self.appearance(&path, cx);
         let seed = basename(&path);
         let mark = if appearance.logo.is_some() {
-            self.project_mark(&path, 16.)
+            self.project_mark(&path, 16., cx)
         } else {
             crate::project_settings::project_icon(&appearance, &seed, 12.)
         };

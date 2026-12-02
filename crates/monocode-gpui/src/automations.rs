@@ -118,7 +118,7 @@ pub(crate) struct Automations {
     database: Database,
     cwd: String,
     projects: Vec<String>,
-    appearances: HashMap<String, monocode_core::project_appearance::ProjectAppearance>,
+    appearances: Entity<crate::appearances::Appearances>,
     automations: Vec<Automation>,
     runs: Vec<AutomationRun>,
     selected: Option<String>,
@@ -136,6 +136,7 @@ pub(crate) struct Automations {
     focus: FocusHandle,
     _filter_subscription: Subscription,
     _preferences: Subscription,
+    _appearances: Subscription,
     #[cfg(test)]
     pub(crate) renders: usize,
     history: bool,
@@ -172,11 +173,13 @@ impl Automations {
         let subscription = cx.subscribe(&filter, |_, _, _: &input::Changed, cx| cx.notify());
         // The model settings follow where Preferences place the model controls.
         let preferences = cx.observe_global::<crate::settings::Preferences>(|_, cx| cx.notify());
+        let appearances = crate::appearances::Appearances::global(cx);
+        let appearance_changes = cx.observe(&appearances, |_, _, cx| cx.notify());
         let mut this = Self {
             database,
             cwd,
             projects,
-            appearances: HashMap::new(),
+            appearances,
             automations: Vec::new(),
             runs: Vec::new(),
             selected: None,
@@ -193,6 +196,7 @@ impl Automations {
             focus: cx.focus_handle(),
             _filter_subscription: subscription,
             _preferences: preferences,
+            _appearances: appearance_changes,
             #[cfg(test)]
             renders: 0,
             history: false,
@@ -224,26 +228,11 @@ impl Automations {
         self.error = Some(error);
         self.refresh_failed = false;
     }
-    pub(crate) fn set_appearances(
-        &mut self,
-        appearances: HashMap<String, monocode_core::project_appearance::ProjectAppearance>,
-        cx: &mut Context<Self>,
-    ) {
-        self.appearances = appearances;
-        cx.notify();
+    fn project_label(&self, path: &str, cx: &App) -> String {
+        self.appearances.read(cx).label(path)
     }
-    fn project_label(&self, path: &str) -> String {
-        self.appearances.get(path).map_or_else(
-            || monocode_core::util::paths::basename(path),
-            |appearance| appearance.label(path),
-        )
-    }
-    fn project_mark(&self, path: &str, side: f32) -> AnyElement {
-        crate::project_settings::project_icon(
-            &self.appearances.get(path).cloned().unwrap_or_default(),
-            path,
-            side,
-        )
+    fn project_mark(&self, path: &str, side: f32, cx: &App) -> AnyElement {
+        self.appearances.read(cx).mark(path, side)
     }
     pub(crate) fn set_context(
         &mut self,
@@ -844,7 +833,7 @@ impl Automations {
         };
         let picker = cx.new(|cx| {
             ProjectPicker::new(&self.projects, &editor.draft.cwd, cx)
-                .appearance(self.appearances.clone())
+                .appearance(self.appearances.read(cx).all().clone())
         });
         self.picker_subscription = Some(cx.subscribe_in(
             &picker,
@@ -1023,12 +1012,12 @@ impl Render for Automations {
                                     .gap(px(5.))
                                     .text_size(px(11.))
                                     .text_color(content(0.45))
-                                    .child(self.project_mark(&automation.cwd, 12.))
+                                    .child(self.project_mark(&automation.cwd, 12., cx))
                                     .child(
                                         div()
                                             .flex_1()
                                             .truncate()
-                                            .child(self.project_label(&automation.cwd)),
+                                            .child(self.project_label(&automation.cwd, cx)),
                                     )
                                     .child(provider_icon(kind.id(), 13.))
                                     .child(

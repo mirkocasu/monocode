@@ -177,8 +177,9 @@ impl Shell {
                     classic: self.workspace.boxy_layout(),
                     panel,
                     logos: self
-                        .workspace
-                        .project_appearance
+                        .appearances
+                        .read(cx)
+                        .all()
                         .iter()
                         .filter_map(|(path, a)| a.logo.clone().map(|logo| (path.clone(), logo)))
                         .collect(),

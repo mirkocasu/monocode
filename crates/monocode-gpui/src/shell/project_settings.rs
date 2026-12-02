@@ -2,12 +2,11 @@ use super::*;
 use crate::settings::Preferences;
 use crate::{
     project_background::ProjectBackground,
-    project_settings::{AppearanceControls, BackgroundDialog, Event, project_icon},
+    project_settings::{AppearanceControls, BackgroundDialog, Event},
     project_theme::ThemeDialog,
     settings::SliderKind,
 };
 use monocode_core::project_appearance::{Background, Effect, ProjectAppearance, Scope};
-use std::borrow::Cow;
 
 /// A project dialog from the project menu: its background or theme colors.
 pub(super) struct OpenBackground {
@@ -69,24 +68,14 @@ impl GlobalBackground {
     }
 }
 impl Shell {
-    pub(super) fn appearance(&self, path: &str) -> ProjectAppearance {
-        self.workspace
-            .project_appearance
-            .get(path)
-            .cloned()
-            .unwrap_or_default()
+    pub(super) fn appearance(&self, path: &str, cx: &App) -> ProjectAppearance {
+        self.appearances.read(cx).of(path)
     }
-    pub(super) fn project_label(&self, path: &str) -> String {
-        match self.workspace.project_appearance.get(path) {
-            Some(appearance) => appearance.label(path),
-            None => ProjectAppearance::default().label(path),
-        }
+    pub(super) fn project_label(&self, path: &str, cx: &App) -> String {
+        self.appearances.read(cx).label(path)
     }
-    pub(super) fn project_mark(&self, path: &str, side: f32) -> AnyElement {
-        match self.workspace.project_appearance.get(path) {
-            Some(appearance) => project_icon(appearance, path, side),
-            None => project_icon(&ProjectAppearance::default(), path, side),
-        }
+    pub(super) fn project_mark(&self, path: &str, side: f32, cx: &App) -> AnyElement {
+        self.appearances.read(cx).mark(path, side)
     }
     pub(super) fn save_project_appearance(
         &mut self,
@@ -102,7 +91,8 @@ impl Shell {
                 });
             }
         }
-        self.workspace.project_appearance.insert(path, appearance);
+        self.appearances
+            .update(cx, |appearances, cx| appearances.set(path, appearance, cx));
         self.invalidate_chrome(cx);
         self.save(cx);
         cx.notify();
@@ -116,7 +106,7 @@ impl Shell {
     ) -> Entity<AppearanceControls> {
         let path = path.to_owned();
         let controls =
-            cx.new(|cx| AppearanceControls::new(path.clone(), self.appearance(&path), cx));
+            cx.new(|cx| AppearanceControls::new(path.clone(), self.appearance(&path, cx), cx));
         events.push(cx.subscribe_in(
             &controls,
             window,
@@ -185,7 +175,7 @@ impl Shell {
         self.close_menu(cx);
         self.close_preview(cx);
         let app = self.workspace.preferences.project_theme();
-        let appearance = self.appearance(&path);
+        let appearance = self.appearance(&path, cx);
         let view = cx.new(|cx| ThemeDialog::new(path.clone(), appearance, app, cx));
         let events = self.project_dialog_events(&view, path, window, cx);
         window.focus(&view.focus_handle(cx), cx);
@@ -221,7 +211,7 @@ impl Shell {
     ) {
         self.close_menu(cx);
         self.close_preview(cx);
-        let view = cx.new(|cx| BackgroundDialog::new(path.clone(), self.appearance(&path), cx));
+        let view = cx.new(|cx| BackgroundDialog::new(path.clone(), self.appearance(&path, cx), cx));
         let events = self.project_dialog_events(&view, path, window, cx);
         window.focus(&view.focus_handle(cx), cx);
         self.background_dialog = Some(OpenBackground {
@@ -299,19 +289,19 @@ impl Shell {
                 !session.summary().has_messages,
             )
         };
-        let own = self.workspace.project_appearance.get(&path);
-        let global = match own {
+        let own = self.appearances.read(cx).get(&path).cloned();
+        let global = match &own {
             Some(own) if own.background.is_some() => None,
             _ => self.global_background.get(&self.workspace.preferences),
         };
         let appearance = match (own, global) {
-            (Some(own), None) => Cow::Borrowed(own),
+            (Some(own), None) => own,
             (own, Some(global)) => {
-                let mut appearance = own.cloned().unwrap_or_default();
+                let mut appearance = own.unwrap_or_default();
                 appearance.background = Some(global.clone());
-                Cow::Owned(appearance)
+                appearance
             }
-            (None, None) => Cow::Owned(ProjectAppearance::default()),
+            (None, None) => ProjectAppearance::default(),
         };
         let classic = self.workspace.boxy_layout();
         chat.update(cx, |session, cx| {

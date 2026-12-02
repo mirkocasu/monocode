@@ -570,6 +570,8 @@ pub(crate) struct Shell {
     tabs_frame: Entity<Chrome>,
     store: Database,
     remote: Arc<monocode_core::remote::Connections>,
+    /// Project appearances; the workspace carries them only to be saved.
+    appearances: Entity<crate::appearances::Appearances>,
     remote_project_picker: Option<remote_projects::Open>,
     remote_refreshing: bool,
     sessions: session_loading::SessionRegistry,
@@ -795,6 +797,11 @@ impl Shell {
             },
         );
         let latest_state = Arc::new(Mutex::new(serde_json::to_string(&workspace).unwrap()));
+        let mut workspace = workspace;
+        let appearances = crate::appearances::Appearances::install(
+            std::mem::take(&mut workspace.project_appearance),
+            cx,
+        );
         let quit_owner = cx.weak_entity();
         let quit_state = latest_state.clone();
         let quit_store = store.clone();
@@ -989,6 +996,7 @@ impl Shell {
             saved_search: None,
             order: Vec::new(),
             workspace,
+            appearances,
             focus: cx.focus_handle(),
             sidebar_focus: cx.focus_handle(),
             query: String::new(),
@@ -1288,7 +1296,7 @@ impl Shell {
             return;
         }
         self.sessions.register_summary(summary.clone());
-        let appearance = self.appearance(&summary.cwd);
+        let appearance = self.appearance(&summary.cwd, cx);
         let worktree = self.sessions.worktree(id).flatten().map(str::to_owned);
         let draft_hint = self.sessions.is_draft(id);
         let view = cx.new(|cx| Conversation::new(summary, self.store.clone(), cx));
@@ -3870,6 +3878,7 @@ impl Shell {
 
     fn workspace_snapshot(&self, cx: &App) -> Workspace {
         let mut snapshot = self.workspace.clone();
+        snapshot.project_appearance = self.appearances.read(cx).all().clone();
         for (id, review) in &self.reviews {
             let state = review.read(cx).state();
             if state.tabs.is_empty() {
@@ -5345,7 +5354,7 @@ impl Shell {
                     .unwrap_or_default();
                 let picker = cx.new(|cx| {
                     ProjectPicker::new(self.workspace.projects(), &self.workspace.project, cx)
-                        .appearance(self.workspace.project_appearance.clone())
+                        .appearance(self.appearances.read(cx).all().clone())
                         .allow_remote()
                         .monos(monos, active, cx)
                 });
@@ -5386,7 +5395,7 @@ impl Shell {
             MenuTarget::Header => {
                 let picker = cx.new(|cx| {
                     ProjectPicker::new(self.workspace.projects(), &self.workspace.project, cx)
-                        .appearance(self.workspace.project_appearance.clone())
+                        .appearance(self.appearances.read(cx).all().clone())
                         .allow_remote()
                 });
                 events.push(cx.subscribe_in(
@@ -5425,7 +5434,7 @@ impl Shell {
                     .icon("folder-tree")
                     .flyout(self.worktree_flyout(events, window, cx));
                 (
-                    format!("{} menu", self.project_label(&self.workspace.project)).into(),
+                    format!("{} menu", self.project_label(&self.workspace.project, cx)).into(),
                     vec![
                         match branch {
                             Some(branch) => worktree.value(branch),
@@ -6545,7 +6554,7 @@ impl Shell {
                                             .role(Role::Button)
                                             .aria_label(format!(
                                                 "Switch project, {}",
-                                                self.project_label(&self.workspace.project)
+                                                self.project_label(&self.workspace.project, cx)
                                             ))
                                             .aria_description(self.workspace.project.clone())
                                             .aria_expanded(self.menu_open(&MenuTarget::Header))
@@ -6567,14 +6576,12 @@ impl Shell {
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child(crate::project_settings::header_project_icon(
-                                                &self.appearance(&self.workspace.project),
+                                                &self.appearance(&self.workspace.project, cx),
                                                 &self.workspace.project,
                                             ))
-                                            .child(
-                                                div().min_w_0().truncate().child(
-                                                    self.project_label(&self.workspace.project),
-                                                ),
-                                            )
+                                            .child(div().min_w_0().truncate().child(
+                                                self.project_label(&self.workspace.project, cx),
+                                            ))
                                             .when_some(
                                                 self.worktree_focus.get(&self.workspace.project),
                                                 |d, focus| {
@@ -6756,7 +6763,7 @@ impl Shell {
                         div()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(content(1.))
-                            .child(self.project_label(&path)),
+                            .child(self.project_label(&path, cx)),
                     )
                     .when(!shortcuts.is_empty(), |d| {
                         d.child(div().text_color(content(0.55)).child(shortcuts.clone()))
@@ -6803,7 +6810,7 @@ impl Shell {
                             .debug_selector(move || format!("project-space-{ix}"))
                             .group("project-space")
                             .role(Role::Tab)
-                            .aria_label(format!("Project {}", self.project_label(&path)))
+                            .aria_label(format!("Project {}", self.project_label(&path, cx)))
                             .aria_description(path.clone())
                             .aria_selected(active)
                             .cursor_pointer()
@@ -6820,7 +6827,7 @@ impl Shell {
                             .when(active || dragging, |d| d.bg(content(0.1)))
                             .when(dragging, |d| d.cursor(CursorStyle::ClosedHand))
                             .hover(|s| s.opacity(1.).bg(content(if active { 0.1 } else { 0.05 })))
-                            .child(self.project_mark(&path, 12.))
+                            .child(self.project_mark(&path, 12., cx))
                             .when(hovered, |d| d.child(self.space_anchor.probe()))
                             .on_hover({
                                 let path = path.clone();
@@ -9607,23 +9614,28 @@ mod tests {
         window
             .update(visual, |shell, w, cx| {
                 assert!(shell.menu.is_none());
-                assert_eq!(shell.project_label("/work/monocode"), "Small Studio");
-                let appearance = shell
-                    .workspace
-                    .project_appearance
-                    .get_mut("/work/monocode")
-                    .unwrap();
+                assert_eq!(shell.project_label("/work/monocode", cx), "Small Studio");
+                let mut appearance = shell
+                    .appearances
+                    .read(cx)
+                    .get("/work/monocode")
+                    .unwrap()
+                    .clone();
                 assert_eq!(appearance.color, Some(COLORS[4]));
                 assert_eq!(appearance.mascot.as_deref(), Some("cat"));
                 appearance.background = Some(Background {
                     path: concat!(env!("CARGO_MANIFEST_DIR"), "/assets/monocode.png").into(),
                     ..Default::default()
                 });
+                shell.appearances.update(cx, |appearances, cx| {
+                    appearances.set("/work/monocode".into(), appearance, cx)
+                });
                 assert!(
-                    !shell
-                        .workspace
-                        .project_appearance
-                        .contains_key("/work/another-project")
+                    shell
+                        .appearances
+                        .read(cx)
+                        .get("/work/another-project")
+                        .is_none()
                 );
                 shell.open_menu(
                     MenuTarget::Project {
@@ -9718,8 +9730,11 @@ mod tests {
         visual.simulate_keystrokes("right");
         visual.run_until_parked();
         window
-            .update(visual, |shell, _, _| {
-                let background = shell.workspace.project_appearance["/work/monocode"]
+            .update(visual, |shell, _, cx| {
+                let appearances = shell.appearances.read(cx);
+                let background = appearances
+                    .get("/work/monocode")
+                    .unwrap()
                     .background
                     .as_ref()
                     .unwrap();
@@ -9727,14 +9742,11 @@ mod tests {
                 assert_eq!(background.scope, Scope::Empty);
                 assert!((background.empty_opacity - 0.36).abs() < 0.001);
                 let restored = Workspace::restore(
-                    Some(&serde_json::to_string(&shell.workspace).unwrap()),
+                    Some(&serde_json::to_string(&shell.workspace_snapshot(cx)).unwrap()),
                     &[(active, "/work/monocode".into())],
                     "/work/monocode",
                 );
-                assert_eq!(
-                    restored.project_appearance,
-                    shell.workspace.project_appearance
-                );
+                assert_eq!(&restored.project_appearance, appearances.all());
             })
             .unwrap();
         visual.simulate_keystrokes("escape");
@@ -9790,7 +9802,7 @@ mod tests {
         cx.run_until_parked();
         let theme = |cx: &mut TestAppContext| {
             window
-                .update(cx, |shell, _, _| shell.appearance(&project).theme)
+                .update(cx, |shell, _, cx| shell.appearance(&project, cx).theme)
                 .unwrap()
         };
         assert_eq!(theme(cx), None, "opening the dialog alone changes nothing");
@@ -9830,18 +9842,18 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 for path in ["/work/another-project", "/work/monocode"] {
-                    shell.workspace.project_appearance.insert(
-                        path.into(),
-                        ProjectAppearance {
-                            background: Some(Background {
-                                path: concat!(env!("CARGO_MANIFEST_DIR"), "/assets/monocode.png")
-                                    .into(),
-                                effect: Effect::Dither,
-                                ..Default::default()
-                            }),
+                    let appearance = ProjectAppearance {
+                        background: Some(Background {
+                            path: concat!(env!("CARGO_MANIFEST_DIR"), "/assets/monocode.png")
+                                .into(),
+                            effect: Effect::Dither,
                             ..Default::default()
-                        },
-                    );
+                        }),
+                        ..Default::default()
+                    };
+                    shell.appearances.update(cx, |appearances, cx| {
+                        appearances.set(path.into(), appearance, cx)
+                    });
                 }
                 cx.notify();
             })
@@ -13284,6 +13296,36 @@ mod tests {
     }
 
     #[gpui::test]
+    fn an_appearance_edit_reaches_an_open_notes_view(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        let notes = window
+            .update(cx, |shell, w, cx| {
+                shell.open_notes(w, cx);
+                shell.notes.clone().unwrap()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let redrawn = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = redrawn.clone();
+        let _observe = cx.update(|cx| cx.observe(&notes, move |_, _| count.set(count.get() + 1)));
+        window
+            .update(cx, |shell, _, cx| {
+                let mut appearance = shell.appearance("/work/monocode", cx);
+                appearance.name = "Renamed".into();
+                shell.save_project_appearance("/work/monocode".into(), appearance, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(redrawn.get(), 1, "Notes draws the new label");
+        assert_eq!(
+            cx.update(|cx| crate::appearances::Appearances::global(cx)
+                .read(cx)
+                .label("/work/monocode")),
+            "Renamed"
+        );
+    }
+
+    #[gpui::test]
     fn a_saved_follow_up_queue_runs_none_of_the_session_syncs(cx: &mut TestAppContext) {
         let (window, _, b) = window(cx);
         let root = window.root(cx).unwrap();
@@ -13562,11 +13604,11 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 for ch in ["M", "Mo", "Mon", "Mono"] {
-                    let mut appearance = shell.appearance(&path);
+                    let mut appearance = shell.appearance(&path, cx);
                     appearance.name = ch.into();
                     shell.save_project_appearance(path.clone(), appearance, cx);
                 }
-                assert_eq!(shell.project_label(&path), "Mono");
+                assert_eq!(shell.project_label(&path, cx), "Mono");
                 assert_eq!(shell.save_flushes, flushes_before);
                 assert!(shell.save_dirty);
             })

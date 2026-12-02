@@ -38,7 +38,7 @@ pub(crate) struct Notes {
     project_open: bool,
     cwd: String,
     projects: Vec<String>,
-    appearances: HashMap<String, monocode_core::project_appearance::ProjectAppearance>,
+    appearances: Entity<crate::appearances::Appearances>,
     source: bool,
     modes: HashMap<String, bool>,
     document: Option<Entity<preview::Preview>>,
@@ -156,7 +156,9 @@ impl Notes {
         });
         let project_query =
             cx.new(|cx| Input::field("Find project", "Find project…", content(0.4), cx));
+        let appearances = crate::appearances::Appearances::global(cx);
         let subscriptions = vec![
+            cx.observe(&appearances, |_, _, cx| cx.notify()),
             cx.subscribe(&query, |_, _, _: &input::Changed, cx| cx.notify()),
             cx.subscribe(&title, |this, _, _: &input::Changed, cx| this.edited(cx)),
             cx.subscribe(&body, |this, _, _: &input::Changed, cx| {
@@ -196,7 +198,7 @@ impl Notes {
             project_open: false,
             cwd: String::new(),
             projects: Vec::new(),
-            appearances: HashMap::new(),
+            appearances,
             source: false,
             modes: HashMap::new(),
             document: None,
@@ -215,39 +217,12 @@ impl Notes {
         this
     }
 
-    pub(crate) fn set_appearances(
-        &mut self,
-        appearances: HashMap<String, monocode_core::project_appearance::ProjectAppearance>,
-        cx: &mut Context<Self>,
-    ) {
-        self.appearances = appearances;
-        cx.notify();
+    fn project_label(&self, path: &str, cx: &App) -> String {
+        self.appearances.read(cx).label(path)
     }
 
-    fn project_label(&self, path: &str) -> String {
-        self.appearances.get(path).map_or_else(
-            || monocode_core::files::leaf_name(path),
-            |appearance| appearance.label(path),
-        )
-    }
-
-    fn project_mark(&self, path: &str, side: f32) -> AnyElement {
-        let (appearance, seed) = self.mark_of(path);
-        crate::project_settings::project_icon(&appearance, seed, side)
-    }
-
-    /// The appearance and the string its default colour and mascot hash.
-    fn mark_of<'a>(
-        &self,
-        path: &'a str,
-    ) -> (
-        monocode_core::project_appearance::ProjectAppearance,
-        &'a str,
-    ) {
-        (
-            self.appearances.get(path).cloned().unwrap_or_default(),
-            path,
-        )
+    fn project_mark(&self, path: &str, side: f32, cx: &App) -> AnyElement {
+        self.appearances.read(cx).mark(path, side)
     }
 
     fn highlight_source(&self, cx: &mut Context<Self>) {
@@ -841,13 +816,13 @@ impl Notes {
                     .child(
                         note.source_cwd
                             .as_deref()
-                            .map(|path| self.project_mark(path, 12.))
+                            .map(|path| self.project_mark(path, 12., cx))
                             .unwrap_or_else(|| icon("folder", 12.).into_any_element()),
                     )
                     .child(
                         note.project_name()
                             .and(note.source_cwd.as_deref())
-                            .map(|path| self.project_label(path))
+                            .map(|path| self.project_label(path, cx))
                             .unwrap_or_else(|| "No project".into()),
                     )
                     .child(icon("chevron-down", 11.)),
@@ -1203,7 +1178,7 @@ impl gpui::Render for Notes {
                     let preview = self.index.preview(&note.id).to_owned();
                     div().id(("saved-note", ix)).role(Role::Button).aria_label(note.title.clone()).aria_selected(active).mb(px(2.)).px(px(10.)).py_2().rounded_md().text_color(content(0.8)).hover(|style| style.bg(content(0.05))).when(active, |d| d.bg(content(0.1)))
                         .child(div().flex().items_center().gap_2().text_size(px(11.)).text_color(content(0.45))
-                            .child(div().flex_1().truncate().when_some(note.project_name().and(note.source_cwd.as_deref()), |d, path| d.child(div().flex().items_center().gap_1p5().child(self.project_mark(path, 12.)).child(self.project_label(path)))))
+                            .child(div().flex_1().truncate().when_some(note.project_name().and(note.source_cwd.as_deref()), |d, path| d.child(div().flex().items_center().gap_1p5().child(self.project_mark(path, 12., cx)).child(self.project_label(path, cx)))))
                             .child(relative_time(note.updated_at)))
                         .child(div().mt_1().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(content(1.)).child(note.title.clone()))
                         .when(!preview.is_empty(), |d| d.child(div().mt_1().truncate().text_size(px(12.)).text_color(content(0.45)).child(preview)))
@@ -1407,7 +1382,7 @@ mod tests {
         let window = open(cx, 1);
         window
             .update(cx, |notes, _, _| {
-                assert_eq!(notes._subscriptions.len(), 10);
+                assert_eq!(notes._subscriptions.len(), 11);
             })
             .unwrap();
     }
@@ -1442,25 +1417,27 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_projects_mark_hashes_its_full_path_and_label_follows_its_appearance(
-        cx: &mut TestAppContext,
-    ) {
+    fn a_projects_label_follows_its_appearance_while_notes_are_open(cx: &mut TestAppContext) {
         let window = open(cx, 0);
+        let appearances = cx.update(crate::appearances::Appearances::global);
         window
             .update(cx, |notes, _, cx| {
-                assert_eq!(notes.mark_of("/work/app").1, "/work/app");
-                assert_eq!(notes.project_label("/work/app"), "app");
-                notes.set_appearances(
-                    HashMap::from([(
-                        "/work/app".to_string(),
-                        monocode_core::project_appearance::ProjectAppearance {
-                            name: "Shop".into(),
-                            ..Default::default()
-                        },
-                    )]),
-                    cx,
-                );
-                assert_eq!(notes.project_label("/work/app"), "Shop");
+                assert_eq!(notes.project_label("/work/app", cx), "app");
+            })
+            .unwrap();
+        appearances.update(cx, |appearances, cx| {
+            appearances.set(
+                "/work/app".into(),
+                monocode_core::project_appearance::ProjectAppearance {
+                    name: "Shop".into(),
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        window
+            .update(cx, |notes, _, cx| {
+                assert_eq!(notes.project_label("/work/app", cx), "Shop");
             })
             .unwrap();
     }

@@ -2,7 +2,7 @@ use super::Inbox;
 use crate::theme::*;
 use crate::ui::icon;
 use gpui::{
-    AnyElement, Div, FontWeight, Hsla, Role, SharedString, Stateful, div, prelude::*, px, rgb,
+    AnyElement, App, Div, FontWeight, Hsla, Role, SharedString, Stateful, div, prelude::*, px, rgb,
 };
 use monocode_core::inbox::{self as model, Provider};
 use std::time::Duration;
@@ -172,18 +172,11 @@ pub(super) fn provider_mark(provider: Provider) -> gpui::Svg {
 }
 
 impl Inbox {
-    pub(super) fn project_label(&self, path: &str) -> String {
-        self.appearances.get(path).map_or_else(
-            || monocode_core::util::paths::basename(path),
-            |appearance| appearance.label(path),
-        )
+    pub(super) fn project_label(&self, path: &str, cx: &App) -> String {
+        self.appearances.read(cx).label(path)
     }
-    pub(super) fn project_mark(&self, path: &str, side: f32) -> AnyElement {
-        crate::project_settings::project_icon(
-            &self.appearances.get(path).cloned().unwrap_or_default(),
-            path,
-            side,
-        )
+    pub(super) fn project_mark(&self, path: &str, side: f32, cx: &App) -> AnyElement {
+        self.appearances.read(cx).mark(path, side)
     }
 }
 
@@ -288,7 +281,7 @@ mod tests {
         let window = fixture(cx);
         window
             .update(cx, |fixture, _, cx| {
-                fixture.inbox.update(cx, |inbox, _| {
+                fixture.inbox.update(cx, |inbox, cx| {
                     let home = PathBuf::from("/work/home");
                     let other = PathBuf::from("/work/other");
                     let mut state = model::ViewState::default();
@@ -297,15 +290,18 @@ mod tests {
                         state.filters.hidden_projects,
                         vec!["/work/other".to_string()]
                     );
-                    assert_eq!(inbox.project_label("/work/other"), "other");
-                    inbox.appearances.insert(
-                        "/work/other".into(),
-                        monocode_core::project_appearance::ProjectAppearance {
-                            name: "Other app".into(),
-                            ..Default::default()
-                        },
-                    );
-                    assert_eq!(inbox.project_label("/work/other"), "Other app");
+                    assert_eq!(inbox.project_label("/work/other", cx), "other");
+                    inbox.appearances.clone().update(cx, |appearances, cx| {
+                        appearances.set(
+                            "/work/other".into(),
+                            monocode_core::project_appearance::ProjectAppearance {
+                                name: "Other app".into(),
+                                ..Default::default()
+                            },
+                            cx,
+                        )
+                    });
+                    assert_eq!(inbox.project_label("/work/other", cx), "Other app");
                 });
             })
             .unwrap();

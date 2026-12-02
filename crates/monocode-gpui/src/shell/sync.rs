@@ -184,11 +184,8 @@ impl Shell {
                 .theme_project
                 .as_ref()
                 .is_some_and(|previous| previous != project);
-        let project_theme = self
-            .workspace
-            .project_appearance
-            .get(project)
-            .and_then(|a| a.theme.as_ref());
+        let appearances = self.appearances.read(cx);
+        let project_theme = appearances.get(project).and_then(|a| a.theme.as_ref());
         // Repainting bypasses cached views, so every surface follows the blend.
         if configure_project(&p.theme_input(), project_theme, system_light, animate) {
             cx.refresh_windows();

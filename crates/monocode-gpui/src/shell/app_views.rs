@@ -322,7 +322,6 @@ impl Shell {
             let cwd = self.workspace.project.clone();
             let projects = self.workspace.projects().to_vec();
             notes.update(cx, |notes, cx| {
-                notes.set_appearances(self.workspace.project_appearance.clone(), cx);
                 notes.set_context(cwd, projects, cx);
                 if !fresh {
                     notes.refresh(cx);
@@ -392,7 +391,6 @@ impl Shell {
             let projects = self.workspace.projects().iter().map(Into::into).collect();
             let cwd = self.workspace.project.clone().into();
             inbox.update(cx, |inbox, cx| {
-                inbox.set_appearances(self.workspace.project_appearance.clone(), cx);
                 inbox.set_context(projects, cwd, cx);
             });
         }
@@ -445,7 +443,6 @@ impl Shell {
             let cwd = self.workspace.project.clone();
             let projects = self.workspace.projects().to_vec();
             view.update(cx, |view, cx| {
-                view.set_appearances(self.workspace.project_appearance.clone(), cx);
                 let connections = self
                     .inbox_connections
                     .as_ref()

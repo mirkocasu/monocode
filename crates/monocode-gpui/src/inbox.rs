@@ -61,7 +61,7 @@ pub(crate) struct Inbox {
     service: Service,
     connections_service: Entity<InboxService>,
     projects: Vec<PathBuf>,
-    appearances: HashMap<String, monocode_core::project_appearance::ProjectAppearance>,
+    appearances: Entity<crate::appearances::Appearances>,
     sessions_error: Option<String>,
     focus: FocusHandle,
     active: bool,
@@ -153,7 +153,9 @@ impl Inbox {
         let connect_token =
             cx.new(|cx| Input::field("API token", "Personal access token", content(0.4), cx));
         let diff_view = cx.new(DiffView::new);
+        let appearances = crate::appearances::Appearances::global(cx);
         let subscriptions = vec![
+            cx.observe(&appearances, |_, _, cx| cx.notify()),
             // Wait for any active background write, then flush dirty state so
             // quitting never drops read marks or reorders writes.
             cx.on_app_quit(|this, cx| {
@@ -243,7 +245,7 @@ impl Inbox {
             connections_service: connections,
             store,
             projects,
-            appearances: Default::default(),
+            appearances,
             sessions_error: None,
             focus: cx.focus_handle(),
             active: false,
@@ -357,20 +359,6 @@ impl Inbox {
                 }
             }
             self.refresh(cx);
-        }
-    }
-
-    pub(crate) fn set_appearances(
-        &mut self,
-        appearances: std::collections::HashMap<
-            String,
-            monocode_core::project_appearance::ProjectAppearance,
-        >,
-        cx: &mut Context<Self>,
-    ) {
-        if self.appearances != appearances {
-            self.appearances = appearances;
-            cx.notify();
         }
     }
 

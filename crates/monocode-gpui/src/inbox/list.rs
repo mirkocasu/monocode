@@ -602,7 +602,7 @@ impl Inbox {
         } else if !item.repo.is_empty() {
             item.repo.clone()
         } else {
-            self.project_label(&item.project_path)
+            self.project_label(&item.project_path, cx)
         };
         let attention = attention_label(&item.attention_reason);
         div()
@@ -682,7 +682,7 @@ impl Inbox {
                             .text_size(px(11.))
                             .text_color(content(0.45))
                             .when(!tracker && !item.project_path.is_empty(), |d| {
-                                d.child(self.project_mark(&item.project_path, 12.))
+                                d.child(self.project_mark(&item.project_path, 12., cx))
                             })
                             .child(div().min_w_0().truncate().child(source)),
                     )
@@ -816,10 +816,10 @@ impl Inbox {
                 rows.push(
                     menu_row(
                         format!("inbox-project-filter-{ix}"),
-                        self.project_label(&key),
+                        self.project_label(&key, cx),
                         !f.hidden_projects.contains(&key),
                     )
-                    .child(self.project_mark(&key, 12.))
+                    .child(self.project_mark(&key, 12., cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         toggle(&mut this.list.state.filters.hidden_projects, key.clone());
                         this.filters_changed(false, cx);
