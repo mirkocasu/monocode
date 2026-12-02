@@ -179,6 +179,14 @@ fn parse_github_repositories(json: &str) -> Result<Vec<String>, String> {
     Ok(repos)
 }
 
+fn item_fields(kind: &str) -> &'static str {
+    if kind == "pr" {
+        "number,title,url,state,createdAt,updatedAt,labels,assignees,isDraft"
+    } else {
+        "number,title,url,state,stateReason,createdAt,updatedAt,labels,assignees"
+    }
+}
+
 pub(super) fn git_github_work_items_for(
     root: &Path,
     repo: &str,
@@ -197,11 +205,7 @@ pub(super) fn git_github_work_items_for(
         "open"
     };
     let limit = limit.clamp(1, 100).to_string();
-    let fields = if kind == "pr" {
-        "number,title,url,state,createdAt,updatedAt,labels,assignees,isDraft"
-    } else {
-        "number,title,url,state,stateReason,createdAt,updatedAt,labels,assignees"
-    };
+    let fields = item_fields(kind);
     let mut args = vec![
         kind.to_string(),
         "list".into(),
@@ -237,11 +241,7 @@ pub(super) fn git_github_work_item_for(
     let (owner, name) = split_github_repo(repo)?;
     let repo = format!("{owner}/{name}");
     let number = number.to_string();
-    let fields = if kind == "pr" {
-        "number,title,url,state,createdAt,updatedAt,labels,assignees,isDraft"
-    } else {
-        "number,title,url,state,stateReason,createdAt,updatedAt,labels,assignees"
-    };
+    let fields = item_fields(kind);
     let json = super::run_gh(
         root,
         &[kind, "view", &number, "--repo", &repo, "--json", fields],
@@ -1316,14 +1316,13 @@ mod tests {
                 }],
                 assignees: vec![Person {
                     login: "ada".into(),
-                    avatar_url: github_avatar_url("ada")
+                    avatar_url: "https://avatars.githubusercontent.com/ada?s=64".into()
                 }],
                 draft: true,
                 repo: "acme/app".into(),
                 ..Item::default()
             }]
         );
-        assert!(!items[0].assignees[0].avatar_url.is_empty());
     }
 
     #[test]
@@ -1335,7 +1334,10 @@ mod tests {
         .unwrap();
         assert_eq!(details.body, "Ship it");
         assert_eq!(details.author, "ada");
-        assert_eq!(details.author_avatar_url, github_avatar_url("ada"));
+        assert_eq!(
+            details.author_avatar_url,
+            "https://avatars.githubusercontent.com/ada?s=64"
+        );
         assert_eq!(
             (
                 details.base_ref_name.as_str(),
@@ -1358,13 +1360,12 @@ mod tests {
             [Check {
                 name: "build".into(),
                 workflow: "CI".into(),
-                state: github_check_state("COMPLETED", "SUCCESS"),
+                state: "pass".into(),
                 url: Some("https://ci/1".into()),
                 started_at: Some("2026-10-02T09:00:00Z".into()),
                 completed_at: Some("2026-10-02T09:05:00Z".into()),
             }]
         );
-        assert_eq!(checks.checks[0].state, "pass");
     }
 
     #[test]
@@ -1380,7 +1381,7 @@ mod tests {
                 id: "IC_1".into(),
                 kind: "comment".into(),
                 author: "ada".into(),
-                author_avatar_url: github_avatar_url("ada"),
+                author_avatar_url: "https://avatars.githubusercontent.com/ada?s=64".into(),
                 body: "Looks good".into(),
                 created_at: "2026-10-02T10:00:00Z".into(),
                 url: "https://github.com/acme/app/issues/7#issuecomment-1".into(),

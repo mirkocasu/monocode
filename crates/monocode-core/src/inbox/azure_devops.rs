@@ -86,8 +86,8 @@ impl Adapter for AzureDevOps<'_> {
     }
 
     fn disconnect(&self, url: &str) -> Result<Status, String> {
-        let url = normalize_azure_devops_url(url)?;
         self.config_file().delete()?;
+        let url = normalize_azure_devops_url(url).unwrap_or_default();
         Ok(Status {
             connected: false,
             organization: organization_from_url(&url),
@@ -1831,7 +1831,7 @@ mod tests {
             item.url,
             "https://dev.azure.com/acme/Platform/_git/web/pullrequest/12"
         );
-        assert_eq!(item.state, normalize_pr_state("active"));
+        assert_eq!(item.state, "open");
         assert_eq!(item.updated_at, "2026-10-01T08:00:00Z");
         assert!(item.draft);
         assert_eq!(item.repo, "Platform/web");

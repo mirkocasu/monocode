@@ -73,11 +73,10 @@ impl Adapter for Gitlab<'_> {
     }
 
     fn disconnect(&self, url: &str) -> Result<Status, String> {
-        let url = normalize_gitlab_url(url)?;
         self.config_file().delete()?;
         Ok(Status {
             connected: false,
-            url,
+            url: normalize_gitlab_url(url).unwrap_or_else(|_| DEFAULT_GITLAB_URL.into()),
             ..Default::default()
         })
     }

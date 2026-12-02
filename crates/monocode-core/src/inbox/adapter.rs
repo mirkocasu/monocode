@@ -183,6 +183,11 @@ impl<V: Clone> Ttl<V> {
     pub const fn new() -> Self {
         Self(LazyLock::new(|| Mutex::new(HashMap::new())))
     }
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Instant, V)>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
     /// Only a success is kept: a failure is asked again on the next refresh.
     pub fn get_or_try_insert(
         &self,
@@ -191,23 +196,20 @@ impl<V: Clone> Ttl<V> {
         now: Instant,
         compute: impl FnOnce() -> Result<V, String>,
     ) -> Result<V, String> {
-        if let Some((at, value)) = self.0.lock().unwrap().get(key) {
+        if let Some((at, value)) = self.lock().get(key) {
             if now.saturating_duration_since(*at) < ttl {
                 return Ok(value.clone());
             }
         }
         let value = compute()?;
-        self.0
-            .lock()
-            .unwrap()
-            .insert(key.to_string(), (now, value.clone()));
+        self.lock().insert(key.to_string(), (now, value.clone()));
         Ok(value)
     }
     pub fn forget(&self, key: &str) {
-        self.0.lock().unwrap().remove(key);
+        self.lock().remove(key);
     }
     pub fn clear(&self) {
-        self.0.lock().unwrap().clear();
+        self.lock().clear();
     }
 }
 

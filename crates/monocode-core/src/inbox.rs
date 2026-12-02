@@ -757,13 +757,18 @@ impl Service {
                 }
             }
         }
-        snapshot.items.sort_by(|a, b| {
-            b.updated_ms()
-                .cmp(&a.updated_ms())
-                .then_with(|| a.title.cmp(&b.title))
-        });
+        let mut keyed: Vec<(i64, Item)> = snapshot
+            .items
+            .drain(..)
+            .map(|item| (item.updated_ms(), item))
+            .collect();
+        keyed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
         let mut seen = HashSet::new();
-        snapshot.items.retain(|i| seen.insert(i.key()));
+        snapshot.items = keyed
+            .into_iter()
+            .map(|(_, item)| item)
+            .filter(|i| seen.insert(i.key()))
+            .collect();
         snapshot
     }
     pub fn details(&self, item: &Item) -> Result<Details, String> {
@@ -1122,6 +1127,16 @@ mod notification_tests {
             r#"{"url":"https://gitlab.com","token":"t"}"#,
         )
         .unwrap();
+        std::fs::write(
+            dir.path().join("jira-config.json"),
+            r#"{"site":"https://acme.atlassian.net","email":"ada@example.com","token":"t"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("azure-devops-config.json"),
+            r#"{"url":"https://dev.azure.com/acme","token":"t"}"#,
+        )
+        .unwrap();
         for provider in [
             Provider::Linear,
             Provider::Jira,
@@ -1139,16 +1154,32 @@ mod notification_tests {
             assert_eq!(result.unwrap_err(), "Enter an API token", "{provider:?}");
         }
         assert!(service.status(Provider::Linear).unwrap().connected);
+        assert!(service.status(Provider::Jira).unwrap().connected);
         assert!(service.status(Provider::GitLab).unwrap().connected);
+        assert!(service.status(Provider::AzureDevOps).unwrap().connected);
 
         assert!(!service.disconnect(Provider::Linear, "").unwrap().connected);
+        assert!(!service.disconnect(Provider::Jira, "").unwrap().connected);
         let gitlab = service
             .disconnect(Provider::GitLab, "https://gitlab.com")
             .unwrap();
         assert!(!gitlab.connected);
         assert_eq!(gitlab.url, "https://gitlab.com");
-        assert!(!service.status(Provider::Linear).unwrap().connected);
-        assert!(!service.status(Provider::GitLab).unwrap().connected);
+        assert!(
+            !service
+                .disconnect(Provider::AzureDevOps, "not a url")
+                .unwrap()
+                .connected,
+            "a mistyped URL must not block deleting credentials"
+        );
+        for provider in [
+            Provider::Linear,
+            Provider::Jira,
+            Provider::GitLab,
+            Provider::AzureDevOps,
+        ] {
+            assert!(!service.status(provider).unwrap().connected, "{provider:?}");
+        }
     }
 
     #[test]

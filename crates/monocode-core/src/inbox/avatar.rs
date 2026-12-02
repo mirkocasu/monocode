@@ -1,16 +1,21 @@
 //! Small public provider avatars. No provider credentials leave their adapter.
-use std::{io::Read, time::Duration};
+use std::{io::Read, sync::OnceLock, time::Duration};
 
 use crate::util::image;
+
+static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 
 pub fn png(url: &str) -> Result<Vec<u8>, String> {
     let parsed = url::Url::parse(url).map_err(|_| "Invalid avatar URL".to_string())?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("Invalid avatar URL".into());
     }
-    let response = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(8))
-        .build()
+    let response = AGENT
+        .get_or_init(|| {
+            ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(8))
+                .build()
+        })
         .get(url)
         .set("User-Agent", "MonoCode")
         .call()
