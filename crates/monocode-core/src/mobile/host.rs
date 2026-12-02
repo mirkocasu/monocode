@@ -1341,17 +1341,22 @@ mod tests {
         assert!(host.inner.lock().unwrap().config.devices.is_empty() && !host.path.exists());
     }
 
-    fn paired() -> (MobileHost, async_channel::Receiver<Event>, String) {
-        let (host, events, join, phone, _dir) = fixture();
+    fn paired() -> (
+        MobileHost,
+        async_channel::Receiver<Event>,
+        String,
+        tempfile::TempDir,
+    ) {
+        let (host, events, join, phone, dir) = fixture();
         let key = join.fingerprint().unwrap();
         let params = json!({"certificate":phone.certificate,"proof":phone.proof(&key).unwrap()});
         host.enroll(&key, &params).unwrap();
-        (host, events, phone.fingerprint().unwrap())
+        (host, events, phone.fingerprint().unwrap(), dir)
     }
 
     #[tokio::test]
     async fn usage_continuation_commands_reach_the_desktop_with_their_state_tokens() {
-        let (host, events, peer) = paired();
+        let (host, events, peer, _dir) = paired();
         let answering = tokio::spawn(async move {
             for method in [
                 AppMethod::SessionResumeUsage,
@@ -1374,7 +1379,7 @@ mod tests {
 
     #[tokio::test]
     async fn requests_reach_the_app_scoped_to_the_device_and_return_its_answer() {
-        let (host, events, peer) = paired();
+        let (host, events, peer, _dir) = paired();
         let answering = tokio::spawn(async move {
             let Ok(Event::Request(request)) = events.recv().await else {
                 panic!("expected a request");
@@ -1408,7 +1413,7 @@ mod tests {
     #[tokio::test]
     async fn the_catalog_answers_workspace_polls_without_the_app() {
         use super::super::catalog::{CatalogProject, CatalogSession};
-        let (host, _events, peer) = paired();
+        let (host, _events, peer, _dir) = paired();
         host.publish(Catalog {
             projects: vec![CatalogProject {
                 id: "p".into(),
@@ -1436,7 +1441,7 @@ mod tests {
     #[tokio::test]
     async fn workspace_list_pulls_catalog_from_app_when_enabled() {
         use super::super::catalog::CatalogProject;
-        let (host, events, peer) = paired();
+        let (host, events, peer, _dir) = paired();
         host.enable_catalog_pull();
         let responder = tokio::spawn(async move {
             let Ok(Event::Catalog(request)) = events.recv().await else {
@@ -1473,7 +1478,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_an_in_flight_request_releases_its_pending_slot() {
-        let (host, events, peer) = paired();
+        let (host, events, peer, _dir) = paired();
         let dropped = tokio::time::timeout(
             Duration::from_millis(10),
             host.handle(
@@ -1535,7 +1540,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_phone_registers_its_push_token_and_turns_categories_off() {
-        let (host, _events, peer) = paired();
+        let (host, _events, peer, _dir) = paired();
         let register = |params: Value| {
             host.handle(
                 &peer,
