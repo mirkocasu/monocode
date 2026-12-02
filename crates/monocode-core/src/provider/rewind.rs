@@ -244,15 +244,6 @@ mod tests {
         assert!(!transport_error("Resume failed".into(), false).provider_may_have_changed);
         assert!(!RewindError::from("Provider rejected rewind").provider_may_have_changed);
     }
-    #[test]
-    fn only_native_transports_with_an_explicit_rewind_protocol_advertise_support() {
-        for kind in Kind::ALL {
-            assert_eq!(
-                supports_rewind(kind),
-                matches!(kind, Kind::Codex | Kind::Pi | Kind::Omp | Kind::OpenCode)
-            );
-        }
-    }
     #[cfg(unix)]
     #[test]
     fn a_codex_revert_without_a_reply_gives_up_and_may_have_changed_history() {

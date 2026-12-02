@@ -1878,4 +1878,72 @@ mod tests {
             }]
         );
     }
+
+    #[test]
+    fn an_organization_url_is_https_only_and_loses_what_was_pasted_after_it() {
+        for (typed, url) in [
+            ("myorg", "https://dev.azure.com/myorg"),
+            (
+                "https://dev.azure.com/org/proj/_git/repo",
+                "https://dev.azure.com/org",
+            ),
+            ("https://org.visualstudio.com/", "https://dev.azure.com/org"),
+            (
+                "https://tfs.contoso.com:8080/tfs/Coll/proj/_apis",
+                "https://tfs.contoso.com:8080/tfs/Coll",
+            ),
+        ] {
+            assert_eq!(normalize_azure_devops_url(typed).unwrap(), url, "{typed}");
+        }
+        for refused in [
+            "",
+            "http://dev.azure.com/org",
+            "https://me@dev.azure.com/org",
+            "https://dev.azure.com",
+            "https://tfs.contoso.com:http/tfs",
+            "https://dev.azure.com/org?x=1",
+        ] {
+            assert!(normalize_azure_devops_url(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn every_remote_form_names_the_same_organization_project_and_repository() {
+        let expected = Some((
+            "https://dev.azure.com/org".to_string(),
+            "My Project".to_string(),
+            "repo".to_string(),
+        ));
+        for remote in [
+            "https://org@dev.azure.com/org/My%20Project/_git/repo",
+            "git@ssh.dev.azure.com:v3/org/My%20Project/repo",
+            "https://org.visualstudio.com/My%20Project/_git/repo",
+        ] {
+            assert_eq!(parse_azure_remote(remote), expected, "{remote}");
+        }
+        assert_eq!(
+            parse_azure_remote("https://tfs.example.com/tfs/Coll/proj/_git/app.git"),
+            Some((
+                "https://tfs.example.com/tfs/coll".to_string(),
+                "proj".to_string(),
+                "app".to_string()
+            ))
+        );
+        assert_eq!(parse_azure_remote("https://github.com/acme/app.git"), None);
+        assert_eq!(parse_azure_remote(""), None);
+    }
+
+    #[test]
+    fn a_binary_file_has_no_hunks_and_a_text_file_counts_only_its_changed_lines() {
+        assert_eq!(
+            parse_git_diff_hunks("Binary files a/x and b/x differ\n"),
+            (0, 0, String::new(), true)
+        );
+        let (added, removed, hunks, binary) = parse_git_diff_hunks(
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-old\n+new\n keep\n",
+        );
+        assert_eq!((added, removed, binary), (1, 1, false));
+        assert!(hunks.starts_with("@@ -1,2 +1,2 @@\n"));
+        assert!(!hunks.contains("+++ b/x"));
+    }
 }

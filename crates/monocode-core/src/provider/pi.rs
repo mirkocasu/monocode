@@ -791,10 +791,13 @@ mod tests {
                 .unwrap();
             p.frame(json!({"type":"agent_end","willRetry":true}), &mut out)
                 .unwrap();
-            assert!(!p.pi.finishing);
+            assert!(
+                !String::from_utf8_lossy(&out).contains("get_session_stats"),
+                "a turn that will retry must not be settled"
+            );
             p.frame(json!({"type":"auto_retry_end"}), &mut out).unwrap();
             p.frame(json!({"type":"agent_end"}), &mut out).unwrap();
-            assert!(p.pi.finishing);
+            assert!(String::from_utf8_lossy(&out).contains("get_session_stats"));
             assert!(!p.done);
             let events = p.frame(json!({"type":"response","id":"native-stats","success":true,"data":{"contextUsage":{"tokens":50,"contextWindow":200000}}}),&mut out).unwrap();
             assert!(events.contains(&Event::Done));

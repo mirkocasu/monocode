@@ -742,7 +742,7 @@ mod tests {
         p.frame(json!({"method":"item/completed","params":{"threadId":"main","item":{"id":"spawn-id","type":"collabAgentToolCall","tool":"spawnAgent","status":"completed","receiverThreadIds":["child"],"prompt":"Audit correctness","model":"child-model"}}}), &mut Vec::new()).unwrap();
     }
     #[test]
-    fn codex_path_titles_match_tauri_for_both_item_formats() {
+    fn codex_path_titles_name_the_agent_for_both_item_formats() {
         for kind in ["collabAgentToolCall", "subAgentActivity"] {
             for (key, path, expected) in [
                 ("agentPath", "/root/explore-auth", "Explore Auth subagent"),
@@ -850,7 +850,11 @@ mod tests {
     #[test]
     fn codex_early_child_snapshots_replay_and_do_not_finish_main_turn() {
         let mut p = protocol(Kind::Codex);
-        p.activities.main_thread = Some("main".into());
+        p.frame(
+            json!({"id":2,"result":{"thread":{"id":"main"}}}),
+            &mut Vec::new(),
+        )
+        .unwrap();
         let events = p.frame(json!({"method":"item/completed","params":{"threadId":"child","item":{"id":"early","type":"agentMessage","text":"Early snapshot"}}}), &mut Vec::new()).unwrap();
         assert!(events.is_empty());
         spawn(&mut p);

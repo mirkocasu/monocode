@@ -986,6 +986,23 @@ mod notification_tests {
         linear.id = "stable-id".into();
         linear.identifier = "MON-7".into();
         assert_eq!(linear.key(), "linear:mon-7");
+        let mut jira = item(3, Provider::Jira);
+        jira.id = "10042".into();
+        jira.identifier = "OPS-3".into();
+        assert_eq!(jira.key(), "jira:10042");
+        jira.id = " ".into();
+        assert_eq!(jira.key(), "jira:ops-3");
+        jira.identifier = String::new();
+        assert_eq!(jira.key(), "jira:jira:3");
+        let mut no_repo = item(5, Provider::GitLab);
+        no_repo.repo = String::new();
+        no_repo.url = "https://GitLab.example/g/p/-/issues/5".into();
+        assert_eq!(
+            no_repo.key(),
+            "gitlab:https://gitlab.example/g/p/-/issues/5"
+        );
+        no_repo.url = String::new();
+        assert_eq!(no_repo.key(), "gitlab:issue:5");
     }
 
     #[test]

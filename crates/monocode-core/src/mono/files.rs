@@ -287,65 +287,60 @@ pub fn save(
 mod tests {
     use super::*;
 
-    fn temp_root() -> PathBuf {
-        let root = std::env::temp_dir().join(format!("mono-{}", crate::util::ids::new_id()));
-        std::fs::create_dir_all(&root).unwrap();
-        root
+    fn temp_root() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
     }
 
     #[test]
     fn creates_one_folder_per_mono_with_empty_memory() {
         let root = temp_root();
-        let first = load(&root, "mono-a", None).unwrap();
-        let again = load(&root, "mono-a", None).unwrap();
-        let other = load(&root, "mono-b", None).unwrap();
+        let first = load(root.path(), "mono-a", None).unwrap();
+        let again = load(root.path(), "mono-a", None).unwrap();
+        let other = load(root.path(), "mono-b", None).unwrap();
         assert_eq!(first.id, "mono-a");
         assert_eq!(first.dir, again.dir);
         assert_ne!(first.dir, other.dir);
         assert_eq!(first.soul, None);
         assert_eq!(first.memory, "");
         assert!(Path::new(&first.dir).join("memory").is_dir());
-        assert!(load(&root, "../x", None).is_err());
-        std::fs::remove_dir_all(root).unwrap();
+        assert!(load(root.path(), "../x", None).is_err());
     }
 
     #[test]
     fn takes_over_the_folder_its_project_had_once() {
         let root = temp_root();
-        let old = root.join("old-id");
+        let old = root.path().join("old-id");
         std::fs::create_dir_all(old.join("memory")).unwrap();
         std::fs::write(old.join(MEMORY_FILE), "- kept").unwrap();
         std::fs::write(
-            root.join(INDEX_FILE),
+            root.path().join(INDEX_FILE),
             r#"{"agents":[{"id":"old-id","projects":["/code/app"]}]}"#,
         )
         .unwrap();
-        let adopted = load(&root, "mono-a", Some("/code/app")).unwrap();
+        let adopted = load(root.path(), "mono-a", Some("/code/app")).unwrap();
         assert_eq!(adopted.memory, "- kept");
         assert!(!old.exists());
         // Another Mono naming the same project starts fresh.
-        let other = load(&root, "mono-b", Some("/code/app")).unwrap();
+        let other = load(root.path(), "mono-b", Some("/code/app")).unwrap();
         assert_eq!(other.memory, "");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn an_unreadable_index_is_reported_instead_of_starting_over() {
         let root = temp_root();
-        std::fs::create_dir_all(root.join("old-id")).unwrap();
-        std::fs::write(root.join(INDEX_FILE), "{not json").unwrap();
-        let error = load(&root, "mono-a", Some("/code/app")).unwrap_err();
+        std::fs::create_dir_all(root.path().join("old-id")).unwrap();
+        std::fs::write(root.path().join(INDEX_FILE), "{not json").unwrap();
+        let error = load(root.path(), "mono-a", Some("/code/app")).unwrap_err();
         assert!(error.contains("Mono index"), "{error}");
-        assert!(!root.join("mono-a").exists());
-        std::fs::remove_dir_all(root).unwrap();
+        assert!(!root.path().join("mono-a").exists());
     }
 
     #[test]
     fn refuses_to_overwrite_a_changed_file() {
         let root = temp_root();
-        let files = load(&root, "m", None).unwrap();
+        let files = load(root.path(), "m", None).unwrap();
         let hash = save(
-            &root,
+            root.path(),
             "m",
             None,
             MEMORY_FILE,
@@ -355,7 +350,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             save(
-                &root,
+                root.path(),
                 "m",
                 None,
                 MEMORY_FILE,
@@ -364,12 +359,11 @@ mod tests {
             ),
             Err(SaveError::Conflict)
         );
-        save(&root, "m", None, MEMORY_FILE, "- c", Some(&hash)).unwrap();
-        save(&root, "m", None, SOUL_FILE, "soul", None).unwrap();
-        let loaded = load(&root, "m", None).unwrap();
+        save(root.path(), "m", None, MEMORY_FILE, "- c", Some(&hash)).unwrap();
+        save(root.path(), "m", None, SOUL_FILE, "soul", None).unwrap();
+        let loaded = load(root.path(), "m", None).unwrap();
         assert_eq!(loaded.memory, "- c");
         assert_eq!(loaded.soul.as_deref(), Some("soul"));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
@@ -378,18 +372,17 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let root = temp_root();
-        let dir = root.join("m");
+        let dir = root.path().join("m");
         std::fs::create_dir_all(dir.join(MEMORY_DIR)).unwrap();
         let path = dir.join(MEMORY_FILE);
         std::fs::write(&path, "- a").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        save(&root, "m", None, MEMORY_FILE, "- private", None).unwrap();
+        save(root.path(), "m", None, MEMORY_FILE, "- private", None).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "- private");
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -397,11 +390,11 @@ mod tests {
         use std::sync::{Arc, Barrier};
 
         let root = temp_root();
-        let hash = save(&root, "m", None, HABITS_FILE, "[]", None).unwrap();
+        let hash = save(root.path(), "m", None, HABITS_FILE, "[]", None).unwrap();
         let barrier = Arc::new(Barrier::new(8));
         let claims: Vec<_> = (0..8)
             .map(|index| {
-                let root = root.clone();
+                let root = root.path().to_path_buf();
                 let hash = hash.clone();
                 let barrier = barrier.clone();
                 std::thread::spawn(move || {
@@ -424,23 +417,33 @@ mod tests {
         for (_, result) in results.iter().filter(|(_, result)| result.is_err()) {
             assert_eq!(result.as_ref().unwrap_err(), &SaveError::Conflict);
         }
-        let saved = read(&root, "m", None, HABITS_FILE).unwrap();
+        let saved = read(root.path(), "m", None, HABITS_FILE).unwrap();
         assert_eq!(saved.text.as_ref(), Some(&winners[0].0));
         assert_eq!(saved.hash, content_hash(&winners[0].0));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn reads_and_writes_topics_inside_the_folder_only() {
         let root = temp_root();
-        save(&root, "m", None, "memory/releases.md", "# Releases", None).unwrap();
-        save(&root, "m", None, "memory/archive.md", "- old", None).unwrap();
-        let loaded = load(&root, "m", None).unwrap();
+        save(
+            root.path(),
+            "m",
+            None,
+            "memory/releases.md",
+            "# Releases",
+            None,
+        )
+        .unwrap();
+        save(root.path(), "m", None, "memory/archive.md", "- old", None).unwrap();
+        let loaded = load(root.path(), "m", None).unwrap();
         assert_eq!(loaded.topics, vec!["releases".to_string()]);
-        let topic = read(&root, "m", None, "memory/releases.md").unwrap();
+        let topic = read(root.path(), "m", None, "memory/releases.md").unwrap();
         assert_eq!(topic.text.as_deref(), Some("# Releases"));
-        assert_eq!(read(&root, "m", None, "memory/none.md").unwrap().text, None);
-        save(&root, "m", None, "habits.json", "[]", None).unwrap();
+        assert_eq!(
+            read(root.path(), "m", None, "memory/none.md").unwrap().text,
+            None
+        );
+        save(root.path(), "m", None, "habits.json", "[]", None).unwrap();
         for path in [
             "../x.md",
             "memory/../SOUL.md",
@@ -448,8 +451,10 @@ mod tests {
             "memory/.hidden.md",
             "notes.md",
         ] {
-            assert!(save(&root, "m", None, path, "x", None).is_err(), "{path}");
+            assert!(
+                save(root.path(), "m", None, path, "x", None).is_err(),
+                "{path}"
+            );
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

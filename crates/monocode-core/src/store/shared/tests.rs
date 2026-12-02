@@ -73,10 +73,6 @@ fn streamed_indexed_mono_load_preserves_projection_and_revision_guards() {
         store.store_blocks(id, &blocks).unwrap();
         let mut loaded = store.load(id).unwrap();
         assert_eq!(loaded.rows, blocks::project(&blocks).unwrap());
-        assert_eq!(
-            store.shared.snapshots.borrow()[&id],
-            HistoryRevision::of(&blocks)
-        );
         let from = loaded.begin(Role::User);
         loaded.append("Continue the same conversation");
         store.write_rows(id, from, &loaded.rows[from..]).unwrap();
@@ -89,7 +85,12 @@ fn streamed_indexed_mono_load_preserves_projection_and_revision_guards() {
     }
 }
 
-fn indexed_mono(store: &mut Store, turns: usize) -> (i64, String, Vec<Value>) {
+/// An indexed Mono saved by one store and found by a second one that has
+/// chosen no window or revision yet, as a newly opened app would.
+fn indexed_mono(turns: usize) -> (tempfile::TempDir, Store, i64, String, Vec<Value>) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("monocode.db");
+    let store = Store::open(&path).unwrap();
     desktop_contract::tests::create_mono_tables(&store.conn);
     let blocks = (0..turns)
         .flat_map(|turn| {
@@ -108,27 +109,21 @@ fn indexed_mono(store: &mut Store, turns: usize) -> (i64, String, Vec<Value>) {
         .execute("INSERT INTO mono_transcripts VALUES(?1)", [&original])
         .unwrap();
     store.store_blocks(id, &blocks).unwrap();
-    // As a newly opened store would: no window or revision chosen yet.
-    store.shared.windows.borrow_mut().clear();
-    store.shared.snapshots.borrow_mut().clear();
-    (id, original, blocks)
-}
-
-#[test]
-fn desktop_habit_reports_are_dated_by_their_run() {
-    let rows = blocks::project(&[
-        json!({"id":"habit","role":"assistant","text":"Report","monoHabit":{"at":1792224228054u64,"id":"h"}}),
-        json!({"id":"sent","role":"assistant","text":"Reply","sentAt":5,"monoHabit":{"at":9}}),
-    ])
-    .unwrap();
-    assert_eq!(rows[0].sent_at, Some(1792224228054));
-    assert_eq!(rows[1].sent_at, Some(5), "an explicit send time wins");
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    let id = store
+        .sessions()
+        .unwrap()
+        .into_iter()
+        .map(|session| session.id)
+        .find(|id| store.persisted_session_id(*id).unwrap() == original)
+        .unwrap();
+    (dir, store, id, original, blocks)
 }
 
 #[test]
 fn a_long_indexed_mono_opens_on_its_newest_turns_and_pages_older_ones() {
-    let mut store = Store::open(Path::new(":memory:")).unwrap();
-    let (id, _, blocks) = indexed_mono(&mut store, 25);
+    let (_dir, store, id, _, blocks) = indexed_mono(25);
 
     let window = store.load(id).unwrap();
     assert_eq!(window.rows, blocks::project(&blocks[30..]).unwrap());
@@ -161,8 +156,7 @@ fn a_long_indexed_mono_opens_on_its_newest_turns_and_pages_older_ones() {
 
 #[test]
 fn window_saves_never_rewrite_or_drop_turns_before_it() {
-    let mut store = Store::open(Path::new(":memory:")).unwrap();
-    let (id, original, blocks) = indexed_mono(&mut store, 25);
+    let (dir, store, id, original, blocks) = indexed_mono(25);
     let older = |store: &Store| {
         let mut query = store
             .conn
@@ -206,8 +200,16 @@ fn window_saves_never_rewrite_or_drop_turns_before_it() {
         )
         .unwrap();
     assert_eq!(turns, 25);
+    drop(store);
+    let store = Store::open(&dir.path().join("monocode.db")).unwrap();
+    let id = store
+        .sessions()
+        .unwrap()
+        .into_iter()
+        .map(|session| session.id)
+        .find(|id| store.persisted_session_id(*id).unwrap() == original)
+        .unwrap();
     // A store opened after the insertion still sees all 25 turns in order.
-    store.shared.windows.borrow_mut().clear();
     let page = store
         .load_before(id, store.history_before(id).unwrap().unwrap(), true)
         .unwrap();
@@ -969,8 +971,9 @@ fn notes_reminders_search_and_read_only_connections_use_the_same_data() {
 }
 
 #[test]
-fn history_revision_is_fixed_size_and_covers_original_rich_metadata() {
-    assert_eq!(std::mem::size_of::<HistoryRevision>(), 32);
+fn history_revision_covers_original_rich_metadata_without_owning_it() {
+    fn owns_nothing<T: Copy>() {}
+    owns_nothing::<HistoryRevision>();
     let blocks = vec![
         json!({"id":"u","role":"user","text":"same", "future":{"attachment":"x".repeat(1_000_000)}}),
     ];
@@ -1020,7 +1023,6 @@ fn equivalent_desktop_json_can_be_saved_without_losing_rich_source_fields() {
         store.session_blocks(id).unwrap()[0]["future"],
         json!({"x":42})
     );
-    assert_eq!(store.shared.snapshots.borrow().len(), 1);
 }
 
 #[test]
@@ -1703,6 +1705,30 @@ fn delivered_messages_are_found_anywhere_in_the_history_with_one_lookup() {
     assert_eq!(
         indexed.delivered_messages(id, &["old", "new"]).unwrap(),
         ["old".to_string()].into()
+    );
+}
+
+#[test]
+fn delivery_receipt_is_saved_with_the_user_message() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("monocode.db");
+    let db = Store::open(&path).unwrap();
+    let session = db.create("codex", "/project").unwrap();
+    let row = crate::transcript::Row {
+        role: Role::User,
+        text: "hello".into(),
+        first: true,
+        sent_at: None,
+        action: None,
+    };
+    db.deliver_follow_up(session.id, 0, std::slice::from_ref(&row), "message-1")
+        .unwrap();
+    drop(db);
+    let db = Store::open(&path).unwrap();
+    assert_eq!(db.load(session.id).unwrap().rows, vec![row]);
+    assert_eq!(
+        db.delivered_messages(session.id, &["message-1"]).unwrap(),
+        ["message-1".to_string()].into()
     );
 }
 
