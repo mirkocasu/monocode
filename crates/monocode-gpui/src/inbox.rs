@@ -1208,6 +1208,7 @@ impl Inbox {
                         if let Some(old) = this.snapshot.items.iter_mut().find(|i| i.key() == key) {
                             *old = item;
                         }
+                        this.recount_unread();
                         this.confirm_action = None;
                         this.load_detail(false, cx);
                         this.refresh(cx);
