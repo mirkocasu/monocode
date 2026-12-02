@@ -122,6 +122,17 @@ fn indexed_mono(turns: usize) -> (tempfile::TempDir, Store, i64, String, Vec<Val
 }
 
 #[test]
+fn desktop_habit_reports_are_dated_by_their_run() {
+    let rows = blocks::project(&[
+        json!({"id":"habit","role":"assistant","text":"Report","monoHabit":{"at":1792224228054u64,"id":"h"}}),
+        json!({"id":"sent","role":"assistant","text":"Reply","sentAt":5,"monoHabit":{"at":9}}),
+    ])
+    .unwrap();
+    assert_eq!(rows[0].sent_at, Some(1792224228054));
+    assert_eq!(rows[1].sent_at, Some(5), "an explicit send time wins");
+}
+
+#[test]
 fn a_long_indexed_mono_opens_on_its_newest_turns_and_pages_older_ones() {
     let (_dir, store, id, _, blocks) = indexed_mono(25);
 
