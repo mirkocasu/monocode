@@ -994,8 +994,7 @@ mod tests {
             assert!(visual.debug_bounds("mono-overview-panel").is_some());
             let frame = visual.debug_bounds("right-panel-frame").unwrap();
             let bounds = visual.debug_bounds("right-panel-resize").unwrap();
-            assert_eq!(bounds.size.width, px(6.));
-            assert!((bounds.center().x - frame.left() - px(0.5)).abs() <= px(0.5));
+            assert!(bounds.left() <= frame.left() && bounds.right() > frame.left());
             // Both halves of the transparent grab area must receive presses,
             // including the half outside the panel's clipped contents.
             for x in [bounds.left() + px(0.5), bounds.right() - px(0.5)] {

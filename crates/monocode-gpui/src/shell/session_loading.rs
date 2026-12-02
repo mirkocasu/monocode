@@ -1330,11 +1330,7 @@ mod tests {
 
     #[gpui::test]
     fn session_creation_paths_share_defaults_and_eviction_keeps_details(cx: &mut TestAppContext) {
-        let dir = std::env::temp_dir().join(format!(
-            "monocode-p58-defaults-{}",
-            monocode_core::util::ids::new_id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::shell::scratch_dir::ScratchDir::new("p58-defaults");
         let cwd = dir.to_string_lossy().to_string();
         let (window, _, _) = super::super::tests::window(cx);
         let project_id = crate::shell::mobile_host::project_id(&cwd);
@@ -1509,8 +1505,6 @@ mod tests {
                 assert_eq!(details.model.as_deref(), Some("claude-sonnet-4-6"));
             })
             .unwrap();
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

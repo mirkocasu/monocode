@@ -186,8 +186,24 @@ mod tests {
     use monocode_core::provider::Kind;
     use monocode_core::transcript::Role as RowRole;
 
-    fn account_switch(cx: &mut gpui::TestAppContext, carry: bool, cold: bool, limited: bool) {
+    /// The saved conversation the footer's account switch starts from.
+    #[derive(Clone, Copy, Default)]
+    struct Saved {
+        /// The native history file exists under the old account.
+        history: bool,
+        /// The conversation's history is unloaded when the account changes.
+        cold: bool,
+        /// The old account hit its usage limit.
+        limited: bool,
+    }
+
+    fn account_switch(cx: &mut gpui::TestAppContext, saved: Saved) {
         use monocode_core::transcript::Row;
+        let Saved {
+            history: carry,
+            cold,
+            limited,
+        } = saved;
         let (window, _, id) = crate::shell::tests::window(cx);
         let (target, destination, original_count, active, tab_count) = window
             .update(cx, |shell, _, cx| {
@@ -327,33 +343,59 @@ mod tests {
 
     #[gpui::test]
     fn footer_account_switch_carries_a_limited_session_in_place(cx: &mut gpui::TestAppContext) {
-        account_switch(cx, true, false, true);
+        account_switch(
+            cx,
+            Saved {
+                history: true,
+                limited: true,
+                ..Default::default()
+            },
+        );
     }
 
     #[gpui::test]
     fn footer_account_switch_restores_a_saved_limit_before_choosing_a_session(
         cx: &mut gpui::TestAppContext,
     ) {
-        account_switch(cx, true, true, true);
+        account_switch(
+            cx,
+            Saved {
+                history: true,
+                cold: true,
+                limited: true,
+            },
+        );
     }
 
     #[gpui::test]
     fn footer_account_switch_keeps_the_local_session_when_native_history_is_missing(
         cx: &mut gpui::TestAppContext,
     ) {
-        account_switch(cx, false, false, true);
+        account_switch(
+            cx,
+            Saved {
+                limited: true,
+                ..Default::default()
+            },
+        );
     }
 
     #[gpui::test]
     fn footer_account_switch_carries_an_unlimited_session_in_place(cx: &mut gpui::TestAppContext) {
-        account_switch(cx, true, false, false);
+        account_switch(
+            cx,
+            Saved {
+                history: true,
+                ..Default::default()
+            },
+        );
     }
 
     #[gpui::test]
     fn footer_account_switch_hands_off_an_unlimited_session_without_native_history(
         cx: &mut gpui::TestAppContext,
     ) {
-        account_switch(cx, false, false, false);
+        account_switch(cx, Saved::default());
     }
 
     #[gpui::test]

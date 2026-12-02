@@ -353,16 +353,17 @@ mod tests {
     use gpui::Focusable;
     use gpui::{MouseButton, px};
 
-    use crate::{review::ReviewTab, shell::tests::window};
+    use crate::{
+        review::ReviewTab,
+        shell::{scratch_dir::ScratchDir, tests::window},
+    };
     use gpui::{EntityInputHandler, TestAppContext, VisualTestContext, point};
 
     #[gpui::test]
     fn mono_file_link_opens_visible_editor_and_preserves_its_chat(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
         let (window, _, session) = window(cx);
-        let folder =
-            std::env::temp_dir().join(format!("monocode-mono-file-link-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = ScratchDir::new("mono-file-link");
         let path = folder.join("README.md").to_string_lossy().into_owned();
         std::fs::write(&path, "# Heading\nsecond line\nthird line\n").unwrap();
         window
@@ -473,16 +474,13 @@ mod tests {
                 assert!(shell.visible_tabs(cx).contains(&mono));
             })
             .unwrap();
-        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[gpui::test]
     fn file_word_wrap_is_shared_and_persisted_across_restart(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
         let (window, _, session) = window(cx);
-        let folder =
-            std::env::temp_dir().join(format!("monocode-wrap-prefs-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = ScratchDir::new("wrap-prefs");
         for file in ["one.txt", "two.txt"] {
             std::fs::write(folder.join(file), "a long line ".repeat(50)).unwrap();
         }
@@ -574,7 +572,6 @@ mod tests {
                 );
             })
             .unwrap();
-        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[gpui::test]
@@ -688,10 +685,8 @@ mod tests {
             cx.set_reduce_motion(true);
         });
         let (window, _, session) = window(cx);
-        let path = std::env::temp_dir().join(format!(
-            "monocode-chat-pane-drag-{}.txt",
-            std::process::id()
-        ));
+        let scratch = ScratchDir::new("chat-pane-drag");
+        let path = scratch.join("notes.txt");
         std::fs::write(&path, "original\n").unwrap();
         let (chat, review) = window
             .update(cx, |shell, w, cx| {
@@ -826,7 +821,6 @@ mod tests {
                 );
             })
             .unwrap();
-        std::fs::remove_file(path).unwrap();
     }
 
     #[gpui::test]
@@ -898,8 +892,8 @@ mod tests {
     ) {
         cx.update(|cx| cx.set_reduce_motion(true));
         let (window, _, session) = window(cx);
-        let path =
-            std::env::temp_dir().join(format!("monocode-pane-drag-{}.txt", std::process::id()));
+        let scratch = ScratchDir::new("pane-drag");
+        let path = scratch.join("notes.txt");
         std::fs::write(&path, "original\n").unwrap();
         let file = path.to_string_lossy().into_owned();
         let review = window
@@ -1075,7 +1069,6 @@ mod tests {
                 assert!(pruned.tab_of(pane).is_none());
             })
             .unwrap();
-        std::fs::remove_file(path).unwrap();
     }
 
     #[gpui::test]

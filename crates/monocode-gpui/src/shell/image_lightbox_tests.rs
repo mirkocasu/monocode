@@ -13,10 +13,8 @@ fn image_lightbox_opens_from_composer_and_sent_images_and_restores_focus(cx: &mu
     });
     let (window, _, active) = super::tests::window(cx);
     let visual = &mut VisualTestContext::from_window(window.into(), cx);
-    let path = std::env::temp_dir().join(format!(
-        "monocode-lightbox-{}.png",
-        monocode_core::util::ids::new_id()
-    ));
+    let scratch = super::scratch_dir::ScratchDir::new("lightbox");
+    let path = scratch.join("image.png");
     std::fs::write(&path, base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap()).unwrap();
     let input = window
         .update(visual, |shell, window, cx| {
@@ -96,5 +94,4 @@ fn image_lightbox_opens_from_composer_and_sent_images_and_restores_focus(cx: &mu
     let close = visual.debug_bounds("close-image-preview").unwrap();
     visual.simulate_click(close.center(), Default::default());
     assert!(visual.debug_bounds("image-lightbox").is_none());
-    std::fs::remove_file(path).unwrap();
 }

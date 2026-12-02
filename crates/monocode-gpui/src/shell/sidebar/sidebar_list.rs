@@ -1404,15 +1404,17 @@ mod tests {
     }
 
     #[gpui::test]
-    fn scroll_and_hover_redraws_reuse_the_sidebar_index(cx: &mut TestAppContext) {
-        let (window, _, _) = crate::shell::tests::window(cx);
+    fn hover_and_unchanged_refreshes_reuse_the_sidebar_index(cx: &mut TestAppContext) {
+        let (window, a, b) = crate::shell::tests::window(cx);
         window
-            .update(cx, |shell, _, cx| {
+            .update(cx, |shell, window, cx| {
                 shell.refresh_sidebar_structure(cx);
                 let rebuilds = shell.sidebar.list.structural_rebuilds;
-                for _ in 0..100 {
-                    // Refreshing with membership and order unchanged keeps the
-                    // cached index.
+                for step in 0..100 {
+                    let id = if step % 2 == 0 { a } else { b };
+                    shell.hover_session(id, AnchorSlot::default(), true, false, window, cx);
+                    shell.refresh_sidebar_structure(cx);
+                    shell.hover_session(id, AnchorSlot::default(), false, false, window, cx);
                     shell.refresh_sidebar_structure(cx);
                 }
                 assert_eq!(shell.sidebar.list.structural_rebuilds, rebuilds);
@@ -1444,7 +1446,6 @@ mod tests {
     #[gpui::test]
     fn large_project_only_lays_out_nearby_session_cards(cx: &mut TestAppContext) {
         let (window, _, _) = crate::shell::tests::window(cx);
-        let started = std::time::Instant::now();
         let (first, second, last) = window
             .update(cx, |shell, window, cx| {
                 let mut summaries = Vec::new();
@@ -1480,10 +1481,6 @@ mod tests {
                     .values()
                     .filter(|slot| slot.get().is_some())
                     .count();
-                eprintln!(
-                    "1,000-session project: {laid_out} laid-out cards, {:?} setup + first frame",
-                    started.elapsed()
-                );
                 assert!(laid_out > 0);
                 assert!(
                     shell.sessions.live_count() < 10,
