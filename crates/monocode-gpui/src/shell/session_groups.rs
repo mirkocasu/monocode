@@ -1003,6 +1003,7 @@ impl Shell {
                         if let Some(summary) = self.session_summaries.get_mut(&id) {
                             summary.title = name.clone();
                         }
+                        self.sync_reminder_notices(cx);
                         if let Some(session) = self.sessions.get(&id) {
                             session.update(cx, |s, cx| {
                                 s.rename(name.clone(), cx);
@@ -1776,6 +1777,9 @@ impl Shell {
         }
         if let Some(session) = self.sessions.get(&id) {
             session.update(cx, |s, _| s.summary.work_item = item.clone());
+        }
+        if item.is_some() {
+            self.ensure_linked_polling(cx);
         }
         self.remote_write("link the session", cx, move |s| {
             s.set_work_item(id, item.as_ref())

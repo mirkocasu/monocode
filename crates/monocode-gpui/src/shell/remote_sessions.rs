@@ -95,6 +95,9 @@ impl Shell {
                             if this.workspace.tab_of(id).is_none() {
                                 this.session_summaries.remove(&id);
                                 this.sessions.remove(&id);
+                                this.notification_state
+                                    .github
+                                    .update(cx, |feed, cx| feed.remove_session(id, cx));
                                 this.forget_notification_session(id, cx);
                             }
                         }
@@ -129,6 +132,8 @@ impl Shell {
                                 this.session_summaries.insert(id, summary.clone()) != Some(summary);
                         }
                         if changed {
+                            this.sync_reminder_notices(cx);
+                            this.ensure_linked_polling(cx);
                             if this.workspace.project == project {
                                 this.refresh_sidebar_structure(cx);
                                 this.invalidate_chrome(cx);

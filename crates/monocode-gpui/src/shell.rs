@@ -1444,7 +1444,11 @@ impl Shell {
                             });
                         }
                         this.refresh_session_mark(id, cx);
-                        this.finish_linked_cleanup(id, true, cx);
+                        if archived {
+                            this.finish_linked_cleanup(id, true, cx);
+                        } else {
+                            this.ensure_linked_polling(cx);
+                        }
                         if archived && this.workspace.tab_of(id).is_some() {
                             this.close_pane(id, window, cx);
                         } else {

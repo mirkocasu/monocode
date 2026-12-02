@@ -39,6 +39,7 @@ pub(super) struct State {
     pub github: Entity<GithubActivity>,
     linked: HashMap<i64, (Entity<LinkedActivity>, Subscription)>,
     linked_seen_ready: bool,
+    linked_poll_active: bool,
     linked_revisions: HashMap<String, i64>,
     linked_primed: bool,
     linked_started_at: u64,
@@ -77,6 +78,7 @@ impl State {
             github: cx.new(|_| GithubActivity::new(HashMap::new())),
             linked: HashMap::new(),
             linked_seen_ready: false,
+            linked_poll_active: false,
             linked_revisions: HashMap::new(),
             linked_primed: false,
             linked_started_at: monocode_core::time::now_ms(),
@@ -165,6 +167,7 @@ impl Shell {
             self.forget_notification_session(id, cx);
             return;
         };
+        self.ensure_linked_polling(cx);
         self.update_chat_inputs(&view, cx);
         let chat = view.read(cx);
         if chat.responding() {
@@ -208,6 +211,12 @@ impl Shell {
         self.notification_state
             .approvals
             .update(cx, |notices, _| notices.remove_session(id));
+        if !self.session_summaries.contains_key(&id) && self.notification_chat(id, cx).is_none() {
+            let prefix = format!("{id}:");
+            self.notification_state
+                .linked_revisions
+                .retain(|key, _| !key.starts_with(&prefix));
+        }
         self.sync_dock_badge();
         self.sync_approval_notices(cx);
         self.sync_linked_activity(cx);
@@ -383,11 +392,9 @@ impl Shell {
             Rule::Visible,
             |this: &mut Self, _, cx| {
                 this.poll_linked_activity(cx);
-                if this.has_linked_sessions(cx) {
-                    Next::Every
-                } else {
-                    Next::Idle
-                }
+                let active = this.has_linked_sessions(cx);
+                this.notification_state.linked_poll_active = active;
+                if active { Next::Every } else { Next::Idle }
             },
         );
         self.notification_state.github_job = Some(github_job);
@@ -402,6 +409,16 @@ impl Shell {
     pub(super) fn wake_linked_activity(&mut self, cx: &mut Context<Self>) {
         if let Some(job) = self.notification_state.github_job {
             schedule::wake(job, cx);
+        }
+    }
+
+    pub(super) fn ensure_linked_polling(&mut self, cx: &mut Context<Self>) {
+        if self.notification_state.linked_seen_ready
+            && !self.notification_state.linked_poll_active
+            && self.has_linked_sessions(cx)
+        {
+            self.notification_state.linked_poll_active = true;
+            self.wake_linked_activity(cx);
         }
     }
 
@@ -1804,6 +1821,69 @@ mod tests {
                 shell.finish_linked_cleanup(a, true, cx);
                 assert!(shell.linked_notice(a, cx).is_none());
                 assert!(shell.notification_state.github.read(cx).card(a).is_none());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn linked_activity_wakes_when_work_item_added_after_idling(cx: &mut TestAppContext) {
+        let (window, a, _) = crate::shell::tests::window(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+
+        window
+            .update(visual, |shell, _, cx| {
+                shell.notification_state.linked_seen_ready = true;
+                shell.notification_state.probe.linked_polls = 0;
+                shell
+                    .notification_state
+                    .github
+                    .update(cx, |feed, _| feed.pause_fetch_for_test());
+            })
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(65));
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert_eq!(shell.notification_state.probe.linked_polls, 0);
+            })
+            .unwrap();
+
+        let item = monocode_core::session_groups::WorkItem {
+            kind: "pr".into(),
+            repo: "org/repo".into(),
+            number: 9,
+            url: "https://github.com/org/repo/pull/9".into(),
+        };
+        window
+            .update(visual, |shell, _, cx| {
+                if let Some(summary) = shell.session_summaries.get_mut(&a) {
+                    summary.work_item = Some(item.clone());
+                }
+                let chat = shell.sessions[&a].clone();
+                chat.update(cx, |chat, cx| {
+                    chat.summary.work_item = Some(item);
+                    cx.emit(crate::conversation::SessionChanged);
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, cx| {
+                assert_eq!(shell.notification_state.probe.linked_polls, 1);
+                let chat = shell.sessions[&a].clone();
+                chat.update(cx, |_, cx| {
+                    cx.emit(crate::conversation::SessionChanged);
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert_eq!(
+                    shell.notification_state.probe.linked_polls, 1,
+                    "active linked polling must not re-wake on every SessionChanged"
+                );
             })
             .unwrap();
     }

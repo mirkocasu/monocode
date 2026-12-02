@@ -278,6 +278,10 @@ impl GithubActivity {
         cx.emit(GithubActivityEvent::Changed);
         cx.notify();
     }
+    #[cfg(test)]
+    pub(crate) fn pause_fetch_for_test(&mut self) {
+        self.checking = true;
+    }
     pub(crate) fn restore_seen(&mut self, seen: HashMap<i64, i64>, cx: &mut Context<Self>) {
         for (id, at) in seen {
             let current = self.seen.entry(id).or_default();
@@ -287,6 +291,12 @@ impl GithubActivity {
         self.cards
             .retain(|id, card| card.updated_at > *self.seen.get(id).unwrap_or(&0));
         if self.cards.len() != before {
+            cx.emit(GithubActivityEvent::Changed);
+            cx.notify();
+        }
+    }
+    pub(crate) fn remove_session(&mut self, session: i64, cx: &mut Context<Self>) {
+        if self.cards.remove(&session).is_some() {
             cx.emit(GithubActivityEvent::Changed);
             cx.notify();
         }
