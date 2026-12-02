@@ -554,6 +554,8 @@ mod tests {
         std::fs::write(dir.join("out/app"), "build").unwrap();
         let git = |args: &[&str]| {
             let output = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .args(args)
                 .current_dir(&dir)
                 .output()
@@ -584,6 +586,8 @@ mod tests {
         std::fs::write(dir.join("node_modules/pkg/.gitignore"), "*\n").unwrap();
         let git = |args: &[&str]| {
             let output = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .args(args)
                 .current_dir(&dir)
                 .output()
@@ -611,9 +615,18 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Removes its folder when the test ends, also when an assertion fails.
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn an_edit_signals_once_and_build_output_stays_quiet() {
         let root = std::env::temp_dir().join(format!("monocode-fs-watch-{}", std::process::id()));
+        let _cleanup = Cleanup(root.clone());
         std::fs::create_dir_all(root.join("target")).unwrap();
         // Canonical, as FSEvents reports /private/var for /var.
         let root = root.canonicalize().unwrap();
@@ -643,12 +656,12 @@ mod tests {
         );
         assert!(_watch.take().any());
         assert!(!_watch.take().any(), "taking clears what was touched");
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn a_project_under_a_target_folder_is_watched() {
         let base = std::env::temp_dir().join(format!("monocode-fs-under-{}", std::process::id()));
+        let _cleanup = Cleanup(base.clone());
         let root = base.join("target/app");
         std::fs::create_dir_all(&root).unwrap();
         let root = root.canonicalize().unwrap();
@@ -663,12 +676,12 @@ mod tests {
         }
         assert!(!changes.is_empty(), "an edit under target/ must signal");
         assert!(watch.take().any());
-        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
     fn per_directory_watches_skip_what_would_never_wake_a_reader() {
         let root = std::env::temp_dir().join(format!("monocode-fs-dirs-{}", std::process::id()));
+        let _cleanup = Cleanup(root.clone());
         for dir in [
             "src/deep/er",
             "node_modules/pkg/lib",
@@ -704,12 +717,12 @@ mod tests {
                 "web"
             ]
         );
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn per_directory_mode_signals_edits_and_follows_new_directories() {
         let root = std::env::temp_dir().join(format!("monocode-fs-each-{}", std::process::id()));
+        let _cleanup = Cleanup(root.clone());
         std::fs::create_dir_all(root.join("target")).unwrap();
         let root = root.canonicalize().unwrap();
         let (_watch, changes) = watch_with(&root, &[], true).unwrap();
@@ -747,6 +760,5 @@ mod tests {
         while changes.try_recv().is_ok() {}
         std::fs::write(root.join("moved/sub/new.rs"), "fn g() {}").unwrap();
         assert!(wait(&changes), "a file in a directory moved in signals");
-        std::fs::remove_dir_all(&root).unwrap();
     }
 }

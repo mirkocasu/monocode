@@ -21,6 +21,8 @@ mod follow_up_tests;
 mod handoff;
 #[cfg(all(test, unix))]
 mod handoff_tests;
+#[cfg(all(test, unix))]
+mod mock_provider;
 mod persistence;
 pub(crate) mod remote;
 mod update;

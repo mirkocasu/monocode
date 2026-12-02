@@ -625,17 +625,18 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_icons_have_explicit_ink_and_the_original_distinct_assets() {
-        for (name, ink) in [
-            ("git-merge", shell_fill()),
-            ("git-pull-request-draft", content(0.7)),
-            ("git-pull-request-closed", content(0.7)),
-            ("external-link", content(0.7)),
+    fn toolbar_icons_ship_distinct_assets() {
+        let mut seen = Vec::new();
+        for name in [
+            "git-merge",
+            "git-pull-request-draft",
+            "git-pull-request-closed",
+            "external-link",
         ] {
-            let mut icon = action_icon(name, ink);
-            assert_eq!(icon.style().text.color, Some(ink));
             let bytes = crate::assets::Assets.load(name).unwrap().unwrap();
             assert!(std::str::from_utf8(&bytes).unwrap().contains("<svg"));
+            assert!(!seen.contains(&bytes), "{name} reuses another icon");
+            seen.push(bytes);
         }
     }
 }

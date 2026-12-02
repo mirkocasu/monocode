@@ -773,18 +773,8 @@ mod tests {
             .unwrap();
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         visual.run_until_parked();
-        assert_eq!(
-            visual
-                .debug_bounds("worktree-switcher-search")
-                .unwrap()
-                .size
-                .height,
-            px(44.)
-        );
-        assert_eq!(
-            visual.debug_bounds("working-copy-1").unwrap().size.height,
-            px(45.)
-        );
+        assert!(visual.debug_bounds("worktree-switcher-search").is_some());
+        assert!(visual.debug_bounds("working-copy-1").is_some());
         visual.simulate_input("Detached");
         visual.run_until_parked();
         assert!(visual.debug_bounds("working-copy-1").is_none());

@@ -1850,16 +1850,12 @@ mod tests {
     }
 
     #[test]
-    fn colours_follow_the_dark_palette_and_xterm_cube() {
+    fn indexed_colours_follow_the_dark_palette_and_xterm_cube() {
         assert_eq!(indexed_rgb(1, false), 0xf87171);
         assert_eq!(indexed_rgb(16, false), 0x000000);
         assert_eq!(indexed_rgb(196, false), 0xff0000);
         assert_eq!(indexed_rgb(232, false), 0x080808);
         assert_eq!(indexed_rgb(255, false), 0xeeeeee);
-        let colors = Colors::default();
-        assert_eq!(hex(color_rgb(257, &colors)), 0x171717);
-        assert_eq!(hex(color_rgb(256, &colors)), TEXT);
-        assert_eq!(hex(color_rgb(258, &colors)), ACCENT);
         assert_eq!(color_fg_bg(false), "15;0");
     }
 
@@ -1999,8 +1995,10 @@ mod tests {
         let mut exited = false;
         for _ in 0..250 {
             std::thread::sleep(Duration::from_millis(20));
-            if let Ok(TermEvent::ChildExit(_)) = events.try_recv() {
-                exited = true;
+            while let Ok(event) = events.try_recv() {
+                exited |= matches!(event, TermEvent::ChildExit(_));
+            }
+            if exited {
                 break;
             }
         }

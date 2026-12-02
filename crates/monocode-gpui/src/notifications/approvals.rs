@@ -365,4 +365,78 @@ mod tests {
         session.pending.push(first);
         assert!(announcements.reconcile_session(&session).is_some());
     }
+
+    fn session(id: i64, request: &str) -> SessionInputs {
+        SessionInputs {
+            session_id: id,
+            title: "Chat".into(),
+            provider: "claude".into(),
+            harness: "Claude".into(),
+            cwd: "/work/repo".into(),
+            pending: vec![PendingInput {
+                request_id: request.into(),
+                kind: InputKind::Approval,
+                label: "Run tests".into(),
+            }],
+            inbox_ask: false,
+            orchestration_worker: false,
+            conversation_focused: false,
+        }
+    }
+
+    #[gpui::test]
+    fn toasts_skip_sessions_the_user_is_already_looking_at_or_that_policy_mutes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let notices = cx.new(|_| ApprovalNotices::default());
+        let mut focused = session(1, "a");
+        focused.conversation_focused = true;
+        let mut worker = session(2, "b");
+        worker.orchestration_worker = true;
+        let mut ask = session(3, "c");
+        ask.inbox_ask = true;
+        let muted = session(4, "d");
+        let shown = session(5, "e");
+        let all = [focused, worker, ask, muted, shown];
+        let mut asked = Vec::new();
+        notices.update(cx, |notices, cx| {
+            notices.sync_sessions(
+                all.iter(),
+                |session, _| {
+                    asked.push(session.session_id);
+                    session.session_id != 4
+                },
+                cx,
+            );
+            assert_eq!(notices.notices.len(), 1);
+            assert_eq!(notices.notices[0].0.session_id, 5);
+        });
+        assert_eq!(asked, [4, 5], "skipped sessions never reach the policy");
+
+        notices.update(cx, |notices, cx| {
+            notices.sync_sessions(std::iter::empty(), |_, _| true, cx);
+            assert!(notices.is_empty(), "a resolved request's toast goes away");
+        });
+    }
+
+    #[gpui::test]
+    fn a_request_keeps_the_time_it_was_first_seen(cx: &mut gpui::TestAppContext) {
+        let notices = cx.new(|_| ApprovalNotices::default());
+        let pending = session(9, "r1");
+        let mut seen = Vec::new();
+        notices.update(cx, |notices, cx| {
+            notices.track_session(&pending);
+            for _ in 0..2 {
+                notices.sync_sessions(
+                    std::iter::once(&pending),
+                    |_, occurred| {
+                        seen.push(occurred);
+                        true
+                    },
+                    cx,
+                );
+            }
+        });
+        assert_eq!(seen[0], seen[1], "resuming cannot revive a muted request");
+    }
 }

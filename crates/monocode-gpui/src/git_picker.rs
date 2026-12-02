@@ -86,6 +86,8 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let run = |args: &[&str]| {
             let output = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
                 .args(["-c", "commit.gpgsign=false"])
                 .args(args)

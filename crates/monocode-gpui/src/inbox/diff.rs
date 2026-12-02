@@ -165,4 +165,53 @@ mod tests {
         assert!(!models[1].binary);
         assert!(models[2].binary && models[2].blocks.is_empty());
     }
+
+    #[test]
+    fn hunk_lines_are_numbered_from_each_hunk_header() {
+        let diff = Diff {
+            files: vec![file("a.rs")],
+            patch: "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n\
+                    @@ -3,3 +3,3 @@ fn main\n keep\n-old\n+new\n tail\n\\ No newline at end of file\n\
+                    @@ -20,2 +20,3 @@\n ctx\n+added\n ctx2\n"
+                .into(),
+            ..Default::default()
+        };
+        let models = models(&diff);
+        let Block::Hunk { lines, .. } = &models[0].blocks[0] else {
+            panic!("one hunk block")
+        };
+        let numbers = lines
+            .iter()
+            .map(|line| (line.kind, line.old_number, line.new_number))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            numbers,
+            [
+                (LineKind::Hunk, None, None),
+                (LineKind::Context, Some(3), Some(3)),
+                (LineKind::Del, Some(4), None),
+                (LineKind::Add, None, Some(4)),
+                (LineKind::Context, Some(5), Some(5)),
+                (LineKind::Hunk, None, None),
+                (LineKind::Context, Some(20), Some(20)),
+                (LineKind::Add, None, Some(21)),
+                (LineKind::Context, Some(21), Some(22)),
+            ],
+            "numbering restarts at each header and skips the no-newline marker"
+        );
+    }
+
+    #[test]
+    fn a_truncated_patch_marks_the_files_it_dropped_as_too_large() {
+        let diff = Diff {
+            files: vec![file("kept.rs"), file("dropped.rs")],
+            patch: "diff --git a/kept.rs b/kept.rs\n--- a/kept.rs\n+++ b/kept.rs\n@@ -1 +1 @@\n-a\n+b\n"
+                .into(),
+            truncated: true,
+            ..Default::default()
+        };
+        let models = models(&diff);
+        assert!(!models[0].too_large && !models[0].blocks.is_empty());
+        assert!(models[1].too_large && models[1].empty_message.is_none());
+    }
 }

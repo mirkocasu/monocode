@@ -183,6 +183,25 @@ mod sampler {
     }
 
     fn capture(directory: &Path) {
+        capture_with(directory, |path| {
+            std::process::Command::new("/usr/bin/sample")
+                .args([
+                    std::process::id().to_string(),
+                    "2".into(),
+                    "10".into(),
+                    "-file".into(),
+                ])
+                .arg(path)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+        });
+    }
+
+    fn capture_with(
+        directory: &Path,
+        sample: impl FnOnce(&Path) -> std::io::Result<std::process::ExitStatus>,
+    ) {
         let result = (|| -> std::io::Result<()> {
             std::fs::create_dir_all(directory)?;
             let mut reports = std::fs::read_dir(directory)?
@@ -210,17 +229,7 @@ mod sampler {
                 .create_new(true)
                 .mode(0o600)
                 .open(&path)?;
-            let status = std::process::Command::new("/usr/bin/sample")
-                .args([
-                    std::process::id().to_string(),
-                    "2".into(),
-                    "10".into(),
-                    "-file".into(),
-                ])
-                .arg(&path)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()?;
+            let status = sample(&path)?;
             if !status.success() {
                 let _ = std::fs::remove_file(&path);
                 return Err(std::io::Error::other(format!(
@@ -303,7 +312,7 @@ mod sampler {
         }
 
         #[test]
-        fn captures_private_stack_reports_and_keeps_only_five() {
+        fn a_stall_report_is_private_and_only_the_newest_five_are_kept() {
             let directory = std::env::temp_dir().join(format!(
                 "monocode-watchdog-test-{}",
                 monocode_core::util::ids::new_id()
@@ -318,7 +327,10 @@ mod sampler {
             }
             let other = directory.join("unrelated.txt");
             std::fs::write(&other, "keep").unwrap();
-            capture(&directory);
+            capture_with(&directory, |path| {
+                std::fs::write(path, "Call graph:\n")?;
+                Ok(std::os::unix::process::ExitStatusExt::from_raw(0))
+            });
             let reports = std::fs::read_dir(&directory)
                 .unwrap()
                 .map(|entry| entry.unwrap().path())
@@ -351,6 +363,19 @@ mod sampler {
                 0o600
             );
             assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep");
+            std::fs::remove_dir_all(&directory).unwrap();
+        }
+
+        #[test]
+        fn a_failed_sample_leaves_no_empty_report() {
+            let directory = std::env::temp_dir().join(format!(
+                "monocode-watchdog-test-{}",
+                monocode_core::util::ids::new_id()
+            ));
+            capture_with(&directory, |_| {
+                Ok(std::os::unix::process::ExitStatusExt::from_raw(1 << 8))
+            });
+            assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
             std::fs::remove_dir_all(&directory).unwrap();
         }
     }
