@@ -459,6 +459,7 @@ fn main() {
             explorer::bind(cx);
             history::bind(cx);
             automations::bind(cx);
+            inbox::bind(cx);
             notes::bind(cx);
             diff_view::bind(cx);
             fonts::init(cx);

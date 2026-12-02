@@ -1231,40 +1231,44 @@ mod tests {
             crate::input::bind(cx);
             bind(cx);
         });
-        let (window, saved) = open(cx);
+        let (database, saved) = seeded();
+        let (window, view) = crate::ui::testing::open_under_workspace(cx, |_, cx| {
+            cx.new(|cx| Automations::new(database, "/work/app".into(), vec![], cx))
+        });
         let closed = std::rc::Rc::new(std::cell::Cell::new(false));
         let seen = closed.clone();
-        let subscription = window
-            .update(cx, |view, window, cx| {
-                view.select(saved[0].id.clone(), cx);
-                window.focus(&view.focus, cx);
-                cx.subscribe(&cx.entity(), move |_, _, event: &Event, _| {
-                    if matches!(event, Event::Close) {
-                        seen.set(true);
-                    }
+        let subscription = cx.update(|cx| {
+            cx.subscribe(&view, move |_, event: &Event, _| {
+                if matches!(event, Event::Close) {
+                    seen.set(true);
+                }
+            })
+        });
+        window
+            .update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    view.select(saved[0].id.clone(), cx);
+                    window.focus(&view.focus, cx);
                 })
             })
             .unwrap();
         cx.run_until_parked();
-        window
-            .update(cx, |view, _, _| {
-                assert!(view.editor.is_some() && !view.gallery)
-            })
-            .unwrap();
+        let state = |cx: &mut TestAppContext| {
+            view.read_with(cx, |view, _| (view.editor.is_some(), view.gallery))
+        };
+        assert_eq!(state(cx), (true, false));
         cx.simulate_keystrokes(window.into(), "escape");
         cx.run_until_parked();
-        window
-            .update(cx, |view, _, _| {
-                assert!(view.editor.is_none() && view.gallery)
-            })
-            .unwrap();
+        assert_eq!(state(cx), (false, true));
         assert!(!closed.get());
         cx.simulate_keystrokes(window.into(), "escape");
         assert!(closed.get());
+        let dismissed = window.read_with(cx, |host, _| host.dismissed).unwrap();
+        assert!(!dismissed, "the shell's Escape never ran");
         drop(subscription);
     }
 
-    fn open(cx: &mut TestAppContext) -> (WindowHandle<Automations>, Vec<Automation>) {
+    fn seeded() -> (Database, Vec<Automation>) {
         let database = Database::new(
             monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
         );
@@ -1284,6 +1288,11 @@ mod tests {
                     .unwrap()
             })
             .collect();
+        (database, saved)
+    }
+
+    fn open(cx: &mut TestAppContext) -> (WindowHandle<Automations>, Vec<Automation>) {
+        let (database, saved) = seeded();
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| Automations::new(database, "/work/app".into(), vec![], cx))

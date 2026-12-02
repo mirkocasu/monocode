@@ -1331,27 +1331,36 @@ mod tests {
             crate::input::bind(cx);
             bind(cx);
         });
-        let window = open(cx, 1);
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        store.create_note(Some("/work/app".into())).unwrap();
+        let store = Database::new(store);
+        let (window, notes) = crate::ui::testing::open_under_workspace(cx, |window, cx| {
+            cx.new(|cx| Notes::new(store, window, cx))
+        });
         let closed = std::rc::Rc::new(std::cell::Cell::new(false));
         let seen = closed.clone();
-        let subscription = window
-            .update(cx, |notes, window, cx| {
-                notes.project_open = true;
-                window.focus(&notes.query.focus_handle(cx), cx);
-                cx.subscribe(&cx.entity(), move |_, _, event: &Event, _| {
-                    if matches!(event, Event::Close) {
-                        seen.set(true);
-                    }
+        let subscription = cx.update(|cx| {
+            cx.subscribe(&notes, move |_, event: &Event, _| {
+                if matches!(event, Event::Close) {
+                    seen.set(true);
+                }
+            })
+        });
+        window
+            .update(cx, |_, window, cx| {
+                notes.update(cx, |notes, cx| {
+                    notes.project_open = true;
+                    window.focus(&notes.query.focus_handle(cx), cx);
                 })
             })
             .unwrap();
         cx.simulate_keystrokes(window.into(), "escape");
-        window
-            .update(cx, |notes, _, _| assert!(!notes.project_open))
-            .unwrap();
+        assert!(!notes.read_with(cx, |notes, _| notes.project_open));
         assert!(!closed.get());
         cx.simulate_keystrokes(window.into(), "escape");
         assert!(closed.get());
+        let dismissed = window.read_with(cx, |host, _| host.dismissed).unwrap();
+        assert!(!dismissed, "the shell's Escape never ran");
         drop(subscription);
     }
 
