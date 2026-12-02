@@ -365,9 +365,6 @@ impl Shell {
                     inbox::Event::StartSession { item, prompt } => {
                         this.start_inbox_session(item.as_ref().clone(), prompt.clone(), cx);
                     }
-                    inbox::Event::ItemsChanged(items) => {
-                        this.inbox_automation_events(items.clone(), cx)
-                    }
                 },
             ));
             // The Inbox notifies on every keystroke and selection; the shell
@@ -409,11 +406,6 @@ impl Shell {
     }
 
     pub(super) fn open_automations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(service) = self.automation_state.service.clone() else {
-            self.automation_state.open_requested = Some(self.navigation_revision);
-            self.initialize_automations(cx);
-            return;
-        };
         self.prepare_app_view(window, cx);
         // The trigger menu offers the providers the Inbox has connected.
         if !cfg!(test) {
@@ -423,8 +415,8 @@ impl Shell {
         if fresh {
             let cwd = self.workspace.project.clone();
             let projects = self.workspace.projects.clone();
-            let view = cx.new(|cx| automations::Automations::new(service, cwd, projects, cx));
-            view.update(cx, |view, _| view.set_database(self.store.clone()));
+            let view =
+                cx.new(|cx| automations::Automations::new(self.store.clone(), cwd, projects, cx));
             self.app_view_events.push(cx.subscribe_in(
                 &view,
                 window,

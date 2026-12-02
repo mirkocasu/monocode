@@ -1,8 +1,6 @@
 //! Runs use the same conversation lifecycle as an ordinary native submission.
 use super::*;
-use monocode_core::automations::{self, DueAutomationRun, RunStatus, Service};
-
-pub(super) type ServiceHandle = Arc<Mutex<Service>>;
+use monocode_core::automations::{self, DueAutomationRun, RunStatus};
 
 pub(super) struct Running {
     run_id: String,
@@ -11,10 +9,9 @@ pub(super) struct Running {
 }
 
 pub(super) struct State {
-    pub service: Option<ServiceHandle>,
-    pub open_requested: Option<u64>,
-    opening: bool,
-    open_error: Option<String>,
+    initialized: bool,
+    initializing: bool,
+    init_error: Option<String>,
     polling: bool,
     recovered: bool,
     started_before: i64,
@@ -25,16 +22,20 @@ pub(super) struct State {
     event_retries: HashMap<String, monocode_core::inbox::Item>,
     events_polling: bool,
     retry_revision: Arc<AtomicU64>,
+    tracker: monocode_core::inbox::NotificationTracker,
+    last_event_poll: Option<std::time::Instant>,
+    last_event_scope: Option<String>,
+    event_fetch_in_flight: bool,
+    event_projects: Vec<String>,
     pub session_automations: HashMap<i64, String>,
 }
 
 impl Default for State {
     fn default() -> Self {
         Self {
-            service: None,
-            open_requested: None,
-            opening: false,
-            open_error: None,
+            initialized: false,
+            initializing: false,
+            init_error: None,
             polling: false,
             recovered: false,
             started_before: monocode_core::time::now_ms() as i64,
@@ -45,66 +46,70 @@ impl Default for State {
             event_retries: HashMap::new(),
             events_polling: false,
             retry_revision: Arc::new(AtomicU64::new(0)),
+            tracker: monocode_core::inbox::NotificationTracker::default(),
+            last_event_poll: None,
+            last_event_scope: None,
+            event_fetch_in_flight: false,
+            event_projects: Vec::new(),
             session_automations: HashMap::new(),
         }
     }
 }
 
 impl State {
-    /// Whether this failure to open is new. A failure that persists is retried
-    /// on every poll but reported once.
-    fn is_new_open_failure(&mut self, error: &str) -> bool {
-        self.open_error.replace(error.to_owned()).as_deref() != Some(error)
+    /// Whether this failure to initialize is new. A failure that persists is
+    /// retried on every poll but reported once.
+    fn is_new_init_failure(&mut self, error: &str) -> bool {
+        self.init_error.replace(error.to_owned()).as_deref() != Some(error)
     }
 }
 
-fn service_lock(service: &ServiceHandle) -> Result<std::sync::MutexGuard<'_, Service>, String> {
-    service
-        .lock()
-        .map_err(|_| "Automations are unavailable".into())
+fn event_fetch_view_state() -> monocode_core::inbox::ViewState {
+    monocode_core::inbox::ViewState::default()
+}
+
+/// Scope for the automation event tracker: only the sorted automation project
+/// keys, never the Inbox UI's filters or the active workspace project.
+fn event_fetch_scope(projects: &[std::path::PathBuf]) -> String {
+    let mut keys: Vec<_> = projects
+        .iter()
+        .map(|path| monocode_core::util::paths::path_key(&path.to_string_lossy()))
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys.join("|")
 }
 
 impl Shell {
     pub(super) fn initialize_automations(&mut self, cx: &mut Context<Self>) {
-        if self.automation_state.opening || self.automation_state.service.is_some() {
+        if self.automation_state.initializing || self.automation_state.initialized {
             return;
         }
-        self.automation_state.opening = true;
+        self.automation_state.initializing = true;
         let store = self.store.clone();
         let work = cx.background_executor().spawn(async move {
-            let path = locked(&store)?.database_path().to_path_buf();
-            let service = Service::open(&path).map(|service| Arc::new(Mutex::new(service)))?;
-            let retries = locked(&store)?
+            let db = locked(&store)?;
+            let retries = db
                 .setting("native-automation-inbox-retries")?
                 .and_then(|raw| serde_json::from_str::<Vec<monocode_core::inbox::Item>>(&raw).ok())
                 .unwrap_or_default();
-            let sessions = locked(&store)?.automation_session_ids()?;
-            Ok::<_, String>((service, retries, sessions))
+            let sessions = db.automation_session_ids()?;
+            Ok::<_, String>((retries, sessions))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.automation_state.opening = false;
+                this.automation_state.initializing = false;
                 match result {
-                    Ok((service, retries, sessions)) => {
-                        this.automation_state.open_error = None;
+                    Ok((retries, sessions)) => {
+                        this.automation_state.init_error = None;
                         this.automation_state.session_automations = sessions;
-                        this.automation_state.service = Some(service);
+                        this.automation_state.initialized = true;
                         for item in retries {
                             this.automation_state.event_retries.insert(item.key(), item);
                         }
-                        if !cfg!(test) && crate::inbox::used_before(&this.store) {
-                            this.ensure_background_inbox(window, cx);
-                        }
                         this.poll_automations(cx);
-                        if this
-                            .automation_state
-                            .open_requested
-                            .take()
-                            .is_some_and(|revision| revision == this.navigation_revision)
-                        {
-                            this.open_automations(window, cx);
-                        } else if this.navigation_revision == 0
+                        if this.navigation_revision == 0
                             && this.active_app_view.is_none()
                             && this.settings.is_none()
                         {
@@ -115,7 +120,7 @@ impl Shell {
                         }
                     }
                     Err(error) => {
-                        if this.automation_state.is_new_open_failure(&error) {
+                        if this.automation_state.is_new_init_failure(&error) {
                             this.error = Some(format!("Could not open automations: {error}"));
                             cx.notify();
                         }
@@ -132,53 +137,39 @@ impl Shell {
         for id in sessions {
             self.automation_session_changed(id, cx);
         }
-        let Some(service) = self.automation_state.service.clone() else {
+        if !self.automation_state.initialized {
             self.initialize_automations(cx);
             return;
-        };
+        }
         if self.automation_state.polling {
             return;
         }
         self.automation_state.polling = true;
         let recover = !self.automation_state.recovered;
         let cutoff = self.automation_state.started_before;
+        let store = self.store.clone();
         let work = cx.background_executor().spawn(async move {
-            let mut service = service_lock(&service)?;
-            let mut runs = if recover {
-                service.recover(cutoff, monocode_core::time::now_ms() as i64)?
-            } else {
-                Vec::new()
-            };
-            let (due, failure) = service.claim_due(monocode_core::time::now_ms() as i64)?;
-            runs.extend(due);
-            let has_events = service.list()?.iter().any(|automation| {
-                automation.enabled
-                    && automation.triggers.as_ref().is_some_and(|triggers| {
-                        triggers.iter().any(|trigger| trigger.kind != "time")
-                    })
-            });
-            Ok::<_, String>((runs, has_events, failure))
+            locked(&store)?.automations()?.poll(
+                recover.then_some(cutoff),
+                monocode_core::time::now_ms() as i64,
+            )
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update(cx, |this, cx| {
                 this.automation_state.polling = false;
                 match result {
-                    Ok((runs, has_events, failure)) => {
+                    Ok(poll) => {
                         this.automation_state.recovered = true;
-                        for run in runs {
+                        this.automation_state.event_projects = poll.event_projects;
+                        for run in poll.runs {
                             this.launch_automation(run, false, cx);
                         }
-                        if let Some(error) = failure {
+                        if let Some(error) = poll.failure {
                             this.error = Some(format!("Could not evaluate automations: {error}"));
                             cx.notify();
                         }
-                        if has_events {
-                            this.ensure_background_inbox(window, cx);
-                        }
-                        if let Some(inbox) = &this.inbox {
-                            inbox.update(cx, |inbox, _| inbox.set_background(has_events));
-                        }
+                        this.poll_event_automations(cx);
                     }
                     Err(error) => {
                         this.error = Some(format!("Could not evaluate automations: {error}"));
@@ -188,6 +179,66 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    fn poll_event_automations(&mut self, cx: &mut Context<Self>) {
+        if self.automation_state.event_projects.is_empty()
+            || self.automation_state.event_fetch_in_flight
+        {
+            return;
+        }
+        let projects: Vec<std::path::PathBuf> = self
+            .automation_state
+            .event_projects
+            .iter()
+            .map(Into::into)
+            .collect();
+        let scope = event_fetch_scope(&projects);
+        if self.automation_state.last_event_scope.as_deref() == Some(scope.as_str())
+            && self
+                .automation_state
+                .last_event_poll
+                .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(300))
+        {
+            return;
+        }
+        self.automation_state.event_fetch_in_flight = true;
+        self.automation_state.last_event_poll = Some(std::time::Instant::now());
+        self.automation_state.last_event_scope = Some(scope.clone());
+        let store = self.store.clone();
+        let work = cx.background_executor().spawn(async move {
+            let data_dir = locked(&store)
+                .ok()
+                .and_then(|db| db.data_dir().map(std::path::Path::to_path_buf))?;
+            let service = monocode_core::inbox::Service {
+                data_dir,
+                cwd: projects[0].clone(),
+            };
+            Some(service.list(&projects, &event_fetch_view_state()))
+        });
+        cx.spawn(async move |this, cx| {
+            let snapshot = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.automation_state.event_fetch_in_flight = false;
+                if let Some(snapshot) = snapshot {
+                    this.observe_automation_snapshot(&snapshot, scope, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn observe_automation_snapshot(
+        &mut self,
+        snapshot: &monocode_core::inbox::Snapshot,
+        scope: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(connections) = &self.inbox_connections {
+            connections.update(cx, |connections, cx| connections.record(snapshot, cx));
+        }
+        let appeared = self.automation_state.tracker.observe(snapshot, scope);
+        self.inbox_automation_events(appeared, cx);
     }
 
     pub(super) fn inbox_automation_events(
@@ -215,9 +266,9 @@ impl Shell {
         if self.automation_state.events_polling || self.automation_state.event_retries.is_empty() {
             return;
         }
-        let Some(service) = self.automation_state.service.clone() else {
+        if !self.automation_state.initialized {
             return;
-        };
+        }
         self.automation_state.events_polling = true;
         let items = self
             .automation_state
@@ -236,13 +287,11 @@ impl Shell {
         let work = cx.background_executor().spawn(async move {
             // Persist before claiming so a transient failure can retry after a restart.
             let saved = serde_json::to_string(&items).map_err(|error| error.to_string())?;
-            {
-                let store = locked(&store)?;
-                if generation.load(Ordering::SeqCst) == revision {
-                    store.save_setting("native-automation-inbox-retries", &saved)?;
-                }
+            let mut db = locked(&store)?;
+            if generation.load(Ordering::SeqCst) == revision {
+                db.save_setting("native-automation-inbox-retries", &saved)?;
             }
-            let mut service = service_lock(&service)?;
+            let mut service = db.automations()?;
             automations::claim_inbox_events_retry(
                 &mut service,
                 &items,
@@ -595,16 +644,14 @@ impl Shell {
         error: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(service) = self.automation_state.service.clone() else {
-            return;
-        };
+        let store = self.store.clone();
         let previous = self.automation_state.writes.take();
         self.automation_state.writes = Some(cx.spawn(async move |this, cx| {
             if let Some(previous) = previous {
                 previous.await;
             }
             let work = cx.background_executor().spawn(async move {
-                service_lock(&service)?.update_run(
+                locked(&store)?.automations()?.update_run(
                     &run_id,
                     status,
                     session,
@@ -678,12 +725,123 @@ mod tests {
     use crate::shell::tests::window;
 
     #[test]
-    fn a_persistent_open_failure_is_reported_once() {
+    fn a_persistent_init_failure_is_reported_once() {
         let mut state = State::default();
-        assert!(state.is_new_open_failure("locked"));
-        assert!(!state.is_new_open_failure("locked"));
-        assert!(state.is_new_open_failure("disk full"));
-        assert!(!state.is_new_open_failure("disk full"));
+        assert!(state.is_new_init_failure("locked"));
+        assert!(!state.is_new_init_failure("locked"));
+        assert!(state.is_new_init_failure("disk full"));
+        assert!(!state.is_new_init_failure("disk full"));
+    }
+
+    #[gpui::test]
+    fn event_automations_see_items_hidden_by_inbox_filters_and_active_project_changes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use monocode_core::inbox::{Item, Provider, Snapshot, Status, ViewState};
+        use std::path::PathBuf;
+
+        let (window, _, _) = window(cx);
+        cx.run_until_parked();
+        let project = std::env::temp_dir().join(format!(
+            "monocode-automation-event-{}",
+            monocode_core::util::ids::new_id()
+        ));
+        let other = std::env::temp_dir().join(format!(
+            "monocode-automation-other-{}",
+            monocode_core::util::ids::new_id()
+        ));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let cwd = project.to_string_lossy().into_owned();
+        let other_cwd = other.to_string_lossy().into_owned();
+
+        let store = window
+            .update(cx, |shell, _, cx| {
+                // Save restrictive Inbox UI filters and switch active project away from `project`.
+                let mut ui_state = ViewState::default();
+                ui_state.filters.assigned_to_me = true;
+                ui_state.hidden_linear_teams.push("T1".into());
+                ui_state.filters.hidden_projects.push(cwd.clone());
+                ui_state.save(&locked(&shell.store).unwrap()).unwrap();
+                shell.workspace.project = other_cwd.clone();
+
+                let mut automation =
+                    automations::Automation::new(cwd.clone(), "codex".into(), "gpt-5".into());
+                automation.name = "PR reviewer".into();
+                automation.prompt = "Review new PRs".into();
+                automation.triggers = vec![automations::AutomationTrigger::new(
+                    "github",
+                    "pull_request_opened",
+                )];
+                automation.sync_triggers(monocode_core::time::now_ms() as i64);
+                locked(&shell.store)
+                    .unwrap()
+                    .automations()
+                    .unwrap()
+                    .upsert(automation)
+                    .unwrap();
+
+                let fetch_state = event_fetch_view_state();
+                assert!(!fetch_state.filters.assigned_to_me);
+                assert!(fetch_state.hidden_linear_teams.is_empty());
+                assert!(fetch_state.filters.hidden_projects.is_empty());
+
+                let scope = event_fetch_scope(&[PathBuf::from(&cwd)]);
+                let mut baseline = Snapshot::default();
+                baseline.connections.insert(
+                    Provider::GitHub,
+                    Status {
+                        connected: true,
+                        ..Default::default()
+                    },
+                );
+                shell.observe_automation_snapshot(&baseline, scope.clone(), cx);
+
+                // Switching the active project again must not alter the automation fetch scope.
+                shell.workspace.project = "/unrelated".into();
+                let scope_after_switch = event_fetch_scope(&[PathBuf::from(&cwd)]);
+                assert_eq!(scope, scope_after_switch);
+
+                // An unassigned PR in `cwd` (hidden by Inbox UI filters and not in active project)
+                // still fires the automation on the next poll.
+                let mut fresh = baseline;
+                fresh.items.push(Item {
+                    provider: Provider::GitHub,
+                    kind: "pr".into(),
+                    repo: "acme/app".into(),
+                    project_path: cwd.clone(),
+                    number: 42,
+                    title: "Fix bug".into(),
+                    url: "https://github.com/acme/app/pull/42".into(),
+                    created_at: "2026-09-19T10:00:00Z".into(),
+                    updated_at: "2026-09-19T10:00:00Z".into(),
+                    assignees: vec![],
+                    ..Default::default()
+                });
+                shell.observe_automation_snapshot(&fresh, scope_after_switch, cx);
+                shell.store.clone()
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let automations = locked(&store)
+            .unwrap()
+            .automations()
+            .unwrap()
+            .list()
+            .unwrap();
+        assert_eq!(automations.len(), 1);
+        let runs = locked(&store)
+            .unwrap()
+            .automations()
+            .unwrap()
+            .runs(&automations[0].id)
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].event_key.as_deref(), Some("github:pr:acme/app:42"));
+
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_dir_all(&other);
     }
 
     fn due_run(cwd: &str, session: i64) -> DueAutomationRun {
@@ -711,6 +869,7 @@ mod tests {
     #[gpui::test]
     fn a_reused_session_that_turns_unavailable_keeps_its_work_item(cx: &mut gpui::TestAppContext) {
         let (window, _, _) = window(cx);
+        cx.run_until_parked();
         let project = std::env::temp_dir().join(format!(
             "monocode-automation-reuse-{}",
             monocode_core::util::ids::new_id()

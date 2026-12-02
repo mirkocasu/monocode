@@ -98,25 +98,15 @@ impl Default for RunHooks {
     }
 }
 /// The user's inbox across the Mono's projects. Fetched without holding the
-/// database: providers are network calls.
+/// database or reading the Inbox UI's filters: providers are network calls.
 fn fetch_inbox(store: &Database, mono: &Mono) -> Vec<monocode_core::inbox::Item> {
-    let Some(cwd) = mono.projects.first() else {
+    let Some(data_dir) = locked(store)
+        .ok()
+        .and_then(|db| db.data_dir().map(std::path::Path::to_path_buf))
+    else {
         return Vec::new();
     };
-    let Some((data_dir, state)) = locked(store).ok().and_then(|db| {
-        Some((
-            db.data_dir()?.to_path_buf(),
-            monocode_core::inbox::ViewState::load(&db),
-        ))
-    }) else {
-        return Vec::new();
-    };
-    let service = monocode_core::inbox::Service {
-        data_dir,
-        cwd: cwd.into(),
-    };
-    let projects: Vec<std::path::PathBuf> = mono.projects.iter().map(Into::into).collect();
-    service.list(&projects, &state).items
+    heartbeat::fetch_inbox(&data_dir, &mono.projects)
 }
 /// Runs on a worker. Advances the cursor whenever a heartbeat is due, even when
 /// nothing changed, so a quiet Mono costs no model call.
