@@ -1667,7 +1667,7 @@ impl Changes {
                 };
                 let relative = file.relative.clone();
                 let open_path = file.path.clone();
-                let can_open = file.status != "deleted";
+                let can_open = FileStatus::parse(&file.status) != FileStatus::Deleted;
                 let row_file = file.clone();
                 let stage_file = file.clone();
                 div()

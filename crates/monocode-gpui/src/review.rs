@@ -20,6 +20,7 @@ use gpui::{
 };
 use monocode_core::{
     diff,
+    files::path_key,
     scm::{self, ChangedFile, FileDiff, FileDiffVersion},
 };
 use serde::{Deserialize, Serialize};
@@ -37,7 +38,7 @@ const CONCURRENCY: usize = 4;
 /// Diffs that arrive within this long of the last publish wait for the next.
 const PUBLISH_EVERY: Duration = crate::motion::FRAME_60;
 const MAX_CACHED_SOURCES: usize = 8;
-const MAX_CACHED_TEXT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CACHED_BYTES: usize = 32 * 1024 * 1024;
 
 /// A review tab as the workspace saves it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,14 +222,21 @@ struct CachedSource {
     files: Option<Vec<ChangedFile>>,
     loaded: HashMap<String, Arc<Loaded>>,
     complete: bool,
-    text_bytes: usize,
+    bytes: usize,
 }
 impl ReviewCache {
     fn take(&mut self, tab: &ReviewTab) -> Option<CachedSource> {
         let ix = self.sources.iter().position(|s| tab.reuses(&s.tab))?;
         self.sources.remove(ix)
     }
-    fn remember(&mut self, source: &Source) {
+    /// Keeps a tab that closed or went out of sight, counting the memory its
+    /// view holds besides the text.
+    fn keep(source: &Source, cx: &mut App) {
+        let view_bytes = source.view.read(cx).retained_bytes();
+        cx.default_global::<ReviewCache>()
+            .remember(source, view_bytes);
+    }
+    fn remember(&mut self, source: &Source, view_bytes: usize) {
         if source.editor.is_some()
             || source.files.is_none()
             || source.error.is_some()
@@ -236,23 +244,24 @@ impl ReviewCache {
         {
             return;
         }
-        let text_bytes = source
-            .loaded
-            .values()
-            .map(|loaded| {
-                loaded.diff.original.len()
-                    + loaded.diff.current.len()
-                    + loaded.unified.as_ref().map_or(0, |blocks| {
-                        blocks
-                            .iter()
-                            .flat_map(|b| b.lines())
-                            .map(|l| l.text.len())
-                            .sum::<usize>()
-                    })
-            })
-            .sum();
+        let bytes = view_bytes
+            + source
+                .loaded
+                .values()
+                .map(|loaded| {
+                    loaded.diff.original.len()
+                        + loaded.diff.current.len()
+                        + loaded.unified.as_ref().map_or(0, |blocks| {
+                            blocks
+                                .iter()
+                                .flat_map(|b| b.lines())
+                                .map(|l| l.text.len())
+                                .sum::<usize>()
+                        })
+                })
+                .sum::<usize>();
         self.sources.retain(|s| !source.tab.reuses(&s.tab));
-        if text_bytes > MAX_CACHED_TEXT_BYTES {
+        if bytes > MAX_CACHED_BYTES {
             return;
         }
         self.sources.push_back(CachedSource {
@@ -261,10 +270,10 @@ impl ReviewCache {
             files: source.files.clone(),
             loaded: source.loaded.clone(),
             complete: source.complete,
-            text_bytes,
+            bytes,
         });
         while self.sources.len() > MAX_CACHED_SOURCES
-            || self.sources.iter().map(|s| s.text_bytes).sum::<usize>() > MAX_CACHED_TEXT_BYTES
+            || self.sources.iter().map(|s| s.bytes).sum::<usize>() > MAX_CACHED_BYTES
         {
             self.sources.pop_front();
         }
@@ -618,7 +627,7 @@ impl ReviewPane {
         }
         let mut removed = self.sources.remove(ix);
         removed.cancel();
-        cx.default_global::<ReviewCache>().remember(&removed);
+        ReviewCache::keep(&removed, cx);
         if self.state.active >= ix && self.state.active > 0 {
             self.state.active -= 1;
         }
@@ -655,7 +664,7 @@ impl ReviewPane {
         let source = self.sources.remove(keep);
         for mut removed in self.sources.drain(..) {
             removed.cancel();
-            cx.default_global::<ReviewCache>().remember(&removed);
+            ReviewCache::keep(&removed, cx);
         }
         self.sources.push(source);
         self.state.active = 0;
@@ -917,23 +926,25 @@ impl ReviewPane {
     pub(crate) fn cache_closed(&mut self, cx: &mut Context<Self>) {
         self.closed = true;
         self.visible = false;
+        self.foreign = None;
         for source in &mut self.sources {
             source.cancel();
             if let Some(editor) = &source.editor {
                 editor.update(cx, |editor, cx| editor.set_visible(false, cx));
             }
-            cx.default_global::<ReviewCache>().remember(source);
+            ReviewCache::keep(source, cx);
         }
     }
     /// The model that reads `cwd`: the shared one while it shows that
     /// checkout, else the one made for the open tab.
     fn git_for(&self, cwd: &str, cx: &App) -> Option<Entity<ProjectGit>> {
-        if self.git.read(cx).project() == cwd {
+        let key = path_key(cwd);
+        if path_key(self.git.read(cx).project()) == key {
             return Some(self.git.clone());
         }
         self.foreign
             .as_ref()
-            .filter(|(foreign, ..)| foreign == cwd)
+            .filter(|(foreign, ..)| path_key(foreign) == key)
             .map(|(_, git, _)| git.clone())
     }
     fn sync_foreign(&mut self, cx: &mut Context<Self>) {
@@ -941,13 +952,13 @@ impl ReviewPane {
             Some(ReviewTab::Changes { cwd, .. })
                 if self.visible
                     && checkout(cwd).is_some()
-                    && self.git.read(cx).project() != cwd =>
+                    && path_key(self.git.read(cx).project()) != path_key(cwd) =>
             {
                 Some(cwd.clone())
             }
             _ => None,
         };
-        if wanted.as_deref() == self.foreign.as_ref().map(|(cwd, ..)| cwd.as_str()) {
+        if wanted.as_deref().map(path_key) == self.foreign.as_ref().map(|(cwd, ..)| path_key(cwd)) {
             return;
         }
         self.foreign = wanted.map(|cwd| {
@@ -1571,19 +1582,18 @@ impl ReviewPane {
                     v.busy_id = None;
                     cx.notify();
                 });
-                let git = this
-                    .git_for(&checkout, cx)
-                    .unwrap_or_else(|| this.git.clone());
-                git.update(cx, |git, cx| {
-                    git.changed(
-                        crate::fs_watch::Touched {
-                            index: true,
-                            content: true,
-                            ..Default::default()
-                        },
-                        cx,
-                    )
-                });
+                if let Some(git) = this.git_for(&checkout, cx) {
+                    git.update(cx, |git, cx| {
+                        git.changed(
+                            crate::fs_watch::Touched {
+                                index: true,
+                                content: true,
+                                ..Default::default()
+                            },
+                            cx,
+                        )
+                    });
+                }
                 if let Err(error) = result {
                     in_window(cx, |window, cx| fail(error, window, cx));
                 }
@@ -2418,7 +2428,7 @@ mod tests {
             for i in 0..=MAX_CACHED_SOURCES {
                 let mut source = pane.source(tab(i.to_string()), cx);
                 source.files = Some(Vec::new());
-                cx.default_global::<ReviewCache>().remember(&source);
+                ReviewCache::keep(&source, cx);
             }
             {
                 let cache = cx.default_global::<ReviewCache>();
@@ -2451,7 +2461,7 @@ mod tests {
                 Arc::new(Loaded {
                     version: None,
                     diff: Arc::new(FileDiff {
-                        current: "x".repeat(MAX_CACHED_TEXT_BYTES + 1),
+                        current: "x".repeat(MAX_CACHED_BYTES + 1),
                         ..Default::default()
                     }),
                     unified: None,
@@ -2461,9 +2471,56 @@ mod tests {
                     error: None,
                 }),
             );
+            ReviewCache::keep(&source, cx);
+            assert!(
+                cx.default_global::<ReviewCache>()
+                    .take(&source.tab)
+                    .is_none()
+            );
+        });
+    }
+    #[gpui::test]
+    fn a_closed_tab_counts_the_memory_its_view_keeps(cx: &mut gpui::TestAppContext) {
+        let git = cx.new(|cx| ProjectGit::new("~".into(), cx));
+        let pane = cx.new(|cx| ReviewPane::new(git, Default::default(), cx));
+        let original: String = (0..2000).map(|i| format!("old {i}\n")).collect();
+        let current: String = (0..2000).map(|i| format!("new {i}\n")).collect();
+        let unified = diff::build_unified_file(&original, &current, 3);
+        let file = DiffFile {
+            id: "unstaged:a.txt".into(),
+            path: "/r/a.txt".into(),
+            label: "a.txt".into(),
+            binary: false,
+            too_large: false,
+            empty_message: None,
+            additions: unified.additions,
+            deletions: unified.deletions,
+            blocks: Arc::new(unified.blocks),
+            can_stage: false,
+            can_discard: false,
+            can_stage_hunk: false,
+        };
+        pane.update(cx, |pane, cx| {
+            let tab = ReviewTab::Commit {
+                cwd: "/r".into(),
+                sha: "laid-out".into(),
+                short_sha: "laid-out".into(),
+                subject: "Test".into(),
+            };
+            let mut source = pane.source(tab, cx);
+            source.files = Some(Vec::new());
+            source
+                .view
+                .update(cx, |view, cx| view.set_files(vec![file], cx));
+            let laid_out = source.view.read(cx).retained_bytes();
+            assert!(laid_out > 0, "4000 rows take memory");
+            ReviewCache::keep(&source, cx);
             let cache = cx.default_global::<ReviewCache>();
-            cache.remember(&source);
-            assert!(cache.take(&source.tab).is_none());
+            assert_eq!(
+                cache.sources.back().map(|s| s.bytes),
+                Some(laid_out),
+                "with no text loaded, the view is what the tab costs"
+            );
         });
     }
     #[gpui::test]

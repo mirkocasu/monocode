@@ -607,6 +607,52 @@ fn details_panel_stops_watching_git(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_checkout_that_left_the_mono_lets_its_changes_surface_go(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let other = s.root.join("other-project");
+    std::fs::create_dir_all(&other).unwrap();
+    let other = other.to_string_lossy().into_owned();
+    let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
+    s.manager
+        .update(visual, |m, cx| m.select_overview(OverviewTab::Changes, cx));
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    let roots = |visual: &mut gpui::VisualTestContext| {
+        s.manager
+            .read_with(visual, |m, _| m.project_changes.surface_roots())
+    };
+    assert_eq!(roots(visual), std::slice::from_ref(&s.project));
+    s.manager.update(visual, |m, cx| {
+        m.roster.get_mut(&s.id).unwrap().projects = vec![s.project.clone(), other.clone()];
+        cx.notify();
+    });
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    s.window
+        .update(visual, |_, window, cx| {
+            s.manager.update(cx, |m, cx| {
+                m.select_change_project(&s.id, &other, &other, window, cx);
+            });
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    assert_eq!(roots(visual).len(), 2);
+    // Removing the unselected project must still drop its surface while the selected stays.
+    s.manager.update(visual, |m, cx| {
+        m.roster.get_mut(&s.id).unwrap().projects = vec![other.clone()];
+        cx.notify();
+    });
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    assert_eq!(
+        roots(visual),
+        [other],
+        "the removed project's Git model, list and review are not kept"
+    );
+}
+
+#[gpui::test]
 fn an_unchanged_changes_summary_announces_nothing(cx: &mut TestAppContext) {
     let s = setup(cx);
     let reload = |cx: &mut TestAppContext| {

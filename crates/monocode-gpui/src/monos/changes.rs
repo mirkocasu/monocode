@@ -60,6 +60,10 @@ impl ProjectChanges {
         self.surfaces.retain(|(m, _), _| m != mono);
     }
     #[cfg(test)]
+    pub(super) fn surface_roots(&self) -> Vec<String> {
+        self.surfaces.keys().map(|(_, root)| root.clone()).collect()
+    }
+    #[cfg(test)]
     pub(super) fn watching(&self) -> bool {
         self.surfaces.values().any(|s| s.enabled)
     }
@@ -348,6 +352,15 @@ impl Monos {
         cx: &mut Context<Self>,
     ) {
         let projects = self.project_changes.projects(mono);
+        // Checkouts that left this Mono take their models with them.
+        let roots: HashSet<&str> = projects
+            .iter()
+            .flat_map(|p| &p.checkouts)
+            .map(|c| c.root.as_str())
+            .collect();
+        self.project_changes
+            .surfaces
+            .retain(|(m, r), _| m != &mono.id || roots.contains(r.as_str()));
         let Some(root) = self.project_changes.selected_root(mono, &projects) else {
             self.pause_changes(cx);
             return;
@@ -499,7 +512,7 @@ impl Monos {
         cx.notify();
     }
 
-    fn select_change_project(
+    pub(super) fn select_change_project(
         &mut self,
         mono: &str,
         project: &str,

@@ -461,6 +461,30 @@ impl DiffView {
         }
     }
 
+    /// What the view keeps besides the diff text its files share with their
+    /// owner: the row layout, the syntax colours and the lines last drawn.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let rows = self.rows.len() + self.bodies.values().map(|b| b.rows.len()).sum::<usize>();
+        let spans: usize = self
+            .highlights
+            .values()
+            .filter_map(|(_, tokens)| tokens.as_deref())
+            .flatten()
+            .flatten()
+            .map(|line| size_of::<Vec<HighlightSpan>>() + line.len() * size_of::<HighlightSpan>())
+            .sum();
+        let drawn: usize = self
+            .lines
+            .values()
+            .map(|(text, styles)| {
+                text.len()
+                    + std::mem::size_of_val::<[(std::ops::Range<usize>, HighlightStyle)]>(styles)
+            })
+            .sum();
+        rows * size_of::<Row>() + self.offsets.len() * size_of::<f32>() + spans + drawn
+    }
+
     fn row_key(&self, ix: usize) -> Option<RowKey> {
         let row = self.rows.get(ix)?;
         let id = self.files.get(row.file)?.id.clone();
