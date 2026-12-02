@@ -33,9 +33,8 @@ impl Github<'_> {
 
 impl Adapter for Github<'_> {
     fn status(&self) -> Result<Status, String> {
-        STATUS.get_or_try_insert(
+        Ok(cached_status(
             &self.cwd.to_string_lossy(),
-            STATUS_TTL,
             Instant::now(),
             || {
                 let installed = crate::util::env::resolve_gui_binary("gh").is_some();
@@ -46,14 +45,14 @@ impl Adapter for Github<'_> {
                         true,
                     )
                     .is_ok();
-                Ok(Status {
+                Status {
                     installed,
                     authenticated,
                     connected: authenticated,
                     ..Default::default()
-                })
+                }
             },
-        )
+        ))
     }
 
     /// There is nothing to store: asking again is the whole of "connecting".
@@ -125,6 +124,18 @@ impl Adapter for Github<'_> {
         updated.project_path = item.project_path.clone();
         Ok(updated)
     }
+}
+
+/// Only a signed-in answer is kept: after `gh auth login` in a terminal the
+/// next refresh finds GitHub.
+fn cached_status(key: &str, now: Instant, ask: impl FnOnce() -> Status) -> Status {
+    let status = STATUS
+        .get_or_try_insert(key, STATUS_TTL, now, || Ok(ask()))
+        .unwrap_or_default();
+    if !status.connected {
+        STATUS.forget(key);
+    }
+    status
 }
 
 pub(super) fn git_github_repositories_for(root: &Path) -> Result<Vec<String>, String> {
@@ -1259,6 +1270,27 @@ fn parse_github_work_item(json: &str, kind: &str, repo: &str) -> Result<Item, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_signed_out_answer_is_asked_again_and_a_signed_in_one_is_kept() {
+        let key = "/test/cached-status";
+        let now = Instant::now();
+        let asked = std::cell::Cell::new(0);
+        let ask = |connected: bool| {
+            cached_status(key, now, || {
+                asked.set(asked.get() + 1);
+                Status {
+                    connected,
+                    ..Status::default()
+                }
+            })
+        };
+        assert!(!ask(false).connected);
+        assert!(ask(true).connected, "signed in from a terminal since");
+        assert!(ask(false).connected, "kept until it expires");
+        assert_eq!(asked.get(), 2);
+        STATUS.forget(key);
+    }
 
     #[test]
     fn a_recorded_pull_request_list_fills_the_shared_item() {

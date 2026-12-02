@@ -436,6 +436,10 @@ impl Matcher<'_> {
 pub struct Seen {
     pub seeded: bool,
     pub items: BTreeMap<String, i64>,
+    /// The newest read mark [`Seen::prune`] dropped. An item no newer than
+    /// this and without a mark may be one of them, listed again because the
+    /// filters or the projects changed, so it stays read.
+    pub pruned_through: i64,
 }
 /// A read mark for an item nobody has touched for this long, and that no list
 /// shows, is dropped: the map would otherwise grow with every item ever seen.
@@ -444,10 +448,10 @@ const SEEN_RETENTION_MS: i64 = 180 * 86_400_000;
 impl Seen {
     pub fn unseen(&self, item: &Item) -> bool {
         self.seeded
-            && self
-                .items
-                .get(&item.key())
-                .is_none_or(|at| item.updated_ms() > *at)
+            && match self.items.get(&item.key()) {
+                Some(at) => item.updated_ms() > *at,
+                None => self.pruned_through == 0 || item.updated_ms() > self.pruned_through,
+            }
     }
     pub fn unread_count(&self, items: &[Item]) -> usize {
         items.iter().filter(|item| self.unseen(item)).count()
@@ -475,13 +479,19 @@ impl Seen {
             .filter(|provider| fetched.answered(*provider))
             .map(Provider::id)
             .collect::<Vec<_>>();
+        let mut pruned_through = self.pruned_through;
         self.items.retain(|key, at| {
-            *at >= now_ms - SEEN_RETENTION_MS
+            let keep = *at >= now_ms - SEEN_RETENTION_MS
                 || listed.contains(key)
                 || !key
                     .split_once(':')
-                    .is_some_and(|(provider, _)| answered.contains(&provider))
+                    .is_some_and(|(provider, _)| answered.contains(&provider));
+            if !keep {
+                pruned_through = pruned_through.max(*at);
+            }
+            keep
         });
+        self.pruned_through = pruned_through;
         self.items.len() != before
     }
 }
@@ -586,6 +596,7 @@ impl ViewState {
             state.seen = Deserialize::deserialize(seen).unwrap_or_else(|_| Seen {
                 seeded: true,
                 items: Deserialize::deserialize(seen).unwrap_or_default(),
+                ..Seen::default()
             });
         }
         state.hidden_linear_teams = desktop
@@ -1003,6 +1014,21 @@ mod notification_tests {
             !seen.prune(&snapshot(vec![old_listed]), now),
             "nothing more to drop"
         );
+    }
+
+    #[test]
+    fn an_old_read_item_listed_again_after_a_filter_change_stays_read() {
+        let now = timestamp_ms("2026-10-21T10:00:00Z");
+        let mut stale = item(1, GITHUB);
+        stale.updated_at = "2025-01-01T00:00:00Z".into();
+        let mut seen = Seen::default();
+        seen.seed(std::slice::from_ref(&stale));
+        // "Assigned to me" lists only the user's items.
+        assert!(seen.prune(&snapshot(vec![item(2, GITHUB)]), now));
+        assert!(!seen.unseen(&stale), "read before the filter changed");
+        let mut never_seen = item(3, GITHUB);
+        never_seen.updated_at = "2026-10-20T00:00:00Z".into();
+        assert!(seen.unseen(&never_seen));
     }
 
     #[test]

@@ -203,6 +203,9 @@ impl<V: Clone> Ttl<V> {
             .insert(key.to_string(), (now, value.clone()));
         Ok(value)
     }
+    pub fn forget(&self, key: &str) {
+        self.0.lock().unwrap().remove(key);
+    }
     pub fn clear(&self) {
         self.0.lock().unwrap().clear();
     }
