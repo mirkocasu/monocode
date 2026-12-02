@@ -1117,15 +1117,21 @@ impl Shell {
                 cx,
             )
         });
-        this.observations.push(
-            cx.subscribe(&monos, |this, _, _: &crate::monos::Changed, cx| {
-                this.arm_mobile_watches(cx);
-                this.sync_mono_search(cx);
+        this.observations.push(cx.subscribe(
+            &monos,
+            |this, _, change: &crate::monos::Changed, cx| {
+                match change {
+                    crate::monos::Changed::Roster => {
+                        this.arm_mobile_watches(cx);
+                        this.sync_mono_search(cx);
+                    }
+                    crate::monos::Changed::Chat(view) => this.sync_search_view(view, cx),
+                }
                 this.update_usage_provider(cx);
                 this.invalidate_chrome(cx);
                 cx.notify();
-            }),
-        );
+            },
+        ));
         this.observations.push(cx.subscribe(
             &monos,
             |this, _, opened: &crate::monos::TabOpened, cx| {

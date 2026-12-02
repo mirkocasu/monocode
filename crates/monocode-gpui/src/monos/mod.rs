@@ -46,7 +46,13 @@ use monocode_core::{
 };
 use panels::{Field, OverviewTab, Route, SettingsSection};
 use std::{path::PathBuf, time::Duration};
-pub(crate) struct Changed;
+/// What changed in the Monos, so the shell runs only the matching sync.
+pub(crate) enum Changed {
+    /// The roster: which Monos and chats exist, and what they are set to.
+    Roster,
+    /// One Mono chat's session: its transcript, status or account.
+    Chat(Entity<Conversation>),
+}
 pub(crate) struct TabOpened(pub String);
 pub(crate) struct ShowDetails(pub String);
 pub(crate) use notifications::{NotificationChanged, NotificationFinished, NotificationPosted};
@@ -634,9 +640,12 @@ impl Monos {
         .detach();
     }
     fn changed(&mut self, cx: &mut Context<Self>) {
+        self.announce(Changed::Roster, cx);
+    }
+    fn announce(&mut self, change: Changed, cx: &mut Context<Self>) {
         self.sync_status(cx);
         self.refresh_changes_summary(cx);
-        cx.emit(Changed);
+        cx.emit(change);
         cx.notify();
     }
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -819,9 +828,22 @@ impl Monos {
                     },
                 ));
                 let source = id.clone();
+                let mut shown = None;
                 this.observations
-                    .push(cx.observe(&view, move |this, _, cx| {
-                        if this.roster.active.as_ref() == Some(&source) {
+                    .push(cx.observe(&view, move |this, view, cx| {
+                        // A chat notifies on every streamed update. The Monos show
+                        // its status and rows, and a running turn's steps while
+                        // the Activity tab is open.
+                        let chat = view.read(cx);
+                        let seen = (
+                            MonoStatus::of(Some(&view), cx),
+                            chat.is_busy(),
+                            chat.mono_rows(cx).len(),
+                        );
+                        if this.roster.active.as_ref() == Some(&source)
+                            && (shown.replace(seen) != Some(seen)
+                                || this.surfaces.overview.tab == OverviewTab::Activity)
+                        {
                             cx.notify();
                         }
                         this.dispatch(&source, cx);
@@ -1087,7 +1109,9 @@ impl Monos {
             self.reload_files(id, cx);
         }
         self.dispatch(id, cx);
-        self.changed(cx);
+        if let Some(view) = self.roster.chats.get(id).cloned() {
+            self.announce(Changed::Chat(view), cx);
+        }
     }
     pub(crate) fn open(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if !self.prefs.monos || self.roster.get(id).is_none() {

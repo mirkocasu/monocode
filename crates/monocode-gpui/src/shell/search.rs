@@ -301,34 +301,33 @@ impl Shell {
         .detach();
     }
     pub(super) fn sync_mono_search(&mut self, cx: &mut Context<Self>) {
-        let Some(search) = &self.app_search else {
+        if self.app_search.is_none() {
             return;
-        };
+        }
         let views = self
             .monos
             .as_ref()
             .map(|m| m.read(cx).search_conversations())
             .unwrap_or_default();
-        for view in views {
-            let transcript = view.read(cx).transcript().read(cx);
-            if !transcript.history_complete() {
-                continue;
-            }
-            let rows = transcript.history_snapshot();
-            let summary = view.read(cx).summary().clone();
-            search
-                .view
-                .update(cx, |v, cx| v.update_session(summary, rows, cx));
+        for view in &views {
+            self.sync_search_view(view, cx);
         }
     }
     pub(super) fn sync_search_session(&mut self, id: i64, cx: &mut Context<Self>) {
+        if let Some(view) = self.sessions.view(id).cloned() {
+            self.sync_search_view(&view, cx);
+        }
+    }
+    /// Gives an open search the session's loaded history.
+    pub(super) fn sync_search_view(&mut self, view: &Entity<Conversation>, cx: &mut Context<Self>) {
         let Some(search) = &self.app_search else {
             return;
         };
-        let Some(session) = self.sessions.view(id) else {
-            return;
-        };
-        let session = session.read(cx);
+        #[cfg(test)]
+        {
+            self.probe.search_syncs += 1;
+        }
+        let session = view.read(cx);
         let transcript = session.transcript().read(cx);
         if !transcript.history_complete() {
             return;
@@ -543,5 +542,29 @@ mod tests {
                 assert_eq!(shell.active_title_tab(cx), Some(TitleTab::Search));
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_mono_chat_change_gives_search_only_that_chat(cx: &mut TestAppContext) {
+        let (window, a, _) = crate::shell::tests::window(cx);
+        let before = window
+            .update(cx, |shell, w, cx| {
+                shell.open_app_search(w, cx);
+                shell.probe.search_syncs
+            })
+            .unwrap();
+        window
+            .update(cx, |shell, _, cx| {
+                let chat = shell.sessions[&a].clone();
+                shell
+                    .mono_manager()
+                    .update(cx, |_, cx| cx.emit(crate::monos::Changed::Chat(chat)));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let after = window
+            .read_with(cx, |shell, _| shell.probe.search_syncs)
+            .unwrap();
+        assert_eq!(after, before + 1);
     }
 }
