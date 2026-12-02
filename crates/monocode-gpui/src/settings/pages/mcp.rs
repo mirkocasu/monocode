@@ -4,9 +4,34 @@ use crate::{
     settings::{SettingsView, management::Target, widgets::note},
     theme::*,
 };
-use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, Context, SharedString, Task, div, prelude::*, px};
 use monocode_core::mcp::{Provider, Scope, ServerHealth};
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
+pub(in crate::settings) struct McpState {
+    pub(in crate::settings) show_all: bool,
+    pub(in crate::settings) remove_scopes: HashMap<String, Scope>,
+    pub(in crate::settings) busy: bool,
+    pub(in crate::settings) health: Option<Task<()>>,
+    pub(in crate::settings) health_cache: Option<McpHealth>,
+    pub(in crate::settings) filter: String,
+}
+
+impl McpState {
+    pub(in crate::settings) fn new() -> Self {
+        Self {
+            show_all: false,
+            remove_scopes: HashMap::new(),
+            busy: false,
+            health: None,
+            health_cache: None,
+            filter: "all".into(),
+        }
+    }
+}
 
 /// How long one `claude mcp list` answer stands for the next.
 pub(in crate::settings) const HEALTH_TTL: Duration = Duration::from_secs(120);
@@ -21,7 +46,7 @@ pub(in crate::settings) struct McpHealth {
 impl SettingsView {
     pub(super) fn mcp_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let project = self.project_picker(cx);
-        let busy = self.mcp_busy || self.management.as_ref().is_some_and(|e| e.busy);
+        let busy = self.mcp.busy || self.management.editor.as_ref().is_some_and(|e| e.busy);
         let mut page = vec![
             div()
                 .relative()
@@ -64,7 +89,7 @@ impl SettingsView {
                         .child(
                             secondary_button(
                                 "mcp-show-all",
-                                if self.mcp_show_all {
+                                if self.mcp.show_all {
                                     "Show available providers"
                                 } else {
                                     "Show all providers"
@@ -74,7 +99,7 @@ impl SettingsView {
                             )
                             .child(icon("filter", 14.))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.mcp_show_all = !this.mcp_show_all;
+                                this.mcp.show_all = !this.mcp.show_all;
                                 cx.notify();
                             })),
                         )
@@ -91,19 +116,21 @@ impl SettingsView {
                 )
                 .into_any_element(),
         ];
-        let filter = self.mcp_filter.clone();
+        let filter = self.mcp.filter.clone();
         let counts = std::iter::once(("all", "All"))
             .chain(
                 Provider::ALL
                     .into_iter()
                     .filter(|p| {
-                        self.mcp_show_all || self.discovery.mcp.iter().any(|s| s.provider == *p)
+                        self.mcp.show_all
+                            || self.discovery.data.mcp.iter().any(|s| s.provider == *p)
                     })
                     .map(|p| (p.id(), p.label())),
             )
             .map(|(id, label)| {
                 let count = self
                     .discovery
+                    .data
                     .mcp
                     .iter()
                     .filter(|s| id == "all" || s.provider.id() == id)
@@ -125,13 +152,13 @@ impl SettingsView {
                     &options,
                     cx,
                     |this, v, cx| {
-                        this.mcp_filter = v.into();
+                        this.mcp.filter = v.into();
                         cx.notify();
                     },
                 ))
                 .into_any_element(),
         );
-        if let Some(error) = &self.discovery.mcp_error {
+        if let Some(error) = &self.discovery.data.mcp_error {
             page.push(
                 div()
                     .id("settings-page-error")
@@ -149,6 +176,7 @@ impl SettingsView {
         }
         let servers = self
             .discovery
+            .data
             .mcp
             .iter()
             .filter(|s| filter == "all" || filter == s.provider.id())
@@ -228,7 +256,8 @@ impl SettingsView {
                             if server.path.as_os_str().is_empty() {
                                 let name = server.name.clone();
                                 let scope = self
-                                    .mcp_remove_scopes
+                                    .mcp
+                                    .remove_scopes
                                     .get(&name)
                                     .copied()
                                     .unwrap_or(Scope::Local);
@@ -242,7 +271,7 @@ impl SettingsView {
                                     cx,
                                     move |this, value, cx| {
                                         if let Some(scope) = Scope::parse(value) {
-                                            this.mcp_remove_scopes.insert(name.clone(), scope);
+                                            this.mcp.remove_scopes.insert(name.clone(), scope);
                                         }
                                         cx.notify();
                                     },
@@ -306,29 +335,29 @@ impl SettingsView {
     /// Shows Claude's view of its servers for the selected project. A fresh
     /// answer is reused: `claude mcp list` starts every stdio server it checks.
     pub(crate) fn mcp_health(&mut self, cx: &mut Context<Self>) {
-        if self.mcp_health_cache.as_ref().is_some_and(|cache| {
-            cache.cwd == self.selected_project && cache.at.elapsed() < HEALTH_TTL
+        if self.mcp.health_cache.as_ref().is_some_and(|cache| {
+            cache.cwd == self.discovery.selected_project && cache.at.elapsed() < HEALTH_TTL
         }) {
             self.apply_mcp_health();
             return;
         }
-        if self.mcp_health.is_some() {
+        if self.mcp.health.is_some() {
             return;
         }
-        let cwd = self.selected_project.clone();
+        let cwd = self.discovery.selected_project.clone();
         let expected = cwd.clone();
         let accounts = crate::accounts::mcp_accounts(cx, &cwd);
         let work = cx
             .background_executor()
             .spawn(async move { monocode_core::mcp::claude_health(&cwd, &accounts) });
-        self.mcp_health = Some(cx.spawn(async move |this, cx| {
+        self.mcp.health = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.mcp_health = None;
-                if this.selected_project != expected {
+                this.mcp.health = None;
+                if this.discovery.selected_project != expected {
                     return;
                 }
-                this.mcp_health_cache = Some(McpHealth {
+                this.mcp.health_cache = Some(McpHealth {
                     cwd: expected,
                     at: Instant::now(),
                     result,
@@ -339,20 +368,20 @@ impl SettingsView {
         }));
     }
     fn apply_mcp_health(&mut self) {
-        let Some(cache) = &self.mcp_health_cache else {
+        let Some(cache) = &self.mcp.health_cache else {
             return;
         };
         let servers = match &cache.result {
             Ok(servers) => servers,
             Err(e) => {
-                self.discovery.mcp_error =
+                self.discovery.data.mcp_error =
                     Some(format!("Claude connection status unavailable: {e}"));
                 return;
             }
         };
         for health in servers {
             let mut found = false;
-            for server in &mut self.discovery.mcp {
+            for server in &mut self.discovery.data.mcp {
                 if server.provider == Provider::Claude && server.name == health.name {
                     if server.status != super::super::data::McpStatus::Disabled {
                         server.status = super::super::data::McpStatus::Live(health.status);
@@ -361,7 +390,7 @@ impl SettingsView {
                 }
             }
             if !found {
-                self.discovery.mcp.push(super::super::data::McpServer {
+                self.discovery.data.mcp.push(super::super::data::McpServer {
                     name: health.name.clone(),
                     provider: Provider::Claude,
                     scope: Scope::Local,
@@ -378,11 +407,11 @@ impl SettingsView {
         remove: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.mcp_busy {
+        if self.mcp.busy {
             return;
         }
-        self.mcp_busy = true;
-        let cwd = self.selected_project.clone();
+        self.mcp.busy = true;
+        let cwd = self.discovery.selected_project.clone();
         let expected = cwd.clone();
         let accounts = crate::accounts::mcp_accounts(cx, &cwd);
         let work = cx.background_executor().spawn(async move {
@@ -401,14 +430,14 @@ impl SettingsView {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.mcp_busy = false;
-                if this.selected_project != expected {
+                this.mcp.busy = false;
+                if this.discovery.selected_project != expected {
                     cx.notify();
                     return;
                 }
                 match result {
                     Ok(()) => this.refresh(cx),
-                    Err(e) => this.discovery.mcp_error = Some(e),
+                    Err(e) => this.discovery.data.mcp_error = Some(e),
                 }
                 cx.notify();
             });

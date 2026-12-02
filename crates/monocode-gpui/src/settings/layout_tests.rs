@@ -1,7 +1,7 @@
 use super::*;
 use gpui::{
-    Bounds, TestAppContext, VisualTestContext, WindowBounds, WindowHandle, WindowOptions, point,
-    size,
+    Bounds, MouseButton, TestAppContext, VisualTestContext, WindowBounds, WindowHandle,
+    WindowOptions, point, size,
 };
 
 fn window(section: Section, cx: &mut TestAppContext) -> WindowHandle<SettingsView> {
@@ -22,8 +22,8 @@ fn window(section: Section, cx: &mut TestAppContext) -> WindowHandle<SettingsVie
                         SettingsContext::default(),
                         cx,
                     );
-                    view.discovery_task = None;
-                    view.discovering = None;
+                    view.discovery.task = None;
+                    view.discovery.discovering = None;
                     view
                 })
             },
@@ -74,15 +74,17 @@ fn skills_document_has_its_own_full_height_pane_and_compact_actions(cx: &mut Tes
     window
         .update(cx, |view, _, cx| {
             let path = std::path::PathBuf::from("/project/.agents/skills/review/SKILL.md");
-            view.discovery.store(data::Found::Skills(vec![data::Skill {
-                name: "review".into(),
-                description: "Review changes".into(),
-                path: path.clone(),
-                scope: "project".into(),
-                provider: "agents".into(),
-            }]));
-            view.skill_preview = Some(path);
-            view.skill_preview_text = Some(Ok(skill_document::DocumentData::new(format!(
+            view.discovery
+                .data
+                .store(data::Found::Skills(vec![data::Skill {
+                    name: "review".into(),
+                    description: "Review changes".into(),
+                    path: path.clone(),
+                    scope: "project".into(),
+                    provider: "agents".into(),
+                }]));
+            view.skills.preview = Some(path);
+            view.skills.preview_text = Some(Ok(skill_document::DocumentData::new(format!(
                 "---\nname: review\n---\n# Review\n\n{}",
                 "Instructions.\n\n".repeat(150)
             ))));
@@ -127,7 +129,7 @@ fn skills_document_has_its_own_full_height_pane_and_compact_actions(cx: &mut Tes
     visual.run_until_parked();
     window
         .update(visual, |view, _, _| {
-            assert_eq!(view.skill_source_paths.len(), 1)
+            assert_eq!(view.skills.source_paths.len(), 1)
         })
         .unwrap();
     assert_eq!(
@@ -247,7 +249,7 @@ fn a_slider_drag_previews_each_step_and_keeps_the_value_once(cx: &mut TestAppCon
     window
         .update(visual, |view, _, _| {
             assert_eq!(view.prefs.theme_hue, 360);
-            assert!(view.slider_drag.is_none());
+            assert!(view.sliders.drag.is_none());
         })
         .unwrap();
 }
@@ -262,9 +264,9 @@ fn search_lands_only_on_rows_the_pages_draw(cx: &mut TestAppContext) {
                 view.ctx.mobile = Some(Default::default());
                 view.select_section(section, cx);
                 // Nothing here asks the installed CLIs or reads their folders.
-                view.mcp_health = None;
-                view.discovery_task = None;
-                view.discovering = None;
+                view.mcp.health = None;
+                view.discovery.task = None;
+                view.discovery.discovering = None;
             })
             .unwrap();
         visual.run_until_parked();
@@ -273,7 +275,7 @@ fn search_lands_only_on_rows_the_pages_draw(cx: &mut TestAppContext) {
         .update(visual, |view, _, cx| {
             let compositor = cx.compositor_name();
             let drawn: std::collections::BTreeSet<&str> =
-                view.targets.borrow().keys().copied().collect();
+                view.search.targets.borrow().keys().copied().collect();
             let indexed: std::collections::BTreeSet<&str> = model::INDEX
                 .iter()
                 .map(|entry| entry.0)
@@ -338,13 +340,13 @@ fn search_results_are_found_once_per_query(cx: &mut TestAppContext) {
     window
         .update(cx, |view, _, cx| {
             let compositor = cx.compositor_name();
-            view.search_query = "theme".into();
+            view.search.query = "theme".into();
             let found = view.search_results(compositor);
             assert!(found.len() > 1);
             // Frames list what the cache holds rather than searching again.
-            view.search_results.borrow_mut().1.truncate(1);
+            view.search.results.borrow_mut().1.truncate(1);
             assert_eq!(view.search_results(compositor), found[..1]);
-            view.search_query = "hue".into();
+            view.search.query = "hue".into();
             assert!(
                 view.search_results(compositor)
                     .iter()
@@ -372,7 +374,7 @@ fn a_management_job_finishes_after_a_page_switch(cx: &mut TestAppContext) {
             view.ctx.monos = vec![mono.clone()];
             view.open_management(management::Target::ResetMono(mono), window, cx);
             view.submit_management(cx);
-            assert!(view.management.as_ref().unwrap().busy);
+            assert!(view.management.editor.as_ref().unwrap().busy);
             view.select_section(Section::General, cx);
         })
         .unwrap();
@@ -391,12 +393,12 @@ fn a_management_job_finishes_after_a_page_switch(cx: &mut TestAppContext) {
     assert!(visual.debug_bounds("settings-management-dialog").is_some());
     window
         .update(visual, |view, _, cx| {
-            let editor = view.management.as_ref().unwrap();
+            let editor = view.management.editor.as_ref().unwrap();
             assert_eq!(editor.error.as_deref(), Some("The mono is busy."));
             assert!(!editor.busy);
             view.select_section(Section::General, cx);
             assert!(
-                view.management.is_none(),
+                view.management.editor.is_none(),
                 "an idle form closes with its page"
             );
         })
@@ -410,25 +412,25 @@ fn pages_find_what_they_list_once(cx: &mut TestAppContext) {
         .update(cx, |view, _, cx| {
             view.refresh(cx);
             assert!(
-                view.discovery_task.is_none(),
+                view.discovery.task.is_none(),
                 "General lists nothing found on disk"
             );
             view.select_section(Section::Skills, cx);
-            assert_eq!(view.discovering, Some(data::Part::Skills));
+            assert_eq!(view.discovery.discovering, Some(data::Part::Skills));
             // Finish it by hand, so nothing reads the real skill folders.
-            view.discovery_task = None;
-            view.discovering = None;
-            view.discovered.insert(data::Part::Skills);
+            view.discovery.task = None;
+            view.discovery.discovering = None;
+            view.discovery.discovered.insert(data::Part::Skills);
             view.select_section(Section::General, cx);
             view.select_section(Section::Skills, cx);
-            assert!(view.discovery_task.is_none(), "found once, shown again");
+            assert!(view.discovery.task.is_none(), "found once, shown again");
             view.refresh(cx);
             assert_eq!(
-                view.discovering,
+                view.discovery.discovering,
                 Some(data::Part::Skills),
                 "a refresh finds it again"
             );
-            view.discovery_task = None;
+            view.discovery.task = None;
         })
         .unwrap();
 }
@@ -439,18 +441,20 @@ fn a_found_page_does_not_wait_on_another_pages_discovery(cx: &mut TestAppContext
     let visual = &mut VisualTestContext::from_window(window.into(), cx);
     window
         .update(visual, |view, _, cx| {
-            view.discovery.store(data::Found::Skills(vec![data::Skill {
-                name: "review".into(),
-                description: String::new(),
-                path: "/project/.agents/skills/review/SKILL.md".into(),
-                scope: "project".into(),
-                provider: "agents".into(),
-            }]));
-            view.discovered.insert(data::Part::Skills);
+            view.discovery
+                .data
+                .store(data::Found::Skills(vec![data::Skill {
+                    name: "review".into(),
+                    description: String::new(),
+                    path: "/project/.agents/skills/review/SKILL.md".into(),
+                    scope: "project".into(),
+                    provider: "agents".into(),
+                }]));
+            view.discovery.discovered.insert(data::Part::Skills);
             view.select_section(Section::Providers, cx);
-            assert_eq!(view.discovering, Some(data::Part::Binaries));
+            assert_eq!(view.discovery.discovering, Some(data::Part::Binaries));
             // Leave the CLIs unresolved, as a slow lookup would.
-            view.discovery_task = None;
+            view.discovery.task = None;
             view.select_section(Section::Skills, cx);
         })
         .unwrap();
@@ -466,8 +470,8 @@ fn claude_is_asked_about_mcp_health_once_until_the_answer_is_stale(cx: &mut Test
     let window = window(Section::General, cx);
     window
         .update(cx, |view, _, cx| {
-            view.mcp_health_cache = Some(pages::McpHealth {
-                cwd: view.selected_project.clone(),
+            view.mcp.health_cache = Some(pages::McpHealth {
+                cwd: view.discovery.selected_project.clone(),
                 at: std::time::Instant::now(),
                 result: Ok(vec![monocode_core::mcp::ServerHealth {
                     name: "docs".into(),
@@ -477,17 +481,23 @@ fn claude_is_asked_about_mcp_health_once_until_the_answer_is_stale(cx: &mut Test
             });
             view.select_section(Section::Mcp, cx);
             // Nothing here reads the real MCP configs or runs the CLI.
-            view.discovery_task = None;
-            assert!(view.mcp_health.is_none(), "a fresh answer is reused");
-            assert!(view.discovery.mcp.iter().any(|server| server.name == "docs"
-                && server.status == super::data::McpStatus::Live("Connected")));
+            view.discovery.task = None;
+            assert!(view.mcp.health.is_none(), "a fresh answer is reused");
+            assert!(
+                view.discovery
+                    .data
+                    .mcp
+                    .iter()
+                    .any(|server| server.name == "docs"
+                        && server.status == super::data::McpStatus::Live("Connected"))
+            );
             view.select_section(Section::General, cx);
-            let cache = view.mcp_health_cache.as_mut().unwrap();
+            let cache = view.mcp.health_cache.as_mut().unwrap();
             cache.at = cache.at.checked_sub(pages::HEALTH_TTL).unwrap();
             view.select_section(Section::Mcp, cx);
-            view.discovery_task = None;
-            assert!(view.mcp_health.is_some(), "a stale answer is asked again");
-            view.mcp_health = None;
+            view.discovery.task = None;
+            assert!(view.mcp.health.is_some(), "a stale answer is asked again");
+            view.mcp.health = None;
         })
         .unwrap();
 }
@@ -552,8 +562,8 @@ fn a_missing_worktree_cannot_be_revealed(cx: &mut TestAppContext) {
     let window = window(Section::Worktrees, cx);
     window
         .update(cx, |view, _, cx| {
-            view.selected_project = "/work/monocode".into();
-            view.discovery.worktrees = data::ResultTrees {
+            view.discovery.selected_project = "/work/monocode".into();
+            view.discovery.data.worktrees = data::ResultTrees {
                 main: "/work/monocode".into(),
                 trees: vec![data::Tree {
                     tree: monocode_core::git::Worktree {
@@ -594,15 +604,17 @@ fn the_skills_filter_runs_once_per_query_and_list(cx: &mut TestAppContext) {
     window
         .update(cx, |view, _, _| {
             view.discovery
+                .data
                 .store(data::Found::Skills(vec![skill("review"), skill("deploy")]));
-            view.skill_query = "Review".into();
+            view.skills.query = "Review".into();
             assert_eq!(view.skill_matches(), [0]);
             // Frames reuse what the cache holds rather than filtering again.
-            view.skill_matches.borrow_mut().as_mut().unwrap().2 = vec![1];
+            view.skills.matches.borrow_mut().as_mut().unwrap().2 = vec![1];
             assert_eq!(view.skill_matches(), [1]);
-            view.skill_query = "deploy".into();
+            view.skills.query = "deploy".into();
             assert_eq!(view.skill_matches(), [1]);
             view.discovery
+                .data
                 .store(data::Found::Skills(vec![skill("deploy"), skill("review")]));
             assert_eq!(view.skill_matches(), [0]);
         })
@@ -634,7 +646,7 @@ fn the_chat_background_is_looked_up_once_per_path(cx: &mut TestAppContext) {
             view.select_section(Section::Appearance, cx);
             assert_eq!(view.chat_background_image(), None, "the page looks again");
             view.prefs.chat_background = Some(gone.clone());
-            *view.chat_background_file.borrow_mut() = Some((gone.clone(), true));
+            *view.appearance.chat_background_file.borrow_mut() = Some((gone.clone(), true));
             assert_eq!(view.chat_background_image(), Some(gone.clone()));
             view.refresh(cx);
             assert_eq!(view.chat_background_image(), None, "Refresh looks again");
@@ -758,7 +770,7 @@ fn a_busy_form_locks_its_inputs_without_a_frame(cx: &mut TestAppContext) {
     let locked = |cx: &mut TestAppContext| {
         window
             .update(cx, |view, _, cx| {
-                let editor = view.management.as_ref().unwrap();
+                let editor = view.management.editor.as_ref().unwrap();
                 (
                     editor.name.read(cx).is_read_only(),
                     editor.body.read(cx).is_read_only(),
@@ -774,13 +786,13 @@ fn a_busy_form_locks_its_inputs_without_a_frame(cx: &mut TestAppContext) {
     assert_eq!(locked(cx), (false, false));
     window
         .update(cx, |view, _, cx| {
-            view.management.as_mut().unwrap().set_busy(true, cx)
+            view.management.editor.as_mut().unwrap().set_busy(true, cx)
         })
         .unwrap();
     assert_eq!(locked(cx), (true, true));
     window
         .update(cx, |view, _, cx| {
-            view.management.as_mut().unwrap().set_busy(false, cx)
+            view.management.editor.as_mut().unwrap().set_busy(false, cx)
         })
         .unwrap();
     assert_eq!(locked(cx), (false, false));

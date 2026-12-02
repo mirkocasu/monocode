@@ -86,7 +86,7 @@ impl IntoElement for Switch {
 
 impl SettingsView {
     pub(super) fn flashing(&self, id: Option<&str>) -> bool {
-        id.is_some() && self.reveal.as_ref().map(|reveal| reveal.setting) == id
+        id.is_some() && self.search.reveal.as_ref().map(|reveal| reveal.setting) == id
     }
 
     /// Group: a titled card. `first` drops the `pt-8` the CSS `first:` does.
@@ -243,7 +243,13 @@ impl SettingsView {
 
     /// Where search lands: each target reports its place in the page.
     pub(in crate::settings) fn reveal_probe(&self, id: &'static str) -> AnyElement {
-        let slot = self.targets.borrow_mut().entry(id).or_default().clone();
+        let slot = self
+            .search
+            .targets
+            .borrow_mut()
+            .entry(id)
+            .or_default()
+            .clone();
         div()
             .absolute()
             .top_0()
@@ -362,7 +368,8 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let slot = self
-            .slider_tracks
+            .sliders
+            .tracks
             .borrow_mut()
             .entry(kind)
             .or_default()
@@ -386,7 +393,7 @@ impl SettingsView {
                         d.cursor_pointer().on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                this.slider_drag = Some((kind, kind.get(&this.prefs)));
+                                this.sliders.drag = Some((kind, kind.get(&this.prefs)));
                                 this.slide(kind, event.position.x, cx);
                                 cx.stop_propagation();
                             }),
@@ -407,7 +414,13 @@ impl SettingsView {
     }
     /// Shows the value under the pointer; the shell keeps it on release.
     fn slide(&mut self, kind: SliderKind, x: gpui::Pixels, cx: &mut Context<Self>) {
-        let Some(bounds) = self.slider_tracks.borrow().get(&kind).and_then(|s| s.get()) else {
+        let Some(bounds) = self
+            .sliders
+            .tracks
+            .borrow()
+            .get(&kind)
+            .and_then(|s| s.get())
+        else {
             return;
         };
         let value = kind.value_at(bounds, x);
@@ -418,13 +431,13 @@ impl SettingsView {
         }
     }
     pub(super) fn drag_slider(&mut self, x: Option<gpui::Pixels>, cx: &mut Context<Self>) {
-        let Some((kind, start)) = self.slider_drag else {
+        let Some((kind, start)) = self.sliders.drag else {
             return;
         };
         match x {
             Some(x) => self.slide(kind, x, cx),
             None => {
-                self.slider_drag = None;
+                self.sliders.drag = None;
                 if kind.get(&self.prefs) != start {
                     self.update(cx, |_| {});
                 }
@@ -444,9 +457,10 @@ impl SettingsView {
         cx: &mut Context<Self>,
         change: impl Fn(&mut Self, String, &mut Context<Self>) + Clone + 'static,
     ) -> AnyElement {
-        let open = self.select_open == Some(id);
+        let open = self.select.open == Some(id);
         let slot: AnchorSlot = self
-            .select_anchors
+            .select
+            .anchors
             .borrow_mut()
             .entry(id)
             .or_default()
@@ -463,7 +477,7 @@ impl SettingsView {
         // Long lists get a filter field; the list shows only matching rows.
         let searchable = options.len() > SEARCHABLE_SELECT;
         let query = if open && searchable {
-            self.select_query.trim().to_lowercase()
+            self.select.query.trim().to_lowercase()
         } else {
             String::new()
         };
@@ -533,29 +547,30 @@ impl SettingsView {
                             }),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.select_open == Some(id) {
-                            this.select_open = None;
+                        if this.select.open == Some(id) {
+                            this.select.open = None;
                         } else {
-                            this.select_open = Some(id);
-                            this.select_active = selected.unwrap_or(0);
-                            this.select_scroll.scroll_to_item(this.select_active);
-                            this.select_query.clear();
+                            this.select.open = Some(id);
+                            this.select.active = selected.unwrap_or(0);
+                            this.select.scroll.scroll_to_item(this.select.active);
+                            this.select.query.clear();
                             if searchable {
-                                this.select_filter
+                                this.select
+                                    .filter
                                     .update(cx, |i, cx| i.set_text(String::new(), cx));
                                 window.focus(
-                                    &gpui::Focusable::focus_handle(&this.select_filter, cx),
+                                    &gpui::Focusable::focus_handle(&this.select.filter, cx),
                                     cx,
                                 );
                             } else {
-                                window.focus(&this.select_focus, cx);
+                                window.focus(&this.select.focus, cx);
                             }
                         }
                         cx.notify();
                     })),
             )
             .when(open, |d| {
-                let active = self.select_active;
+                let active = self.select.active;
                 let rows = options
                     .into_iter()
                     .enumerate()
@@ -607,13 +622,13 @@ impl SettingsView {
                                 d.child(icon("check-hi", 14.).text_color(content(1.)))
                             })
                             .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                                if this.select_active != ix {
-                                    this.select_active = ix;
+                                if this.select.active != ix {
+                                    this.select.active = ix;
                                     cx.notify();
                                 }
                             }))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_open = None;
+                                this.select.open = None;
                                 change(this, option.clone(), cx);
                                 window.focus(&this.focus, cx);
                                 cx.notify();
@@ -634,7 +649,7 @@ impl SettingsView {
                         .border_color(content(0.1))
                         .px_2()
                         .child(icon("search-01", 14.).text_color(content(0.45)))
-                        .child(div().min_w_0().flex_1().child(self.select_filter.clone()))
+                        .child(div().min_w_0().flex_1().child(self.select.filter.clone()))
                 });
                 let keys_change = change.clone();
                 d.child(
@@ -649,7 +664,7 @@ impl SettingsView {
                     .padding(4.)
                     .on_dismiss(move |window, cx| {
                         let _ = weak.update(cx, |this, cx| {
-                            this.select_open = None;
+                            this.select.open = None;
                             window.focus(&this.focus, cx);
                             cx.notify();
                         });
@@ -666,8 +681,8 @@ impl SettingsView {
                                     .id(SharedString::from(format!("select-list-{id}")))
                                     .role(Role::ListBox)
                                     .aria_label(label)
-                                    .track_focus(&self.select_focus)
-                                    .track_scroll(&self.select_scroll)
+                                    .track_focus(&self.select.focus)
+                                    .track_scroll(&self.select.scroll)
                                     .flex_1()
                                     .min_h_0()
                                     .overflow_y_scroll()
@@ -692,28 +707,28 @@ impl SettingsView {
                                     let last = count.saturating_sub(1);
                                     match key {
                                         "down" => {
-                                            this.select_active = (this.select_active + 1).min(last)
+                                            this.select.active = (this.select.active + 1).min(last)
                                         }
                                         "up" => {
-                                            this.select_active =
-                                                this.select_active.saturating_sub(1)
+                                            this.select.active =
+                                                this.select.active.saturating_sub(1)
                                         }
-                                        "home" => this.select_active = 0,
-                                        "end" => this.select_active = last,
+                                        "home" => this.select.active = 0,
+                                        "end" => this.select.active = last,
                                         "enter" | "tab" => {
-                                            if let Some(v) = values.get(this.select_active) {
+                                            if let Some(v) = values.get(this.select.active) {
                                                 keys_change(this, v.clone(), cx);
                                             }
-                                            this.select_open = None;
+                                            this.select.open = None;
                                             window.focus(&this.focus, cx);
                                         }
                                         "escape" => {
-                                            this.select_open = None;
+                                            this.select.open = None;
                                             window.focus(&this.focus, cx);
                                         }
                                         _ => return,
                                     }
-                                    this.select_scroll.scroll_to_item(this.select_active);
+                                    this.select.scroll.scroll_to_item(this.select.active);
                                     cx.stop_propagation();
                                     cx.notify();
                                 },
@@ -746,7 +761,7 @@ impl SettingsView {
                 )
             })
             .collect();
-        let value = self.selected_project.clone();
+        let value = self.discovery.selected_project.clone();
         self.select(
             "settings-project",
             "Project",
@@ -755,7 +770,7 @@ impl SettingsView {
             None,
             cx,
             |this, value, cx| {
-                this.selected_project = value;
+                this.discovery.selected_project = value;
                 this.refresh(cx);
             },
         )

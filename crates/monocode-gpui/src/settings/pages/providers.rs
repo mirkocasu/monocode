@@ -1,5 +1,4 @@
-use crate::ui::secondary_button;
-use crate::ui::{icon, provider_icon};
+use crate::ui::{AnchorSlot, icon, provider_icon, secondary_button};
 use crate::{
     settings::{
         ModelChoice, SettingsView,
@@ -7,8 +6,27 @@ use crate::{
     },
     theme::*,
 };
-use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, Context, SharedString, Subscription, Task, div, prelude::*, px};
 use monocode_core::provider::Kind;
+use std::{cell::RefCell, collections::HashMap};
+
+pub(in crate::settings) struct ProvidersState {
+    pub(in crate::settings) poll: Option<Task<()>>,
+    pub(in crate::settings) accounts: Option<Subscription>,
+    pub(in crate::settings) binary_anchors: RefCell<HashMap<Kind, AnchorSlot>>,
+    pub(in crate::settings) scope: String,
+}
+
+impl ProvidersState {
+    pub(in crate::settings) fn new() -> Self {
+        Self {
+            poll: None,
+            accounts: None,
+            binary_anchors: RefCell::default(),
+            scope: "global".into(),
+        }
+    }
+}
 /// Usage is refetched when it is older than its cache allows, which is
 /// 5 minutes at the soonest.
 const USAGE_RECHECK: std::time::Duration = std::time::Duration::from_secs(300);
@@ -17,10 +35,10 @@ impl SettingsView {
     /// Loads each provider's accounts and usage as the page opens, and again
     /// when the cache may have expired while it stays open.
     pub(in crate::settings) fn watch_providers(&mut self, cx: &mut Context<Self>) {
-        self.providers_accounts =
+        self.providers.accounts =
             crate::accounts::ui(cx).map(|center| cx.observe(&center, |_, _, cx| cx.notify()));
         self.load_accounts(cx);
-        self.providers_poll = Some(cx.spawn(async move |this, cx| {
+        self.providers.poll = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(USAGE_RECHECK).await;
                 if this.update(cx, |this, cx| this.load_accounts(cx)).is_err() {
@@ -89,7 +107,7 @@ impl SettingsView {
                 Some(Box::new(|| icon("folder", 14.).into_any_element()) as OptionIcon),
             )
         }));
-        let scope = self.provider_scope.clone();
+        let scope = self.providers.scope.clone();
         let action = self.select(
             "provider-scope",
             "Provider defaults scope",
@@ -98,11 +116,11 @@ impl SettingsView {
             None,
             cx,
             |this, value, cx| {
-                this.provider_scope = value;
+                this.providers.scope = value;
                 cx.notify();
             },
         );
-        let binaries = self.discovery.binaries.clone();
+        let binaries = self.discovery.data.binaries.clone();
         let mut clis = Vec::new();
         for (index, kind) in Kind::ALL.into_iter().enumerate() {
             let installed = binaries
@@ -141,6 +159,7 @@ impl SettingsView {
                 .child(kind.label())
                 .child({
                     let slot = self
+                        .providers
                         .binary_anchors
                         .borrow_mut()
                         .entry(kind)
@@ -200,7 +219,7 @@ impl SettingsView {
                     !selected && selected_model.is_some() && installed.is_some(),
                     |d| {
                         d.on_click(cx.listener(move |this, _, _, cx| {
-                            let scope = this.provider_scope.clone();
+                            let scope = this.providers.scope.clone();
                             this.update(cx, |p| {
                                 if scope == "global" {
                                     p.default_provider = Some(kind.id().into());
@@ -228,7 +247,7 @@ impl SettingsView {
                         None,
                         cx,
                         move |this, model, cx| {
-                            let scope = this.provider_scope.clone();
+                            let scope = this.providers.scope.clone();
                             this.update(cx, |p| {
                                 if scope == "global" {
                                     p.default_models.insert(kind.id().into(), model);
@@ -267,7 +286,7 @@ impl SettingsView {
                             locked,
                             cx,
                             move |this, on, cx| {
-                                let scope = this.provider_scope.clone();
+                                let scope = this.providers.scope.clone();
                                 this.update(cx, |p| {
                                     let hidden = if scope == "global" {
                                         &mut p.hidden_providers

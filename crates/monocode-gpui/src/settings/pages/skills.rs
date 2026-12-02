@@ -1,19 +1,40 @@
-use crate::ui::icon;
-use crate::ui::{icon_action_sized as icon_action, secondary_button};
+use crate::ui::{AnchorSlot, icon, icon_action_sized as icon_action, secondary_button};
 use crate::{
+    input::Input,
     settings::{
         SettingsView,
         management::Target,
+        skill_document::{DocumentData, SkillDocument},
         widgets::{note, page_header},
     },
     theme::*,
 };
 use gpui::{
-    AnyElement, ClipboardItem, Context, Focusable, Role, SharedString, div, prelude::*, px,
+    AnyElement, ClipboardItem, Context, Entity, Focusable, Role, SharedString, Task, div,
+    prelude::*, px,
 };
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+};
+
+pub(in crate::settings) struct SkillsState {
+    pub(in crate::settings) preview: Option<PathBuf>,
+    pub(in crate::settings) preview_text: Option<Result<Arc<DocumentData>, String>>,
+    pub(in crate::settings) preview_generation: u64,
+    pub(in crate::settings) preview_task: Option<Task<()>>,
+    pub(in crate::settings) documents: HashMap<(PathBuf, bool), Entity<SkillDocument>>,
+    pub(in crate::settings) source_paths: HashSet<PathBuf>,
+    pub(in crate::settings) surface: AnchorSlot,
+    pub(in crate::settings) filter: Entity<Input>,
+    pub(in crate::settings) query: String,
+    pub(in crate::settings) matches: RefCell<Option<(String, u64, Vec<usize>)>>,
+}
 impl SettingsView {
     fn skill_create_form(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let e = self.management.as_ref().expect("open skill form");
+        let e = self.management.editor.as_ref().expect("open skill form");
         let name = e.name.clone();
         let busy = e.busy;
         let scope = e.scope.clone();
@@ -21,7 +42,8 @@ impl SettingsView {
         let raw = name.read(cx).text().to_string();
         let valid =
             monocode_core::skills::is_valid_skill_name(&monocode_core::skills::slug_name(&raw));
-        let project = !self.selected_project.is_empty() && self.selected_project != "~";
+        let project =
+            !self.discovery.selected_project.is_empty() && self.discovery.selected_project != "~";
         div()
             .px(px(10.))
             .py_2()
@@ -75,7 +97,7 @@ impl SettingsView {
                             .when(!disabled, |d| {
                                 d.cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(e) = &mut this.management {
+                                        if let Some(e) = &mut this.management.editor {
                                             e.scope = value.into();
                                         }
                                         cx.notify();
@@ -152,11 +174,11 @@ impl SettingsView {
             .into_any_element()
     }
     fn preview_skill(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
-        self.skill_preview = Some(path.clone());
-        self.skill_preview_text = None;
-        self.skill_documents.clear();
-        self.skill_preview_generation += 1;
-        let generation = self.skill_preview_generation;
+        self.skills.preview = Some(path.clone());
+        self.skills.preview_text = None;
+        self.skills.documents.clear();
+        self.skills.preview_generation += 1;
+        let generation = self.skills.preview_generation;
         let work = cx.background_executor().spawn(async move {
             let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
             if size > 8 * 1024 * 1024 {
@@ -166,12 +188,12 @@ impl SettingsView {
                 .map(super::super::skill_document::DocumentData::new)
                 .map_err(|e| format!("Could not read SKILL.md. {e}"))
         });
-        self.skill_preview_task = Some(cx.spawn(async move |this, cx| {
+        self.skills.preview_task = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                if this.skill_preview_generation == generation {
-                    this.skill_preview_text = Some(result);
-                    this.skill_documents.clear();
+                if this.skills.preview_generation == generation {
+                    this.skills.preview_text = Some(result);
+                    this.skills.documents.clear();
                     cx.notify();
                 }
             });
@@ -181,9 +203,9 @@ impl SettingsView {
     /// Where the skills the filter matches are in the list found, kept
     /// until the query changes or the skills are found again.
     pub(in crate::settings) fn skill_matches(&self) -> Vec<usize> {
-        let query = self.skill_query.trim().to_lowercase();
-        let found = self.discovery.skills_found;
-        let mut cached = self.skill_matches.borrow_mut();
+        let query = self.skills.query.trim().to_lowercase();
+        let found = self.discovery.data.skills_found;
+        let mut cached = self.skills.matches.borrow_mut();
         if let Some((q, f, matches)) = &*cached
             && *q == query
             && *f == found
@@ -192,6 +214,7 @@ impl SettingsView {
         }
         let matches: Vec<usize> = self
             .discovery
+            .data
             .skills
             .iter()
             .enumerate()
@@ -215,19 +238,22 @@ impl SettingsView {
         let skills = self
             .skill_matches()
             .into_iter()
-            .map(|ix| self.discovery.skills[ix].clone())
+            .map(|ix| self.discovery.data.skills[ix].clone())
             .collect::<Vec<_>>();
         let adding = self
             .management
+            .editor
             .as_ref()
             .is_some_and(|e| matches!(e.target, Target::Skill));
-        let busy = self.management.as_ref().is_some_and(|e| e.busy);
+        let busy = self.management.editor.as_ref().is_some_and(|e| e.busy);
         let preview_open = self
-            .skill_preview
+            .skills
+            .preview
             .as_ref()
-            .is_some_and(|p| self.discovery.skills.iter().any(|s| &s.path == p));
+            .is_some_and(|p| self.discovery.data.skills.iter().any(|s| &s.path == p));
         let split = self
-            .skill_surface
+            .skills
+            .surface
             .get()
             .is_some_and(|b| b.size.width >= px(768.));
         let mut list = div()
@@ -285,7 +311,7 @@ impl SettingsView {
                                     .px_2()
                                     .child(icon("search-01", 14.))
                                     .child(
-                                        div().min_w_0().flex_1().child(self.skill_filter.clone()),
+                                        div().min_w_0().flex_1().child(self.skills.filter.clone()),
                                     ),
                             )
                             .child(
@@ -323,6 +349,7 @@ impl SettingsView {
                         .on_click(cx.listener(|this, _, window, cx| {
                             if this
                                 .management
+                                .editor
                                 .as_ref()
                                 .is_some_and(|e| matches!(e.target, Target::Skill))
                             {
@@ -362,7 +389,7 @@ impl SettingsView {
                         .py_3()
                         .text_size(px(12.))
                         .text_color(content(0.45))
-                        .child(if self.discovery.skills.is_empty() {
+                        .child(if self.discovery.data.skills.is_empty() {
                             "No skills yet."
                         } else {
                             "No matching skills"
@@ -383,7 +410,7 @@ impl SettingsView {
                     div()
                         .id(SharedString::from(format!("settings-skill-{ix}")))
                         .when(!enabled, |d| d.opacity(0.5))
-                        .when(self.skill_preview.as_ref() == Some(&path), |d| {
+                        .when(self.skills.preview.as_ref() == Some(&path), |d| {
                             d.bg(content(0.05))
                         })
                         .when(ix + 1 < count, |d| {
@@ -553,7 +580,7 @@ impl SettingsView {
         }
         list = list.child(div().pt_3().text_size(px(12.)).line_height(px(16.)).text_color(content(0.4))
             .child("Hidden skills stay on disk but leave MonoCode's picker. Provider-managed skills and commands are unchanged."));
-        let surface = self.skill_surface.clone();
+        let surface = self.skills.surface.clone();
         let view = cx.weak_entity();
         let mut layout = div()
             .id("skills-surface")
@@ -597,19 +624,22 @@ impl SettingsView {
                     .child(list),
             );
         if let Some(skill) = self
-            .skill_preview
+            .skills
+            .preview
             .as_ref()
-            .and_then(|p| self.discovery.skills.iter().find(|s| &s.path == p))
+            .and_then(|p| self.discovery.data.skills.iter().find(|s| &s.path == p))
             .cloned()
         {
-            let source = self.skill_source_paths.contains(&skill.path);
+            let source = self.skills.source_paths.contains(&skill.path);
             let document = self
-                .skill_preview_text
+                .skills
+                .preview_text
                 .as_ref()
                 .and_then(|r| r.as_ref().ok())
                 .cloned()
                 .map(|data| {
-                    self.skill_documents
+                    self.skills
+                        .documents
                         .entry((skill.path.clone(), source))
                         .or_insert_with(|| {
                             cx.new(|_| {
@@ -662,9 +692,9 @@ impl SettingsView {
                                 )
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
-                                        this.skill_preview = None;
+                                        this.skills.preview = None;
                                         window.focus(
-                                            &this.skill_filter.read(cx).focus_handle(cx),
+                                            &this.skills.filter.read(cx).focus_handle(cx),
                                             cx,
                                         );
                                         cx.notify();
@@ -696,7 +726,7 @@ impl SettingsView {
                             ),
                     )
                     .child(div().min_w_0().min_h_0().flex_1().child(
-                        if let Some(Err(error)) = &self.skill_preview_text {
+                        if let Some(Err(error)) = &self.skills.preview_text {
                             div()
                                 .px_4()
                                 .py_5()
@@ -750,11 +780,11 @@ impl SettingsView {
                             .hover(|s| s.text_color(content(0.8)))
                             .child(label)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(path) = this.skill_preview.clone() {
+                                if let Some(path) = this.skills.preview.clone() {
                                     if value {
-                                        this.skill_source_paths.insert(path);
+                                        this.skills.source_paths.insert(path);
                                     } else {
-                                        this.skill_source_paths.remove(&path);
+                                        this.skills.source_paths.remove(&path);
                                     }
                                     cx.notify();
                                 }

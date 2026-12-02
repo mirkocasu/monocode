@@ -1,15 +1,23 @@
 //! AppearancePage, ChatBackgroundCard, workspace themes and AccentColorPicker.
+use crate::input::Input;
 use crate::popover::{Align, Anchor, Side, popover};
 use crate::settings::{
     SettingsEvent, SettingsView, SliderKind, preferences::UI_SCALE_PERCENTS, widgets::OptionIcon,
 };
 use crate::theme::*;
-use crate::ui::icon;
-use crate::ui::secondary_button;
+use crate::ui::{AnchorSlot, icon, secondary_button};
 use gpui::{
-    AnyElement, Context, Focusable, Role, SharedString, Window, div, linear_color_stop,
+    AnyElement, Context, Entity, Focusable, Role, SharedString, Window, div, linear_color_stop,
     linear_gradient, prelude::*, px, rgb,
 };
+use std::cell::RefCell;
+
+pub(in crate::settings) struct AppearanceState {
+    pub(in crate::settings) accent_custom: Entity<Input>,
+    pub(in crate::settings) accent_custom_open: bool,
+    pub(in crate::settings) accent_anchor: AnchorSlot,
+    pub(in crate::settings) chat_background_file: RefCell<Option<(String, bool)>>,
+}
 
 /// ACCENT_COLOR_PRESETS, after the Default swatch.
 pub(crate) const ACCENTS: [(u32, &str); 6] = [
@@ -383,7 +391,7 @@ impl SettingsView {
         div()
             .w(px(192.))
             .relative()
-            .child(self.accent_anchor.probe())
+            .child(self.appearance.accent_anchor.probe())
             .child(
                 div()
                     .flex()
@@ -410,7 +418,7 @@ impl SettingsView {
                                     .cursor_pointer()
                                     .child(dot(preset == Some(ix), color))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.accent_custom_open = false;
+                                        this.appearance.accent_custom_open = false;
                                         let hex = hex.clone();
                                         this.update(cx, |p| p.accent_color = hex);
                                     }))
@@ -421,7 +429,7 @@ impl SettingsView {
                             .id("accent-custom")
                             .role(Role::Button)
                             .aria_label("Custom color")
-                            .aria_expanded(self.accent_custom_open)
+                            .aria_expanded(self.appearance.accent_custom_open)
                             .size(px(20.))
                             .flex()
                             .items_center()
@@ -433,9 +441,10 @@ impl SettingsView {
                                     .size(px(14.))
                                     .rounded_full()
                                     .overflow_hidden()
-                                    .when(custom.is_some() || self.accent_custom_open, |d| {
-                                        d.border_2().border_color(content(0.8))
-                                    })
+                                    .when(
+                                        custom.is_some() || self.appearance.accent_custom_open,
+                                        |d| d.border_2().border_color(content(0.8)),
+                                    )
                                     .map(|d| match custom {
                                         Some(c) => d.bg(rgb(c)),
                                         None => d.bg(linear_gradient(
@@ -446,28 +455,30 @@ impl SettingsView {
                                     }),
                             )
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.accent_custom_open = !this.accent_custom_open;
-                                if this.accent_custom_open {
+                                this.appearance.accent_custom_open =
+                                    !this.appearance.accent_custom_open;
+                                if this.appearance.accent_custom_open {
                                     let text = this
                                         .prefs
                                         .accent_color
                                         .clone()
                                         .unwrap_or_else(|| "#4da3f5".into());
-                                    this.accent_custom.update(cx, |i, cx| {
+                                    this.appearance.accent_custom.update(cx, |i, cx| {
                                         i.set_text(text, cx);
                                         i.select_range(0..i.text().len(), cx);
                                     });
-                                    window.focus(&this.accent_custom.focus_handle(cx), cx);
+                                    window
+                                        .focus(&this.appearance.accent_custom.focus_handle(cx), cx);
                                 }
                                 cx.notify();
                             })),
                     ),
             )
-            .when(self.accent_custom_open, |d| {
+            .when(self.appearance.accent_custom_open, |d| {
                 d.child(
                     popover(
                         "accent-custom-popover",
-                        Anchor::Slot(self.accent_anchor.clone()),
+                        Anchor::Slot(self.appearance.accent_anchor.clone()),
                     )
                     .side(Side::Bottom)
                     .align(Align::End)
@@ -475,7 +486,7 @@ impl SettingsView {
                     .padding(8.)
                     .on_dismiss(move |_, cx| {
                         let _ = weak.update(cx, |this, cx| {
-                            this.accent_custom_open = false;
+                            this.appearance.accent_custom_open = false;
                             cx.notify();
                         });
                     })
@@ -496,7 +507,12 @@ impl SettingsView {
                                     .rounded_full()
                                     .bg(rgb(custom.unwrap_or(0x4da3f5))),
                             )
-                            .child(div().flex_1().min_w_0().child(self.accent_custom.clone())),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(self.appearance.accent_custom.clone()),
+                            ),
                     ),
                 )
             })
@@ -507,7 +523,7 @@ impl SettingsView {
     /// path, and again after a Refresh.
     pub(in crate::settings) fn chat_background_image(&self) -> Option<String> {
         let path = self.prefs.chat_background.as_ref()?;
-        let mut checked = self.chat_background_file.borrow_mut();
+        let mut checked = self.appearance.chat_background_file.borrow_mut();
         if checked.as_ref().is_none_or(|(seen, _)| seen != path) {
             *checked = Some((path.clone(), std::path::Path::new(path).is_file()));
         }
