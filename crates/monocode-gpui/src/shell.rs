@@ -5686,7 +5686,10 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, _, cx| {
+                // One entity drawn in both the sidebar and the cached tab strip
+                // only repaints along one path, freezing the tab's spinner.
                 let marks = shell.sessions.marks(a).unwrap();
+                assert_ne!(marks.tab.entity_id(), marks.sidebar.entity_id());
                 assert!(marks.tab.read(cx).state() == MarkState::Working);
                 assert!(marks.sidebar.read(cx).state() == MarkState::Working);
             })
