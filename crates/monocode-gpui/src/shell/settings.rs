@@ -110,7 +110,7 @@ impl Shell {
             }
         }
         SettingsContext {
-            remote: Some(self.remote.clone()),
+            remote: Some(crate::settings::SharedRemote(self.remote.clone())),
             mobile,
             mobile_invite: self.mobile.invite.clone(),
             quick_error: self.quick.error.clone(),
@@ -133,25 +133,25 @@ impl Shell {
             monos: self
                 .monos
                 .as_ref()
-                .map(|m| m.read(cx).settings_monos(|p| self.project_label(p)))
+                .map(|m| m.read(cx).settings_monos(|p| self.project_label(p, cx)))
                 .unwrap_or_default(),
             catalogs,
             classic: self.workspace.classic_layout,
             new_layout_boxy: self.workspace.new_layout_boxy,
             cwd: self.workspace.project.clone(),
-            project_label: self.project_label(&self.workspace.project),
+            project_label: self.project_label(&self.workspace.project, cx),
             archived,
             archived_projects: self
                 .workspace
                 .archived_projects()
                 .iter()
-                .map(|path| (path.clone(), self.project_label(path)))
+                .map(|path| (path.clone(), self.project_label(path, cx)))
                 .collect(),
             projects: self
                 .workspace
                 .projects()
                 .iter()
-                .map(|path| (path.clone(), self.project_label(path)))
+                .map(|path| (path.clone(), self.project_label(path, cx)))
                 .collect(),
         }
     }

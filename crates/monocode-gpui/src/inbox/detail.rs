@@ -681,6 +681,7 @@ impl Inbox {
                                         "inbox-choose-project",
                                         &self.project_label(
                                             &self.actions.start_project.to_string_lossy(),
+                                            cx,
                                         ),
                                         "folder",
                                     )

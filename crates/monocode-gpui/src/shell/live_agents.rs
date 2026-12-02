@@ -251,7 +251,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = agent.id;
-        let project = self.project_label(&agent.cwd);
+        let project = self.project_label(&agent.cwd, cx);
         let elapsed = if agent.done {
             agent.duration_ms.map(live_elapsed)
         } else {
@@ -310,7 +310,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(self.project_mark(&agent.cwd, 8.))
+                    .child(self.project_mark(&agent.cwd, 8., cx))
                     .child(
                         div()
                             .flex_1()

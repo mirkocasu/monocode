@@ -570,6 +570,8 @@ pub(crate) struct Shell {
     tabs_frame: Entity<Chrome>,
     store: Database,
     remote: Arc<monocode_core::remote::Connections>,
+    /// Project appearances; the workspace carries them only to be saved.
+    appearances: Entity<crate::appearances::Appearances>,
     remote_project_picker: Option<remote_projects::Open>,
     remote_refreshing: bool,
     sessions: session_loading::SessionRegistry,
@@ -795,6 +797,11 @@ impl Shell {
             },
         );
         let latest_state = Arc::new(Mutex::new(serde_json::to_string(&workspace).unwrap()));
+        let mut workspace = workspace;
+        let appearances = crate::appearances::Appearances::install(
+            std::mem::take(&mut workspace.project_appearance),
+            cx,
+        );
         let quit_owner = cx.weak_entity();
         let quit_state = latest_state.clone();
         let quit_store = store.clone();
@@ -989,6 +996,7 @@ impl Shell {
             saved_search: None,
             order: Vec::new(),
             workspace,
+            appearances,
             focus: cx.focus_handle(),
             sidebar_focus: cx.focus_handle(),
             query: String::new(),
@@ -1117,15 +1125,21 @@ impl Shell {
                 cx,
             )
         });
-        this.observations.push(
-            cx.subscribe(&monos, |this, _, _: &crate::monos::Changed, cx| {
-                this.arm_mobile_watches(cx);
-                this.sync_mono_search(cx);
+        this.observations.push(cx.subscribe(
+            &monos,
+            |this, _, change: &crate::monos::Changed, cx| {
+                match change {
+                    crate::monos::Changed::Roster => {
+                        this.arm_mobile_watches(cx);
+                        this.sync_mono_search(cx);
+                    }
+                    crate::monos::Changed::Chat(view) => this.sync_search_view(view, cx),
+                }
                 this.update_usage_provider(cx);
                 this.invalidate_chrome(cx);
                 cx.notify();
-            }),
-        );
+            },
+        ));
         this.observations.push(cx.subscribe(
             &monos,
             |this, _, opened: &crate::monos::TabOpened, cx| {
@@ -1282,7 +1296,7 @@ impl Shell {
             return;
         }
         self.sessions.register_summary(summary.clone());
-        let appearance = self.appearance(&summary.cwd);
+        let appearance = self.appearance(&summary.cwd, cx);
         let worktree = self.sessions.worktree(id).flatten().map(str::to_owned);
         let draft_hint = self.sessions.is_draft(id);
         let view = cx.new(|cx| Conversation::new(summary, self.store.clone(), cx));
@@ -1313,27 +1327,8 @@ impl Shell {
             tab: cx.new(|_| SessionMark::tab(summary.provider.clone())),
         };
         let mut subscriptions = vec![
-            cx.subscribe(&view, move |this, _, _: &SessionChanged, cx| {
-                let Some(view) = this.sessions.view(id) else {
-                    return;
-                };
-                this.sessions
-                    .set_worktree(id, view.read(cx).settings().worktree_cwd.clone());
-                // A finished turn may have edited files or moved to a worktree.
-                if this.active_session() == Some(id) {
-                    this.sync_git(cx);
-                    this.git.update(cx, |git, cx| git.nudge(cx));
-                }
-                this.sync_search_session(id, cx);
-                this.orchestration_session_changed(id, cx);
-                this.automation_session_changed(id, cx);
-                this.sync_review_locks(cx);
-                this.refresh_session_mark(id, cx);
-                this.notification_session_changed(id, cx);
-                this.update_usage_provider(cx);
-                this.update_chat_visibility(cx);
-                this.invalidate_chrome(cx);
-                cx.notify();
+            cx.subscribe(&view, move |this, _, change: &SessionChanged, cx| {
+                this.session_changed(id, *change, cx)
             }),
             cx.subscribe(&view, |this, _, transfer: &Transfer, cx| {
                 this.transfer_response(transfer.clone(), cx)
@@ -1367,8 +1362,51 @@ impl Shell {
         }
         self.notification_session_changed(id, cx);
     }
+    fn session_changed(&mut self, id: i64, change: SessionChanged, cx: &mut Context<Self>) {
+        let Some(view) = self.sessions.view(id) else {
+            return;
+        };
+        match change {
+            // The shell shows nothing of the queue; the conversation draws it.
+            SessionChanged::Queue => {}
+            SessionChanged::Title => {
+                self.sync_search_session(id, cx);
+                self.notification_session_changed(id, cx);
+                self.invalidate_chrome(cx);
+            }
+            SessionChanged::Marks => {
+                self.refresh_session_mark(id, cx);
+                self.notification_session_changed(id, cx);
+                self.invalidate_chrome(cx);
+                cx.notify();
+            }
+            SessionChanged::Busy | SessionChanged::Summary | SessionChanged::Worktree => {
+                self.sessions
+                    .set_worktree(id, view.read(cx).settings().worktree_cwd.clone());
+                // A finished turn may have edited files or moved to a worktree.
+                if self.active_session() == Some(id) {
+                    self.sync_git(cx);
+                    self.git.update(cx, |git, cx| git.nudge(cx));
+                }
+                self.sync_search_session(id, cx);
+                self.orchestration_session_changed(id, cx);
+                self.automation_session_changed(id, cx);
+                self.sync_review_locks(cx);
+                self.refresh_session_mark(id, cx);
+                self.notification_session_changed(id, cx);
+                self.update_usage_provider(cx);
+                self.update_chat_visibility(cx);
+                self.invalidate_chrome(cx);
+                cx.notify();
+            }
+        }
+    }
     /// SessionPane's reviewUndoLocked: another running session shares the checkout.
     fn sync_review_locks(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.probe.review_locks += 1;
+        }
         let running: Vec<(i64, String)> = self
             .sessions
             .live_views()
@@ -3840,6 +3878,7 @@ impl Shell {
 
     fn workspace_snapshot(&self, cx: &App) -> Workspace {
         let mut snapshot = self.workspace.clone();
+        snapshot.project_appearance = self.appearances.read(cx).all().clone();
         for (id, review) in &self.reviews {
             let state = review.read(cx).state();
             if state.tabs.is_empty() {
@@ -5315,7 +5354,7 @@ impl Shell {
                     .unwrap_or_default();
                 let picker = cx.new(|cx| {
                     ProjectPicker::new(self.workspace.projects(), &self.workspace.project, cx)
-                        .appearance(self.workspace.project_appearance.clone())
+                        .appearance(self.appearances.read(cx).all().clone())
                         .allow_remote()
                         .monos(monos, active, cx)
                 });
@@ -5356,7 +5395,7 @@ impl Shell {
             MenuTarget::Header => {
                 let picker = cx.new(|cx| {
                     ProjectPicker::new(self.workspace.projects(), &self.workspace.project, cx)
-                        .appearance(self.workspace.project_appearance.clone())
+                        .appearance(self.appearances.read(cx).all().clone())
                         .allow_remote()
                 });
                 events.push(cx.subscribe_in(
@@ -5395,7 +5434,7 @@ impl Shell {
                     .icon("folder-tree")
                     .flyout(self.worktree_flyout(events, window, cx));
                 (
-                    format!("{} menu", self.project_label(&self.workspace.project)).into(),
+                    format!("{} menu", self.project_label(&self.workspace.project, cx)).into(),
                     vec![
                         match branch {
                             Some(branch) => worktree.value(branch),
@@ -6515,7 +6554,7 @@ impl Shell {
                                             .role(Role::Button)
                                             .aria_label(format!(
                                                 "Switch project, {}",
-                                                self.project_label(&self.workspace.project)
+                                                self.project_label(&self.workspace.project, cx)
                                             ))
                                             .aria_description(self.workspace.project.clone())
                                             .aria_expanded(self.menu_open(&MenuTarget::Header))
@@ -6537,14 +6576,12 @@ impl Shell {
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child(crate::project_settings::header_project_icon(
-                                                &self.appearance(&self.workspace.project),
+                                                &self.appearance(&self.workspace.project, cx),
                                                 &self.workspace.project,
                                             ))
-                                            .child(
-                                                div().min_w_0().truncate().child(
-                                                    self.project_label(&self.workspace.project),
-                                                ),
-                                            )
+                                            .child(div().min_w_0().truncate().child(
+                                                self.project_label(&self.workspace.project, cx),
+                                            ))
                                             .when_some(
                                                 self.worktree_focus.get(&self.workspace.project),
                                                 |d, focus| {
@@ -6726,7 +6763,7 @@ impl Shell {
                         div()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(content(1.))
-                            .child(self.project_label(&path)),
+                            .child(self.project_label(&path, cx)),
                     )
                     .when(!shortcuts.is_empty(), |d| {
                         d.child(div().text_color(content(0.55)).child(shortcuts.clone()))
@@ -6773,7 +6810,7 @@ impl Shell {
                             .debug_selector(move || format!("project-space-{ix}"))
                             .group("project-space")
                             .role(Role::Tab)
-                            .aria_label(format!("Project {}", self.project_label(&path)))
+                            .aria_label(format!("Project {}", self.project_label(&path, cx)))
                             .aria_description(path.clone())
                             .aria_selected(active)
                             .cursor_pointer()
@@ -6790,7 +6827,7 @@ impl Shell {
                             .when(active || dragging, |d| d.bg(content(0.1)))
                             .when(dragging, |d| d.cursor(CursorStyle::ClosedHand))
                             .hover(|s| s.opacity(1.).bg(content(if active { 0.1 } else { 0.05 })))
-                            .child(self.project_mark(&path, 12.))
+                            .child(self.project_mark(&path, 12., cx))
                             .when(hovered, |d| d.child(self.space_anchor.probe()))
                             .on_hover({
                                 let path = path.clone();
@@ -8864,7 +8901,7 @@ mod tests {
                     session.set_busy_for_test(true);
                     session.summary_mut().cwd = "/work/monocode".into();
                     session.summary_mut().has_messages = true;
-                    cx.emit(SessionChanged);
+                    cx.emit(SessionChanged::Busy);
                 });
                 shell.sessions[&b].read(cx).transcript().clone()
             })
@@ -8883,7 +8920,7 @@ mod tests {
             .update(cx, |shell, _, cx| {
                 shell.sessions[&a].update(cx, |session, cx| {
                     session.set_busy_for_test(false);
-                    cx.emit(SessionChanged);
+                    cx.emit(SessionChanged::Busy);
                 });
             })
             .unwrap();
@@ -9083,7 +9120,7 @@ mod tests {
                 assert_eq!(shell.usage_footer.read(cx).kind(), Kind::Claude);
                 shell.sessions[&b].update(cx, |conversation, cx| {
                     conversation.summary_mut().provider = "codex".into();
-                    cx.emit(SessionChanged);
+                    cx.emit(SessionChanged::Summary);
                 });
             })
             .unwrap();
@@ -9577,23 +9614,28 @@ mod tests {
         window
             .update(visual, |shell, w, cx| {
                 assert!(shell.menu.is_none());
-                assert_eq!(shell.project_label("/work/monocode"), "Small Studio");
-                let appearance = shell
-                    .workspace
-                    .project_appearance
-                    .get_mut("/work/monocode")
-                    .unwrap();
+                assert_eq!(shell.project_label("/work/monocode", cx), "Small Studio");
+                let mut appearance = shell
+                    .appearances
+                    .read(cx)
+                    .get("/work/monocode")
+                    .unwrap()
+                    .clone();
                 assert_eq!(appearance.color, Some(COLORS[4]));
                 assert_eq!(appearance.mascot.as_deref(), Some("cat"));
                 appearance.background = Some(Background {
                     path: concat!(env!("CARGO_MANIFEST_DIR"), "/assets/monocode.png").into(),
                     ..Default::default()
                 });
+                shell.appearances.update(cx, |appearances, cx| {
+                    appearances.set("/work/monocode".into(), appearance, cx)
+                });
                 assert!(
-                    !shell
-                        .workspace
-                        .project_appearance
-                        .contains_key("/work/another-project")
+                    shell
+                        .appearances
+                        .read(cx)
+                        .get("/work/another-project")
+                        .is_none()
                 );
                 shell.open_menu(
                     MenuTarget::Project {
@@ -9688,8 +9730,11 @@ mod tests {
         visual.simulate_keystrokes("right");
         visual.run_until_parked();
         window
-            .update(visual, |shell, _, _| {
-                let background = shell.workspace.project_appearance["/work/monocode"]
+            .update(visual, |shell, _, cx| {
+                let appearances = shell.appearances.read(cx);
+                let background = appearances
+                    .get("/work/monocode")
+                    .unwrap()
                     .background
                     .as_ref()
                     .unwrap();
@@ -9697,14 +9742,11 @@ mod tests {
                 assert_eq!(background.scope, Scope::Empty);
                 assert!((background.empty_opacity - 0.36).abs() < 0.001);
                 let restored = Workspace::restore(
-                    Some(&serde_json::to_string(&shell.workspace).unwrap()),
+                    Some(&serde_json::to_string(&shell.workspace_snapshot(cx)).unwrap()),
                     &[(active, "/work/monocode".into())],
                     "/work/monocode",
                 );
-                assert_eq!(
-                    restored.project_appearance,
-                    shell.workspace.project_appearance
-                );
+                assert_eq!(&restored.project_appearance, appearances.all());
             })
             .unwrap();
         visual.simulate_keystrokes("escape");
@@ -9760,7 +9802,7 @@ mod tests {
         cx.run_until_parked();
         let theme = |cx: &mut TestAppContext| {
             window
-                .update(cx, |shell, _, _| shell.appearance(&project).theme)
+                .update(cx, |shell, _, cx| shell.appearance(&project, cx).theme)
                 .unwrap()
         };
         assert_eq!(theme(cx), None, "opening the dialog alone changes nothing");
@@ -9800,18 +9842,18 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 for path in ["/work/another-project", "/work/monocode"] {
-                    shell.workspace.project_appearance.insert(
-                        path.into(),
-                        ProjectAppearance {
-                            background: Some(Background {
-                                path: concat!(env!("CARGO_MANIFEST_DIR"), "/assets/monocode.png")
-                                    .into(),
-                                effect: Effect::Dither,
-                                ..Default::default()
-                            }),
+                    let appearance = ProjectAppearance {
+                        background: Some(Background {
+                            path: concat!(env!("CARGO_MANIFEST_DIR"), "/assets/monocode.png")
+                                .into(),
+                            effect: Effect::Dither,
                             ..Default::default()
-                        },
-                    );
+                        }),
+                        ..Default::default()
+                    };
+                    shell.appearances.update(cx, |appearances, cx| {
+                        appearances.set(path.into(), appearance, cx)
+                    });
                 }
                 cx.notify();
             })
@@ -10009,7 +10051,7 @@ mod tests {
             .update(cx, |shell, _, cx| {
                 shell.sessions[&a].update(cx, |session, cx| {
                     session.set_busy_for_test(true);
-                    cx.emit(SessionChanged);
+                    cx.emit(SessionChanged::Busy);
                 });
             })
             .unwrap();
@@ -10040,12 +10082,12 @@ mod tests {
                     shell.sessions[&id].update(cx, |session, cx| {
                         session.summary_mut().cwd = "/work/monocode".into();
                         session.summary_mut().has_messages = true;
-                        cx.emit(SessionChanged);
+                        cx.emit(SessionChanged::Summary);
                     });
                 }
                 shell.sessions[&a].update(cx, |session, cx| {
                     session.set_busy_for_test(true);
-                    cx.emit(SessionChanged);
+                    cx.emit(SessionChanged::Busy);
                 });
                 shell.focus_active(w, cx);
                 shell.toggle_right_panel(w, cx);
@@ -13212,6 +13254,106 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_title_change_redraws_only_the_sidebar_and_tabs(cx: &mut TestAppContext) {
+        let (window, a, _) = window(cx);
+        let root = window.root(cx).unwrap();
+        let frames = root.read_with(cx, |s, _| {
+            (
+                s.sidebar_frame.clone(),
+                s.tabs_frame.clone(),
+                s.projects_frame.clone(),
+            )
+        });
+        let renders = |cx: &mut TestAppContext| {
+            (
+                frames.0.read_with(cx, |v, _| v.renders),
+                frames.1.read_with(cx, |v, _| v.renders),
+                frames.2.read_with(cx, |v, _| v.renders),
+                root.read_with(cx, |s, _| (s.render_passes, s.probe.review_locks)),
+            )
+        };
+        let before = renders(cx);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.sessions[&a].update(cx, |v, cx| v.rename("Renamed elsewhere".into(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let after = renders(cx);
+        assert_eq!(after.0, before.0 + 1, "the sidebar row shows the title");
+        assert_eq!(after.1, before.1 + 1, "the tab shows the title");
+        assert_eq!(after.2, before.2, "the project rail shows no titles");
+        assert_eq!(after.3.1, before.3.1, "a title is not a checkout change");
+        assert_eq!(
+            root.read_with(cx, |s, cx| s
+                .session_metadata(a, cx)
+                .unwrap()
+                .summary
+                .title
+                .clone()),
+            "Renamed elsewhere"
+        );
+    }
+
+    #[gpui::test]
+    fn an_appearance_edit_reaches_an_open_notes_view(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        let notes = window
+            .update(cx, |shell, w, cx| {
+                shell.open_notes(w, cx);
+                shell.notes.clone().unwrap()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let redrawn = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = redrawn.clone();
+        let _observe = cx.update(|cx| cx.observe(&notes, move |_, _| count.set(count.get() + 1)));
+        window
+            .update(cx, |shell, _, cx| {
+                let mut appearance = shell.appearance("/work/monocode", cx);
+                appearance.name = "Renamed".into();
+                shell.save_project_appearance("/work/monocode".into(), appearance, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(redrawn.get(), 1, "Notes draws the new label");
+        assert_eq!(
+            cx.update(|cx| crate::appearances::Appearances::global(cx)
+                .read(cx)
+                .label("/work/monocode")),
+            "Renamed"
+        );
+    }
+
+    #[gpui::test]
+    fn a_saved_follow_up_queue_runs_none_of_the_session_syncs(cx: &mut TestAppContext) {
+        let (window, _, b) = window(cx);
+        let root = window.root(cx).unwrap();
+        let sidebar = root.read_with(cx, |s, _| s.sidebar_frame.clone());
+        let counts = |cx: &mut TestAppContext| {
+            (
+                root.read_with(cx, |s, _| s.probe.review_locks),
+                sidebar.read_with(cx, |v, _| v.renders),
+            )
+        };
+        let before = counts(cx);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.sessions[&b].update(cx, |_, cx| cx.emit(SessionChanged::Queue));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(counts(cx), before);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.sessions[&b].update(cx, |_, cx| cx.emit(SessionChanged::Busy));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(counts(cx).0, before.0 + 1, "a turn's end still syncs");
+    }
+
+    #[gpui::test]
     fn typing_and_streaming_do_not_rebuild_sidebar_or_tabs(cx: &mut TestAppContext) {
         let (window, _, b) = window(cx);
         let root = window.root(cx).unwrap();
@@ -13462,11 +13604,11 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 for ch in ["M", "Mo", "Mon", "Mono"] {
-                    let mut appearance = shell.appearance(&path);
+                    let mut appearance = shell.appearance(&path, cx);
                     appearance.name = ch.into();
                     shell.save_project_appearance(path.clone(), appearance, cx);
                 }
-                assert_eq!(shell.project_label(&path), "Mono");
+                assert_eq!(shell.project_label(&path, cx), "Mono");
                 assert_eq!(shell.save_flushes, flushes_before);
                 assert!(shell.save_dirty);
             })

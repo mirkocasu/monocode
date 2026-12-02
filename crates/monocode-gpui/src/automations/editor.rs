@@ -554,12 +554,12 @@ impl Automations {
                                     .text_color(content(0.9))
                                     .hover(|s| s.bg(content(0.05)))
                                     .child(self.project_anchor.probe())
-                                    .child(self.project_mark(&draft.cwd, 14.))
+                                    .child(self.project_mark(&draft.cwd, 14., cx))
                                     .child(div().min_w_0().truncate().child(
                                         if draft.cwd.is_empty() {
                                             "Choose project".into()
                                         } else {
-                                            self.project_label(&draft.cwd)
+                                            self.project_label(&draft.cwd, cx)
                                         },
                                     ))
                                     .child(icon("chevron-down", 12.).text_color(content(0.45)))

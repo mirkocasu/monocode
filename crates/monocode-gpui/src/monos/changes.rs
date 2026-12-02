@@ -673,18 +673,9 @@ impl Monos {
                     .checkouts
                     .iter()
                     .any(|c| selected.as_ref() == Some(&c.root));
-                let appearance = self
-                    .owner
-                    .upgrade()
-                    .and_then(|o| {
-                        o.read(cx)
-                            .workspace
-                            .project_appearance
-                            .get(&project.path)
-                            .cloned()
-                    })
-                    .unwrap_or_default();
-                let label = appearance.label(&project.path);
+                let appearances = crate::appearances::Appearances::global(cx);
+                let label = appearances.read(cx).label(&project.path);
+                let mark = appearances.read(cx).mark(&project.path, 14.);
                 let count = project.count();
                 let remembered = self
                     .surfaces
@@ -738,11 +729,7 @@ impl Monos {
                             .px_2()
                             .rounded_md()
                             .hover(|s| s.bg(content(0.05)))
-                            .child(crate::project_settings::project_icon(
-                                &appearance,
-                                &project.path,
-                                14.,
-                            ))
+                            .child(mark)
                             .child(div().max_w(px(160.)).truncate().child(label))
                             .when(count > 0, |d| {
                                 d.child(div().text_color(content(0.4)).child(count.to_string()))

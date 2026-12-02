@@ -293,7 +293,7 @@ impl Conversation {
                     }
                 }
                 if changed {
-                    cx.emit(SessionChanged);
+                    cx.emit(SessionChanged::Summary);
                     cx.notify();
                 }
             });

@@ -47,11 +47,20 @@ pub(crate) struct ArchivedSession {
     pub updated_at: u64,
 }
 
+/// The desktop's shared remote connection and SSH setup service. Two are
+/// equal only when they are the same service: a new one means reconnecting.
+#[derive(Clone, Debug)]
+pub(crate) struct SharedRemote(pub std::sync::Arc<monocode_core::remote::Connections>);
+impl PartialEq for SharedRemote {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// What Settings shows about the workspace around it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SettingsContext {
-    /// The desktop's shared remote connection and SSH setup service.
-    pub remote: Option<std::sync::Arc<monocode_core::remote::Connections>>,
+    pub remote: Option<SharedRemote>,
     pub monos: Vec<MonoSetting>,
     pub classic: bool,
     pub new_layout_boxy: bool,
@@ -71,29 +80,6 @@ pub(crate) struct SettingsContext {
     pub mobile: Option<monocode_core::mobile::Status>,
     /// The pairing code on show.
     pub mobile_invite: Option<monocode_core::mobile::Invite>,
-}
-impl PartialEq for SettingsContext {
-    fn eq(&self, other: &Self) -> bool {
-        match (&self.remote, &other.remote) {
-            (Some(a), Some(b)) if !std::sync::Arc::ptr_eq(a, b) => return false,
-            (None, Some(_)) | (Some(_), None) => return false,
-            _ => {}
-        }
-        self.monos == other.monos
-            && self.classic == other.classic
-            && self.new_layout_boxy == other.new_layout_boxy
-            && self.cwd == other.cwd
-            && self.project_label == other.project_label
-            && self.archived == other.archived
-            && self.archived_projects == other.archived_projects
-            && self.projects == other.projects
-            && self.sessions == other.sessions
-            && self.quick_error == other.quick_error
-            && self.catalogs == other.catalogs
-            && self.inbox_connections == other.inbox_connections
-            && self.mobile == other.mobile
-            && self.mobile_invite == other.mobile_invite
-    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MonoSetting {
@@ -294,6 +280,13 @@ impl SettingsView {
             }),
         ];
         subscriptions.push(cx.on_release(|this, cx| this.connections.cancel_job(cx)));
+        // About shows the updater's status and its check/install button.
+        if let Some(updater) = cx
+            .try_global::<crate::notifications::updater::Shared>()
+            .map(|shared| shared.0.clone())
+        {
+            subscriptions.push(cx.observe(&updater, |_, _, cx| cx.notify()));
+        }
         let recorder = cx.weak_entity();
         subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
             let _ = recorder.update(cx, |this, cx| {
@@ -443,11 +436,7 @@ impl SettingsView {
     }
     pub(crate) fn set_context(&mut self, ctx: SettingsContext, cx: &mut Context<Self>) {
         if self.ctx != ctx {
-            let remote_changed = match (&self.ctx.remote, &ctx.remote) {
-                (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b),
-                (None, None) => false,
-                _ => true,
-            };
+            let remote_changed = self.ctx.remote != ctx.remote;
             self.ctx = ctx;
             self.mobile_context_changed(cx);
             if remote_changed {

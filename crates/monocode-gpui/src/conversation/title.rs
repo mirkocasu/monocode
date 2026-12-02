@@ -57,7 +57,7 @@ impl Conversation {
     pub(crate) fn rename(&mut self, title: String, cx: &mut Context<Self>) {
         self.cancel_title_generation();
         self.summary.title = title;
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Title);
         cx.notify();
     }
     pub(super) fn cancel_title_generation(&mut self) {
@@ -149,7 +149,7 @@ impl Conversation {
                 let _ = store.remote().set_work_item(id, Some(&item));
             })
             .detach();
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Summary);
         cx.notify();
     }
     pub(super) fn apply_generated_title(
@@ -170,7 +170,7 @@ impl Conversation {
                 let _ = store.remote().replace_title(id, &seed, &title);
             })
             .detach();
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Title);
         cx.notify();
     }
 }

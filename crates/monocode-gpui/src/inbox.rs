@@ -40,8 +40,13 @@ const SAVE_DELAY: Duration = Duration::from_millis(400);
 
 pub(crate) enum Event {
     Close,
+    /// How many items are unread changed; the shell marks the Inbox with it.
+    UnreadChanged,
     OpenSession(i64),
-    StartSession { item: Box<Item>, prompt: String },
+    StartSession {
+        item: Box<Item>,
+        prompt: String,
+    },
 }
 
 #[derive(Default)]
@@ -56,7 +61,7 @@ pub(crate) struct Inbox {
     service: Service,
     connections_service: Entity<InboxService>,
     projects: Vec<PathBuf>,
-    appearances: HashMap<String, monocode_core::project_appearance::ProjectAppearance>,
+    appearances: Entity<crate::appearances::Appearances>,
     sessions_error: Option<String>,
     focus: FocusHandle,
     active: bool,
@@ -124,7 +129,7 @@ impl Inbox {
                         this.list.state.seen.items.entry(key).or_insert(seen);
                     }
                 }
-                this.recount_unread();
+                this.recount_unread(cx);
                 if poll {
                     this.refresh_on_open(cx);
                 }
@@ -148,7 +153,9 @@ impl Inbox {
         let connect_token =
             cx.new(|cx| Input::field("API token", "Personal access token", content(0.4), cx));
         let diff_view = cx.new(DiffView::new);
+        let appearances = crate::appearances::Appearances::global(cx);
         let subscriptions = vec![
+            cx.observe(&appearances, |_, _, cx| cx.notify()),
             // Wait for any active background write, then flush dirty state so
             // quitting never drops read marks or reorders writes.
             cx.on_app_quit(|this, cx| {
@@ -238,7 +245,7 @@ impl Inbox {
             connections_service: connections,
             store,
             projects,
-            appearances: Default::default(),
+            appearances,
             sessions_error: None,
             focus: cx.focus_handle(),
             active: false,
@@ -352,20 +359,6 @@ impl Inbox {
                 }
             }
             self.refresh(cx);
-        }
-    }
-
-    pub(crate) fn set_appearances(
-        &mut self,
-        appearances: std::collections::HashMap<
-            String,
-            monocode_core::project_appearance::ProjectAppearance,
-        >,
-        cx: &mut Context<Self>,
-    ) {
-        if self.appearances != appearances {
-            self.appearances = appearances;
-            cx.notify();
         }
     }
 
@@ -829,10 +822,13 @@ mod tests {
                 let first = item("github", 1, "2026-01-02T00:00:00Z");
                 let second = item("github", 2, "2026-01-02T00:00:00Z");
                 inbox.list.state.seen.seeded = true;
-                inbox.set_snapshot(Snapshot {
-                    items: vec![first.clone(), second],
-                    ..Default::default()
-                });
+                inbox.set_snapshot(
+                    Snapshot {
+                        items: vec![first.clone(), second],
+                        ..Default::default()
+                    },
+                    cx,
+                );
                 assert_eq!(inbox.unread_count(), 2);
                 inbox.mark_seen(&first, cx);
                 assert_eq!(inbox.unread_count(), 1);
@@ -842,7 +838,7 @@ mod tests {
                     1,
                     "the count is cached, so it moves only when the Inbox recounts"
                 );
-                inbox.recount_unread();
+                inbox.recount_unread(cx);
                 assert_eq!(inbox.unread_count(), 2);
             })
             .unwrap();
@@ -869,15 +865,58 @@ mod tests {
     }
 
     #[gpui::test]
+    fn only_a_changed_unread_count_is_announced(cx: &mut TestAppContext) {
+        let window = open(cx);
+        cx.run_until_parked();
+        let inbox = window.root(cx).unwrap();
+        let announced = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = announced.clone();
+        let _events = cx.update(|cx| {
+            cx.subscribe(&inbox, move |_, event: &Event, _| {
+                if matches!(event, Event::UnreadChanged) {
+                    count.set(count.get() + 1);
+                }
+            })
+        });
+        let first = item("github", 1, "2026-01-02T00:00:00Z");
+        window
+            .update(cx, |inbox, _, cx| {
+                inbox.list.state.seen.seeded = true;
+                let snapshot = Snapshot {
+                    items: vec![first.clone(), item("github", 2, "2026-01-02T00:00:00Z")],
+                    ..Default::default()
+                };
+                inbox.set_snapshot(snapshot.clone(), cx);
+                inbox.set_snapshot(snapshot, cx);
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            announced.get(),
+            1,
+            "the same items and a redraw say nothing"
+        );
+        window
+            .update(cx, |inbox, _, cx| inbox.mark_seen(&first, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(announced.get(), 2);
+    }
+
+    #[gpui::test]
     fn checks_refresh_behind_the_rows_already_shown(cx: &mut TestAppContext) {
         let window = open(cx);
         window
             .update(cx, |inbox, _, cx| {
                 let pr = item("github", 7, "");
-                inbox.set_snapshot(Snapshot {
-                    items: vec![pr.clone()],
-                    ..Default::default()
-                });
+                inbox.set_snapshot(
+                    Snapshot {
+                        items: vec![pr.clone()],
+                        ..Default::default()
+                    },
+                    cx,
+                );
                 inbox.list.selected = Some(pr.key());
                 inbox.detail.tab = Tab::Checks;
                 let check = |name: &str| Check {
@@ -919,10 +958,13 @@ mod tests {
         window
             .update(cx, |inbox, _, cx| {
                 let pr = item("github", 7, "");
-                inbox.set_snapshot(Snapshot {
-                    items: vec![pr.clone()],
-                    ..Default::default()
-                });
+                inbox.set_snapshot(
+                    Snapshot {
+                        items: vec![pr.clone()],
+                        ..Default::default()
+                    },
+                    cx,
+                );
                 inbox.list.state.source = Provider::Linear;
                 inbox.list.selected = Some(pr.key());
                 inbox.detail.details = Some(Details::default());
@@ -998,13 +1040,16 @@ mod tests {
     fn the_selected_item_comes_from_the_index(cx: &mut TestAppContext) {
         let window = open(cx);
         window
-            .update(cx, |inbox, _, _| {
+            .update(cx, |inbox, _, cx| {
                 let items = (0..500).map(|n| item("github", n, "")).collect::<Vec<_>>();
                 let wanted = items[321].clone();
-                inbox.set_snapshot(Snapshot {
-                    items,
-                    ..Default::default()
-                });
+                inbox.set_snapshot(
+                    Snapshot {
+                        items,
+                        ..Default::default()
+                    },
+                    cx,
+                );
                 assert_eq!(inbox.list.item_index.len(), 500);
                 inbox.list.selected = Some(wanted.key());
                 assert_eq!(inbox.item().map(|i| i.number), Some(321));

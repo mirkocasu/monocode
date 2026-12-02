@@ -98,7 +98,7 @@ impl Shell {
         } + "The folder on disk stays put, and opening it again brings the project back empty.";
         let prompt = window.prompt(
             gpui::PromptLevel::Critical,
-            &format!("Delete “{}”?", self.project_label(&path)),
+            &format!("Delete “{}”?", self.project_label(&path, cx)),
             Some(&detail),
             &["Delete", "Cancel"],
             cx,
@@ -117,6 +117,8 @@ impl Shell {
         let sessions = self.project_sessions(path);
         self.leave_project(path, window, cx);
         self.workspace.remove_project_data(path);
+        self.appearances
+            .update(cx, |appearances, cx| appearances.remove(path, cx));
         self.invalidate_chrome(cx);
         self.save(cx);
         self.sync_settings(cx);
@@ -187,6 +189,8 @@ impl Shell {
             self.close_pane(pane, window, cx);
         }
         self.workspace.remove_project_data(path);
+        self.appearances
+            .update(cx, |appearances, cx| appearances.remove(path, cx));
         if self.workspace.project == path {
             let next = self
                 .workspace

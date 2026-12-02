@@ -52,11 +52,10 @@ impl Shell {
     pub(super) fn show_quick_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let choice = self.quick_choice(cx);
         let projects = self.workspace.projects().to_vec();
-        let appearance = self.workspace.project_appearance.clone();
         if let Some(handle) = self.quick.window
             && handle
                 .update(cx, |view, window, cx| {
-                    view.reopen(projects.clone(), appearance.clone(), choice.clone(), cx);
+                    view.reopen(projects.clone(), choice.clone(), cx);
                     view.focus(window, cx);
                 })
                 .is_ok()
@@ -97,9 +96,8 @@ impl Shell {
             move |window, cx| {
                 #[cfg(all(target_os = "macos", not(test)))]
                 crate::appkit::floating_panel(window, false);
-                let view = cx.new(|cx| {
-                    crate::quick_composer::QuickComposer::new(projects, appearance, choice, cx)
-                });
+                let view =
+                    cx.new(|cx| crate::quick_composer::QuickComposer::new(projects, choice, cx));
                 view.update(cx, |v, cx| v.focus(window, cx));
                 view
             },

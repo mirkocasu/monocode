@@ -251,6 +251,9 @@ pub(crate) struct GithubActivity {
     cards: HashMap<i64, Card>,
     seen: HashMap<i64, i64>,
     checking: bool,
+    /// A poll has answered. The first answer is announced even when it finds
+    /// nothing: the shell takes it as the baseline later activity is new to.
+    answered: bool,
     /// Detail feeds by URL with the item `updated_at` they were fetched for:
     /// an unchanged item reuses them instead of calling gh every poll.
     details: Details,
@@ -263,6 +266,7 @@ impl GithubActivity {
             cards: HashMap::new(),
             seen,
             checking: false,
+            answered: false,
             details: HashMap::new(),
         }
     }
@@ -331,12 +335,16 @@ impl GithubActivity {
                 this.checking = false;
                 this.details = details;
                 // An acknowledgment made while polling must not reappear.
-                this.cards = cards
+                let cards: HashMap<_, _> = cards
                     .into_iter()
                     .filter(|(id, c)| c.updated_at > *this.seen.get(id).unwrap_or(&0))
                     .collect();
-                cx.emit(GithubActivityEvent::Changed);
-                cx.notify();
+                let first = !std::mem::replace(&mut this.answered, true);
+                if first || this.cards != cards {
+                    this.cards = cards;
+                    cx.emit(GithubActivityEvent::Changed);
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -648,5 +656,25 @@ mod tests {
         assert!(!has_linked_item(&session_with(true, "org/repo", "pr", 5)));
         assert!(!has_linked_item(&session_with(false, "invalid", "pr", 5)));
         assert!(!has_linked_item(&session_with(false, "org/repo", "pr", 0)));
+    }
+
+    #[gpui::test]
+    fn only_the_first_poll_that_finds_nothing_new_is_announced(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        let feed = cx.new(|_| GithubActivity::new(HashMap::new()));
+        let changes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = changes.clone();
+        let _events = cx.update(|cx| {
+            cx.subscribe(&feed, move |_, event: &GithubActivityEvent, _| {
+                if matches!(event, GithubActivityEvent::Changed) {
+                    count.set(count.get() + 1);
+                }
+            })
+        });
+        for _ in 0..3 {
+            feed.update(cx, |feed, cx| feed.poll(Vec::new(), cx));
+            cx.run_until_parked();
+        }
+        assert_eq!(changes.get(), 1, "the first answer is the baseline");
     }
 }

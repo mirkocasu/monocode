@@ -76,7 +76,24 @@ const SKY_300: u32 = 0x74d4ff;
 const FUCHSIA_300: u32 = 0xf4a8ff;
 
 use composer::ComposerMenu;
-pub(crate) struct SessionChanged;
+/// What changed in a session, so each observer runs only the work it needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionChanged {
+    /// A turn started, stopped or finished.
+    Busy,
+    /// Only the title.
+    Title,
+    /// The summary, the settings around it (provider, account, model, usage
+    /// limit) or the loaded history.
+    Summary,
+    /// The checkout it works in: a worktree was created, named or deleted, or
+    /// its files were rewritten.
+    Worktree,
+    /// The follow-up queue, saved.
+    Queue,
+    /// What it waits on: approvals, questions or notification input.
+    Marks,
+}
 pub(crate) struct ChooseFolder(pub(crate) AnchorSlot);
 /// The review card asked to open the session's recorded changes.
 pub(crate) struct OpenSessionChanges(pub(crate) crate::review::ReviewTab);
@@ -311,7 +328,7 @@ impl Conversation {
         } else if self.summary.title != summary.title {
             // A running turn owns the rest; a host title is metadata.
             self.summary.title = summary.title;
-            cx.emit(SessionChanged);
+            cx.emit(SessionChanged::Title);
             cx.notify();
         }
     }
@@ -541,7 +558,7 @@ impl Conversation {
             // Undo and Keep may rewrite files; the checkout's views reread.
             crate::session_review::SessionReviewEvent::Changed => {
                 this.refresh_git(cx);
-                cx.emit(SessionChanged);
+                cx.emit(SessionChanged::Worktree);
             }
         });
         // The changes pill and its ledge card read the review's files. Files
@@ -747,7 +764,7 @@ impl Conversation {
                 }
                 this.load_git(cx);
                 this.mono_flush_external(cx);
-                cx.emit(SessionChanged);
+                cx.emit(SessionChanged::Summary);
                 cx.notify();
             });
         })
@@ -1217,7 +1234,7 @@ impl Conversation {
             }
         })
         .detach();
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Busy);
         cx.notify();
     }
     fn begin_turn(&mut self, cx: &mut Context<Self>) {
@@ -1386,7 +1403,7 @@ impl Conversation {
         self.composer.set_context(None);
         self.turn.set_status("Worktree deleted");
         self.refresh_git(cx);
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Worktree);
         cx.notify();
     }
     fn execution_cwd(&self) -> &str {
@@ -1568,7 +1585,7 @@ impl Conversation {
                             this.settings.model = this.composer.model_cloned();
                             this.save_settings(cx);
                         }
-                        cx.emit(SessionChanged);
+                        cx.emit(SessionChanged::Summary);
                         cx.notify();
                     }
                 });
@@ -1943,7 +1960,7 @@ impl Conversation {
         }
         self.refresh_catalog(cx);
         self.save_settings(cx);
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Summary);
         true
     }
     /// What the outgoing provider was running, for the turn that hands off.
@@ -2363,7 +2380,7 @@ impl Conversation {
             .update(cx, |view, cx| view.stop_streaming(cx));
         self.review
             .update(cx, |review, cx| review.set_busy(false, cx));
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Busy);
         cx.notify();
     }
     // Composer.tsx in the inset layout: a frosted, rounded box holding the

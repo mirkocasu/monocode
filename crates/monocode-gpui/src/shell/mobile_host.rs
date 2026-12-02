@@ -616,7 +616,7 @@ impl Shell {
         let projects: Vec<CatalogProject> = paths
             .iter()
             .map(|path| {
-                let appearance = self.appearance(path);
+                let appearance = self.appearance(path, cx);
                 let (kind, model, access) = self.mobile_defaults(path, cx);
                 CatalogProject {
                     id: project_id(path),
@@ -940,7 +940,7 @@ impl Shell {
                         })
                     });
                 let name = match project {
-                    Some(path) => self.appearance(path).label(path),
+                    Some(path) => self.appearance(path, cx).label(path),
                     None => std::path::Path::new(cwd)
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
@@ -2089,7 +2089,7 @@ impl Shell {
             .into_iter()
             .find(|path| monocode_core::files::path_key(path) == key)
             .unwrap_or_else(|| summary.cwd.clone());
-        (self.appearance(&path).label(&path), path)
+        (self.appearance(&path, cx).label(&path), path)
     }
 
     /// Where a tap on a session's notice opens it on the phone.

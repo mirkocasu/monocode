@@ -17,10 +17,8 @@ use gpui::{
     MouseButton, Render, Role, SharedString, Subscription, Task, Window, WindowHandle, div,
     prelude::*, px,
 };
-use monocode_core::{
-    agent::AccessMode, git::Snapshot, project_appearance::ProjectAppearance, provider::Kind,
-};
-use std::{collections::HashMap, path::PathBuf};
+use monocode_core::{agent::AccessMode, git::Snapshot, provider::Kind};
+use std::path::PathBuf;
 #[cfg(all(target_os = "macos", not(test)))]
 mod hotkey;
 
@@ -210,7 +208,7 @@ pub(crate) struct QuickComposer {
     input: Entity<Input>,
     query: Entity<Input>,
     projects: Vec<String>,
-    appearance: HashMap<String, ProjectAppearance>,
+    appearances: Entity<crate::appearances::Appearances>,
     cwd: String,
     kind: Kind,
     model: Option<String>,
@@ -255,12 +253,7 @@ impl Drop for QuickComposer {
     }
 }
 impl QuickComposer {
-    pub fn new(
-        projects: Vec<String>,
-        appearance: HashMap<String, ProjectAppearance>,
-        choice: Launch,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(projects: Vec<String>, choice: Launch, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
             let mut input = Input::new(cx)
                 .font_size(16.)
@@ -271,7 +264,9 @@ impl QuickComposer {
         });
         let query =
             cx.new(|cx| input::Input::field("Find a project", "Find a project", content(0.35), cx));
+        let appearances = crate::appearances::Appearances::global(cx);
         let subscriptions = vec![
+            cx.observe(&appearances, |_, _, cx| cx.notify()),
             cx.subscribe(&input, |this, _, _: &input::Submitted, cx| {
                 this.launch(false, cx)
             }),
@@ -287,7 +282,7 @@ impl QuickComposer {
             input,
             query,
             projects,
-            appearance,
+            appearances,
             cwd: String::new(),
             kind: choice.kind,
             model: None,
@@ -324,15 +319,8 @@ impl QuickComposer {
     }
     /// Each show re-reads projects and defaults, which can change in the
     /// workspace between shows. The draft survives, like Spotlight's query.
-    pub fn reopen(
-        &mut self,
-        projects: Vec<String>,
-        appearance: HashMap<String, ProjectAppearance>,
-        choice: Launch,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn reopen(&mut self, projects: Vec<String>, choice: Launch, cx: &mut Context<Self>) {
         self.projects = projects;
-        self.appearance = appearance;
         let keep = self.projects.contains(&self.cwd);
         let cwd = self.cwd.clone();
         self.apply_choice(choice, cx);
@@ -688,18 +676,15 @@ impl QuickComposer {
             .iter()
             .filter(|path| {
                 query.is_empty()
-                    || format!("{}\n{path}", self.project_label(path))
+                    || format!("{}\n{path}", self.project_label(path, cx))
                         .to_lowercase()
                         .contains(&query)
             })
             .cloned()
             .collect()
     }
-    fn project_label(&self, path: &str) -> String {
-        self.appearance.get(path).map_or_else(
-            || monocode_core::util::paths::basename(path),
-            |a| a.label(path),
-        )
+    fn project_label(&self, path: &str, cx: &App) -> String {
+        self.appearances.read(cx).label(path)
     }
     fn step(&mut self, direction: isize, cx: &mut Context<Self>) {
         let count = match self.picker {
@@ -956,7 +941,7 @@ impl QuickComposer {
         let project = if self.cwd.is_empty() {
             "No project".to_owned()
         } else {
-            self.project_label(&self.cwd)
+            self.project_label(&self.cwd, cx)
         };
         div()
             .flex_shrink_0()
@@ -1064,11 +1049,7 @@ impl QuickComposer {
                 .px(px(6.))
                 .when(self.projects.is_empty(), |d| d.opacity(0.5))
                 .when(!self.cwd.is_empty(), |d| {
-                    d.child(crate::project_settings::project_icon(
-                        &self.appearance.get(&self.cwd).cloned().unwrap_or_default(),
-                        &self.cwd,
-                        12.,
-                    ))
+                    d.child(self.appearances.read(cx).mark(&self.cwd, 12.))
                 })
                 .child(div().truncate().child(project))
                 .child(icon("chevron-down", 12.).text_color(content(0.4)))
@@ -1513,16 +1494,17 @@ impl QuickComposer {
                     })
                     .children(options.into_iter().enumerate().map(|(ix, path)| {
                         self.option_row(("quick-project-option", ix), ix == self.highlight, cx)
-                            .aria_label(self.project_label(&path))
+                            .aria_label(self.project_label(&path, cx))
                             .flex()
                             .items_center()
                             .gap(px(10.))
-                            .child(crate::project_settings::project_icon(
-                                &self.appearance.get(&path).cloned().unwrap_or_default(),
-                                &path,
-                                12.,
-                            ))
-                            .child(div().min_w_0().truncate().child(self.project_label(&path)))
+                            .child(self.appearances.read(cx).mark(&path, 12.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(self.project_label(&path, cx)),
+                            )
                             .child(
                                 div()
                                     .ml_auto()
@@ -2128,7 +2110,6 @@ mod tests {
         let window = cx.add_window(|_, cx| {
             QuickComposer::new(
                 vec!["/work/app".into(), "/work/site".into()],
-                HashMap::new(),
                 Launch::choice(
                     "/work/app".into(),
                     Kind::Codex,

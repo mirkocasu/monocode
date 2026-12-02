@@ -243,7 +243,7 @@ impl Conversation {
                     }
                     Err(_) => {}
                 }
-                cx.emit(SessionChanged);
+                cx.emit(SessionChanged::Queue);
                 cx.notify();
             });
         })
@@ -363,7 +363,7 @@ impl Conversation {
             .completion()
             .update(cx, |completion, cx| completion.dismiss(cx));
         self.save_follow_ups(cx);
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Summary);
     }
     pub(super) fn draft_action(&mut self, send: bool, cx: &mut Context<Self>) {
         if self.is_remote() {
@@ -398,7 +398,7 @@ impl Conversation {
         self.transcript
             .update(cx, |view, cx| view.set_saved_draft(None, cx));
         self.save_follow_ups(cx);
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Summary);
     }
     pub(super) fn follow_up_delivered(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.follow_ups.sending.as_deref() == Some(id) {

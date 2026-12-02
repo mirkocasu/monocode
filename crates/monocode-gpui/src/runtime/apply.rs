@@ -47,7 +47,7 @@ impl Conversation {
             && this.summary.title != title
         {
             this.summary.title = title;
-            cx.emit(SessionChanged);
+            cx.emit(SessionChanged::Title);
         }
         if let Some(commands) = update.commands.filter(|_| source_selected) {
             this.composer.completion().update(cx, |completion, cx| {
@@ -217,7 +217,7 @@ impl Conversation {
                 }
                 this.turn.set_status(this.turn_status());
                 if before != this.needs_approval() {
-                    cx.emit(SessionChanged);
+                    cx.emit(SessionChanged::Marks);
                 }
                 cx.notify();
             });
@@ -230,7 +230,7 @@ impl Conversation {
                             decision: Decision::KeepOpen,
                         });
                     }
-                    cx.emit(SessionChanged);
+                    cx.emit(SessionChanged::Marks);
                     cx.notify();
                 },
             );
@@ -291,12 +291,12 @@ impl Conversation {
             this.refresh_git(cx);
             this.run_history_actions(cx);
             this.mono_flush_external(cx);
-            cx.emit(SessionChanged);
+            cx.emit(SessionChanged::Busy);
         } else if incoming_notification_input
             || mono_queue_changed
             || needed_approval != this.needs_approval()
         {
-            cx.emit(SessionChanged);
+            cx.emit(SessionChanged::Marks);
         }
         this.pump_follow_ups(cx);
         if composer_changed

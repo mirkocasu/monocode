@@ -169,7 +169,7 @@ impl Monos {
                     }
                     this.configure_chat(&id, cx);
                     this.refresh_cards(cx);
-                    cx.emit(Changed);
+                    cx.emit(Changed::Roster);
                     cx.notify();
                 }
             });

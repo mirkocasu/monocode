@@ -235,9 +235,6 @@ impl Shell {
                     this.error = Some(error.clone());
                 }
                 this.invalidate_chrome(cx);
-                if let Some(settings) = &this.settings {
-                    settings.update(cx, |_, cx| cx.notify());
-                }
                 cx.notify();
             },
         ));
@@ -1192,31 +1189,29 @@ impl Shell {
     fn bind_linked_activity(&mut self, cx: &mut Context<Self>) {
         self.observations.push(cx.subscribe(
             &self.notification_state.github,
-            |this, _, event, cx| {
-                match event {
-                    GithubActivityEvent::Acknowledged(seen) => {
-                        let seen = seen.clone();
-                        let store = this.store.clone();
-                        let previous = this.notification_state.linked_seen_writes.take();
-                        this.notification_state.linked_seen_writes =
-                            Some(cx.spawn(async move |_, cx| {
-                                if let Some(previous) = previous {
-                                    previous.await;
-                                }
-                                cx.background_executor()
-                                    .spawn(async move {
-                                        let _ = locked(&store)
-                                            .and_then(|s| github_activity::save_seen(&s, &seen));
-                                    })
-                                    .await;
-                            }));
-                    }
-                    GithubActivityEvent::Changed => {
-                        this.observe_linked_activity(cx);
-                        this.sync_linked_activity(cx);
-                    }
+            |this, _, event, cx| match event {
+                GithubActivityEvent::Acknowledged(seen) => {
+                    let seen = seen.clone();
+                    let store = this.store.clone();
+                    let previous = this.notification_state.linked_seen_writes.take();
+                    this.notification_state.linked_seen_writes =
+                        Some(cx.spawn(async move |_, cx| {
+                            if let Some(previous) = previous {
+                                previous.await;
+                            }
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let _ = locked(&store)
+                                        .and_then(|s| github_activity::save_seen(&s, &seen));
+                                })
+                                .await;
+                        }));
                 }
-                cx.notify();
+                GithubActivityEvent::Changed => {
+                    this.observe_linked_activity(cx);
+                    this.sync_linked_activity(cx);
+                    cx.notify();
+                }
             },
         ));
         let store = self.store.clone();
@@ -1796,6 +1791,31 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_first_poll_that_finds_nothing_still_primes_linked_activity(cx: &mut TestAppContext) {
+        let (window, _, _) = crate::shell::tests::window(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, cx| {
+                assert!(!shell.notification_state.linked_primed);
+                shell
+                    .notification_state
+                    .github
+                    .update(cx, |feed, cx| feed.poll(Vec::new(), cx));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert!(
+                    shell.notification_state.linked_primed,
+                    "activity found by the next poll is new and chimes"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn linked_activity_wakes_when_work_item_added_after_idling(cx: &mut TestAppContext) {
         let (window, a, _) = crate::shell::tests::window(cx);
         let visual = &mut VisualTestContext::from_window(window.into(), cx);
@@ -1833,7 +1853,7 @@ mod tests {
                 let chat = shell.sessions[&a].clone();
                 chat.update(cx, |chat, cx| {
                     chat.set_work_item(Some(item));
-                    cx.emit(crate::conversation::SessionChanged);
+                    cx.emit(crate::conversation::SessionChanged::Summary);
                 });
             })
             .unwrap();
@@ -1843,7 +1863,7 @@ mod tests {
                 assert_eq!(shell.notification_state.probe.linked_polls, 1);
                 let chat = shell.sessions[&a].clone();
                 chat.update(cx, |_, cx| {
-                    cx.emit(crate::conversation::SessionChanged);
+                    cx.emit(crate::conversation::SessionChanged::Summary);
                 });
             })
             .unwrap();
@@ -1881,7 +1901,7 @@ mod tests {
         cx.run_until_parked();
         view.update(cx, |chat, cx| {
             chat.settings_mut().worktree_cwd = Some("/work/habit-wt".into());
-            cx.emit(crate::conversation::SessionChanged);
+            cx.emit(crate::conversation::SessionChanged::Worktree);
             cx.emit(crate::conversation::ChooseFolder(
                 crate::ui::AnchorSlot::default(),
             ));

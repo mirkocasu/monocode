@@ -110,7 +110,7 @@ impl Inbox {
                         {
                             *old = item;
                         }
-                        this.recount_unread();
+                        this.recount_unread(cx);
                         this.actions.confirm_action = None;
                         this.load_detail(false, cx);
                         this.refresh(cx);
@@ -267,10 +267,10 @@ impl Inbox {
             let path = project.clone();
             menu_row(
                 format!("inbox-start-project-{ix}"),
-                self.project_label(&project.to_string_lossy()),
+                self.project_label(&project.to_string_lossy(), cx),
                 *project == self.actions.start_project,
             )
-            .child(self.project_mark(&project.to_string_lossy(), 14.))
+            .child(self.project_mark(&project.to_string_lossy(), 14., cx))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.actions.start_project = path.clone();
                 this.actions.project_picker = false;

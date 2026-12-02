@@ -8,6 +8,7 @@ mod activity;
 mod app_calls;
 mod app_log;
 mod app_menu;
+mod appearances;
 #[cfg(target_os = "macos")]
 mod appkit;
 mod arcade;

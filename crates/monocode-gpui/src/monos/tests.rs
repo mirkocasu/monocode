@@ -3335,3 +3335,56 @@ fn mono_document_and_session_cards_are_one_line_like_react(cx: &mut TestAppConte
     assert_eq!(session.size.height, px(40.));
     assert!(session.size.width <= px(384.));
 }
+
+#[gpui::test]
+fn a_streaming_chat_notifies_the_monos_only_when_what_they_show_changes(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.run_until_parked();
+    let chat = s
+        .manager
+        .read_with(cx, |m, _| m.roster.chats[&s.id].clone());
+    chat.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let (count, _observe) = notifications(&s, cx);
+    for _ in 0..3 {
+        chat.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        *count.lock().unwrap(),
+        0,
+        "streamed updates leave the Monos"
+    );
+    chat.update(cx, |chat, cx| {
+        chat.set_busy_for_test(true);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        *count.lock().unwrap(),
+        1,
+        "a turn starting shows on the Mono"
+    );
+}
+
+#[gpui::test]
+fn a_chat_change_tells_the_shell_which_chat_changed(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.run_until_parked();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let _events = cx.update(|cx| {
+        cx.subscribe(&s.manager, move |_, change: &Changed, _| {
+            log.lock().unwrap().push(match change {
+                Changed::Roster => None,
+                Changed::Chat(view) => Some(view.entity_id()),
+            });
+        })
+    });
+    let chat = s.manager.update(cx, |m, cx| {
+        let id = s.id.clone();
+        m.chat_changed(&id, cx);
+        m.roster.chats[&s.id].entity_id()
+    });
+    assert_eq!(seen.lock().unwrap().as_slice(), [Some(chat)]);
+}

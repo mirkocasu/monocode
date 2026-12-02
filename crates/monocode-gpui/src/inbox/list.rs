@@ -1,5 +1,5 @@
 use super::{
-    Inbox,
+    Event, Inbox,
     detail::{Linked, attention_label, status_color, status_icon},
     ui::{action, caption, menu_row, message, provider_mark, sentence, sentence_plural},
 };
@@ -143,13 +143,17 @@ impl Inbox {
         self.list.unread
     }
 
-    pub(super) fn recount_unread(&mut self) {
-        self.list.unread = self.list.state.seen.unread_count(&self.list.snapshot.items);
+    pub(super) fn recount_unread(&mut self, cx: &mut Context<Self>) {
+        let unread = self.list.state.seen.unread_count(&self.list.snapshot.items);
+        if self.list.unread != unread {
+            self.list.unread = unread;
+            cx.emit(Event::UnreadChanged);
+        }
     }
 
     pub(super) fn mark_seen(&mut self, item: &Item, cx: &mut Context<Self>) {
         self.list.state.seen.mark(item);
-        self.recount_unread();
+        self.recount_unread(cx);
         self.save(cx);
     }
 
@@ -201,7 +205,7 @@ impl Inbox {
                 }
                 let snapshot = merge(&this.list.snapshot, snapshot);
                 this.list.state.seen.seed(&snapshot.items);
-                this.set_snapshot(snapshot);
+                this.set_snapshot(snapshot, cx);
                 this.connections_service.update(cx, |connections, cx| {
                     connections.record(&this.list.snapshot, cx)
                 });
@@ -228,7 +232,7 @@ impl Inbox {
                     .state
                     .seen
                     .prune(&this.list.snapshot, monocode_core::time::now_ms() as i64);
-                this.recount_unread();
+                this.recount_unread(cx);
                 if let Some(source) = fallback_source(&this.list.snapshot, this.list.state.source) {
                     this.list.state.source = source;
                 }
@@ -256,7 +260,7 @@ impl Inbox {
         cx.notify();
     }
 
-    pub(super) fn set_snapshot(&mut self, snapshot: Snapshot) {
+    pub(super) fn set_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
         self.list.item_index = snapshot
             .items
             .iter()
@@ -264,7 +268,7 @@ impl Inbox {
             .map(|(ix, item)| (item.key(), ix))
             .collect();
         self.list.snapshot = snapshot;
-        self.recount_unread();
+        self.recount_unread(cx);
     }
 
     /// Rows are assigned to the active checkout, so a fetch made for another
@@ -467,7 +471,7 @@ impl Inbox {
                                 this.list.state.seen.mark(item);
                             }
                         }
-                        this.recount_unread();
+                        this.recount_unread(cx);
                         this.save(cx);
                         cx.notify();
                     },
@@ -598,7 +602,7 @@ impl Inbox {
         } else if !item.repo.is_empty() {
             item.repo.clone()
         } else {
-            self.project_label(&item.project_path)
+            self.project_label(&item.project_path, cx)
         };
         let attention = attention_label(&item.attention_reason);
         div()
@@ -678,7 +682,7 @@ impl Inbox {
                             .text_size(px(11.))
                             .text_color(content(0.45))
                             .when(!tracker && !item.project_path.is_empty(), |d| {
-                                d.child(self.project_mark(&item.project_path, 12.))
+                                d.child(self.project_mark(&item.project_path, 12., cx))
                             })
                             .child(div().min_w_0().truncate().child(source)),
                     )
@@ -812,10 +816,10 @@ impl Inbox {
                 rows.push(
                     menu_row(
                         format!("inbox-project-filter-{ix}"),
-                        self.project_label(&key),
+                        self.project_label(&key, cx),
                         !f.hidden_projects.contains(&key),
                     )
-                    .child(self.project_mark(&key, 12.))
+                    .child(self.project_mark(&key, 12., cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         toggle(&mut this.list.state.filters.hidden_projects, key.clone());
                         this.filters_changed(false, cx);
