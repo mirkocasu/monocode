@@ -458,6 +458,8 @@ fn main() {
             cx.set_prompt_builder(modal::prompt_builder);
             explorer::bind(cx);
             history::bind(cx);
+            automations::bind(cx);
+            notes::bind(cx);
             diff_view::bind(cx);
             fonts::init(cx);
             terminal::bind(cx);

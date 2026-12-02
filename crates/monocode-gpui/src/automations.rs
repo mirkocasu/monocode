@@ -10,8 +10,8 @@ use crate::{
     theme::*,
 };
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Role, SharedString,
-    Subscription, Window, div, prelude::*, px, rgb,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyBinding, Role,
+    SharedString, Subscription, Window, actions, div, prelude::*, px, rgb,
 };
 use monocode_core::{
     agent::control,
@@ -42,6 +42,13 @@ fn trigger_mark(kind: &str, side: f32) -> AnyElement {
             .into_any_element();
     }
     crate::inbox::provider_icon(provider, side, 0.65).into_any_element()
+}
+
+actions!(automations, [Dismiss]);
+
+/// Escape steps back one level: open pickers, then the editor, then the view.
+pub(crate) fn bind(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("escape", Dismiss, Some("Automations"))]);
 }
 
 pub(crate) enum Event {
@@ -1087,28 +1094,23 @@ impl Render for Automations {
             .flex()
             .flex_col()
             .text_color(content(1.))
-            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
-                    // Let the trigger menu close its active submenu first.
-                    if this.trigger_menu.is_some() {
-                        cx.propagate();
-                        return;
-                    }
-                    if this.choice.is_some()
-                        || this.models.is_some()
-                        || this.project_picker.is_some()
-                    {
-                        this.choice = None;
-                        this.models = None;
-                        this.project_picker = None;
-                    } else if this.editor.is_some() && !this.gallery {
-                        this.leave_editor(window, cx);
-                    } else {
-                        cx.emit(Event::Close);
-                    }
-                    cx.stop_propagation();
-                    cx.notify();
+            .key_context("Automations")
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+                // The trigger menu closes its active submenu first.
+                if this.trigger_menu.is_some() {
+                    cx.propagate();
+                    return;
                 }
+                if this.choice.is_some() || this.models.is_some() || this.project_picker.is_some() {
+                    this.choice = None;
+                    this.models = None;
+                    this.project_picker = None;
+                } else if this.editor.is_some() && !this.gallery {
+                    this.leave_editor(window, cx);
+                } else {
+                    cx.emit(Event::Close);
+                }
+                cx.notify();
             }))
             .child(
                 div().flex_1().min_h_0().flex().child(aside).child(
@@ -1222,6 +1224,45 @@ impl Render for Automations {
 mod tests {
     use super::*;
     use gpui::{TestAppContext, WindowHandle};
+
+    #[gpui::test]
+    fn escape_leaves_the_editor_before_closing_automations(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::input::bind(cx);
+            bind(cx);
+        });
+        let (window, saved) = open(cx);
+        let closed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = closed.clone();
+        let subscription = window
+            .update(cx, |view, window, cx| {
+                view.select(saved[0].id.clone(), cx);
+                window.focus(&view.focus, cx);
+                cx.subscribe(&cx.entity(), move |_, _, event: &Event, _| {
+                    if matches!(event, Event::Close) {
+                        seen.set(true);
+                    }
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(view.editor.is_some() && !view.gallery)
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "escape");
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(view.editor.is_none() && view.gallery)
+            })
+            .unwrap();
+        assert!(!closed.get());
+        cx.simulate_keystrokes(window.into(), "escape");
+        assert!(closed.get());
+        drop(subscription);
+    }
 
     fn open(cx: &mut TestAppContext) -> (WindowHandle<Automations>, Vec<Automation>) {
         let database = Database::new(

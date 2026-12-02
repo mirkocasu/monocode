@@ -12,11 +12,18 @@ use crate::{
 };
 use gpui::{
     AnyElement, App, ClipboardItem, Context, CursorStyle, Entity, EventEmitter, ExternalPaths,
-    FocusHandle, Focusable, FontWeight, MouseButton, Role, Subscription, Task, Window, div,
-    prelude::*, px,
+    FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton, Role, Subscription, Task, Window,
+    actions, div, prelude::*, px,
 };
 use monocode_core::notes::{self, Note};
 use std::{collections::HashMap, path::PathBuf, time::Duration};
+
+actions!(notes, [Dismiss]);
+
+/// Escape closes the project picker, then saves and closes Notes.
+pub(crate) fn bind(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("escape", Dismiss, Some("Notes"))]);
+}
 
 pub(crate) enum Event {
     Close,
@@ -1212,6 +1219,18 @@ impl gpui::Render for Notes {
             .flex()
             .flex_col()
             .text_color(content(1.))
+            .key_context("Notes")
+            .on_action(cx.listener(|this, _: &Dismiss, _, cx| {
+                if this.project_open {
+                    this.project_open = false;
+                } else {
+                    this.flush(cx);
+                    if !this.dirty {
+                        cx.emit(Event::Close);
+                    }
+                }
+                cx.notify();
+            }))
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 let key = event.keystroke.key.as_str();
                 if key == "enter"
@@ -1221,17 +1240,6 @@ impl gpui::Render for Notes {
                     this.flush(cx);
                     window.focus(&this.query.focus_handle(cx), cx);
                     cx.stop_propagation();
-                } else if key == "escape" {
-                    if this.project_open {
-                        this.project_open = false;
-                    } else {
-                        this.flush(cx);
-                        if !this.dirty {
-                            cx.emit(Event::Close);
-                        }
-                    }
-                    cx.stop_propagation();
-                    cx.notify();
                 } else if (event.keystroke.modifiers.platform || event.keystroke.modifiers.control)
                     && key == "s"
                 {
@@ -1316,6 +1324,36 @@ fn relative_time(at: i64) -> String {
 mod tests {
     use super::*;
     use gpui::{TestAppContext, WindowHandle};
+
+    #[gpui::test]
+    fn escape_closes_the_project_picker_before_the_notes(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::input::bind(cx);
+            bind(cx);
+        });
+        let window = open(cx, 1);
+        let closed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = closed.clone();
+        let subscription = window
+            .update(cx, |notes, window, cx| {
+                notes.project_open = true;
+                window.focus(&notes.query.focus_handle(cx), cx);
+                cx.subscribe(&cx.entity(), move |_, _, event: &Event, _| {
+                    if matches!(event, Event::Close) {
+                        seen.set(true);
+                    }
+                })
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "escape");
+        window
+            .update(cx, |notes, _, _| assert!(!notes.project_open))
+            .unwrap();
+        assert!(!closed.get());
+        cx.simulate_keystrokes(window.into(), "escape");
+        assert!(closed.get());
+        drop(subscription);
+    }
 
     fn note(id: &str, title: &str, body: &str) -> Note {
         Note {
