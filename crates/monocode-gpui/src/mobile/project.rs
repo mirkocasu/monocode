@@ -338,7 +338,12 @@ pub(crate) fn git_action(
     root: &Path,
     params: &Value,
     chosen: Option<(Kind, Option<String>)>,
+    cancel: Arc<AtomicBool>,
 ) -> Result<Value, String> {
+    use std::sync::atomic::Ordering;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
     // The harness picked in the phone's composer writes the commit message and
     // pull request, as the desktop's panel uses its session's.
     let preferred = params["harness"]
@@ -372,11 +377,8 @@ pub(crate) fn git_action(
         "generate" => {
             let harness =
                 harness().ok_or("No provider CLI is installed to write a commit message.")?;
-            let message = crate::git_actions::generate_commit_message(
-                harness,
-                root.to_path_buf(),
-                Arc::new(AtomicBool::new(false)),
-            )?;
+            let message =
+                crate::git_actions::generate_commit_message(harness, root.to_path_buf(), cancel)?;
             Ok(json!({ "message": message }))
         }
         "commit" => {
@@ -387,6 +389,9 @@ pub(crate) fn git_action(
                 crate::git_actions::commit_and_push(root, message, false, push)
             })?;
             if create_pr {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Cancelled".into());
+                }
                 Ok(json!({ "url": create_pr_url(root, harness())? }))
             } else {
                 Ok(json!({}))
@@ -396,6 +401,9 @@ pub(crate) fn git_action(
         "pr" => {
             if scm::diff_index(root)?.ahead > 0 {
                 crate::git_status::mutate(root, || scm::push(root))?;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Cancelled".into());
             }
             Ok(json!({ "url": create_pr_url(root, harness())? }))
         }
@@ -966,9 +974,12 @@ mod tests {
         assert_eq!(status["remote"], false);
         assert_eq!(status["canGenerate"], true);
 
-        git_action(root, &json!({ "action": "stageAll" }), None).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        git_action(root, &json!({ "action": "stageAll" }), None, cancel.clone()).unwrap();
         assert_eq!(changes(root, None).unwrap()["files"][0]["staged"], true);
-        assert!(git_action(root, &json!({ "action": "nope" }), None).is_err());
+        assert!(git_action(root, &json!({ "action": "nope" }), None, cancel).is_err());
+        let cancelled = Arc::new(AtomicBool::new(true));
+        assert!(git_action(root, &json!({ "action": "stageAll" }), None, cancelled).is_err());
         assert!(resolve_root(root, Some("/not/a/worktree")).is_err());
         assert_eq!(worktrees(root).unwrap()["worktrees"], json!([]));
     }

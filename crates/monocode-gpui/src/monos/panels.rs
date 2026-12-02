@@ -509,7 +509,12 @@ impl LookEditor {
                 },
             ),
             cx.subscribe(&name, |this, input, _: &input::Changed, cx| {
-                this.mono.name = input.read(cx).text().chars().take(40).collect();
+                this.mono.name = input
+                    .read(cx)
+                    .text()
+                    .chars()
+                    .take(monocode_core::mono::MAX_NAME_LEN)
+                    .collect();
                 cx.emit(LookChanged {
                     mono: this.mono.clone(),
                 });
@@ -963,7 +968,7 @@ impl Monos {
         if key == Field::Name {
             self.observations
                 .push(cx.subscribe(&field, |this, input, _: &input::Changed, cx| {
-                    let name = input.read(cx).text().trim().chars().take(40).collect();
+                    let name = monocode_core::mono::clean_name(input.read(cx).text());
                     this.rename(name, cx);
                 }));
         } else if key.read_by_page() {

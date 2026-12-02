@@ -14,12 +14,41 @@ use serde_json::{Value, json};
 impl Monos {
     /// The Overview as data, read from what the desktop already holds: the
     /// contributions as last loaded (a first look starts them loading), the
-    /// Mono's sessions (`views`), and its habits, read from disk for a
-    /// Mono that isn't the one open here.
+    /// Mono's sessions (`views`), and its habits, loaded on the background
+    /// executor when this Mono isn't the active one.
     pub(crate) fn mobile_profile(
         &mut self,
         id: &str,
+        views: Vec<MonoSession>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Task<Result<Value, String>> {
+        if self.roster.get(id).is_none() {
+            return gpui::Task::ready(Err("Mono is no longer available".into()));
+        }
+        if self.active.as_deref() == Some(id) {
+            let habits = self.habits.clone();
+            return gpui::Task::ready(self.build_mobile_profile(id, &views, &habits, cx));
+        }
+        let root = self.root.clone();
+        let target = id.to_owned();
+        let load = cx
+            .background_executor()
+            .spawn(async move { habits::load(&root, &target).unwrap_or_default() });
+        let id = id.to_owned();
+        cx.spawn(async move |this, cx| {
+            let habits = load.await;
+            this.update(cx, |this, cx| {
+                this.build_mobile_profile(&id, &views, &habits, cx)
+            })
+            .unwrap_or_else(|_| Err("Mono is no longer available".into()))
+        })
+    }
+
+    fn build_mobile_profile(
+        &mut self,
+        id: &str,
         views: &[MonoSession],
+        habits: &[Habit],
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
         let mono = self
@@ -31,12 +60,7 @@ impl Monos {
         let today = Local::now().date_naive();
         let (days, merged_today) = self.contributions_for(&mono, today, cx);
         let today_stats = days.last().copied();
-        let habits: Vec<Habit> = if self.active.as_deref() == Some(id) {
-            self.habits.clone()
-        } else {
-            habits::load(&self.root, id).unwrap_or_default()
-        };
-        let profile = self.profile(&mono, views, &habits, now, today, cx);
+        let profile = self.profile(&mono, views, habits, now, today, cx);
         let mut documents = mono.documents.clone();
         documents.sort_by_key(|d| std::cmp::Reverse(d.updated_at.max(d.created_at)));
 
@@ -136,16 +160,14 @@ impl Monos {
             .get_mut(id)
             .ok_or("Mono is no longer available")?;
         if let Some(name) = params["name"].as_str() {
-            mono.name = name.trim().chars().take(40).collect();
+            mono.set_name(name);
         }
         if let Some(mascot) = params["mascot"].as_str() {
-            if !MASCOTS.contains(&mascot) {
-                return Err("Unknown mascot".into());
-            }
-            mono.mascot = mascot.into();
+            mono.set_mascot(mascot)?;
         }
         if let Some(color) = params["color"].as_str() {
-            mono.color = crate::theme::parse_hex(color).ok_or("Unknown colour")?;
+            let parsed = crate::theme::parse_hex(color).ok_or("Unknown colour")?;
+            mono.set_color(parsed)?;
         }
         // The model and effort for sessions it starts; null inherits its own.
         if let Some(value) = params.get("subsessions") {
@@ -242,5 +264,113 @@ impl Monos {
             }
             result
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use monocode_core::store::Store;
+
+    fn test_dir(prefix: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("{prefix}-{}", monocode_core::util::ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[gpui::test]
+    fn mobile_update_uses_shared_validation_rules(cx: &mut TestAppContext) {
+        let dir = test_dir("monocode-monos-mobile-val");
+        let store = std::sync::Arc::new(std::sync::Mutex::new(
+            Store::open(&dir.join("db.sqlite")).unwrap(),
+        ));
+        let prefs = crate::settings::Preferences::default();
+        let manager = cx.new(|cx| {
+            Monos::new(
+                store,
+                gpui::WeakEntity::new_invalid(),
+                prefs,
+                None,
+                crate::ui::AnchorSlot::default(),
+                cx,
+            )
+        });
+        let id = manager.update(cx, |m, cx| {
+            m.mobile_create(cx).unwrap()["monoId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        });
+        cx.run_until_parked();
+        manager.update(cx, |m, cx| {
+            assert!(
+                m.mobile_update(&id, &json!({"mascot": "not-a-mascot"}), cx)
+                    .is_err()
+            );
+            assert!(
+                m.mobile_update(&id, &json!({"color": "not-hex"}), cx)
+                    .is_err()
+            );
+            let long = format!("  {}  ", "a".repeat(60));
+            m.mobile_update(
+                &id,
+                &json!({"name": long, "mascot": MASCOTS[0], "color": "#112233"}),
+                cx,
+            )
+            .unwrap();
+            let mono = m.roster.get(&id).unwrap();
+            assert_eq!(mono.name.chars().count(), monocode_core::mono::MAX_NAME_LEN);
+            assert_eq!(mono.color, 0x112233);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn mobile_profile_loads_non_active_mono_habits_off_ui_thread(cx: &mut TestAppContext) {
+        let dir = test_dir("monocode-monos-mobile-prof");
+        let store = std::sync::Arc::new(std::sync::Mutex::new(
+            Store::open(&dir.join("db.sqlite")).unwrap(),
+        ));
+        let prefs = crate::settings::Preferences::default();
+        let manager = cx.new(|cx| {
+            Monos::new(
+                store,
+                gpui::WeakEntity::new_invalid(),
+                prefs,
+                None,
+                crate::ui::AnchorSlot::default(),
+                cx,
+            )
+        });
+        let id = manager.update(cx, |m, _| {
+            let id = m.roster.create(Vec::new()).id.clone();
+            let habit = Habit::new(
+                "Morning check".into(),
+                "Check CI".into(),
+                habits::Schedule::default(),
+                1_000,
+            )
+            .unwrap();
+            habits::update(&m.root, &id, |list| {
+                list.push(habit.clone());
+                Ok(())
+            })
+            .unwrap();
+            assert_ne!(m.active.as_deref(), Some(id.as_str()));
+            id
+        });
+        let task = manager.update(cx, |m, cx| m.mobile_profile(&id, Vec::new(), cx));
+        let (tx, rx) = async_channel::bounded(1);
+        cx.spawn(|_| async move {
+            let _ = tx.send(task.await).await;
+        })
+        .detach();
+        cx.run_until_parked();
+        let profile = rx.try_recv().unwrap().unwrap();
+        assert_eq!(profile["habits"].as_array().unwrap().len(), 1);
+        assert_eq!(profile["habits"][0]["name"], "Morning check");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

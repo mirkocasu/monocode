@@ -44,7 +44,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<Entity<Conversation>> {
         if let Some(view) = self.sessions.get(&id) {
-            return Some(view.clone());
+            let view = view.clone();
+            self.arm_mobile_watches_for_session(id, cx);
+            return Some(view);
         }
         let summary = self.session_summaries.get(&id)?.clone();
         self.add_loaded(summary, cx);
@@ -78,6 +80,7 @@ impl Shell {
             }
             let view = self.sessions.get(&id).cloned();
             if view.is_some_and(|view| view.update(cx, |chat, cx| chat.unload_history(cx))) {
+                self.invalidate_mobile_watch_saved(id);
                 count -= 1;
                 bytes = bytes.saturating_sub(weight);
             }

@@ -17,11 +17,12 @@ use monocode_core::{
         ToolCall, ToolState,
         tasks::{Panel, PanelKind, TaskStatus},
     },
-    transcript::{Interjection, Role as RowRole, Row, decode_tool, message_end, turn_after},
+    transcript::{Interjection, Role as RowRole, Row, message_end, turn_after},
 };
 use serde_json::{Map, Value, json};
 use std::{
     collections::{HashMap, VecDeque},
+    hash::{Hash, Hasher},
     sync::Arc,
 };
 
@@ -137,47 +138,251 @@ fn turns(source: &Source) -> Vec<Turn> {
     out
 }
 
+/// Precomputed turn ranges for a transcript snapshot so callers read IDs and
+/// build turn JSON in one scan.
+pub(crate) struct TurnList {
+    turns: Vec<Turn>,
+    ids: Vec<String>,
+}
+
+/// Settled built turns keyed by turn ID, reused across streaming pushes while
+/// only the active turn changes.
+#[derive(Default)]
+pub(crate) struct TurnCache {
+    entries: HashMap<String, CachedTurn>,
+    #[cfg(test)]
+    pub(crate) builds: usize,
+}
+
+struct CachedTurn {
+    fingerprint: u64,
+    turn: Arc<Value>,
+}
+
+/// Computes turn boundaries once for [`TurnList::ids`], [`TurnList::build`] and
+/// [`TurnList::build_cached`].
+pub(crate) fn prepare(source: &Source) -> TurnList {
+    let turns = turns(source);
+    let ids = turns.iter().map(Turn::id).collect();
+    TurnList { turns, ids }
+}
+
+impl TurnList {
+    pub(crate) fn ids(&self) -> &[String] {
+        &self.ids
+    }
+
+    pub(crate) fn build(&self, source: &Source, range: std::ops::Range<usize>) -> Vec<Value> {
+        let end = range.end.min(self.turns.len());
+        let start = range.start.min(end);
+        (start..end)
+            .map(|index| build_turn(source, &self.turns, index))
+            .collect()
+    }
+
+    pub(crate) fn build_cached(
+        &self,
+        source: &Source,
+        range: std::ops::Range<usize>,
+        cache: &mut TurnCache,
+    ) -> Vec<Arc<Value>> {
+        let end = range.end.min(self.turns.len());
+        let start = range.start.min(end);
+        let mut out = Vec::with_capacity(end.saturating_sub(start));
+        for index in start..end {
+            let id = &self.ids[index];
+            let settleable = !is_live_turn(source, &self.turns, index)
+                && !(index + 1 == self.turns.len() && !source.pending.is_empty());
+            if settleable {
+                let fp = turn_fingerprint(source, &self.turns[index]);
+                if let Some(entry) = cache.entries.get(id)
+                    && entry.fingerprint == fp
+                {
+                    out.push(Arc::clone(&entry.turn));
+                    continue;
+                }
+                #[cfg(test)]
+                {
+                    cache.builds += 1;
+                }
+                let built = Arc::new(build_turn(source, &self.turns, index));
+                cache.entries.insert(
+                    id.clone(),
+                    CachedTurn {
+                        fingerprint: fp,
+                        turn: Arc::clone(&built),
+                    },
+                );
+                out.push(built);
+            } else {
+                #[cfg(test)]
+                {
+                    cache.builds += 1;
+                }
+                cache.entries.remove(id);
+                out.push(Arc::new(build_turn(source, &self.turns, index)));
+            }
+        }
+        if cache.entries.len() > self.ids.len().saturating_add(16) {
+            let active: std::collections::HashSet<&str> =
+                self.ids.iter().map(String::as_str).collect();
+            cache.entries.retain(|id, _| active.contains(id.as_str()));
+        }
+        out
+    }
+}
+
+fn is_live_turn(source: &Source, turns: &[Turn], index: usize) -> bool {
+    // A run that has finished stays settled while the desktop is busy
+    // taking the next message in, before that message has a row; else
+    // its reply would fold back into the live status for a moment.
+    let finished = turns[index]
+        .runs
+        .last()
+        .and_then(|&run| info(source, run))
+        .is_some_and(|info| info.completed_at.is_some());
+    source.busy && index + 1 == turns.len() && !finished
+}
+
+fn build_turn(source: &Source, turns: &[Turn], index: usize) -> Value {
+    let live = is_live_turn(source, turns, index);
+    let mut turn = if let Some(name) = source.mono {
+        mono_turn(source, &turns[index], live, name)
+    } else {
+        agent_turn(source, &turns[index], live)
+    };
+    if index + 1 == turns.len()
+        && let Some(items) = turn["items"].as_array_mut()
+    {
+        items.extend(source.pending.iter().map(|pending| {
+            json!({
+                "type": "notice",
+                "id": format!("input:{}", pending.request_id),
+                "text": format!("Waiting for approval on desktop: {}", pending.label),
+            })
+        }));
+    }
+    turn
+}
+
+fn hash_value(value: &Value, state: &mut impl Hasher) {
+    std::mem::discriminant(value).hash(state);
+    match value {
+        Value::Null => {}
+        Value::Bool(v) => v.hash(state),
+        Value::Number(v) => v.to_string().hash(state),
+        Value::String(v) => v.hash(state),
+        Value::Array(items) => {
+            items.len().hash(state);
+            for item in items {
+                hash_value(item, state);
+            }
+        }
+        Value::Object(map) => {
+            map.len().hash(state);
+            for (k, v) in map {
+                k.hash(state);
+                hash_value(v, state);
+            }
+        }
+    }
+}
+
+fn turn_fingerprint(source: &Source, turn: &Turn) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    source.cwd.hash(&mut hasher);
+    source.harness.hash(&mut hasher);
+    source.mono.hash(&mut hasher);
+    let rows = source.rows;
+    let first = turn.runs[0];
+    let stamp = (first.prompt..first.key)
+        .find(|&i| rows[i].first && rows[i].role == RowRole::User)
+        .unwrap_or(first.prompt);
+    let stamp_at = rows
+        .get(stamp)
+        .filter(|_| dates::mono_opens_stretch(rows, stamp))
+        .and_then(|row| row.sent_at);
+    stamp_at.hash(&mut hasher);
+    let mut has_choices = false;
+    let mut has_launches = false;
+    turn.runs.len().hash(&mut hasher);
+    for &run in &turn.runs {
+        run.prompt.hash(&mut hasher);
+        run.key.hash(&mut hasher);
+        run.end.hash(&mut hasher);
+        if let Some(info) = source.turns.get(&run.key) {
+            true.hash(&mut hasher);
+            info.started_at.hash(&mut hasher);
+            info.completed_at.hash(&mut hasher);
+            info.duration_ms.hash(&mut hasher);
+            info.provider.hash(&mut hasher);
+            info.model.hash(&mut hasher);
+            if let Some(m) = info.metrics {
+                true.hash(&mut hasher);
+                m.input_tokens.hash(&mut hasher);
+                m.output_tokens.hash(&mut hasher);
+                m.cache_read_tokens.hash(&mut hasher);
+                m.cache_write_tokens.hash(&mut hasher);
+                m.cache_hit_percent.map(f64::to_bits).hash(&mut hasher);
+            } else {
+                false.hash(&mut hasher);
+            }
+        } else {
+            false.hash(&mut hasher);
+        }
+        for row in &rows[run.prompt..run.end] {
+            row.role.as_str().hash(&mut hasher);
+            row.first.hash(&mut hasher);
+            row.sent_at.hash(&mut hasher);
+            row.text.hash(&mut hasher);
+            has_choices |= matches!(row.role, RowRole::MonoCard | RowRole::MonoNote);
+            has_launches |= matches!(row.role, RowRole::MonoLaunch | RowRole::Tool);
+        }
+    }
+    if has_choices
+        && let Some(last_end) = turn.runs.last().map(|r| r.end)
+        && let Some(reply_at) = (last_end..rows.len())
+            .find(|&i| (i == 0 || rows[i].first) && rows[i].role == RowRole::User)
+    {
+        let reply_end = message_end(rows, reply_at);
+        for row in &rows[reply_at..reply_end] {
+            row.text.hash(&mut hasher);
+        }
+    }
+    if has_launches && source.mono.is_some() {
+        let mut keys: Vec<i64> = source.launches.keys().copied().collect();
+        keys.sort_unstable();
+        keys.len().hash(&mut hasher);
+        for id in keys {
+            id.hash(&mut hasher);
+            hash_value(&source.launches[&id], &mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
 /// Every turn's stable ID in order. An ID is its first row's index, which
 /// appends never move.
-pub(crate) fn turn_ids(source: &Source) -> Vec<String> {
-    turns(source).iter().map(Turn::id).collect()
+#[cfg(test)]
+fn turn_ids(source: &Source) -> Vec<String> {
+    prepare(source).ids
 }
 
 /// turns[range] as the phone's `Turn` objects.
-pub(crate) fn build(source: &Source, range: std::ops::Range<usize>) -> Vec<Value> {
-    let turns = turns(source);
-    let end = range.end.min(turns.len());
-    let start = range.start.min(end);
-    (start..end)
-        .map(|index| {
-            // A run that has finished stays settled while the desktop is busy
-            // taking the next message in, before that message has a row; else
-            // its reply would fold back into the live status for a moment.
-            let finished = turns[index]
-                .runs
-                .last()
-                .and_then(|&run| info(source, run))
-                .is_some_and(|info| info.completed_at.is_some());
-            let live = source.busy && index + 1 == turns.len() && !finished;
-            let mut turn = if let Some(name) = source.mono {
-                mono_turn(source, &turns[index], live, name)
-            } else {
-                agent_turn(source, &turns[index], live)
-            };
-            if index + 1 == turns.len()
-                && let Some(items) = turn["items"].as_array_mut()
-            {
-                items.extend(source.pending.iter().map(|pending| {
-                    json!({
-                        "type": "notice",
-                        "id": format!("input:{}", pending.request_id),
-                        "text": format!("Waiting for approval on desktop: {}", pending.label),
-                    })
-                }));
-            }
-            turn
-        })
-        .collect()
+#[cfg(test)]
+fn build(source: &Source, range: std::ops::Range<usize>) -> Vec<Value> {
+    prepare(source).build(source, range)
+}
+
+/// The last user or assistant message's text without materialising earlier rows.
+pub(crate) fn last_message_text(rows: &[Row]) -> String {
+    let Some(at) = (0..rows.len()).rev().find(|&at| {
+        (at == 0 || rows[at].first) && matches!(rows[at].role, RowRole::User | RowRole::Assistant)
+    }) else {
+        return String::new();
+    };
+    let end = message_end(rows, at);
+    joined(&rows[at..end])
 }
 
 /// mobileMessages: the last 200 user and assistant messages.
@@ -253,9 +458,9 @@ fn mono_card(rows: &[Row], at: usize, end: usize) -> Option<Value> {
             let mut item =
                 object(json!({"type": "choices", "id": format!("r{at}"), "options": options}));
             // The reply sent after it answers it, as on the desktop.
-            let reply = messages_in(rows, end, rows.len())
-                .find(|&(at, _)| rows[at].role == RowRole::User)
-                .map(|(at, end)| joined(&rows[at..end]));
+            let reply = (end..rows.len())
+                .find(|&i| (i == 0 || rows[i].first) && rows[i].role == RowRole::User)
+                .map(|i| joined(&rows[i..message_end(rows, i)]));
             put(&mut item, "chosen", reply);
             Some(Value::Object(item))
         }
@@ -419,22 +624,24 @@ fn phase(
 ) -> Value {
     let rows = source.rows;
     let mut steps = Vec::new();
+    let mut call_ix = 0;
     for (at, end) in messages_in(rows, group.start, group.last + 1) {
         if activity.at(at).is_none_or(|g| g.start != group.start) {
             continue;
         }
-        let text = joined(&rows[at..end]);
         let step = if rows[at].role == RowRole::Tool {
-            let Some(call) = decode_tool(&text) else {
+            let Some(call) = group.calls.get(call_ix) else {
                 continue;
             };
+            call_ix += 1;
             let mut step =
-                object(json!({"id": format!("r{at}"), "label": tool_label(&call, source.cwd)}));
+                object(json!({"id": format!("r{at}"), "label": tool_label(call, source.cwd)}));
             if matches!(call.state, ToolState::Failed | ToolState::Cancelled) {
                 step.insert("failed".into(), true.into());
             }
             step
         } else {
+            let text = joined(&rows[at..end]);
             let summary = desk::tasks::prose_summary(&text);
             object(json!({
                 "id": format!("r{at}"),
@@ -471,7 +678,7 @@ fn lone_phase(source: &Source, at: usize, call: &ToolCall) -> Value {
     })
 }
 
-fn task_list(at: usize, call: &ToolCall) -> Option<Value> {
+fn task_list(at: usize, call: &Presented) -> Option<Value> {
     let Some(Panel::Tasks(list)) = call.panel() else {
         return None;
     };
@@ -599,7 +806,7 @@ fn agent_turn(source: &Source, turn: &Turn, live: bool) -> Value {
             continue;
         }
         if *role == RowRole::Tool {
-            let Some(call) = decode_tool(&joined(&rows[at..end])) else {
+            let Some(call) = desk::presented::read(rows, at) else {
                 continue;
             };
             if let Some(list) = task_list(at, &call) {
@@ -691,6 +898,7 @@ fn mono_turn(source: &Source, turn: &Turn, live: bool, name: &str) -> Value {
     let mut by_row = HashMap::new();
     let mut reacted = false;
     let mut standalone = true;
+    let mut has_prose = false;
     let mut copy = Vec::new();
     for &run in &turn.runs {
         let before = items.len();
@@ -698,10 +906,18 @@ fn mono_turn(source: &Source, turn: &Turn, live: bool, name: &str) -> Value {
         standalone &= items.len() == before;
         let run_live = live && run.end == rows.len();
         let internal = projection::internal_run(rows, run.key);
+        let last_work = (run.key..run.end).rfind(|&i| {
+            rows[i].first
+                && (matches!(rows[i].role, RowRole::Tool | RowRole::Reasoning)
+                    || (internal && rows[i].role == RowRole::Assistant))
+        });
+        let mut saw_non_reasoning = false;
         for (at, end) in messages_in(rows, run.key, run.end) {
             let role = &rows[at].role;
-            let text = joined(&rows[at..end]);
+            let opening = !internal && !saw_non_reasoning;
+            saw_non_reasoning |= *role != RowRole::Reasoning;
             if *role == RowRole::Assistant {
+                let text = joined(&rows[at..end]);
                 if let Some(emoji) = projection::reaction(&text) {
                     // MonoReactionBadge: the emoji sits on the message it answers.
                     let prompt = projection::reaction_target(rows, at);
@@ -714,15 +930,15 @@ fn mono_turn(source: &Source, turn: &Turn, live: bool, name: &str) -> Value {
                 if !readable(&rows[at..end]) {
                     continue;
                 }
+                has_prose = true;
                 // groupMonoTurnItems (mono_prose_hidden on the desktop): a
                 // direct reply keeps its opening sentence once it's whole;
                 // other prose said while working stays in the activity
                 // trail, as does all of it while the run is live.
-                let opening = !internal && projection::opens_reply(rows, run.key, at);
                 let hidden = if opening {
                     run_live && end == rows.len()
                 } else {
-                    run_live || projection::work_follows(rows, at + 1, run.end, internal)
+                    run_live || last_work.is_some_and(|last| last > at)
                 };
                 if hidden {
                     continue;
@@ -761,13 +977,6 @@ fn mono_turn(source: &Source, turn: &Turn, live: bool, name: &str) -> Value {
             }
         }
     }
-    let has_prose = turn.runs.iter().any(|run| {
-        messages_in(rows, run.key, run.end).any(|(at, end)| {
-            rows[at].role == RowRole::Assistant
-                && readable(&rows[at..end])
-                && projection::reaction(&joined(&rows[at..end])).is_none()
-        })
-    });
     let standalone = standalone && has_prose;
     let first = turn.runs[0];
     let last = *turn.runs.last().unwrap();
@@ -1459,5 +1668,54 @@ mod tests {
             "a failed render is cached too"
         );
         assert!(cache.get(2).is_some(), "the rest stay");
+    }
+
+    #[test]
+    fn turn_cache_skips_rebuilding_settled_turns_across_streaming_pushes() {
+        let mut rows = vec![
+            sent("user", "One", 1_000),
+            row("assistant", "First answer"),
+            sent("user", "Two", 2_000),
+            row("assistant", "Streaming"),
+        ];
+        let infos = HashMap::new();
+        let mut cache = TurnCache::default();
+        let first = prepare(&source(&rows, &infos, true));
+        let built1 = first.build_cached(&source(&rows, &infos, true), 0..2, &mut cache);
+        assert_eq!(cache.builds, 2);
+
+        rows[3].text.push_str(" more");
+        let second = prepare(&source(&rows, &infos, true));
+        let built2 = second.build_cached(&source(&rows, &infos, true), 0..2, &mut cache);
+        assert_eq!(
+            cache.builds, 3,
+            "only the live turn should be rebuilt on a stream push"
+        );
+        assert!(Arc::ptr_eq(&built1[0], &built2[0]));
+        assert_ne!(built1[1], built2[1]);
+    }
+
+    #[test]
+    fn last_message_text_matches_trailing_user_or_assistant_message() {
+        let rows = vec![
+            row("user", "First"),
+            row("assistant", "Reply"),
+            Row {
+                role: RowRole::Assistant,
+                text: " chunk".into(),
+                first: false,
+                sent_at: None,
+                action: None,
+            },
+            tool("Read", json!({"path":"a.rs"}), ToolState::Completed),
+        ];
+        assert_eq!(last_message_text(&rows), "Reply chunk");
+        assert_eq!(
+            last_message_text(&rows),
+            messages(&rows)
+                .pop()
+                .map_or_else(String::new, |m| m["text"].as_str().unwrap().to_string())
+        );
+        assert_eq!(last_message_text(&[]), "");
     }
 }

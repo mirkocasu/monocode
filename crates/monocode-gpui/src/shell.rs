@@ -1128,6 +1128,7 @@ impl Shell {
         });
         this.observations.push(
             cx.subscribe(&monos, |this, _, _: &crate::monos::Changed, cx| {
+                this.arm_mobile_watches(cx);
                 this.sync_mono_search(cx);
                 this.update_usage_provider(cx);
                 this.invalidate_chrome(cx);
@@ -1354,6 +1355,7 @@ impl Shell {
         self.observe_orchestration(&view, id, cx);
         self.observe_session_folders(&view, id, cx);
         self.sessions.insert(id, view);
+        self.arm_mobile_watches_for_session(id, cx);
         if !self.order.contains(&id) {
             self.order.push(id);
         }
