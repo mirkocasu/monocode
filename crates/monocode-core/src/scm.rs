@@ -1131,7 +1131,7 @@ fn github_repo_for(root: &Path) -> Result<String, String> {
     Ok(slug.to_string())
 }
 
-fn split_github_repo(slug: &str) -> Result<(String, String), String> {
+pub(crate) fn split_github_repo(slug: &str) -> Result<(String, String), String> {
     let slug = slug.trim();
     let Some((owner, name)) = slug.split_once('/') else {
         return Err("GitHub did not return a repository".into());

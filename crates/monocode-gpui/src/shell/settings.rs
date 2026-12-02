@@ -123,9 +123,9 @@ impl Shell {
             mobile_invite: self.mobile.invite.clone(),
             quick_error: self.quick.error.clone(),
             inbox_connections: self
-                .inbox
+                .inbox_connections
                 .as_ref()
-                .map(|inbox| inbox.read(cx).connection_statuses())
+                .map(|service| service.read(cx).statuses())
                 .unwrap_or_default(),
             sessions: self
                 .order
@@ -207,7 +207,7 @@ impl Shell {
                 SettingsEvent::ManageInboxProvider(provider) => {
                     this.open_inbox(window, cx);
                     if let Some(inbox) = &this.inbox {
-                        inbox.update(cx, |inbox, cx| inbox.open_connection(provider.clone(), cx));
+                        inbox.update(cx, |inbox, cx| inbox.open_connection(*provider, cx));
                     }
                 }
                 SettingsEvent::WhatsNew => {

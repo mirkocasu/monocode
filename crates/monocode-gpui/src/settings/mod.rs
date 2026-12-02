@@ -63,7 +63,7 @@ pub(crate) struct SettingsContext {
     pub sessions: Vec<(i64, String, bool)>,
     pub quick_error: Option<String>,
     pub catalogs: HashMap<String, Vec<(String, String)>>,
-    pub inbox_connections: HashMap<String, (bool, String)>,
+    pub inbox_connections: HashMap<monocode_core::inbox::Provider, (bool, String)>,
     /// Mobile access, or `None` when this desktop cannot offer it.
     pub mobile: Option<monocode_core::mobile::Status>,
     /// The pairing code on show.
@@ -107,7 +107,7 @@ pub(crate) enum SettingsEvent {
     WhatsNew,
     CheckAppUpdates,
     CheckHarnessUpdates,
-    ManageInboxProvider(String),
+    ManageInboxProvider(monocode_core::inbox::Provider),
     Changed(Box<Preferences>),
     /// A slider on the move: show these preferences, but keep them only
     /// once `Changed` follows on release.

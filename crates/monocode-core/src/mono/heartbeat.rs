@@ -289,7 +289,7 @@ pub fn changed_inbox(
         .map(|i| {
             let mut line = format!(
                 "{} {} {} \"{}\" · {}",
-                crate::inbox::provider_label(&i.provider),
+                i.provider.label(),
                 if i.kind.is_empty() { "item" } else { &i.kind },
                 i.reference(),
                 clip(&i.title, 120),
@@ -628,7 +628,7 @@ mod tests {
         assert_eq!(ids, vec!["mine"]);
 
         let item = |provider: &str, path: &str| crate::inbox::Item {
-            provider: provider.into(),
+            provider: crate::inbox::Provider::parse(provider).unwrap(),
             title: format!("{provider} item"),
             project_path: path.into(),
             updated_at: "2026-10-29T10:00:00Z".into(),

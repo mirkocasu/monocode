@@ -5,50 +5,47 @@ use crate::{
     theme::*,
 };
 use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};
+use monocode_core::inbox::Provider;
 impl SettingsView {
     pub(super) fn inbox_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut page = vec![self.project_notification_settings(cx)];
-        for (id, title, description, label, hint) in [
+        for (provider, description, label, hint) in [
             (
-                "github",
-                "GitHub",
+                Provider::GitHub,
                 "Pull requests, reviews, and issues, read through the GitHub CLI.",
                 "Connection",
                 "Install GitHub CLI from cli.github.com, run gh auth login in a terminal, then check again.",
             ),
             (
-                "gitlab",
-                "GitLab",
+                Provider::GitLab,
                 "Merge requests from GitLab.com or a self-managed instance.",
                 "Connection",
                 "Connect GitLab.com or a self-managed GitLab instance. Use a personal access token with API access; the token is stored locally and Disconnect deletes it.",
             ),
             (
-                "azuredevops",
-                "ADO",
+                Provider::AzureDevOps,
                 "Pull requests and Boards work items from your ADO organization.",
                 "Connection",
                 "Connect your ADO organization with a personal access token (Boards + Repos read & write for comments). The token is stored locally and Disconnect deletes it.",
             ),
             (
-                "jira",
-                "Jira",
+                Provider::Jira,
                 "Jira Cloud issues from the projects you pick.",
                 "Connection",
                 "Connect your Jira Cloud site with your email and an API token.",
             ),
             (
-                "linear",
-                "Linear",
+                Provider::Linear,
                 "Issues assigned to you, from the teams you pick.",
                 "API key",
                 "Create a personal API key in Linear → Settings → Security & Access. Disconnect deletes it.",
             ),
         ] {
+            let id = provider.id();
             let (connected, connection_label) = self
                 .ctx
                 .inbox_connections
-                .get(id)
+                .get(&provider)
                 .cloned()
                 .unwrap_or_else(|| (false, "Checking connection…".into()));
             let status = div()
@@ -56,7 +53,7 @@ impl SettingsView {
                 .text_color(content(if connected { 0.7 } else { 0.5 }))
                 .child(connection_label)
                 .into_any_element();
-            let controls = if id == "github" {
+            let controls = if provider == Provider::GitHub {
                 vec![
                     status,
                     secondary_button(
@@ -71,7 +68,7 @@ impl SettingsView {
                     secondary_button("github-check-again", "Check again", false, false)
                         .child("Check again")
                         .on_click(cx.listener(|_, _, _, cx| {
-                            cx.emit(SettingsEvent::ManageInboxProvider("github".into()))
+                            cx.emit(SettingsEvent::ManageInboxProvider(Provider::GitHub))
                         }))
                         .into_any_element(),
                 ]
@@ -86,7 +83,7 @@ impl SettingsView {
                     )
                     .child(if connected { "Manage" } else { "Connect" })
                     .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(SettingsEvent::ManageInboxProvider(id.into()))
+                        cx.emit(SettingsEvent::ManageInboxProvider(provider))
                     }))
                     .into_any_element(),
                 ]
@@ -100,17 +97,8 @@ impl SettingsView {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(icon(
-                            match id {
-                                "linear" => "inbox-linear",
-                                "jira" => "inbox-jira",
-                                "gitlab" => "inbox-gitlab",
-                                "azuredevops" => "inbox-azuredevops",
-                                _ => "inbox-github",
-                            },
-                            16.,
-                        ))
-                        .child(title),
+                        .child(icon(provider.mark(), 16.))
+                        .child(provider.label()),
                     Some(description.into()),
                     None,
                     vec![row],

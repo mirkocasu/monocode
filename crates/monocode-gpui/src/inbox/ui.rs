@@ -198,15 +198,28 @@ fn message(text: impl Into<SharedString>) -> Div {
 fn error(text: impl Into<SharedString>) -> Div {
     message(text).text_color(rgb(crate::ui::DANGER))
 }
-fn provider_mark(provider: &str) -> gpui::Svg {
-    let (path, color) = match provider {
-        "linear" => ("inbox-linear", content(0.8)),
-        "jira" => ("inbox-jira", rgb(0x2684ff).into()),
-        "gitlab" => ("inbox-gitlab", rgb(0xfc6d26).into()),
-        "azuredevops" => ("inbox-azuredevops", content(0.8)),
-        _ => ("inbox-github", content(0.8)),
-    };
-    icon(path, 14.).text_color(color)
+/// A provider's mark in its brand colour, or `idle` of the text colour.
+pub(crate) fn provider_icon(provider: Provider, side: f32, idle: f32) -> gpui::Svg {
+    icon(provider.mark(), side).text_color(
+        provider
+            .brand_color()
+            .map_or_else(|| content(idle), |color| rgb(color).into()),
+    )
+}
+/// "merge request" as the start of a label.
+fn sentence(noun: &str) -> SharedString {
+    let mut chars = noun.chars();
+    chars
+        .next()
+        .map(|first| format!("{}{}", first.to_uppercase(), chars.as_str()))
+        .unwrap_or_default()
+        .into()
+}
+fn sentence_plural(noun: &str) -> SharedString {
+    format!("{}s", sentence(noun)).into()
+}
+fn provider_mark(provider: Provider) -> gpui::Svg {
+    provider_icon(provider, 14., 0.8)
 }
 fn status_color(item: &Item) -> Hsla {
     match item.status() {
@@ -310,12 +323,12 @@ impl Inbox {
     }
 
     fn list_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let connected = model::PROVIDERS
+        let connected = Provider::ALL
             .into_iter()
             .filter(|provider| {
                 self.snapshot
                     .connections
-                    .get(*provider)
+                    .get(provider)
                     .is_some_and(|s| s.connected)
             })
             .collect::<Vec<_>>();
@@ -329,12 +342,14 @@ impl Inbox {
             .gap(px(1.))
             .border_b_1()
             .border_color(content(0.07))
-            .children(connected.iter().map(|provider| {
-                let source = provider.to_string();
+            .children(connected.iter().map(|&provider| {
                 div()
-                    .id(SharedString::from(format!("inbox-source-{provider}")))
+                    .id(SharedString::from(format!(
+                        "inbox-source-{}",
+                        provider.id()
+                    )))
                     .role(Role::Tab)
-                    .aria_label(model::provider_label(provider))
+                    .aria_label(provider.label())
                     .flex_1()
                     .min_w_0()
                     .h(px(24.))
@@ -345,23 +360,16 @@ impl Inbox {
                     .gap(px(6.))
                     .rounded(px(6.))
                     .text_size(px(12.))
-                    .text_color(content(if self.state.source == *provider {
+                    .text_color(content(if self.state.source == provider {
                         1.
                     } else {
                         0.5
                     }))
-                    .when(self.state.source == *provider, |d| d.bg(content(0.1)))
+                    .when(self.state.source == provider, |d| d.bg(content(0.1)))
                     .hover(|s| s.bg(content(0.05)))
                     .child(provider_mark(provider))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .child(model::provider_label(provider)),
-                    )
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.change_source(source.clone(), cx)),
-                    )
+                    .child(div().min_w_0().truncate().child(provider.label()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.change_source(provider, cx)))
             }))
             .child(
                 div()
@@ -434,7 +442,8 @@ impl Inbox {
                                 this.state.seen.mark(item);
                             }
                         }
-                        this.save();
+                        this.recount_unread();
+                        this.save(cx);
                         cx.notify();
                     },
                 )),
@@ -456,12 +465,12 @@ impl Inbox {
             "Loading inbox…".into()
         } else if let Some(error) = self.snapshot.errors.get(&self.state.source) {
             error.clone()
-        } else if self.projects.is_empty() && !model::is_tracker(&self.state.source) {
+        } else if self.projects.is_empty() && !self.state.source.is_tracker() {
             "Open a project to fill the inbox".into()
         } else if self.filters_active() || !self.search.read(cx).text().is_empty() {
             "No items match these filters".into()
-        } else if model::is_tracker(&self.state.source) {
-            format!("No {} issues", model::provider_label(&self.state.source))
+        } else if self.state.source.is_tracker() {
+            format!("No {} issues", self.state.source.label())
         } else {
             "No matching issues or pull requests".into()
         };
@@ -549,15 +558,11 @@ impl Inbox {
         let active = self.selected.as_ref() == Some(&key);
         let unread = self.state.seen.unseen(item);
         let sessions = self.related_sessions(item).len();
-        let tracker = model::is_tracker(&item.provider);
+        let tracker = item.provider.is_tracker();
         let kind = if item.kind == "pr" {
-            if item.provider == "gitlab" {
-                "Merge request"
-            } else {
-                "Pull request"
-            }
+            sentence(item.provider.change_request())
         } else {
-            "Issue"
+            "Issue".into()
         };
         let source = if tracker && !item.team_name.is_empty() {
             item.team_name.clone()
@@ -587,7 +592,7 @@ impl Inbox {
                     .gap(px(6.))
                     .text_size(px(11.))
                     .text_color(content(0.5))
-                    .child(provider_mark(&item.provider))
+                    .child(provider_mark(item.provider))
                     .child(icon(status_icon(item), 12.).text_color(status_color(item)))
                     .child(div().min_w_0().flex_1().truncate().child(format!(
                         "{kind} · {}{}",
@@ -741,15 +746,11 @@ impl Inbox {
                             .gap(px(8.))
                             .text_size(px(12.))
                             .text_color(content(0.5))
-                            .child(provider_mark(&item.provider))
+                            .child(provider_mark(item.provider))
                             .child(if is_pr {
-                                if item.provider == "gitlab" {
-                                    "Merge request"
-                                } else {
-                                    "Pull request"
-                                }
+                                sentence(item.provider.change_request())
                             } else {
-                                "Issue"
+                                "Issue".into()
                             })
                             .child(item.reference())
                             .child(
@@ -799,7 +800,7 @@ impl Inbox {
                             .text_color(content(0.5))
                             .when(!details.author.is_empty(), |d| {
                                 d.child(avatar::person(
-                                    &item.provider,
+                                    item.provider,
                                     &details.author,
                                     &details.author_avatar_url,
                                     16.,
@@ -810,7 +811,7 @@ impl Inbox {
                             .when(!assignees.is_empty(), |d| {
                                 d.child("·").children(assignees.iter().map(|person| {
                                     avatar::person(
-                                        &item.provider,
+                                        item.provider,
                                         &person.login,
                                         &person.avatar_url,
                                         16.,
@@ -820,11 +821,7 @@ impl Inbox {
                                 }))
                             })
                             .when(
-                                item.assignees.is_empty()
-                                    && matches!(
-                                        item.provider.as_str(),
-                                        "github" | "gitlab" | "azuredevops"
-                                    ),
+                                item.assignees.is_empty() && !item.provider.is_tracker(),
                                 |d| d.child("·").child("Unassigned"),
                             )
                             .when(!item.created_at.is_empty(), |d| {
@@ -943,7 +940,7 @@ impl Inbox {
                                     )),
                                 )
                             })
-                            .when(is_pr && item.provider == "github", |d| {
+                            .when(is_pr && item.provider == Provider::GitHub, |d| {
                                 d.child(self.pr_actions(&item, cx))
                             })
                             .child(self.copy_link_button(&item, cx))
@@ -953,7 +950,7 @@ impl Inbox {
                                     &format!(
                                         "{} {}",
                                         if is_pr { "Review on" } else { "Open in" },
-                                        model::provider_label(&item.provider)
+                                        item.provider.label()
                                     ),
                                     "external-link",
                                 )
@@ -986,7 +983,7 @@ impl Inbox {
                                     ]
                                     .into_iter()
                                     .filter(|(tab, _)| {
-                                        *tab != Tab::Checks || item.provider == "github"
+                                        *tab != Tab::Checks || item.provider == Provider::GitHub
                                     })
                                     .map(|(tab, label)| {
                                         plain_action(format!("inbox-tab-{label}"), label)
@@ -1217,9 +1214,9 @@ impl Inbox {
         } else {
             &comment.author
         };
-        let reply_id = if item.provider == "linear" {
+        let reply_id = if item.provider == Provider::Linear {
             comment.id.clone()
-        } else if item.provider == "github" {
+        } else if item.provider == Provider::GitHub {
             comment.thread_id.clone()
         } else {
             String::new()
@@ -1265,7 +1262,7 @@ impl Inbox {
                         div().child(author.to_string()).into_any_element()
                     } else {
                         avatar::person(
-                            &item.provider,
+                            item.provider,
                             author,
                             &comment.author_avatar_url,
                             20.,
@@ -1444,7 +1441,7 @@ impl Inbox {
         };
         let timeline = self
             .item()
-            .is_some_and(|item| item.kind == "pr" && item.provider == "github");
+            .is_some_and(|item| item.kind == "pr" && item.provider == Provider::GitHub);
         if timeline {
             let mut entries = thread
                 .comments
@@ -1499,7 +1496,7 @@ impl Inbox {
         let Some(thread) = &self.thread else {
             return div().into_any_element();
         };
-        let timeline = item.kind == "pr" && item.provider == "github";
+        let timeline = item.kind == "pr" && item.provider == Provider::GitHub;
         let width = self.summary_body_width();
         if !timeline {
             let Activity::Comment(comment) = entry else {
@@ -1545,7 +1542,7 @@ impl Inbox {
                     .into_any_element()
                 } else {
                     avatar::image(
-                        &item.provider,
+                        item.provider,
                         &comment.author,
                         &comment.author_avatar_url,
                         20.,
@@ -1593,7 +1590,7 @@ impl Inbox {
                     .last()
                     .map(|commit| commit.committed_date.clone())
                     .unwrap_or_default();
-                let node = avatar::image(&item.provider, &author, "", 20., window, cx);
+                let node = avatar::image(item.provider, &author, "", 20., window, cx);
                 activity.push(
                     div()
                         .min_w_0()
@@ -1709,7 +1706,7 @@ impl Inbox {
         if thread.comments.is_empty() && thread.commits.is_empty() && !thread.truncated {
             return None;
         }
-        let timeline = item.kind == "pr" && item.provider == "github";
+        let timeline = item.kind == "pr" && item.provider == Provider::GitHub;
         let count = thread
             .comments
             .iter()
@@ -1763,7 +1760,7 @@ impl Inbox {
                         .when(thread.truncated, |d| {
                             d.child(format!(
                                 "Latest comments · more on {}",
-                                model::provider_label(&item.provider)
+                                item.provider.label()
                             ))
                         }),
                 )
@@ -2081,11 +2078,11 @@ impl Inbox {
             || f.status.draft
             || f.status.closed
             || f.status.merged
-            || (self.state.source == "linear" && !self.state.hidden_linear_teams.is_empty())
-            || (self.state.source == "jira" && !self.state.hidden_jira_projects.is_empty())
+            || (self.state.source == Provider::Linear && !self.state.hidden_linear_teams.is_empty())
+            || (self.state.source == Provider::Jira && !self.state.hidden_jira_projects.is_empty())
     }
     pub(super) fn filters_changed(&mut self, refetch: bool, cx: &mut Context<Self>) {
-        self.save();
+        self.save(cx);
         if let Some(item) = self.visible_items(cx).first() {
             self.select(item.key(), cx);
         } else {
@@ -2099,12 +2096,12 @@ impl Inbox {
     fn filters_menu(&self, cx: &mut Context<Self>) -> AnyElement {
         let weak = cx.entity().downgrade();
         let f = &self.state.filters;
-        let tracker = model::is_tracker(&self.state.source);
+        let tracker = self.state.source.is_tracker();
         let mut rows = vec![
             caption("FILTER INBOX").into_any_element(),
             menu_row(
                 "inbox-assigned",
-                if matches!(self.state.source.as_str(), "gitlab" | "azuredevops") {
+                if self.state.source.lists_todos() {
                     "Needs my attention"
                 } else {
                     "Assigned to me"
@@ -2162,15 +2159,8 @@ impl Inbox {
         if !tracker {
             rows.push(caption("TYPE").into_any_element());
             for (kind, label) in [
-                ("issue", "Issues"),
-                (
-                    "pr",
-                    if self.state.source == "gitlab" {
-                        "Merge requests"
-                    } else {
-                        "Pull requests"
-                    },
-                ),
+                ("issue", SharedString::from("Issues")),
+                ("pr", sentence_plural(self.state.source.change_request())),
             ] {
                 rows.push(
                     menu_row(
@@ -2203,14 +2193,14 @@ impl Inbox {
                 );
             }
         }
-        let provider_options = if self.state.source == "linear" {
+        let provider_options = if self.state.source == Provider::Linear {
             &self.snapshot.linear_teams
         } else {
             &self.snapshot.jira_projects
         };
         if tracker && !provider_options.is_empty() {
             rows.push(
-                caption(if self.state.source == "linear" {
+                caption(if self.state.source == Provider::Linear {
                     "TEAMS"
                 } else {
                     "PROJECTS"
@@ -2219,7 +2209,7 @@ impl Inbox {
             );
             for (ix, option) in provider_options.iter().enumerate() {
                 let id = option.id.clone();
-                let hidden = if self.state.source == "linear" {
+                let hidden = if self.state.source == Provider::Linear {
                     &self.state.hidden_linear_teams
                 } else {
                     &self.state.hidden_jira_projects
@@ -2231,7 +2221,7 @@ impl Inbox {
                         !hidden.contains(&id),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.state.source == "linear" {
+                        if this.state.source == Provider::Linear {
                             toggle(&mut this.state.hidden_linear_teams, id.clone());
                         } else {
                             toggle(&mut this.state.hidden_jira_projects, id.clone());
@@ -2242,13 +2232,13 @@ impl Inbox {
                 );
             }
         }
-        if self.state.source == "linear" {
+        if self.state.source == Provider::Linear {
             let mut projects = std::collections::BTreeMap::new();
             for item in self
                 .snapshot
                 .items
                 .iter()
-                .filter(|i| i.provider == "linear")
+                .filter(|i| i.provider == Provider::Linear)
             {
                 projects
                     .entry(if item.project_id.is_empty() {
@@ -2331,19 +2321,22 @@ impl Inbox {
             });
         })
         .child(caption("CONNECTIONS"))
-        .children(model::PROVIDERS.into_iter().map(|provider| {
+        .children(Provider::ALL.into_iter().map(|provider| {
             let connected = self
                 .snapshot
                 .connections
-                .get(provider)
+                .get(&provider)
                 .is_some_and(|s| s.connected);
             let label = format!(
                 "{} {}",
                 if connected { "Manage" } else { "Connect" },
-                model::provider_label(provider)
+                provider.label()
             );
             div()
-                .id(SharedString::from(format!("inbox-connect-{provider}")))
+                .id(SharedString::from(format!(
+                    "inbox-connect-{}",
+                    provider.id()
+                )))
                 .role(Role::Button)
                 .aria_label(label.clone())
                 .w_full()
@@ -2359,15 +2352,13 @@ impl Inbox {
                 .hover(|s| s.bg(content(0.07)).text_color(content(1.)))
                 .child(provider_mark(provider))
                 .child(label)
-                .on_click(
-                    cx.listener(move |this, _, _, cx| this.open_connection(provider.into(), cx)),
-                )
+                .on_click(cx.listener(move |this, _, _, cx| this.open_connection(provider, cx)))
         }))
         .into_any_element()
     }
 
     fn connection_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
-        let provider = self.connect_provider.clone().unwrap_or_default();
+        let provider = self.connect_provider.unwrap_or_default();
         let connected = self
             .snapshot
             .connections
@@ -2376,18 +2367,22 @@ impl Inbox {
         let title = format!(
             "{} {}",
             if connected { "Manage" } else { "Connect" },
-            model::provider_label(&provider)
+            provider.label()
         );
-        let hint = match provider.as_str() {
-            "github" => {
+        let hint = match provider {
+            Provider::GitHub => {
                 "Install GitHub CLI, then run gh auth login in a terminal. Check again when signed in."
             }
-            "linear" => "Create a personal API key in Linear → Settings → Security & Access.",
-            "jira" => "Connect your Jira Cloud site with your Atlassian email and an API token.",
-            "gitlab" => {
+            Provider::Linear => {
+                "Create a personal API key in Linear → Settings → Security & Access."
+            }
+            Provider::Jira => {
+                "Connect your Jira Cloud site with your Atlassian email and an API token."
+            }
+            Provider::GitLab => {
                 "Connect GitLab.com or your GitLab instance with a personal access token with API access."
             }
-            _ => {
+            Provider::AzureDevOps => {
                 "Connect your ADO organization using a personal access token with Boards and Repos read & write access."
             }
         };
@@ -2417,7 +2412,7 @@ impl Inbox {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(provider_mark(&provider))
+                            .child(provider_mark(provider))
                             .child(
                                 div()
                                     .flex_1()
@@ -2446,18 +2441,21 @@ impl Inbox {
                             .text_color(content(0.5))
                             .child(hint),
                     )
-                    .when(provider != "github" && provider != "linear", |d| {
-                        d.child(
-                            div()
-                                .px(px(10.))
-                                .py(px(8.))
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(content(0.1))
-                                .child(self.connect_url.clone()),
-                        )
-                    })
-                    .when(provider == "jira", |d| {
+                    .when(
+                        !matches!(provider, Provider::GitHub | Provider::Linear),
+                        |d| {
+                            d.child(
+                                div()
+                                    .px(px(10.))
+                                    .py(px(8.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(content(0.1))
+                                    .child(self.connect_url.clone()),
+                            )
+                        },
+                    )
+                    .when(provider == Provider::Jira, |d| {
                         d.child(
                             div()
                                 .px(px(10.))
@@ -2468,7 +2466,7 @@ impl Inbox {
                                 .child(self.connect_email.clone()),
                         )
                     })
-                    .when(provider != "github", |d| {
+                    .when(provider != Provider::GitHub, |d| {
                         d.child(
                             div()
                                 .px(px(10.))
@@ -2485,7 +2483,7 @@ impl Inbox {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .when(connected && provider != "github", |d| {
+                            .when(connected && provider != Provider::GitHub, |d| {
                                 d.child(
                                     action("inbox-disconnect", "Disconnect")
                                         .text_color(rgb(crate::ui::DANGER))
@@ -2494,7 +2492,7 @@ impl Inbox {
                                         ),
                                 )
                             })
-                            .when(provider == "github", |d| {
+                            .when(provider == Provider::GitHub, |d| {
                                 d.child(
                                     action("inbox-gh-guide", "Installation guide").on_click(
                                         |_, _, cx| cx.open_url("https://cli.github.com/"),
@@ -2508,7 +2506,7 @@ impl Inbox {
                                         "inbox-connect-submit",
                                         if self.connecting {
                                             "Connecting…"
-                                        } else if provider == "github" {
+                                        } else if provider == Provider::GitHub {
                                             "Check again"
                                         } else {
                                             "Connect"
@@ -2846,7 +2844,7 @@ impl gpui::Render for Inbox {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     if this.resize_start.take().is_some() {
-                        this.save();
+                        this.save(cx);
                         cx.notify();
                     }
                 }),
@@ -2855,7 +2853,7 @@ impl gpui::Render for Inbox {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     if this.resize_start.take().is_some() {
-                        this.save();
+                        this.save(cx);
                         cx.notify();
                     }
                 }),
@@ -2918,10 +2916,10 @@ mod tests {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1100.), px(700.))))),
             ..Default::default()
         }, |window, cx| cx.new(|cx| {
-            let item = Item { provider: "github".into(), kind: "pr".into(), state: "open".into(), number: 7, ..Default::default() };
+            let item = Item { provider: Provider::GitHub, kind: "pr".into(), state: "open".into(), number: 7, ..Default::default() };
             let inbox = cx.new(|cx| {
                 let store = Arc::new(Mutex::new(monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap()));
-                let mut view = Inbox::new_inner(store, vec![], PathBuf::from("/private/tmp/inbox-regression"), false, window, cx);
+                let mut view = Inbox::new_inner(store, cx.new(|_| InboxService::default()), vec![], PathBuf::from("/private/tmp/inbox-regression"), false, window, cx);
                 view.snapshot.items = vec![item.clone()]; view.selected = Some(item.key());
                 view.details = Some(Details { body: "Description".into(), ..Default::default() });
                 let comments = (0..100).map(|ix| model::Comment {
@@ -2980,8 +2978,10 @@ mod tests {
                 fixture.inbox.update(cx, |inbox, _| {
                     let home = PathBuf::from("/work/home");
                     let other = PathBuf::from("/work/other");
+                    let mut state = model::ViewState::default();
+                    state.scope_to(&[home.clone(), other.clone()], &home);
                     assert_eq!(
-                        super::super::other_projects(&[home.clone(), other.clone()], &home),
+                        state.filters.hidden_projects,
                         vec!["/work/other".to_string()]
                     );
                     assert_eq!(inbox.project_label("/work/other"), "other");
@@ -3007,7 +3007,7 @@ mod tests {
                 fixture.inbox.update(cx, |inbox, cx| {
                     let (a, b) = (PathBuf::from("/work/a"), PathBuf::from("/work/b"));
                     let item = |number, project: &PathBuf| Item {
-                        provider: "github".into(),
+                        provider: Provider::GitHub,
                         kind: "pr".into(),
                         state: "open".into(),
                         repo: format!("acme/app-{number}"),
@@ -3148,12 +3148,12 @@ mod tests {
         window
             .update(cx, |fixture, _, cx| {
                 fixture.inbox.update(cx, |inbox, cx| {
-                    inbox.state.source = "linear".into();
+                    inbox.state.source = Provider::Linear;
                     inbox.state.filters = model::Filters::default();
                     inbox.snapshot.items = ["web", "mobile"]
                         .into_iter()
                         .map(|team| Item {
-                            provider: "linear".into(),
+                            provider: Provider::Linear,
                             identifier: format!("{team}-1"),
                             team_id: team.into(),
                             ..Default::default()
@@ -3204,16 +3204,17 @@ mod tests {
                         ));
                         let mut inbox = Inbox::new_inner(
                             store,
+                            cx.new(|_| InboxService::default()),
                             vec![],
                             PathBuf::from("/private/tmp/inbox-regression"),
                             false,
                             window,
                             cx,
                         );
-                        let source = inbox.state.source.clone();
+                        let source = inbox.state.source;
                         inbox.snapshot.items = (1..=300)
                             .map(|number| Item {
-                                provider: source.clone(),
+                                provider: source,
                                 kind: "issue".into(),
                                 state: "open".into(),
                                 repo: "acme/app".into(),

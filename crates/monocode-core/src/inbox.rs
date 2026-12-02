@@ -1,36 +1,27 @@
 //! Native Inbox services. Provider adapters preserve the Tauri API's requests,
 //! validation, response parsers and credential file formats.
+mod adapter;
 mod avatar;
-mod media;
-pub use media::thumbnail as media_thumbnail;
-pub mod azure_devops;
-pub use avatar::png as avatar_png;
+mod azure_devops;
 mod github;
-pub mod gitlab;
-pub mod jira;
-pub mod linear;
+mod gitlab;
+mod jira;
+mod linear;
+mod media;
+mod provider;
+pub use adapter::Credentials;
+pub use avatar::png as avatar_png;
+pub use media::thumbnail as media_thumbnail;
+pub use provider::Provider;
 
 use crate::{desktop_preferences::DesktopPreferences, session_groups::WorkItem, store::Store};
+use adapter::{Adapter, ListRequest};
 use chrono::{Datelike, Local, TimeZone};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
 };
-
-pub const PROVIDERS: [&str; 5] = ["github", "linear", "jira", "gitlab", "azuredevops"];
-pub fn provider_label(provider: &str) -> &'static str {
-    match provider {
-        "linear" => "Linear",
-        "jira" => "Jira",
-        "gitlab" => "GitLab",
-        "azuredevops" => "ADO",
-        _ => "GitHub",
-    }
-}
-pub fn is_tracker(provider: &str) -> bool {
-    matches!(provider, "linear" | "jira")
-}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -47,7 +38,7 @@ pub struct Person {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Item {
-    pub provider: String,
+    pub provider: Provider,
     pub kind: String,
     pub id: String,
     pub identifier: String,
@@ -93,42 +84,78 @@ impl ItemStatus {
     }
 }
 impl Item {
+    /// The identity the read marks and the notification tracker go by.
     pub fn key(&self) -> String {
-        let identity = if self.provider == "linear" {
-            let id = if self.identifier.trim().is_empty() {
-                self.id.trim()
-            } else {
-                self.identifier.trim()
-            };
-            if id.is_empty() {
-                format!("linear:{}", self.number)
-            } else {
-                id.to_lowercase()
+        let identity = match self.provider {
+            Provider::Linear => {
+                let id = if self.identifier.trim().is_empty() {
+                    self.id.trim()
+                } else {
+                    self.identifier.trim()
+                };
+                if id.is_empty() {
+                    format!("linear:{}", self.number)
+                } else {
+                    id.to_lowercase()
+                }
             }
-        } else if self.provider == "jira" {
-            let id = if self.id.trim().is_empty() {
-                self.identifier.trim()
-            } else {
-                self.id.trim()
-            };
-            if id.is_empty() {
-                format!("jira:{}", self.number)
-            } else {
-                id.to_lowercase()
+            Provider::Jira => {
+                let id = if self.id.trim().is_empty() {
+                    self.identifier.trim()
+                } else {
+                    self.id.trim()
+                };
+                if id.is_empty() {
+                    format!("jira:{}", self.number)
+                } else {
+                    id.to_lowercase()
+                }
             }
-        } else if !self.repo.trim().is_empty() {
-            format!(
+            _ if !self.repo.trim().is_empty() => format!(
                 "{}:{}:{}",
                 self.repo.trim().to_lowercase(),
                 self.kind,
                 self.number
-            )
-        } else if !self.url.trim().is_empty() {
-            self.url.trim().to_lowercase()
-        } else {
-            format!("{}:{}", self.kind, self.number)
+            ),
+            _ if !self.url.trim().is_empty() => self.url.trim().to_lowercase(),
+            _ => format!("{}:{}", self.kind, self.number),
         };
-        format!("{}:{identity}", self.provider)
+        format!("{}:{identity}", self.provider.id())
+    }
+    /// The key an automation event claims an item under. Claims outlive the
+    /// run that made them, so this form must not change.
+    pub fn event_key(&self) -> String {
+        let identity = if self.provider.is_tracker() {
+            let id = if !self.id.is_empty() {
+                self.id.clone()
+            } else if !self.identifier.is_empty() {
+                self.identifier.clone()
+            } else {
+                self.number.to_string()
+            };
+            format!("{}:issue:{id}", self.provider.id())
+        } else {
+            format!(
+                "{}:{}:{}:{}",
+                self.provider.id(),
+                self.kind,
+                self.repo,
+                self.number
+            )
+        };
+        identity
+            .trim()
+            .to_lowercase()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '-' | '.' | '/') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(400)
+            .collect()
     }
     pub fn reference(&self) -> String {
         if self.identifier.is_empty() {
@@ -143,10 +170,10 @@ impl Item {
     pub fn status(&self) -> ItemStatus {
         if self.state.eq_ignore_ascii_case("merged") {
             ItemStatus::Merged
-        } else if matches!(
-            self.state.to_lowercase().as_str(),
-            "closed" | "done" | "resolved" | "removed" | "completed"
-        ) || matches!(self.state_type.as_str(), "completed" | "canceled" | "done")
+        } else if ["closed", "done", "resolved", "removed", "completed"]
+            .iter()
+            .any(|done| self.state.eq_ignore_ascii_case(done))
+            || matches!(self.state_type.as_str(), "completed" | "canceled" | "done")
         {
             ItemStatus::Closed
         } else if self.draft {
@@ -171,7 +198,7 @@ impl Item {
             } else {
                 "Work on this item. Read its description and discussion, inspect the project, and implement the required changes."
             },
-            provider_label(&self.provider),
+            self.provider.label(),
             self.reference(),
             self.title,
             self.url,
@@ -230,14 +257,14 @@ pub struct Thread {
     pub base_ref_name: String,
     pub head_ref_name: String,
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DiffFile {
     pub path: String,
     pub additions: i64,
     pub deletions: i64,
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Diff {
     pub additions: i64,
@@ -246,7 +273,7 @@ pub struct Diff {
     pub patch: String,
     pub truncated: bool,
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Check {
     pub name: String,
@@ -256,13 +283,13 @@ pub struct Check {
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Checks {
     pub head_oid: String,
     pub checks: Vec<Check>,
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Status {
     pub connected: bool,
@@ -273,7 +300,7 @@ pub struct Status {
     pub email: String,
     pub organization: String,
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OptionRow {
     pub id: String,
     pub name: String,
@@ -292,6 +319,9 @@ pub struct StatusFilter {
 #[serde(default, rename_all = "camelCase")]
 pub struct Filters {
     pub assigned_to_me: bool,
+    /// The other open projects, which [`ViewState::scope_to`] sets on every
+    /// open: it is never stored.
+    #[serde(skip)]
     pub hidden_projects: Vec<String>,
     pub hidden_linear_projects: Vec<String>,
     pub hidden_kinds: Vec<String>,
@@ -318,34 +348,56 @@ impl Filters {
             "open"
         }
     }
-    pub fn matches(&self, item: &Item, source: &str, search: &str) -> bool {
+}
+
+/// What the list shows: the filters of one provider, the teams and projects
+/// hidden from it and a search, with the work that is the same for every item
+/// done once.
+pub struct Matcher<'a> {
+    state: &'a ViewState,
+    since: i64,
+    words: Vec<String>,
+}
+impl Matcher<'_> {
+    pub fn matches(&self, item: &Item) -> bool {
+        let state = self.state;
+        let filters = &state.filters;
+        let source = state.source;
         if item.provider != source {
             return false;
         }
-        let tracker = is_tracker(source);
+        let tracker = source.is_tracker();
         if !tracker
-            && !((source == "gitlab" || source == "azuredevops") && self.assigned_to_me)
-            && self.hidden_projects.contains(&item.project_path)
+            && !(source.lists_todos() && filters.assigned_to_me)
+            && filters.hidden_projects.contains(&item.project_path)
         {
             return false;
         }
-        if !tracker && self.hidden_kinds.contains(&item.kind) {
+        if !tracker && filters.hidden_kinds.contains(&item.kind) {
             return false;
         }
-        let linear_project = if item.project_id.is_empty() {
-            "~none"
-        } else {
-            &item.project_id
-        };
-        if source == "linear"
-            && self
-                .hidden_linear_projects
-                .iter()
-                .any(|id| id == linear_project)
-        {
-            return false;
+        match source {
+            Provider::Linear => {
+                if state.hidden_linear_teams.contains(&item.team_id) {
+                    return false;
+                }
+                let project = if item.project_id.is_empty() {
+                    "~none"
+                } else {
+                    &item.project_id
+                };
+                if filters
+                    .hidden_linear_projects
+                    .iter()
+                    .any(|id| id == project)
+                {
+                    return false;
+                }
+            }
+            Provider::Jira if state.hidden_jira_projects.contains(&item.team_id) => return false,
+            _ => {}
         }
-        let s = &self.status;
+        let s = &filters.status;
         if (s.open || s.closed || (!tracker && (s.draft || s.merged)))
             && !match item.status() {
                 ItemStatus::Open => s.open,
@@ -356,19 +408,11 @@ impl Filters {
         {
             return false;
         }
-        let now = Local::now();
-        let start = match self.time.as_str() {
-            "today" => Local
-                .with_ymd_and_hms(now.year(), now.month(), now.day(), 0, 0, 0)
-                .single()
-                .map(|d| d.timestamp_millis())
-                .unwrap_or(0),
-            "7d" => now.timestamp_millis() - 7 * 86400000,
-            "30d" => now.timestamp_millis() - 30 * 86400000,
-            _ => 0,
-        };
-        if start > 0 && item.updated_ms() < start {
+        if self.since > 0 && item.updated_ms() < self.since {
             return false;
+        }
+        if self.words.is_empty() {
+            return true;
         }
         let text = format!(
             "{} {} {} {} {} {}",
@@ -384,9 +428,7 @@ impl Filters {
                 .join(" ")
         )
         .to_lowercase();
-        search
-            .split_whitespace()
-            .all(|word| text.contains(&word.to_lowercase()))
+        self.words.iter().all(|word| text.contains(word))
     }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -394,14 +436,25 @@ impl Filters {
 pub struct Seen {
     pub seeded: bool,
     pub items: BTreeMap<String, i64>,
+    /// The newest read mark [`Seen::prune`] dropped. An item no newer than
+    /// this and without a mark may be one of them, listed again because the
+    /// filters or the projects changed, so it stays read.
+    pub pruned_through: i64,
 }
+/// A read mark for an item nobody has touched for this long, and that no list
+/// shows, is dropped: the map would otherwise grow with every item ever seen.
+const SEEN_RETENTION_MS: i64 = 180 * 86_400_000;
+
 impl Seen {
     pub fn unseen(&self, item: &Item) -> bool {
         self.seeded
-            && self
-                .items
-                .get(&item.key())
-                .is_none_or(|at| item.updated_ms() > *at)
+            && match self.items.get(&item.key()) {
+                Some(at) => item.updated_ms() > *at,
+                None => self.pruned_through == 0 || item.updated_ms() > self.pruned_through,
+            }
+    }
+    pub fn unread_count(&self, items: &[Item]) -> usize {
+        items.iter().filter(|item| self.unseen(item)).count()
     }
     pub fn mark(&mut self, item: &Item) {
         let old = self.items.entry(item.key()).or_default();
@@ -415,11 +468,37 @@ impl Seen {
             self.seeded = true;
         }
     }
+    /// Whether anything was dropped. Only the providers that answered `fetched`
+    /// lose marks: one that failed or is signed out listed nothing, and its
+    /// old items come back read once it answers again.
+    pub fn prune(&mut self, fetched: &Snapshot, now_ms: i64) -> bool {
+        let before = self.items.len();
+        let listed: HashSet<String> = fetched.items.iter().map(Item::key).collect();
+        let answered = Provider::ALL
+            .into_iter()
+            .filter(|provider| fetched.answered(*provider))
+            .map(Provider::id)
+            .collect::<Vec<_>>();
+        let mut pruned_through = self.pruned_through;
+        self.items.retain(|key, at| {
+            let keep = *at >= now_ms - SEEN_RETENTION_MS
+                || listed.contains(key)
+                || !key
+                    .split_once(':')
+                    .is_some_and(|(provider, _)| answered.contains(&provider));
+            if !keep {
+                pruned_through = pruned_through.max(*at);
+            }
+            keep
+        });
+        self.pruned_through = pruned_through;
+        self.items.len() != before
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViewState {
-    pub source: String,
+    pub source: Provider,
     pub filters: Filters,
     pub seen: Seen,
     pub hidden_linear_teams: Vec<String>,
@@ -429,7 +508,7 @@ pub struct ViewState {
 impl Default for ViewState {
     fn default() -> Self {
         Self {
-            source: "github".into(),
+            source: Provider::GitHub,
             filters: Filters::default(),
             seen: Seen::default(),
             hidden_linear_teams: vec![],
@@ -439,6 +518,32 @@ impl Default for ViewState {
     }
 }
 impl ViewState {
+    pub fn matcher(&self, search: &str) -> Matcher<'_> {
+        let now = Local::now();
+        let since = match self.filters.time.as_str() {
+            "today" => Local
+                .with_ymd_and_hms(now.year(), now.month(), now.day(), 0, 0, 0)
+                .single()
+                .map(|d| d.timestamp_millis())
+                .unwrap_or(0),
+            "7d" => now.timestamp_millis() - 7 * 86400000,
+            "30d" => now.timestamp_millis() - 30 * 86400000,
+            _ => 0,
+        };
+        Matcher {
+            state: self,
+            since,
+            words: search.split_whitespace().map(str::to_lowercase).collect(),
+        }
+    }
+    /// The Inbox opens scoped to the project it was opened from.
+    pub fn scope_to(&mut self, projects: &[PathBuf], cwd: &Path) {
+        self.filters.hidden_projects = projects
+            .iter()
+            .filter(|project| project.as_path() != cwd)
+            .map(|project| project.to_string_lossy().into_owned())
+            .collect();
+    }
     pub fn fetch_scope(&self, projects: &[PathBuf]) -> String {
         let mut paths = projects
             .iter()
@@ -477,9 +582,9 @@ impl ViewState {
         let mut state = Self::default();
         if let Some(source) = desktop
             .get("monocode.inboxSource")
-            .filter(|s| PROVIDERS.contains(s))
+            .and_then(Provider::parse)
         {
-            state.source = source.into();
+            state.source = source;
         }
         if let Some(filters) = desktop
             .json("monocode.inboxFilters")
@@ -491,6 +596,7 @@ impl ViewState {
             state.seen = Deserialize::deserialize(seen).unwrap_or_else(|_| Seen {
                 seeded: true,
                 items: Deserialize::deserialize(seen).unwrap_or_default(),
+                ..Seen::default()
             });
         }
         state.hidden_linear_teams = desktop
@@ -513,10 +619,20 @@ impl ViewState {
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub items: Vec<Item>,
-    pub errors: BTreeMap<String, String>,
-    pub connections: BTreeMap<String, Status>,
+    pub errors: BTreeMap<Provider, String>,
+    pub connections: BTreeMap<Provider, Status>,
     pub linear_teams: Vec<OptionRow>,
     pub jira_projects: Vec<OptionRow>,
+}
+impl Snapshot {
+    /// Whether `provider` was connected and answered without an error.
+    pub fn answered(&self, provider: Provider) -> bool {
+        !self.errors.contains_key(&provider)
+            && self
+                .connections
+                .get(&provider)
+                .is_some_and(|status| status.connected)
+    }
 }
 
 /// The Tauri InboxNotificationTracker: provider baselines and revisions are
@@ -525,10 +641,13 @@ pub struct Snapshot {
 #[derive(Default)]
 pub struct NotificationTracker {
     revisions: HashMap<String, i64>,
-    primed: HashSet<String>,
+    primed: HashSet<Provider>,
     scope: Option<String>,
 }
 impl NotificationTracker {
+    /// A provider is baselined by the first snapshot that fetched it: it was
+    /// connected and answered. One that is signed out or failing has no rows
+    /// to baseline, and the backlog it shows once it answers is not news.
     pub fn observe(&mut self, snapshot: &Snapshot, scope: String) -> Vec<Item> {
         if self.scope.as_ref() != Some(&scope) {
             self.primed.clear();
@@ -536,51 +655,25 @@ impl NotificationTracker {
         self.scope = Some(scope);
         let mut appeared = vec![];
         for item in &snapshot.items {
-            if snapshot.errors.contains_key(&item.provider) {
+            if !snapshot.answered(item.provider) {
                 continue;
             }
             let at = item.updated_ms();
             if at == 0 {
                 continue;
             }
-            let project = match item.provider.as_str() {
-                "linear" if !item.project_id.is_empty() => {
-                    format!("linear:project:{}", item.project_id)
-                }
-                "linear" => format!("linear:team:{}:unassigned", item.team_id),
-                "jira" => format!(
-                    "jira:{}:project:{}",
-                    item.url
-                        .split('/')
-                        .nth(2)
-                        .unwrap_or("unknown")
-                        .to_lowercase(),
-                    if item.team_id.is_empty() {
-                        &item.repo
-                    } else {
-                        &item.team_id
-                    }
-                ),
-                _ if !item.project_path.is_empty() => {
-                    crate::util::paths::path_key(&item.project_path)
-                }
-                _ => format!("{}:{}", item.provider, item.repo.to_lowercase()),
-            };
-            let id = if item.id.is_empty() {
-                item.number.to_string()
-            } else {
-                item.id.clone()
-            };
-            let key = format!("{project}:{}:{id}", item.kind);
+            let key = item.key();
             let previous = self.revisions.get(&key).copied();
             if self.primed.contains(&item.provider) && previous.is_none() {
                 appeared.push(item.clone());
             }
             self.revisions.insert(key, previous.unwrap_or(0).max(at));
         }
-        for provider in PROVIDERS {
-            if !snapshot.errors.contains_key(provider) {
-                self.primed.insert(provider.into());
+        for provider in Provider::ALL {
+            if snapshot.answered(provider) {
+                self.primed.insert(provider);
+            } else if !snapshot.errors.contains_key(&provider) {
+                self.primed.remove(&provider);
             }
         }
         appeared
@@ -592,415 +685,115 @@ pub struct Service {
     pub data_dir: PathBuf,
     pub cwd: PathBuf,
 }
-/// Pairs each repository with one checkout to fetch it through. Several
-/// checkouts of the same repository share its rows, so the active checkout
-/// goes first and keeps them when the inbox is scoped to it.
-fn repo_checkouts<'a>(
-    projects: &'a [PathBuf],
-    cwd: &Path,
-    mut repos: impl FnMut(&Path) -> Option<Vec<String>>,
-) -> Vec<(&'a PathBuf, String)> {
-    let mut ordered = projects.iter().collect::<Vec<_>>();
-    ordered.sort_by_key(|project| project.as_path() != cwd);
-    let mut visited = HashSet::new();
-    let mut checkouts = vec![];
-    for project in ordered {
-        for repo in repos(project).unwrap_or_default() {
-            if visited.insert(repo.to_lowercase()) {
-                checkouts.push((project, repo));
-            }
-        }
-    }
-    checkouts
-}
-/// The local checkout of an item's repository, for items listed across
-/// repositories (to-dos). An Azure Boards item names only its project, so it
-/// belongs to the first checkout in that project.
-fn checkout_of<'a>(repo: &str, checkouts: &[(&'a PathBuf, String)]) -> Option<&'a PathBuf> {
-    let repo = repo.trim();
-    if repo.is_empty() {
-        return None;
-    }
-    checkouts
-        .iter()
-        .find(|(_, known)| known.eq_ignore_ascii_case(repo))
-        .or_else(|| {
-            (!repo.contains('/')).then(|| {
-                checkouts.iter().find(|(_, known)| {
-                    known
-                        .split_once('/')
-                        .is_some_and(|(project, _)| project.eq_ignore_ascii_case(repo))
-                })
-            })?
-        })
-        .map(|(project, _)| *project)
-}
-fn convert<T: Serialize, U: DeserializeOwned>(value: T) -> Result<U, String> {
-    serde_json::from_value(serde_json::to_value(value).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())
-}
 impl Service {
-    pub fn status(&self, provider: &str) -> Result<Status, String> {
+    fn adapter(&self, provider: Provider) -> Box<dyn Adapter + '_> {
         match provider {
-            "linear" => convert(linear::linear_status(self.data_dir.clone())?),
-            "jira" => convert(jira::jira_status(self.data_dir.clone())?),
-            "gitlab" => convert(gitlab::gitlab_status(self.data_dir.clone())?),
-            "azuredevops" => convert(azure_devops::azure_devops_status(self.data_dir.clone())?),
-            _ => {
-                let installed = crate::util::env::resolve_gui_binary("gh").is_some();
-                let authenticated = installed
-                    && run_gh(
-                        &self.cwd,
-                        &["auth", "status", "--active", "--hostname", "github.com"],
-                        true,
-                    )
-                    .is_ok();
-                Ok(Status {
-                    installed,
-                    authenticated,
-                    connected: authenticated,
-                    ..Default::default()
-                })
-            }
+            Provider::GitHub => Box::new(github::Github { cwd: &self.cwd }),
+            Provider::Linear => Box::new(linear::Linear {
+                data_dir: &self.data_dir,
+            }),
+            Provider::Jira => Box::new(jira::Jira {
+                data_dir: &self.data_dir,
+            }),
+            Provider::GitLab => Box::new(gitlab::Gitlab {
+                data_dir: &self.data_dir,
+            }),
+            Provider::AzureDevOps => Box::new(azure_devops::AzureDevOps {
+                data_dir: &self.data_dir,
+            }),
         }
     }
-    pub fn connect(
-        &self,
-        provider: &str,
-        url: String,
-        email: String,
-        token: String,
-    ) -> Result<Status, String> {
-        match provider {
-            "linear" => convert(linear::linear_set_token(self.data_dir.clone(), token)?),
-            "jira" => convert(jira::jira_set_config(
-                self.data_dir.clone(),
-                url,
-                email,
-                token,
-            )?),
-            "gitlab" => convert(gitlab::gitlab_set_config(
-                self.data_dir.clone(),
-                url,
-                token,
-            )?),
-            "azuredevops" => convert(azure_devops::azure_devops_set_config(
-                self.data_dir.clone(),
-                url,
-                token,
-            )?),
-            _ => self.status("github"),
-        }
+    pub fn status(&self, provider: Provider) -> Result<Status, String> {
+        self.adapter(provider).status()
+    }
+    /// Verifies and stores the credentials. GitHub has none to store: it only
+    /// asks `gh` again.
+    pub fn connect(&self, provider: Provider, credentials: Credentials) -> Result<Status, String> {
+        adapter::forget_repos();
+        self.adapter(provider).connect(credentials)
+    }
+    /// Deletes the credentials; `url` is what the dialog showed.
+    pub fn disconnect(&self, provider: Provider, url: &str) -> Result<Status, String> {
+        adapter::forget_repos();
+        self.adapter(provider).disconnect(url)
     }
     pub fn list(&self, projects: &[PathBuf], state: &ViewState) -> Snapshot {
         let mut snapshot = Snapshot::default();
-        let limit = if state.filters.fetch_state() == "all" {
-            100
-        } else {
-            40
+        let request = ListRequest {
+            projects,
+            cwd: &self.cwd,
+            state,
+            limit: if state.filters.fetch_state() == "all" {
+                100
+            } else {
+                40
+            },
         };
-        for provider in PROVIDERS {
-            let status = match self.status(provider) {
+        for provider in Provider::ALL {
+            let adapter = self.adapter(provider);
+            let status = match adapter.status() {
                 Ok(status) => status,
                 Err(error) => {
-                    snapshot.errors.insert(provider.into(), error);
+                    snapshot.errors.insert(provider, error);
                     continue;
                 }
             };
             let connected = status.connected;
-            snapshot.connections.insert(provider.into(), status);
+            snapshot.connections.insert(provider, status);
             if !connected {
                 continue;
             }
-            let result: Result<Vec<Item>, String> = (|| {
-                if provider == "linear" {
-                    let teams = linear::linear_list_teams(self.data_dir.clone())?;
-                    let visible = teams
-                        .iter()
-                        .filter(|t| !state.hidden_linear_teams.contains(&t.id))
-                        .map(|t| t.id.clone())
-                        .collect::<Vec<_>>();
-                    snapshot.linear_teams = convert(teams)?;
-                    if !state.hidden_linear_teams.is_empty() && visible.is_empty() {
-                        return Ok(vec![]);
-                    }
-                    return convert(linear::linear_list_issues(
-                        self.data_dir.clone(),
-                        state.filters.assigned_to_me,
-                        state.filters.fetch_state().into(),
-                        if state.hidden_linear_teams.is_empty() {
-                            vec![]
-                        } else {
-                            visible
-                        },
-                        Some(limit),
-                    )?);
-                }
-                if provider == "jira" {
-                    let projects = jira::jira_list_projects(self.data_dir.clone())?;
-                    let visible = projects
-                        .iter()
-                        .filter(|p| !state.hidden_jira_projects.contains(&p.id))
-                        .map(|p| p.id.clone())
-                        .collect::<Vec<_>>();
-                    snapshot.jira_projects = convert(projects)?;
-                    if !state.hidden_jira_projects.is_empty() && visible.is_empty() {
-                        return Ok(vec![]);
-                    }
-                    return convert(jira::jira_list_issues(
-                        self.data_dir.clone(),
-                        state.filters.assigned_to_me,
-                        state.filters.fetch_state().into(),
-                        if state.hidden_jira_projects.is_empty() {
-                            vec![]
-                        } else {
-                            visible
-                        },
-                        Some(limit),
-                    )?);
-                }
-                let mut items = Vec::new();
-                let checkouts = repo_checkouts(projects, &self.cwd, |project| {
+            match adapter.list(&request) {
+                Ok(listing) => {
+                    snapshot.items.extend(listing.items);
                     match provider {
-                        "github" => github::git_github_repositories_for(project),
-                        "gitlab" => gitlab::gitlab_repo(
-                            self.data_dir.clone(),
-                            project.to_string_lossy().into_owned(),
-                        )
-                        .map(|r| vec![r]),
-                        _ => azure_devops::azure_devops_repo(
-                            self.data_dir.clone(),
-                            project.to_string_lossy().into_owned(),
-                        )
-                        .map(|r| vec![r]),
-                    }
-                    .ok()
-                });
-                if state.filters.assigned_to_me && provider != "github" {
-                    for kind in ["issue", "pr"] {
-                        let rows: Vec<Item> = if provider == "gitlab" {
-                            convert(gitlab::gitlab_list_todos(
-                                self.data_dir.clone(),
-                                kind.into(),
-                                Some(limit),
-                            )?)?
-                        } else {
-                            convert(azure_devops::azure_devops_list_todos(
-                                self.data_dir.clone(),
-                                kind.into(),
-                                Some(limit),
-                            )?)?
-                        };
-                        items.extend(rows.into_iter().map(|mut item| {
-                            item.provider = provider.into();
-                            item.project_path = checkout_of(&item.repo, &checkouts)
-                                .map(|project| project.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-                            item
-                        }));
-                    }
-                    return Ok(items);
-                }
-                for (project, repo) in checkouts {
-                    for kind in ["issue", "pr"] {
-                        let rows: Vec<Item> = match provider {
-                            "github" => convert(github::git_github_work_items_for(
-                                project,
-                                &repo,
-                                kind,
-                                state.filters.assigned_to_me,
-                                state.filters.fetch_state(),
-                                limit,
-                            )?)?,
-                            "gitlab" => convert(gitlab::gitlab_list_work_items(
-                                self.data_dir.clone(),
-                                project.to_string_lossy().into_owned(),
-                                kind.into(),
-                                state.filters.fetch_state().into(),
-                                Some(limit),
-                            )?)?,
-                            _ => convert(azure_devops::azure_devops_list_work_items(
-                                self.data_dir.clone(),
-                                project.to_string_lossy().into_owned(),
-                                kind.into(),
-                                state.filters.fetch_state().into(),
-                                Some(limit),
-                            )?)?,
-                        };
-                        items.extend(rows.into_iter().map(|mut item| {
-                            item.provider = provider.into();
-                            item.project_path = project.to_string_lossy().into_owned();
-                            item
-                        }));
+                        Provider::Linear => snapshot.linear_teams = listing.options,
+                        Provider::Jira => snapshot.jira_projects = listing.options,
+                        _ => {}
                     }
                 }
-                Ok(items)
-            })();
-            match result {
-                Ok(items) => snapshot.items.extend(items),
                 Err(error) => {
-                    snapshot.errors.insert(provider.into(), error);
+                    snapshot.errors.insert(provider, error);
                 }
             }
         }
-        snapshot.items.sort_by(|a, b| {
-            b.updated_ms()
-                .cmp(&a.updated_ms())
-                .then_with(|| a.title.cmp(&b.title))
-        });
+        let mut keyed: Vec<(i64, Item)> = snapshot
+            .items
+            .drain(..)
+            .map(|item| (item.updated_ms(), item))
+            .collect();
+        keyed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
         let mut seen = HashSet::new();
-        snapshot.items.retain(|i| seen.insert(i.key()));
+        snapshot.items = keyed
+            .into_iter()
+            .map(|(_, item)| item)
+            .filter(|i| seen.insert(i.key()))
+            .collect();
         snapshot
     }
     pub fn details(&self, item: &Item) -> Result<Details, String> {
-        match item.provider.as_str() {
-            "linear" => convert(linear::linear_issue_details(
-                self.data_dir.clone(),
-                item.id.clone(),
-            )?),
-            "jira" => convert(jira::jira_issue_details(
-                self.data_dir.clone(),
-                item.identifier.clone(),
-            )?),
-            "gitlab" => convert(gitlab::gitlab_work_item_details(
-                self.data_dir.clone(),
-                item.repo.clone(),
-                item.kind.clone(),
-                item.number,
-            )?),
-            "azuredevops" => convert(azure_devops::azure_devops_work_item_details(
-                self.data_dir.clone(),
-                item.repo.clone(),
-                item.kind.clone(),
-                item.number,
-            )?),
-            _ => convert(github::git_github_work_item_details_for(
-                self.project(item),
-                &item.repo,
-                &item.kind,
-                item.number,
-            )?),
-        }
-    }
-    fn project<'a>(&'a self, item: &'a Item) -> &'a Path {
-        if item.project_path.is_empty() {
-            &self.cwd
-        } else {
-            Path::new(&item.project_path)
-        }
+        self.adapter(item.provider).details(item)
     }
     pub fn thread(&self, item: &Item) -> Result<Thread, String> {
-        match item.provider.as_str() {
-            "linear" => convert(linear::linear_issue_thread(
-                self.data_dir.clone(),
-                item.id.clone(),
-            )?),
-            "jira" => convert(jira::jira_issue_thread(
-                self.data_dir.clone(),
-                item.identifier.clone(),
-            )?),
-            "gitlab" => convert(gitlab::gitlab_work_item_thread(
-                self.data_dir.clone(),
-                item.repo.clone(),
-                item.kind.clone(),
-                item.number,
-            )?),
-            "azuredevops" => convert(azure_devops::azure_devops_work_item_thread(
-                self.data_dir.clone(),
-                item.repo.clone(),
-                item.kind.clone(),
-                item.number,
-            )?),
-            _ => convert(github::git_github_work_item_thread_for(
-                self.project(item),
-                &item.repo,
-                &item.kind,
-                item.number,
-            )?),
-        }
+        self.adapter(item.provider).thread(item)
     }
     pub fn comment(&self, item: &Item, body: String, reply_to: String) -> Result<String, String> {
-        match item.provider.as_str() {
-            "linear" => {
-                linear::linear_issue_comment(self.data_dir.clone(), item.id.clone(), body, reply_to)
-            }
-            "jira" => {
-                jira::jira_issue_comment(self.data_dir.clone(), item.identifier.clone(), body)
-            }
-            "gitlab" => gitlab::gitlab_work_item_comment(
-                self.data_dir.clone(),
-                item.repo.clone(),
-                item.kind.clone(),
-                item.number,
-                body,
-            ),
-            "azuredevops" => azure_devops::azure_devops_work_item_comment(
-                self.data_dir.clone(),
-                item.repo.clone(),
-                item.kind.clone(),
-                item.number,
-                body,
-            ),
-            _ => github::git_github_work_item_comment_for(
-                self.project(item),
-                &item.repo,
-                &item.kind,
-                item.number,
-                &body,
-                &reply_to,
-            ),
-        }
+        self.adapter(item.provider).comment(item, &body, &reply_to)
     }
     pub fn diff(&self, item: &Item) -> Result<Diff, String> {
-        match item.provider.as_str() {
-            "gitlab" => convert(gitlab::gitlab_mr_diff(
-                self.data_dir.clone(),
-                item.repo.clone(),
-                item.number,
-            )?),
-            "azuredevops" => convert(azure_devops::azure_devops_mr_diff(
-                self.data_dir.clone(),
-                item.repo.clone(),
-                item.number,
-            )?),
-            "github" => convert(github::git_github_pr_diff_for(
-                self.project(item),
-                &item.repo,
-                item.number,
-            )?),
-            _ => Err("This issue has no pull request diff".into()),
-        }
+        self.adapter(item.provider).diff(item)
     }
     pub fn checks(&self, item: &Item) -> Result<Checks, String> {
-        convert(github::git_github_pr_checks_for(
-            self.project(item),
-            &item.repo,
-            item.number,
-        )?)
+        self.adapter(item.provider).checks(item)
     }
     pub fn action(&self, item: &Item, action: &str) -> Result<Item, String> {
-        let mut updated: Item = convert(github::git_github_pr_action_for(
-            self.project(item),
-            &item.repo,
-            item.number,
-            action,
-        )?)?;
-        updated.provider = item.provider.clone();
-        updated.project_path = item.project_path.clone();
-        Ok(updated)
+        self.adapter(item.provider).action(item, action)
     }
 }
 /// githubWorkItem: one GitHub issue or pull request a message links to,
 /// looked up with `gh` from `cwd` (any folder, when the session's is gone).
 pub fn github_work_item(cwd: &Path, repo: &str, kind: &str, number: i64) -> Result<Item, String> {
-    let mut item: Item = convert(github::git_github_work_item_for(
-        &gh_root(cwd),
-        repo,
-        kind,
-        number,
-    )?)?;
-    item.provider = "github".into();
-    Ok(item)
+    github::git_github_work_item_for(&gh_root(cwd), repo, kind, number)
 }
 /// githubWorkItemDetails for [`github_work_item`]'s item.
 pub fn github_work_item_details(
@@ -1009,12 +802,7 @@ pub fn github_work_item_details(
     kind: &str,
     number: i64,
 ) -> Result<Details, String> {
-    convert(github::git_github_work_item_details_for(
-        &gh_root(cwd),
-        repo,
-        kind,
-        number,
-    )?)
+    github::git_github_work_item_details_for(&gh_root(cwd), repo, kind, number)
 }
 fn gh_root(cwd: &Path) -> PathBuf {
     let cwd = crate::util::env::expand_home(cwd);
@@ -1044,9 +832,9 @@ pub(super) fn run_gh(root: &Path, args: &[&str], allow_empty: bool) -> Result<St
 mod notification_tests {
     use super::*;
 
-    fn item(number: i64, provider: &str) -> Item {
+    fn item(number: i64, provider: Provider) -> Item {
         Item {
-            provider: provider.into(),
+            provider,
             kind: "issue".into(),
             repo: "acme/app".into(),
             number,
@@ -1055,42 +843,55 @@ mod notification_tests {
             ..Item::default()
         }
     }
+    fn connected() -> Status {
+        Status {
+            connected: true,
+            ..Status::default()
+        }
+    }
+    /// Every provider connected and answering, as a healthy refresh reports it.
     fn snapshot(items: Vec<Item>) -> Snapshot {
         Snapshot {
             items,
+            connections: Provider::ALL
+                .into_iter()
+                .map(|p| (p, connected()))
+                .collect(),
             ..Snapshot::default()
         }
     }
+    const GITHUB: Provider = Provider::GitHub;
+    const LINEAR: Provider = Provider::Linear;
 
     #[test]
     fn first_baseline_and_existing_revisions_never_appear() {
         let mut tracker = NotificationTracker::default();
         assert!(tracker
-            .observe(&snapshot(vec![item(1, "github")]), "scope".into())
+            .observe(&snapshot(vec![item(1, GITHUB)]), "scope".into())
             .is_empty());
-        let mut updated = item(1, "github");
+        let mut updated = item(1, GITHUB);
         updated.updated_at = "2026-10-21T11:00:00Z".into();
-        let appeared = tracker.observe(&snapshot(vec![updated, item(2, "github")]), "scope".into());
+        let appeared = tracker.observe(&snapshot(vec![updated, item(2, GITHUB)]), "scope".into());
         assert_eq!(
             appeared.iter().map(|i| i.number).collect::<Vec<_>>(),
             vec![2]
         );
         assert!(tracker
-            .observe(&snapshot(vec![item(2, "github")]), "scope".into())
+            .observe(&snapshot(vec![item(2, GITHUB)]), "scope".into())
             .is_empty());
     }
 
     #[test]
     fn failed_provider_has_its_own_successful_baseline() {
         let mut tracker = NotificationTracker::default();
-        let mut failed = snapshot(vec![item(1, "linear")]);
-        failed.errors.insert("linear".into(), "offline".into());
+        let mut failed = snapshot(vec![item(1, LINEAR)]);
+        failed.errors.insert(LINEAR, "offline".into());
         assert!(tracker.observe(&failed, "scope".into()).is_empty());
         assert!(tracker
-            .observe(&snapshot(vec![item(2, "linear")]), "scope".into())
+            .observe(&snapshot(vec![item(2, LINEAR)]), "scope".into())
             .is_empty());
         let appeared = tracker.observe(
-            &snapshot(vec![item(2, "linear"), item(3, "linear")]),
+            &snapshot(vec![item(2, LINEAR), item(3, LINEAR)]),
             "scope".into(),
         );
         assert_eq!(appeared.len(), 1);
@@ -1098,23 +899,71 @@ mod notification_tests {
     }
 
     #[test]
+    fn a_provider_connected_after_startup_does_not_report_its_backlog() {
+        let mut tracker = NotificationTracker::default();
+        let mut signed_out = snapshot(vec![item(1, GITHUB)]);
+        signed_out.connections.insert(LINEAR, Status::default());
+        assert!(tracker.observe(&signed_out, "scope".into()).is_empty());
+
+        let backlog = snapshot(vec![item(1, GITHUB), item(7, LINEAR), item(8, LINEAR)]);
+        assert!(
+            tracker.observe(&backlog, "scope".into()).is_empty(),
+            "the first snapshot with Linear connected is its baseline"
+        );
+        let next = snapshot(vec![
+            item(1, GITHUB),
+            item(7, LINEAR),
+            item(8, LINEAR),
+            item(9, LINEAR),
+        ]);
+        let appeared = tracker.observe(&next, "scope".into());
+        assert_eq!(appeared.iter().map(|i| i.number).collect::<Vec<_>>(), [9]);
+    }
+
+    #[test]
+    fn a_provider_that_recovers_after_a_disconnect_is_baselined_again() {
+        let mut tracker = NotificationTracker::default();
+        tracker.observe(&snapshot(vec![item(1, LINEAR)]), "scope".into());
+        let mut signed_out = snapshot(vec![]);
+        signed_out.connections.insert(LINEAR, Status::default());
+        tracker.observe(&signed_out, "scope".into());
+        // Another workspace answers under the same provider.
+        let other = snapshot(vec![item(50, LINEAR), item(51, LINEAR)]);
+        assert!(tracker.observe(&other, "scope".into()).is_empty());
+    }
+
+    #[test]
+    fn an_outage_does_not_make_the_next_answer_a_backlog() {
+        let mut tracker = NotificationTracker::default();
+        tracker.observe(&snapshot(vec![item(1, LINEAR)]), "scope".into());
+        let mut outage = snapshot(vec![]);
+        outage.errors.insert(LINEAR, "offline".into());
+        tracker.observe(&outage, "scope".into());
+        let appeared = tracker.observe(
+            &snapshot(vec![item(1, LINEAR), item(2, LINEAR)]),
+            "scope".into(),
+        );
+        assert_eq!(appeared.iter().map(|i| i.number).collect::<Vec<_>>(), [2]);
+    }
+
+    #[test]
     fn changing_query_baselines_new_scope_without_forgetting_known_items() {
         let mut tracker = NotificationTracker::default();
         assert!(tracker
-            .observe(&snapshot(vec![item(1, "github")]), "one".into())
+            .observe(&snapshot(vec![item(1, GITHUB)]), "one".into())
             .is_empty());
         assert!(tracker
-            .observe(&snapshot(vec![item(2, "github")]), "two".into())
+            .observe(&snapshot(vec![item(2, GITHUB)]), "two".into())
             .is_empty());
         assert!(tracker
             .observe(
-                &snapshot(vec![item(1, "github"), item(2, "github")]),
+                &snapshot(vec![item(1, GITHUB), item(2, GITHUB)]),
                 "two".into()
             )
             .is_empty());
         assert_eq!(
             tracker
-                .observe(&snapshot(vec![item(3, "github")]), "two".into())
+                .observe(&snapshot(vec![item(3, GITHUB)]), "two".into())
                 .len(),
             1
         );
@@ -1122,51 +971,224 @@ mod notification_tests {
 
     #[test]
     fn seen_keys_match_desktop_identity_rules() {
-        let mut github = item(12, "github");
+        let mut github = item(12, GITHUB);
         github.url = "https://GitHub.com/Acme/App/pull/12/".into();
         assert_eq!(github.key(), "github:acme/app:issue:12");
-        let mut linear = item(7, "linear");
+        let mut linear = item(7, LINEAR);
         linear.id = "stable-id".into();
         linear.identifier = "MON-7".into();
         assert_eq!(linear.key(), "linear:mon-7");
     }
 
     #[test]
-    fn items_listed_across_repositories_find_their_checkout() {
-        let app = PathBuf::from("/work/app");
-        let site = PathBuf::from("/work/site");
-        let checkouts = [
-            (&app, "Team/App".to_string()),
-            (&site, "Team/Site".to_string()),
-        ];
-        assert_eq!(checkout_of("team/site", &checkouts), Some(&site));
-        assert_eq!(checkout_of("Team", &checkouts), Some(&app), "a Boards item");
-        assert_eq!(checkout_of("Other/App", &checkouts), None);
-        assert_eq!(checkout_of("", &checkouts), None);
+    fn automation_claims_keep_their_stored_form() {
+        let github = item(12, GITHUB);
+        assert_eq!(github.event_key(), "github:issue:acme/app:12");
+        let mut linear = item(7, LINEAR);
+        linear.id = "Stable Id".into();
+        linear.identifier = "MON-7".into();
+        assert_eq!(linear.event_key(), "linear:issue:stable_id");
+        let mut jira = item(3, Provider::Jira);
+        jira.id = String::new();
+        jira.identifier = "OPS-3".into();
+        assert_eq!(jira.event_key(), "jira:issue:ops-3");
     }
 
     #[test]
-    fn two_checkouts_of_one_repository_fetch_it_through_the_active_one() {
-        let first = PathBuf::from("/work/app");
-        let second = PathBuf::from("/work/app-review");
-        let other = PathBuf::from("/work/site");
-        let projects = [first.clone(), second.clone(), other.clone()];
-        let repos = |project: &Path| {
-            Some(vec![if project == other {
-                "acme/site".to_string()
-            } else {
-                "Acme/App".to_string()
-            }])
+    fn read_marks_that_nothing_lists_any_more_are_forgotten() {
+        let day = 86_400_000;
+        let now = timestamp_ms("2026-10-21T10:00:00Z");
+        let at = |days: i64| {
+            let mut stale = item(days, GITHUB);
+            stale.updated_at = chrono::DateTime::from_timestamp_millis(now - days * day)
+                .unwrap()
+                .to_rfc3339();
+            stale
         };
-        for (cwd, owner) in [(&first, &first), (&second, &second), (&other, &first)] {
-            let checkouts = repo_checkouts(&projects, cwd, repos);
-            assert_eq!(checkouts.len(), 2, "each repository is fetched once");
-            assert!(
-                checkouts
-                    .iter()
-                    .any(|(project, repo)| *project == owner && repo == "Acme/App"),
-                "from {cwd:?}: {checkouts:?}"
-            );
+        let (old_gone, old_listed, recent_gone) = (at(400), at(401), at(30));
+        let mut seen = Seen::default();
+        for each in [&old_gone, &old_listed, &recent_gone] {
+            seen.mark(each);
         }
+        seen.seeded = true;
+        assert!(seen.prune(&snapshot(vec![old_listed.clone()]), now));
+        assert!(!seen.items.contains_key(&old_gone.key()));
+        assert!(seen.items.contains_key(&old_listed.key()), "still listed");
+        assert!(seen.items.contains_key(&recent_gone.key()), "recent");
+        assert!(
+            !seen.prune(&snapshot(vec![old_listed]), now),
+            "nothing more to drop"
+        );
+    }
+
+    #[test]
+    fn an_old_read_item_listed_again_after_a_filter_change_stays_read() {
+        let now = timestamp_ms("2026-10-21T10:00:00Z");
+        let mut stale = item(1, GITHUB);
+        stale.updated_at = "2025-01-01T00:00:00Z".into();
+        let mut seen = Seen::default();
+        seen.seed(std::slice::from_ref(&stale));
+        // "Assigned to me" lists only the user's items.
+        assert!(seen.prune(&snapshot(vec![item(2, GITHUB)]), now));
+        assert!(!seen.unseen(&stale), "read before the filter changed");
+        let mut never_seen = item(3, GITHUB);
+        never_seen.updated_at = "2026-10-20T00:00:00Z".into();
+        assert!(seen.unseen(&never_seen));
+    }
+
+    #[test]
+    fn a_provider_that_did_not_answer_keeps_its_read_marks() {
+        let now = timestamp_ms("2026-10-21T10:00:00Z");
+        let mut old = item(1, LINEAR);
+        old.updated_at = "2025-01-01T00:00:00Z".into();
+        let mut seen = Seen {
+            seeded: true,
+            ..Seen::default()
+        };
+        seen.mark(&old);
+
+        let mut offline = snapshot(vec![]);
+        offline.errors.insert(LINEAR, "offline".into());
+        assert!(!seen.prune(&offline, now));
+        let mut signed_out = snapshot(vec![]);
+        signed_out.connections.insert(LINEAR, Status::default());
+        assert!(!seen.prune(&signed_out, now));
+        assert!(!seen.unseen(&old), "it is read when Linear lists it again");
+
+        assert!(seen.prune(&snapshot(vec![]), now), "Linear answered");
+    }
+
+    #[test]
+    fn the_unread_count_is_the_items_nobody_has_seen() {
+        let mut seen = Seen::default();
+        let items = [item(1, GITHUB), item(2, GITHUB)];
+        seen.seed(&items[..1]);
+        assert_eq!(seen.unread_count(&items), 1);
+        seen.mark(&items[1]);
+        assert_eq!(seen.unread_count(&items), 0);
+    }
+
+    #[test]
+    fn one_matcher_applies_every_hiding_rule() {
+        let mut state = ViewState {
+            source: LINEAR,
+            ..ViewState::default()
+        };
+        let mut hidden_team = item(1, LINEAR);
+        hidden_team.team_id = "t1".into();
+        let mut hidden_project = item(2, LINEAR);
+        hidden_project.project_id = "p1".into();
+        let shown = item(3, LINEAR);
+        state.hidden_linear_teams = vec!["t1".into()];
+        state.filters.hidden_linear_projects = vec!["p1".into()];
+        let matcher = state.matcher("");
+        assert!(!matcher.matches(&hidden_team));
+        assert!(!matcher.matches(&hidden_project));
+        assert!(matcher.matches(&shown));
+        assert!(!matcher.matches(&item(4, GITHUB)), "another provider");
+
+        state.source = Provider::Jira;
+        state.hidden_jira_projects = vec!["10001".into()];
+        let mut hidden = item(5, Provider::Jira);
+        hidden.team_id = "10001".into();
+        assert!(!state.matcher("").matches(&hidden));
+        let mut other = item(6, Provider::Jira);
+        other.team_id = "10002".into();
+        other.title = "Fix the Login page".into();
+        assert!(state.matcher("login FIX").matches(&other));
+        assert!(!state.matcher("logout").matches(&other));
+    }
+
+    #[test]
+    fn the_inbox_is_scoped_to_the_open_project_and_that_is_not_stored() {
+        let mut state = ViewState::default();
+        let app = PathBuf::from("/work/app");
+        let site = PathBuf::from("/work/site");
+        state.scope_to(&[app.clone(), site.clone()], &app);
+        assert_eq!(state.filters.hidden_projects, ["/work/site"]);
+        let stored = serde_json::to_string(&state).unwrap();
+        assert!(!stored.contains("hiddenProjects"), "{stored}");
+    }
+
+    fn service(dir: &Path) -> Service {
+        Service {
+            data_dir: dir.to_path_buf(),
+            cwd: dir.to_path_buf(),
+        }
+    }
+
+    #[test]
+    fn connecting_without_a_token_is_refused_and_only_disconnect_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = service(dir.path());
+        std::fs::write(dir.path().join("linear-token"), "key").unwrap();
+        std::fs::write(
+            dir.path().join("gitlab-config.json"),
+            r#"{"url":"https://gitlab.com","token":"t"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("jira-config.json"),
+            r#"{"site":"https://acme.atlassian.net","email":"ada@example.com","token":"t"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("azure-devops-config.json"),
+            r#"{"url":"https://dev.azure.com/acme","token":"t"}"#,
+        )
+        .unwrap();
+        for provider in [
+            Provider::Linear,
+            Provider::Jira,
+            Provider::GitLab,
+            Provider::AzureDevOps,
+        ] {
+            let result = service.connect(
+                provider,
+                Credentials {
+                    url: "https://dev.azure.com/acme".into(),
+                    email: "ada@example.com".into(),
+                    token: "  ".into(),
+                },
+            );
+            assert_eq!(result.unwrap_err(), "Enter an API token", "{provider:?}");
+        }
+        assert!(service.status(Provider::Linear).unwrap().connected);
+        assert!(service.status(Provider::Jira).unwrap().connected);
+        assert!(service.status(Provider::GitLab).unwrap().connected);
+        assert!(service.status(Provider::AzureDevOps).unwrap().connected);
+
+        assert!(!service.disconnect(Provider::Linear, "").unwrap().connected);
+        assert!(!service.disconnect(Provider::Jira, "").unwrap().connected);
+        let gitlab = service
+            .disconnect(Provider::GitLab, "https://gitlab.com")
+            .unwrap();
+        assert!(!gitlab.connected);
+        assert_eq!(gitlab.url, "https://gitlab.com");
+        assert!(
+            !service
+                .disconnect(Provider::AzureDevOps, "not a url")
+                .unwrap()
+                .connected,
+            "a mistyped URL must not block deleting credentials"
+        );
+        for provider in [
+            Provider::Linear,
+            Provider::Jira,
+            Provider::GitLab,
+            Provider::AzureDevOps,
+        ] {
+            assert!(!service.status(provider).unwrap().connected, "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn only_github_pull_requests_have_checks_and_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = service(dir.path());
+        let gitlab = item(1, Provider::GitLab);
+        assert!(service.checks(&gitlab).is_err());
+        assert!(service.action(&gitlab, "merge").is_err());
+        assert!(service.diff(&item(1, LINEAR)).is_err());
     }
 }

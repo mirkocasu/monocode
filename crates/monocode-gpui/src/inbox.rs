@@ -5,7 +5,9 @@ mod diff;
 mod document;
 mod ui;
 pub(crate) use avatar::image as avatar_image;
+pub(crate) use ui::provider_icon;
 
+use crate::inbox_service::InboxService;
 use crate::ui::{AnchorSlot, Feedback};
 use crate::{
     diff_view::{DiffEvent, DiffView},
@@ -19,7 +21,10 @@ use gpui::{
     ListState, Pixels, Subscription, Window, px,
 };
 use monocode_core::{
-    inbox::{self as model, Checks, Details, Item, Service, Snapshot, Thread, ViewState},
+    inbox::{
+        self as model, Checks, Credentials, Details, Item, Provider, Service, Snapshot, Thread,
+        ViewState,
+    },
     session_groups::WorkItem,
 };
 use std::{
@@ -28,6 +33,17 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
+
+/// How long a change to the view state waits, so a run of them is one write.
+const SAVE_DELAY: Duration = Duration::from_millis(400);
+
+/// Rows fetched this recently are as good as new ones when the Inbox is
+/// opened.
+const OPEN_FRESH: Duration = Duration::from_secs(20);
+
+fn open_refresh_due(loading: bool, answered: bool, since_refresh: Duration) -> bool {
+    !loading && (!answered || since_refresh >= OPEN_FRESH)
+}
 
 /// What a poll of the Inbox fetches.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -99,11 +115,13 @@ fn body_key(body: &str) -> u64 {
 pub(crate) struct Inbox {
     store: Database,
     service: Service,
+    connections: Entity<InboxService>,
     projects: Vec<PathBuf>,
     appearances:
         std::collections::HashMap<String, monocode_core::project_appearance::ProjectAppearance>,
     state: ViewState,
     snapshot: Snapshot,
+    unread: usize,
     item_index: HashMap<String, usize>,
     linked: Vec<Linked>,
     sessions_error: Option<String>,
@@ -150,7 +168,7 @@ pub(crate) struct Inbox {
     connections_open: bool,
     filter_anchor: AnchorSlot,
     connection_anchor: AnchorSlot,
-    connect_provider: Option<String>,
+    connect_provider: Option<Provider>,
     connect_url: Entity<Input>,
     connect_email: Entity<Input>,
     connect_token: Entity<Input>,
@@ -170,6 +188,12 @@ pub(crate) struct Inbox {
     refresh_queued: bool,
     notifications: model::NotificationTracker,
     last_refresh: Instant,
+    /// Whether a view-state change still needs to be written.
+    save_dirty: bool,
+    /// The write of the view state that is waiting out its delay.
+    save_timer: Option<gpui::Task<()>>,
+    /// Signals when the active background write has finished.
+    save_in_flight: Option<async_channel::Receiver<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -180,16 +204,19 @@ fn merge(previous: &Snapshot, mut fresh: Snapshot) -> Snapshot {
     // a moment ago, with gh still installed, is in an outage rather than
     // signed out, and stays connected until it answers again. Signing out
     // from the connection dialog updates the connection first.
-    if let Some(status) = previous.connections.get("github").filter(|s| s.connected)
+    if let Some(status) = previous
+        .connections
+        .get(&Provider::GitHub)
+        .filter(|s| s.connected)
         && fresh
             .connections
-            .get("github")
+            .get(&Provider::GitHub)
             .is_some_and(|s| !s.connected && s.installed)
     {
-        fresh.connections.insert("github".into(), status.clone());
+        fresh.connections.insert(Provider::GitHub, status.clone());
         fresh
             .errors
-            .entry("github".into())
+            .entry(Provider::GitHub)
             .or_insert_with(|| "GitHub could not be reached. Showing the last items.".into());
     }
     let mut kept = false;
@@ -207,37 +234,28 @@ fn merge(previous: &Snapshot, mut fresh: Snapshot) -> Snapshot {
     if kept {
         fresh
             .items
-            .sort_by_key(|item| std::cmp::Reverse(item.updated_ms()));
+            .sort_by_cached_key(|item| std::cmp::Reverse(item.updated_ms()));
     }
     fresh
 }
 
 /// Another connected provider to show when the current one is gone for good.
 /// One that merely failed to answer stays.
-fn fallback_source(snapshot: &Snapshot, source: &str) -> Option<&'static str> {
-    if snapshot.errors.contains_key(source)
+fn fallback_source(snapshot: &Snapshot, source: Provider) -> Option<Provider> {
+    if snapshot.errors.contains_key(&source)
         || snapshot
             .connections
-            .get(source)
+            .get(&source)
             .is_some_and(|s| s.connected)
     {
         return None;
     }
-    model::PROVIDERS.into_iter().find(|provider| {
+    Provider::ALL.into_iter().find(|provider| {
         snapshot
             .connections
-            .get(*provider)
+            .get(provider)
             .is_some_and(|s| s.connected)
     })
-}
-
-/// The inbox opens scoped to the project it was opened from.
-fn other_projects(projects: &[PathBuf], cwd: &PathBuf) -> Vec<String> {
-    projects
-        .iter()
-        .filter(|project| *project != cwd)
-        .map(|project| project.to_string_lossy().into_owned())
-        .collect()
 }
 
 impl EventEmitter<Event> for Inbox {}
@@ -262,16 +280,18 @@ impl Inbox {
     }
     pub(crate) fn new(
         store: Database,
+        connections: Entity<InboxService>,
         projects: Vec<PathBuf>,
         cwd: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_inner(store, projects, cwd, true, window, cx)
+        Self::new_inner(store, connections, projects, cwd, true, window, cx)
     }
 
     fn new_inner(
         store: Database,
+        connections: Entity<InboxService>,
         mut projects: Vec<PathBuf>,
         cwd: PathBuf,
         poll: bool,
@@ -291,7 +311,7 @@ impl Inbox {
                 )
             })
             .unwrap_or_else(|_| (ViewState::default(), cwd.clone()));
-        state.filters.hidden_projects = other_projects(&projects, &cwd);
+        state.scope_to(&projects, &cwd);
         let search = cx.new(|cx| Input::field("Filter inbox", "Filter inbox", content(0.4), cx));
         let comment = cx.new(|cx| {
             Input::textarea(cx)
@@ -309,6 +329,28 @@ impl Inbox {
             cx.new(|cx| Input::field("API token", "Personal access token", content(0.4), cx));
         let diff_view = cx.new(DiffView::new);
         let subscriptions = vec![
+            // Wait for any active background write, then flush dirty state so
+            // quitting never drops read marks or reorders writes.
+            cx.on_app_quit(|this, cx| {
+                this.save_timer.take();
+                let in_flight = this.save_in_flight.take();
+                let pending = this.save_dirty.then(|| {
+                    this.save_dirty = false;
+                    (this.state.clone(), this.store.clone())
+                });
+                let bg = cx.background_executor().clone();
+                async move {
+                    if let Some(in_flight) = in_flight {
+                        let _ = in_flight.recv().await;
+                    }
+                    if let Some((state, store)) = pending {
+                        bg.spawn(async move {
+                            let _ = locked(&store).and_then(|db| state.save(&db));
+                        })
+                        .await;
+                    }
+                }
+            }),
             cx.subscribe(&search, |_, _, _: &input::Changed, cx| cx.notify()),
             cx.subscribe(&comment, |this, _, _: &input::Changed, cx| {
                 let count = this.summary_scroll.item_count();
@@ -336,7 +378,7 @@ impl Inbox {
         ];
         if poll {
             cx.spawn(async move |this, cx| {
-                let _ = this.update(cx, |this, cx| this.refresh_unless_loading(cx));
+                let _ = this.update(cx, |this, cx| this.refresh_on_open(cx));
             })
             .detach();
             schedule::every(
@@ -375,11 +417,13 @@ impl Inbox {
                 data_dir,
                 cwd: cwd.clone(),
             },
+            connections,
             store,
             projects,
             appearances: Default::default(),
             state,
             snapshot: Snapshot::default(),
+            unread: 0,
             item_index: HashMap::new(),
             linked: vec![],
             sessions_error: None,
@@ -442,6 +486,9 @@ impl Inbox {
             refresh_queued: false,
             notifications: model::NotificationTracker::default(),
             last_refresh: Instant::now(),
+            save_dirty: false,
+            save_timer: None,
+            save_in_flight: None,
             _subscriptions: subscriptions,
         }
     }
@@ -458,8 +505,8 @@ impl Inbox {
         if self.projects != projects || self.service.cwd != cwd {
             let switched = self.service.cwd != cwd;
             if switched {
-                self.state.filters.hidden_projects = other_projects(&projects, &cwd);
-                self.save();
+                self.state.scope_to(&projects, &cwd);
+                self.save(cx);
             }
             self.projects = projects;
             self.service.cwd = cwd.clone();
@@ -504,8 +551,7 @@ impl Inbox {
         self.active = active;
         if active {
             if let Some(item) = self.item() {
-                self.state.seen.mark(&item);
-                self.save();
+                self.mark_seen(&item, cx);
             } else if let Some(item) = self.visible_items(cx).first() {
                 self.select(item.key(), cx);
             }
@@ -519,58 +565,25 @@ impl Inbox {
     }
 
     pub(crate) fn unread_count(&self) -> usize {
-        self.snapshot
-            .items
-            .iter()
-            .filter(|item| self.state.seen.unseen(item))
-            .count()
+        self.unread
     }
 
-    /// What Settings shows for each provider: whether it is connected and a
-    /// line saying where, or why it failed.
-    pub(crate) fn connection_statuses(&self) -> HashMap<String, (bool, String)> {
-        let mut statuses = self
-            .snapshot
-            .connections
-            .iter()
-            .map(|(provider, status)| {
-                let description = if let Some(error) = self.snapshot.errors.get(provider) {
-                    error.clone()
-                } else if !status.connected {
-                    "Not connected".into()
-                } else if !status.site.is_empty() {
-                    status.site.clone()
-                } else if !status.url.is_empty() {
-                    status.url.clone()
-                } else if !status.organization.is_empty() {
-                    status.organization.clone()
-                } else {
-                    "Connected".into()
-                };
-                (provider.clone(), (status.connected, description))
-            })
-            .collect::<HashMap<_, _>>();
-        for (provider, error) in &self.snapshot.errors {
-            if !statuses.contains_key(provider) {
-                statuses.insert(provider.clone(), (false, error.clone()));
-            }
-        }
-        statuses
+    fn recount_unread(&mut self) {
+        self.unread = self.state.seen.unread_count(&self.snapshot.items);
     }
 
-    /// Which providers can feed an event automation.
-    pub(crate) fn connected_providers(&self) -> HashMap<String, bool> {
-        self.snapshot
-            .connections
-            .iter()
-            .map(|(provider, status)| (provider.clone(), status.connected))
-            .collect()
+    fn mark_seen(&mut self, item: &Item, cx: &mut Context<Self>) {
+        self.state.seen.mark(item);
+        self.recount_unread();
+        self.save(cx);
     }
 
     /// Opening the Inbox wants fresh rows, but a fetch already under way
-    /// (just started by a new context, or by the poll) is as good.
-    pub(crate) fn refresh_unless_loading(&mut self, cx: &mut Context<Self>) {
-        if !self.loading {
+    /// (just started by a new context, or by the poll), or one that answered a
+    /// moment ago, is as good.
+    pub(crate) fn refresh_on_open(&mut self, cx: &mut Context<Self>) {
+        let answered = self.snapshot.errors.is_empty() && !self.snapshot.connections.is_empty();
+        if open_refresh_due(self.loading, answered, self.last_refresh.elapsed()) {
             self.refresh(cx);
         }
     }
@@ -612,12 +625,14 @@ impl Inbox {
                     this.refresh(cx);
                     return;
                 }
-                let appeared = this.notifications.observe(&snapshot, scope);
                 let snapshot = merge(&this.snapshot, snapshot);
+                let appeared = this.notifications.observe(&snapshot, scope);
                 this.state.seen.seed(&snapshot.items);
                 this.set_snapshot(snapshot);
+                this.connections
+                    .update(cx, |connections, cx| connections.record(&this.snapshot, cx));
                 // After a GitHub outage the list repeats its last items.
-                if !this.snapshot.errors.contains_key("github") {
+                if !this.snapshot.errors.contains_key(&Provider::GitHub) {
                     crate::transcript::WorkItems::refresh_from_inbox(&this.snapshot.items, cx);
                 }
                 match linked {
@@ -635,10 +650,14 @@ impl Inbox {
                 {
                     this.state.seen.mark(&item);
                 }
-                if let Some(source) = fallback_source(&this.snapshot, &this.state.source) {
-                    this.state.source = source.into();
+                this.state
+                    .seen
+                    .prune(&this.snapshot, monocode_core::time::now_ms() as i64);
+                this.recount_unread();
+                if let Some(source) = fallback_source(&this.snapshot, this.state.source) {
+                    this.state.source = source;
                 }
-                this.save();
+                this.save(cx);
                 cx.emit(Event::ItemsChanged(appeared));
                 if this.selected.is_some()
                     && this
@@ -671,6 +690,7 @@ impl Inbox {
             .map(|(ix, item)| (item.key(), ix))
             .collect();
         self.snapshot = snapshot;
+        self.recount_unread();
     }
 
     /// Rows are assigned to the active checkout, so a fetch made for another
@@ -682,10 +702,54 @@ impl Inbox {
             monocode_core::files::path_key(&self.service.cwd.to_string_lossy())
         )
     }
-    fn save(&mut self) {
-        if let Err(error) = locked(&self.store).and_then(|db| self.state.save(&db)) {
-            self.error = Some(error);
+    /// Writes the view state a moment later, off the UI thread: it changes on
+    /// every selection, and a write waits for the store, which workers share.
+    fn save(&mut self, cx: &mut Context<Self>) {
+        self.save_dirty = true;
+        if self.save_timer.is_some() || self.save_in_flight.is_some() {
+            return;
         }
+        self.save_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
+            let _ = this.update(cx, |this, cx| {
+                this.save_timer = None;
+                if this.save_dirty && this.save_in_flight.is_none() {
+                    this.flush_save(cx);
+                }
+            });
+        }));
+    }
+
+    fn flush_save(&mut self, cx: &mut Context<Self>) {
+        self.save_dirty = false;
+        let state = self.state.clone();
+        let store = self.store.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        let (done_tx, done_rx) = async_channel::bounded(1);
+        self.save_in_flight = Some(done_rx);
+        cx.background_executor()
+            .spawn(async move {
+                let result = locked(&store).and_then(|db| state.save(&db));
+                let _ = tx.send(result).await;
+                drop(done_tx);
+            })
+            .detach();
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.save_in_flight = None;
+                if let Err(error) = result {
+                    this.error = Some(error);
+                    cx.notify();
+                }
+                if this.save_dirty {
+                    this.save(cx);
+                }
+            });
+        })
+        .detach();
     }
     fn visible_items(&self, cx: &App) -> Vec<Item> {
         self.visible_indices(cx)
@@ -695,15 +759,12 @@ impl Inbox {
     }
     /// Positions in `snapshot.items` of the items the filters and search let through.
     fn visible_indices(&self, cx: &App) -> Vec<usize> {
-        let search = self.search.read(cx).text().as_ref();
+        let matcher = self.state.matcher(self.search.read(cx).text().as_ref());
         self.snapshot
             .items
             .iter()
             .enumerate()
-            .filter(|(_, item)| self.state.filters.matches(item, &self.state.source, search))
-            .filter(|(_, item)| {
-                item.provider != "linear" || !self.state.hidden_linear_teams.contains(&item.team_id)
-            })
+            .filter(|(_, item)| matcher.matches(item))
             .map(|(ix, _)| ix)
             .collect()
     }
@@ -725,8 +786,7 @@ impl Inbox {
         self.reset_detail(cx);
         if let Some(item) = self.item() {
             if self.active {
-                self.state.seen.mark(&item);
-                self.save();
+                self.mark_seen(&item, cx);
             }
             if !item.project_path.is_empty() {
                 self.start_project = PathBuf::from(&item.project_path);
@@ -773,7 +833,7 @@ impl Inbox {
         self.comment
             .update(cx, |input, cx| input.set_text(String::new(), cx));
     }
-    fn change_source(&mut self, source: String, cx: &mut Context<Self>) {
+    fn change_source(&mut self, source: Provider, cx: &mut Context<Self>) {
         self.state.source = source;
         self.selected = None;
         self.reset_detail(cx);
@@ -782,7 +842,7 @@ impl Inbox {
         if let Some(item) = self.visible_items(cx).first() {
             self.select(item.key(), cx);
         }
-        self.save();
+        self.save(cx);
         cx.notify();
     }
     fn load_detail(&mut self, clear: bool, cx: &mut Context<Self>) {
@@ -1076,7 +1136,7 @@ impl Inbox {
             });
         }
     }
-    pub(crate) fn open_connection(&mut self, provider: String, cx: &mut Context<Self>) {
+    pub(crate) fn open_connection(&mut self, provider: Provider, cx: &mut Context<Self>) {
         self.connections_open = false;
         self.connect_error = None;
         let status = self
@@ -1091,7 +1151,7 @@ impl Inbox {
             status.url
         } else if !status.organization.is_empty() {
             status.organization
-        } else if provider == "gitlab" {
+        } else if provider == Provider::GitLab {
             "https://gitlab.com".into()
         } else {
             String::new()
@@ -1109,17 +1169,15 @@ impl Inbox {
         if self.connecting {
             return;
         }
-        let Some(provider) = self.connect_provider.clone() else {
+        let Some(provider) = self.connect_provider else {
             return;
         };
-        let url = self.connect_url.read(cx).text().to_string();
-        let email = self.connect_email.read(cx).text().to_string();
-        let token = if disconnect {
-            String::new()
-        } else {
-            self.connect_token.read(cx).text().to_string()
+        let credentials = Credentials {
+            url: self.connect_url.read(cx).text().to_string(),
+            email: self.connect_email.read(cx).text().to_string(),
+            token: self.connect_token.read(cx).text().to_string(),
         };
-        if provider != "github" && !disconnect && token.trim().is_empty() {
+        if provider != Provider::GitHub && !disconnect && credentials.token.trim().is_empty() {
             self.connect_error = Some("Enter an API token".into());
             cx.notify();
             return;
@@ -1127,10 +1185,13 @@ impl Inbox {
         self.connecting = true;
         self.connect_error = None;
         let service = self.service.clone();
-        let source = provider.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { service.connect(&source, url, email, token) });
+        let task = cx.background_executor().spawn(async move {
+            if disconnect {
+                service.disconnect(provider, &credentials.url)
+            } else {
+                service.connect(provider, credentials)
+            }
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -1138,7 +1199,9 @@ impl Inbox {
                 match result {
                     Ok(status) => {
                         let connected = status.connected;
-                        this.snapshot.connections.insert(provider.clone(), status);
+                        this.connections
+                            .update(cx, |connections, cx| connections.set(provider, &status, cx));
+                        this.snapshot.connections.insert(provider, status);
                         this.connect_token.update(cx, |input, cx| input.set_text(String::new(), cx));
                         if connected || disconnect {
                             this.connect_provider = None;
@@ -1180,6 +1243,7 @@ impl Inbox {
                         if let Some(old) = this.snapshot.items.iter_mut().find(|i| i.key() == key) {
                             *old = item;
                         }
+                        this.recount_unread();
                         this.confirm_action = None;
                         this.load_detail(false, cx);
                         this.refresh(cx);
@@ -1250,7 +1314,7 @@ mod tests {
 
     fn item(provider: &str, number: i64, updated: &str) -> Item {
         Item {
-            provider: provider.into(),
+            provider: Provider::parse(provider).unwrap(),
             kind: "pr".into(),
             number,
             repo: "acme/app".into(),
@@ -1264,7 +1328,7 @@ mod tests {
                 .iter()
                 .map(|p| {
                     (
-                        p.to_string(),
+                        Provider::parse(p).unwrap(),
                         Status {
                             connected: true,
                             ..Default::default()
@@ -1281,7 +1345,7 @@ mod tests {
         let offline = || {
             let mut fresh = connected(&["linear"]);
             fresh.connections.insert(
-                "github".into(),
+                Provider::GitHub,
                 Status {
                     installed: true,
                     ..Default::default()
@@ -1295,9 +1359,9 @@ mod tests {
         // The outage outlasts several polls.
         for _ in 0..3 {
             merged = merge(&merged, offline());
-            assert!(merged.errors.contains_key("github"));
+            assert!(merged.errors.contains_key(&Provider::GitHub));
             assert!(
-                merged.connections["github"].connected,
+                merged.connections[&Provider::GitHub].connected,
                 "it stays in the source bar"
             );
             assert_eq!(
@@ -1305,20 +1369,27 @@ mod tests {
                 [2, 1],
                 "the last GitHub rows stay, newest first"
             );
-            assert_eq!(fallback_source(&merged, "github"), None);
+            assert_eq!(fallback_source(&merged, Provider::GitHub), None);
         }
     }
 
     #[test]
     fn a_github_that_was_never_connected_or_signed_out_is_dropped() {
         let mut fresh = connected(&["linear"]);
-        fresh.connections.insert("github".into(), Status::default());
+        fresh
+            .connections
+            .insert(Provider::GitHub, Status::default());
         let merged = merge(&connected(&["linear"]), fresh);
         assert!(merged.errors.is_empty());
-        assert_eq!(fallback_source(&merged, "github"), Some("linear"));
+        assert_eq!(
+            fallback_source(&merged, Provider::GitHub),
+            Some(Provider::Linear)
+        );
 
         let mut fresh = connected(&["linear"]);
-        fresh.connections.insert("github".into(), Status::default());
+        fresh
+            .connections
+            .insert(Provider::GitHub, Status::default());
         let mut previous = connected(&["github", "linear"]);
         previous.items = vec![item("github", 1, "2026-01-02T00:00:00Z")];
         let merged = merge(&previous, fresh);
@@ -1350,6 +1421,7 @@ mod tests {
                 cx.new(|cx| {
                     Inbox::new_inner(
                         store,
+                        cx.new(|_| InboxService::default()),
                         vec![],
                         PathBuf::from("/private/tmp/inbox-p21"),
                         false,
@@ -1360,6 +1432,173 @@ mod tests {
             })
             .unwrap()
         })
+    }
+
+    #[gpui::test]
+    fn a_run_of_view_changes_is_written_once_after_the_delay(cx: &mut TestAppContext) {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let store: crate::runtime::Database = Arc::new(Mutex::new(store));
+        let shared = store.clone();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| {
+                    Inbox::new_inner(
+                        store,
+                        cx.new(|_| InboxService::default()),
+                        vec![],
+                        PathBuf::from("/private/tmp/inbox-p48"),
+                        false,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        let saved = || {
+            shared
+                .lock()
+                .unwrap()
+                .setting("native-inbox-state")
+                .unwrap()
+        };
+        window
+            .update(cx, |inbox, _, cx| {
+                for number in 1..=3 {
+                    inbox.mark_seen(&item("github", number, "2026-01-01T00:00:00Z"), cx);
+                }
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(saved().is_none(), "nothing is written while changes arrive");
+        cx.executor().advance_clock(SAVE_DELAY);
+        cx.run_until_parked();
+        let state: ViewState =
+            serde_json::from_str(&saved().expect("written after the delay")).unwrap();
+        assert_eq!(state.seen.items.len(), 3, "the run went out in one write");
+    }
+
+    #[gpui::test]
+    fn quitting_writes_the_view_state_that_was_waiting(cx: &mut TestAppContext) {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let store: crate::runtime::Database = Arc::new(Mutex::new(store));
+        let shared = store.clone();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| {
+                    Inbox::new_inner(
+                        store,
+                        cx.new(|_| InboxService::default()),
+                        vec![],
+                        PathBuf::from("/private/tmp/inbox-p48-quit"),
+                        false,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |inbox, _, cx| {
+                inbox.mark_seen(&item("github", 1, "2026-01-01T00:00:00Z"), cx);
+            })
+            .unwrap();
+        cx.update(|cx| cx.shutdown());
+        let saved = shared
+            .lock()
+            .unwrap()
+            .setting("native-inbox-state")
+            .unwrap()
+            .expect("written on quit");
+        let state: ViewState = serde_json::from_str(&saved).unwrap();
+        assert_eq!(state.seen.items.len(), 1);
+    }
+
+    #[gpui::test]
+    fn a_change_while_saving_flushes_in_order_on_quit(cx: &mut TestAppContext) {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let store: crate::runtime::Database = Arc::new(Mutex::new(store));
+        let shared = store.clone();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| {
+                    Inbox::new_inner(
+                        store,
+                        cx.new(|_| InboxService::default()),
+                        vec![],
+                        PathBuf::from("/private/tmp/inbox-p48-inflight"),
+                        false,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        let (gate_tx, gate_rx) = async_channel::bounded::<()>(1);
+        let (done_tx, done_rx) = async_channel::bounded::<()>(1);
+        let stale_store = shared.clone();
+        cx.background_executor
+            .spawn(async move {
+                let _ = gate_rx.recv().await;
+                let mut stale = ViewState::default();
+                stale.seen.mark(&item("github", 1, "2026-01-01T00:00:00Z"));
+                let _ = locked(&stale_store).and_then(|db| stale.save(&db));
+                drop(done_tx);
+            })
+            .detach();
+        window
+            .update(cx, |inbox, _, cx| {
+                inbox.save_in_flight = Some(done_rx);
+                inbox.mark_seen(&item("github", 1, "2026-01-01T00:00:00Z"), cx);
+                inbox.mark_seen(&item("github", 2, "2026-01-01T00:00:00Z"), cx);
+                assert!(inbox.save_timer.is_none(), "waits for the active write");
+                assert!(inbox.save_dirty);
+            })
+            .unwrap();
+        // Unblocks the in-flight write once shutdown polls background work.
+        cx.background_executor
+            .spawn(async move {
+                let _ = gate_tx.send(()).await;
+            })
+            .detach();
+        cx.update(|cx| cx.shutdown());
+        let saved = shared
+            .lock()
+            .unwrap()
+            .setting("native-inbox-state")
+            .unwrap()
+            .expect("latest state written after in-flight save");
+        let state: ViewState = serde_json::from_str(&saved).unwrap();
+        assert_eq!(state.seen.items.len(), 2);
+    }
+
+    #[gpui::test]
+    fn the_unread_count_follows_the_snapshot_and_the_marks(cx: &mut TestAppContext) {
+        let window = open(cx);
+        window
+            .update(cx, |inbox, _, cx| {
+                let first = item("github", 1, "2026-01-02T00:00:00Z");
+                let second = item("github", 2, "2026-01-02T00:00:00Z");
+                inbox.state.seen.seeded = true;
+                inbox.set_snapshot(Snapshot {
+                    items: vec![first.clone(), second],
+                    ..Default::default()
+                });
+                assert_eq!(inbox.unread_count(), 2);
+                inbox.mark_seen(&first, cx);
+                assert_eq!(inbox.unread_count(), 1);
+                inbox.state.seen.items.clear();
+                assert_eq!(
+                    inbox.unread_count(),
+                    1,
+                    "the count is cached, so it moves only when the Inbox recounts"
+                );
+                inbox.recount_unread();
+                assert_eq!(inbox.unread_count(), 2);
+            })
+            .unwrap();
     }
 
     #[gpui::test]
@@ -1436,7 +1675,7 @@ mod tests {
                     items: vec![pr.clone()],
                     ..Default::default()
                 });
-                inbox.state.source = "linear".into();
+                inbox.state.source = Provider::Linear;
                 inbox.selected = Some(pr.key());
                 inbox.details = Some(Details::default());
                 inbox.detail_loading = true;
@@ -1470,12 +1709,38 @@ mod tests {
         window
             .update(cx, |inbox, _, cx| {
                 inbox.loading = true;
-                inbox.refresh_unless_loading(cx);
+                inbox.refresh_on_open(cx);
                 assert!(!inbox.refresh_queued);
                 inbox.refresh(cx);
                 assert!(inbox.refresh_queued, "a refresh after a change still waits");
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn opening_with_fresh_answered_rows_starts_no_fetch(cx: &mut TestAppContext) {
+        let window = open(cx);
+        window
+            .update(cx, |inbox, _, cx| {
+                inbox.snapshot = connected(&["github"]);
+                inbox.last_refresh = Instant::now();
+                inbox.refresh_on_open(cx);
+                assert!(!inbox.loading, "fresh answered rows need no refetch");
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn opening_fetches_only_when_the_rows_are_old_or_never_came() {
+        let moment = Duration::from_secs(3);
+        let old = Duration::from_secs(60);
+        assert!(!open_refresh_due(true, true, old), "one is under way");
+        assert!(!open_refresh_due(false, true, moment), "it just answered");
+        assert!(open_refresh_due(false, true, old));
+        assert!(
+            open_refresh_due(false, false, moment),
+            "a fetch that failed is not a fresh answer"
+        );
     }
 
     #[gpui::test]

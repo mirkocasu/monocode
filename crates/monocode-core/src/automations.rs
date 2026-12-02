@@ -1293,57 +1293,31 @@ pub fn claim_inbox_events_retry(
     let mut claimed = Vec::new();
     let mut retry = Vec::new();
     for item in items {
-        let event = match (item.provider.as_str(), item.kind.as_str(), item.draft) {
-            ("github", "pr", true) => "draft_opened",
-            ("github", "pr", false) => "pull_request_opened",
-            ("github" | "gitlab", "issue", _) => "issue_opened",
-            ("gitlab", "pr", _) => "merge_request_opened",
-            ("linear" | "jira", _, _) => "issue_created",
-            ("azuredevops", "pr", _) => "pull_request_appeared",
-            ("azuredevops", "issue", _) => "work_item_appeared",
+        use crate::inbox::Provider::*;
+        let event = match (item.provider, item.kind.as_str(), item.draft) {
+            (GitHub, "pr", true) => "draft_opened",
+            (GitHub, "pr", false) => "pull_request_opened",
+            (GitHub | GitLab, "issue", _) => "issue_opened",
+            (GitLab, "pr", _) => "merge_request_opened",
+            (Linear | Jira, _, _) => "issue_created",
+            (AzureDevOps, "pr", _) => "pull_request_appeared",
+            (AzureDevOps, "issue", _) => "work_item_appeared",
             _ => continue,
         };
-        let identity = if crate::inbox::is_tracker(&item.provider) {
-            let id = if !item.id.is_empty() {
-                item.id.clone()
-            } else if !item.identifier.is_empty() {
-                item.identifier.clone()
-            } else {
-                item.number.to_string()
-            };
-            format!("{}:issue:{id}", item.provider)
-        } else {
-            format!(
-                "{}:{}:{}:{}",
-                item.provider, item.kind, item.repo, item.number
-            )
-        };
-        let event_key = identity
-            .trim()
-            .to_lowercase()
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '-' | '.' | '/') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .take(400)
-            .collect::<String>();
+        let event_key = item.event_key();
         for automation in &automations {
             if !automation.enabled {
                 continue;
             }
             let tracker_without_project =
-                crate::inbox::is_tracker(&item.provider) && item.project_path.trim().is_empty();
+                item.provider.is_tracker() && item.project_path.trim().is_empty();
             use crate::util::paths::path_key;
             if !tracker_without_project && path_key(&item.project_path) != path_key(&automation.cwd)
             {
                 continue;
             }
             let trigger = automation.triggers().into_iter().find(|trigger| {
-                if trigger.kind != item.provider || trigger.event != event {
+                if trigger.kind != item.provider.id() || trigger.event != event {
                     return false;
                 }
                 let actor = trigger.actor.trim();
@@ -1365,15 +1339,13 @@ pub fn claim_inbox_events_retry(
             let Some(trigger) = trigger else {
                 continue;
             };
-            let provider = crate::inbox::provider_label(&item.provider);
-            let kind = if crate::inbox::is_tracker(&item.provider) || item.kind != "pr" {
+            let provider = item.provider.label();
+            let kind = if item.provider.is_tracker() || item.kind != "pr" {
                 "issue"
-            } else if item.provider == "gitlab" {
-                "merge request"
             } else {
-                "pull request"
+                item.provider.change_request()
             };
-            let reference = if crate::inbox::is_tracker(&item.provider) {
+            let reference = if item.provider.is_tracker() {
                 if item.identifier.trim().is_empty() {
                     format!("{provider} #{}", item.number)
                 } else {
@@ -1383,7 +1355,7 @@ pub fn claim_inbox_events_retry(
                 format!("#{}", item.number)
             };
             let title = if item.title.trim().is_empty() {
-                if crate::inbox::is_tracker(&item.provider) {
+                if item.provider.is_tracker() {
                     reference.clone()
                 } else {
                     format!("{provider} {kind} #{}", item.number)
@@ -1462,7 +1434,7 @@ mod tests {
     }
     fn item(number: i64) -> crate::inbox::Item {
         crate::inbox::Item {
-            provider: "github".into(),
+            provider: crate::inbox::Provider::GitHub,
             kind: "pr".into(),
             repo: "acme/app".into(),
             project_path: "/repo".into(),

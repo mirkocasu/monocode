@@ -76,7 +76,7 @@ impl WorkItems {
                 "issue" => "issue",
                 _ => return None,
             };
-            (item.provider == "github" && item.number > 0)
+            (item.provider == monocode_core::inbox::Provider::GitHub && item.number > 0)
                 .then(|| (item.repo.to_lowercase(), kind, item.number as u64))
                 .filter(|key| known.items.contains_key(key))
         };
@@ -544,7 +544,12 @@ impl TranscriptView {
                                     .items_center()
                                     .gap(px(6.))
                                     .child(crate::inbox::avatar_image(
-                                        "github", &name, &avatar, 16., window, cx,
+                                        monocode_core::inbox::Provider::GitHub,
+                                        &name,
+                                        &avatar,
+                                        16.,
+                                        window,
+                                        cx,
                                     ))
                                     .child(
                                         div()
@@ -631,7 +636,7 @@ impl TranscriptView {
                                         .border_1()
                                         .border_color(crate::theme::pane_fill())
                                         .child(crate::inbox::avatar_image(
-                                            "github",
+                                            monocode_core::inbox::Provider::GitHub,
                                             &person.login,
                                             &person.avatar_url,
                                             16.,
@@ -1029,7 +1034,7 @@ mod tests {
     fn chips_show_the_state_the_inbox_listed(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let listed = |number: i64| Item {
-                provider: "github".into(),
+                provider: monocode_core::inbox::Provider::GitHub,
                 kind: "pr".into(),
                 repo: "Acme/Cache-Test".into(),
                 number,
@@ -1037,7 +1042,7 @@ mod tests {
                 ..Default::default()
             };
             let linear = Item {
-                provider: "linear".into(),
+                provider: monocode_core::inbox::Provider::Linear,
                 kind: "issue".into(),
                 number: 7,
                 ..Default::default()

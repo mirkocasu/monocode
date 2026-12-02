@@ -1,27 +1,20 @@
 //! Native adapter of the original Tauri Inbox provider. Network parsing and secret-file formats remain identical.
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::path::Path;
+use std::sync::OnceLock;
 
+use super::adapter::{shared_agent, Adapter, ConfigFile, Credentials, ListRequest, Listing};
+use super::{Comment, Details, Item, Label, OptionRow, Person, Provider, Status, Thread};
 use crate::util::json::trimmed_field;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
-const DEFAULT_LIMIT: u32 = 40;
+const CONFIG_FILE: &str = "jira-config.json";
 const COMMENT_LIMIT: u32 = 50;
 const ISSUE_FIELDS: [&str; 6] = [
     "summary", "status", "updated", "labels", "assignee", "project",
 ];
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JiraStatus {
-    pub connected: bool,
-    pub site: String,
-    pub email: String,
-}
+static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 
 #[derive(Serialize, Deserialize, Clone)]
 struct JiraConfig {
@@ -30,199 +23,148 @@ struct JiraConfig {
     token: String,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct JiraProject {
-    pub id: String,
-    pub key: String,
-    pub name: String,
+pub(super) struct Jira<'a> {
+    pub data_dir: &'a Path,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct JiraLabel {
-    pub name: String,
-    pub color: String,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct JiraAssignee {
-    pub login: String,
-    pub avatar_url: String,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct JiraIssue {
-    pub provider: String,
-    pub kind: String,
-    pub id: String,
-    pub identifier: String,
-    pub number: i64,
-    pub title: String,
-    pub url: String,
-    pub state: String,
-    pub state_type: String,
-    pub updated_at: String,
-    pub labels: Vec<JiraLabel>,
-    pub assignees: Vec<JiraAssignee>,
-    pub draft: bool,
-    pub repo: String,
-    pub team_id: String,
-    pub team_name: String,
-    pub project_path: String,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct JiraIssueDetails {
-    pub body: String,
-    pub author: String,
-    pub author_avatar_url: String,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct JiraIssueComment {
-    pub id: String,
-    pub kind: String,
-    pub author: String,
-    pub author_avatar_url: String,
-    pub body: String,
-    pub created_at: String,
-    pub url: String,
-    pub state: String,
-    pub path: String,
-    pub line: Option<i64>,
-    pub resolved: bool,
-    pub thread_id: String,
-    pub replies: Vec<JiraIssueComment>,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct JiraIssueThread {
-    pub comments: Vec<JiraIssueComment>,
-    pub truncated: bool,
-    pub review_decision: String,
-    pub base_ref_name: String,
-    pub head_ref_name: String,
-}
-
-pub fn jira_status(app: PathBuf) -> Result<JiraStatus, String> {
-    let config = read_config(&app)?;
-    Ok(status_for(config.as_ref()))
-}
-
-pub fn jira_set_config(
-    app: PathBuf,
-    site: String,
-    email: String,
-    token: String,
-) -> Result<JiraStatus, String> {
-    let token = token.trim().to_string();
-    if token.is_empty() {
-        delete_config(&app)?;
-        return Ok(status_for(None));
+impl Jira<'_> {
+    fn config_file(&self) -> ConfigFile {
+        ConfigFile::new(self.data_dir, CONFIG_FILE)
     }
-    let email = email.trim().to_string();
-    if email.is_empty() || !email.contains('@') {
-        return Err("Enter the email address of your Atlassian account".into());
+    fn config(&self) -> Result<Option<JiraConfig>, String> {
+        read_config(&self.config_file())
     }
-    let config = JiraConfig {
-        site: normalize_jira_site(&site)?,
-        email,
-        token,
-    };
-    let myself = jira_get(&config, "/rest/api/3/myself")?;
-    if trimmed_field(&myself, "accountId")
-        .unwrap_or_default()
-        .is_empty()
-    {
-        return Err("Jira did not return the current user".into());
+    fn require_config(&self) -> Result<JiraConfig, String> {
+        self.config()?
+            .ok_or_else(|| "Connect Jira in Settings".to_string())
     }
-    write_config(&app, &config)?;
-    Ok(status_for(Some(&config)))
 }
 
-pub fn jira_list_projects(app: PathBuf) -> Result<Vec<JiraProject>, String> {
-    let config = require_config(&app)?;
-    fetch_jira_projects(|start| {
-        jira_get(
+impl Adapter for Jira<'_> {
+    fn status(&self) -> Result<Status, String> {
+        Ok(status_for(self.config()?.as_ref()))
+    }
+
+    fn connect(&self, credentials: Credentials) -> Result<Status, String> {
+        let token = credentials.token.trim().to_string();
+        if token.is_empty() {
+            return Err("Enter an API token".into());
+        }
+        let email = credentials.email.trim().to_string();
+        if email.is_empty() || !email.contains('@') {
+            return Err("Enter the email address of your Atlassian account".into());
+        }
+        let config = JiraConfig {
+            site: normalize_jira_site(&credentials.url)?,
+            email,
+            token,
+        };
+        let myself = jira_get(&config, "/rest/api/3/myself")?;
+        if trimmed_field(&myself, "accountId")
+            .unwrap_or_default()
+            .is_empty()
+        {
+            return Err("Jira did not return the current user".into());
+        }
+        self.config_file().write(&config)?;
+        Ok(status_for(Some(&config)))
+    }
+
+    fn disconnect(&self, _url: &str) -> Result<Status, String> {
+        self.config_file().delete()?;
+        Ok(status_for(None))
+    }
+
+    fn list(&self, request: &ListRequest) -> Result<Listing, String> {
+        let config = self.require_config()?;
+        let state = request.state;
+        let projects = fetch_jira_projects(|start| {
+            jira_get(
+                &config,
+                &format!("/rest/api/3/project/search?maxResults=100&orderBy=name&startAt={start}"),
+            )
+        })?;
+        let visible = projects
+            .iter()
+            .filter(|project| !state.hidden_jira_projects.contains(&project.id))
+            .map(|project| project.id.clone())
+            .collect::<Vec<_>>();
+        let options = projects;
+        if !state.hidden_jira_projects.is_empty() && visible.is_empty() {
+            return Ok(Listing {
+                items: vec![],
+                options,
+            });
+        }
+        let jql = issue_jql(
+            state.filters.assigned_to_me,
+            state.filters.fetch_state(),
+            if state.hidden_jira_projects.is_empty() {
+                &[]
+            } else {
+                &visible
+            },
+        );
+        let data = jira_post(
             &config,
-            &format!("/rest/api/3/project/search?maxResults=100&orderBy=name&startAt={start}"),
-        )
-    })
-}
-
-pub fn jira_list_issues(
-    app: PathBuf,
-    assigned_to_me: bool,
-    state: String,
-    project_ids: Vec<String>,
-    limit: Option<u32>,
-) -> Result<Vec<JiraIssue>, String> {
-    let Some(config) = read_config(&app)? else {
-        return Ok(Vec::new());
-    };
-    let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, 100);
-    let jql = issue_jql(assigned_to_me, &state, &project_ids);
-    let data = jira_post(
-        &config,
-        "/rest/api/3/search/jql",
-        &json!({ "jql": jql, "maxResults": limit, "fields": ISSUE_FIELDS }),
-    )?;
-    parse_jira_issues(&data, &config.site)
-}
-
-pub fn jira_issue_details(app: PathBuf, key: String) -> Result<JiraIssueDetails, String> {
-    let config = require_config(&app)?;
-    let key = require_issue_key(&key)?;
-    let data = jira_get(
-        &config,
-        &format!("/rest/api/3/issue/{key}?fields=description,reporter,creator,assignee"),
-    )?;
-    parse_jira_issue_details(&data)
-}
-
-pub fn jira_issue_thread(app: PathBuf, key: String) -> Result<JiraIssueThread, String> {
-    let config = require_config(&app)?;
-    let key = require_issue_key(&key)?;
-    // Newest first so a long thread keeps its latest comments; re-sorted below.
-    let data = jira_get(
-        &config,
-        &format!("/rest/api/3/issue/{key}/comment?maxResults={COMMENT_LIMIT}&orderBy=-created"),
-    )?;
-    parse_jira_issue_thread(&data, &config.site, key)
-}
-
-pub fn jira_issue_comment(app: PathBuf, key: String, body: String) -> Result<String, String> {
-    let config = require_config(&app)?;
-    let key = require_issue_key(&key)?;
-    let body = body.trim();
-    if body.is_empty() {
-        return Err("Comment cannot be empty".into());
+            "/rest/api/3/search/jql",
+            &json!({ "jql": jql, "maxResults": request.limit.clamp(1, 100), "fields": ISSUE_FIELDS }),
+        )?;
+        Ok(Listing {
+            items: parse_jira_issues(&data, &config.site)?,
+            options,
+        })
     }
-    let data = jira_post(
-        &config,
-        &format!("/rest/api/3/issue/{key}/comment"),
-        &json!({ "body": text_to_adf(body) }),
-    )?;
-    let id = trimmed_field(&data, "id").unwrap_or_default();
-    if id.is_empty() {
-        return Err("Could not post Jira comment".into());
+
+    fn details(&self, item: &Item) -> Result<Details, String> {
+        let config = self.require_config()?;
+        let key = require_issue_key(&item.identifier)?;
+        let data = jira_get(
+            &config,
+            &format!("/rest/api/3/issue/{key}?fields=description,reporter,creator,assignee"),
+        )?;
+        parse_jira_issue_details(&data)
     }
-    Ok(comment_url(&config.site, key, &id))
+
+    fn thread(&self, item: &Item) -> Result<Thread, String> {
+        let config = self.require_config()?;
+        let key = require_issue_key(&item.identifier)?;
+        // Newest first so a long thread keeps its latest comments; re-sorted below.
+        let data = jira_get(
+            &config,
+            &format!("/rest/api/3/issue/{key}/comment?maxResults={COMMENT_LIMIT}&orderBy=-created"),
+        )?;
+        parse_jira_issue_thread(&data, &config.site, key)
+    }
+
+    fn comment(&self, item: &Item, body: &str, _reply_to: &str) -> Result<String, String> {
+        let config = self.require_config()?;
+        let key = require_issue_key(&item.identifier)?;
+        let body = body.trim();
+        if body.is_empty() {
+            return Err("Comment cannot be empty".into());
+        }
+        let data = jira_post(
+            &config,
+            &format!("/rest/api/3/issue/{key}/comment"),
+            &json!({ "body": text_to_adf(body) }),
+        )?;
+        let id = trimmed_field(&data, "id").unwrap_or_default();
+        if id.is_empty() {
+            return Err("Could not post Jira comment".into());
+        }
+        Ok(comment_url(&config.site, key, &id))
+    }
 }
 
-fn status_for(config: Option<&JiraConfig>) -> JiraStatus {
-    JiraStatus {
+fn status_for(config: Option<&JiraConfig>) -> Status {
+    Status {
         connected: config.is_some(),
         site: config.map(|config| config.site.clone()).unwrap_or_default(),
         email: config
             .map(|config| config.email.clone())
             .unwrap_or_default(),
+        ..Default::default()
     }
 }
 
@@ -260,7 +202,7 @@ fn jira_authorization(config: &JiraConfig) -> String {
 }
 
 fn jira_get(config: &JiraConfig, path: &str) -> Result<Value, String> {
-    let agent = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).build();
+    let agent = shared_agent(&AGENT, true);
     let result = agent
         .get(&format!("{}{path}", config.site))
         .set("Authorization", &jira_authorization(config))
@@ -270,7 +212,7 @@ fn jira_get(config: &JiraConfig, path: &str) -> Result<Value, String> {
 }
 
 fn jira_post(config: &JiraConfig, path: &str, body: &Value) -> Result<Value, String> {
-    let agent = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).build();
+    let agent = shared_agent(&AGENT, true);
     let payload = serde_json::to_string(body).map_err(|error| error.to_string())?;
     let result = agent
         .post(&format!("{}{path}", config.site))
@@ -334,7 +276,7 @@ fn jira_error_message(body: &str) -> Option<String> {
         .filter(|message| !message.is_empty())
 }
 
-fn parse_jira_projects(data: &Value) -> Result<Vec<JiraProject>, String> {
+fn parse_jira_projects(data: &Value) -> Result<Vec<OptionRow>, String> {
     let values = data
         .get("values")
         .and_then(Value::as_array)
@@ -347,7 +289,7 @@ fn parse_jira_projects(data: &Value) -> Result<Vec<JiraProject>, String> {
             let name = trimmed_field(value, "name")
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| key.clone());
-            Some(JiraProject { id, key, name })
+            Some(OptionRow { id, key, name })
         })
         .collect())
 }
@@ -356,7 +298,7 @@ fn parse_jira_projects(data: &Value) -> Result<Vec<JiraProject>, String> {
 // projects when converting hidden projects into the JQL allowlist.
 fn fetch_jira_projects(
     mut fetch: impl FnMut(u64) -> Result<Value, String>,
-) -> Result<Vec<JiraProject>, String> {
+) -> Result<Vec<OptionRow>, String> {
     let mut start = 0;
     let mut projects = Vec::new();
     loop {
@@ -384,7 +326,7 @@ fn fetch_jira_projects(
     Ok(projects)
 }
 
-fn parse_jira_issues(data: &Value, site: &str) -> Result<Vec<JiraIssue>, String> {
+fn parse_jira_issues(data: &Value, site: &str) -> Result<Vec<Item>, String> {
     let issues = data
         .get("issues")
         .and_then(Value::as_array)
@@ -395,7 +337,7 @@ fn parse_jira_issues(data: &Value, site: &str) -> Result<Vec<JiraIssue>, String>
         .collect())
 }
 
-fn parse_jira_issue(node: &Value, site: &str) -> Option<JiraIssue> {
+fn parse_jira_issue(node: &Value, site: &str) -> Option<Item> {
     let id = trimmed_field(node, "id").filter(|id| !id.is_empty())?;
     let key = trimmed_field(node, "key").filter(|key| !key.is_empty())?;
     let fields = node.get("fields").cloned().unwrap_or(Value::Null);
@@ -408,7 +350,7 @@ fn parse_jira_issue(node: &Value, site: &str) -> Option<JiraIssue> {
             labels
                 .iter()
                 .filter_map(Value::as_str)
-                .map(|name| JiraLabel {
+                .map(|name| Label {
                     name: name.to_string(),
                     color: String::new(),
                 })
@@ -416,8 +358,8 @@ fn parse_jira_issue(node: &Value, site: &str) -> Option<JiraIssue> {
         })
         .unwrap_or_default();
     let (assignee, avatar_url) = person_fields(fields.get("assignee"));
-    Some(JiraIssue {
-        provider: "jira".into(),
+    Some(Item {
+        provider: Provider::Jira,
         kind: "jira".into(),
         number: issue_number(&key),
         url: format!("{site}/browse/{key}"),
@@ -433,7 +375,7 @@ fn parse_jira_issue(node: &Value, site: &str) -> Option<JiraIssue> {
         updated_at: normalize_jira_time(&trimmed_field(&fields, "updated").unwrap_or_default()),
         labels,
         assignees: assignee
-            .map(|login| vec![JiraAssignee { login, avatar_url }])
+            .map(|login| vec![Person { login, avatar_url }])
             .unwrap_or_default(),
         draft: false,
         repo: project
@@ -445,13 +387,13 @@ fn parse_jira_issue(node: &Value, site: &str) -> Option<JiraIssue> {
         team_name: project
             .and_then(|value| trimmed_field(value, "name"))
             .unwrap_or_default(),
-        project_path: String::new(),
         id,
         identifier: key,
+        ..Item::default()
     })
 }
 
-fn parse_jira_issue_details(data: &Value) -> Result<JiraIssueDetails, String> {
+fn parse_jira_issue_details(data: &Value) -> Result<Details, String> {
     let fields = data
         .get("fields")
         .ok_or_else(|| "Jira did not return that issue".to_string())?;
@@ -460,14 +402,15 @@ fn parse_jira_issue_details(data: &Value) -> Result<JiraIssueDetails, String> {
         .map(person_fields)
         .find(|(name, _)| name.is_some())
         .unwrap_or_else(|| person_fields(fields.get("assignee")));
-    Ok(JiraIssueDetails {
+    Ok(Details {
         body: rich_text(fields.get("description")),
         author: author.unwrap_or_default(),
         author_avatar_url,
+        ..Details::default()
     })
 }
 
-fn parse_jira_issue_thread(data: &Value, site: &str, key: &str) -> Result<JiraIssueThread, String> {
+fn parse_jira_issue_thread(data: &Value, site: &str, key: &str) -> Result<Thread, String> {
     let comments = data
         .get("comments")
         .and_then(Value::as_array)
@@ -476,37 +419,30 @@ fn parse_jira_issue_thread(data: &Value, site: &str, key: &str) -> Result<JiraIs
         .get("total")
         .and_then(Value::as_u64)
         .unwrap_or(comments.len() as u64);
-    let mut parsed: Vec<JiraIssueComment> = comments
+    let mut parsed: Vec<Comment> = comments
         .iter()
         .filter_map(|comment| parse_jira_comment(comment, site, key))
         .collect();
     parsed.sort_by(|left, right| left.created_at.cmp(&right.created_at));
-    Ok(JiraIssueThread {
+    Ok(Thread {
         truncated: total > comments.len() as u64,
         comments: parsed,
-        review_decision: String::new(),
-        base_ref_name: String::new(),
-        head_ref_name: String::new(),
+        ..Thread::default()
     })
 }
 
-fn parse_jira_comment(node: &Value, site: &str, key: &str) -> Option<JiraIssueComment> {
+fn parse_jira_comment(node: &Value, site: &str, key: &str) -> Option<Comment> {
     let id = trimmed_field(node, "id").filter(|id| !id.is_empty())?;
     let (author, author_avatar_url) = person_fields(node.get("author"));
-    Some(JiraIssueComment {
+    Some(Comment {
         url: comment_url(site, key, &id),
         kind: "comment".into(),
         author: author.unwrap_or_default(),
         author_avatar_url,
         body: rich_text(node.get("body")),
         created_at: normalize_jira_time(&trimmed_field(node, "created").unwrap_or_default()),
-        state: String::new(),
-        path: String::new(),
-        line: None,
-        resolved: false,
-        thread_id: String::new(),
-        replies: Vec::new(),
         id,
+        ..Comment::default()
     })
 }
 
@@ -841,48 +777,110 @@ fn normalize_jira_site(raw: &str) -> Result<String, String> {
     })
 }
 
-fn config_path(app: &Path) -> PathBuf {
-    app.join("jira-config.json")
+fn read_config(file: &ConfigFile) -> Result<Option<JiraConfig>, String> {
+    let Some(mut config) = file.read::<JiraConfig>("Jira settings are invalid")? else {
+        return Ok(None);
+    };
+    config.site = normalize_jira_site(&config.site)?;
+    config.email = config.email.trim().to_string();
+    config.token = config.token.trim().to_string();
+    Ok((!config.token.is_empty() && !config.email.is_empty()).then_some(config))
 }
 
-fn read_config(app: &Path) -> Result<Option<JiraConfig>, String> {
-    let path = config_path(app);
-    match fs::read_to_string(path) {
-        Ok(raw) => {
-            let mut config: JiraConfig =
-                serde_json::from_str(&raw).map_err(|_| "Jira settings are invalid".to_string())?;
-            config.site = normalize_jira_site(&config.site)?;
-            config.email = config.email.trim().to_string();
-            config.token = config.token.trim().to_string();
-            if config.token.is_empty() || config.email.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(config))
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.to_string()),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recorded_search_fills_the_shared_item() {
+        let data = json!({"issues":[{"id":"10042","key":"OPS-12","fields":{
+            "summary":"Disk is full","status":{"name":"In Progress","statusCategory":{"key":"indeterminate"}},
+            "updated":"2026-10-02T09:30:00.000+0000","labels":["infra"],
+            "assignee":{"displayName":"Ada","avatarUrls":{"48x48":"https://x/a.png"}},
+            "project":{"id":"10001","key":"OPS","name":"Operations"}}}]});
+        let items = parse_jira_issues(&data, "https://acme.atlassian.net").unwrap();
+        assert_eq!(
+            items,
+            [Item {
+                provider: Provider::Jira,
+                kind: "jira".into(),
+                id: "10042".into(),
+                identifier: "OPS-12".into(),
+                number: 12,
+                title: "Disk is full".into(),
+                url: "https://acme.atlassian.net/browse/OPS-12".into(),
+                state: "In Progress".into(),
+                state_type: "indeterminate".into(),
+                updated_at: "2026-10-02T09:30:00.000+00:00".into(),
+                labels: vec![Label {
+                    name: "infra".into(),
+                    color: String::new()
+                }],
+                assignees: vec![Person {
+                    login: "Ada".into(),
+                    avatar_url: "https://x/a.png".into()
+                }],
+                repo: "OPS".into(),
+                team_id: "10001".into(),
+                team_name: "Operations".into(),
+                ..Item::default()
+            }]
+        );
     }
-}
 
-fn require_config(app: &Path) -> Result<JiraConfig, String> {
-    read_config(app)?.ok_or_else(|| "Connect Jira in Settings".to_string())
-}
+    #[test]
+    fn recorded_details_and_comments_fill_the_shared_types() {
+        let details = parse_jira_issue_details(&json!({"fields":{
+            "description":{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"Hello"}]}]},
+            "reporter":{"displayName":"Bob","avatarUrls":{"48x48":"https://x/b.png"}}}}))
+        .unwrap();
+        assert_eq!(details.body, "Hello");
+        assert_eq!(details.author, "Bob");
+        assert_eq!(details.author_avatar_url, "https://x/b.png");
 
-fn write_config(app: &Path, config: &JiraConfig) -> Result<(), String> {
-    let path = config_path(app);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        let thread = parse_jira_issue_thread(
+            &json!({"total":3,"comments":[{"id":"900","created":"2026-10-02T10:00:00.000+0000",
+                "author":{"displayName":"Bob","avatarUrls":{"48x48":"https://x/b.png"}},
+                "body":{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"Seen"}]}]}}]}),
+            "https://acme.atlassian.net",
+            "OPS-12",
+        )
+        .unwrap();
+        assert!(thread.truncated);
+        assert_eq!(
+            thread.comments,
+            [Comment {
+                id: "900".into(),
+                kind: "comment".into(),
+                author: "Bob".into(),
+                author_avatar_url: "https://x/b.png".into(),
+                body: "Seen".into(),
+                created_at: "2026-10-02T10:00:00.000+00:00".into(),
+                url: "https://acme.atlassian.net/browse/OPS-12?focusedCommentId=900".into(),
+                ..Comment::default()
+            }]
+        );
     }
-    let value = serde_json::to_string(config).map_err(|error| error.to_string())?;
-    crate::util::fsx::write_private(&path, value.as_bytes()).map_err(|error| error.to_string())
-}
 
-fn delete_config(app: &Path) -> Result<(), String> {
-    let path = config_path(app);
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.to_string()),
+    #[test]
+    fn projects_become_the_options_to_hide() {
+        let projects = parse_jira_projects(&json!({"values":[
+            {"id":"10001","key":"OPS","name":"Operations"},{"id":"10002","key":"WEB"}]}))
+        .unwrap();
+        assert_eq!(
+            projects,
+            [
+                OptionRow {
+                    id: "10001".into(),
+                    key: "OPS".into(),
+                    name: "Operations".into()
+                },
+                OptionRow {
+                    id: "10002".into(),
+                    key: "WEB".into(),
+                    name: "WEB".into()
+                }
+            ]
+        );
     }
 }

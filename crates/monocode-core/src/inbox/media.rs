@@ -1,15 +1,14 @@
 //! Inbox attachment fetching, preserving the original host and redirect policy.
 use std::io::Read;
 use std::path::Path;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
 
 const MAX_PREVIEW_BYTES: u64 = 25 * 1024 * 1024;
 
-const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_REDIRECTS: usize = 5;
 const MAX_URL_BYTES: usize = 8192;
 const USER_AGENT: &str = "MonoCode";
+static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MediaUrl {
@@ -34,10 +33,7 @@ fn fetch(data_dir: &Path, url: &str) -> Result<Vec<u8>, String> {
     let mut current = parse_allowed_media_url(url)?;
     let origin = current.host.clone();
     let token = authorization(data_dir, &origin);
-    let agent = ureq::AgentBuilder::new()
-        .timeout(HTTP_TIMEOUT)
-        .redirects(0)
-        .build();
+    let agent = super::adapter::shared_agent(&AGENT, false);
 
     for _ in 0..MAX_REDIRECTS {
         if !is_allowed_media_target(&current) {

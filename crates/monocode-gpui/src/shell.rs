@@ -626,6 +626,7 @@ pub(crate) struct Shell {
     /// The sidebar's Notes count; `None` until the store has answered.
     note_count: Option<usize>,
     inbox: Option<Entity<crate::inbox::Inbox>>,
+    inbox_connections: Option<Entity<crate::inbox_service::InboxService>>,
     automations: Option<Entity<crate::automations::Automations>>,
     active_app_view: Option<app_views::AppView>,
     app_view_events: Vec<Subscription>,
@@ -985,6 +986,7 @@ impl Shell {
             notes: None,
             note_count: None,
             inbox: None,
+            inbox_connections: None,
             automations: None,
             active_app_view: None,
             app_view_events: Vec::new(),
