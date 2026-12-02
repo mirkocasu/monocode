@@ -209,6 +209,22 @@ pub struct Request {
     reply: oneshot::Sender<Result<Value, String>>,
 }
 impl Request {
+    pub fn channel(
+        command_id: impl Into<String>,
+        method: AppMethod,
+        params: Value,
+    ) -> (Self, oneshot::Receiver<Result<Value, String>>) {
+        let (reply, receive) = oneshot::channel();
+        (
+            Self {
+                command_id: command_id.into(),
+                method,
+                params,
+                reply,
+            },
+            receive,
+        )
+    }
     pub fn reply(self, result: Result<Value, String>) {
         let _ = self.reply.send(result);
     }

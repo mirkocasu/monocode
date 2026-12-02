@@ -537,6 +537,8 @@ impl Shell {
         struct LiveMonoSnapshot {
             status: String,
             busy: bool,
+            history_loaded: bool,
+            rows_len: usize,
             harness: String,
             model: String,
             last_message: String,
@@ -554,12 +556,21 @@ impl Shell {
                     .map(|mono| {
                         let live = manager.open_chat(&mono.id).map(|chat| {
                             let chat = chat.read(cx);
+                            let history_loaded = chat.history_loaded();
                             let rows = chat.transcript.read(cx).source_rows();
-                            let last_message = if !chat.busy
+                            let rows_len = rows.len();
+                            let last_message = if !history_loaded {
+                                self.mobile
+                                    .mono_previews
+                                    .get(&chat.summary.id)
+                                    .filter(|cached| cached.updated_at == chat.summary.updated_at)
+                                    .map(|cached| cached.text.clone())
+                                    .unwrap_or_default()
+                            } else if !chat.busy
                                 && let Some(cached) =
                                     self.mobile.mono_previews.get(&chat.summary.id)
                                 && cached.updated_at == chat.summary.updated_at
-                                && cached.rows_len == rows.len()
+                                && cached.rows_len == rows_len
                             {
                                 cached.text.clone()
                             } else {
@@ -568,6 +579,8 @@ impl Shell {
                             LiveMonoSnapshot {
                                 status: chat.mono_status().to_owned(),
                                 busy: chat.busy,
+                                history_loaded,
+                                rows_len,
                                 harness: chat.summary.provider.clone(),
                                 model: mobile_catalog::model_id(
                                     Kind::from_id(&chat.summary.provider),
@@ -593,19 +606,14 @@ impl Shell {
         let mut previews = self.mobile.mono_previews.clone();
         for (mono, live) in &monos {
             if let (Some(id), Some(live)) = (mono.session_id, live)
+                && live.history_loaded
                 && !live.busy
             {
-                let rows_len = self
-                    .monos
-                    .as_ref()
-                    .and_then(|m| m.read(cx).open_chat(&mono.id))
-                    .map(|chat| chat.read(cx).transcript.read(cx).source_rows().len())
-                    .unwrap_or(0);
                 previews.insert(
                     id,
                     MonoPreview {
                         updated_at: live.last_active_at,
-                        rows_len,
+                        rows_len: live.rows_len,
                         text: live.last_message.clone(),
                     },
                 );
@@ -1296,6 +1304,17 @@ impl Shell {
         }
     }
 
+    fn reset_target_watches(&mut self, target: &Target) {
+        for watch in self.mobile.watches.values_mut() {
+            if &watch.target == target {
+                watch.saved = None;
+                watch.observed = None;
+                watch._observers.clear();
+                watch.dirty = true;
+            }
+        }
+    }
+
     pub(super) fn arm_mobile_watches_for_session(&mut self, session: i64, cx: &mut Context<Self>) {
         let ids: Vec<String> = self
             .mobile
@@ -1308,6 +1327,7 @@ impl Shell {
     }
 
     pub(super) fn arm_mobile_watches(&mut self, cx: &mut Context<Self>) {
+        self.mobile.mono_launches.clear();
         let ids: Vec<String> = self.mobile.watches.keys().cloned().collect();
         self.arm_watch_ids(&ids, cx);
     }
@@ -2321,10 +2341,13 @@ impl Shell {
                         monos.mobile_delete(&id, cx)
                     }
                 });
-                if result.is_ok() && reset {
-                    // A reset chat is a new one: phones watching it follow it now.
-                    self.mark_target_watches_dirty(&Target::Mono(id), cx);
-                    self.push_mobile_watches(cx);
+                if result.is_ok() {
+                    self.mobile.mono_launches.remove(&id);
+                    if reset {
+                        // A reset chat is a new one: drop any stale saved snapshot so phones follow it.
+                        self.reset_target_watches(&Target::Mono(id));
+                        self.push_mobile_watches(cx);
+                    }
                 }
                 result
             }
@@ -3359,5 +3382,121 @@ mod tests {
                 assert_eq!(shell.mobile.catalog_builds, 1);
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn mono_reset_drops_stale_saved_snapshot_on_watched_mono(cx: &mut gpui::TestAppContext) {
+        use monocode_core::transcript::Role as RowRole;
+        let (window, _, _) = super::super::tests::window(cx);
+        let dir = std::env::temp_dir().join(format!(
+            "monocode-mobile-mono-reset-{}",
+            monocode_core::util::ids::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (host, _events) = MobileHost::open(dir.join("mobile-access.json")).unwrap();
+        let (mono_id, mut frames, watch_id) = window
+            .update(cx, |shell, _, cx| {
+                let store = shell.store.clone();
+                let shell_weak = cx.weak_entity();
+                let prefs = shell.workspace.preferences.clone();
+                let manager: gpui::Entity<crate::monos::Monos> = cx.new(|cx| {
+                    crate::monos::Monos::new(
+                        store.clone(),
+                        shell_weak,
+                        prefs,
+                        None,
+                        crate::ui::AnchorSlot::default(),
+                        cx,
+                    )
+                });
+                let mono_id = manager.update(cx, |m, _| {
+                    let mono_id = m.roster.create(Vec::new()).id.clone();
+                    let db = locked(&store).unwrap();
+                    let summary = db.create("codex", "/tmp").unwrap();
+                    db.write_rows(
+                        summary.id,
+                        0,
+                        &[
+                            Row {
+                                role: RowRole::User,
+                                text: "old prompt".into(),
+                                first: true,
+                                sent_at: Some(1_000),
+                                action: None,
+                            },
+                            Row {
+                                role: RowRole::Assistant,
+                                text: "old reply".into(),
+                                first: true,
+                                sent_at: None,
+                                action: None,
+                            },
+                        ],
+                    )
+                    .unwrap();
+                    m.roster.get_mut(&mono_id).unwrap().session_id = Some(summary.id);
+                    mono_id
+                });
+                shell.monos = Some(manager);
+                shell.mobile.host = Some(host.clone());
+                let conv_id = format!("mono:{mono_id}");
+                let (start, _, frames) = host.open_watch(&conv_id, None, None, true);
+                let watch_id = start.id.clone();
+                shell.start_mobile_watch(start, cx);
+                (mono_id, frames, watch_id)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let initial = frames.try_recv().unwrap();
+        assert!(initial.to_string().contains("old reply"));
+
+        window
+            .update(cx, |shell, window, cx| {
+                assert!(shell.mobile.watches[&watch_id].saved.is_some());
+                let (req, _rx) = Request::channel(
+                    "mono-reset-1",
+                    AppMethod::MonoReset,
+                    json!({"monoId": mono_id}),
+                );
+                shell.handle_mobile_request(req, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let mut after_reset = None;
+        while let Ok(frame) = frames.try_recv() {
+            after_reset = Some(frame);
+        }
+        let after_reset = after_reset.expect("watch should emit cleared frame after mono reset");
+        assert_eq!(after_reset["order"], json!([]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn disabling_mobile_cancels_queued_git_jobs(cx: &mut gpui::TestAppContext) {
+        let (window, _, _) = super::super::tests::window(cx);
+        let dir = std::env::temp_dir().join(format!(
+            "monocode-mobile-git-cancel-{}",
+            monocode_core::util::ids::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (host, _events) = MobileHost::open(dir.join("mobile-access.json")).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        window
+            .update(cx, |shell, _, cx| {
+                shell.mobile.host = Some(host);
+                shell.mobile.git_jobs.insert(
+                    "cmd-1".into(),
+                    GitJob {
+                        signature: "sig".into(),
+                        result: crate::schedule::Slot::new(),
+                        cancel: cancel.clone(),
+                    },
+                );
+                assert!(!cancel.load(Ordering::Relaxed));
+                shell.mobile_configure(false, false, String::new(), cx);
+            })
+            .unwrap();
+        assert!(cancel.load(Ordering::Relaxed));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
