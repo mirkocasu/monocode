@@ -25,6 +25,7 @@ impl Shell {
             || self.action_dialog.is_some()
             || self.background_dialog.is_some()
             || self.folder_picker.is_some()
+            || self.classic_worktree_picker.is_some()
             || self.notification_state.whats_new.is_some()
             || self.resources.read(cx).is_open()
     }

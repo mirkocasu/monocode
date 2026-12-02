@@ -198,7 +198,7 @@ mod tests {
     fn archive_shortcut_does_nothing_under_any_overlay(cx: &mut TestAppContext) {
         setup(cx);
         type Opener = fn(&mut Shell, i64, &mut Window, &mut Context<Shell>);
-        let overlays: [(&str, Opener); 13] = [
+        let overlays: [(&str, Opener); 14] = [
             ("quick open", |shell, _, w, cx| {
                 shell.open_quick_open(false, w, cx)
             }),
@@ -241,6 +241,9 @@ mod tests {
             }),
             ("folder picker", |shell, id, w, cx| {
                 shell.open_folder_picker(id, AnchorSlot::default(), w, cx)
+            }),
+            ("worktree picker", |shell, _, w, cx| {
+                shell.open_classic_worktree_picker(w, cx)
             }),
             ("what's new", |shell, _, _, cx| {
                 shell.open_whats_new("1.0.0".into(), cx)
