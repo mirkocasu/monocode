@@ -140,6 +140,13 @@ impl Writes {
         }));
     }
 }
+/// The step list of the Activity tab: its turn, a fingerprint of the rows
+/// it shows, and the view drawing them.
+struct Activity {
+    start: usize,
+    key: u64,
+    view: Entity<crate::transcript::TranscriptView>,
+}
 pub(crate) struct Monos {
     #[cfg(all(target_os = "macos", not(test)))]
     status: Option<status::Status>,
@@ -204,7 +211,7 @@ pub(crate) struct Monos {
     visual_documents: crate::visuals::pool::VisualPool<String>,
     project_changes: changes::ProjectChanges,
     review: Option<Entity<crate::review::ReviewPane>>,
-    activity: Option<(u64, Entity<crate::transcript::TranscriptView>)>,
+    activity: Option<Activity>,
     /// The turn the Activity tab shows, counted from the newest loaded page:
     /// older pages loading above it don't move it.
     activity_turn: Option<isize>,

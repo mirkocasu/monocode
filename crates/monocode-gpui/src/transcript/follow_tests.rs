@@ -3306,3 +3306,28 @@ fn a_released_history_keeps_no_live_phase_windows(cx: &mut TestAppContext) {
         })
         .unwrap();
 }
+
+#[gpui::test]
+fn a_growing_activity_keeps_the_view_and_its_rows(cx: &mut TestAppContext) {
+    let window = chat_mode(cx, false);
+    window
+        .update(cx, |view, _, cx| {
+            view.document = true;
+            view.set_activity(vec![tool(0, true), tool(1, true)], cx);
+        })
+        .unwrap();
+    render(window, cx);
+    window
+        .update(cx, |view, _, cx| {
+            let generation = view.history_generation;
+            view.set_activity(vec![tool(0, true), tool(1, true), tool(2, false)], cx);
+            assert_eq!(view.source.len(), 3);
+            assert_eq!(
+                view.history_generation, generation,
+                "an appended step patches the rows instead of replacing them"
+            );
+            view.set_activity(vec![tool(0, true)], cx);
+            assert_eq!(view.source.len(), 1, "a shorter list replaces the rows");
+        })
+        .unwrap();
+}

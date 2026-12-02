@@ -881,6 +881,21 @@ impl TranscriptView {
         view.patch(0, rows, cx);
         view
     }
+    /// Shows `rows` in a view made by `activity`, patching from the first row
+    /// that differs so the rows before it keep their measurements.
+    pub(crate) fn set_activity(&mut self, rows: Vec<Row>, cx: &mut Context<Self>) {
+        let same = self
+            .source
+            .iter()
+            .zip(&rows)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if rows.len() < self.source.len() {
+            self.replace_history(rows, cx);
+        } else {
+            self.patch(same, rows[same..].to_vec(), cx);
+        }
+    }
     /// AgentTranscript with `agentMascot`, `bottomAligned` and `inlineWork`.
     pub(crate) fn mono_mode(&mut self, mascot: &str, color: u32, name: &str, cards: Cards) {
         self.mono_look = Some((mascot.into(), color, name.to_owned().into()));
