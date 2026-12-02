@@ -248,7 +248,7 @@ mod tests {
                     destination,
                     shell.sessions.len(),
                     shell.workspace.active,
-                    shell.workspace.tabs.len(),
+                    shell.workspace.tabs().len(),
                 );
                 center.update(cx, |center, cx| {
                     center.choose(
@@ -271,7 +271,7 @@ mod tests {
                     original_count
                 );
                 assert_eq!(shell.workspace.active, active);
-                assert_eq!(shell.workspace.tabs.len(), tab_count);
+                assert_eq!(shell.workspace.tabs().len(), tab_count);
                 let view = shell.sessions[&id].read(cx);
                 assert_eq!(view.summary.id, id);
                 assert_eq!(view.settings.account.id, target);

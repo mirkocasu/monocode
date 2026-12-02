@@ -216,7 +216,7 @@ impl Shell {
         if let Some(tab) = self.active_title_tab(cx) {
             self.remember_title_tab(tab);
         }
-        self.persist(cx);
+        self.reconcile_navigation(cx);
         cx.notify();
     }
 
@@ -248,7 +248,7 @@ impl Shell {
         self.sync_right_panel(cx);
         self.invalidate_chrome(cx);
         self.focus_app_view(window, cx);
-        self.persist(cx);
+        self.save(cx);
         cx.notify();
     }
 
@@ -320,7 +320,7 @@ impl Shell {
         }
         if let Some(notes) = &self.notes {
             let cwd = self.workspace.project.clone();
-            let projects = self.workspace.projects.clone();
+            let projects = self.workspace.projects().to_vec();
             notes.update(cx, |notes, cx| {
                 notes.set_appearances(self.workspace.project_appearance.clone(), cx);
                 notes.set_context(cwd, projects, cx);
@@ -343,7 +343,7 @@ impl Shell {
 
     pub(super) fn ensure_background_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.inbox.is_none() {
-            let projects = self.workspace.projects.iter().map(Into::into).collect();
+            let projects = self.workspace.projects().iter().map(Into::into).collect();
             let cwd = self.workspace.project.clone().into();
             let connections = cx.new(|_| InboxService::default());
             let view = cx.new(|cx| {
@@ -396,7 +396,7 @@ impl Shell {
             self.inbox = Some(view);
         }
         if let Some(inbox) = &self.inbox {
-            let projects = self.workspace.projects.iter().map(Into::into).collect();
+            let projects = self.workspace.projects().iter().map(Into::into).collect();
             let cwd = self.workspace.project.clone().into();
             inbox.update(cx, |inbox, cx| {
                 inbox.set_appearances(self.workspace.project_appearance.clone(), cx);
@@ -414,7 +414,7 @@ impl Shell {
         let fresh = self.automations.is_none();
         if fresh {
             let cwd = self.workspace.project.clone();
-            let projects = self.workspace.projects.clone();
+            let projects = self.workspace.projects().to_vec();
             let view =
                 cx.new(|cx| automations::Automations::new(self.store.clone(), cwd, projects, cx));
             self.app_view_events.push(cx.subscribe_in(
@@ -439,7 +439,7 @@ impl Shell {
         }
         if let Some(view) = &self.automations {
             let cwd = self.workspace.project.clone();
-            let projects = self.workspace.projects.clone();
+            let projects = self.workspace.projects().to_vec();
             view.update(cx, |view, cx| {
                 view.set_appearances(self.workspace.project_appearance.clone(), cx);
                 let connections = self
@@ -514,7 +514,7 @@ impl Shell {
                     if this.navigation_revision == revision {
                         this.activate_session(id, window, cx);
                     }
-                    this.persist(cx);
+                    this.save(cx);
                 }
                 Err(error) => {
                     this.error = Some(error);
@@ -582,7 +582,7 @@ impl Shell {
                     if this.navigation_revision == revision {
                         this.activate_session(id, window, cx);
                     }
-                    this.persist(cx);
+                    this.save(cx);
                 }
                 Err(error) => {
                     this.error = Some(error);

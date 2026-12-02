@@ -144,12 +144,37 @@ pub(crate) fn edge_from_point(x: f32, y: f32, rect: Rect) -> Edge {
     }
 }
 
-impl PaneNode {
-    pub fn leaf_ids(&self) -> Vec<i64> {
-        match self {
-            PaneNode::Leaf { id } => vec![*id],
-            PaneNode::Split { children, .. } => children.iter().flat_map(Self::leaf_ids).collect(),
+pub(crate) struct LeafIds<'a> {
+    first: Option<&'a PaneNode>,
+    rest: Vec<&'a PaneNode>,
+}
+
+impl Iterator for LeafIds<'_> {
+    type Item = i64;
+    fn next(&mut self) -> Option<i64> {
+        let mut current = self.first.take().or_else(|| self.rest.pop());
+        while let Some(node) = current {
+            match node {
+                PaneNode::Leaf { id } => return Some(*id),
+                PaneNode::Split { children, .. } => {
+                    self.rest.extend(children.iter().rev());
+                    current = self.rest.pop();
+                }
+            }
         }
+        None
+    }
+}
+
+impl PaneNode {
+    pub fn iter_leaf_ids(&self) -> LeafIds<'_> {
+        LeafIds {
+            first: Some(self),
+            rest: Vec::new(),
+        }
+    }
+    pub fn leaf_ids(&self) -> Vec<i64> {
+        self.iter_leaf_ids().collect()
     }
     pub fn contains(&self, id: i64) -> bool {
         match self {
@@ -315,12 +340,15 @@ impl PaneNode {
 
     pub fn leaves(&self) -> Vec<LayoutLeaf> {
         let mut out = Vec::new();
-        self.collect_leaves(Rect::FULL, SplitDir::Right, &mut out);
+        self.visit_leaves(&mut |leaf| out.push(leaf));
         out
     }
-    fn collect_leaves(&self, rect: Rect, axis: SplitDir, out: &mut Vec<LayoutLeaf>) {
+    pub fn visit_leaves(&self, f: &mut impl FnMut(LayoutLeaf)) {
+        self.visit_leaves_in(Rect::FULL, SplitDir::Right, f);
+    }
+    fn visit_leaves_in(&self, rect: Rect, axis: SplitDir, f: &mut impl FnMut(LayoutLeaf)) {
         match self {
-            PaneNode::Leaf { id } => out.push(LayoutLeaf {
+            PaneNode::Leaf { id } => f(LayoutLeaf {
                 id: *id,
                 rect,
                 axis,
@@ -332,7 +360,7 @@ impl PaneNode {
             } => {
                 let mut offset = 0.;
                 for (child, size) in children.iter().zip(sizes) {
-                    child.collect_leaves(rect.child(*dir, offset, *size), *dir, out);
+                    child.visit_leaves_in(rect.child(*dir, offset, *size), *dir, f);
                     offset += size;
                 }
             }

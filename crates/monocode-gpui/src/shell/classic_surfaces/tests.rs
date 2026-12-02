@@ -73,8 +73,8 @@ fn setup(cx: &mut TestAppContext, classic: bool, boxy: bool) -> (WindowHandle<Sh
             shell.workspace.new_layout_boxy = boxy;
             shell.workspace.sidebar_visible = true;
             shell.workspace.project_rail_open = true;
-            shell.workspace.project_rail_width = 220.;
-            shell.workspace.sidebar_width = 260.;
+            shell.workspace.set_project_rail_width(220.);
+            shell.workspace.set_sidebar_width(260.);
             shell.workspace.right_panel_open = false;
             shell.open(session, window, cx);
             shell.layout_changed(cx);
@@ -224,7 +224,7 @@ fn assert_original_surface(surface: Surface, cx: &mut TestAppContext) {
     let (tabs, conversation) = window
         .read_with(visual, |shell, cx| {
             (
-                shell.workspace.tabs.clone(),
+                shell.workspace.tabs().to_vec(),
                 shell.sessions[&session].read(cx).input.entity_id(),
             )
         })
@@ -258,7 +258,7 @@ fn assert_original_surface(surface: Surface, cx: &mut TestAppContext) {
         .read_with(visual, |shell, cx| {
             assert!(shell.workspace.sidebar_visible);
             assert!(shell.workspace.project_rail_open);
-            assert_eq!(shell.workspace.tabs, tabs);
+            assert_eq!(shell.workspace.tabs(), tabs.as_slice());
             assert_eq!(shell.workspace.active, Some(session));
             assert_eq!(
                 shell.sessions[&session].read(cx).input.entity_id(),
@@ -282,8 +282,8 @@ fn assert_original_surface(surface: Surface, cx: &mut TestAppContext) {
     window
         .read_with(visual, |shell, _| {
             assert!(shell.workspace.sidebar_visible);
-            assert_eq!(shell.workspace.sidebar_width, 260.);
-            assert_eq!(shell.workspace.tabs, tabs);
+            assert_eq!(shell.workspace.sidebar_width(), 260.);
+            assert_eq!(shell.workspace.tabs(), tabs.as_slice());
         })
         .unwrap();
 }
@@ -380,7 +380,7 @@ fn original_app_surfaces_mono_overview_and_rail_back_use_original_controls(
             assert_eq!(shell.workspace.active, Some(session));
             assert!(shell.workspace.sidebar_visible);
             assert!(shell.workspace.project_rail_open);
-            assert_eq!(shell.workspace.sidebar_width, 260.);
+            assert_eq!(shell.workspace.sidebar_width(), 260.);
         })
         .unwrap();
     assert!(visual.debug_bounds("classic-mono-title").is_none());
@@ -401,7 +401,7 @@ fn project_clicks_leave_monos_in_original_layout(cx: &mut TestAppContext) {
                     Surface::Mono.open(shell, window, cx);
                     let ix = shell
                         .workspace
-                        .projects
+                        .projects()
                         .iter()
                         .position(|p| p == path)
                         .unwrap();
@@ -469,7 +469,7 @@ fn new_layout_projects_restore_the_last_session_or_mono_tab(cx: &mut TestAppCont
                     let mono = shell.mono_manager().read(cx).active.clone().unwrap();
                     let ix = shell
                         .workspace
-                        .projects
+                        .projects()
                         .iter()
                         .position(|p| p == path)
                         .unwrap();
@@ -539,13 +539,13 @@ fn original_monos_leave_project_tabs_unchanged_and_close_as_surfaces(cx: &mut Te
         let visual = &mut VisualTestContext::from_window(window.into(), cx);
         let (order, focus, mono, project_selector) = window
             .update(visual, |shell, window, cx| {
-                let order = shell.workspace.title_order.clone();
-                let focus = shell.workspace.scope_focus.clone();
+                let order = shell.workspace.title_order().to_vec();
+                let focus = shell.workspace.scope_focus_map().clone();
                 Surface::Mono.open(shell, window, cx);
                 let mono = shell.mono_manager().read(cx).active.clone().unwrap();
                 let ix = shell
                     .workspace
-                    .projects
+                    .projects()
                     .iter()
                     .position(|p| p == &shell.workspace.project)
                     .unwrap();
@@ -560,8 +560,8 @@ fn original_monos_leave_project_tabs_unchanged_and_close_as_surfaces(cx: &mut Te
         visual.run_until_parked();
         window
             .read_with(visual, |shell, cx| {
-                assert_eq!(shell.workspace.title_order, order);
-                assert_eq!(shell.workspace.scope_focus, focus);
+                assert_eq!(shell.workspace.title_order(), order.as_slice());
+                assert_eq!(shell.workspace.scope_focus_map(), &focus);
                 assert!(
                     shell
                         .visible_tabs(cx)
@@ -593,7 +593,7 @@ fn original_monos_leave_project_tabs_unchanged_and_close_as_surfaces(cx: &mut Te
             .read_with(visual, |shell, cx| {
                 assert!(!shell.mono_active(cx));
                 assert_eq!(shell.workspace.active, Some(session));
-                assert_eq!(shell.workspace.title_order, order);
+                assert_eq!(shell.workspace.title_order(), order.as_slice());
             })
             .unwrap();
 
@@ -640,7 +640,7 @@ fn original_layout_hides_saved_mono_tabs_until_returning_to_new_layout(cx: &mut 
         visual.run_until_parked();
         window
             .update(visual, |shell, window, cx| {
-                assert!(shell.workspace.title_order.contains(&mono_tab));
+                assert!(shell.workspace.title_order().contains(&mono_tab));
                 assert!(!shell.visible_tabs(cx).contains(&mono_tab));
                 shell.open(session, window, cx);
             })
@@ -794,7 +794,7 @@ fn original_app_surfaces_keep_icon_rail_and_remember_closed_sessions(cx: &mut Te
             .read_with(visual, |shell, _| {
                 assert!(!shell.workspace.sidebar_visible);
                 assert!(!shell.workspace.project_rail_open);
-                assert_eq!(shell.workspace.sidebar_width, 260.);
+                assert_eq!(shell.workspace.sidebar_width(), 260.);
             })
             .unwrap();
     }
@@ -886,14 +886,14 @@ fn new_layout_app_tabs_survive_frame_changes_and_close_like_session_tabs(cx: &mu
                     assert_eq!(
                         shell
                             .workspace
-                            .title_order
+                            .title_order()
                             .iter()
                             .filter(|tab| **tab == TitleTab::App(app))
                             .count(),
                         1
                     );
                 }
-                let order = shell.workspace.title_order.clone();
+                let order = shell.workspace.title_order().to_vec();
                 shell.workspace.new_layout_boxy = !boxy;
                 shell.layout_changed(cx);
                 order
@@ -913,7 +913,7 @@ fn new_layout_app_tabs_survive_frame_changes_and_close_like_session_tabs(cx: &mu
             window
                 .read_with(visual, |shell, _| {
                     assert_eq!(shell.active_app_view, Some(app));
-                    assert_eq!(shell.workspace.title_order, order);
+                    assert_eq!(shell.workspace.title_order(), order.as_slice());
                 })
                 .unwrap();
         }
@@ -934,7 +934,7 @@ fn new_layout_app_tabs_survive_frame_changes_and_close_like_session_tabs(cx: &mu
                 assert!(
                     shell
                         .workspace
-                        .title_order
+                        .title_order()
                         .iter()
                         .all(|tab| !matches!(tab, TitleTab::App(_)))
                 );

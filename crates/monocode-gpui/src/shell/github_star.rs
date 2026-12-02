@@ -93,7 +93,7 @@ impl Shell {
             phase: Phase::Hidden,
             task: None,
         };
-        self.persist(cx);
+        self.save(cx);
         cx.notify();
     }
 

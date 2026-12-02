@@ -104,7 +104,7 @@ impl Shell {
         }
         self.workspace.project_appearance.insert(path, appearance);
         self.invalidate_chrome(cx);
-        self.persist(cx);
+        self.save(cx);
         cx.notify();
     }
     pub(super) fn project_appearance_controls(
@@ -447,7 +447,7 @@ impl Shell {
             }
         });
         self.sync_settings(cx);
-        self.persist(cx);
+        self.save(cx);
         cx.notify();
     }
 }

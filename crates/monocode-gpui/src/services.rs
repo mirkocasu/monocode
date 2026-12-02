@@ -86,7 +86,7 @@ pub(crate) fn install(
 
 /// The projects whose sidebar metadata the shell needs at startup.
 pub(crate) fn sidebar_metadata(store: &Database, workspace: &Workspace) -> SessionSidebarMetadata {
-    let mut projects = workspace.projects.clone();
+    let mut projects = workspace.projects().to_vec();
     if !projects.contains(&workspace.project) {
         projects.push(workspace.project.clone());
     }

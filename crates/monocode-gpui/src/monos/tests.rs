@@ -2071,7 +2071,7 @@ fn titlebar_details_tabs_switch_pages_and_keep_activity_and_habit_actions(cx: &m
     cx.update(|cx| cx.set_reduce_motion(true));
     s.window
         .update(cx, |shell, _, cx| {
-            shell.workspace.right_panel_width = 400.;
+            shell.workspace.set_right_panel_width(400.);
             s.manager.update(cx, |m, cx| {
                 m.settings = None;
                 cx.notify();
@@ -2135,7 +2135,7 @@ fn titlebar_divider_resizes_mono_details_and_closed_panels_keep_the_corner(
     for width in [220., 280., 400., 500.] {
         s.window
             .update(visual, |shell, _, cx| {
-                shell.workspace.right_panel_width = width;
+                shell.workspace.set_right_panel_width(width);
                 cx.notify();
             })
             .unwrap();
@@ -2165,7 +2165,7 @@ fn titlebar_divider_resizes_mono_details_and_closed_panels_keep_the_corner(
     visual.run_until_parked();
     s.window
         .update(visual, |shell, _, _| {
-            assert_eq!(shell.workspace.right_panel_width, 540.);
+            assert_eq!(shell.workspace.right_panel_width(), 540.);
         })
         .unwrap();
     assert_eq!(
@@ -2285,7 +2285,7 @@ fn long_habit_draft_keeps_fields_and_schedule_inside_the_scrolling_page(cx: &mut
     });
     s.window
         .update(cx, |shell, _, cx| {
-            shell.workspace.right_panel_width = 220.;
+            shell.workspace.set_right_panel_width(220.);
             s.manager.update(cx, |m, cx| {
                 m.settings = None;
                 m.overview_tab = OverviewTab::Habits;
@@ -2423,7 +2423,7 @@ fn habit_detail_preserves_long_content_history_and_actions_without_edit_fields(
     .unwrap();
     s.window
         .update(cx, |shell, _, cx| {
-            shell.workspace.right_panel_width = 280.;
+            shell.workspace.set_right_panel_width(280.);
             s.manager.update(cx, |m, cx| {
                 m.settings = None;
                 m.overview_tab = OverviewTab::Habits;

@@ -860,6 +860,23 @@ impl ReviewPane {
     fn tab_shift(&self, ix: usize) -> Pixels {
         self.tab_drag.as_ref().map_or(px(0.), |d| d.shift(ix))
     }
+    pub(crate) fn state(&self) -> &ReviewState {
+        &self.state
+    }
+    pub(crate) fn set_chat_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        if self.state.chat_hidden != hidden {
+            self.state.chat_hidden = hidden;
+            cx.emit(ReviewEvent::Changed);
+            cx.notify();
+        }
+    }
+    pub(crate) fn set_ratio(&mut self, ratio: f32, cx: &mut Context<Self>) {
+        self.state.ratio = ratio;
+        cx.notify();
+    }
+    pub(crate) fn commit_state(&mut self, cx: &mut Context<Self>) {
+        cx.emit(ReviewEvent::Changed);
+    }
     pub(crate) fn set_deferred(&mut self, deferred: bool, cx: &mut Context<Self>) {
         if self.deferred != deferred {
             if deferred {

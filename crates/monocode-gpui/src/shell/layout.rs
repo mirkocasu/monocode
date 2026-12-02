@@ -217,7 +217,8 @@ impl Shell {
         }
         self.sync_right_panel(cx);
         self.fit_sidebar(cx);
-        self.persist(cx);
+        self.sync_classic_sidebar_tab();
+        self.save(cx);
         cx.notify();
     }
     pub(super) fn layout_body(
@@ -298,7 +299,7 @@ impl Shell {
                                     .absolute()
                                     .left_0()
                                     .top_0()
-                                    .w(px(self.workspace.sidebar_width))
+                                    .w(px(self.workspace.sidebar_width()))
                                     .h_full()
                                     .opacity(self.sidebar_fraction)
                                     .child(self.sidebar_contents()),
@@ -422,7 +423,7 @@ impl Shell {
                                 .absolute()
                                 .left_0()
                                 .top_0()
-                                .w(px(self.workspace.sidebar_width))
+                                .w(px(self.workspace.sidebar_width()))
                                 .h_full()
                                 .flex()
                                 .flex_col()
@@ -682,7 +683,7 @@ impl Shell {
                 .clone()
                 .cached(
                     StyleRefinement::default()
-                        .w(px(self.workspace.sidebar_width))
+                        .w(px(self.workspace.sidebar_width()))
                         .h_full(),
                 )
                 .into_any_element()
@@ -696,7 +697,7 @@ impl Shell {
             // The classic sidebar owns its right rule; the inset workspace
             // owns the rule just beyond the sidebar's edge.
             let border = self.project_rail_drawn_width()
-                + self.workspace.sidebar_width
+                + self.workspace.sidebar_width()
                 + if self.workspace.boxy_layout() {
                     -0.5
                 } else {
@@ -712,7 +713,7 @@ impl Shell {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                        this.resize = Some((event.position.x, this.workspace.sidebar_width));
+                        this.resize = Some((event.position.x, this.workspace.sidebar_width()));
                         cx.stop_propagation();
                     }),
                 )
@@ -775,7 +776,7 @@ impl Shell {
                                     .size_full()
                                     .child(self.mono_bounds.layout_probe())
                                     .child(monos)
-                                    .children(self.drop_hint(super::mono_panes::MONO_VIEW))
+                                    .children(self.drop_hint(super::mono_panes::MONO_VIEW, cx))
                                     .children(linked.map(|notice| {
                                         div()
                                             .absolute()
@@ -965,7 +966,7 @@ mod tests {
                 window
                     .update(visual, |shell, _, cx| {
                         shell.workspace.new_layout_boxy = boxy;
-                        shell.workspace.right_panel_width = width;
+                        shell.workspace.set_right_panel_width(width);
                         shell
                             .right_panel
                             .as_ref()
@@ -1069,7 +1070,7 @@ mod tests {
             visual.simulate_mouse_up(end, MouseButton::Left, Default::default());
             visual.run_until_parked();
             let expanded = window
-                .update(visual, |shell, _, _| shell.workspace.right_panel_width)
+                .update(visual, |shell, _, _| shell.workspace.right_panel_width())
                 .unwrap();
             let handle = visual.debug_bounds("right-panel-resize").unwrap().center();
             let end = handle + gpui::point(px(30.), px(0.));
@@ -1079,7 +1080,7 @@ mod tests {
             // events. Shrinking and releasing must still reach the shell.
             window
                 .update(visual, |shell, _, _| {
-                    assert_eq!(shell.workspace.right_panel_width, expanded - 30.);
+                    assert_eq!(shell.workspace.right_panel_width(), expanded - 30.);
                 })
                 .unwrap();
             visual.simulate_mouse_up(
@@ -1092,7 +1093,7 @@ mod tests {
             let width = window
                 .update(visual, |shell, w, cx| {
                     assert!(shell.right_resize.is_none());
-                    let width = shell.workspace.right_panel_width;
+                    let width = shell.workspace.right_panel_width();
                     assert_eq!(mono_bounds.size.width, px(width));
                     shell.open(session, w, cx);
                     width
@@ -1124,17 +1125,19 @@ mod tests {
                 visual.simulate_click(toggle.center(), Default::default());
                 visual.run_until_parked();
             }
+            visual.executor().advance_clock(super::Shell::SAVE_DEBOUNCE);
+            visual.run_until_parked();
             assert!(visual.debug_bounds("right-panel-frame").is_none());
             window
                 .update(visual, |shell, _, _| {
-                    assert_eq!(shell.workspace.right_panel_width, width);
+                    assert_eq!(shell.workspace.right_panel_width(), width);
                     let saved = crate::runtime::locked(&shell.store)
                         .unwrap()
                         .ui_state()
                         .unwrap()
                         .unwrap();
                     let saved: crate::workspace::Workspace = serde_json::from_str(&saved).unwrap();
-                    assert_eq!(saved.right_panel_width, width);
+                    assert_eq!(saved.right_panel_width(), width);
                     assert!(!saved.right_panel_open);
                 })
                 .unwrap();
@@ -1178,7 +1181,7 @@ mod tests {
             let frame = visual.debug_bounds("right-panel-frame").unwrap();
             let content = visual.debug_bounds("right-panel-content").unwrap();
             let width = window
-                .update(visual, |shell, _, _| shell.workspace.right_panel_width)
+                .update(visual, |shell, _, _| shell.workspace.right_panel_width())
                 .unwrap();
             assert!(frame.size.width > px(0.) && frame.size.width < px(width));
             assert_eq!(content.size.width, px(width - 1.));
@@ -1198,7 +1201,7 @@ mod tests {
                 assert!(shell.workspace.right_panel_open);
                 assert_eq!(
                     shell.right_slide.as_ref().unwrap().to,
-                    shell.workspace.right_panel_width
+                    shell.workspace.right_panel_width()
                 );
                 manager.update(cx, |m, cx| m.open(&mono, w, cx));
                 shell
@@ -1217,7 +1220,7 @@ mod tests {
         assert_eq!(
             visual.debug_bounds("right-panel-frame").unwrap().size.width,
             px(window
-                .update(visual, |shell, _, _| shell.workspace.right_panel_width)
+                .update(visual, |shell, _, _| shell.workspace.right_panel_width())
                 .unwrap())
         );
         assert!(visual.debug_bounds("mono-overview-panel").is_some());

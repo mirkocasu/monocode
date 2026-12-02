@@ -237,7 +237,7 @@ impl Shell {
         } else if reveal {
             self.open(id, window, cx);
         }
-        self.persist(cx);
+        self.reconcile_navigation(cx);
     }
     fn app_sessions_list(&self, project: &str, cx: &App) -> Value {
         let sessions = self

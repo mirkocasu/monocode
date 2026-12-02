@@ -157,17 +157,43 @@ fn chip_label<'a>(processes: impl IntoIterator<Item = &'a str>) -> String {
 }
 
 impl Shell {
-    fn live_terminals(&self) -> Vec<Entity<Terminal>> {
-        self.terminals
-            .get(&self.workspace.project)
-            .cloned()
+    pub(super) fn live_terminals_for(&self, project: &str) -> Vec<Entity<Terminal>> {
+        self.workspace
+            .dock(project)
+            .map(|dock| {
+                dock.entries()
+                    .iter()
+                    .filter_map(|entry| self.terminals.get(&entry.id).cloned())
+                    .collect()
+            })
             .unwrap_or_default()
     }
+    pub(super) fn live_terminals(&self) -> Vec<Entity<Terminal>> {
+        self.live_terminals_for(&self.workspace.project)
+    }
     fn live_terminal_ids(&self) -> Vec<EntityId> {
-        self.terminals
-            .get(&self.workspace.project)
-            .map(|live| live.iter().map(Entity::entity_id).collect())
+        self.workspace
+            .dock(&self.workspace.project)
+            .map(|dock| {
+                dock.entries()
+                    .iter()
+                    .filter_map(|entry| self.terminals.get(&entry.id).map(Entity::entity_id))
+                    .collect()
+            })
             .unwrap_or_default()
+    }
+    pub(super) fn dock_terminal_at(
+        &self,
+        project: &str,
+        ix: usize,
+    ) -> Option<(crate::workspace::DockTerminalId, Entity<Terminal>)> {
+        let id = self.workspace.dock(project)?.entries().get(ix)?.id;
+        let terminal = self.terminals.get(&id)?.clone();
+        Some((id, terminal))
+    }
+    pub(super) fn active_dock_terminal(&self, project: &str) -> Option<Entity<Terminal>> {
+        let id = self.workspace.dock(project)?.active_id()?;
+        self.terminals.get(&id).cloned()
     }
     fn running_terminals(&self, cx: &App) -> Vec<Running> {
         self.live_terminals()
@@ -189,9 +215,8 @@ impl Shell {
             return self.panel_terminal_shown(cx);
         }
         self.workspace
-            .docks
-            .get(&self.workspace.project)
-            .is_some_and(|d| d.open && !d.terminals.is_empty())
+            .dock(&self.workspace.project)
+            .is_some_and(|d| d.open && !d.is_empty())
     }
     /// The new layout can host the terminal as the right panel's last tab
     /// instead of the dock, wherever that panel can open.
@@ -222,22 +247,17 @@ impl Shell {
     pub(super) fn ensure_panel_terminal(&mut self, cx: &mut Context<Self>) {
         let project = self.workspace.project.clone();
         self.ensure_terminals(&project, cx);
-        if self
-            .workspace
-            .docks
-            .get(&project)
-            .is_some_and(|d| !d.terminals.is_empty())
-        {
+        if self.workspace.dock(&project).is_some_and(|d| !d.is_empty()) {
             return;
         }
         let cwd = self.terminal_cwd(cx);
-        let dock = self.workspace.docks.entry(project.clone()).or_default();
-        dock.add(cwd.clone());
-        // The dock stays shut until the terminal moves back out of the panel.
-        dock.open = false;
+        let viewport = (self.viewport_width, self.viewport_height);
+        let id = self
+            .workspace
+            .dock_add_terminal(&project, cwd.clone(), viewport, false);
         let terminal = self.spawn_terminal(cwd, cx);
-        self.terminals.entry(project).or_default().push(terminal);
-        self.persist(cx);
+        self.terminals.insert(id, terminal);
+        self.save(cx);
     }
     /// Opens the right panel on its Terminal tab and focuses the shell.
     pub(super) fn show_panel_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -261,7 +281,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let project = self.workspace.project.clone();
-        let Some(dock) = self.workspace.docks.get(&project).cloned() else {
+        let Some(dock) = self.workspace.dock(&project).cloned() else {
             return div().into_any_element();
         };
         // The boxy frame's title bar sits over the panel; clear it as the
@@ -270,6 +290,7 @@ impl Shell {
             .right_panel
             .as_ref()
             .map_or(0., |p| p.read(cx).top_inset());
+        let active = self.active_dock_terminal(&project);
         div()
             .id("panel-terminal")
             .debug_selector(|| "panel-terminal".into())
@@ -290,12 +311,10 @@ impl Shell {
             .child(self.dock_header(&dock, true, window, cx))
             .child(
                 div().flex_1().min_h_0().min_w_0().children(
-                    self.terminals
-                        .get(&project)
-                        .and_then(|t| t.get(dock.active))
+                    active
                         // The grid shapes every line; redraw it only when the
                         // terminal itself changes.
-                        .map(|t| t.clone().cached(StyleRefinement::default().size_full())),
+                        .map(|t| t.cached(StyleRefinement::default().size_full())),
                 ),
             )
             .into_any_element()
@@ -303,10 +322,11 @@ impl Shell {
     /// onToggleRunningTerminal: hide the open dock, else show it on `ix`.
     fn toggle_running_terminal(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if !self.dock_open(cx)
-            && let Some(dock) = self.workspace.docks.get_mut(&self.workspace.project)
+            && let Some(active) = self
+                .workspace
+                .dock_set_active_index(&self.workspace.project.clone(), ix)
         {
-            dock.active = ix.min(dock.terminals.len().saturating_sub(1));
-            self.dock_tab_scroll.scroll_to_item(dock.active);
+            self.dock_tab_scroll.scroll_to_item(active);
         }
         self.toggle_terminal(window, cx);
     }
@@ -333,9 +353,8 @@ impl Shell {
     pub(super) fn terminal_tab_menu(&self, ix: usize) -> Vec<MenuItem> {
         let count = self
             .workspace
-            .docks
-            .get(&self.workspace.project)
-            .map_or(0, |d| d.terminals.len());
+            .dock(&self.workspace.project)
+            .map_or(0, |d| d.entries().len());
         vec![
             MenuAction::new("close", "Close").into(),
             MenuAction::new("close-others", "Close Others")
@@ -396,25 +415,23 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(ix) = self
-            .terminals
-            .get(project)
-            .and_then(|t| t.iter().position(|e| e == kept))
-        else {
+        let Some(keep_id) = self.workspace.dock(project).and_then(|dock| {
+            dock.entries()
+                .iter()
+                .find(|entry| self.terminals.get(&entry.id) == Some(kept))
+                .map(|entry| entry.id)
+        }) else {
             return;
         };
         let had_focus = self.dock_focused(window, cx).is_some();
-        if let Some(live) = self.terminals.get_mut(project) {
-            live.retain(|e| e == kept);
-        }
-        if let Some(dock) = self.workspace.docks.get_mut(project) {
-            dock.keep_only(ix);
+        for id in self.workspace.dock_keep_only(project, keep_id) {
+            self.terminals.remove(&id);
         }
         self.dock_shifts.clear();
         if had_focus {
             self.focus_terminal(window, cx);
         }
-        self.persist(cx);
+        self.save(cx);
         cx.notify();
     }
     /// SurfaceTabs selects a tab as it is pressed, then lets it be dragged.
@@ -491,18 +508,13 @@ impl Shell {
             return;
         }
         let project = self.workspace.project.clone();
-        if let Some(live) = self.terminals.get_mut(&project) {
-            let moved = live.remove(reorder.from);
-            live.insert(reorder.to, moved);
-        }
-        if let Some(dock) = self.workspace.docks.get_mut(&project) {
-            dock.reorder(reorder.from, reorder.to);
-        }
+        self.workspace
+            .dock_reorder(&project, reorder.from, reorder.to);
         // Each tab glides from where it is drawn into its new slot.
         let now = crate::motion::now(cx);
         let settling = reorder.settling(&self.dock_shifts, &self.live_terminal_ids(), now);
         self.dock_shifts.settle(settling, cx.reduce_motion(), now);
-        self.persist(cx);
+        self.save(cx);
         cx.notify();
     }
     fn dock_tab_shift(&self, ix: usize) -> Pixels {
@@ -600,7 +612,7 @@ impl Shell {
                                 let agent = t.agent();
                                 let description =
                                     SharedString::from(format!("{} — {}", t.title, t.cwd));
-                                let active = ix == dock.active;
+                                let active = ix == dock.active_index();
                                 let held = dragged == Some(ix);
                                 let hovered = self.dock_hover == Some(ix) && dragged.is_none();
                                 div()
@@ -908,9 +920,8 @@ impl Shell {
             self.live_mark = None;
             let has_terminals = self
                 .workspace
-                .docks
-                .get(&self.workspace.project)
-                .is_some_and(|d| !d.terminals.is_empty());
+                .dock(&self.workspace.project)
+                .is_some_and(|d| !d.is_empty());
             let label: SharedString = if has_terminals {
                 "Terminal".into()
             } else {
@@ -1138,9 +1149,8 @@ mod tests {
                 shell.layout_changed(cx);
                 shell.workspace.preferences.set_terminal_placement("panel");
                 shell.toggle_terminal(window, cx);
-                let project = shell.workspace.project.clone();
                 assert!(shell.workspace.right_panel_open);
-                assert_eq!(shell.terminals[&project].len(), 1);
+                assert_eq!(shell.live_terminals().len(), 1);
                 let panel = shell.right_panel.clone().unwrap();
                 assert_eq!(panel.read(cx).tab(cx), RightTab::Terminal);
                 assert_eq!(
@@ -1161,11 +1171,11 @@ mod tests {
             .update(cx, |shell, window, cx| {
                 // Closing the last tab hides the panel and keeps the shell.
                 let project = shell.workspace.project.clone();
-                let terminal = shell.terminals[&project][0].clone();
+                let terminal = shell.live_terminals()[0].clone();
                 shell.close_terminal(0, window, cx);
                 assert!(!shell.workspace.right_panel_open);
-                assert_eq!(shell.terminals[&project], [terminal]);
-                assert_eq!(shell.workspace.docks[&project].terminals.len(), 1);
+                assert_eq!(shell.live_terminals(), [terminal]);
+                assert_eq!(shell.workspace.dock(&project).unwrap().entries().len(), 1);
                 // The footer button closes the panel it opened.
                 shell.toggle_terminal(window, cx);
                 assert!(shell.workspace.right_panel_open);
@@ -1184,7 +1194,7 @@ mod tests {
                         .contains(&RightTab::Terminal)
                 );
                 shell.toggle_terminal(window, cx);
-                assert!(shell.workspace.docks[&shell.workspace.project].open);
+                assert!(shell.workspace.dock(&shell.workspace.project).unwrap().open);
                 shell.toggle_terminal(window, cx);
             })
             .unwrap();
@@ -1242,7 +1252,7 @@ mod tests {
             .update(cx, |shell, window, cx| {
                 shell.new_terminal(window, cx);
                 shell.new_terminal(window, cx);
-                let busy = shell.terminals[&shell.workspace.project][1].clone();
+                let busy = shell.live_terminals()[1].clone();
                 // A running command is also the terminal's title.
                 busy.update(cx, |t, _| {
                     t.foreground = Some("vite".into());

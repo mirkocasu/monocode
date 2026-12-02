@@ -1141,7 +1141,7 @@ impl Shell {
                     d.child(div().w(px(340.)).max_w_full().child(layout_notice::render(
                         cx.listener(|this, _, _, cx| {
                             this.workspace.new_layout_prompt_dismissed = true;
-                            this.persist(cx);
+                            this.save(cx);
                             cx.notify();
                         }),
                         cx.listener(|this, _, _, cx| {
@@ -1150,7 +1150,7 @@ impl Shell {
                                 this.toggle_layout(cx);
                             } else {
                                 this.workspace.new_layout_prompt_dismissed = true;
-                                this.persist(cx);
+                                this.save(cx);
                                 cx.notify();
                             }
                         }),

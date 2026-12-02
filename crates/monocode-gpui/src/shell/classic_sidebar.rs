@@ -287,7 +287,7 @@ impl Shell {
                         },
                     ))
             })
-            .w(px(self.workspace.sidebar_width))
+            .w(px(self.workspace.sidebar_width()))
             .flex_shrink_0()
             .h_full()
             .min_h_0()
@@ -459,7 +459,7 @@ impl Shell {
         };
         // Three equal tabs share the strip after px-2 and its two 1pt gaps;
         // each button has a further 8pt of horizontal padding per side.
-        let changes_width = ((self.workspace.sidebar_width - 18.) / 3. - 16.).max(0.);
+        let changes_width = ((self.workspace.sidebar_width() - 18.) / 3. - 16.).max(0.);
         let now = crate::motion::now(cx);
         let reordering = self
             .classic_tabs
@@ -684,7 +684,7 @@ impl Shell {
             .into_iter()
             .map(|tab| tab.id().to_owned())
             .collect();
-        self.persist(cx);
+        self.save(cx);
         self.sidebar_frame.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
@@ -733,7 +733,7 @@ impl Shell {
             .collect();
         let sessions = self
             .workspace
-            .tabs
+            .tabs()
             .iter()
             .flat_map(|tab| {
                 self.workspace
@@ -749,7 +749,7 @@ impl Shell {
                             id,
                             tab: *tab,
                             cwd: self.session_working_copy(id, cx).to_owned(),
-                            workspace: self.workspace.tab_workspaces.get(tab).cloned(),
+                            workspace: self.workspace.tab_workspace(*tab).map(str::to_owned),
                             busy: session.busy,
                         })
                     })
@@ -985,7 +985,7 @@ mod tests {
         ] {
             window
                 .update(visual, |shell, _, cx| {
-                    shell.workspace.sidebar_width = width;
+                    shell.workspace.set_sidebar_width(width);
                     shell.git.update(cx, |git, cx| {
                         git.index = Some(crate::git_status::tests::index_with(
                             1, additions, deletions,

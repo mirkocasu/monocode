@@ -27,8 +27,8 @@ impl Shell {
         let scope = self
             .workspace
             .tab_of(id)
-            .and_then(|tab| self.workspace.tab_workspaces.get(&tab))
-            .map_or_else(|| self.session_working_copy(id, cx), String::as_str);
+            .and_then(|tab| self.workspace.tab_workspace(tab))
+            .unwrap_or_else(|| self.session_working_copy(id, cx));
         path_key(scope) == path_key(self.working_copy())
     }
     pub(super) fn in_sidebar_worktree_scope(&self, id: i64, cx: &App) -> bool {
@@ -44,7 +44,7 @@ impl Shell {
         // Opening a saved chat must not silently narrow the sidebar. Only an
         // explicit workspace selection changes that project-wide filter.
         if let Some(tab) = self.workspace.tab_of(id) {
-            self.workspace.tab_workspaces.insert(tab, path.clone());
+            self.workspace.set_tab_workspace(tab, path.clone());
         }
         self.worktree_returns.insert((project, path), id);
     }
@@ -63,7 +63,7 @@ impl Shell {
             .collect();
         let sessions = self
             .workspace
-            .tabs
+            .tabs()
             .iter()
             .flat_map(|tab| {
                 self.workspace
@@ -79,7 +79,7 @@ impl Shell {
                             id,
                             tab: *tab,
                             cwd: self.session_working_copy(id, cx).to_owned(),
-                            workspace: self.workspace.tab_workspaces.get(tab).cloned(),
+                            workspace: self.workspace.tab_workspace(*tab).map(str::to_owned),
                             busy: session.busy,
                         })
                     })
@@ -181,7 +181,7 @@ impl Shell {
             .or_else(|| self.workspace.active.filter(matches))
             .or_else(|| {
                 self.workspace
-                    .tabs
+                    .tabs()
                     .iter()
                     .rev()
                     .flat_map(|tab| self.workspace.layout(*tab).leaf_ids())
@@ -194,7 +194,7 @@ impl Shell {
             self.ensure_project_session(window, cx);
         }
         self.focus_active(window, cx);
-        self.persist(cx);
+        self.reconcile_navigation(cx);
         cx.notify();
     }
     pub(super) fn seed_worktree(
@@ -401,8 +401,7 @@ mod tests {
                     .insert(feature_session, Some(feature.path.clone()));
                 shell
                     .workspace
-                    .tab_workspaces
-                    .insert(feature_session, feature.path.clone());
+                    .set_tab_workspace(feature_session, feature.path.clone());
                 shell.sessions[&main_session]
                     .update(cx, |session, _| session.summary.has_messages = true);
                 shell.open(main_session, w, cx);

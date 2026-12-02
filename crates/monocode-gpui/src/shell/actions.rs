@@ -51,7 +51,7 @@ impl Shell {
         self.action_terminals.retain(|_, t| t.upgrade().is_some());
         self.ensure_terminals(&project, cx);
         let key = (project.clone(), action.id.clone());
-        let live = self.terminals.get(&project).cloned().unwrap_or_default();
+        let live = self.live_terminals_for(&project);
         let reuse = self
             .action_terminals
             .get(&key)
@@ -65,28 +65,31 @@ impl Shell {
         // The right panel shows the terminal instead of the dock.
         let in_panel = self.terminal_in_panel(cx);
         let viewport = (self.viewport_width, self.viewport_height);
-        let dock = self.workspace.docks.entry(project.clone()).or_default();
-        let was_open = dock.open && !dock.terminals.is_empty();
+        let was_open = self
+            .workspace
+            .dock(&project)
+            .is_some_and(|dock| dock.open && !dock.is_empty());
         let terminal = match reuse {
             Some((ix, terminal)) => {
                 if reveal {
-                    dock.active = ix;
-                    dock.open |= !in_panel;
+                    self.workspace.dock_set_active_index(&project, ix);
+                    if !in_panel {
+                        self.workspace.dock_set_open(&project, true);
+                    }
                 }
                 terminal
             }
             None => {
                 let cwd = self.terminal_cwd(cx);
-                let dock = self.workspace.docks.entry(project.clone()).or_default();
-                dock.size = dock.side.clamp(dock.size, viewport);
-                dock.add(cwd.clone());
-                // `add` opens the dock; a background run leaves it as it was.
-                dock.open = (reveal && !in_panel) || was_open;
+                // Opening shows the dock when reveal applies; a background run keeps it as it was.
+                let id = self.workspace.dock_add_terminal(
+                    &project,
+                    cwd.clone(),
+                    viewport,
+                    (reveal && !in_panel) || was_open,
+                );
                 let terminal = self.spawn_terminal(cwd, cx);
-                self.terminals
-                    .entry(project.clone())
-                    .or_default()
-                    .push(terminal.clone());
+                self.terminals.insert(id, terminal.clone());
                 self.action_terminals.insert(key, terminal.downgrade());
                 terminal
             }
@@ -95,8 +98,8 @@ impl Shell {
         if reveal && in_panel {
             self.show_panel_terminal(window, cx);
         } else if reveal {
-            if let Some(dock) = self.workspace.docks.get(&project) {
-                self.dock_tab_scroll.scroll_to_item(dock.active);
+            if let Some(dock) = self.workspace.dock(&project) {
+                self.dock_tab_scroll.scroll_to_item(dock.active_index());
             }
             if !was_open {
                 self.slide_dock(true, cx);
@@ -104,7 +107,8 @@ impl Shell {
             self.focus_terminal(window, cx);
             self.fit_sidebar(cx);
         }
-        self.persist(cx);
+        self.invalidate_chrome(cx);
+        self.save(cx);
         cx.notify();
     }
 
@@ -338,7 +342,7 @@ impl Shell {
             None => actions.push(action.clone()),
         }
         self.workspace.last_actions.insert(project, action.id);
-        self.persist(cx);
+        self.save(cx);
         self.close_action_dialog(window, cx);
     }
     fn delete_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -356,7 +360,7 @@ impl Shell {
             self.workspace.last_actions.remove(&project);
         }
         self.action_terminals.remove(&(project, id));
-        self.persist(cx);
+        self.save(cx);
         self.close_action_dialog(window, cx);
     }
 
@@ -585,7 +589,7 @@ mod tests {
                     .insert(project, vec![action("build"), action("test")]);
                 shell.run_action("build", window, cx);
                 assert_eq!(shell.action_terminals.len(), 1);
-                let terminal = shell.terminals[&shell.workspace.project][0].clone();
+                let terminal = shell.live_terminals()[0].clone();
                 terminal.update(cx, |t, _| t.foreground = None);
                 shell.close_terminal(0, window, cx);
             })
@@ -626,17 +630,17 @@ mod tests {
                 );
 
                 shell.run_action(&action.id, window, cx);
-                assert_eq!(shell.terminals[&project].len(), 1);
-                assert!(shell.workspace.docks[&project].open);
+                assert_eq!(shell.live_terminals_for(&project).len(), 1);
+                assert!(shell.workspace.dock(&project).unwrap().open);
                 // The terminal is still busy with the first run, so a second
                 // run opens another; once idle, it is reused.
                 shell.run_action(&action.id, window, cx);
-                assert_eq!(shell.terminals[&project].len(), 2);
-                for t in &shell.terminals[&project] {
+                assert_eq!(shell.live_terminals_for(&project).len(), 2);
+                for t in shell.live_terminals_for(&project) {
                     t.update(cx, |t, _| t.foreground = None);
                 }
                 shell.run_action(&action.id, window, cx);
-                assert_eq!(shell.terminals[&project].len(), 2);
+                assert_eq!(shell.live_terminals_for(&project).len(), 2);
                 shell.open_action_dialog(Some(action.id), window, cx);
             })
             .unwrap();

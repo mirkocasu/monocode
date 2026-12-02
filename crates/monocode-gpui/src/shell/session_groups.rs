@@ -817,12 +817,12 @@ impl Shell {
     }
 
     pub(super) fn delete_session(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.review_owners.iter().any(|(pane, owner)| {
-            *owner == id
-                && (self.workspace.tab_of(*pane).is_some()
+        if self.workspace.review_panes().any(|(pane, owner)| {
+            owner == id
+                && (self.workspace.tab_of(pane).is_some()
                     || self
                         .reviews
-                        .get(pane)
+                        .get(&pane)
                         .is_some_and(|r| r.read(cx).unsaved_files(cx)))
         }) {
             self.error = Some("Close this session's detached file panes before deleting it".into());
@@ -831,8 +831,7 @@ impl Shell {
         }
         if self
             .workspace
-            .terminal_panes
-            .iter()
+            .terminal_panes()
             .any(|(pane, t)| t.owner == id && self.workspace.tab_of(*pane).is_some())
         {
             self.error = Some("Close this session's terminal panes before deleting it".into());
@@ -937,7 +936,7 @@ impl Shell {
         for project in projects {
             self.update_project_groups(&project, cx, |groups| groups.remove_sessions(&[id]));
         }
-        self.persist(cx);
+        self.reconcile_navigation(cx);
     }
 
     fn start_rename(&mut self, target: RenameTarget, window: &mut Window, cx: &mut Context<Self>) {

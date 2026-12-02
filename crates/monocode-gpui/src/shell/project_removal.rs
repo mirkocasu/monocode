@@ -69,15 +69,16 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.leave_project(path, window, cx);
-        self.workspace.archived_projects.retain(|p| p != path);
-        self.workspace.archived_projects.insert(0, path.to_owned());
-        self.persist(cx);
+        self.workspace.archive_project(path);
+        self.invalidate_chrome(cx);
+        self.save(cx);
         self.sync_settings(cx);
         cx.notify();
     }
     pub(super) fn unarchive_project(&mut self, path: &str, cx: &mut Context<Self>) {
         self.workspace.add_project(path);
-        self.persist(cx);
+        self.invalidate_chrome(cx);
+        self.save(cx);
         self.sync_settings(cx);
         cx.notify();
     }
@@ -115,12 +116,9 @@ impl Shell {
     fn delete_project(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         let sessions = self.project_sessions(path);
         self.leave_project(path, window, cx);
-        self.workspace.archived_projects.retain(|p| p != path);
-        self.workspace.project_rail_assignments.remove(path);
-        self.workspace.project_appearance.remove(path);
-        self.workspace.project_focus.remove(path);
-        self.workspace.collapsed.remove(path);
-        self.persist(cx);
+        self.workspace.remove_project_data(path);
+        self.invalidate_chrome(cx);
+        self.save(cx);
         self.sync_settings(cx);
         for id in sessions {
             self.delete_session(id, window, cx);
@@ -187,14 +185,18 @@ impl Shell {
         for pane in panes {
             self.close_pane(pane, window, cx);
         }
-        self.workspace.projects.retain(|p| p != path);
-        self.workspace.project_rail_pinned.remove(path);
+        self.workspace.remove_project_data(path);
         if self.workspace.project == path {
-            let next = self.workspace.projects.first().cloned().unwrap_or_else(|| {
-                monocode_core::util::env::home()
-                    .map_or("/".into(), |home| home.display().to_string())
-            });
-            if !self.workspace.projects.contains(&next) {
+            let next = self
+                .workspace
+                .projects()
+                .first()
+                .cloned()
+                .unwrap_or_else(|| {
+                    monocode_core::util::env::home()
+                        .map_or("/".into(), |home| home.display().to_string())
+                });
+            if !self.workspace.projects().contains(&next) {
                 self.workspace.add_project(&next);
             }
             self.select_project(next, window, cx);
