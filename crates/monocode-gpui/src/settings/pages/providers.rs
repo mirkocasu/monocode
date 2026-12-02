@@ -14,16 +14,11 @@ use monocode_core::provider::Kind;
 const USAGE_RECHECK: std::time::Duration = std::time::Duration::from_secs(300);
 
 impl SettingsView {
-    /// The account rows show emails and usage as the preferences ask.
-    pub(in crate::settings) fn sync_account_display(&mut self, cx: &mut Context<Self>) {
-        let (mask, remaining) = (self.prefs.mask_emails, self.prefs.show_remaining_usage);
-        if let Some(center) = crate::accounts::ui(cx) {
-            center.update(cx, |center, cx| center.set_display(mask, remaining, cx));
-        }
-    }
     /// Loads each provider's accounts and usage as the page opens, and again
     /// when the cache may have expired while it stays open.
     pub(in crate::settings) fn watch_providers(&mut self, cx: &mut Context<Self>) {
+        self.providers_accounts =
+            crate::accounts::ui(cx).map(|center| cx.observe(&center, |_, _, cx| cx.notify()));
         self.load_accounts(cx);
         self.providers_poll = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -46,7 +41,9 @@ impl SettingsView {
     pub(super) fn providers_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = &self.prefs;
         let accounts = if let Some(center) = crate::accounts::ui(cx) {
-            center.update(cx, |center, cx| center.settings_rows(cx))
+            center.update(cx, |center, cx| {
+                center.settings_rows(p.mask_emails, p.show_remaining_usage, cx)
+            })
         } else {
             vec![note("Provider accounts load with the workspace.")]
         };

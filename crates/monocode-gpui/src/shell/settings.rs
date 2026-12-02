@@ -408,23 +408,11 @@ impl Shell {
         crate::app_menu::install(&self.workspace.preferences, cx);
         cx.set_global(self.workspace.preferences.clone());
         self.sync_right_panel(cx);
-        if let Some(center) = crate::accounts::ui(cx) {
-            center.update(cx, |center, cx| {
-                center.set_display(
-                    self.workspace.preferences.mask_emails,
-                    self.workspace.preferences.show_remaining_usage,
-                    cx,
-                );
-            });
-        }
         for session in self.sessions.values() {
             session.read(cx).transcript.clone().update(cx, |view, cx| {
                 view.apply_preferences(&self.workspace.preferences, cx)
             });
         }
-        self.usage_footer.update(cx, |footer, cx| {
-            footer.set_remaining(self.workspace.preferences.show_remaining_usage, cx)
-        });
     }
     fn choose_chat_background(&mut self, cx: &mut Context<Self>) {
         let prompt = cx.prompt_for_paths(PathPromptOptions {

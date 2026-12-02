@@ -349,10 +349,7 @@ mod tests {
                 |_, _| {
                     (
                         Err("Network unavailable".into()),
-                        Err(FetchError {
-                            message: "Refresh failed".into(),
-                            unavailable: false,
-                        }),
+                        Err(FetchError::failed("Refresh failed")),
                     )
                 },
                 cx,

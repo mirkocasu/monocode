@@ -60,7 +60,7 @@ impl Conversation {
                     crate::ui::secondary_button("conversation-sign-in", "Sign in", true, false)
                         .child("Sign in")
                         .on_click(cx.listener(move |_, _, _, cx| {
-                            if let Some(center) = crate::accounts::get(cx) {
+                            if let Some(center) = crate::accounts::ui(cx) {
                                 center.update(cx, |center, cx| {
                                     center.begin_auth(kind, &id, None, cx)
                                 });

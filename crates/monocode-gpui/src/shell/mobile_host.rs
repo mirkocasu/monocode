@@ -2138,19 +2138,20 @@ impl Shell {
         cx.spawn(async move |_, cx| {
             // Wait briefly for probes in flight, as the footer would.
             for _ in 0..50 {
-                let fetching = cx
-                    .update(|cx| {
-                        let center = center.read(cx);
-                        accounts.iter().any(|id| {
-                            center
-                                .usage_state(kind, id, None)
-                                .is_some_and(|state| state.fetching)
-                        })
-                    });
+                let fetching = cx.update(|cx| {
+                    let center = center.read(cx);
+                    accounts.iter().any(|id| {
+                        center
+                            .usage_state(kind, id, None)
+                            .is_some_and(|state| state.fetching)
+                    })
+                });
                 if !fetching {
                     break;
                 }
-                cx.background_executor().timer(Duration::from_millis(200)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
             }
             let result = cx.update(|cx| {
                 let center = center.read(cx);
@@ -2165,27 +2166,27 @@ impl Shell {
                             .map(|s| s.windows.as_slice())
                             .unwrap_or_default()
                             .iter()
-                            .filter_map(|window| {
-                                let title = match window.minutes {
-                                    300 => "5h",
-                                    10_080 => "Weekly",
-                                    43_200 => "Monthly",
-                                    _ => return None,
-                                };
-                                let used = window.used_percent.clamp(0., 100.);
-                                let percent = if show_remaining { 100. - used } else { used };
+                            .map(|window| {
+                                let presentation = crate::accounts::WindowPresentation::new(
+                                    window,
+                                    now,
+                                    show_remaining,
+                                );
                                 let reset = match window.resets_at {
                                     None => window.label(),
                                     Some(at) if at <= now => "reset due".into(),
-                                    Some(at) => format!("Resets in {}", monocode_core::time::duration(at - now)),
+                                    Some(at) => format!(
+                                        "Resets in {}",
+                                        monocode_core::time::duration(at - now)
+                                    ),
                                 };
-                                Some(json!({
-                                    "title": title,
-                                    "usedPercent": used,
-                                    "percent": percent,
-                                    "label": format!("{percent:.0}% {}", if show_remaining { "left" } else { "used" }),
+                                json!({
+                                    "title": window.short_title(),
+                                    "usedPercent": presentation.used,
+                                    "percent": presentation.shown,
+                                    "label": presentation.short_label(),
                                     "reset": reset,
-                                }))
+                                })
                             })
                             .collect();
                         (

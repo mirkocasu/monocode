@@ -28,6 +28,7 @@ use std::{
 const USAGE_CLOCK_INTERVAL: Duration = Duration::from_secs(30);
 const UNWATCHED_TTL: Duration = Duration::from_secs(1800);
 const IDENTITY_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+const LOW_HEADROOM_PERCENT: f64 = 20.;
 
 type UsageFetcher =
     Arc<dyn Fn(Kind, &Profile, Option<&str>) -> Result<Snapshot, FetchError> + Send + Sync>;
@@ -174,12 +175,66 @@ pub(crate) struct Status {
     pub detail: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct WindowPresentation {
+    pub used: f64,
+    pub remaining: f64,
+    pub shown: f64,
+    pub full: bool,
+    pub show_remaining: bool,
+}
+
+impl WindowPresentation {
+    pub(crate) fn new(window: &usage::Window, now: i64, show_remaining: bool) -> Self {
+        Self::from_used(window.effective_used_percent(now), show_remaining)
+    }
+
+    pub(crate) fn from_used(used: f64, show_remaining: bool) -> Self {
+        let used = used.clamp(0., 100.);
+        let remaining = 100. - used;
+        let shown = if show_remaining { remaining } else { used };
+        Self {
+            used,
+            remaining,
+            shown,
+            full: used >= 100.,
+            show_remaining,
+        }
+    }
+
+    pub(crate) fn fraction(self) -> f32 {
+        (self.shown / 100.) as f32
+    }
+
+    pub(crate) fn short_label(self) -> String {
+        format!(
+            "{:.0}% {}",
+            self.shown,
+            if self.show_remaining { "left" } else { "used" }
+        )
+    }
+
+    pub(crate) fn long_label(self) -> String {
+        format!(
+            "{:.0}% {}",
+            self.shown,
+            if self.show_remaining {
+                "remaining"
+            } else {
+                "used"
+            }
+        )
+    }
+}
+
+pub(crate) fn display_preferences(cx: &App) -> (bool, bool) {
+    cx.try_global::<crate::settings::Preferences>()
+        .map_or((true, false), |p| (p.mask_emails, p.show_remaining_usage))
+}
+
 #[derive(Clone)]
 pub(crate) enum AccountEvent {
     Updated,
-    AuthStarted,
-    PickerDismiss,
-    Manage,
     Authenticated(Kind, String),
     Removing(Kind, String),
     Select {
@@ -190,17 +245,16 @@ pub(crate) enum AccountEvent {
     },
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum AccountUiEvent {
+    AuthStarted,
+    Manage,
+}
+
 /// Emitted on the shared limited-conversation clock only while at least one
 /// conversation has an active usage limit.
 #[derive(Clone, Copy)]
 pub(crate) struct UsageTick;
-
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Surface {
-    Settings,
-    InlineSettings,
-    Footer,
-}
 
 #[derive(Clone, PartialEq, Eq)]
 struct TimeStamp {
@@ -251,12 +305,10 @@ impl Drop for LimitedWatch {
 pub(super) struct SignIn {
     pub(super) kind: Kind,
     pub(super) profile: Profile,
-    pub(super) surface: Surface,
     pub(super) cancel: Arc<AtomicBool>,
     pub(super) complete: bool,
     pub(super) error: Option<String>,
     pub(super) adding: Option<Account>,
-    pub(super) started: Instant,
 }
 
 pub(crate) struct AccountData {
@@ -404,6 +456,11 @@ impl AccountData {
             self.lists
                 .insert(kind, Arc::from(self.book.list(kind).into_boxed_slice()));
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_book_for_test(&mut self, book: Book, cx: &mut Context<Self>) {
+        self.apply_loaded_book(book, cx);
     }
 
     fn apply_loaded_book(&mut self, book: Book, cx: &mut Context<Self>) {
@@ -579,25 +636,6 @@ impl AccountData {
         }
     }
 
-    pub(crate) fn has_modal_auth(&self) -> bool {
-        self.signin
-            .as_ref()
-            .is_some_and(|s| s.surface == Surface::Settings)
-    }
-
-    pub(crate) fn has_footer_auth(&self, kind: Kind, id: &str) -> bool {
-        self.footer_signin(kind, id).is_some()
-    }
-
-    pub(super) fn footer_signin(&self, kind: Kind, id: &str) -> Option<&SignIn> {
-        self.signin.as_ref().filter(|s| {
-            s.surface == Surface::Footer
-                && s.kind == kind
-                && s.profile.id == id
-                && s.adding.is_none()
-        })
-    }
-
     pub(crate) fn suggestion(&self, kind: Kind, selected: &str) -> Option<Account> {
         let now = monocode_core::time::now_ms() as i64;
         let room = |id: &str| {
@@ -607,7 +645,7 @@ impl AccountData {
                 .as_ref()?
                 .headroom(now)
         };
-        if room(selected)? > 20. {
+        if room(selected)? > LOW_HEADROOM_PERCENT {
             return None;
         }
         self.accounts(kind)
@@ -615,13 +653,20 @@ impl AccountData {
             .filter(|a| a.id != selected)
             .filter_map(|a| {
                 let n = room(&a.id)?;
-                (n > 20.).then_some((a.clone(), n))
+                (n > LOW_HEADROOM_PERCENT).then_some((a.clone(), n))
             })
             .max_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(a, _)| a)
     }
 
     pub(crate) fn status(&self, kind: Kind, id: &str) -> Status {
+        if id != accounts::DEFAULT && !self.book.exists(kind, id) {
+            return Status {
+                tone: Tone::Unknown,
+                label: "Account removed".into(),
+                detail: None,
+            };
+        }
         let key = Key::new(kind, self.profile(id), None);
         let checking = Status {
             tone: Tone::Checking,
@@ -645,7 +690,7 @@ impl AccountData {
                         .map(|at| format!("back in {}", monocode_core::time::duration(at - now))),
                 };
             }
-            if headroom <= 20. {
+            if headroom <= LOW_HEADROOM_PERCENT {
                 return Status {
                     tone: Tone::Low,
                     label: "Running low".into(),
@@ -685,6 +730,10 @@ impl AccountData {
     }
 
     pub(crate) fn refresh(&mut self, mut key: Key, force: bool, cx: &mut Context<Self>) {
+        if key.profile.id != accounts::DEFAULT && !self.book.exists(key.kind, &key.profile.id) {
+            self.usage.remove(&key);
+            return;
+        }
         let Some(fetcher) = self.usage_fetcher.clone() else {
             return;
         };
@@ -720,6 +769,9 @@ impl AccountData {
                 if key.profile.id != accounts::DEFAULT
                     && !this.book.exists(key.kind, &key.profile.id)
                 {
+                    this.usage.remove(&key);
+                    this.refresh_watched_stamps();
+                    cx.notify();
                     return;
                 }
                 let state = this.usage.entry(key.clone()).or_default();
@@ -855,6 +907,7 @@ impl AccountData {
     fn mutate_book(
         &mut self,
         edit: impl FnOnce(&mut Book) -> Result<(), String> + Send + 'static,
+        on_saved: Option<AccountEvent>,
         cx: &mut Context<Self>,
     ) {
         if self.load_error.is_some() {
@@ -888,6 +941,9 @@ impl AccountData {
                         for account in added {
                             this.invalidate(Kind::from_id(&account.provider), &account.id, cx);
                         }
+                        if let Some(event) = on_saved {
+                            cx.emit(event);
+                        }
                         cx.emit(AccountEvent::Updated);
                     }
                     Err(error) => this.error = Some(error),
@@ -917,13 +973,16 @@ impl AccountData {
         }
         let chosen = id.clone();
         let chosen_project = project.clone();
-        self.mutate_book(move |book| book.select(kind, &chosen_project, &chosen), cx);
-        cx.emit(AccountEvent::Select {
-            kind,
-            id,
-            project,
-            session,
-        });
+        self.mutate_book(
+            move |book| book.select(kind, &chosen_project, &chosen),
+            Some(AccountEvent::Select {
+                kind,
+                id,
+                project,
+                session,
+            }),
+            cx,
+        );
     }
 
     pub(crate) fn rename(&mut self, kind: Kind, id: String, label: String, cx: &mut Context<Self>) {
@@ -940,21 +999,7 @@ impl AccountData {
             cx.notify();
             return;
         }
-        self.mutate_book(move |book| book.rename(kind, &id, &label), cx);
-    }
-
-    pub(crate) fn begin_auth(
-        &mut self,
-        kind: Kind,
-        id: &str,
-        adding: Option<Account>,
-        cx: &mut Context<Self>,
-    ) {
-        self.start_auth(kind, id, adding, Surface::Settings, cx);
-    }
-
-    pub(crate) fn begin_footer_auth(&mut self, kind: Kind, id: &str, cx: &mut Context<Self>) {
-        self.start_auth(kind, id, None, Surface::Footer, cx);
+        self.mutate_book(move |book| book.rename(kind, &id, &label), None, cx);
     }
 
     pub(crate) fn start_auth(
@@ -962,30 +1007,24 @@ impl AccountData {
         kind: Kind,
         id: &str,
         adding: Option<Account>,
-        surface: Surface,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.working
             || self
                 .signin
                 .as_ref()
                 .is_some_and(|s| !s.complete && s.error.is_none())
         {
-            return;
+            return false;
         }
         if adding.is_some() && self.load_error.is_some() {
             self.error = self.load_error.clone();
             cx.notify();
-            return;
+            return false;
         }
-        let surface = if surface == Surface::Settings && adding.is_some() {
-            Surface::InlineSettings
-        } else {
-            surface
-        };
         let cancel = Arc::new(AtomicBool::new(false));
         let request = cancel.clone();
-        if surface != Surface::Footer || adding.is_some() {
+        if adding.is_some() {
             self.working = true;
         }
         self.error = None;
@@ -993,16 +1032,11 @@ impl AccountData {
         self.signin = Some(SignIn {
             kind,
             profile: profile.clone(),
-            surface,
             cancel: cancel.clone(),
             complete: false,
             error: None,
             adding,
-            started: Instant::now(),
         });
-        if self.has_modal_auth() {
-            cx.emit(AccountEvent::AuthStarted);
-        }
         let work = cx.background_executor().spawn(async move {
             let result = accounts::authenticate(kind, &profile, AuthAction::SignIn, cancel);
             monocode_core::catalog::invalidate(kind, &profile);
@@ -1021,22 +1055,17 @@ impl AccountData {
                 }
                 match result {
                     Err(error) => {
-                        if signin.surface != Surface::Footer || signin.adding.is_some() {
-                            this.working = false;
-                        }
-                        signin.error = Some(error.clone());
                         if signin.adding.is_some() {
-                            this.error = Some(error);
+                            this.working = false;
+                            this.error = Some(error.clone());
                         }
+                        signin.error = Some(error);
                         cx.notify();
                     }
                     Ok(()) => {
                         if let Some(account) = signin.adding.clone() {
                             this.finish_add_account(kind, account, request, cx);
                         } else {
-                            if signin.surface != Surface::Footer {
-                                this.working = false;
-                            }
                             signin.complete = true;
                             this.invalidate(kind, &id, cx);
                             cx.emit(AccountEvent::Authenticated(kind, id));
@@ -1048,6 +1077,7 @@ impl AccountData {
         })
         .detach();
         cx.notify();
+        true
     }
 
     pub(crate) fn finish_add_account(
@@ -1185,44 +1215,17 @@ impl AccountData {
     pub(crate) fn cancel_auth(&mut self, cx: &mut Context<Self>) {
         if let Some(signin) = self.signin.take() {
             signin.cancel.store(true, Ordering::Relaxed);
-            if !signin.complete {
+            if !signin.complete && signin.adding.is_some() {
                 self.working = false;
-                if signin.adding.is_some() {
-                    cx.background_executor()
-                        .spawn(async move {
-                            accounts::stop_processes(signin.kind, &signin.profile);
-                            let _ = signin.profile.remove_credentials(signin.kind);
-                        })
-                        .detach();
-                }
+                cx.background_executor()
+                    .spawn(async move {
+                        accounts::stop_processes(signin.kind, &signin.profile);
+                        let _ = signin.profile.remove_credentials(signin.kind);
+                    })
+                    .detach();
             }
         }
         cx.notify();
-    }
-
-    pub(crate) fn app_reactivated(&mut self, cx: &mut Context<Self>) {
-        let Some(signin) = &self.signin else {
-            return;
-        };
-        if signin.complete
-            || signin.error.is_some()
-            || signin.started.elapsed() < Duration::from_secs(2)
-        {
-            return;
-        }
-        let attempt = signin.cancel.clone();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(5)).await;
-            let _ = this.update(cx, |this, cx| {
-                let waiting = this.signin.as_ref().is_some_and(|s| {
-                    Arc::ptr_eq(&s.cancel, &attempt) && !s.complete && s.error.is_none()
-                });
-                if waiting {
-                    this.cancel_auth(cx);
-                }
-            });
-        })
-        .detach();
     }
 }
 
@@ -1238,7 +1241,7 @@ struct Editor {
     kind: Kind,
     id: Option<String>,
     input: Entity<Input>,
-    surface: Surface,
+    in_footer: bool,
     previous_focus: Option<gpui::FocusHandle>,
     _submit: Subscription,
     _changed: Subscription,
@@ -1254,18 +1257,20 @@ struct Picker {
 pub(crate) struct Accounts {
     pub(super) data: Entity<AccountData>,
     editor: Option<Editor>,
-    pub mask_emails: bool,
-    pub show_remaining: bool,
     revealed: HashSet<(Kind, String)>,
+    modal_auth: bool,
+    footer_auth: Option<(Kind, String)>,
     dialog_focus: gpui::FocusHandle,
     dialog_presented: bool,
     previous_focus: Option<gpui::FocusHandle>,
     picker_focus: gpui::FocusHandle,
     picker: Option<Picker>,
+    last_display_prefs: (bool, bool),
     _data_observation: Subscription,
     _data_events: Subscription,
+    _prefs_observation: Subscription,
 }
-impl EventEmitter<AccountEvent> for Accounts {}
+impl EventEmitter<AccountUiEvent> for Accounts {}
 
 impl Accounts {
     #[cfg(test)]
@@ -1276,7 +1281,13 @@ impl Accounts {
 
     fn from_data(data: Entity<AccountData>, cx: &mut Context<Self>) -> Self {
         let data_observation = cx.observe(&data, |this, data, cx| {
-            let working = data.read(cx).working;
+            let data = data.read(cx);
+            let working = data.working;
+            if data.signin.is_none() {
+                this.modal_auth = false;
+                this.dialog_presented = false;
+                this.footer_auth = None;
+            }
             if let Some(editor) = &this.editor {
                 editor
                     .input
@@ -1285,51 +1296,53 @@ impl Accounts {
             cx.notify();
         });
         let data_events = cx.subscribe(&data, |this, _, event: &AccountEvent, cx| {
-            match event {
-                AccountEvent::Updated => this.editor = None,
-                AccountEvent::AuthStarted if this.data.read(cx).signin.is_some() => {
-                    this.dialog_presented = false;
-                }
-                _ => {}
+            if matches!(event, AccountEvent::Updated) {
+                this.editor = None;
+                cx.notify();
             }
-            cx.emit(event.clone());
+        });
+        let last_display_prefs = display_preferences(cx);
+        let prefs_observation = cx.observe_global::<crate::settings::Preferences>(|this, cx| {
+            let next = display_preferences(cx);
+            if next != this.last_display_prefs {
+                this.last_display_prefs = next;
+                cx.notify();
+            }
         });
         Self {
             data,
             editor: None,
-            mask_emails: true,
-            show_remaining: false,
             revealed: HashSet::new(),
+            modal_auth: false,
+            footer_auth: None,
             dialog_focus: cx.focus_handle(),
             dialog_presented: false,
             previous_focus: None,
             picker_focus: cx.focus_handle(),
             picker: None,
+            last_display_prefs,
             _data_observation: data_observation,
             _data_events: data_events,
-        }
-    }
-
-    pub(crate) fn set_display(
-        &mut self,
-        mask_emails: bool,
-        show_remaining: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if self.mask_emails != mask_emails || self.show_remaining != show_remaining {
-            self.mask_emails = mask_emails;
-            self.show_remaining = show_remaining;
-            cx.notify();
+            _prefs_observation: prefs_observation,
         }
     }
 
     pub(crate) fn has_modal_auth(&self, cx: &App) -> bool {
-        self.data.read(cx).has_modal_auth()
+        self.modal_auth && self.data.read(cx).signin.is_some()
     }
 
-    #[cfg(test)]
     pub(crate) fn has_footer_auth(&self, kind: Kind, id: &str, cx: &App) -> bool {
-        self.data.read(cx).has_footer_auth(kind, id)
+        !self.modal_auth
+            && self
+                .footer_auth
+                .as_ref()
+                .is_some_and(|(k, i)| *k == kind && i == id)
+            && self
+                .data
+                .read(cx)
+                .signin
+                .as_ref()
+                .is_some_and(|s| s.kind == kind && s.profile.id == id && s.adding.is_none())
     }
 
     pub(crate) fn choose(
@@ -1351,24 +1364,50 @@ impl Accounts {
         adding: Option<Account>,
         cx: &mut Context<Self>,
     ) {
-        let surface = self
-            .editor
-            .as_ref()
-            .filter(|_| adding.is_some())
-            .map_or(Surface::Settings, |editor| editor.surface);
-        self.data.update(cx, |data, cx| {
-            data.start_auth(kind, id, adding, surface, cx);
-        });
+        if self
+            .data
+            .update(cx, |data, cx| data.start_auth(kind, id, adding, cx))
+        {
+            self.modal_auth = true;
+            self.footer_auth = None;
+            self.dialog_presented = false;
+            cx.emit(AccountUiEvent::AuthStarted);
+            cx.notify();
+        }
     }
 
     pub(crate) fn begin_footer_auth(&mut self, kind: Kind, id: &str, cx: &mut Context<Self>) {
-        self.data
-            .update(cx, |data, cx| data.begin_footer_auth(kind, id, cx));
+        if self
+            .data
+            .update(cx, |data, cx| data.start_auth(kind, id, None, cx))
+        {
+            self.modal_auth = false;
+            self.dialog_presented = false;
+            self.footer_auth = Some((kind, id.to_owned()));
+            cx.notify();
+        }
     }
 
-    #[cfg(test)]
-    pub(crate) fn app_reactivated(&mut self, cx: &mut Context<Self>) {
-        self.data.update(cx, |data, cx| data.app_reactivated(cx));
+    pub(crate) fn clear_footer_auth(&mut self, cx: &mut Context<Self>) {
+        if self.modal_auth {
+            self.footer_auth = None;
+            return;
+        }
+        let clear = self
+            .data
+            .read(cx)
+            .signin
+            .as_ref()
+            .is_none_or(|s| s.adding.is_none() && (s.complete || s.error.is_some()));
+        if clear {
+            self.footer_auth = None;
+            self.data.update(cx, |data, cx| {
+                if data.signin.is_some() {
+                    data.signin = None;
+                    cx.notify();
+                }
+            });
+        }
     }
 
     pub(crate) fn hide_emails(&mut self) {
@@ -1400,7 +1439,7 @@ impl Accounts {
         cx.notify();
     }
 
-    fn picker_key(&mut self, event: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn picker_key(&mut self, event: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
         let Some(picker) = &mut self.picker else {
             return;
         };
@@ -1430,13 +1469,11 @@ impl Accounts {
                 let id = rows[picker.index.min(len - 1)].id.clone();
                 Some((picker.kind, id, picker.project.clone(), picker.session))
             }
-            "escape" | "tab" => {
-                cx.emit(AccountEvent::PickerDismiss);
-                None
-            }
             _ => return,
         };
-        if let Some((kind, id, project, session)) = selected_id {
+        if let Some((kind, id, project, session)) = selected_id
+            && !self.data.read(cx).working()
+        {
             self.choose(kind, id, project, session, cx);
         }
         cx.stop_propagation();
@@ -1447,7 +1484,7 @@ impl Accounts {
         &mut self,
         kind: Kind,
         id: Option<String>,
-        surface: Surface,
+        in_footer: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1491,7 +1528,7 @@ impl Accounts {
             kind,
             id,
             input,
-            surface,
+            in_footer,
             previous_focus,
             _submit: submit,
             _changed: changed,
@@ -1513,7 +1550,6 @@ impl Accounts {
         }
         let kind = editor.kind;
         let id = editor.id.clone();
-        let surface = editor.surface;
         if let Some(id) = id {
             self.data
                 .update(cx, |data, cx| data.rename(kind, id, label, cx));
@@ -1524,7 +1560,7 @@ impl Accounts {
             match added {
                 Ok(account) => {
                     self.data.update(cx, |data, cx| {
-                        data.start_auth(kind, &account.id.clone(), Some(account), surface, cx);
+                        data.start_auth(kind, &account.id.clone(), Some(account), cx);
                     });
                 }
                 Err(error) => {
@@ -1541,6 +1577,15 @@ impl Accounts {
             editor
                 .input
                 .update(cx, |input, _| input.set_read_only(true));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_editor_text_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(editor) = &self.editor {
+            editor
+                .input
+                .update(cx, |input, cx| input.set_text(text.to_owned(), cx));
         }
     }
 
@@ -1605,18 +1650,12 @@ mod tests {
         };
         let mut state = Cached::default();
         state.complete(Ok(snapshot));
-        state.complete(Err(FetchError {
-            message: "Offline".into(),
-            unavailable: false,
-        }));
+        state.complete(Err(FetchError::failed("Offline")));
         assert_eq!(
             state.snapshot.as_ref().unwrap().windows[0].used_percent,
             40.
         );
-        state.complete(Err(FetchError {
-            message: "Not signed in".into(),
-            unavailable: true,
-        }));
+        state.complete(Err(FetchError::not_signed_in("Not signed in")));
         assert!(state.snapshot.is_none());
         assert_ne!(
             Key::new(Kind::Codex, Profile::new("a", Path::new("/fixture")), None),
@@ -1820,12 +1859,10 @@ mod tests {
             data.signin = Some(SignIn {
                 kind: Kind::Codex,
                 profile: data.profile(&account.id),
-                surface: Surface::InlineSettings,
                 cancel: cancel.clone(),
                 complete: false,
                 error: None,
                 adding: Some(account.clone()),
-                started: Instant::now(),
             });
             data.finish_add_account(Kind::Codex, account.clone(), cancel, cx);
         });
@@ -1961,5 +1998,131 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(fetches.load(Ordering::SeqCst), 2);
         drop(watch);
+    }
+
+    #[gpui::test]
+    fn choose_emits_select_only_after_save_succeeds_and_not_on_failure(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = TempDir::new();
+        let db_path = dir.path().join("monocode.db");
+        let work = {
+            let store = monocode_core::store::Store::open(&db_path).unwrap();
+            let mut book = Book::default();
+            let work = book.add(Kind::Codex, "Work").unwrap();
+            store.save_provider_accounts(&book).unwrap();
+            work
+        };
+        let store = Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(&db_path).unwrap(),
+        ));
+        cx.update(|cx| install(store.clone(), cx));
+        let data = cx.update(|cx| get(cx).unwrap());
+        let selected = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let selected_ref = selected.clone();
+        cx.update(|cx| {
+            cx.subscribe(&data, move |_, event: &AccountEvent, _| {
+                if let AccountEvent::Select { id, .. } = event {
+                    selected_ref.lock().unwrap().push(id.clone());
+                }
+            })
+            .detach();
+        });
+
+        // Corrupt provider-accounts so save fails.
+        locked(&store)
+            .unwrap()
+            .save_setting("provider-accounts", "not-json")
+            .unwrap();
+        data.update(cx, |data, cx| {
+            data.choose(Kind::Codex, work.id.clone(), "/p".into(), Some(1), cx);
+        });
+        assert!(selected.lock().unwrap().is_empty());
+        cx.run_until_parked();
+        assert!(
+            selected.lock().unwrap().is_empty(),
+            "failed save must not emit Select"
+        );
+        data.read_with(cx, |data, _| assert!(data.error().is_some()));
+
+        // Restore valid store and choose again: Select emits only after save completes.
+        let mut book = Book::default();
+        book.accounts.push(work.clone());
+        locked(&store)
+            .unwrap()
+            .save_provider_accounts(&book)
+            .unwrap();
+        data.update(cx, |data, cx| {
+            data.choose(Kind::Codex, work.id.clone(), "/p".into(), Some(1), cx);
+        });
+        assert!(
+            selected.lock().unwrap().is_empty(),
+            "Select must wait for background save"
+        );
+        cx.run_until_parked();
+        assert_eq!(*selected.lock().unwrap(), vec![work.id]);
+    }
+
+    #[gpui::test]
+    fn removed_account_is_not_refetched_or_stuck_in_fetching(cx: &mut gpui::TestAppContext) {
+        let store = Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        cx.update(|cx| install(store.clone(), cx));
+        let data = cx.update(|cx| get(cx).unwrap());
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let fetch_count = fetches.clone();
+        let removed = data.update(cx, |data, cx| {
+            data.set_usage_fetcher(Arc::new(move |_, _, _| {
+                fetch_count.fetch_add(1, Ordering::SeqCst);
+                Ok(Snapshot::default())
+            }));
+            let acc = data.add_test_account(Kind::Codex, "Temp");
+            data.refresh_account(Kind::Codex, &acc.id, None, true, cx);
+            acc
+        });
+        cx.run_until_parked();
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+        // Remove the account from the book, then ask to refresh and tick the clock.
+        data.update(cx, |data, cx| {
+            data.apply_loaded_book(Book::default(), cx);
+            data.refresh_account(Kind::Codex, &removed.id, None, true, cx);
+            data.tick_visible(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        data.read_with(cx, |data, _| {
+            assert!(data.usage_state(Kind::Codex, &removed.id, None).is_none());
+            assert_eq!(
+                data.status(Kind::Codex, &removed.id).label,
+                "Account removed"
+            );
+        });
+    }
+
+    #[test]
+    fn window_presentation_is_reset_aware_and_consistent_in_remaining_mode() {
+        let w = usage::Window {
+            used_percent: 95.,
+            minutes: 300,
+            resets_at: Some(1_000),
+        };
+        let expired_used = WindowPresentation::new(&w, 1_000, false);
+        assert_eq!(expired_used.used, 0.);
+        assert_eq!(expired_used.shown, 0.);
+        assert_eq!(expired_used.fraction(), 0.);
+        assert!(!expired_used.full);
+
+        let expired_remaining = WindowPresentation::new(&w, 1_000, true);
+        assert_eq!(expired_remaining.used, 0.);
+        assert_eq!(expired_remaining.shown, 100.);
+        assert_eq!(expired_remaining.fraction(), 1.);
+
+        let active_remaining = WindowPresentation::new(&w, 999, true);
+        assert_eq!(active_remaining.used, 95.);
+        assert_eq!(active_remaining.shown, 5.);
+        assert!((active_remaining.fraction() - 0.05).abs() < 1e-6);
+        assert_eq!(active_remaining.short_label(), "5% left");
     }
 }

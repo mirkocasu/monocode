@@ -172,6 +172,8 @@ pub(crate) struct SettingsView {
     search_in_nav: bool,
     /// Keeps the provider usage fresh while the Providers page shows.
     providers_poll: Option<gpui::Task<()>>,
+    /// Observes Accounts UI only while the Providers page is active.
+    providers_accounts: Option<Subscription>,
     keybinding_filter: Entity<Input>,
     keybinding_query: String,
     /// The Keybindings row recording new keys.
@@ -302,9 +304,6 @@ impl SettingsView {
                 }
             }),
         ];
-        if let Some(center) = crate::accounts::ui(cx) {
-            subscriptions.push(cx.observe(&center, |_, _, cx| cx.notify()));
-        }
         subscriptions.push(cx.on_release(|this, cx| this.connections.cancel_job(cx)));
         let recorder = cx.weak_entity();
         subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
@@ -343,6 +342,7 @@ impl SettingsView {
             search_anchor: AnchorSlot::default(),
             search_in_nav: true,
             providers_poll: None,
+            providers_accounts: None,
             keybinding_filter,
             keybinding_query: String::new(),
             recording: None,
@@ -383,7 +383,6 @@ impl SettingsView {
             _subscriptions: subscriptions,
         };
         this.load_providers(cx);
-        this.sync_account_display(cx);
         this.enter_page(cx);
         if this.prefs.notifications {
             this.probe_notification_permission(false, cx);
@@ -478,7 +477,6 @@ impl SettingsView {
     pub(crate) fn set_preferences(&mut self, prefs: &Preferences, cx: &mut Context<Self>) {
         if &self.prefs != prefs {
             self.prefs = prefs.clone();
-            self.sync_account_display(cx);
             self.notification_deadline(cx);
             cx.notify();
         }

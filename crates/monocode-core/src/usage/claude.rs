@@ -10,13 +10,13 @@ pub(super) const USAGE_BETA: &str = "oauth-2025-04-20";
 pub(super) fn fetch_for(profile: &crate::accounts::Profile) -> Result<Snapshot, FetchError> {
     let config = profile.claude_config_dir().map_err(FetchError::failed)?;
     let credentials = credentials(config).ok_or_else(|| {
-        FetchError::unavailable("Sign in with claude auth login, then refresh usage.")
+        FetchError::not_signed_in("Sign in with claude auth login, then refresh usage.")
     })?;
     let oauth = credentials.get("claudeAiOauth").unwrap_or(&credentials);
     let token = oauth["accessToken"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| FetchError::unavailable("Claude is not signed in."))?;
+        .ok_or_else(|| FetchError::not_signed_in("Claude is not signed in."))?;
     let expiry = oauth["expiresAt"]
         .as_i64()
         .or_else(|| oauth["expiresAt"].as_str()?.parse::<i64>().ok());
@@ -64,7 +64,7 @@ fn expired_error(oauth: &Value) -> FetchError {
     {
         FetchError::failed("Claude usage updates after your next Claude message.")
     } else {
-        FetchError::unavailable("Claude sign-in expired. Run claude auth login, then refresh.")
+        FetchError::not_signed_in("Claude sign-in expired. Run claude auth login, then refresh.")
     }
 }
 

@@ -663,22 +663,82 @@ fn the_account_rows_follow_the_preferences_without_a_frame(cx: &mut TestAppConte
     cx.skip_drawing();
     cx.update(|cx| {
         let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
-        crate::accounts::install(std::sync::Arc::new(std::sync::Mutex::new(store)), cx)
+        crate::accounts::install(std::sync::Arc::new(std::sync::Mutex::new(store)), cx);
     });
-    let window = window(Section::Providers, cx);
-    let shown = |cx: &mut TestAppContext| {
-        cx.update(|cx| {
-            let center = crate::accounts::ui(cx).unwrap().read(cx);
-            (center.mask_emails, center.show_remaining)
+    let ui = cx.update(|cx| crate::accounts::ui(cx).unwrap());
+    let ui_notifies = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ui_count = ui_notifies.clone();
+    cx.update(|cx| {
+        cx.observe(&ui, move |_, _| {
+            ui_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         })
-    };
+        .detach();
+    });
     let mut prefs = Preferences::default();
     prefs.mask_emails = !prefs.mask_emails;
     prefs.show_remaining_usage = !prefs.show_remaining_usage;
+    cx.update(|cx| cx.set_global(prefs.clone()));
+    assert_eq!(
+        cx.update(|cx| crate::accounts::display_preferences(cx)),
+        (prefs.mask_emails, prefs.show_remaining_usage)
+    );
+    assert_eq!(
+        ui_notifies.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "changing mask/remaining preferences notifies Accounts UI once"
+    );
+    // Changing an unrelated preference does not notify Accounts UI.
+    prefs.theme = "light".into();
+    cx.update(|cx| cx.set_global(prefs));
+    assert_eq!(ui_notifies.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+fn settings_observes_accounts_only_while_providers_section_is_open(cx: &mut TestAppContext) {
+    cx.skip_drawing();
+    cx.update(|cx| {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        crate::accounts::install(std::sync::Arc::new(std::sync::Mutex::new(store)), cx);
+    });
+    let window = window(Section::General, cx);
+    let settings = window.entity(cx).unwrap();
+    let notifies = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = notifies.clone();
+    cx.update(|cx| {
+        cx.observe(&settings, move |_, _| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+        .detach();
+    });
+    let ui = cx.update(|cx| crate::accounts::ui(cx).unwrap());
+    ui.update(cx, |_, cx| cx.notify());
+    assert_eq!(
+        notifies.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "Accounts notify must not re-render Settings outside Providers"
+    );
     window
-        .update(cx, |view, _, cx| view.set_preferences(&prefs, cx))
+        .update(cx, |view, _, cx| {
+            view.select_section(Section::Providers, cx)
+        })
         .unwrap();
-    assert_eq!(shown(cx), (prefs.mask_emails, prefs.show_remaining_usage));
+    let after_switch = notifies.load(std::sync::atomic::Ordering::SeqCst);
+    ui.update(cx, |_, cx| cx.notify());
+    assert_eq!(
+        notifies.load(std::sync::atomic::Ordering::SeqCst),
+        after_switch + 1,
+        "Accounts notify updates Settings while Providers is open"
+    );
+    window
+        .update(cx, |view, _, cx| view.select_section(Section::General, cx))
+        .unwrap();
+    let after_leave = notifies.load(std::sync::atomic::Ordering::SeqCst);
+    ui.update(cx, |_, cx| cx.notify());
+    assert_eq!(
+        notifies.load(std::sync::atomic::Ordering::SeqCst),
+        after_leave,
+        "leaving Providers stops observing Accounts"
+    );
 }
 
 #[gpui::test]
