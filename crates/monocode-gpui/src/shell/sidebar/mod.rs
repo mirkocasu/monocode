@@ -272,7 +272,7 @@ impl Shell {
             let _ = this.update(cx, |this, cx| this.close_preview(cx));
         }));
     }
-    /// SessionCard, dense: `nested` for a session on another's rail; `rail`
+    /// A dense session card: `nested` for a session on another's rail; `rail`
     /// for a thread with one under it, and whether it is open.
     pub(super) fn session_row_with(
         &self,
@@ -317,8 +317,8 @@ impl Shell {
                 ),
             ),
         });
-        // startedInView: one of its sessions is the one in view or chosen,
-        // so the thread keeps its hover fill as the group's head.
+        // One of its sessions is the one in view or chosen, so the thread keeps
+        // its hover fill as the group's head.
         let started_in_view = match rail {
             Some((rails::Rail::Started(children), _)) => children.iter().any(|c| {
                 self.selected_sessions.contains(c)
@@ -582,7 +582,7 @@ impl Shell {
                 Kind::from_id(&session.summary.provider).label()
             ))
             .cursor_pointer()
-            // A nested row's `h-5` line and `px-1.5`, inside the card border.
+            // A nested row's 20px line and 6px padding, inside the card border.
             .h(px(if compact {
                 if nested { 28. } else { 32. }
             } else if nested {
@@ -590,7 +590,6 @@ impl Shell {
             } else {
                 60.
             }))
-            // Sidebar.tsx's `px-2` inside its 1px card border.
             .px(px(if nested { 7. } else { 9. }))
             .rounded_md()
             // The border is dashed for a saved draft. It overlays the row, so
@@ -632,7 +631,7 @@ impl Shell {
                     this.select_sidebar_session(id, event.modifiers(), window, cx)
                 }),
             )
-            // Sidebar.tsx: a session card dragged onto a pane edge opens there.
+            // A session card dragged onto a pane edge opens there.
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, _| {
@@ -1081,7 +1080,7 @@ impl Shell {
     }
 
     pub(super) fn project_spaces(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        // Sidebar.tsx's ProjectSpacesBar: five equal spaces, paged by chevrons.
+        // Five equal spaces, paged by chevrons.
         let shown = self.workspace.projects().len().min(VISIBLE_SPACES);
         let last = self.workspace.projects().len().saturating_sub(shown);
         self.sidebar.spaces_start = self.sidebar.spaces_start.min(last);

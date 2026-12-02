@@ -171,8 +171,8 @@ impl Shell {
         self.reviews.insert(id, review.clone());
         review
     }
-    /// openChangesTab / openCommitTab in the active tab; the pane slides
-    /// in beside the chat when it is new.
+    /// Opens a changes or commit review in the active tab; the pane slides in
+    /// beside the chat when it is new.
     pub(in crate::shell) fn open_review(
         &mut self,
         tab: crate::review::ReviewTab,

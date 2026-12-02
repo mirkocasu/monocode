@@ -149,8 +149,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
     crate::commands::bind(crate::commands::Scope::Workspace, cx);
 }
 
-/// tabKeys.ts's `adjacentItemId`: the next or previous item, wrapping; from
-/// outside the list, the first or last.
+/// The next or previous item, wrapping; from outside the list, the first or
+/// last.
 fn adjacent<T: PartialEq + Clone>(items: &[T], current: Option<&T>, step: isize) -> Option<T> {
     if items.is_empty() {
         return None;
@@ -184,7 +184,7 @@ pub(crate) enum MenuTarget {
         path: String,
         rail: bool,
     },
-    /// ProjectTerminalDock's Move Terminal menu.
+    /// The dock's Move Terminal menu.
     TerminalDock,
     /// A dock terminal tab's context menu.
     TerminalTab(usize),
@@ -241,8 +241,8 @@ impl MenuSpec {
         }
     }
 }
-/// The gap the traffic lights take in the title bar (`w-[78px]`, or `w-2.5`
-/// where the window has none, as in macOS fullscreen).
+/// The gap the traffic lights take in the title bar (78px, or 10px where the
+/// window has none, as in macOS fullscreen).
 const TRAFFIC_LIGHTS: f32 = if cfg!(target_os = "macos") { 78. } else { 10. };
 const NO_TRAFFIC_LIGHTS: f32 = 10.;
 const CORNER_TABS_LEAD: f32 = 7.;
@@ -289,8 +289,8 @@ pub(crate) struct Shell {
     sidebar_peek: Option<sidebar_peek::SidebarPeek>,
     peek_animating: bool,
     peek_toggle_bounds: AnchorSlot,
-    /// useTrafficLightsVisible: fullscreen hides the native buttons, so the
-    /// title bar takes their room back.
+    /// Fullscreen hides the native traffic lights, so the title bar takes their
+    /// room back.
     fullscreen: bool,
     /// `corner_controls_width` as of this render, for the corner's layout.
     window_controls: f32,
@@ -1021,7 +1021,7 @@ impl Shell {
             }
         }
     }
-    /// SessionPane's reviewUndoLocked: another running session shares the checkout.
+    /// Locks a review's undo while another running session shares the checkout.
     fn sync_review_locks(&mut self, cx: &mut Context<Self>) {
         #[cfg(test)]
         {
@@ -1274,7 +1274,7 @@ impl Shell {
             .map(|id| classic_sidebar::ClassicSidebarTab::from_id(id))
             .unwrap_or_default();
     }
-    /// Sidebar.tsx's `gitRoot`: the active session's worktree or folder.
+    /// Points the git model at the active session's worktree or folder.
     fn sync_git(&mut self, cx: &mut Context<Self>) {
         let session = self
             .active_session()
@@ -1297,7 +1297,7 @@ impl Shell {
         }
         self.sync_right_panel(cx);
     }
-    /// App.tsx's `insetRightPanelShown`: open (or sliding shut), over a
+    /// Whether the right panel is drawn: open (or sliding shut), over a
     /// project, and not covered by an app view.
     fn right_panel_shown(&self, cx: &App) -> bool {
         (self.workspace.right_panel_open || self.right_slide.is_some())
@@ -1539,7 +1539,7 @@ impl Shell {
         self.right_panel = Some(panel);
         self.sync_git(cx);
     }
-    /// The active tab's review pane, created from its saved state.
+    /// Whether any open review pane holds unsaved edits.
     fn unsaved_files(&self, cx: &App) -> bool {
         self.reviews
             .values()
@@ -1695,8 +1695,7 @@ impl Shell {
         let id = self.workspace.active?;
         self.review_for(id, cx)
     }
-    /// requestAddToChat(text, "plain"): appended to the tab's draft as its
-    /// own paragraph.
+    /// Appended to the tab's draft as its own paragraph.
     fn add_to_chat(&mut self, id: i64, text: &str, cx: &mut Context<Self>) {
         let Some(view) = self.ensure_session(id, cx) else {
             return;
@@ -1860,7 +1859,7 @@ impl Shell {
         self.set_resize(&target, to);
         cx.notify();
     }
-    /// Ends every resize in progress.
+    /// Ends every resize in progress; true if one was.
     fn release_resizes(&mut self, cx: &mut Context<Self>) -> bool {
         let any = [
             self.panes.end_resize(),
@@ -2071,7 +2070,7 @@ impl Shell {
         self.activate_session(id, window, cx);
     }
     /// Opening a conversation that has no tab takes over a blank pane in the
-    /// active tab instead of adding a tab, as in the desktop app.
+    /// active tab instead of adding a tab.
     fn replace_blank_pane(&mut self, id: i64, cx: &mut Context<Self>) {
         if self.workspace.tab_of(id).is_some()
             || !self
@@ -2673,13 +2672,13 @@ impl Shell {
         true
     }
 
-    /// Client-decorated Linux: the bar ends left of the window controls.
     /// The panel's width as drawn: the user's width, widened while Windows'
     /// controls need room beside the corner's tools. The stored width stays
     /// as the user set it, so closing a Mono gives it back.
     pub(super) fn right_panel_width(&self) -> f32 {
         self.workspace.right_panel_width().max(self.right_panel_min)
     }
+    /// Client-decorated Linux: the bar ends left of the window controls.
     fn titlebar_controls_space(&self, bar: AnyElement, window: &Window) -> AnyElement {
         let room = client_controls_width(window) - corner_controls_width(window);
         if room == 0. {
@@ -2697,11 +2696,10 @@ impl Shell {
         self.titlebar_controls_space(bar, window)
     }
     fn titlebar_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        // Same hierarchy as TitleBar.tsx's inset layout: window navigation and
-        // session tabs share the outer shell, above the rounded workspace card.
-        // Windows' controls sit in the settings header's padding, so its
-        // bottom rule still runs beneath them. Session bars leave them to the
-        // corner (`toggle_room`, `corner_room`).
+        // Window navigation and session tabs share the outer shell, above the
+        // rounded workspace card. Windows' controls sit in the settings
+        // header's padding, so its bottom rule still runs beneath them. Session
+        // bars leave them to the corner (`toggle_room`, `corner_room`).
         let controls = px(self.window_controls);
         if let Some(settings) = self.settings.clone() {
             let squared = self.layout_mode().squared();
@@ -2772,7 +2770,7 @@ impl Shell {
             .into_any()
     }
 
-    /// TitleBar.tsx's right panel toggle, `pl-1.5 pr-3` clear of the edge.
+    /// The right panel toggle, padded clear of the window edge.
     fn panel_toggle(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let mono = self.mono_active(cx);
         let toggle = mono || self.git.read(cx).available();
@@ -3037,7 +3035,7 @@ impl Shell {
     fn right_tab_count(&self, cx: &App) -> usize {
         2 + usize::from(self.terminal_placement(cx) == Placement::Panel)
     }
-    /// The toggle's room at the end of the strip: `pl-1.5`, the button, `pr-3`.
+    /// The toggle's room at the end of the strip: 6px, the button, 12px.
     fn toggle_room(&self, cx: &App) -> f32 {
         if self.layout_mode().squared() {
             return self.corner_room(cx);
@@ -3400,7 +3398,7 @@ impl Shell {
                     MenuStyle::Switcher,
                 )
             }
-            // SidebarWorktreeSwitcher's menu under the project header.
+            // The worktree switcher's menu under the project header.
             MenuTarget::Header => {
                 let picker = cx.new(|cx| {
                     ProjectPicker::new(self.workspace.projects(), &self.workspace.project, cx)
@@ -3497,7 +3495,7 @@ impl Shell {
                     MenuStyle::Group,
                 )
             }
-            // TabGroupMenu's appearance controls and project actions.
+            // The project's appearance controls and actions.
             MenuTarget::Project { path, rail } => {
                 let controls = self.project_appearance_controls(path, events, window, cx);
                 let mut items: Vec<MenuItem> = vec![
@@ -4355,8 +4353,8 @@ impl Shell {
             .child(self.notices_overlay(cx))
             .children(self.menu.as_ref().map(|open| {
                 let point = matches!(open.anchor, Anchor::Point(_));
-                // Context menus open at the pointer, as ExplorerMenu
-                // does; TabGroupMenu hangs its top-left corner there.
+                // Context menus open at the pointer, with their top-left corner
+                // there.
                 menu_popover(&open.menu, open.anchor.clone(), cx)
                     .when_some(open.gap, |p, gap| p.gap(gap))
                     .when(point, |p| p.gap(0.))
@@ -5221,7 +5219,7 @@ mod tests {
         let controls = visual.debug_bounds("project-appearance-controls").unwrap();
         let name = visual.debug_bounds("project-appearance-name").unwrap();
         let logo = visual.debug_bounds("choose-project-logo").unwrap();
-        // TabGroupMenu's p-2 belongs to the whole card, including its actions.
+        // The inset belongs to the whole card, including its actions.
         for inset in [
             controls.left() - flyout.left(),
             flyout.right() - controls.right(),
@@ -5313,7 +5311,6 @@ mod tests {
         let remove = visual
             .debug_bounds("project-settings-Remove background image")
             .unwrap();
-        // Modal.tsx + ProjectBackgroundDialog.tsx: match the React box metrics.
         assert_eq!(dialog.size.width, px(418.));
         assert_eq!(preview.size, gpui::size(px(386.), px(162.)));
         assert_eq!(preview.left() - dialog.left(), px(16.));
@@ -6134,7 +6131,7 @@ mod tests {
         // The toggle sits just past the traffic lights either way.
         assert_eq!(open_toggle.origin, closed_toggle.origin);
         assert_eq!(open_toggle.left(), px(TRAFFIC_LIGHTS));
-        // Open, history rides the sidebar's edge, inside its `pr-1.5`.
+        // Open, history rides the sidebar's edge, inside its 6px padding.
         assert_eq!(open_forward.right(), px(width - 6.));
         // Closed, it follows the toggle directly.
         assert_eq!(closed_back.left(), closed_toggle.right());

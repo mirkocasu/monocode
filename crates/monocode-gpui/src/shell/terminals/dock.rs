@@ -1,7 +1,6 @@
-// The dock beside the workspace, its tab strip (ProjectTerminalDock.tsx over
-// SurfaceTabs.tsx) as the panel's Terminal tab also shows it, and the
-// footer's terminal controls (UsageFooter.tsx's Terminal button and
-// RunningTerminalChip).
+// The dock beside the workspace, its tab strip (shared with the panel's
+// Terminal tab) and the footer's terminal controls (the Terminal button and the
+// running-terminal chip).
 use super::{CLOSE_ANYWAY, Placement, Running};
 use crate::motion::reorder::Reorder;
 use crate::schedule::{self, Next, Rule};
@@ -24,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// useAnimatedReorder's drag of one dock tab along the strip.
+/// The drag of one dock tab along the strip.
 pub(super) struct DockTabDrag {
     /// Where the press landed; pulling far enough off the strip turns the
     /// drag into a pane drag that can drop the terminal in a split or on
@@ -37,9 +36,9 @@ pub(super) struct DockTabDrag {
 /// the dock.
 const DOCK_PULL: Pixels = px(24.);
 
-/// TerminalLiveMark: three bars that light in turn over 3.2s. A step paints
-/// the bars again and renders no view; while the footer leaves the mark
-/// off screen its steps paint nothing.
+/// Three bars that light in turn over 3.2s. A step paints the bars again and
+/// renders no view; while the footer leaves the mark off screen its steps paint
+/// nothing.
 pub(super) struct LiveMark {
     epoch: Instant,
     /// Set by each paint of the bars, and taken by the step after it.
@@ -111,7 +110,7 @@ impl Render for LiveMark {
     }
 }
 
-/// runningTerminalChipLabel: `vite`, or `vite · jest`, or `vite ×2`.
+/// The chip's label: `vite`, or `vite · jest`, or `vite ×2`.
 fn chip_label<'a>(processes: impl IntoIterator<Item = &'a str>) -> String {
     let mut counts: Vec<(&str, usize)> = Vec::new();
     for process in processes {
@@ -219,9 +218,9 @@ impl Shell {
         let target = ResizeTarget::Dock(self.workspace.project.clone());
         self.drag_resize(target, size + signed, cx);
     }
-    /// App.tsx's dock grid: the project's terminal dock on its side of the
-    /// workspace. Opening or closing slides the track while the terminal
-    /// keeps its full size and rides the moving edge, so it fits once.
+    /// The project's terminal dock on its side of the workspace. Opening or
+    /// closing slides the track while the terminal keeps its full size and
+    /// rides the moving edge, so it fits once.
     pub(in crate::shell) fn with_dock(
         &mut self,
         body: AnyElement,
@@ -363,7 +362,7 @@ impl Shell {
             .when(progress.is_none(), |d| d.child(sash))
             .into_any_element()
     }
-    /// onToggleRunningTerminal: hide the open dock, else show it on `ix`.
+    /// Hide the open dock, else show it on `ix`.
     fn toggle_running_terminal(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if !self.dock_open(cx)
             && let Some(active) = self
@@ -463,7 +462,7 @@ impl Shell {
         self.save(cx);
         cx.notify();
     }
-    /// SurfaceTabs selects a tab as it is pressed, then lets it be dragged.
+    /// Selects a tab as it is pressed, then lets it be dragged.
     fn start_dock_drag(
         &mut self,
         ix: usize,
@@ -558,8 +557,8 @@ impl Shell {
             .as_ref()
             .map_or(px(0.), |d| d.reorder.shift(ix))
     }
-    /// SurfaceTabs for the dock's terminals, then New, Move and Hide.
-    /// `in_panel` drops the controls that only make sense for the dock.
+    /// The tabs of the dock's terminals, then New, Move and Hide. `in_panel`
+    /// drops the controls that only make sense for the dock.
     fn dock_header(
         &mut self,
         dock: &TerminalDock,
@@ -790,7 +789,8 @@ impl Shell {
                             .map(Some)
                             .collect();
                         let ids: Vec<_> = live.iter().map(|t| t.entity_id()).collect();
-                        // TabWidthMotion: `w-56` eases in from nothing, or out to it.
+                        // A 224px slot that eases in from nothing, or out to
+                        // it.
                         let slot = |open: f32| {
                             div()
                                 .h_full()
@@ -910,7 +910,8 @@ impl Shell {
                             icon_button("move-terminal", "Move Terminal", side)
                                 .child(move_anchor.probe())
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    // ExplorerMenu hangs from the button's bottom-left corner.
+                                    // The menu hangs from the button's
+                                    // bottom-left corner.
                                     let at = this
                                         .terminals
                                         .move_anchor
@@ -939,8 +940,8 @@ impl Shell {
             })
             .into_any_element()
     }
-    /// UsageFooter's right side: the running-terminal chip, else the
-    /// Terminal button.
+    /// The footer's right side: the running-terminal chip, else the Terminal
+    /// button.
     pub(in crate::shell) fn terminal_footer(
         &mut self,
         cx: &mut Context<Self>,
@@ -954,7 +955,7 @@ impl Shell {
         let squared = self.layout_mode().squared();
         let actions = self.actions_button(cx);
         let has_actions = actions.is_some();
-        // The classic footer's own `px-3` and border hold these in place.
+        // The classic footer's own 12px padding and border hold these in place.
         let group = div()
             .flex()
             .flex_shrink_0()

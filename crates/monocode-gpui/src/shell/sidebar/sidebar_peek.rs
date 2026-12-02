@@ -1,7 +1,7 @@
-// Sidebar.tsx's peek: in the Focused layout (rounded or boxy) a collapsed
-// sidebar slides out over the workspace while the pointer rests on the
-// window's left edge or on the sidebar toggle, and puts itself away once the
-// pointer leaves it.
+// The sidebar peek: in the Focused layout (rounded or boxy) a collapsed sidebar
+// slides out over the workspace while the pointer rests on the window's left
+// edge or on the sidebar toggle, and puts itself away once the pointer leaves
+// it.
 use super::Shell;
 use crate::{motion::bezier, theme::*};
 use gpui::{

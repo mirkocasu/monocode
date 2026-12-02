@@ -1,5 +1,5 @@
-//! Sidebar.tsx's original workspace sidebar: working copy, tabs, and search.
-//! Project navigation lives in ProjectRail, independently of these panes.
+//! The classic workspace sidebar: working copy, tabs, and search. Project
+//! navigation lives in ProjectRail, independently of these panes.
 use super::{session_groups, session_preview};
 use crate::motion::reorder::{Reorder, Shifts};
 use crate::right_panel::RightTab;
@@ -157,9 +157,9 @@ struct ChangeStatLayout {
     width: f32,
 }
 
-/// DiffStat.tsx measures its complete label and scales the font and 0.55em
-/// gap together. Measure the same system font as the rendered runs, including
-/// tabular digits and weight, rather than estimating from the character count.
+/// The label's font and the 0.55em gap scale together to fit. Measure the same
+/// system font as the rendered runs, including tabular digits and weight,
+/// rather than estimating from the character count.
 fn change_stat_layout(
     added: &str,
     deleted: &str,
@@ -468,8 +468,8 @@ impl Shell {
         } else {
             String::new()
         };
-        // Three equal tabs share the strip after px-2 and its two 1pt gaps;
-        // each button has a further 8pt of horizontal padding per side.
+        // Three equal tabs share the strip after its 8px padding and two 1pt
+        // gaps; each button has a further 8pt of horizontal padding per side.
         let changes_width = ((self.workspace.sidebar_width() - 18.) / 3. - 16.).max(0.);
         let now = crate::motion::now(cx);
         let reordering = self
@@ -985,7 +985,7 @@ mod tests {
         visual.run_until_parked();
         assert!(
             tab_has_fill(window, files, 0.05, visual),
-            "an inactive workspace tab gains the Tauri hover wash"
+            "an inactive workspace tab gains a hover wash"
         );
         assert!(
             tab_has_fill(window, sessions, 0.1, visual),

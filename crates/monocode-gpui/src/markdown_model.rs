@@ -1,4 +1,5 @@
-//! Native Markdown model for AgentMarkdown's Streamdown elements.
+//! The Markdown model of a message: blocks and inline runs parsed from text,
+//! repaired while it streams.
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::{iter::Peekable, ops::Range, sync::Arc};
 
@@ -263,9 +264,10 @@ struct Display {
     definitions: bool,
 }
 
-/// streamingMarkdown.ts / remend: repair prose blocks while leaving literal
-/// fences untouched. Repairs affect only the display tree, never stored text.
-/// This is the repair up to a settled line, which no later byte changes.
+/// Repairs prose blocks of a streaming answer (closing unfinished emphasis,
+/// links and the like) while leaving literal fences untouched. Repairs affect
+/// only the display tree, never stored text. This is the repair up to a settled
+/// line, which no later byte changes.
 struct Mend {
     source: usize,
     text: String,
@@ -499,7 +501,7 @@ pub(crate) fn parse_full(text: &str) -> BlockTree {
     parse_at(text, 0, false).0
 }
 
-/// Notes preserve prose line breaks, matching AgentMarkdown's hardBreaks flag.
+/// Notes preserve prose line breaks.
 pub(crate) fn parse_full_hard_breaks(text: &str) -> BlockTree {
     parse_at(text, 0, true).0
 }

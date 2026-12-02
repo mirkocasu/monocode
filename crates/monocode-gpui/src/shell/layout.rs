@@ -456,7 +456,7 @@ impl Shell {
             body.into_any_element()
         }
     }
-    /// Classic: the corner's buttons, `pr-3` from the edge.
+    /// Classic: the corner's buttons, 12px from the edge.
     pub(super) fn corner_room(&self, cx: &gpui::App) -> f32 {
         // Client-drawn window controls hold the corner's right end.
         let controls = self.window_controls;
@@ -778,7 +778,7 @@ impl Shell {
                     .children(terminal)
             })
     }
-    /// ResourcePressureNotice's chip, just before the terminal controls.
+    /// The resource pressure chip, just before the terminal controls.
     fn pressure_chip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.resources.read(cx).chip_shown() {
             return None;
@@ -799,7 +799,7 @@ impl Shell {
                 .into_any_element(),
         )
     }
-    /// Modal.tsx at size `sm` with `fitViewport`: 420px, centred.
+    /// A small resource modal: 420px, centred.
     pub(super) fn resource_modal(
         &self,
         window: &Window,

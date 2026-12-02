@@ -1,4 +1,4 @@
-//! ActivityPhaseGroup's bounded live window and useLivePhaseScroll.
+//! The bounded live window of an activity phase group, and its scroll.
 use gpui::{
     AnyElement, Bounds, Context, Pixels, ScrollHandle, Window, canvas, div, prelude::*, px,
 };
@@ -72,8 +72,8 @@ impl Edges {
 }
 
 /// GPUI deltas are negative toward the bottom. Consume only a direction with
-/// room, as nestedScrollAbsorbsWheel does; reaching an edge releases the next
-/// wheel to the transcript. Upward input pauses follow until the reader returns.
+/// room; reaching an edge releases the next wheel to the transcript. Upward
+/// input pauses follow until the reader returns.
 fn wheel(scroll: &ScrollHandle, following: &Cell<bool>, delta: Pixels) -> bool {
     let max = scroll.max_offset().y;
     let offset = scroll.offset().y;

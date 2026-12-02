@@ -65,6 +65,9 @@ pub(super) struct State {
     orchestration_plan: Option<Plan>,
     orchestration_error: Option<String>,
     orchestration_progress: Option<String>,
+    /// The status line, and also a state: `READY` lets the history unload, and
+    /// `auth_notice` reads the sign-in phrases a provider puts in it. Rewording
+    /// a status therefore changes behaviour.
     status: String,
     loaded: bool,
     history_unloaded: bool,

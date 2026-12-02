@@ -17,7 +17,7 @@ use std::{cell::RefCell, collections::HashMap};
 pub(super) enum ComposerMenu {
     Add,
     Model,
-    /// ModelPicker's recent models, on right-click or `App: Switch Model`.
+    /// The recent models, on right-click or `App: Switch Model`.
     Recent,
     Access,
     Account,

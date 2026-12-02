@@ -1,4 +1,4 @@
-//! ProjectMascot / SubagentMascot: the React transcript's two-frame pixel faces.
+//! The project and subagent mascots: two-frame pixel faces.
 use crate::theme::content;
 use gpui::{AnyElement, Bounds, Hsla, Pixels, Window, canvas, div, prelude::*, px, rgb};
 use monocode_core::tool::ToolState;
@@ -6,7 +6,8 @@ use std::time::Duration;
 
 type Frame = [&'static str; 8];
 
-// Keep this order in sync with projectMascots.ts: the name hash indexes it.
+// The name hash indexes REST and TALK, so reordering them changes which face
+// each name gets.
 const REST: [Frame; 10] = [
     [
         "..#..#..", ".######.", "##.##.##", "########", ".######.", ".#.##.#.", "#.#..#.#",
@@ -93,8 +94,8 @@ const TALK: [Frame; 10] = [
     ],
 ];
 
-/// A 12px sprite centered in the same 14px icon slot as the React row.
-/// Activity is independent of state: a pending run can already have settled.
+/// A 12px sprite centered in the row's 14px icon slot. Activity is independent
+/// of state: a pending run can already have settled.
 pub(super) fn subagent_mascot(name: &str, state: &ToolState, active: bool) -> AnyElement {
     let color = match state {
         ToolState::Failed | ToolState::Cancelled => rgb(crate::ui::DANGER).into(),

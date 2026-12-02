@@ -141,8 +141,8 @@ struct Message {
     /// A user message's displayed chunks and attachments, which its cached
     /// bubble width depends on.
     prompt_fingerprint: u64,
-    /// parseUserMessageLink: the prompt's first web link, with the index of
-    /// the text chunk that holds it.
+    /// The prompt's first web link, with the index of the text chunk that holds
+    /// it.
     user_link: Option<(usize, Arc<UserMessageLink>)>,
 }
 struct RenderedBlock {
@@ -171,7 +171,7 @@ enum Body {
     MonoCard(Arc<serde_json::Value>),
     /// A queued message's bubble, by its index in `pending`.
     Pending(usize),
-    /// LaunchedSessionCard for a session the run started.
+    /// A card for a session the run started.
     Launch(i64),
     /// A commit pill turn's status line, then its card.
     GitAction(Arc<git_turns::GitCard>),
@@ -255,17 +255,16 @@ const TOP_INSET: f32 = 20.;
 const BOTTOM_INSET: f32 = 40.;
 #[cfg(target_os = "macos")]
 const TOP_FADE: f32 = 24.;
-/// AgentTranscript.tsx's user bubble: `text-sm`, `max-w-[36rem]` and `px-3`.
-/// Measurement, line counting and render share these.
+/// The user bubble's text size and maximum width (36rem). Measurement, line
+/// counting and render share these.
 const PROMPT_TEXT_SIZE: Pixels = px(14.);
 const PROMPT_BUBBLE_MAX: Pixels = px(576.);
 /// Horizontal padding on both sides together.
 const PROMPT_PAD_X: Pixels = px(24.);
-/// `pl-14`: the room a chat bubble leaves on the reply's side.
+/// The room a chat bubble leaves on the reply's side.
 const PROMPT_GUTTER: f32 = 56.;
-/// A one-line bubble is a pill, like React's measured single-line bubble,
-/// including when a window resize makes the same text wrap; a taller one,
-/// or one chunk of a split message, has `rounded-xl` corners.
+/// A one-line bubble is a pill, including when a window resize makes the same
+/// text wrap; a taller one, or one chunk of a split message, has 12px corners.
 fn prompt_bubble_radius(height: Pixels, whole: bool) -> f32 {
     if whole && height <= px(37.) {
         f32::from(height) * 0.5
@@ -283,9 +282,8 @@ const PROMPT_COPIED: std::time::Duration = std::time::Duration::from_secs(2);
 const CODE_COPIED: std::time::Duration = std::time::Duration::from_millis(1500);
 const NOTE_SAVED: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// useBottomChatMotion's follow: the list keeps its real position at the end
-/// while the painted chat eases into it, so a sent message or a streamed reply
-/// glides up instead of jumping.
+/// The list keeps its real position at the end while the painted chat eases
+/// into it, so a sent message or a streamed reply glides up instead of jumping.
 #[derive(Default)]
 struct Follow {
     offset: f32,
@@ -300,7 +298,7 @@ struct Follow {
     /// Growth keeps easing this long after a reply ends.
     until: Option<Instant>,
 }
-/// Units are px per 60fps frame, as in useBottomChatMotion.ts.
+/// Units are px per 60fps frame.
 const SPRING_FRAME: f32 = 1000. / 60.;
 /// Row motion redraws the whole transcript, so it runs at no more than 60fps
 /// even on 120Hz displays; the slack keeps a 60Hz display at its full rate.
@@ -325,9 +323,10 @@ impl FollowMeasure {
     fn resized_from(&self, previous: &Self) -> bool {
         self.viewport.width != previous.viewport.width || self.window_size != previous.window_size
     }
-    /// Compare the suffix below a surviving row, like React's connected anchor.
-    /// The composer's height moves that anchor too. Window resizing and changes
-    /// to wrapping start a fresh baseline; internal vertical layout joins the glide.
+    /// Compare the suffix below a surviving row, which anchors the glide. The
+    /// composer's height moves that anchor too. Window resizing and changes to
+    /// wrapping start a fresh baseline; internal vertical layout joins the
+    /// glide.
     fn shift_from(&self, previous: &Self) -> f32 {
         if self.resized_from(previous) {
             return 0.;
@@ -360,7 +359,7 @@ impl FollowMeasure {
     }
 }
 impl Follow {
-    /// stepFollowSpring: advance over `frames` and return the distance left.
+    /// Advance the spring over `frames` and return the distance left.
     fn step(
         &mut self,
         mut offset: f32,
@@ -515,7 +514,7 @@ pub(crate) fn prompt_start(source: &[Row], turn: usize) -> usize {
     }
     at
 }
-/// groupMonoChatTurns: the turn a completion run at `turn` continues, if any.
+/// The turn a completion run at `turn` continues, if any.
 pub(crate) fn mono_continues(source: &[Row], turn: usize) -> Option<usize> {
     let last = turn.checked_sub(1)?;
     if !source.get(last).is_some_and(|r| r.is_prompt()) {
@@ -533,7 +532,7 @@ pub(crate) fn mono_continues(source: &[Row], turn: usize) -> Option<usize> {
     }
     Some(turn_key(&source[..prompt]))
 }
-/// monoWorkStatus: a short status for the turn's latest activity.
+/// A short status for the turn's latest activity.
 pub(crate) fn mono_work_label(source: &[Row], group: usize) -> String {
     let turn = source[group.min(source.len())..]
         .iter()
@@ -683,7 +682,7 @@ fn mcp_status(name: &str) -> Option<String> {
     let first = chars.next()?;
     Some(format!("{}{}…", first.to_uppercase(), chars.as_str()))
 }
-/// isEmojiOnlyMessage: up to three emoji, which read as a reaction.
+/// Up to three emoji, which read as a reaction.
 pub(crate) fn is_emoji_only(text: &str) -> bool {
     use unicode_segmentation::UnicodeSegmentation;
     let mut count = 0;
@@ -702,8 +701,8 @@ pub(crate) fn is_emoji_only(text: &str) -> bool {
     count > 0
 }
 
-/// A single clipping boundary across virtualized siblings, matching React's
-/// grid body. Fully revealed steps keep their height; only the boundary row clips.
+/// A single clipping boundary across virtualized siblings. Fully revealed steps
+/// keep their height; only the boundary row clips.
 struct PhaseLayout {
     width: Pixels,
     height: f32,
@@ -970,7 +969,8 @@ impl TranscriptView {
             self.patch(same, rows[same..].to_vec(), cx);
         }
     }
-    /// AgentTranscript with `agentMascot`, `bottomAligned` and `inlineWork`.
+    /// Switches to a Mono's chat: its mascot as the agent, bottom-aligned, with
+    /// work shown inline.
     pub(crate) fn mono_mode(&mut self, mascot: &str, color: u32, name: &str, cards: Cards) {
         let look = (mascot.into(), color, name.to_owned().into());
         if let Some(mono) = self.mode.mono_mut() {
@@ -1177,8 +1177,8 @@ impl TranscriptView {
             self.rebuild(0, cx);
         }
     }
-    /// liveAgents.ts's toLiveAgent: the last turn's latest tool, as "Read
-    /// src/app.rs", when that turn was sent, and how long it ran once done.
+    /// The last turn's latest tool, as "Read src/app.rs", when that turn was
+    /// sent, and how long it ran once done.
     pub(crate) fn live_turn(&self, cwd: &str) -> (Option<String>, Option<u64>, Option<u64>) {
         let Some(prompt) = self.source.iter().rposition(|r| r.first && r.is_prompt()) else {
             return (None, None, None);
@@ -1287,8 +1287,8 @@ impl TranscriptView {
             }
         }
     }
-    /// TurnDuration with `revealOnHover`: copy, save as note and activity in
-    /// the turn's fixed gap, then its time, shown while the turn is hovered.
+    /// The turn's hover actions: copy, save as note and activity in a fixed
+    /// gap, then its time.
     fn mono_actions(
         &mut self,
         turn: usize,
@@ -1533,7 +1533,7 @@ impl TranscriptView {
             })
             .into_any_element()
     }
-    /// MonoReactionBadge, on the top left corner of the message it answers.
+    /// The Mono's reaction, on the top left corner of the message it answers.
     fn reaction_badge(&self, prompt: usize) -> Option<gpui::AnyElement> {
         let (emoji, born) = self.indexed.reactions.get(&prompt)?;
         // agent-chat-bubble-in: it lands with a small bounce.
@@ -1732,7 +1732,7 @@ impl TranscriptView {
             return;
         }
         if !self.list.is_following_tail() {
-            // Hand the painted position to native scrolling once, like React's pause.
+            // Hand the painted position to native scrolling once.
             self.list.scroll_by(px(-self.follow.offset));
             self.follow = Follow::default();
             return;
@@ -1855,8 +1855,8 @@ impl TranscriptView {
         if let Some(overflow) = prompt_overflow {
             self.follow.offset = self.follow.offset.min(overflow);
         }
-        // As in React's measure/tick split, the first growth frame only
-        // records distance. Sample its velocity after real frame time passes.
+        // The first growth frame only records distance. Sample its velocity
+        // after real frame time passes.
         if elapsed == 0. {
             return;
         }
@@ -2037,7 +2037,7 @@ impl TranscriptView {
                 })
     }
     /// Whether `at` sits in a completion run that continues the turn above,
-    /// returning the turn that opens the group: groupMonoChatTurns.
+    /// returning the turn that opens the group.
     pub(crate) fn mono_group_start(&self, mut turn: usize) -> usize {
         let Some(mono) = self.mode.mono() else {
             return projection::group_start(&self.source, &self.turns, turn);
@@ -2063,12 +2063,11 @@ impl TranscriptView {
         end < self.source.len()
             && self.mono_group_start(turn_after(&self.source, end)) == self.mono_group_start(turn)
     }
-    /// The first row of the prompt block that opens `turn`.
     fn prompt_start(&self, turn: usize) -> usize {
         prompt_start(&self.source, turn)
     }
-    /// groupMonoTurnItems: prose stays in the activity trail while its run is
-    /// live, and when later work in the run follows it.
+    /// Prose stays in the activity trail while its run is live, and when later
+    /// work in the run follows it.
     fn mono_prose_hidden(&self, at: usize) -> bool {
         let end = (at + 1..self.source.len())
             .find(|&i| self.source[i].is_prompt())
@@ -2164,8 +2163,8 @@ impl TranscriptView {
         };
         (top, bottom)
     }
-    /// A queued message's bubble, as UserMessageBlock draws one, with its
-    /// delivery line when it could not be sent.
+    /// A queued message's bubble, with its delivery line when it could not be
+    /// sent.
     fn pending_row(&mut self, ix: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
         let Some(mono) = self.mode.mono() else {
             return div().into_any_element();
@@ -2326,8 +2325,8 @@ impl TranscriptView {
             })
             .into_any_element()
     }
-    /// isCompactFollowUp: the next message is the user's too, directly or
-    /// past a reply that was only a reaction, so it stacks onto this one.
+    /// The next message is the user's too, directly or past a reply that was
+    /// only a reaction, so it stacks onto this one.
     fn stacks_on_next(&self, start: usize) -> bool {
         let Some(mono) = self.mode.mono() else {
             return false;
@@ -2886,9 +2885,9 @@ impl TranscriptView {
             self.live_start = self.source.len();
             // The provider starts before its prompt arrives. Keep an ordinary
             // chat's existing spacer and scroll position until patch accepts
-            // that prompt, just as React pins on lastUserId rather than busy.
-            // Otherwise the old spacer collapses for a frame before the new
-            // prompt gets its own anchor and entrance.
+            // that prompt, not merely until the turn is busy. Otherwise the old
+            // spacer collapses for a frame before the new prompt gets its own
+            // anchor and entrance.
             if mono {
                 self.show_jump = false;
                 self.list.set_follow_mode(FollowMode::Tail);
@@ -3055,9 +3054,9 @@ impl TranscriptView {
         crate::notifications::delivery::clip_body(&text)
     }
 
-    /// Tauri's appendUser: paint the prompt and working receipt in the send
-    /// handler. The worker replaces these same rows after saving them. Build
-    /// the attachment manifest without touching the filesystem on the UI thread.
+    /// Paints the prompt and working receipt in the send handler. The worker
+    /// replaces these same rows after saving them. Build the attachment
+    /// manifest without touching the filesystem on the UI thread.
     pub(crate) fn submit_prompt(
         &mut self,
         prompt: &str,
@@ -3191,9 +3190,10 @@ impl TranscriptView {
                 }
             }
         }
-        // React pins on a change to lastUserId, including an accepted steer
-        // inside the current provider turn. Continuation rows and replayed
-        // snapshots must not move the anchor or resume following the tail.
+        // The anchor follows a change of the last user prompt, including an
+        // accepted steer inside the current provider turn. Continuation rows
+        // and replayed snapshots must not move the anchor or resume following
+        // the tail.
         let steered = self
             .streaming
             .then(|| {
@@ -3209,8 +3209,8 @@ impl TranscriptView {
         if let Some(chat) = self.mode.chat_mut() {
             if let Some(prompt) = steered {
                 chat.anchor_turn = chat.anchor_prompts.then_some(PromptAnchor::Prompt(prompt));
-                // React's ordinary transcript introduces a sent prompt itself.
-                // Start a fresh follow baseline instead of adding a second glide.
+                // The transcript introduces a sent prompt itself. Start a fresh
+                // follow baseline instead of adding a second glide.
                 self.follow = Follow::default();
                 self.show_jump = false;
                 self.list.set_follow_mode(FollowMode::Tail);
@@ -3290,7 +3290,6 @@ impl TranscriptView {
         self.rebuild_rows(start, cx);
         cx.notify();
     }
-    /// `rebuild` for a caller that notifies itself.
     fn rebuild_rows(&mut self, start: usize, cx: &mut Context<Self>) {
         #[cfg(test)]
         {
@@ -3728,7 +3727,7 @@ impl TranscriptView {
             {
                 // Saved work references are rendered once under the settled reply.
             } else if reaction {
-                // MonoReactionBadge: the emoji sits on the message it answers.
+                // The emoji sits on the message it answers.
                 if let Some(emoji) = projection::reaction(&text)
                     && let Some(prompt) = projection::reaction_target(&self.source, at)
                 {
@@ -3746,8 +3745,8 @@ impl TranscriptView {
                 && (matches!(role, RowRole::Tool | RowRole::Reasoning)
                     || (role == RowRole::Assistant && self.mono_prose_hidden(at)))
             {
-                // groupMonoTurnItems: the header carries the process, and the
-                // prose said while working stays in the activity trail.
+                // The header carries the process, and the prose said while
+                // working stays in the activity trail.
                 if role == RowRole::Tool {
                     self.indexed.seen_steps.insert(at);
                 }
@@ -3755,7 +3754,7 @@ impl TranscriptView {
                 if role == RowRole::Tool {
                     self.indexed.seen_steps.insert(at);
                 }
-                // WorkFoldLine puts earlier commentary and work behind its receipt.
+                // Earlier commentary and work fold behind the turn's receipt.
             } else if role == RowRole::Tool
                 && let Some(tool) =
                     self.tool_cache
@@ -3861,8 +3860,8 @@ impl TranscriptView {
                     user_link =
                         link_in_chunks(&mut text_rows).map(|(chunk, link)| (chunk, Arc::new(link)));
                 }
-                // `line-clamp-4`: a collapsed message shows its first lines only.
-                // A message with a link preview is never clamped, as in React.
+                // A collapsed message shows its first four lines only. A
+                // message with a link preview is never clamped.
                 let clamped = role == RowRole::User
                     && user_link.is_none()
                     && !self.indexed.expanded_prompts.contains(&at)
@@ -4344,7 +4343,7 @@ impl TranscriptView {
         let source = &self.source;
         let windowed = &self.indexed.windowed_phases;
         let keep_old = |row: &UiRow, motions: &mut HashMap<_, DisclosureMotion>| -> bool {
-            // "Show less" hides the rest of a message at once, as in React.
+            // "Show less" hides the rest of a message at once.
             if matches!(row.body, Body::Plain(_))
                 && wanted.contains(&RowKey::prose(row.key.at, 0))
                 && source
@@ -4366,10 +4365,10 @@ impl TranscriptView {
             if wanted.contains(&row.key) {
                 return false;
             }
-            // React replaces the live prose/work block when its answer moves
-            // on. Keeping both blocks in layout for an exit animation can
-            // temporarily overflow an otherwise short anchored turn.
-            // Explicit disclosure toggles still animate in place.
+            // The live prose/work block is replaced when its answer moves on.
+            // Keeping both blocks in layout for an exit animation can
+            // temporarily overflow an otherwise short anchored turn. Explicit
+            // disclosure toggles still animate in place.
             if replaced_work
                 .as_ref()
                 .is_some_and(|range| range.contains(&row.key.at))
@@ -5378,7 +5377,7 @@ impl TranscriptView {
                             && burst.prompt == message_start
                             && burst.active(self.frame_now)
                     });
-                // UserLinkPreview: the prompt's first link, drawn in its chunk.
+                // The prompt's first link, drawn in its chunk.
                 let message_link = row
                     .message
                     .and_then(|message| self.messages.get(message))
@@ -5392,7 +5391,7 @@ impl TranscriptView {
                 // Images sent on their own need no bubble beneath them.
                 let bare = photo_body.is_some() && text.is_empty() && attachment_body.is_none();
                 // `overflows`: hidden chunks, or more than four wrapped lines.
-                // React never clamps a message that shows a link preview.
+                // A message that shows a link preview is never clamped.
                 let overflows = user
                     && message_link.is_none()
                     && last
@@ -5410,7 +5409,6 @@ impl TranscriptView {
                         content(1.)
                     })
                     .when(user && !bare, |d| {
-                        // AgentTranscript.tsx: text-sm (14px / 20px), px-3 py-2.
                         // Measurement shapes this font at the same size.
                         d.font(gpui::font(crate::fonts::UI))
                             .text_size(PROMPT_TEXT_SIZE)
@@ -5685,7 +5683,8 @@ impl TranscriptView {
                             .pb(px(if row.work {
                                 0.
                             } else if is_mono && user {
-                                // `pt-1 pb-5`, or `pb-0` when the next message stacks on it.
+                                // 20px below, or none when the next message
+                                // stacks on it.
                                 if last && !stacked { 20. } else { 0. }
                             } else if is_mono && receipt {
                                 0.
@@ -5789,9 +5788,8 @@ impl TranscriptView {
             && !cx.reduce_motion()
         {
             // The identity line and footer persist while only the message body
-            // enters, matching React's data-chat-message boundary.
-            // useBottomChatMotion's entrance: a sent message rises 16px over
-            // 360ms, a reply 10px over 280ms.
+            // enters. A sent message rises 16px over 360ms, a reply 10px over
+            // 280ms.
             let (rise, duration) = if user { (16., 0.36) } else { (10., 0.28) };
             let t = crate::motion::ease_out((born.elapsed().as_secs_f32() / duration).min(1.));
             translate_y += rise * (1. - t);
@@ -5905,9 +5903,9 @@ impl TranscriptView {
     /// Wrapped lines of a user message's text at the bubble's text width.
     fn prompt_lines(&self, text: &str, window: &Window) -> usize {
         let column = self.viewport.size.width.min(px(COLUMN));
-        // Row padding (`pl-14` and `COLUMN_PAD` in the chat layout,
-        // `COLUMN_PAD` both sides otherwise), the bubble's 36rem cap and its
-        // `px-3`.
+        // Row padding (`PROMPT_GUTTER` and `COLUMN_PAD` in the chat layout,
+        // `COLUMN_PAD` both sides otherwise), the bubble's 576px cap and its
+        // 12px padding.
         let bubble = if self.mode.is_chat_layout() {
             (column - px(PROMPT_GUTTER + COLUMN_PAD)).min(PROMPT_BUBBLE_MAX)
         } else {
@@ -5918,8 +5916,6 @@ impl TranscriptView {
             .map(|line| line.wrap_boundaries.len() + 1)
             .sum()
     }
-    /// How far phase `group`'s tile has morphed into its chevron, eased:
-    /// 0 is the tile, 1 the chevron.
     /// Whether a tool group nobody has opened or closed shows its steps: a
     /// running one does, unless groups are set to stay collapsed.
     fn phase_opens(&self, active: bool) -> bool {
@@ -7492,7 +7488,7 @@ mod scroll_tests {
                 assert_eq!(
                     bubble.bounds.size.height.0 / w.scale_factor(),
                     36.,
-                    "React's 20px line height plus 8px padding above and below"
+                    "20px line height plus 8px padding above and below"
                 );
                 let position = bubble.bounds.top().0 / w.scale_factor();
                 let anchor = view.list.logical_scroll_top();

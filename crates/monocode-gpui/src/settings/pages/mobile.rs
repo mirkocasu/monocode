@@ -1,5 +1,4 @@
-//! Port of src/features/mobile/ui/MobileSettings.tsx and PairPhoneDialog.tsx:
-//! the phones paired with this desktop, and the one-use code a new one scans.
+//! The phones paired with this desktop, and the one-use code a new one scans.
 use crate::ui::{Feedback, icon};
 use crate::ui::{icon_action_sized as icon_action, secondary_button};
 use crate::{
@@ -25,8 +24,8 @@ const TESTFLIGHT_URL: &str = "https://testflight.apple.com/join/xdwX38bB";
 const PAIRING_WAIT: Duration = Duration::from_secs(15);
 /// Seconds between status reads while no code is involved.
 const STATUS_EVERY: u32 = 5;
-/// PairPhoneDialog.tsx's LINEUP: mascots fanning out from the middle,
-/// nearest first, each side in turn, in TAB_GROUP_COLORS after the wash.
+/// The mascots fanning out from the middle of the pairing dialog, nearest
+/// first, each side in turn, in the folder colors after the wash.
 const LINEUP: [(&str, u32); 9] = [
     ("robot", 0x459bf7),
     ("cat", 0xea603e),
@@ -38,7 +37,7 @@ const LINEUP: [(&str, u32); 9] = [
     ("mushroom", 0xef8539),
     ("rocket", 0x459bf7),
 ];
-/// Modal.tsx's medium, fitViewport panel and PairPhoneDialog.tsx's QR tile.
+/// The pairing dialog and its QR tile.
 const DIALOG_WIDTH: f32 = 560.;
 const DIALOG_RADIUS: f32 = 16.;
 const QR_SIDE: f32 = 384.;
@@ -84,7 +83,7 @@ pub(super) fn qr(text: &str) -> Option<Qr> {
     })
 }
 
-/// PairPhoneDialog.tsx's status line.
+/// The pairing dialog's status line.
 pub(super) fn countdown(left: u64) -> String {
     if left == 0 {
         "Code expired".into()
@@ -138,7 +137,7 @@ impl SettingsView {
         ));
     }
 
-    /// Leaving the page closes its code, as unmounting MobileSettings did.
+    /// Leaving the page closes its code.
     pub(in crate::settings) fn leave_mobile(&mut self, cx: &mut Context<Self>) {
         if let Some(poll) = self.mobile.poll.take() {
             crate::schedule::cancel(poll, cx);
@@ -366,7 +365,7 @@ impl SettingsView {
                 .text_color(content(0.45))
                 .child(text)
         };
-        // Below Your machines, set off as MobileSettings.tsx was.
+        // Below Your machines, set off by a rule.
         div()
             .relative()
             .mt_10()
@@ -649,7 +648,7 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// MobileSettings.tsx's "Connect away from home" details.
+    /// The "Connect away from home" details.
     fn mobile_away(&mut self, status: &Status, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let open = self.mobile.away;
         let mut page = vec![
@@ -793,7 +792,7 @@ impl SettingsView {
         page
     }
 
-    /// PairPhoneDialog.tsx, presented by Shell alongside the other window
+    /// The pairing dialog, presented by Shell alongside the other window
     /// overlays so its scrim and centering cover the entire viewport.
     pub(crate) fn mobile_overlay_open(&self) -> bool {
         self.section == Section::Connections && self.ctx.mobile_invite.is_some()
@@ -817,7 +816,7 @@ impl SettingsView {
         let viewport = window.viewport_size();
         let width = DIALOG_WIDTH.min((viewport.width.as_f32() - 24.).max(0.));
         let max_height = (viewport.height.as_f32() - 32.).max(0.);
-        // Keep the QR square on narrow windows, without growing past size-96.
+        // Keep the QR square on narrow windows, without growing past 384px.
         let qr_side = QR_SIDE.min((width - 50.).max(0.));
         let lead = "Open MonoCode on your phone, tap ";
         let action = "Connect to desktop";
@@ -1030,7 +1029,7 @@ impl SettingsView {
     }
 }
 
-/// PairPhoneDialog's compact controls: an emerald copied check stays green
+/// The pairing dialog's compact controls: an emerald copied check stays green
 /// while hovered; the remaining icons brighten with the button.
 fn pairing_icon_action(
     id: &'static str,
@@ -1076,7 +1075,7 @@ fn pairing_icon_action(
         })
 }
 
-/// Modal.tsx's stationary GlassBackdrop, below the scrolling content.
+/// The dialog's stationary glass backdrop, below the scrolling content.
 fn pairing_backdrop(classic: bool) -> impl IntoElement {
     canvas(
         |_, _, _| {},
@@ -1099,15 +1098,15 @@ fn pairing_backdrop(classic: bool) -> impl IntoElement {
     .size_full()
 }
 
-/// A module edge in physical pixels. Snapping each edge independently fills
-/// the image area, like React's pixelated QR image, without shaving an entire
-/// logical pixel from every module on Retina displays.
+/// A module edge in physical pixels. Snapping each edge independently fills the
+/// image area without shaving an entire logical pixel from every module on
+/// Retina displays.
 fn qr_edge(index: usize, modules: usize, side: f32, scale: f32) -> f32 {
     (index as f32 * side * scale / modules as f32).round() / scale
 }
 
-/// React's expired image has opacity-15 and blur-[2px]. The QR ink is already
-/// dimmed; blur that image rectangle before painting the New code button.
+/// The expired QR image is blurred. The QR ink is already dimmed; blur that
+/// image rectangle before painting the New code button.
 fn expired_qr_blur() -> impl IntoElement {
     canvas(
         |_, _, _| {},
@@ -1137,8 +1136,8 @@ fn expired_qr_blur() -> impl IntoElement {
     .bottom(px(QR_PADDING))
 }
 
-/// Dark modules on white with the same two-module quiet zone as React's
-/// QRCode.toDataURL. All edges land on device pixels so cameras see crisp ink.
+/// Dark modules on white with a two-module quiet zone. All edges land on device
+/// pixels so cameras see crisp ink.
 fn qr_canvas(qr: Arc<Qr>) -> impl IntoElement {
     canvas(
         |_, _, _| {},
@@ -1215,8 +1214,8 @@ fn mascot_lineup() -> AnyElement {
         .into_any_element()
 }
 
-/// PairPhoneDialog's elliptical closest-side radial gradient, fading from
-/// twelve-percent content ink at its center to transparent at its edge.
+/// An elliptical closest-side radial gradient, fading from twelve-percent
+/// content ink at its center to transparent at its edge.
 fn mascot_glow() -> impl IntoElement {
     canvas(
         |_, _, _| {},

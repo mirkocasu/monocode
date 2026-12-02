@@ -1,4 +1,4 @@
-//! Composer.tsx / MessageQueue.tsx's durable follow-ups and saved user draft.
+//! The composer's durable follow-ups and saved user draft.
 use super::{Conversation, Launch, Launched, SessionChanged, composer_shelf, locked};
 use crate::{input, theme::content, ui::icon};
 use gpui::{
@@ -591,8 +591,7 @@ impl Conversation {
         {
             return;
         }
-        // Resume the interrupted provider turn before releasing its outbox,
-        // matching App.tsx's queueStatus = "resuming" continuation.
+        // Resume the interrupted provider turn before releasing its outbox.
         self.follow_ups.resuming = true;
         self.launch_prompt(
             "Continue from where you left off.".into(),
@@ -619,8 +618,8 @@ impl Conversation {
         };
         let text = message.text.clone();
         let input = cx.new(|cx| {
-            // MessageQueue.tsx keeps its one-row textarea height while
-            // Shift+Enter inserts newlines; the field scrolls to the caret.
+            // The field keeps its one-row height while Shift+Enter inserts
+            // newlines; it scrolls to the caret.
             let mut input = input::Input::new(cx)
                 .label("Edit queued message")
                 .placeholder_alpha(0.35)

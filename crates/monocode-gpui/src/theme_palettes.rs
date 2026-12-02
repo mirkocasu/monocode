@@ -1,4 +1,4 @@
-//! Preset colors from workspaceThemes.ts, including surface tints and accents.
+//! Preset workspace colors, including surface tints and accents.
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {
     pub surface: u32,

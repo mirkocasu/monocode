@@ -1,4 +1,4 @@
-//! SessionFolderPicker.tsx and the composer's local /add-to-folder command.
+//! The session folder picker and the composer's local /add-to-folder command.
 use crate::theme::*;
 use crate::ui::{icon, icon_button};
 use crate::{

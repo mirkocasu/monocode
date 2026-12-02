@@ -1,4 +1,4 @@
-//! ChatPage.
+//! The Chat page.
 use crate::settings::SettingsView;
 use gpui::{AnyElement, Context};
 

@@ -1,4 +1,4 @@
-//! SessionFiltersMenu.tsx: persisted status, time and provider checkboxes.
+//! The session filters menu: persisted status, time and provider checkboxes.
 use crate::{
     popover::{MenuAction, MenuItem},
     shell::Shell,

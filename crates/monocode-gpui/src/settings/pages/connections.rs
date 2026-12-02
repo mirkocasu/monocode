@@ -1,4 +1,5 @@
-//! ConnectionsSettings.tsx: saved hosts, SSH setup, reconnect and credential revocation.
+//! The Connections page: saved hosts, SSH setup, reconnect and credential
+//! revocation.
 use crate::ui::AnchorSlot;
 use crate::ui::icon;
 use crate::ui::secondary_button;

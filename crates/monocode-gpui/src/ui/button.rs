@@ -5,7 +5,6 @@ use crate::theme::*;
 use crate::ui::icon;
 use gpui::{Div, ElementId, Role, SharedString, Stateful, div, prelude::*, px, rgb};
 
-/// SecondaryButton.tsx.
 pub(crate) fn secondary_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -73,8 +72,8 @@ fn base(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Di
         .whitespace_nowrap()
 }
 
-/// Borderless, square icon actions used by SkillsPage and MonoRow, with 6px
-/// corners a caller can round differently.
+/// Borderless, square icon actions with 6px corners a caller can round
+/// differently.
 pub(crate) fn icon_action_sized(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,

@@ -1,5 +1,5 @@
-//! BtwSheet.tsx's isolated side threads. Their transcript and cancellation never
-//! share the parent provider session, turn queue, or main transcript rows.
+//! Isolated /btw side threads. Their transcript and cancellation never share
+//! the parent provider session, turn queue, or main transcript rows.
 use super::{Conversation, ResponseRequest, composer_surface, pill_label, save_note, tool_pill};
 use crate::{
     input,
@@ -36,11 +36,10 @@ use std::{
 };
 
 const SNAPSHOT_CHARS: usize = 64_000;
-/// BtwSheet's `max-w-4xl`.
 const SHEET_WIDTH: f32 = 896.;
 /// The composer box radius the morph starts and ends on.
 const BOX_RADIUS: f32 = 12.;
-/// `--radius-lg`, the sheet's resting top corners.
+/// The sheet's resting top corners.
 const SHEET_RADIUS: f32 = 8.;
 const OPEN_MS: f32 = 360.;
 const CLOSE_MS: f32 = 260.;
@@ -1159,7 +1158,7 @@ fn outline_opacity(e: f32) -> f32 {
         (1. - e) / 0.2
     }
 }
-/// BtwSheet's `compactQuestion`.
+/// A question on one line, shortened with an ellipsis past 48 characters.
 fn compact_question(text: Option<&str>) -> String {
     let compact = text
         .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
@@ -1479,8 +1478,8 @@ impl Btw {
         )
     }
 
-    /// The side composer: the session composer's box with only its model
-    /// picker and send button (Composer `compact` and `hideTopBar`).
+    /// The side composer: the session composer's box with only its model picker
+    /// and send button.
     fn composer_box(&self, running: bool, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         let can_submit = !self.loading && !running && !self.input.read(cx).text().trim().is_empty();
         let (provider, model) = self
@@ -1611,7 +1610,8 @@ impl Render for Btw {
         let (body, rise) = self.body_motion(now);
         let body_in = |d: gpui::Div| d.relative().top(px(rise)).opacity(body);
         let overlay = self.overlay.get();
-        // `top: clamp(2.5rem, 18%, 12rem)` under BtwSheet's max width.
+        // The sheet sits 18% down, between 40 and 192px, up to its maximum
+        // width.
         let sheet = overlay.map(|o| {
             let (w, h) = (f32::from(o.size.width), f32::from(o.size.height));
             let width = w.min(SHEET_WIDTH);
@@ -1788,8 +1788,8 @@ fn paint_outline(bounds: Bounds<Pixels>, opacity: f32, window: &mut Window) {
     );
 }
 
-/// BtwQuestionBurst: question marks drift up out of the side composer while
-/// its box glows and a sheen crosses it, in the picked accent.
+/// Question marks drift up out of the side composer while its box glows and a
+/// sheen crosses it, in the picked accent.
 fn paint_question_burst(
     away: Bounds<Pixels>,
     born: Instant,

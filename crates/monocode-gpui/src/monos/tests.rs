@@ -2906,8 +2906,8 @@ fn sidebar_right_click_opens_mono_menu_outside_the_mono_and_edits_its_look(
         click_count: 1,
     });
     visual.run_until_parked();
-    // MonoMenu opens beside the pointer with ten mascots and nine presets
-    // plus the custom swatch, all in single rows.
+    // The options menu opens beside the pointer with ten mascots and nine
+    // presets plus the custom swatch, all in single rows.
     let first = visual
         .debug_bounds("mono-mascot-0")
         .expect("right-click opens the Mono's menu");
@@ -3328,8 +3328,8 @@ fn mono_document_and_session_cards_are_one_line_like_react(cx: &mut TestAppConte
     visual.run_until_parked();
     let document = visual.debug_bounds("mono-artifact-card").unwrap();
     let session = visual.debug_bounds("mono-launch-card-7").unwrap();
-    // ArtifactCard: min-h-[38px] and w-fit; LaunchedSessionCard: py-1.5
-    // around its project chip, both at most 24rem wide.
+    // A document card is 38px tall; a session card pads its project chip; both
+    // are at most 384px wide.
     assert_eq!(document.size.height, px(38.));
     assert!(document.size.width < px(384.));
     assert_eq!(session.size.height, px(40.));

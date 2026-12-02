@@ -232,8 +232,8 @@ impl Conversation {
             .collect()
     }
 
-    /// The question the agent waits on, as the phone's `QuestionPrompt`; null
-    /// for none. Only the first: the desktop answers its questions in order.
+    /// The question the agent waits on, shaped for the phone; null for none.
+    /// Only the first: the desktop answers its questions in order.
     pub(crate) fn mobile_question(&self, cx: &gpui::App) -> Value {
         self.turn
             .front_question()
@@ -309,7 +309,7 @@ fn is_other(option: &QuestionOption) -> bool {
     option.label.trim().eq_ignore_ascii_case("other")
 }
 
-/// The question as the phone's `QuestionPrompt`.
+/// The question shaped for the phone.
 fn question_prompt(request: &Question) -> Value {
     let questions: Vec<Value> = request
         .items

@@ -69,7 +69,7 @@ impl Terminals {
     }
 }
 
-/// A terminal whose foreground process is not the shell (listRunningTerminals).
+/// A terminal whose foreground process is not the shell.
 struct Running {
     ix: usize,
     process: String,
@@ -102,8 +102,7 @@ const STOP_AND_HIDE: CloseAsk = CloseAsk {
     button: "Stop",
 };
 
-/// confirmCloseTerminal(s): the prompt before closing terminals that still
-/// run something.
+/// The prompt before closing terminals that still run something.
 fn close_message(running: &[Running], ask: CloseAsk) -> Option<String> {
     match running {
         [] => None,
@@ -140,8 +139,7 @@ impl Shell {
             _ => Placement::Dock,
         }
     }
-    /// newTerminalCwd: the focused session's worktree, else its folder, else
-    /// the project.
+    /// The focused session's worktree, else its folder, else the project.
     pub(super) fn terminal_cwd(&self, cx: &App) -> String {
         self.active_session()
             .and_then(|id| self.sessions.view(id))
@@ -346,7 +344,7 @@ impl Shell {
         self.save(cx);
         cx.notify();
     }
-    /// Terminal: Toggle (cmd-j). Title bar terminals open a new tab each time.
+    /// Toggle Terminal. Title bar terminals open a new tab each time.
     pub(super) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if is_remote_path(&self.workspace.project) {
             self.error = Some("Terminals are not available on remote projects.".into());

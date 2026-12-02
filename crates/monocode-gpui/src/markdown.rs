@@ -1,4 +1,4 @@
-//! GPUI port of AgentMarkdown.tsx and its .agent-markdown CSS.
+//! Markdown blocks from `markdown_model` drawn as styled GPUI elements.
 mod cache;
 mod code_card;
 mod document;
@@ -169,7 +169,8 @@ impl Fence {
             path = Some(first.to_owned());
         }
 
-        // Match parseCodeFence: language, optional path/title and startLine.
+        // A fence info string holds the language, an optional path or title and
+        // `startLine=`.
         for word in words {
             if let Some(value) = word.strip_prefix("startLine=") {
                 start_line = value.parse().unwrap_or(1);

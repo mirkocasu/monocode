@@ -660,8 +660,8 @@ fn agent(
     panel.into_any_element()
 }
 
-/// Direct port of buildActivityPhases: prose titles the work that follows it;
-/// private reasoning remains a step, and mixed tool kinds stay in one phase.
+/// Prose titles the work that follows it; private reasoning remains a step, and
+/// mixed tool kinds stay in one phase.
 struct AgentPhase<'a> {
     id: &'a str,
     headline: Option<&'a AgentStep>,

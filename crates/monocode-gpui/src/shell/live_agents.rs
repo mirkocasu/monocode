@@ -1,5 +1,5 @@
-//! LiveAgentsPreview.tsx: the sidebar's card of working and unseen finished
-//! sessions, across every project.
+//! The sidebar's card of working and unseen finished sessions, across every
+//! project.
 use super::Shell;
 use crate::theme::*;
 use crate::ui::{icon, provider_icon};
@@ -23,7 +23,7 @@ struct LiveAgent {
     done: bool,
 }
 
-/// liveAgents.ts's formatLiveElapsed.
+/// Elapsed time as `45s`, `3m 5s` or `2h 10m`.
 fn live_elapsed(ms: u64) -> String {
     let seconds = ((ms + 500) / 1000).max(1);
     if seconds < 60 {
@@ -87,7 +87,7 @@ impl Shell {
                 })
             })
             .collect();
-        // compareLiveAgents: approvals first, finished last, then oldest first.
+        // Approvals first, finished last, then oldest first.
         agents.sort_by_key(|a| (!a.needs_approval, a.done, a.started_at.unwrap_or(u64::MAX)));
         agents
     }

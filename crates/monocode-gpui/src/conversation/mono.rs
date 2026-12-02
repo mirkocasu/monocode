@@ -32,7 +32,8 @@ pub(super) struct State {
     sending: Option<String>,
     failed: Vec<(String, String)>,
     external: Option<(String, bool)>,
-    /// ModelPicker with `hideSettings`: the model list opens on its own.
+    /// The model picker without the setting pills: the model list opens on its
+    /// own.
     models: Option<(Entity<ModelList>, Vec<Subscription>)>,
     /// The setting pills' anchors, by `ComposerMenu::Setting` index.
     setting_anchors: Vec<AnchorSlot>,
@@ -643,7 +644,7 @@ impl Conversation {
         let mono = self.mono.context.as_ref().unwrap().mono.clone();
         let status = self.mono_status();
         let name = mono.label();
-        // MonoHeader's greeting: it shows only before the first message.
+        // The greeting shows only before the first message.
         let body = if !self.summary.has_messages {
             let greeting = div().flex().flex_col().items_center().justify_center().px_6().py_12()
                 .child(crate::monos::avatar::avatar(&mono.mascot, mono.color, status, 56., false))
@@ -804,7 +805,7 @@ impl Conversation {
     pub(crate) fn mono_menus_open(&self) -> (bool, bool) {
         (self.mono.models.is_some(), self.composer.menu_open())
     }
-    /// `ModelPicker` with `hideSettings`: its trigger opens the model list.
+    /// Its trigger opens the model list.
     pub(super) fn toggle_mono_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.mono.models.is_some() {
             self.close_mono_models(window, cx);
@@ -865,7 +866,7 @@ impl Conversation {
         window.focus(&self.composer.input().focus_handle(cx), cx);
         cx.notify();
     }
-    /// ModelControlPills' select menus: effort (with fast and service tier
+    /// The setting pills' select menus: effort (with fast and service tier
     /// grouped under it), then each provider control.
     pub(super) fn mono_setting_menu(
         &self,

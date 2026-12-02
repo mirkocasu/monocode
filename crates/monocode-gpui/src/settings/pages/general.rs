@@ -1,4 +1,4 @@
-//! GeneralPage and UpdateRow.
+//! The General page and its update row.
 use crate::notifications::updater::{self, Action};
 use crate::settings::SettingsView;
 use crate::theme::*;

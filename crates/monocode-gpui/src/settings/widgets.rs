@@ -1,5 +1,5 @@
-//! SettingsView.tsx's building blocks: PageHeader, Group, Row, Toggle,
-//! Segmented, Slider, Select and SecondaryButton, at their Tailwind metrics.
+//! The Settings building blocks: PageHeader, Group, Row, Toggle, Segmented,
+//! Slider, Select and SecondaryButton.
 use super::{SettingsEvent, SettingsView, SliderKind, slider};
 use crate::ui::AnchorSlot;
 use crate::ui::icon;
@@ -12,7 +12,7 @@ use gpui::{
     prelude::*, px, relative, rgb,
 };
 
-/// `text-[12px] leading-relaxed` and `text-[13px]` line boxes.
+/// The line box of 12px text.
 const RELAXED_12: f32 = 19.5;
 
 /// PageHeader: the page's title and what it is for.
@@ -89,7 +89,7 @@ impl SettingsView {
         id.is_some() && self.search.reveal.as_ref().map(|reveal| reveal.setting) == id
     }
 
-    /// Group: a titled card. `first` drops the `pt-8` the CSS `first:` does.
+    /// Group: a titled card. `first` drops the space above it.
     pub(super) fn group(
         &self,
         id: Option<&'static str>,
@@ -155,9 +155,8 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// Row: a label and description beside its controls. Rows draw their
-    /// own top rule, which reads the same as Tailwind's `border-b` with
-    /// `last:border-b-0`.
+    /// Row: a label and description beside its controls. Rows draw their own
+    /// top rule, except the first.
     pub(super) fn row(
         &self,
         id: Option<&'static str>,
@@ -259,7 +258,6 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// Toggle: a 36×20 switch with a 16px knob.
     pub(super) fn toggle(
         &self,
         id: &'static str,

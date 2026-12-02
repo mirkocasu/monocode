@@ -5,7 +5,7 @@ use gpui::{
 
 pub(crate) const CONTROLS_WIDTH: f32 = 106.;
 
-// Windows uses the Tauri app's `WindowControls` glyphs.
+// Windows draws its own window control glyphs.
 #[cfg(target_os = "windows")]
 const MINIMIZE_ICON: &str = "minus-sign";
 #[cfg(target_os = "windows")]

@@ -685,8 +685,7 @@ pub(super) struct NewSessionOverrides {
 }
 
 /// The user's defaults for a new session: provider, model, access, effort and
-/// account. Read on the UI thread, applied with the store in the background,
-/// so every way of starting a session (new tab, split) begins the same way.
+/// account. Read on the UI thread, applied with the store in the background.
 pub(super) struct NewSessionDefaults {
     kind: Kind,
     model: Option<String>,

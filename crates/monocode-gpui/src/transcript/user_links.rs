@@ -1,5 +1,4 @@
-//! A prompt's GitHub issue or pull request link as a chip with a hover card,
-//! ported from src/features/sessions/ui/UserLinkPreview.tsx.
+//! A prompt's GitHub issue or pull request link as a chip with a hover card.
 use super::*;
 use crate::popover::Align;
 use crate::ui::icon;
@@ -28,9 +27,8 @@ fn key(work: &GithubWorkItemLink) -> Key {
     (work.repo.to_lowercase(), work.kind, work.number)
 }
 
-/// githubTasks.ts's workItemByKey and detailsByKey: the GitHub items the app
-/// knows, from link lookups and from the Inbox list, so a chip and the Inbox
-/// show one state.
+/// The GitHub items the app knows, from link lookups and from the Inbox list,
+/// so a chip and the Inbox show one state.
 #[derive(Default)]
 pub(crate) struct WorkItems {
     items: HashMap<Key, (Item, Instant)>,
@@ -181,7 +179,7 @@ impl TranscriptView {
         let line_end = text[url.end..]
             .find('\n')
             .map_or(text.len(), |i| url.end + i);
-        // The space after the link is text in React; here it is the chip's gap.
+        // The space after the link becomes the chip's gap.
         let space_after = text[url.end..line_end].starts_with([' ', '\t']);
         let line = div()
             .w_full()
@@ -205,7 +203,7 @@ impl TranscriptView {
             })
             .into_any_element()
     }
-    /// GithubWorkItemPreview's compact chip: "PR #12" or "Issue #7".
+    /// The compact chip: "PR #12" or "Issue #7".
     fn work_item_chip(
         &mut self,
         message_start: usize,
@@ -392,7 +390,7 @@ impl TranscriptView {
         self.work_item_cards.loads.insert(key, (load, now));
         cx.notify();
     }
-    /// The open chip's card, above it (GithubWorkItemCard).
+    /// The open chip's card, above it.
     pub(super) fn work_item_card(
         &mut self,
         window: &mut Window,
@@ -746,7 +744,7 @@ fn alpha(color: gpui::Rgba, a: f32) -> Hsla {
     color
 }
 
-/// workItemStatus: draft before merged before closed, as the React card.
+/// Icon, label and color of a work item: draft before merged before closed.
 fn status(pr: bool, item: Option<&Item>) -> (&'static str, &'static str, Hsla) {
     let open_icon = if pr { "git-pull-request" } else { "circle-dot" };
     match item {
@@ -918,7 +916,7 @@ mod tests {
                 let (chunk, link) = view.messages[0].user_link.clone().unwrap();
                 assert_eq!(chunk, 0);
                 assert_eq!(link.link.github_work_item, Some(work.clone()));
-                // React shows a message with a link preview in full.
+                // A message with a link preview shows in full.
                 assert!(view.indexed.clamped_prompts.is_empty());
                 // The chip sits on the third line, after the blank one, below
                 // the transcript's top inset and the bubble's padding.

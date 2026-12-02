@@ -2,7 +2,7 @@
 use crate::theme::{content, floating_fill, is_light};
 use gpui::{Bounds, BoxShadow, Corners, Hsla, PaintQuad, Pixels, Window, px, rgba};
 
-/// GlassBackdrop's backdrop-blur-xl, in points.
+/// The glass backdrop's blur, in points.
 pub(crate) const BLUR: f32 = 24.;
 
 /// `fill` over a backdrop blur of `blur` points. The renderer reads the blur

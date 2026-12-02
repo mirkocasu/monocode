@@ -62,8 +62,8 @@ pub(crate) fn tool_glyph(name: &'static str, side: f32, ink: Option<gpui::Hsla>)
 pub(crate) fn provider_icon(provider: &str, side: f32) -> Div {
     let art = crate::provider_art::of(provider);
     let (path, monochrome, scale) = (art.icon, art.monochrome, art.scale);
-    // Like React's currentColor / CSS masks, GPUI's SVG mask follows the theme.
-    // Image rendering preserves brand colors but has no inherited currentColor.
+    // GPUI's SVG mask follows the theme color. Image rendering preserves brand
+    // colors but has no inherited current color.
     let mark = if monochrome {
         svg()
             .path(path)
@@ -141,7 +141,7 @@ fn chrome_button(
         )
 }
 
-/// ComposerAction: the solid send button, or a stop square while busy.
+/// The solid send button, or a stop square while busy.
 pub(crate) fn send_button(
     id: &'static str,
     label: &'static str,
