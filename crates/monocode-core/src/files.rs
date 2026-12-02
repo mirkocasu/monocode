@@ -2,10 +2,12 @@
 //! pure name and path helpers from the files feature model.
 pub mod document;
 mod index;
-pub(crate) use index::{git_output_capped, is_indexable_root};
 pub use index::{
-    list_project_files, list_project_files_sync_cancellable, ProjectFile, IGNORED_BUILD_DIRS,
+    cached_project_index, invalidate_project_index, is_index_current, list_project_files,
+    list_project_files_sync_cancellable, project_index, IndexedFile, ProjectFile, ProjectIndex,
+    IGNORED_BUILD_DIRS,
 };
+pub(crate) use index::{git_output_capped, is_indexable_root};
 mod locate;
 pub use locate::{locate_link, mentioned_paths};
 mod name;

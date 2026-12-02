@@ -5,6 +5,7 @@ use crate::ui::icon;
 use crate::{
     input,
     popover::{Anchor, Side, popover},
+    search::SearchGate,
     session_work::GitAction,
     theme::*,
 };
@@ -15,14 +16,12 @@ use gpui::{
 use monocode_core::util::paths::is_remote_path;
 use monocode_core::{
     composer::{self, Token, Trigger},
-    files::ProjectFile,
+    files::ProjectIndex,
+    search,
     skills::DiscoveredSkill,
 };
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -91,10 +90,8 @@ pub(crate) struct Completion {
     mcp_open: bool,
     disabled_paths: Vec<String>,
     known: std::collections::HashSet<String>,
-    files: Vec<ProjectFile>,
-    /// `@name` → `@relative/path` for file names unique in the project; the
-    /// picker writes the short label and sending expands it back.
-    short_mentions: std::collections::HashMap<String, String>,
+    index: Option<Arc<ProjectIndex>>,
+    highlighted_revision: Option<u64>,
     choices: Vec<Choice>,
     active: usize,
     scroll: gpui::ScrollHandle,
@@ -102,7 +99,10 @@ pub(crate) struct Completion {
     loaded: Option<Instant>,
     error: Option<String>,
     generation: usize,
-    cancel: Arc<AtomicBool>,
+    load_gate: SearchGate,
+    rank_gate: SearchGate,
+    #[cfg(test)]
+    highlight_runs: usize,
     anchor: AnchorSlot,
     composer_anchor: AnchorSlot,
     container_anchor: AnchorSlot,
@@ -112,33 +112,17 @@ pub(crate) struct Completion {
 impl EventEmitter<ModePicked> for Completion {}
 /// Rows the slash menu builds; typing narrows the rest into view.
 const MAX_COMMAND_CHOICES: usize = 60;
-/// Composer.tsx's `buildMentionIndex`: a name is a label only when it is
-/// unique and needs no quoting.
-fn short_mentions(files: &[ProjectFile]) -> std::collections::HashMap<String, String> {
-    let mut counts = std::collections::HashMap::<&str, usize>::new();
-    for file in files {
-        *counts.entry(file.name.as_str()).or_default() += 1;
-    }
-    files
-        .iter()
-        .filter(|file| {
-            file.name != file.relative
-                && counts[file.name.as_str()] == 1
-                && !file.name.chars().any(char::is_whitespace)
-        })
-        .map(|file| {
-            (
-                composer::mention_text(&file.name),
-                composer::mention_text(&file.relative),
-            )
-        })
-        .collect()
-}
-impl Drop for Completion {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
-}
+const BASE_KNOWN_COMMANDS: [&str; 9] = [
+    "/plan",
+    "/operator",
+    "/orchestrator",
+    "/compact",
+    "/mcp",
+    "/btw",
+    "/stage",
+    "/commit",
+    "/visualize",
+];
 impl Completion {
     pub(crate) fn new(input: Entity<input::Input>, cwd: String, cx: &mut Context<Self>) -> Self {
         input.update(cx, |input, cx| input.enable_inline_commands(cx));
@@ -157,6 +141,7 @@ impl Completion {
                 this.sync(cx);
             }
         });
+        let index = monocode_core::files::cached_project_index(&cwd);
         Self {
             input,
             store: None,
@@ -173,22 +158,9 @@ impl Completion {
             selected_mcp: Vec::new(),
             mcp_open: false,
             disabled_paths: Vec::new(),
-            known: [
-                "/plan",
-                "/operator",
-                "/orchestrator",
-                "/compact",
-                "/mcp",
-                "/btw",
-                "/stage",
-                "/commit",
-                "/visualize",
-            ]
-            .map(str::to_owned)
-            .into_iter()
-            .collect(),
-            files: Vec::new(),
-            short_mentions: Default::default(),
+            known: BASE_KNOWN_COMMANDS.into_iter().map(str::to_owned).collect(),
+            index,
+            highlighted_revision: None,
             choices: Vec::new(),
             active: 0,
             scroll: gpui::ScrollHandle::new(),
@@ -196,7 +168,10 @@ impl Completion {
             loaded: None,
             error: None,
             generation: 0,
-            cancel: Arc::new(AtomicBool::new(false)),
+            load_gate: SearchGate::default(),
+            rank_gate: SearchGate::default(),
+            #[cfg(test)]
+            highlight_runs: 0,
             anchor: AnchorSlot::default(),
             composer_anchor: AnchorSlot::default(),
             container_anchor: AnchorSlot::default(),
@@ -233,7 +208,8 @@ impl Completion {
         if self.cwd == cwd {
             return;
         }
-        self.cancel.store(true, Ordering::Relaxed);
+        self.load_gate.reset();
+        self.rank_gate.reset();
         self.generation += 1;
         self.cwd = cwd.into();
         self.skills.clear();
@@ -243,23 +219,10 @@ impl Completion {
         self.mcp.clear();
         self.selected_mcp.clear();
         self.mcp_open = false;
-        self.files.clear();
-        self.short_mentions.clear();
+        self.index = monocode_core::files::cached_project_index(cwd);
+        self.highlighted_revision = None;
         self.notes.clear();
-        self.known = [
-            "/plan",
-            "/operator",
-            "/orchestrator",
-            "/compact",
-            "/mcp",
-            "/btw",
-            "/stage",
-            "/commit",
-            "/visualize",
-        ]
-        .map(str::to_owned)
-        .into_iter()
-        .collect();
+        self.known = BASE_KNOWN_COMMANDS.into_iter().map(str::to_owned).collect();
         self.loaded = None;
         self.loading = false;
         self.token = None;
@@ -284,7 +247,7 @@ impl Completion {
                 self.load_native(cx);
             }
             self.highlight(cx);
-            self.rank();
+            self.rank(cx);
             cx.notify();
         }
     }
@@ -307,7 +270,7 @@ impl Completion {
                 .map(|command| format!("/{}", command.invocation)),
         );
         self.highlight(cx);
-        self.rank();
+        self.rank(cx);
         cx.notify();
     }
     /// A skill or provider command already named `/{name}`, which wins over
@@ -327,7 +290,7 @@ impl Completion {
         if !self.loading {
             self.load(cx);
         }
-        self.rank();
+        self.rank(cx);
         cx.notify();
     }
     pub(crate) fn prepare_prompt(&self, text: &str) -> String {
@@ -377,27 +340,23 @@ impl Completion {
             composer::with_mcp_context(&servers, &text)
         }
     }
-    /// The bare file name when no other project file shares it.
-    fn mention_label(&self, file: &ProjectFile) -> String {
-        let full = composer::mention_text(&file.relative);
-        let short = composer::mention_text(&file.name);
-        if self.short_mentions.get(&short) == Some(&full) {
-            short
-        } else {
-            full
-        }
-    }
     /// Short `@name` labels back to the project-relative paths the prompt
     /// resolves.
     pub(crate) fn expand_mentions(&self, text: &str) -> String {
-        if self.short_mentions.is_empty() {
+        let Some(index) = &self.index else {
+            return text.to_owned();
+        };
+        let shorts = index.short_mentions();
+        if shorts.is_empty() {
             return text.to_owned();
         }
-        let labels = self.short_mentions.keys().cloned().collect();
         let mut text = text.to_owned();
-        for range in composer::highlight_ranges(&text, &labels).into_iter().rev() {
-            let full = self.short_mentions[&text[range.clone()]].clone();
-            text.replace_range(range, &full);
+        for range in composer::highlight_ranges_with(&text, |token| shorts.contains_key(token))
+            .into_iter()
+            .rev()
+        {
+            let full = &shorts[&text[range.clone()]];
+            text.replace_range(range, full);
         }
         text
     }
@@ -415,13 +374,19 @@ impl Completion {
             });
             return;
         }
-        let disabled = crate::settings::Preferences::disabled_skills_in(cx);
-        if self.disabled_paths != disabled {
-            self.disabled_paths = disabled;
+        let prefs_disabled = cx
+            .try_global::<crate::settings::Preferences>()
+            .map(|p| p.disabled_skill_paths.as_slice())
+            .unwrap_or(&[]);
+        if self.disabled_paths.as_slice() != prefs_disabled {
+            self.disabled_paths = prefs_disabled.to_vec();
             self.loaded = None;
             self.token = None;
         }
-        self.highlight(cx);
+        let text_rev = self.input.read(cx).text_revision();
+        if self.highlighted_revision != Some(text_rev) {
+            self.highlight(cx);
+        }
         let token = self.input.read(cx).completion_token();
         if token.is_some() && token == self.dismissed {
             return;
@@ -441,15 +406,30 @@ impl Completion {
         }
         self.token = token;
         self.active = 0;
-        if self.token.is_some()
-            && !self.loading
-            && self
-                .loaded
-                .is_none_or(|at| at.elapsed() > Duration::from_secs(30))
-        {
-            self.load(cx);
+        if self.token.is_some() {
+            if let Some(cached) = monocode_core::files::cached_project_index(&self.cwd)
+                && self
+                    .index
+                    .as_ref()
+                    .is_none_or(|cur| !Arc::ptr_eq(cur, &cached))
+            {
+                self.index = Some(cached);
+                self.highlight(cx);
+            }
+            let index_stale = self
+                .index
+                .as_ref()
+                .is_some_and(|idx| !monocode_core::files::is_index_current(&self.cwd, idx));
+            if !self.loading
+                && (self
+                    .loaded
+                    .is_none_or(|at| at.elapsed() > Duration::from_secs(30))
+                    || index_stale)
+            {
+                self.load(cx);
+            }
         }
-        self.rank();
+        self.rank(cx);
         cx.notify();
     }
     fn load_native(&mut self, cx: &mut Context<Self>) {
@@ -466,7 +446,7 @@ impl Completion {
         let provider = self.provider;
         let cwd = self.cwd.clone();
         let generation = self.generation;
-        let cancel = self.cancel.clone();
+        let cancel = self.load_gate.token();
         let work = cx.background_executor().spawn(async move {
             if cancel.load(Ordering::Relaxed) {
                 return Err(monocode_core::provider::STOPPED.into());
@@ -513,9 +493,8 @@ impl Completion {
     fn load(&mut self, cx: &mut Context<Self>) {
         self.loading = true;
         self.error = None;
-        self.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.load_gate.reset();
         self.load_native(cx);
-        let cancel = self.cancel.clone();
         let cwd = self.cwd.clone();
         let generation = self.generation;
         let disabled = self.disabled_paths.clone();
@@ -531,13 +510,12 @@ impl Completion {
                 .unwrap_or_default();
             let skills =
                 monocode_core::skills::list_skills(cwd.clone(), Some(disabled)).unwrap_or_default();
-            let files =
-                monocode_core::files::list_project_files_sync_cancellable(&cwd, Some(&cancel));
+            let index = monocode_core::files::project_index(&cwd, Some(&cancel));
             let mcp = monocode_core::mcp::discover(&cwd, &accounts).unwrap_or_default();
-            (skills, files, notes, mcp)
+            (skills, index, notes, mcp)
         });
         cx.spawn(async move |this, cx| {
-            let (skills, files, notes, mcp) = work.await;
+            let (skills, index, notes, mcp) = work.await;
             let _ = this.update(cx, |this, cx| {
                 if generation != this.generation {
                     return;
@@ -547,54 +525,50 @@ impl Completion {
                 this.skills = skills;
                 this.mcp = mcp;
                 this.notes = notes;
-                match files {
-                    Ok(files) => this.files = files,
+                match index {
+                    Ok(index) => this.index = Some(index),
                     Err(error) => this.error = Some(error),
                 }
-                this.short_mentions = short_mentions(&this.files);
-                this.known = [
-                    "/plan",
-                    "/operator",
-                    "/orchestrator",
-                    "/compact",
-                    "/mcp",
-                    "/btw",
-                    "/stage",
-                    "/commit",
-                    "/visualize",
-                ]
-                .map(str::to_owned)
-                .into_iter()
-                .chain(
-                    this.native_commands
-                        .iter()
-                        .map(|c| format!("/{}", c.invocation)),
-                )
-                .chain(this.selected_mcp.iter().map(|(token, _)| token.clone()))
-                .chain(this.skills.iter().map(|s| format!("/{}", s.name)))
-                .chain(
-                    this.files
-                        .iter()
-                        .map(|f| composer::mention_text(&f.relative)),
-                )
-                .chain(this.short_mentions.keys().cloned())
-                .chain(this.notes.iter().map(|n| format!("@note/{}", n.slug)))
-                .collect();
+                this.known = BASE_KNOWN_COMMANDS
+                    .into_iter()
+                    .map(str::to_owned)
+                    .chain(
+                        this.native_commands
+                            .iter()
+                            .map(|c| format!("/{}", c.invocation)),
+                    )
+                    .chain(this.selected_mcp.iter().map(|(token, _)| token.clone()))
+                    .chain(this.skills.iter().map(|s| format!("/{}", s.name)))
+                    .chain(this.notes.iter().map(|n| format!("@note/{}", n.slug)))
+                    .collect();
                 this.highlight(cx);
-                this.rank();
+                this.rank(cx);
                 cx.notify();
             });
         })
         .detach();
     }
-    fn highlight(&self, cx: &mut Context<Self>) {
-        let ranges = composer::highlight_ranges(self.input.read(cx).text(), &self.known);
+    fn highlight(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.highlight_runs += 1;
+        }
+        let rev = self.input.read(cx).text_revision();
+        self.highlighted_revision = Some(rev);
+        let ranges = composer::highlight_ranges_with(self.input.read(cx).text(), |token| {
+            self.known.contains(token)
+                || self
+                    .index
+                    .as_ref()
+                    .is_some_and(|index| index.has_mention(token))
+        });
         self.input
             .update(cx, |input, cx| input.highlight_composer_tokens(ranges, cx));
     }
-    fn rank(&mut self) {
-        self.choices.clear();
-        let Some(token) = &self.token else {
+    fn rank(&mut self, cx: &mut Context<Self>) {
+        self.rank_gate.reset();
+        let Some(token) = self.token.clone() else {
+            self.choices.clear();
             return;
         };
         if self.mcp_open {
@@ -630,33 +604,23 @@ impl Completion {
                 })
                 .collect();
         } else if token.trigger == Trigger::Mention {
-            self.choices = composer::rank_files(&self.files, &token.query, 60)
-                .into_iter()
-                .map(|file| Choice {
-                    label: file.name.clone(),
-                    detail: file.relative.clone(),
-                    insertion: self.mention_label(file),
-                    builtin: None,
-                    mode: None,
-                    file: true,
-                    server: None,
-                })
-                .collect();
-            let query = token
+            let note_query = token
                 .query
                 .strip_prefix("note/")
                 .unwrap_or(&token.query)
                 .trim_end_matches('/');
+            let note_fq = search::FuzzyQuery::new(note_query);
+            let tag_fq = search::FuzzyQuery::new(note_query.trim_start_matches('#'));
             let mut notes: Vec<_> = self
                 .notes
                 .iter()
                 .filter_map(|note| {
-                    let title = composer::score(query, &note.title).map(|score| score + 400);
-                    let slug = composer::score(query, &note.slug);
+                    let title = note_fq.score(&note.title).map(|score| score + 400);
+                    let slug = note_fq.score(&note.slug);
                     let tag = note
                         .tags
                         .iter()
-                        .filter_map(|tag| composer::score(query.trim_start_matches('#'), tag))
+                        .filter_map(|tag| tag_fq.score(tag))
                         .max()
                         .map(|score| score + 200);
                     title.or(slug).or(tag).map(|score| (score, note))
@@ -665,11 +629,10 @@ impl Completion {
             notes.sort_by(|(a_score, a), (b_score, b)| {
                 b_score.cmp(a_score).then(b.updated_at.cmp(&a.updated_at))
             });
-            if token.query.starts_with("note/") {
-                self.choices.clear();
-            }
-            self.choices
-                .extend(notes.into_iter().take(8).map(|(_, note)| Choice {
+            let note_choices: Vec<Choice> = notes
+                .into_iter()
+                .take(8)
+                .map(|(_, note)| Choice {
                     label: note.title.clone(),
                     detail: format!("note/{}", note.slug),
                     insertion: format!("@note/{}", note.slug),
@@ -677,8 +640,60 @@ impl Completion {
                     mode: None,
                     file: false,
                     server: None,
-                }));
+                })
+                .collect();
+            if token.query.starts_with("note/") {
+                self.choices = note_choices;
+            } else if let Some(index) = self.index.clone()
+                && !index.is_empty()
+            {
+                if self
+                    .choices
+                    .iter()
+                    .any(|c| !c.file && !c.insertion.starts_with("@note/"))
+                {
+                    self.choices.clear();
+                }
+                let flag = self.rank_gate.reset();
+                let check = flag.clone();
+                let expected = token.clone();
+                let work = cx.background_executor().spawn(async move {
+                    search::rank_files(&index, &expected.query, 60, Some(&flag))
+                        .into_iter()
+                        .map(|file| Choice {
+                            label: file.name().to_owned(),
+                            detail: file.relative().to_owned(),
+                            insertion: index.mention_label(file),
+                            builtin: None,
+                            mode: None,
+                            file: true,
+                            server: None,
+                        })
+                        .collect::<Vec<_>>()
+                });
+                cx.spawn(async move |this, cx| {
+                    let mut file_choices = work.await;
+                    if check.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let _ = this.update(cx, |this, cx| {
+                        if this.token.as_ref() != Some(&token) || this.mcp_open {
+                            return;
+                        }
+                        file_choices.extend(note_choices);
+                        this.choices = file_choices;
+                        this.active = this.active.min(this.choices.len().saturating_sub(1));
+                        this.scroll.scroll_to_item(this.active);
+                        cx.notify();
+                    });
+                })
+                .detach();
+                return;
+            } else {
+                self.choices = note_choices;
+            }
         } else {
+            let fq = search::FuzzyQuery::new(&token.query);
             let mut choices = Vec::new();
             for (order, (id, label, detail)) in [
                 (
@@ -734,7 +749,7 @@ impl Completion {
                 if id == "btw" && !crate::conversation::btw_supported(self.provider) {
                     continue;
                 }
-                if let Some(score) = composer::score(&token.query, &format!("{id} {label}")) {
+                if let Some(score) = fq.score(&format!("{id} {label}")) {
                     // Only the bare slash menu uses the fixed command order.
                     let priority = if token.query.is_empty() {
                         100 - order as i64
@@ -760,15 +775,12 @@ impl Completion {
                 }
             }
             for command in &self.native_commands {
-                if let Some(score) = composer::score(
-                    &token.query,
-                    &format!(
-                        "{} {} {}",
-                        command.invocation,
-                        command.description,
-                        command.aliases.join(" ")
-                    ),
-                ) {
+                if let Some(score) = fq.score(&format!(
+                    "{} {} {}",
+                    command.invocation,
+                    command.description,
+                    command.aliases.join(" ")
+                )) {
                     choices.push((
                         score,
                         Choice {
@@ -815,10 +827,7 @@ impl Completion {
                 ) {
                     continue;
                 }
-                if let Some(score) = composer::score(
-                    &token.query,
-                    &format!("{} {}", skill.name, skill.description),
-                ) {
+                if let Some(score) = fq.score(&format!("{} {}", skill.name, skill.description)) {
                     choices.push((
                         score,
                         Choice {
@@ -880,7 +889,7 @@ impl Completion {
             if !self.loading {
                 self.load(cx);
             }
-            self.rank();
+            self.rank(cx);
             cx.notify();
             return;
         }
@@ -1519,11 +1528,14 @@ mod tests {
         let window = window(cx);
         window
             .update(cx, |v, _, cx| {
-                v.files = vec![ProjectFile {
-                    name: "my file.rs".into(),
-                    relative: "src/my file.rs".into(),
-                    path: "/repo/src/my file.rs".into(),
-                }];
+                v.index = Some(Arc::new(ProjectIndex::from_project_files(
+                    "/repo",
+                    vec![monocode_core::files::ProjectFile {
+                        name: "my file.rs".into(),
+                        relative: "src/my file.rs".into(),
+                        path: "/repo/src/my file.rs".into(),
+                    }],
+                )));
                 v.input.update(cx, |i, cx| {
                     i.set_text("Use @my trailing".into(), cx);
                     i.select_range(7..7, cx);
@@ -1552,19 +1564,21 @@ mod tests {
     #[gpui::test]
     fn unique_file_names_insert_short_and_expand_on_send(cx: &mut TestAppContext) {
         let window = window(cx);
-        let file = |relative: &str| ProjectFile {
+        let file = |relative: &str| monocode_core::files::ProjectFile {
             name: relative.rsplit('/').next().unwrap().into(),
             relative: relative.into(),
             path: format!("/repo/{relative}"),
         };
         window
             .update(cx, |v, _, cx| {
-                v.files = vec![
-                    file("app/apps/README.md"),
-                    file("src/mod.rs"),
-                    file("lib/mod.rs"),
-                ];
-                v.short_mentions = short_mentions(&v.files);
+                v.index = Some(Arc::new(ProjectIndex::from_project_files(
+                    "/repo",
+                    vec![
+                        file("app/apps/README.md"),
+                        file("src/mod.rs"),
+                        file("lib/mod.rs"),
+                    ],
+                )));
                 v.input.update(cx, |i, cx| {
                     i.set_text("@READ".into(), cx);
                     i.select_range(5..5, cx);
@@ -1577,12 +1591,75 @@ mod tests {
         window
             .update(cx, |v, _, cx| {
                 assert_eq!(v.input.read(cx).text().trim_end(), "@README.md");
-                assert_eq!(v.mention_label(&v.files[1]), "@src/mod.rs");
+                let index = v.index.as_ref().unwrap();
+                assert_eq!(index.mention_label(&index.files()[1]), "@src/mod.rs");
                 assert_eq!(
                     v.expand_mentions("see @README.md and @src/mod.rs\n> @README.md"),
                     "see @app/apps/README.md and @src/mod.rs\n> @README.md"
                 );
             })
             .unwrap();
+    }
+    #[gpui::test]
+    fn conversations_share_one_project_index_and_caret_moves_skip_highlighting(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "monocode-completion-shared-{}",
+            monocode_core::util::ids::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("shared_file.rs"), "fn main() {}").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let (first_win, second_win) = cx.update(|cx| {
+            input::bind(cx);
+            bind(cx);
+            crate::popover::bind(cx);
+            let first = cx
+                .open_window(Default::default(), |_, cx| {
+                    cx.new(|cx| Completion::new(cx.new(input::Input::new), cwd.clone(), cx))
+                })
+                .unwrap();
+            let second = cx
+                .open_window(Default::default(), |_, cx| {
+                    cx.new(|cx| Completion::new(cx.new(input::Input::new), cwd.clone(), cx))
+                })
+                .unwrap();
+            (first, second)
+        });
+        first_win
+            .update(cx, |v, _, cx| {
+                v.input.update(cx, |i, cx| i.set_text("@shared".into(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        second_win
+            .update(cx, |v, _, cx| {
+                v.input
+                    .update(cx, |i, cx| i.set_text("hello @sha".into(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let first_idx = first_win
+            .update(cx, |v, _, _| {
+                assert!(!v.known.iter().any(|k| k.contains("shared_file.rs")));
+                v.index.clone().unwrap()
+            })
+            .unwrap();
+        let runs_before = second_win
+            .update(cx, |v, _, cx| {
+                assert!(Arc::ptr_eq(&first_idx, v.index.as_ref().unwrap()));
+                let runs = v.highlight_runs;
+                v.input.update(cx, |i, cx| i.select_range(2..2, cx));
+                runs
+            })
+            .unwrap();
+        cx.run_until_parked();
+        second_win
+            .update(cx, |v, _, _| {
+                assert_eq!(v.highlight_runs, runs_before);
+            })
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

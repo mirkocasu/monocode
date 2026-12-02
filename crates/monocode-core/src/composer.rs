@@ -1,5 +1,5 @@
 //! Composer tokens and turn preparation, independent of the UI.
-use crate::{files::ProjectFile, skills::DiscoveredSkill};
+use crate::skills::DiscoveredSkill;
 use std::{
     io::Read,
     ops::Range,
@@ -108,41 +108,6 @@ pub fn consume_command<'a>(text: &'a str, command: &str) -> Option<&'a str> {
         .then(|| text[end..].trim_start())
 }
 
-/// Prefer leaf and consecutive matches, then a compact fuzzy subsequence.
-pub fn score(query: &str, value: &str) -> Option<i64> {
-    let query = query.to_lowercase();
-    let value = value.to_lowercase();
-    if query.is_empty() {
-        return Some(0);
-    }
-    if value == query {
-        return Some(10_000);
-    }
-    let leaf = value.rsplit('/').next().unwrap_or(&value);
-    if leaf.starts_with(&query) {
-        return Some(5_000 - value.len() as i64);
-    }
-    if let Some(at) = value.find(&query) {
-        return Some(3_000 - at as i64 - value.len() as i64);
-    }
-    let mut rest = value.as_str();
-    let mut gaps = 0;
-    for ch in query.chars() {
-        let at = rest.find(ch)?;
-        gaps += at;
-        rest = &rest[at + ch.len_utf8()..];
-    }
-    Some(1_000 - gaps as i64 - value.len() as i64)
-}
-pub fn rank_files<'a>(files: &'a [ProjectFile], query: &str, limit: usize) -> Vec<&'a ProjectFile> {
-    let mut matches: Vec<_> = files
-        .iter()
-        .filter_map(|f| score(query, &f.relative).map(|s| (s, f)))
-        .collect();
-    matches.sort_unstable_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.relative.cmp(&y.relative)));
-    matches.truncate(limit);
-    matches.into_iter().map(|(_, file)| file).collect()
-}
 pub fn validate_attachments(paths: &[PathBuf]) -> Result<(), String> {
     if paths.len() > MAX_ATTACHMENTS {
         return Err(format!("Attach up to {MAX_ATTACHMENTS} files at a time."));
@@ -451,6 +416,12 @@ pub fn highlight_ranges(
     text: &str,
     known: &std::collections::HashSet<String>,
 ) -> Vec<Range<usize>> {
+    highlight_ranges_with(text, |token| known.contains(token))
+}
+pub fn highlight_ranges_with(
+    text: &str,
+    mut is_known: impl FnMut(&str) -> bool,
+) -> Vec<Range<usize>> {
     static TOKENS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let pattern = TOKENS.get_or_init(|| {
         regex::Regex::new(r#"(?m)(?:^|\s)(/[a-z0-9][a-z0-9:-]*|@"(?:\\.|[^"\r\n])*"|@[^\s]+)"#)
@@ -460,7 +431,7 @@ pub fn highlight_ranges(
         .captures_iter(&live_text(text))
         .filter_map(|capture| {
             let token = capture.get(1)?;
-            known.contains(token.as_str()).then(|| token.range())
+            is_known(token.as_str()).then(|| token.range())
         })
         .collect()
 }
@@ -535,8 +506,8 @@ mod tests {
             )),
             vec!["actual.rs"]
         );
-        assert!(score("cpr", "src/composer.rs").is_some());
-        assert!(score("xyz", "src/composer.rs").is_none());
+        assert!(crate::search::fuzzy_score("cpr", "src/composer.rs").is_some());
+        assert!(crate::search::fuzzy_score("xyz", "src/composer.rs").is_none());
     }
     fn skill(root: &Path, name: &str, body: &str) -> DiscoveredSkill {
         let path = root.join(format!(".agents/skills/{name}/SKILL.md"));

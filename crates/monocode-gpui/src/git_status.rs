@@ -348,6 +348,9 @@ impl ProjectGit {
     /// The watcher reported changes: read them now, or when the window
     /// returns.
     fn saw(&mut self, touched: Touched, cx: &mut Context<Self>) {
+        if touched.entries {
+            monocode_core::files::invalidate_project_index(&self.project);
+        }
         self.touched.merge(touched);
         if self.active {
             self.reload(cx);
@@ -369,6 +372,9 @@ impl ProjectGit {
     /// A mutation or file operation: reread now and tell every view what it
     /// touched. The views hear it with the read's result, once.
     pub(crate) fn changed(&mut self, touched: Touched, cx: &mut Context<Self>) {
+        if touched.entries {
+            monocode_core::files::invalidate_project_index(&self.project);
+        }
         self.touched.merge(touched);
         self.reload(cx);
     }
@@ -471,6 +477,9 @@ impl ProjectGit {
         if event.refs {
             registry::invalidate(&self.project);
             self.warm_choices(cx);
+        }
+        if event.entries {
+            monocode_core::files::invalidate_project_index(&self.project);
         }
         if event.any() {
             cx.emit(event);
@@ -863,5 +872,39 @@ pub(crate) mod tests {
         assert_eq!(map.dirs["/r/a"], FileStatus::Modified);
         assert!(!map.dirs.contains_key("/r"));
         assert_eq!(map.files["/r/a/gone.rs"], FileStatus::Deleted);
+    }
+
+    #[gpui::test]
+    fn watcher_entries_event_invalidates_shared_project_index(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!(
+            "monocode-git-watch-index-{}",
+            monocode_core::util::ids::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("initial.rs"), "").unwrap();
+        let project = dir.to_string_lossy().into_owned();
+        let (git, _) = settled(&project, cx);
+        watch_stand_in(&git, cx);
+        let first = monocode_core::files::project_index(&project, None).unwrap();
+        assert!(monocode_core::files::is_index_current(&project, &first));
+        git.update(cx, |git, cx| {
+            git.saw(
+                Touched {
+                    content: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+            assert!(monocode_core::files::is_index_current(&project, &first));
+            git.saw(
+                Touched {
+                    entries: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+            assert!(!monocode_core::files::is_index_current(&project, &first));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
