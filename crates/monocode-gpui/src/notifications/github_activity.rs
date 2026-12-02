@@ -331,12 +331,15 @@ impl GithubActivity {
                 this.checking = false;
                 this.details = details;
                 // An acknowledgment made while polling must not reappear.
-                this.cards = cards
+                let cards: HashMap<_, _> = cards
                     .into_iter()
                     .filter(|(id, c)| c.updated_at > *this.seen.get(id).unwrap_or(&0))
                     .collect();
-                cx.emit(GithubActivityEvent::Changed);
-                cx.notify();
+                if this.cards != cards {
+                    this.cards = cards;
+                    cx.emit(GithubActivityEvent::Changed);
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -648,5 +651,25 @@ mod tests {
         assert!(!has_linked_item(&session_with(true, "org/repo", "pr", 5)));
         assert!(!has_linked_item(&session_with(false, "invalid", "pr", 5)));
         assert!(!has_linked_item(&session_with(false, "org/repo", "pr", 0)));
+    }
+
+    #[gpui::test]
+    fn a_poll_that_finds_nothing_new_announces_nothing(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        let feed = cx.new(|_| GithubActivity::new(HashMap::new()));
+        let changes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = changes.clone();
+        let _events = cx.update(|cx| {
+            cx.subscribe(&feed, move |_, event: &GithubActivityEvent, _| {
+                if matches!(event, GithubActivityEvent::Changed) {
+                    count.set(count.get() + 1);
+                }
+            })
+        });
+        for _ in 0..2 {
+            feed.update(cx, |feed, cx| feed.poll(Vec::new(), cx));
+            cx.run_until_parked();
+        }
+        assert_eq!(changes.get(), 0);
     }
 }

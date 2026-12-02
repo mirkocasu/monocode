@@ -110,7 +110,7 @@ impl Inbox {
                         {
                             *old = item;
                         }
-                        this.recount_unread();
+                        this.recount_unread(cx);
                         this.actions.confirm_action = None;
                         this.load_detail(false, cx);
                         this.refresh(cx);

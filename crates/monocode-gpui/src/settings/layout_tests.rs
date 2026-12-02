@@ -797,3 +797,18 @@ fn a_busy_form_locks_its_inputs_without_a_frame(cx: &mut TestAppContext) {
         .unwrap();
     assert_eq!(locked(cx), (false, false));
 }
+
+#[gpui::test]
+fn the_about_row_follows_the_updater_by_itself(cx: &mut TestAppContext) {
+    let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+    let updater = cx
+        .update(|cx| crate::notifications::updater::shared(crate::store::Database::new(store), cx));
+    let window = window(Section::General, cx);
+    let view = window.root(cx).unwrap();
+    let notified = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = notified.clone();
+    let _observe = cx.update(|cx| cx.observe(&view, move |_, _| count.set(count.get() + 1)));
+    updater.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(notified.get(), 1);
+}

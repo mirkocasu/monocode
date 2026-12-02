@@ -294,6 +294,13 @@ impl SettingsView {
             }),
         ];
         subscriptions.push(cx.on_release(|this, cx| this.connections.cancel_job(cx)));
+        // About shows the updater's status and its check/install button.
+        if let Some(updater) = cx
+            .try_global::<crate::notifications::updater::Shared>()
+            .map(|shared| shared.0.clone())
+        {
+            subscriptions.push(cx.observe(&updater, |_, _, cx| cx.notify()));
+        }
         let recorder = cx.weak_entity();
         subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
             let _ = recorder.update(cx, |this, cx| {

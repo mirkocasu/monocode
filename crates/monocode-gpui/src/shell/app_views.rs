@@ -365,21 +365,14 @@ impl Shell {
                     inbox::Event::StartSession { item, prompt } => {
                         this.start_inbox_session(item.as_ref().clone(), prompt.clone(), cx);
                     }
+                    // The Inbox notifies on every keystroke and selection; the
+                    // shell shows only its unread mark.
+                    inbox::Event::UnreadChanged => {
+                        this.invalidate_chrome(cx);
+                        cx.notify();
+                    }
                 },
             ));
-            // The Inbox notifies on every keystroke and selection; the shell
-            // shows only its unread mark.
-            let mut shown = None;
-            self.app_view_events
-                .push(cx.observe(&view, move |this, inbox, cx| {
-                    let unread = inbox.read(cx).unread_count() > 0;
-                    if shown == Some(unread) {
-                        return;
-                    }
-                    shown = Some(unread);
-                    this.invalidate_chrome(cx);
-                    cx.notify();
-                }));
             self.app_view_events.push(cx.subscribe(
                 &connections,
                 |this, service, _: &Changed, cx| {

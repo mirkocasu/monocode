@@ -235,9 +235,6 @@ impl Shell {
                     this.error = Some(error.clone());
                 }
                 this.invalidate_chrome(cx);
-                if let Some(settings) = &this.settings {
-                    settings.update(cx, |_, cx| cx.notify());
-                }
                 cx.notify();
             },
         ));
@@ -1192,31 +1189,29 @@ impl Shell {
     fn bind_linked_activity(&mut self, cx: &mut Context<Self>) {
         self.observations.push(cx.subscribe(
             &self.notification_state.github,
-            |this, _, event, cx| {
-                match event {
-                    GithubActivityEvent::Acknowledged(seen) => {
-                        let seen = seen.clone();
-                        let store = this.store.clone();
-                        let previous = this.notification_state.linked_seen_writes.take();
-                        this.notification_state.linked_seen_writes =
-                            Some(cx.spawn(async move |_, cx| {
-                                if let Some(previous) = previous {
-                                    previous.await;
-                                }
-                                cx.background_executor()
-                                    .spawn(async move {
-                                        let _ = locked(&store)
-                                            .and_then(|s| github_activity::save_seen(&s, &seen));
-                                    })
-                                    .await;
-                            }));
-                    }
-                    GithubActivityEvent::Changed => {
-                        this.observe_linked_activity(cx);
-                        this.sync_linked_activity(cx);
-                    }
+            |this, _, event, cx| match event {
+                GithubActivityEvent::Acknowledged(seen) => {
+                    let seen = seen.clone();
+                    let store = this.store.clone();
+                    let previous = this.notification_state.linked_seen_writes.take();
+                    this.notification_state.linked_seen_writes =
+                        Some(cx.spawn(async move |_, cx| {
+                            if let Some(previous) = previous {
+                                previous.await;
+                            }
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let _ = locked(&store)
+                                        .and_then(|s| github_activity::save_seen(&s, &seen));
+                                })
+                                .await;
+                        }));
                 }
-                cx.notify();
+                GithubActivityEvent::Changed => {
+                    this.observe_linked_activity(cx);
+                    this.sync_linked_activity(cx);
+                    cx.notify();
+                }
             },
         ));
         let store = self.store.clone();
