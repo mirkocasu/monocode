@@ -2229,9 +2229,8 @@ impl Conversation {
     }
     fn toggle_menu(&mut self, kind: ComposerMenu, window: &mut Window, cx: &mut Context<Self>) {
         if kind == ComposerMenu::Model
-            && cx
-                .try_global::<crate::settings::Preferences>()
-                .is_some_and(|p| p.model_controls == "beside")
+            && crate::settings::Preferences::model_controls_in(cx)
+                == crate::settings::ModelControls::Beside
         {
             self.toggle_mono_models(window, cx);
             return;

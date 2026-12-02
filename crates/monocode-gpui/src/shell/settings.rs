@@ -405,10 +405,19 @@ impl Shell {
         prefs: crate::settings::Preferences,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.workspace.preferences == prefs {
+        let global_matches = cx.try_global::<crate::settings::Preferences>() == Some(&prefs);
+        if self.workspace.preferences == prefs && global_matches {
             return false;
         }
-        let old = std::mem::replace(&mut self.workspace.preferences, prefs.clone());
+        // Slider drags preview into `workspace.preferences` before commit, so
+        // recover the last committed value from the global when they already match.
+        let old = if self.workspace.preferences != prefs {
+            std::mem::replace(&mut self.workspace.preferences, prefs.clone())
+        } else {
+            cx.try_global::<crate::settings::Preferences>()
+                .cloned()
+                .unwrap_or_else(|| self.workspace.preferences.clone())
+        };
         crate::settings::Preferences::set(prefs, cx);
         self.apply_preferences(Some(&old), cx);
         true
@@ -1460,6 +1469,32 @@ mod tests {
                 shell.change_session_filter("clear", cx);
                 assert!(!shell.workspace.preferences.show_archived);
                 assert!(!cx.global::<crate::settings::Preferences>().show_archived);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn slider_preview_then_commit_updates_the_preferences_global(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        window
+            .update(cx, |shell, w, cx| {
+                shell.open_settings(Section::Appearance, w, cx);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        let track = visual.debug_bounds("settings-slider-hue").unwrap();
+        let y = track.center().y;
+        let mods = gpui::Modifiers::none();
+        visual.simulate_mouse_down(gpui::point(track.left(), y), gpui::MouseButton::Left, mods);
+        let away = gpui::point(track.right() + px(200.), y - px(200.));
+        visual.simulate_mouse_move(away, gpui::MouseButton::Left, mods);
+        visual.simulate_mouse_up(away, gpui::MouseButton::Left, mods);
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, cx| {
+                assert_eq!(shell.workspace.preferences.theme_hue, 360);
+                assert_eq!(cx.global::<crate::settings::Preferences>().theme_hue, 360);
             })
             .unwrap();
     }
