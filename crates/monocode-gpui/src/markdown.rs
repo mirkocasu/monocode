@@ -26,21 +26,76 @@ pub(crate) use page::Page;
 pub(crate) use search::{mark_row, mark_styles, row_text};
 pub(crate) use selection::{Selection, SelectionHost};
 
-#[derive(Clone, Debug, PartialEq, gpui::Action)]
-#[action(namespace = markdown, no_json)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LinkMenu {
     pub url: String,
     pub position: Point<Pixels>,
+    pub base: Option<String>,
 }
 
+#[derive(Default)]
+struct PendingLinkMenu {
+    seq: u64,
+    pending: Option<(gpui::WindowId, LinkMenu)>,
+}
+impl gpui::Global for PendingLinkMenu {}
+
 pub(crate) fn link_menu(url: &str, position: Point<Pixels>, window: &mut Window, cx: &mut App) {
-    window.dispatch_action(
-        Box::new(LinkMenu {
-            url: url.into(),
-            position,
-        }),
-        cx,
-    );
+    let seq = cx
+        .try_global::<PendingLinkMenu>()
+        .map_or(0, |pending| pending.seq)
+        .wrapping_add(1);
+    cx.set_global(PendingLinkMenu {
+        seq,
+        pending: Some((
+            window.window_handle().window_id(),
+            LinkMenu {
+                url: url.into(),
+                position,
+                base: None,
+            },
+        )),
+    });
+    // Discard an unclaimed request once this mouse-down dispatch finishes.
+    cx.defer(move |cx| {
+        if cx.has_global::<PendingLinkMenu>() {
+            let pending = cx.global_mut::<PendingLinkMenu>();
+            if pending.seq == seq {
+                pending.pending = None;
+            }
+        }
+    });
+}
+
+pub(crate) fn set_link_menu_base(base: &str, window: &Window, cx: &mut App) {
+    if base.is_empty() || !cx.has_global::<PendingLinkMenu>() {
+        return;
+    }
+    let window_id = window.window_handle().window_id();
+    let pending = cx.global_mut::<PendingLinkMenu>();
+    if let Some((id, menu)) = &mut pending.pending
+        && *id == window_id
+        && menu.base.is_none()
+    {
+        menu.base = Some(base.to_owned());
+    }
+}
+
+pub(crate) fn take_link_menu(window: &Window, cx: &mut App) -> Option<LinkMenu> {
+    if !cx.has_global::<PendingLinkMenu>() {
+        return None;
+    }
+    let window_id = window.window_handle().window_id();
+    let pending = cx.global_mut::<PendingLinkMenu>();
+    if pending
+        .pending
+        .as_ref()
+        .is_some_and(|(id, _)| *id == window_id)
+    {
+        pending.pending.take().map(|(_, menu)| menu)
+    } else {
+        None
+    }
 }
 
 fn activate_link(event: &ClickEvent, selection: Option<&Selection>) -> bool {
@@ -542,7 +597,6 @@ fn inline(
                 && let Some(ix) = menu_links.iter().position(|range| range.contains(&byte))
             {
                 link_menu(&urls[ix], event.position, window, cx);
-                cx.stop_propagation();
             }
         })
         .into_any_element();
@@ -638,7 +692,6 @@ fn rich_inline(
                             })
                             .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                                 link_menu(&menu_path, event.position, window, cx);
-                                cx.stop_propagation();
                             })
                             .child(crate::activity::file_icon(&text, 14.))
                     })
@@ -721,7 +774,6 @@ fn rich_inline(
                         .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                             if let Some(url) = &menu_link {
                                 link_menu(url, event.position, window, cx);
-                                cx.stop_propagation();
                             }
                         })
                         .into_any_element(),

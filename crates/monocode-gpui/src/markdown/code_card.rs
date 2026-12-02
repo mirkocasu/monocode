@@ -93,7 +93,6 @@ pub(crate) fn code_card(card: CodeCard) -> AnyElement {
                                     })
                                     .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                                         link_menu(&menu_path, event.position, window, cx);
-                                        cx.stop_propagation();
                                     })
                             })
                             .child(fence.label.clone()),

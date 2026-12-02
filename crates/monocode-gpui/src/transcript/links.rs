@@ -10,6 +10,10 @@ pub(super) struct State {
     error: Option<String>,
 }
 impl TranscriptView {
+    #[cfg(test)]
+    pub(crate) fn has_open_link_menu(&self) -> bool {
+        self.links.open.is_some()
+    }
     /// The rows `existing_or_located` reads, copied for a background lookup.
     pub(crate) fn link_hint_rows(&self) -> Vec<Row> {
         self.source[self.source.len().saturating_sub(HINT_ROWS)..].to_vec()
@@ -52,7 +56,6 @@ impl TranscriptView {
                 cx.notify();
             },
         ));
-        cx.stop_propagation();
         cx.notify();
     }
     fn run_link_action(

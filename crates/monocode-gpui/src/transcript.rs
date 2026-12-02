@@ -5777,7 +5777,15 @@ impl Render for TranscriptView {
             .key_context("TranscriptSelection")
             .track_focus(self.selection_focus.as_ref().unwrap())
             .on_action(cx.listener(Self::copy_selection))
-            .on_action(cx.listener(Self::open_link_menu))
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(|this, _, window, cx| {
+                    if let Some(request) = markdown::take_link_menu(window, cx) {
+                        this.open_link_menu(&request, window, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .capture_any_mouse_down(cx.listener(
                 |this, event: &gpui::MouseDownEvent, window, cx| {
                     if event.button == gpui::MouseButton::Right && this.links.open.is_none() {

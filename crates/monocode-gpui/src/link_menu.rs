@@ -4,9 +4,10 @@
 use crate::markdown::{self, LinkMenu};
 use crate::popover::{Anchor, Menu, MenuAction, MenuEvent, MenuItem, menu_popover};
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Entity, InteractiveElement, IntoElement,
-    ParentElement, Pixels, Point, Render, Role, StatefulInteractiveElement, Styled, Subscription,
-    Task, Window, div, prelude::*, px, rgb,
+    AnyElement, App, ClipboardItem, Context, DispatchPhase, Element, ElementId, Entity,
+    GlobalElementId, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Point, Position, Render, Role, Style, Subscription, Task, Window, div,
+    prelude::*, px, rgb,
 };
 use monocode_core::files;
 use monocode_core::transcript::{Role as RowRole, Row, message_text, tool_call};
@@ -242,6 +243,68 @@ pub(crate) fn error_toast(
         .into_any_element()
 }
 
+struct LinkMenuListener(Entity<LinkMenus>);
+impl IntoElement for LinkMenuListener {
+    type Element = Self;
+    fn into_element(self) -> Self {
+        self
+    }
+}
+impl Element for LinkMenuListener {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let style = Style {
+            position: Position::Absolute,
+            ..Default::default()
+        };
+        (window.request_layout(style, [], cx), ())
+    }
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: gpui::Bounds<Pixels>,
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: gpui::Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        let menus = self.0.clone();
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble
+                && event.button == MouseButton::Right
+                && let Some(request) = markdown::take_link_menu(window, cx)
+            {
+                menus.update(cx, |this, cx| this.show(&request, window, cx));
+                cx.stop_propagation();
+            }
+        });
+    }
+}
+
 /// The menu for links in hosts that have none of their own: documents,
 /// notes, skills, habit reports and release notes. Their links are already
 /// resolved against their folder.
@@ -252,16 +315,13 @@ pub(crate) struct LinkMenus {
 }
 impl LinkMenus {
     /// Answers `LinkMenu` for everything under `element`; a host with a
-    /// handler of its own below it takes the action first.
-    pub(crate) fn attach<E: InteractiveElement>(element: E, menus: &Entity<Self>) -> E {
-        let menus = menus.clone();
-        element.on_action(move |request: &LinkMenu, window, cx| {
-            menus.update(cx, |this, cx| this.show(request, window, cx));
-        })
+    /// handler of its own below it stops the right-click first.
+    pub(crate) fn attach<E: ParentElement>(element: E, menus: &Entity<Self>) -> E {
+        element.child(LinkMenuListener(menus.clone()))
     }
 
     fn show(&mut self, request: &LinkMenu, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(target) = Target::resolve(&request.url, None) else {
+        let Some(target) = Target::resolve(&request.url, request.base.as_deref()) else {
             return;
         };
         self.error = None;
@@ -343,13 +403,11 @@ mod tests {
     struct Host {
         menus: Entity<LinkMenus>,
         rows: Vec<markdown::MarkdownRow>,
-        focus: gpui::FocusHandle,
     }
     impl Render for Host {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             LinkMenus::attach(div().size_full(), &self.menus)
                 .id("host")
-                .track_focus(&self.focus)
                 .child(
                     markdown::document_column(&self.rows, "link-host")
                         .debug_selector(|| "link-host-document".into()),
@@ -365,7 +423,6 @@ mod tests {
                 cx.new(|cx| Host {
                     menus: cx.new(|_| LinkMenus::default()),
                     rows,
-                    focus: cx.focus_handle(),
                 })
             })
             .unwrap()
@@ -374,10 +431,6 @@ mod tests {
         let menus = window
             .read_with(&visual, |host, _| host.menus.clone())
             .unwrap();
-        let focus = window
-            .read_with(&visual, |host, _| host.focus.clone())
-            .unwrap();
-        visual.update(|window, cx| window.focus(&focus, cx));
         visual.refresh().unwrap();
         (visual, menus)
     }
@@ -406,5 +459,86 @@ mod tests {
         );
         visual.run_until_parked();
         assert!(!menus.read_with(&visual, |menus, _| menus.is_open()));
+    }
+
+    #[gpui::test]
+    fn right_clicking_a_page_link_while_a_transcript_has_focus_opens_the_shared_menu_with_relative_copy(
+        cx: &mut TestAppContext,
+    ) {
+        struct Split {
+            menus: Entity<LinkMenus>,
+            transcript: Entity<crate::transcript::TranscriptView>,
+            page: Entity<markdown::Page>,
+        }
+        impl Render for Split {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                LinkMenus::attach(div().size_full().flex(), &self.menus)
+                    .child(
+                        div()
+                            .w(px(300.))
+                            .h_full()
+                            .debug_selector(|| "split-transcript".into())
+                            .child(self.transcript.clone()),
+                    )
+                    .child(
+                        div()
+                            .w(px(400.))
+                            .h_full()
+                            .debug_selector(|| "split-page".into())
+                            .child(self.page.clone()),
+                    )
+                    .child(self.menus.clone())
+            }
+        }
+        let window = cx.update(|cx| {
+            cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
+                        gpui::point(px(0.), px(0.)),
+                        gpui::size(px(700.), px(400.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|cx| Split {
+                        menus: cx.new(|_| LinkMenus::default()),
+                        transcript: cx.new(|_| crate::transcript::TranscriptView::new()),
+                        page: cx
+                            .new(|_| markdown::Page::new("[src/a.rs](src/a.rs)", Some("/project"))),
+                    })
+                },
+            )
+            .unwrap()
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let transcript = visual.debug_bounds("split-transcript").unwrap();
+        visual.simulate_mouse_down(transcript.center(), MouseButton::Right, Default::default());
+        visual.run_until_parked();
+        visual.update(|window, cx| assert!(window.focused(cx).is_some()));
+
+        let page = visual.debug_bounds("split-page").unwrap();
+        visual.simulate_mouse_down(
+            page.origin + gpui::point(px(44.), px(44.)),
+            MouseButton::Right,
+            Default::default(),
+        );
+        visual.run_until_parked();
+        let (menu_open, transcript_open) = window
+            .read_with(&visual, |split, cx| {
+                (
+                    split.menus.read(cx).is_open(),
+                    split.transcript.read(cx).has_open_link_menu(),
+                )
+            })
+            .unwrap();
+        assert!(menu_open);
+        assert!(!transcript_open);
+        assert!(
+            visual
+                .debug_bounds("menu-action-copy-relative-path")
+                .is_some()
+        );
     }
 }
