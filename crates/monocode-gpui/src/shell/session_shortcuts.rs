@@ -9,18 +9,8 @@ impl Shell {
         if self.archive_shortcut_held {
             return;
         }
-        if self.app_view_open()
-            || self.settings.is_some()
-            || self.app_search.is_some()
-            || self.mono_active(cx)
-            || self.quick_open.is_some()
-            || self.image_lightbox.is_some()
-            || self.menu.is_some()
-            || self.renaming.is_some()
-            || self.link_dialog.is_some()
-            || self.action_dialog.is_some()
-            || self.background_dialog.is_some()
-            || self.resources.read(cx).is_open()
+        if self.workspace_covered(cx)
+            || self.overlay_open(cx)
             || self.review_focused
             || self.dock_focused(window, cx).is_some()
         {
@@ -200,6 +190,103 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 assert!(!shell.sessions[&active].read(cx).summary().archived)
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn archive_shortcut_does_nothing_under_any_overlay(cx: &mut TestAppContext) {
+        setup(cx);
+        type Opener = fn(&mut Shell, i64, &mut Window, &mut Context<Shell>);
+        let overlays: [(&str, Opener); 13] = [
+            ("quick open", |shell, _, w, cx| {
+                shell.open_quick_open(false, w, cx)
+            }),
+            ("search panel", |shell, _, w, cx| {
+                shell.workspace.preferences.search_panel = true;
+                shell.open_app_search(w, cx);
+            }),
+            ("remote projects", |shell, _, w, cx| {
+                shell.open_remote_project(w, cx)
+            }),
+            ("image lightbox", |_, _, w, cx| {
+                w.dispatch_action(
+                    Box::new(crate::image_lightbox::Open {
+                        source: crate::image_lightbox::Source::Embedded {
+                            data: "".into(),
+                            mime: "image/png".into(),
+                        },
+                        alt: "".into(),
+                    }),
+                    cx,
+                );
+            }),
+            ("menu", |shell, _, w, cx| {
+                shell.open_menu(
+                    MenuTarget::NewTab,
+                    Anchor::Point(gpui::point(px(10.), px(10.))),
+                    w,
+                    cx,
+                )
+            }),
+            ("rename", |shell, _, w, cx| shell.rename_sidebar_item(w, cx)),
+            ("link dialog", |shell, id, w, cx| {
+                shell.run_session_menu(id, "link-work-item", w, cx)
+            }),
+            ("action dialog", |shell, _, w, cx| {
+                shell.open_action_dialog(None, w, cx)
+            }),
+            ("background dialog", |shell, _, w, cx| {
+                shell.open_background_dialog("/work/monocode".into(), w, cx)
+            }),
+            ("folder picker", |shell, id, w, cx| {
+                shell.open_folder_picker(id, AnchorSlot::default(), w, cx)
+            }),
+            ("what's new", |shell, _, _, cx| {
+                shell.open_whats_new("1.0.0".into(), cx)
+            }),
+            ("resources", |shell, _, w, cx| {
+                shell.resources.update(cx, |r, cx| r.open(w, cx))
+            }),
+            ("settings", |shell, _, w, cx| {
+                shell.open_settings(crate::settings::Section::General, w, cx)
+            }),
+        ];
+        for (name, open) in overlays {
+            let (window, _, active) = super::super::tests::window(cx);
+            window
+                .update(cx, |shell, window, cx| {
+                    shell.open(active, window, cx);
+                    open(shell, active, window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .update(cx, |shell, window, cx| {
+                    shell.archive_active_session(window, cx)
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .update(cx, |shell, _, cx| {
+                    assert!(
+                        !shell.sessions[&active].read(cx).summary().archived,
+                        "archived under {name}"
+                    );
+                })
+                .unwrap();
+        }
+        let (window, _, active) = super::super::tests::window(cx);
+        window
+            .update(cx, |shell, window, cx| {
+                shell.open(active, window, cx);
+                shell.archive_active_session(window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                assert!(shell.sessions.summary(active).unwrap().archived)
             })
             .unwrap();
     }

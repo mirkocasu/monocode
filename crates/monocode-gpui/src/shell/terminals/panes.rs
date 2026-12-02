@@ -6,7 +6,7 @@ use super::*;
 use crate::ui::icon;
 
 /// The pointer's ghost while a terminal is dragged.
-pub(super) fn terminal_drag_ghost(position: Point<Pixels>, title: String) -> AnyElement {
+pub(in crate::shell) fn terminal_drag_ghost(position: Point<Pixels>, title: String) -> AnyElement {
     div()
         .absolute()
         .left(position.x + px(14.))
@@ -30,58 +30,25 @@ pub(super) fn terminal_drag_ghost(position: Point<Pixels>, title: String) -> Any
 }
 
 impl Shell {
-    pub(super) fn prune_terminal_panes(&mut self) {
+    pub(in crate::shell) fn prune_terminal_panes(&mut self) {
         for pane in self.workspace.prune_terminal_panes() {
-            self.terminal_pane_views.remove(&pane);
+            self.terminals.panes.remove(&pane);
         }
     }
-    /// Pane and title-tab closes must ask before dropping a running shell,
-    /// just like closing a terminal in the dock.
-    pub(super) fn confirm_close_terminal_panes(
+    /// Pane and title-tab closes ask before dropping a running shell, just
+    /// like closing a terminal in the dock.
+    pub(in crate::shell) fn confirm_close_terminal_panes(
         &mut self,
         panes: &[i64],
         window: &mut Window,
         cx: &mut Context<Self>,
         close: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        let running = panes
+        let terminals = panes
             .iter()
-            .filter_map(|pane| self.terminal_pane_views.get(pane))
-            .filter_map(|terminal| {
-                let terminal = terminal.read(cx);
-                let process = terminal.foreground.as_deref()?;
-                Some((basename(&terminal.cwd), process.to_owned()))
-            })
+            .filter_map(|pane| self.terminals.panes.get(pane).cloned())
             .collect::<Vec<_>>();
-        let message = match running.as_slice() {
-            [] => {
-                close(self, window, cx);
-                return;
-            }
-            [(label, process)] => {
-                format!("\"{process}\" is still running in {label}. Close this terminal anyway?")
-            }
-            many => format!(
-                "These terminals are still running:\n{}\n\nClose them anyway?",
-                many.iter()
-                    .map(|(label, process)| format!("• {label} ({process})"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            ),
-        };
-        let answer = window.prompt(
-            gpui::PromptLevel::Critical,
-            &message,
-            None,
-            &["Close", "Cancel"],
-            cx,
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            if matches!(answer.await, Ok(0)) {
-                let _ = this.update_in(cx, close);
-            }
-        })
-        .detach();
+        self.confirm_close_terminals(terminals, CLOSE_ANYWAY, window, cx, close);
     }
 
     /// A terminal pane's shell, reopened in its directory after a restart.
@@ -90,19 +57,20 @@ impl Shell {
         pane: i64,
         cx: &mut Context<Self>,
     ) -> Option<Entity<Terminal>> {
-        if let Some(view) = self.terminal_pane_views.get(&pane) {
+        if let Some(view) = self.terminals.panes.get(&pane) {
             return Some(view.clone());
         }
         let cwd = self.workspace.terminal_pane(pane)?.cwd.clone();
         let view = self.spawn_terminal(cwd, cx);
-        self.terminal_pane_views.insert(pane, view.clone());
+        self.terminals.panes.insert(pane, view.clone());
         Some(view)
     }
 
-    pub(super) fn terminal_pane_title(&self, pane: i64, cx: &App) -> Option<String> {
+    pub(in crate::shell) fn terminal_pane_title(&self, pane: i64, cx: &App) -> Option<String> {
         let state = self.workspace.terminal_pane(pane)?;
         Some(
-            self.terminal_pane_views
+            self.terminals
+                .panes
                 .get(&pane)
                 .map(|t| t.read(cx).title.clone())
                 .filter(|t| !t.is_empty())
@@ -112,7 +80,11 @@ impl Shell {
 
     /// The title a dragged dock tab or terminal pane carries under the
     /// pointer; None for anything else.
-    pub(super) fn dragged_terminal_title(&self, source: DragSource, cx: &App) -> Option<String> {
+    pub(in crate::shell) fn dragged_terminal_title(
+        &self,
+        source: DragSource,
+        cx: &App,
+    ) -> Option<String> {
         match source {
             DragSource::DockTerminal(ix) => self
                 .dock_terminal_at(&self.workspace.project, ix)
@@ -137,7 +109,7 @@ impl Shell {
 
     /// A dock tab dropped on a pane edge or on the title strip leaves the
     /// dock with its shell. Anywhere else it stays in the dock.
-    pub(super) fn drop_dock_terminal(
+    pub(in crate::shell) fn drop_dock_terminal(
         &mut self,
         ix: usize,
         over: Option<(PaneTarget, Edge)>,
@@ -165,19 +137,19 @@ impl Shell {
             return;
         }
         let before = self.active_leaves();
-        self.terminals.remove(&term_id);
-        self.dock_shifts.remove(&terminal.entity_id());
+        self.terminals.dock.remove(&term_id);
+        self.terminals.shifts.remove(&terminal.entity_id());
         if self.workspace.dock_close_terminal(&project, term_id) == Some(false) {
             self.slide_dock(false, cx);
             // The panel's Terminal tab is never left empty: a fresh shell
             // takes the place of the one pulled out, and the panel stays.
-            if self.terminal_in_panel(cx) {
+            if self.terminal_placement(cx) == Placement::Panel {
                 self.ensure_panel_terminal(cx);
             }
         }
         let cwd = terminal.read(cx).cwd.clone();
         let pane = self.workspace.add_terminal_pane(owner, cwd);
-        self.terminal_pane_views.insert(pane, terminal);
+        self.terminals.panes.insert(pane, terminal);
         if let Some(to) = insert {
             self.workspace.open(pane);
             self.reorder_title_tab(&TitleTab::Session(pane), to, cx);
@@ -192,7 +164,11 @@ impl Shell {
 
     /// Title bar placement: a fresh shell opens as its own title tab. With
     /// no session to borrow a scope from, it opens in the dock instead.
-    pub(super) fn new_title_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn new_title_terminal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(owner) = self.terminal_owner() else {
             self.new_terminal(window, cx);
             return;
@@ -200,7 +176,7 @@ impl Shell {
         let cwd = self.terminal_cwd(cx);
         let terminal = self.spawn_terminal(cwd.clone(), cx);
         let pane = self.workspace.add_terminal_pane(owner, cwd);
-        self.terminal_pane_views.insert(pane, terminal);
+        self.terminals.panes.insert(pane, terminal);
         self.workspace.open(pane);
         self.pane_motion = None;
         self.fit_sidebar(cx);
@@ -209,7 +185,11 @@ impl Shell {
 
     /// Title bar placement, cmd-shift-j: a fresh shell as a pane beside the
     /// focused one. With no focused pane it opens as its own title tab.
-    pub(super) fn split_title_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn split_title_terminal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.app_view_open() {
             return;
         }
@@ -224,7 +204,7 @@ impl Shell {
         let cwd = self.terminal_cwd(cx);
         let terminal = self.spawn_terminal(cwd.clone(), cx);
         let pane = self.workspace.add_terminal_pane(owner, cwd);
-        self.terminal_pane_views.insert(pane, terminal);
+        self.terminals.panes.insert(pane, terminal);
         let before = self.active_leaves();
         self.workspace.split(pane, SplitDir::Right);
         self.begin_pane_motion(before, cx);
@@ -233,7 +213,7 @@ impl Shell {
     }
 
     /// Focus a terminal pane, showing the tab that holds it.
-    pub(super) fn open_terminal_pane(
+    pub(in crate::shell) fn open_terminal_pane(
         &mut self,
         pane: i64,
         window: &mut Window,
@@ -269,7 +249,7 @@ impl Shell {
     }
 
     /// The focused terminal pane's shell takes the keyboard.
-    pub(super) fn focus_terminal_pane(
+    pub(in crate::shell) fn focus_terminal_pane(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -289,7 +269,7 @@ impl Shell {
     }
 
     /// A terminal pane: its split header over the shell.
-    pub(super) fn terminal_pane_surface(
+    pub(in crate::shell) fn terminal_pane_surface(
         &mut self,
         pane: i64,
         split: Option<f32>,
@@ -402,7 +382,7 @@ mod tests {
             let (window, mut visual, owner, pane) = title_terminal(cx, split);
             let terminal = window
                 .update(&mut visual, |shell, _, cx| {
-                    let terminal = shell.terminal_pane_views[&pane].clone();
+                    let terminal = shell.terminals.panes[&pane].clone();
                     terminal.update(cx, |terminal, _| terminal.foreground = Some("sleep".into()));
                     terminal.downgrade()
                 })
@@ -416,10 +396,7 @@ mod tests {
                     .update(&mut visual, |shell, _, _| {
                         assert_eq!(shell.workspace.active, Some(pane));
                         assert!(shell.workspace.tab_of(pane).is_some());
-                        assert_eq!(
-                            shell.terminal_pane_views[&pane],
-                            terminal.upgrade().unwrap()
-                        );
+                        assert_eq!(shell.terminals.panes[&pane], terminal.upgrade().unwrap());
                     })
                     .unwrap();
                 visual.simulate_prompt_answer(answer);
@@ -429,7 +406,7 @@ mod tests {
                     .update(&mut visual, |shell, _, _| {
                         let kept = answer == "Cancel";
                         assert_eq!(shell.workspace.is_terminal_pane(pane), kept);
-                        assert_eq!(shell.terminal_pane_views.contains_key(&pane), kept);
+                        assert_eq!(shell.terminals.panes.contains_key(&pane), kept);
                         assert_eq!(terminal.upgrade().is_some(), kept);
                         assert!(shell.workspace.tab_of(owner).is_some());
                     })
@@ -448,7 +425,7 @@ mod tests {
             window
                 .update(&mut visual, |shell, _, _| {
                     assert!(!shell.workspace.is_terminal_pane(pane));
-                    assert!(!shell.terminal_pane_views.contains_key(&pane));
+                    assert!(!shell.terminals.panes.contains_key(&pane));
                     assert!(shell.workspace.tab_of(owner).is_some());
                 })
                 .unwrap();
@@ -465,7 +442,7 @@ mod tests {
                 shell.new_title_terminal(w, cx);
                 let other = shell.workspace.active.unwrap();
                 for (id, process) in [(pane, "sleep"), (other, "vite")] {
-                    shell.terminal_pane_views[&id]
+                    shell.terminals.panes[&id]
                         .update(cx, |terminal, _| terminal.foreground = Some(process.into()));
                 }
                 (shell.visible_tabs(cx), other)
@@ -492,10 +469,10 @@ mod tests {
                     if answer == "Cancel" {
                         assert_eq!(shell.visible_tabs(cx), tabs);
                         assert_eq!(shell.workspace.active, Some(other));
-                        assert_eq!(shell.terminal_pane_views.len(), 2);
+                        assert_eq!(shell.terminals.panes.len(), 2);
                     } else {
                         assert_eq!(shell.workspace.terminal_panes().count(), 0);
-                        assert!(shell.terminal_pane_views.is_empty());
+                        assert!(shell.terminals.panes.is_empty());
                         assert!(shell.workspace.tab_of(pane).is_none());
                         assert!(shell.workspace.tab_of(other).is_none());
                     }
@@ -509,12 +486,12 @@ mod tests {
         let (window, mut visual, owner, pane) = title_terminal(cx, true);
         window
             .update(&mut visual, |shell, w, cx| {
-                shell.terminal_pane_views[&pane]
+                shell.terminals.panes[&pane]
                     .update(cx, |terminal, _| terminal.foreground = Some("sleep".into()));
                 shell.close_pane(owner, w, cx);
                 assert!(shell.workspace.tab_of(owner).is_none());
                 assert!(shell.workspace.tab_of(pane).is_some());
-                assert!(shell.terminal_pane_views.contains_key(&pane));
+                assert!(shell.terminals.panes.contains_key(&pane));
             })
             .unwrap();
         visual.run_until_parked();
@@ -539,7 +516,7 @@ mod tests {
                 let (&pane, state) = shell.workspace.terminal_panes().next().unwrap();
                 assert_eq!(state.owner, b);
                 // The very shell moved; nothing was respawned.
-                assert_eq!(shell.terminal_pane_views[&pane].entity_id(), shell_id);
+                assert_eq!(shell.terminals.panes[&pane].entity_id(), shell_id);
                 assert!(shell.live_terminals().is_empty());
                 assert!(!shell.workspace.dock(&project).unwrap().open);
                 let tab = shell.workspace.tab_of(pane).unwrap();
@@ -556,7 +533,7 @@ mod tests {
             .update(&mut visual, |shell, w, cx| {
                 shell.close_pane(pane, w, cx);
                 assert_eq!(shell.workspace.terminal_panes().count(), 0);
-                assert!(shell.terminal_pane_views.is_empty());
+                assert!(shell.terminals.panes.is_empty());
                 assert_eq!(
                     shell
                         .workspace
@@ -579,7 +556,7 @@ mod tests {
         window
             .update(&mut visual, |shell, _, cx| {
                 let (&pane, _) = shell.workspace.terminal_panes().next().unwrap();
-                assert_eq!(shell.terminal_pane_views[&pane].entity_id(), shell_id);
+                assert_eq!(shell.terminals.panes[&pane].entity_id(), shell_id);
                 assert!(shell.live_terminals().is_empty());
                 assert_eq!(shell.workspace.tab_of(pane), Some(pane));
                 assert!(!shell.workspace.layout(pane).is_split());
@@ -617,7 +594,7 @@ mod tests {
                         Some(edge) => (Some((PaneTarget::Pane(b), edge)), None),
                     };
                     shell.drop_dock_terminal(0, over, insert, w, cx);
-                    assert!(shell.terminal_pane_views.values().any(|t| *t == pulled));
+                    assert!(shell.terminals.panes.values().any(|t| *t == pulled));
                     // The panel stays open on a new shell.
                     assert!(shell.workspace.right_panel_open);
                     let panel = shell.right_panel.clone().unwrap();
@@ -724,7 +701,7 @@ mod tests {
                 assert!(first.iter().all(|p| shell.workspace.is_terminal_pane(*p)));
                 // Back at the bottom, cmd-j toggles the dock again.
                 shell.workspace.preferences.set_terminal_placement("bottom");
-                assert!(!shell.terminal_in_title());
+                assert_eq!(shell.terminal_placement(cx), Placement::Dock);
             })
             .unwrap();
     }

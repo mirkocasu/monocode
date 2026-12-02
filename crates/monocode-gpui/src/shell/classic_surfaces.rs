@@ -4,11 +4,7 @@ use crate::ui::{icon, icon_button};
 
 impl Shell {
     pub(super) fn classic_surface_open(&self, cx: &App) -> bool {
-        self.workspace.classic_layout
-            && (self.settings.is_some()
-                || self.app_view_open()
-                || self.search_page()
-                || self.mono_active(cx))
+        self.workspace.classic_layout && self.workspace_covered(cx)
     }
 
     pub(super) fn session_sidebar_available(&self, cx: &App) -> bool {
