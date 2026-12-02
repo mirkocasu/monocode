@@ -340,13 +340,16 @@ mod tests {
     ) {
         let picker = cx.new(|cx| ColorPicker::new(0xff0000, cx));
         let picks = std::rc::Rc::new(std::cell::Cell::new(0));
+        let last = std::rc::Rc::new(std::cell::Cell::new(0u32));
         let count = picks.clone();
+        let picked = last.clone();
         let _subscription = cx.update(|cx| {
             cx.subscribe(&picker, move |picker, event: &Picked, cx| {
                 let next = count.get() + 1;
                 // Fail promptly if the old feedback loop comes back.
                 assert!(next <= 2, "a mirrored color change must settle");
                 count.set(next);
+                picked.set(event.0);
                 picker.update(cx, |picker, cx| picker.set_color(event.0, cx));
             })
         });
@@ -363,7 +366,7 @@ mod tests {
                 .update(cx, |field, cx| field.set_text("#37beb4".into(), cx));
         });
         assert_eq!(picks.get(), 2);
-        assert_eq!(picker.read_with(cx, |picker, _| picker.hsv.hex()), 0x37beb4);
+        assert_eq!(last.get(), 0x37beb4);
     }
 
     #[test]

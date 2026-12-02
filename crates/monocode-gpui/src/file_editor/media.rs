@@ -1022,6 +1022,9 @@ mod tests {
                 assert!((m.scale() - old_scale).abs() < 0.001);
             })
             .unwrap();
+    }
+    #[test]
+    fn file_sizes_keep_one_decimal_only_below_ten_units() {
         assert_eq!(file_size(1024), "1.0 KB");
         assert_eq!(file_size(24 * 1024), "24 KB");
     }

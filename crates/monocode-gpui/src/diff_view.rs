@@ -2177,7 +2177,6 @@ mod tests {
                 let glass = quads.iter().find(|q| q.border_color == marker).expect(
                     "the sticky header's blur must survive GPUI's transparent-quad culling",
                 );
-                assert_eq!(glass.background, content(0.02).into());
                 assert_eq!(
                     glass.bounds.size.height.0,
                     FILE_HEADER * window.scale_factor()

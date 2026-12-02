@@ -154,6 +154,16 @@ pub(crate) fn configure_project(
     system_light: bool,
     animate: bool,
 ) -> bool {
+    configure_project_at(p, project, system_light, animate, std::time::Instant::now())
+}
+
+fn configure_project_at(
+    p: &ThemeInput<'_>,
+    project: Option<&monocode_core::project_appearance::ProjectTheme>,
+    system_light: bool,
+    animate: bool,
+    now: std::time::Instant,
+) -> bool {
     let light = light_theme(p.theme, system_light);
     let (workspace_theme, accent_color, hue, saturation, dark_lightness) = match project {
         Some(t) => (
@@ -209,7 +219,6 @@ pub(crate) fn configure_project(
         diff_strong: p.diff_palette == DiffPalette::HighContrast,
         syntax: syntax_palette(workspace_theme, light),
     };
-    let now = std::time::Instant::now();
     if TARGET.with(|t| t.replace(Some(tokens))) != Some(tokens) {
         let shown = TOKENS.with(|t| *t.borrow());
         // A light/dark flip repaints too much at once to blend well.
@@ -679,12 +688,23 @@ mod composer_tests {
             saturation: 40,
             ..Default::default()
         };
-        assert!(configure_project(&input, Some(&theme), false, true));
+        let start = std::time::Instant::now();
+        assert!(configure_project_at(
+            &input,
+            Some(&theme),
+            false,
+            true,
+            start
+        ));
         assert!(tweening());
         // The blend starts from the colors on screen.
         assert_eq!(accent_color(), app_accent);
-        std::thread::sleep(TWEEN_LENGTH);
-        configure_project(&input, Some(&theme), false, true);
+        configure_project_at(&input, Some(&theme), false, true, start + TWEEN_LENGTH / 2);
+        assert!(tweening());
+        let halfway = accent_color();
+        assert_ne!(halfway, app_accent);
+        assert_ne!(halfway, rgb(0xef4444).into());
+        configure_project_at(&input, Some(&theme), false, true, start + TWEEN_LENGTH);
         assert!(!tweening());
         assert_eq!(accent_color(), rgb(0xef4444).into());
         assert_eq!(picked_accent(), rgb(0xef4444).into());

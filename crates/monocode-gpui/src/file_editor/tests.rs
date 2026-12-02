@@ -1,19 +1,17 @@
 use super::*;
+use crate::shell::scratch_dir::ScratchDir;
 use gpui::{EntityInputHandler, TestAppContext};
 
 #[gpui::test]
 fn replace_is_one_undo_and_autosave_formats_with_original_encoding(cx: &mut TestAppContext) {
-    let path = std::env::temp_dir().join(format!(
-        "monocode-editor-parity-{}.json",
-        std::process::id()
-    ));
+    let scratch = ScratchDir::new("editor");
+    let path = scratch.join("editor-parity.json");
     let original = "\u{feff}{\"word\":\"hello\",\"other\":\"hello\"}\r\n";
     std::fs::write(&path, original).unwrap();
     cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
     let window = cx.update(|cx| {
         cx.open_window(Default::default(), |_, cx| {
-            let git = cx
-                .new(|cx| ProjectGit::new(std::env::temp_dir().to_string_lossy().into_owned(), cx));
+            let git = cx.new(|cx| ProjectGit::new(scratch.to_string_lossy().into_owned(), cx));
             cx.new(|cx| FileEditor::new(path.to_string_lossy().into_owned(), git, cx))
         })
         .unwrap()
@@ -62,7 +60,8 @@ fn replace_is_one_undo_and_autosave_formats_with_original_encoding(cx: &mut Test
     cx.run_until_parked();
     cx.update(|cx| cx.update_global::<crate::settings::Preferences, _>(|p, _| p.autosave = true));
     cx.run_until_parked();
-    cx.executor().advance_clock(Duration::from_millis(999));
+    cx.executor()
+        .advance_clock(AUTOSAVE_DELAY - Duration::from_millis(1));
     cx.run_until_parked();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     cx.executor().advance_clock(Duration::from_millis(1));
@@ -74,15 +73,12 @@ fn replace_is_one_undo_and_autosave_formats_with_original_encoding(cx: &mut Test
     window
         .update(cx, |e, _, _| assert!(!e.dirty && !e.saving))
         .unwrap();
-    std::fs::remove_file(path).unwrap();
 }
 
 #[gpui::test]
 fn autosave_refuses_external_edits_even_before_the_file_poll(cx: &mut TestAppContext) {
-    let path = std::env::temp_dir().join(format!(
-        "monocode-autosave-conflict-{}.txt",
-        std::process::id()
-    ));
+    let scratch = ScratchDir::new("editor");
+    let path = scratch.join("autosave-conflict.txt");
     std::fs::write(&path, "original\n").unwrap();
     cx.update(|cx| {
         cx.set_global(crate::settings::Preferences::from(
@@ -94,8 +90,7 @@ fn autosave_refuses_external_edits_even_before_the_file_poll(cx: &mut TestAppCon
     });
     let window = cx.update(|cx| {
         cx.open_window(Default::default(), |_, cx| {
-            let git = cx
-                .new(|cx| ProjectGit::new(std::env::temp_dir().to_string_lossy().into_owned(), cx));
+            let git = cx.new(|cx| ProjectGit::new(scratch.to_string_lossy().into_owned(), cx));
             cx.new(|cx| FileEditor::new(path.to_string_lossy().into_owned(), git, cx))
         })
         .unwrap()
@@ -109,7 +104,7 @@ fn autosave_refuses_external_edits_even_before_the_file_poll(cx: &mut TestAppCon
         .unwrap();
     cx.run_until_parked();
     std::fs::write(&path, "external\n").unwrap();
-    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.executor().advance_clock(AUTOSAVE_DELAY);
     cx.run_until_parked();
     window
         .update(cx, |e, _, _| {
@@ -118,19 +113,17 @@ fn autosave_refuses_external_edits_even_before_the_file_poll(cx: &mut TestAppCon
         })
         .unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "external\n");
-    std::fs::remove_file(path).unwrap();
 }
 
 #[gpui::test]
 fn saving_a_clean_file_still_applies_the_format_on_save_preference(cx: &mut TestAppContext) {
-    let path =
-        std::env::temp_dir().join(format!("monocode-clean-format-{}.json", std::process::id()));
+    let scratch = ScratchDir::new("editor");
+    let path = scratch.join("clean-format.json");
     std::fs::write(&path, "{\"value\":1}").unwrap();
     cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
     let window = cx.update(|cx| {
         cx.open_window(Default::default(), |_, cx| {
-            let git = cx
-                .new(|cx| ProjectGit::new(std::env::temp_dir().to_string_lossy().into_owned(), cx));
+            let git = cx.new(|cx| ProjectGit::new(scratch.to_string_lossy().into_owned(), cx));
             cx.new(|cx| FileEditor::new(path.to_string_lossy().into_owned(), git, cx))
         })
         .unwrap()
@@ -147,15 +140,14 @@ fn saving_a_clean_file_still_applies_the_format_on_save_preference(cx: &mut Test
         std::fs::read_to_string(&path).unwrap(),
         "{ \"value\": 1 }\n"
     );
-    std::fs::remove_file(path).unwrap();
 }
 
 fn open(cx: &mut TestAppContext, path: &std::path::Path) -> gpui::WindowHandle<FileEditor> {
     let file = path.to_string_lossy().into_owned();
     cx.update(|cx| {
         cx.open_window(Default::default(), |_, cx| {
-            let git = cx
-                .new(|cx| ProjectGit::new(std::env::temp_dir().to_string_lossy().into_owned(), cx));
+            let root = path.parent().unwrap().to_string_lossy().into_owned();
+            let git = cx.new(|cx| ProjectGit::new(root, cx));
             cx.new(|cx| FileEditor::new(file, git, cx))
         })
         .unwrap()
@@ -164,7 +156,8 @@ fn open(cx: &mut TestAppContext, path: &std::path::Path) -> gpui::WindowHandle<F
 
 #[gpui::test]
 fn a_save_whose_text_was_replaced_by_a_load_fails_and_ends(cx: &mut TestAppContext) {
-    let path = std::env::temp_dir().join(format!("monocode-save-swap-{}.txt", std::process::id()));
+    let scratch = ScratchDir::new("editor");
+    let path = scratch.join("save-swap.txt");
     std::fs::write(&path, "text\n").unwrap();
     cx.update(|cx| {
         cx.set_global(crate::settings::Preferences::from(
@@ -203,13 +196,12 @@ fn a_save_whose_text_was_replaced_by_a_load_fails_and_ends(cx: &mut TestAppConte
     cx.run_until_parked();
     window.update(cx, |e, _, _| assert!(!e.saving)).unwrap();
     assert!(failed.get());
-    std::fs::remove_file(path).unwrap();
 }
 
 #[gpui::test]
 fn polls_of_an_unchanged_file_notify_nobody_and_loads_switch_modes(cx: &mut TestAppContext) {
-    let path = std::env::temp_dir().join(format!("monocode-modes-{}.bin", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let scratch = ScratchDir::new("editor");
+    let path = scratch.join("modes.bin");
     let window = open(cx, &path);
     cx.run_until_parked();
     let editor = window.root(cx).unwrap();
@@ -250,7 +242,6 @@ fn polls_of_an_unchanged_file_notify_nobody_and_loads_switch_modes(cx: &mut Test
     notified.set(0);
     poll(cx, false);
     // A read error leaves the placeholder that is up.
-    std::fs::remove_file(&path).unwrap();
     poll(cx, false);
     assert_eq!(body(cx), "unsupported");
     assert_eq!((notified.get(), events.get()), (0, 0));
@@ -263,7 +254,6 @@ fn polls_of_an_unchanged_file_notify_nobody_and_loads_switch_modes(cx: &mut Test
     assert_eq!(body(cx), "image");
     notified.set(0);
     poll(cx, false);
-    std::fs::remove_file(&path).unwrap();
     poll(cx, false);
     assert_eq!(body(cx), "image");
     assert_eq!((notified.get(), events.get()), (0, 0));
@@ -281,12 +271,12 @@ fn polls_of_an_unchanged_file_notify_nobody_and_loads_switch_modes(cx: &mut Test
             assert!(e.input.read(cx).text().as_ref() == "again\n");
         })
         .unwrap();
-    std::fs::remove_file(path).unwrap();
 }
 
 #[gpui::test]
 fn autosave_waits_for_composition_without_rearming_its_timer(cx: &mut TestAppContext) {
-    let path = std::env::temp_dir().join(format!("monocode-ime-save-{}.txt", std::process::id()));
+    let scratch = ScratchDir::new("editor");
+    let path = scratch.join("ime-save.txt");
     std::fs::write(&path, "a\n").unwrap();
     cx.update(|cx| {
         cx.set_global(crate::settings::Preferences::from(
@@ -307,7 +297,7 @@ fn autosave_waits_for_composition_without_rearming_its_timer(cx: &mut TestAppCon
         })
         .unwrap();
     cx.run_until_parked();
-    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.executor().advance_clock(AUTOSAVE_DELAY);
     cx.run_until_parked();
     window
         .update(cx, |e, _, _| {
@@ -322,15 +312,15 @@ fn autosave_waits_for_composition_without_rearming_its_timer(cx: &mut TestAppCon
         })
         .unwrap();
     cx.run_until_parked();
-    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.executor().advance_clock(AUTOSAVE_DELAY);
     cx.run_until_parked();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "かa\n");
-    std::fs::remove_file(path).unwrap();
 }
 
 #[gpui::test]
 fn quick_edits_share_one_analysis_pass_after_the_one_in_flight(cx: &mut TestAppContext) {
-    let path = std::env::temp_dir().join(format!("monocode-passes-{}.rs", std::process::id()));
+    let scratch = ScratchDir::new("editor");
+    let path = scratch.join("passes.rs");
     std::fs::write(&path, "fn a() {}\n").unwrap();
     let window = open(cx, &path);
     cx.run_until_parked();
@@ -353,12 +343,12 @@ fn quick_edits_share_one_analysis_pass_after_the_one_in_flight(cx: &mut TestAppC
             assert!(!input.editor_analysis().tokens.is_empty());
         })
         .unwrap();
-    std::fs::remove_file(path).unwrap();
 }
 
 #[gpui::test]
 fn a_long_hidden_tab_lets_go_of_its_parse(cx: &mut TestAppContext) {
-    let path = std::env::temp_dir().join(format!("monocode-hidden-{}.rs", std::process::id()));
+    let scratch = ScratchDir::new("editor");
+    let path = scratch.join("hidden.rs");
     std::fs::write(&path, "fn a() {}\n").unwrap();
     let window = open(cx, &path);
     window
@@ -380,13 +370,12 @@ fn a_long_hidden_tab_lets_go_of_its_parse(cx: &mut TestAppContext) {
     cx.executor().advance_clock(RELEASE_HIDDEN);
     cx.run_until_parked();
     assert!(!parsed(cx));
-    std::fs::remove_file(path).unwrap();
 }
 
 #[gpui::test]
 fn a_poll_of_an_unreadable_file_leaves_its_actions_up(cx: &mut TestAppContext) {
-    let path = std::env::temp_dir().join(format!("monocode-unreadable-{}.txt", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let scratch = ScratchDir::new("editor");
+    let path = scratch.join("unreadable.txt");
     let window = open(cx, &path);
     let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
@@ -405,7 +394,8 @@ fn a_poll_of_an_unreadable_file_leaves_its_actions_up(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn find_searches_once_as_it_opens_and_only_for_a_query(cx: &mut TestAppContext) {
-    let path = std::env::temp_dir().join(format!("monocode-find-once-{}.txt", std::process::id()));
+    let scratch = ScratchDir::new("editor");
+    let path = scratch.join("find-once.txt");
     std::fs::write(&path, "alpha beta alpha\n").unwrap();
     let window = open(cx, &path);
     cx.run_until_parked();
@@ -444,17 +434,16 @@ fn find_searches_once_as_it_opens_and_only_for_a_query(cx: &mut TestAppContext) 
         .unwrap();
     cx.run_until_parked();
     assert_eq!(searches(cx), 3, "an empty query is not searched on opening");
-    std::fs::remove_file(path).unwrap();
 }
 
 #[gpui::test]
 fn the_diff_state_reaches_the_input_without_a_frame(cx: &mut TestAppContext) {
+    let scratch = ScratchDir::new("editor");
     cx.skip_drawing();
     cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
     let window = cx.update(|cx| {
         cx.open_window(Default::default(), |_, cx| {
-            let git = cx
-                .new(|cx| ProjectGit::new(std::env::temp_dir().to_string_lossy().into_owned(), cx));
+            let git = cx.new(|cx| ProjectGit::new(scratch.to_string_lossy().into_owned(), cx));
             cx.new(|cx| FileEditor::new_deferred("/work/unread.rs".into(), git, cx))
         })
         .unwrap()
@@ -484,7 +473,8 @@ fn the_diff_state_reaches_the_input_without_a_frame(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_small_svg_is_rendered_at_the_width_its_pane_shows(cx: &mut TestAppContext) {
-    let path = std::env::temp_dir().join(format!("monocode-icon-{}.svg", std::process::id()));
+    let scratch = ScratchDir::new("editor");
+    let path = scratch.join("icon.svg");
     std::fs::write(
         &path,
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="red"/></svg>"#,
@@ -493,8 +483,7 @@ fn a_small_svg_is_rendered_at_the_width_its_pane_shows(cx: &mut TestAppContext) 
     cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
     let window = cx.update(|cx| {
         cx.open_window(Default::default(), |_, cx| {
-            let git = cx
-                .new(|cx| ProjectGit::new(std::env::temp_dir().to_string_lossy().into_owned(), cx));
+            let git = cx.new(|cx| ProjectGit::new(scratch.to_string_lossy().into_owned(), cx));
             cx.new(|cx| FileEditor::new(path.to_string_lossy().into_owned(), git, cx))
         })
         .unwrap()
@@ -526,8 +515,7 @@ fn a_small_svg_is_rendered_at_the_width_its_pane_shows(cx: &mut TestAppContext) 
 
 #[gpui::test]
 fn toggling_preview_mode_updates_global_without_notifying_other_editors(cx: &mut TestAppContext) {
-    let dir = std::env::temp_dir().join(format!("monocode-editor-preview-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new("editor-preview");
     let md_path = dir.join("doc.md");
     let txt_path = dir.join("notes.txt");
     std::fs::write(&md_path, "# Title\n").unwrap();
@@ -589,5 +577,4 @@ fn toggling_preview_mode_updates_global_without_notifying_other_editors(cx: &mut
         "word wrap change reaches the other editor"
     );
     assert!(!txt_editor.read_with(cx, |e, cx| e.input.read(cx).word_wrap()));
-    std::fs::remove_dir_all(dir).ok();
 }

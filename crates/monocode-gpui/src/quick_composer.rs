@@ -2107,7 +2107,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn every_picker_opens_below_the_toolbar_and_escape_closes_it(cx: &mut TestAppContext) {
+    fn opening_an_open_picker_again_closes_it(cx: &mut TestAppContext) {
         let window = open(cx);
         for picker in [
             Picker::Project,

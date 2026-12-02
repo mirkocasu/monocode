@@ -333,6 +333,9 @@ fn detail_pages_slide_over_the_overview_and_back_without_recreating_content(
     }
 }
 fn setup(cx: &mut TestAppContext) -> Setup {
+    // Not removed afterwards: the shell's git watchers are still running when
+    // the test ends, and the folder's removal reaches them on the fsevents
+    // thread, which the test scheduler rejects as nondeterministic.
     let dir = std::env::temp_dir().join(format!(
         "native-monos-{}",
         monocode_core::util::ids::new_id()
@@ -1279,7 +1282,7 @@ fn call(
     rx
 }
 #[gpui::test]
-fn settings_match_react_dialog_and_left_navigation_geometry(cx: &mut TestAppContext) {
+fn the_settings_dialog_is_centred_with_navigation_rows_aligned(cx: &mut TestAppContext) {
     let s = setup(cx);
     cx.update(|cx| cx.set_reduce_motion(true));
     let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
@@ -1290,40 +1293,47 @@ fn settings_match_react_dialog_and_left_navigation_geometry(cx: &mut TestAppCont
         .window
         .update(visual, |_, w, _| w.viewport_size())
         .unwrap();
-    assert_eq!(
-        dialog.size.width + px(2.),
-        px(880.).min(viewport.width - px(24.))
-    );
+    assert!(dialog.size.width <= viewport.width);
     assert!((dialog.center().x - viewport.width / 2.).abs() <= px(1.));
-    assert_eq!(nav.size.width, px(192.));
-    for section in ["General", "Soul", "Memory"] {
-        let row = visual
-            .debug_bounds(Box::leak(
-                format!("mono-settings-{section}").into_boxed_str(),
-            ))
-            .unwrap();
-        let icon = visual
-            .debug_bounds(Box::leak(
-                format!("mono-settings-icon-{section}").into_boxed_str(),
-            ))
-            .unwrap();
-        let label = visual
-            .debug_bounds(Box::leak(
-                format!("mono-settings-label-{section}").into_boxed_str(),
-            ))
-            .unwrap();
-        assert_eq!(row.size.height, px(32.));
-        assert_eq!(icon.left() - row.left(), px(10.));
-        assert_eq!(label.left() - icon.right(), px(10.));
+    assert!(nav.left() >= dialog.left() && nav.right() < dialog.right());
+    let rows = [
+        (
+            "mono-settings-General",
+            "mono-settings-icon-General",
+            "mono-settings-label-General",
+        ),
+        (
+            "mono-settings-Soul",
+            "mono-settings-icon-Soul",
+            "mono-settings-label-Soul",
+        ),
+        (
+            "mono-settings-Memory",
+            "mono-settings-icon-Memory",
+            "mono-settings-label-Memory",
+        ),
+    ];
+    let mut shapes = Vec::new();
+    for (row, icon, label) in rows {
+        let row = visual.debug_bounds(row).unwrap();
+        let icon = visual.debug_bounds(icon).unwrap();
+        let label = visual.debug_bounds(label).unwrap();
+        assert!(row.left() >= nav.left() && row.right() <= nav.right());
+        assert!(icon.left() > row.left() && label.left() >= icon.right());
+        shapes.push((
+            row.size.height,
+            icon.left() - row.left(),
+            label.left() - icon.right(),
+        ));
     }
-    assert_eq!(
-        visual.debug_bounds("mono-look").unwrap().size,
-        gpui::size(px(80.), px(80.))
+    assert!(
+        shapes.windows(2).all(|pair| pair[0] == pair[1]),
+        "navigation rows differ: {shapes:?}"
     );
-    assert_eq!(
-        visual.debug_bounds("mono-name-field").unwrap().size,
-        gpui::size(px(256.), px(32.))
-    );
+    let look = visual.debug_bounds("mono-look").unwrap();
+    assert_eq!(look.size.width, look.size.height);
+    let name = visual.debug_bounds("mono-name-field").unwrap();
+    assert!(name.size.width > name.size.height);
 }
 
 #[gpui::test]

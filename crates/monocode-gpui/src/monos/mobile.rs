@@ -280,18 +280,10 @@ mod tests {
     use crate::store::Database;
     use gpui::{AppContext, TestAppContext};
     use monocode_core::store::Store;
-    use std::path::PathBuf;
-
-    fn test_dir(prefix: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("{prefix}-{}", monocode_core::util::ids::new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     #[gpui::test]
     fn mobile_update_uses_shared_validation_rules(cx: &mut TestAppContext) {
-        let dir = test_dir("monocode-monos-mobile-val");
+        let dir = crate::shell::scratch_dir::ScratchDir::new("monos-mobile-val");
         let store = Database::new(Store::open(&dir.join("db.sqlite")).unwrap());
         let prefs = crate::settings::Preferences::default();
         let manager = cx.new(|cx| {
@@ -331,12 +323,11 @@ mod tests {
             assert_eq!(mono.name.chars().count(), monocode_core::mono::MAX_NAME_LEN);
             assert_eq!(mono.color, 0x112233);
         });
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]
     fn mobile_profile_loads_non_active_mono_habits_off_ui_thread(cx: &mut TestAppContext) {
-        let dir = test_dir("monocode-monos-mobile-prof");
+        let dir = crate::shell::scratch_dir::ScratchDir::new("monos-mobile-prof");
         let store = Database::new(Store::open(&dir.join("db.sqlite")).unwrap());
         let prefs = crate::settings::Preferences::default();
         let manager = cx.new(|cx| {
@@ -376,6 +367,5 @@ mod tests {
         let profile = rx.try_recv().unwrap().unwrap();
         assert_eq!(profile["habits"].as_array().unwrap().len(), 1);
         assert_eq!(profile["habits"][0]["name"], "Morning check");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
