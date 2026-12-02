@@ -67,7 +67,7 @@ impl Shell {
         if state.chat_hidden {
             return None;
         }
-        let bounds = self.split_bounds.get(&id)?.get()?;
+        let bounds = self.panes.split_bounds.get(&id)?.get()?;
         let width = bounds.size.width.as_f32();
         let rect = Rect {
             x: width * (1. - state.ratio),
@@ -780,7 +780,7 @@ mod tests {
             .unwrap()
             .center();
         let bounds = window
-            .update(visual, |shell, _, _| shell.pane_bounds.get().unwrap())
+            .update(visual, |shell, _, _| shell.panes.bounds.get().unwrap())
             .unwrap();
         let right = point(bounds.right() - px(12.), bounds.center().y);
         visual.simulate_mouse_down(tab, MouseButton::Left, Default::default());
@@ -1028,7 +1028,7 @@ mod tests {
             .unwrap()
             .center();
         let bounds = window
-            .update(visual, |shell, _, _| shell.pane_bounds.get().unwrap())
+            .update(visual, |shell, _, _| shell.panes.bounds.get().unwrap())
             .unwrap();
         let left = point(bounds.left() + px(12.), bounds.center().y);
         visual.simulate_mouse_down(tab, MouseButton::Left, Default::default());
@@ -1149,7 +1149,7 @@ mod tests {
                 .debug_bounds(Box::leak(format!("pane-{session}").into_boxed_str()))
                 .unwrap_or_else(|| {
                     window
-                        .update(visual, |shell, _, _| shell.pane_bounds.get().unwrap())
+                        .update(visual, |shell, _, _| shell.panes.bounds.get().unwrap())
                         .unwrap()
                 });
             let end = match edge {

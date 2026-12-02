@@ -169,7 +169,7 @@ impl Shell {
         if let Some(to) = insert {
             self.workspace.open(pane);
             self.reorder_title_tab(&TitleTab::Session(pane), to, cx);
-            self.pane_motion = None;
+            self.panes.stop_motion();
         } else if let Some((target, edge)) = over {
             self.workspace.place(pane, target, edge);
             self.begin_pane_motion(before, cx);
@@ -194,7 +194,7 @@ impl Shell {
         let pane = self.workspace.add_terminal_pane(owner, cwd);
         self.terminals.panes.insert(pane, terminal);
         self.workspace.open(pane);
-        self.pane_motion = None;
+        self.panes.stop_motion();
         self.fit_sidebar(cx);
         self.open_terminal_pane(pane, window, cx);
     }
@@ -524,7 +524,9 @@ mod tests {
         let (window, _, b) = window(cx);
         let (mut visual, project, shell_id) = dock_with_one_terminal(window, b, cx);
         let panes = window
-            .update(&mut visual, |shell, _, _| shell.pane_bounds.get().unwrap())
+            .update(&mut visual, |shell, _, _| {
+                shell.panes.bounds().get().unwrap()
+            })
             .unwrap();
         let right = point(
             panes.right() - panes.size.width * 0.05,

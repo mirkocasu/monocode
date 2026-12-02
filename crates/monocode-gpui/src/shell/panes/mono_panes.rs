@@ -28,7 +28,7 @@ impl Shell {
         if !self.mono_active(cx) || self.app_view_open() {
             return None;
         }
-        let bounds = self.mono_bounds.get()?;
+        let bounds = self.panes.mono_bounds.get()?;
         if !bounds.contains(&position) {
             return None;
         }
@@ -199,7 +199,7 @@ impl Shell {
         let Some(mono) = self.workspace.settle_mono_panes() else {
             return;
         };
-        self.pane_motion = None;
+        self.panes.motion = None;
         self.open_title_tab(&mono, window, cx);
         self.save(cx);
     }
@@ -297,7 +297,7 @@ mod tests {
             .unwrap()
             .center();
         let pane = window
-            .update(visual, |shell, _, _| shell.pane_bounds.get().unwrap())
+            .update(visual, |shell, _, _| shell.panes.bounds.get().unwrap())
             .unwrap();
         pull(visual, tab, point(pane.right() - px(20.), pane.center().y));
         let mono_pane = window
@@ -381,7 +381,7 @@ mod tests {
             .unwrap()
             .center();
         let view = window
-            .update(visual, |shell, _, _| shell.mono_bounds.get().unwrap())
+            .update(visual, |shell, _, _| shell.panes.mono_bounds.get().unwrap())
             .unwrap();
         pull(visual, tab, point(view.left() + px(20.), view.center().y));
         window

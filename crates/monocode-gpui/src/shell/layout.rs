@@ -706,7 +706,7 @@ impl Shell {
                                 div()
                                     .relative()
                                     .size_full()
-                                    .child(self.mono_bounds.layout_probe())
+                                    .child(self.panes.mono_view_probe())
                                     .child(monos)
                                     .children(self.drop_hint(super::PaneTarget::MonoView, cx))
                                     .children(linked.map(|notice| {

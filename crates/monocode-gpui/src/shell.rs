@@ -40,7 +40,7 @@ use crate::ui::MOD;
 use crate::ui::{DismissMenu, client_controls_width, corner_controls_width, titlebar_drag_area};
 use crate::ui::{icon, icon_button, icon_button_enabled};
 use monocode_core::util::paths::is_remote_path;
-use panes::{DragSource, PaneDrag, PaneMotion, PaneTarget, SashDrag};
+use panes::{DragSource, PaneDrag, PaneTarget};
 use sidebar::{
     SessionPreview, classic_sidebar, project_rail, session_folders, session_groups, sidebar_peek,
 };
@@ -528,13 +528,8 @@ pub(crate) struct Shell {
     pending_composer_focus: Option<i64>,
     review_focused: bool,
     review_drag: bool,
-    split_bounds: HashMap<i64, AnchorSlot>,
-    pane_bounds: AnchorSlot,
-    /// The visible Mono's view, a drop target for tabs and panes.
-    mono_bounds: AnchorSlot,
     pane_drag: Option<PaneDrag>,
-    pane_sash: Option<SashDrag>,
-    pane_motion: Option<PaneMotion>,
+    panes: panes::Panes,
     skip_session_click: bool,
     terminals: terminals::Terminals,
     /// The right panel's drawn width this frame, 0 while it is hidden.
@@ -825,12 +820,8 @@ impl Shell {
             pending_composer_focus: None,
             review_focused: false,
             review_drag: false,
-            split_bounds: HashMap::new(),
-            pane_bounds: AnchorSlot::default(),
-            mono_bounds: AnchorSlot::default(),
             pane_drag: None,
-            pane_sash: None,
-            pane_motion: None,
+            panes: panes::Panes::default(),
             skip_session_click: false,
             sidebar_auto_hidden: false,
             sidebar_fitted_room: None,
@@ -1901,7 +1892,7 @@ impl Shell {
         if self.resize.is_some()
             || self.right_resize.is_some()
             || self.review_drag
-            || self.pane_sash.is_some()
+            || self.panes.resizing()
             || self.terminals.resizing()
             || self.project_resize.is_some()
         {
@@ -1986,7 +1977,7 @@ impl Shell {
     /// Ends every resize in progress.
     fn release_resizes(&mut self, cx: &mut Context<Self>) -> bool {
         let any = [
-            self.pane_sash.take().is_some(),
+            self.panes.end_resize(),
             self.resize.take().is_some(),
             self.project_resize.take().is_some(),
             self.right_resize.take().is_some(),
@@ -4325,7 +4316,7 @@ impl Shell {
                 this.tabs.cancel_drag();
                 this.folder_drag = None;
                 this.cancel_pane_drag(cx);
-                this.pane_sash = None;
+                this.panes.end_resize();
                 this.invalidate_chrome(cx);
                 cx.notify();
             }))
@@ -8213,8 +8204,8 @@ mod tests {
                 shell.workspace.split(new, SplitDir::Right);
                 shell.begin_pane_motion(before, cx);
                 shell
-                    .pane_motion
-                    .as_ref()
+                    .panes
+                    .motion()
                     .unwrap()
                     .slide
                     .freeze_elapsed(std::time::Duration::from_millis(16));
@@ -8226,7 +8217,7 @@ mod tests {
         let new = window
             .update(cx, |shell, _, _| {
                 let new = shell.workspace.active.unwrap();
-                let motion = shell.pane_motion.as_ref().expect("the split animates");
+                let motion = shell.panes.motion().expect("the split animates");
                 assert_eq!(motion.entering.get(&new), Some(&Edge::Right));
                 assert_eq!(motion.from[&b].w, 1.);
                 new
@@ -8246,8 +8237,8 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 shell
-                    .pane_motion
-                    .as_ref()
+                    .panes
+                    .motion()
                     .unwrap()
                     .slide
                     .elapsed(std::time::Duration::from_secs(1));
@@ -8257,7 +8248,7 @@ mod tests {
         cx.refresh().unwrap();
         cx.run_until_parked();
         window
-            .update(cx, |shell, _, _| assert!(shell.pane_motion.is_none()))
+            .update(cx, |shell, _, _| assert!(shell.panes.motion().is_none()))
             .unwrap();
         let entering = cx
             .debug_bounds(Box::leak(format!("pane-{new}").into_boxed_str()))
@@ -8289,7 +8280,7 @@ mod tests {
             .update(cx, |shell, w, cx| {
                 let new = shell.workspace.active.unwrap();
                 shell.close_pane(new, w, cx);
-                let motion = shell.pane_motion.as_ref().expect("closing animates");
+                let motion = shell.panes.motion().expect("closing animates");
                 assert_eq!(motion.header, Some(false));
                 assert_eq!(motion.leaving.len(), 1);
                 assert_eq!(
@@ -8310,7 +8301,7 @@ mod tests {
             .update(cx, |shell, _, _| {
                 // Midway it has slid half its width toward the right edge,
                 // and the lone pane has grown over the same distance.
-                let motion = shell.pane_motion.as_ref().unwrap();
+                let motion = shell.panes.motion().unwrap();
                 let (leaf, _, to) = motion.leaving[0];
                 let mid = leaf.rect.lerp(to, 0.5);
                 let grown = motion.from[&b].lerp(Rect::FULL, 0.5);
@@ -8320,7 +8311,7 @@ mod tests {
             .unwrap();
         window
             .update(cx, |shell, _, cx| {
-                let motion = shell.pane_motion.as_ref().unwrap();
+                let motion = shell.panes.motion().unwrap();
                 motion.slide.elapsed(std::time::Duration::from_secs(1));
                 cx.notify();
             })
@@ -8328,7 +8319,7 @@ mod tests {
         cx.refresh().unwrap();
         cx.run_until_parked();
         window
-            .update(cx, |shell, _, _| assert!(shell.pane_motion.is_none()))
+            .update(cx, |shell, _, _| assert!(shell.panes.motion().is_none()))
             .unwrap();
         assert!(
             cx.debug_bounds(Box::leak(format!("pane-{new}").into_boxed_str()))
@@ -8397,8 +8388,8 @@ mod tests {
                             .elapsed(Duration::from_secs(1));
                     } else {
                         shell
-                            .pane_motion
-                            .as_ref()
+                            .panes
+                            .motion()
                             .unwrap()
                             .slide
                             .elapsed(Duration::from_secs(1));
@@ -9126,7 +9117,7 @@ mod tests {
         visual.run_until_parked();
         let start = window
             .read_with(visual, |shell, cx| {
-                let bounds = shell.split_bounds[&b].get().unwrap();
+                let bounds = shell.panes.split_bounds(b).get().unwrap();
                 let ratio = shell.review_state(b, cx).unwrap().ratio;
                 point(
                     bounds.left() + bounds.size.width * (1. - ratio),

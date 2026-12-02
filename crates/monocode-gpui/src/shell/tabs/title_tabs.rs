@@ -368,7 +368,7 @@ impl Shell {
             self.workspace.active = None;
             self.review_focused = false;
             self.review_slide = None;
-            self.pane_motion = None;
+            self.panes.stop_motion();
             if let Some(tab) = next {
                 self.open_title_tab(&tab, window, cx);
             } else {

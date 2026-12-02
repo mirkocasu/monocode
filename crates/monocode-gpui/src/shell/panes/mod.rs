@@ -88,6 +88,46 @@ pub(super) struct PaneMotion {
 /// targets a pane (TitleBar's PANE_DROP_PULL).
 pub(super) const PANE_DROP_PULL: f32 = 32.;
 
+/// The pane tree's own state: its bounds, the sash being dragged and the
+/// motion of panes entering and leaving.
+#[derive(Default)]
+pub(super) struct Panes {
+    split_bounds: HashMap<i64, AnchorSlot>,
+    bounds: AnchorSlot,
+    /// The visible Mono's view, a drop target for tabs and panes.
+    mono_bounds: AnchorSlot,
+    sash: Option<SashDrag>,
+    motion: Option<PaneMotion>,
+}
+
+impl Panes {
+    pub(super) fn resizing(&self) -> bool {
+        self.sash.is_some()
+    }
+    pub(super) fn end_resize(&mut self) -> bool {
+        self.sash.take().is_some()
+    }
+    /// A pane placed without the split animation, such as a tab drop.
+    pub(super) fn stop_motion(&mut self) {
+        self.motion = None;
+    }
+    pub(super) fn mono_view_probe(&self) -> impl IntoElement {
+        self.mono_bounds.layout_probe()
+    }
+    #[cfg(test)]
+    pub(super) fn motion(&self) -> Option<&PaneMotion> {
+        self.motion.as_ref()
+    }
+    #[cfg(test)]
+    pub(super) fn split_bounds(&self, pane: i64) -> &AnchorSlot {
+        &self.split_bounds[&pane]
+    }
+    #[cfg(test)]
+    pub(super) fn bounds(&self) -> &AnchorSlot {
+        &self.bounds
+    }
+}
+
 /// paneEnterFrom/collapsedRect: a pane on an outer edge slides in from it;
 /// one in the middle opens from its centre line.
 fn enter_from(leaf: &LayoutLeaf) -> (Edge, Rect) {
@@ -295,7 +335,7 @@ impl Shell {
     pub(super) fn split_width(&self) -> f32 {
         self.workspace
             .active
-            .and_then(|id| self.split_bounds.get(&id))
+            .and_then(|id| self.panes.split_bounds.get(&id))
             .and_then(AnchorSlot::get)
             .map_or(800., |b| b.size.width.as_f32())
     }
@@ -308,14 +348,14 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let size = self.pane_bounds.get().map_or((800., 600.), |b| {
+        let size = self.panes.bounds.get().map_or((800., 600.), |b| {
             (b.size.width.as_f32(), b.size.height.as_f32())
         });
-        let motion = match self.pane_motion.as_ref().filter(|m| m.tab == tab) {
+        let motion = match self.panes.motion.as_ref().filter(|m| m.tab == tab) {
             Some(motion) => {
                 let (t, done) = motion.slide.at(crate::motion::now(cx));
                 if done {
-                    self.pane_motion = None;
+                    self.panes.motion = None;
                     None
                 } else {
                     window.request_animation_frame();
@@ -323,7 +363,7 @@ impl Shell {
                 }
             }
             None => {
-                self.pane_motion = None;
+                self.panes.motion = None;
                 None
             }
         };
@@ -332,7 +372,7 @@ impl Shell {
             .as_ref()
             .filter(|d| d.active && !matches!(d.source, DragSource::Review(_)))
             .and_then(|d| d.source.session());
-        let (header, leaving) = match (motion, self.pane_motion.as_ref()) {
+        let (header, leaving) = match (motion, self.panes.motion.as_ref()) {
             (Some(_), Some(m)) => (m.header, m.leaving.clone()),
             _ => (None, Vec::new()),
         };
@@ -372,7 +412,7 @@ impl Shell {
         let mut panes = Vec::with_capacity(leaves.len() + leaving.len());
         for leaf in &leaves {
             let id = leaf.id;
-            let (rect, entering) = match (motion, self.pane_motion.as_ref()) {
+            let (rect, entering) = match (motion, self.panes.motion.as_ref()) {
                 (Some(t), Some(m)) => (
                     m.from
                         .get(&id)
@@ -436,7 +476,7 @@ impl Shell {
             .id("pane-tree")
             .size_full()
             .relative()
-            .child(self.pane_bounds.layout_probe())
+            .child(self.panes.bounds.layout_probe())
             .children(panes)
             .children(sashes.into_iter().map(|sash| {
                 let row = sash.dir == SplitDir::Right;
@@ -467,7 +507,8 @@ impl Shell {
                     })
                     .child(resize_border(
                         row,
-                        self.pane_sash
+                        self.panes
+                            .sash
                             .as_ref()
                             .is_some_and(|drag| drag.path == sash.path && drag.index == sash.index),
                     ))
@@ -475,7 +516,7 @@ impl Shell {
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.pane_sash = Some(SashDrag {
+                            this.panes.sash = Some(SashDrag {
                                 tab,
                                 path: sash.path.clone(),
                                 index: sash.index,
@@ -617,7 +658,7 @@ impl Shell {
         };
         let header_shown = split.unwrap_or(header);
         let ratio = if chat_hidden { 1. } else { ratio.clamp(0., 1.) };
-        let bounds = self.split_bounds.entry(id).or_default().clone();
+        let bounds = self.panes.split_bounds.entry(id).or_default().clone();
         let full_width = bounds
             .get()
             .map_or(600., |b| b.size.width.as_f32() * state_ratio);
@@ -750,7 +791,7 @@ impl Shell {
         let bounds = self
             .workspace
             .active
-            .and_then(|id| self.split_bounds.get(&id))
+            .and_then(|id| self.panes.split_bounds.get(&id))
             .and_then(AnchorSlot::get);
         let (Some(bounds), Some(review)) = (bounds, self.active_review(cx)) else {
             return;
@@ -927,10 +968,10 @@ impl Shell {
         };
         let after = self.workspace.layout(tab).leaves();
         if cx.reduce_motion() || (after.len() < 2 && before.len() < 2) || before.is_empty() {
-            self.pane_motion = None;
+            self.panes.motion = None;
             return;
         }
-        let (width, height) = self.pane_bounds.get().map_or((800., 600.), |b| {
+        let (width, height) = self.panes.bounds.get().map_or((800., 600.), |b| {
             (b.size.width.as_f32(), b.size.height.as_f32())
         });
         let mut from = HashMap::new();
@@ -970,7 +1011,7 @@ impl Shell {
             })
             .collect();
         if travel < 1. {
-            self.pane_motion = None;
+            self.panes.motion = None;
             return;
         }
         let header = match (before.len() > 1, after.len() > 1) {
@@ -978,7 +1019,7 @@ impl Shell {
             (true, false) => Some(false),
             _ => None,
         };
-        self.pane_motion = Some(PaneMotion {
+        self.panes.motion = Some(PaneMotion {
             tab,
             from,
             entering,
@@ -996,7 +1037,7 @@ impl Shell {
         if self.mono_active(cx) {
             return self.mono_view_hit(position, cx);
         }
-        let bounds = self.pane_bounds.get()?;
+        let bounds = self.panes.bounds.get()?;
         if !bounds.contains(&position) {
             return None;
         }
@@ -1164,7 +1205,7 @@ impl Shell {
                 if let Some(to) = insert {
                     self.workspace.detach(id, self.workspace.tabs().len());
                     self.reorder_title_tab(&TitleTab::Session(id), to, cx);
-                    self.pane_motion = None;
+                    self.panes.motion = None;
                 } else if let Some((target, edge)) = over {
                     self.workspace.place(id, target, edge);
                     self.begin_pane_motion(before, cx);
@@ -1179,7 +1220,7 @@ impl Shell {
                     .unwrap_or(self.workspace.tabs().len());
                 self.workspace.detach(id, session_index);
                 self.reorder_title_tab(&TitleTab::Session(id), to, cx);
-                self.pane_motion = None;
+                self.panes.motion = None;
             }
             (DragSource::Tab(tab), Some((target, edge)), _) => {
                 self.workspace.place_tab(tab, target, edge);
@@ -1210,14 +1251,14 @@ impl Shell {
         }
     }
     pub(super) fn drag_sash(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some(sash) = self.pane_sash.as_ref() else {
+        let Some(sash) = self.panes.sash.as_ref() else {
             return;
         };
         if event.pressed_button != Some(MouseButton::Left) {
             self.release_resizes(cx);
             return;
         }
-        let Some(bounds) = self.pane_bounds.get() else {
+        let Some(bounds) = self.panes.bounds.get() else {
             return;
         };
         let g = sash.group;
@@ -1309,7 +1350,7 @@ impl Shell {
         };
         let tab = self.workspace.tab_of(id).unwrap_or(id);
         let layout = self.workspace.layout(tab);
-        if layout.is_split() || self.pane_motion.as_ref().is_some_and(|m| m.tab == tab) {
+        if layout.is_split() || self.panes.motion.as_ref().is_some_and(|m| m.tab == tab) {
             let leaves = layout.leaves();
             drop(layout);
             return self.pane_tree(tab, leaves, window, cx);
@@ -1319,7 +1360,7 @@ impl Shell {
         div()
             .size_full()
             .relative()
-            .child(self.pane_bounds.layout_probe())
+            .child(self.panes.bounds.layout_probe())
             .child(self.session_surface(id, None, window, cx))
             .children(hint)
             .into_any_element()
