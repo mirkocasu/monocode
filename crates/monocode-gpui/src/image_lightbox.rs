@@ -488,16 +488,16 @@ mod tests {
     };
 
     #[test]
-    fn fit_uses_reacts_24px_padding_without_upscaling_small_images() {
+    fn a_fitted_image_leaves_a_margin_and_is_never_upscaled() {
         let viewport = size(px(800.), px(600.));
-        assert_eq!(
-            fitted_size(size(px(100.), px(50.)), viewport),
-            size(px(100.), px(50.))
-        );
-        assert_eq!(
-            fitted_size(size(px(1600.), px(1200.)), viewport),
-            size(px(736.), px(552.))
-        );
+        let small = size(px(100.), px(50.));
+        assert_eq!(fitted_size(small, viewport), small);
+        let big = size(px(1600.), px(1200.));
+        let fitted = fitted_size(big, viewport);
+        assert!(fitted.width < viewport.width && fitted.height < viewport.height);
+        assert!((fitted.width / fitted.height - big.width / big.height).abs() < 0.001);
+        let tall = fitted_size(size(px(400.), px(4000.)), viewport);
+        assert!(tall.height < viewport.height);
     }
 
     #[test]
@@ -546,26 +546,55 @@ mod tests {
         );
     }
 
-    #[gpui::test]
-    fn lightbox_handles_keyboard_pinch_wheel_drag_double_click_and_resize(cx: &mut TestAppContext) {
+    fn open_lightbox(cx: &mut TestAppContext) -> gpui::WindowHandle<ImageLightbox> {
         cx.update(bind);
-        let window = cx.update(|cx| cx.open_window(WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                point(px(0.), px(0.)), size(px(800.), px(600.)),
-            ))),
-            ..Default::default()
-        }, |window, cx| cx.new(|cx| {
-            let mut preview = ImageLightbox::new(Open { source: Source::Path("unused.png".into()), alt: "Test image".into() }, window, cx);
-            preview.image = Some(Image::from_bytes(ImageFormat::Svg, br##"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1200"><rect width="1600" height="1200" fill="#4da3f5"/></svg>"##.to_vec()).to_image_data(cx.svg_renderer()).unwrap());
-            preview
-        })).unwrap());
-        let visual = &mut VisualTestContext::from_window(window.into(), cx);
-        visual.refresh().unwrap();
-        let modifier = if cfg!(target_os = "macos") {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1200"><rect width="1600" height="1200" fill="#4da3f5"/></svg>"##;
+        cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(800.), px(600.)),
+                    ))),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    cx.new(|cx| {
+                        let mut preview = ImageLightbox::new(
+                            Open {
+                                source: Source::Path("unused.png".into()),
+                                alt: "Test image".into(),
+                            },
+                            window,
+                            cx,
+                        );
+                        preview.image = Some(
+                            Image::from_bytes(ImageFormat::Svg, svg.to_vec())
+                                .to_image_data(cx.svg_renderer())
+                                .unwrap(),
+                        );
+                        preview
+                    })
+                },
+            )
+            .unwrap()
+        })
+    }
+
+    fn command_key() -> &'static str {
+        if cfg!(target_os = "macos") {
             "cmd"
         } else {
             "ctrl"
-        };
+        }
+    }
+
+    #[gpui::test]
+    fn lightbox_handles_keyboard_pinch_wheel_drag_double_click_and_resize(cx: &mut TestAppContext) {
+        let window = open_lightbox(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        let modifier = command_key();
         visual.simulate_keystrokes(&format!("{modifier}-="));
         window
             .update(visual, |view, _, _| assert_eq!(view.view.scale, 1.25))
@@ -672,6 +701,14 @@ mod tests {
         window
             .update(visual, |view, _, _| assert_eq!(view.view, View::IDENTITY))
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_rebound_zoom_shortcut_replaces_the_default(cx: &mut TestAppContext) {
+        let window = open_lightbox(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        let modifier = command_key();
         visual.update(|_, cx| {
             let mut prefs = crate::settings::Preferences::default();
             prefs

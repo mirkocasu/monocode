@@ -2016,11 +2016,7 @@ mod tests {
 
     #[test]
     fn heartbeat_seeds_waits_for_quiet_then_raises_a_left_session_once() {
-        let dir = std::env::temp_dir().join(format!(
-            "mono-heartbeat-{}",
-            monocode_core::util::ids::new_id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::shell::scratch_dir::ScratchDir::new("mono-heartbeat");
         let project = dir.to_string_lossy().to_string();
         let store =
             Database::new(monocode_core::store::Store::open(&dir.join("native.sqlite")).unwrap());
@@ -2066,7 +2062,6 @@ mod tests {
             heartbeat::load(&root, &beat.mono.id).unwrap().last_run_at,
             t + 2 * heartbeat::IDLE_MS + 31 * min
         );
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

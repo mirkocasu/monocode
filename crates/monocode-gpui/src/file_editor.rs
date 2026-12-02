@@ -82,6 +82,8 @@ pub(crate) fn bind(cx: &mut App) {
 pub(crate) struct OpenPath(pub String);
 
 const RELEASE_HIDDEN: Duration = Duration::from_secs(60);
+const AUTOSAVE_DELAY: Duration = Duration::from_secs(1);
+const ANALYSIS_DEBOUNCE: Duration = Duration::from_millis(150);
 
 /// A file link split from its one-based line and column (`:12:4` or `#L12`).
 pub(crate) fn split_location(link: &str) -> (&str, Option<(usize, usize)>) {
@@ -762,9 +764,7 @@ impl FileEditor {
                 None => {
                     // QuickJS reparses everything, so it waits for a pause in
                     // typing.
-                    cx.background_executor()
-                        .timer(Duration::from_millis(150))
-                        .await;
+                    cx.background_executor().timer(ANALYSIS_DEBOUNCE).await;
                     let typing = this
                         .update(cx, |this, _| this.analysis_again)
                         .unwrap_or(true);
@@ -818,7 +818,7 @@ impl FileEditor {
             return;
         }
         self.autosave = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(1)).await;
+            cx.background_executor().timer(AUTOSAVE_DELAY).await;
             let _ = this.update(cx, |this, cx| {
                 this.autosave = None;
                 if this.dirty && !this.disk_changed && crate::settings::Preferences::autosave_in(cx)
@@ -1439,9 +1439,7 @@ mod tests {
     fn file_overview_tracks_unsaved_syntax_and_staged_or_unstaged_git_baselines(
         cx: &mut TestAppContext,
     ) {
-        let root =
-            std::env::temp_dir().join(format!("monocode-file-overview-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::shell::scratch_dir::ScratchDir::new("file-overview");
         let git = |args: &[&str]| {
             let result = std::process::Command::new("git")
                 .args([
@@ -1490,7 +1488,7 @@ mod tests {
             .unwrap();
         let finish_analysis = |cx: &mut TestAppContext| {
             cx.run_until_parked();
-            cx.executor().advance_clock(Duration::from_millis(200));
+            cx.executor().advance_clock(ANALYSIS_DEBOUNCE);
             cx.run_until_parked();
         };
         finish_analysis(cx);
@@ -1545,11 +1543,9 @@ mod tests {
                 assert_eq!(view.input.read(cx).editor_analysis().changes.len(), 1);
             })
             .unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
-    fn temp_repo(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
+    fn temp_repo(name: &str) -> crate::shell::scratch_dir::ScratchDir {
+        let root = crate::shell::scratch_dir::ScratchDir::new(name);
         let git = |args: &[&str]| {
             let result = std::process::Command::new("git")
                 .args([
@@ -1576,7 +1572,7 @@ mod tests {
 
     #[gpui::test]
     fn the_baseline_reads_what_is_staged_from_the_shared_index(cx: &mut TestAppContext) {
-        let root = temp_repo("monocode-editor-index");
+        let root = temp_repo("editor-index");
         let project = cx.new(|cx| ProjectGit::new(root.to_string_lossy().into_owned(), cx));
         cx.run_until_parked();
         // The checkout says the file is unstaged. The model is the only
@@ -1599,14 +1595,13 @@ mod tests {
         view.read_with(cx, |view, _| {
             assert!(view.git_staged, "staged-only comes from the model's index");
         });
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[gpui::test]
     fn staging_a_change_while_the_model_shows_another_checkout_rereads_the_baseline(
         cx: &mut TestAppContext,
     ) {
-        let root = temp_repo("monocode-editor-stage-elsewhere");
+        let root = temp_repo("editor-stage-elsewhere");
         let project = cx.new(|cx| ProjectGit::new(root.to_string_lossy().into_owned(), cx));
         cx.run_until_parked();
         let window = cx.update(|cx| {
@@ -1622,7 +1617,7 @@ mod tests {
             .unwrap();
         let settle = |cx: &mut TestAppContext| {
             cx.run_until_parked();
-            cx.executor().advance_clock(Duration::from_millis(200));
+            cx.executor().advance_clock(ANALYSIS_DEBOUNCE);
             cx.run_until_parked();
         };
         settle(cx);
@@ -1645,12 +1640,11 @@ mod tests {
                 );
             })
             .unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[gpui::test]
     fn baseline_reads_do_not_pile_up(cx: &mut TestAppContext) {
-        let root = temp_repo("monocode-editor-pileup");
+        let root = temp_repo("editor-pileup");
         let project = cx.new(|cx| ProjectGit::new(root.to_string_lossy().into_owned(), cx));
         cx.run_until_parked();
         let view = cx.new(|cx| {
@@ -1677,7 +1671,6 @@ mod tests {
             );
             assert!(view.git_task.is_none() && !view.git_reread);
         });
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[gpui::test]
@@ -1729,10 +1722,8 @@ mod tests {
     fn remembered_preview_mode_keeps_focus_and_find_switches_to_source(cx: &mut TestAppContext) {
         for (extension, source_mode) in [("md", false), ("svg", false), ("md", true), ("svg", true)]
         {
-            let path = std::env::temp_dir().join(format!(
-                "monocode-preview-focus-{}.{extension}",
-                std::process::id()
-            ));
+            let scratch = crate::shell::scratch_dir::ScratchDir::new("preview-focus");
+            let path = scratch.join(format!("preview.{extension}"));
             std::fs::write(
                 &path,
                 if extension == "md" {
@@ -1792,13 +1783,13 @@ mod tests {
                     assert!(e.search.focus_handle(cx).is_focused(w));
                 })
                 .unwrap();
-            std::fs::remove_file(path).unwrap();
         }
     }
 
     #[gpui::test]
     fn editor_load_find_save_and_external_edits_preserve_the_draft(cx: &mut TestAppContext) {
-        let path = std::env::temp_dir().join(format!("monocode-editor-{}.rs", std::process::id()));
+        let scratch = crate::shell::scratch_dir::ScratchDir::new("editor");
+        let path = scratch.join("editor.rs");
         std::fs::write(&path, "fn hello() {}\r\n// hello 🙂\r\n").unwrap();
         let file = path.to_string_lossy().into_owned();
         let window = cx.update(|cx| {
@@ -1895,6 +1886,5 @@ mod tests {
                 assert!(e.document().is_none());
             })
             .unwrap();
-        std::fs::remove_file(path).unwrap();
     }
 }

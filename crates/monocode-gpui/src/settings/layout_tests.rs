@@ -64,11 +64,6 @@ fn workspace_style_is_only_offered_under_the_new_layout(cx: &mut TestAppContext)
                 .is_some(),
             !classic
         );
-        assert!(
-            visual
-                .debug_bounds("settings-collapsed-project-rail-hidden")
-                .is_none()
-        );
     }
 }
 

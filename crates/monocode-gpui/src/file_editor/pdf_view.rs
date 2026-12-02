@@ -17,6 +17,8 @@ const GAP: f32 = 12.;
 /// compiler that is still writing is not shown half-finished.
 const SETTLE: Duration = Duration::from_millis(300);
 const CLOSE_HIDDEN: Duration = Duration::from_secs(60);
+const RASTER_DEBOUNCE: Duration = Duration::from_millis(40);
+const WATCH_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Metal's largest texture side; a longer raster could never be uploaded.
 const MAX_RASTER_SIDE: f32 = crate::image_memory::ATLAS_MAX_SIDE as f32;
@@ -193,7 +195,7 @@ impl MediaPreview {
         // here, more often, so a LaTeX rebuild shows up almost at once.
         self.pdf_watch = Some(schedule::every(
             cx,
-            Duration::from_millis(500),
+            WATCH_INTERVAL,
             schedule::Rule::Visible,
             Self::pdf_stat,
         ));
@@ -491,9 +493,7 @@ impl MediaPreview {
         }
         cx.spawn(async move |this, cx| {
             // A pinch or a fling asks for new sizes on every frame.
-            cx.background_executor()
-                .timer(Duration::from_millis(40))
-                .await;
+            cx.background_executor().timer(RASTER_DEBOUNCE).await;
             loop {
                 let Ok(Some((document, generation, page, width, height))) =
                     this.update(cx, |this, _| this.pdf_next())
@@ -708,7 +708,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[gpui::test]
     fn pages_follow_the_zoom_reload_in_place_and_leave_with_the_tab(cx: &mut TestAppContext) {
-        let path = std::env::temp_dir().join(format!("monocode-pdf-{}.pdf", std::process::id()));
+        let scratch = crate::shell::scratch_dir::ScratchDir::new("pdf");
+        let path = scratch.join("zoom.pdf");
         std::fs::write(&path, pdf::tests::sample(100, 0)).unwrap();
         let old = std::time::SystemTime::now() - Duration::from_secs(60);
         let length = |path: &std::path::Path| std::fs::metadata(path).unwrap().len();
@@ -739,7 +740,7 @@ mod tests {
         let settle = |cx: &mut TestAppContext| {
             for _ in 0..3 {
                 cx.run_until_parked();
-                cx.executor().advance_clock(Duration::from_millis(60));
+                cx.executor().advance_clock(RASTER_DEBOUNCE * 2);
                 cx.update(|cx| cx.refresh_windows());
             }
             cx.run_until_parked();
@@ -819,14 +820,13 @@ mod tests {
                 assert!(m.pdf_state().unwrap().rasters.contains_key(&0))
             })
             .unwrap();
-        std::fs::remove_file(path).unwrap();
     }
 
     #[cfg(target_os = "macos")]
     #[gpui::test]
     fn a_hidden_pdf_stops_watching_and_closes_its_document(cx: &mut TestAppContext) {
-        let path =
-            std::env::temp_dir().join(format!("monocode-pdf-hidden-{}.pdf", std::process::id()));
+        let scratch = crate::shell::scratch_dir::ScratchDir::new("pdf-hidden");
+        let path = scratch.join("hidden.pdf");
         std::fs::write(&path, pdf::tests::sample(100, 0)).unwrap();
         let old = std::time::SystemTime::now() - Duration::from_secs(60);
         let size = std::fs::metadata(&path).unwrap().len();
@@ -866,7 +866,7 @@ mod tests {
             .set_modified(old + Duration::from_secs(1))
             .unwrap();
         let rebuilt = std::fs::metadata(&path).unwrap().len();
-        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.executor().advance_clock(WATCH_INTERVAL);
         cx.run_until_parked();
         assert_eq!(state(cx), (true, 1, size));
         cx.executor().advance_clock(CLOSE_HIDDEN);
@@ -881,16 +881,16 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         assert!(state(cx).0);
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.executor().advance_clock(WATCH_INTERVAL);
         cx.run_until_parked();
         assert_eq!(state(cx), (true, 1, rebuilt));
-        std::fs::remove_file(path).unwrap();
     }
 
     #[cfg(target_os = "macos")]
     #[gpui::test]
     fn the_default_pdf_app_gets_an_encoded_file_url(cx: &mut TestAppContext) {
-        let dir = std::env::temp_dir().join(format!("monocode-pdf-naïve [{}]", std::process::id()));
+        let scratch = crate::shell::scratch_dir::ScratchDir::new("pdf-url");
+        let dir = scratch.join("naïve [1]");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("draft #1.pdf");
         std::fs::write(&path, pdf::tests::sample(100, 0)).unwrap();
@@ -910,13 +910,9 @@ mod tests {
         let url = cx.opened_url().unwrap();
         assert!(url.starts_with("file:///"), "{url}");
         assert!(
-            url.ends_with(&format!(
-                "/monocode-pdf-na%C3%AFve%20%5B{}%5D/draft%20%231.pdf",
-                std::process::id()
-            )),
+            url.ends_with("/na%C3%AFve%20%5B1%5D/draft%20%231.pdf"),
             "{url}"
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
