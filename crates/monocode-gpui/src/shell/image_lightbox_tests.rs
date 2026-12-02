@@ -1,5 +1,6 @@
 use super::*;
 use base64::Engine;
+use gpui::ClipboardItem;
 use gpui::{TestAppContext, VisualTestContext, point};
 use monocode_core::transcript::Role as RowRole;
 

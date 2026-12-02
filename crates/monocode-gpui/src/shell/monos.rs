@@ -1,5 +1,9 @@
-use super::*;
+use super::Shell;
+use crate::{conversation::Conversation, store::locked};
+use gpui::{App, Context, Entity, SharedString, Window};
 use monocode_core::agent::Settings;
+use monocode_core::store::Session;
+use std::collections::HashSet;
 pub(crate) struct MonoSession {
     pub id: i64,
     pub title: String,

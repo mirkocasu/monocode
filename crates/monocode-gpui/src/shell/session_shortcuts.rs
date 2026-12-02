@@ -1,5 +1,6 @@
 //! Archive the focused conversation through the existing persistent archive flow.
-use super::*;
+use super::Shell;
+use gpui::{Context, Window};
 
 impl Shell {
     pub(super) fn archive_active_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -36,7 +37,15 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::{
+        input,
+        popover::Anchor,
+        shell::{MenuTarget, Shell, bind_keys},
+        store::locked,
+        ui::AnchorSlot,
+    };
+    use gpui::prelude::*;
+    use gpui::{Context, Window, px};
     use gpui::{KeyUpEvent, Keystroke, TestAppContext};
 
     fn shortcut() -> String {

@@ -1,5 +1,6 @@
 //! The desktop idle policy spares every conversation currently on screen.
-use super::*;
+use super::Shell;
+use gpui::App;
 
 impl Shell {
     pub(crate) fn keep_visible_idle_agents(&self, cx: &App) {

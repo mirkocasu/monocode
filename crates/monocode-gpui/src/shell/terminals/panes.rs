@@ -2,8 +2,24 @@
 //! strip becomes a pane beside a chat, or its own title tab. The live shell
 //! moves with it, so a running command keeps going. Like a file pane, a
 //! terminal pane borrows its owner session's project and worktree scope.
-use super::*;
+use super::{CLOSE_ANYWAY, Placement};
+use crate::theme::*;
 use crate::ui::icon;
+use crate::{
+    pane_layout::{Edge, SplitDir},
+    shell::{
+        Shell,
+        panes::{DragSource, PaneTarget},
+    },
+    terminal::Terminal,
+    workspace::TitleTab,
+};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Context, Entity, Focusable, Pixels, Point, Role, StyleRefinement, Window, div,
+    px,
+};
+use monocode_core::util::paths::basename;
 
 /// The pointer's ghost while a terminal is dragged.
 pub(in crate::shell) fn terminal_drag_ghost(position: Point<Pixels>, title: String) -> AnyElement {
@@ -153,7 +169,7 @@ impl Shell {
         if let Some(to) = insert {
             self.workspace.open(pane);
             self.reorder_title_tab(&TitleTab::Session(pane), to, cx);
-            self.pane_motion = None;
+            self.panes.stop_motion();
         } else if let Some((target, edge)) = over {
             self.workspace.place(pane, target, edge);
             self.begin_pane_motion(before, cx);
@@ -178,7 +194,7 @@ impl Shell {
         let pane = self.workspace.add_terminal_pane(owner, cwd);
         self.terminals.panes.insert(pane, terminal);
         self.workspace.open(pane);
-        self.pane_motion = None;
+        self.panes.stop_motion();
         self.fit_sidebar(cx);
         self.open_terminal_pane(pane, window, cx);
     }
@@ -298,7 +314,12 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::{
+        shell::{MenuTarget, Shell, bind_keys, panes::PaneTarget, terminals::Placement},
+        workspace::TitleTab,
+    };
+    use gpui::{MouseButton, Pixels, Point, px};
+
     use crate::{pane_layout::Edge, shell::tests::window, workspace::Workspace};
     use gpui::{EntityId, Modifiers, TestAppContext, VisualTestContext, WindowHandle, point};
 
@@ -503,7 +524,9 @@ mod tests {
         let (window, _, b) = window(cx);
         let (mut visual, project, shell_id) = dock_with_one_terminal(window, b, cx);
         let panes = window
-            .update(&mut visual, |shell, _, _| shell.pane_bounds.get().unwrap())
+            .update(&mut visual, |shell, _, _| {
+                shell.panes.bounds().get().unwrap()
+            })
             .unwrap();
         let right = point(
             panes.right() - panes.size.width * 0.05,
@@ -550,7 +573,7 @@ mod tests {
         let (window, _, b) = window(cx);
         let (mut visual, _project, shell_id) = dock_with_one_terminal(window, b, cx);
         let strip = window
-            .update(&mut visual, |shell, _, _| shell.tab_scroll.bounds())
+            .update(&mut visual, |shell, _, _| shell.tabs.scroll().bounds())
             .unwrap();
         pull_dock_tab(&mut visual, point(strip.right() - px(4.), strip.center().y));
         window
@@ -579,8 +602,8 @@ mod tests {
             window
                 .update(cx, |shell, w, cx| {
                     cx.set_reduce_motion(true);
-                    shell.workspace.classic_layout = false;
-                    shell.workspace.new_layout_boxy = true;
+                    shell.workspace.set_classic_layout(false);
+                    shell.workspace.set_boxy_frame(true);
                     shell.layout_changed(cx);
                     shell.workspace.preferences.set_terminal_placement("panel");
                     shell.open(b, w, cx);

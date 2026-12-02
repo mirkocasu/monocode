@@ -1,9 +1,19 @@
 //! Actions: saved project commands the footer runs in a dock terminal with
 //! one click. The button shows the last action run; its chevron lists the
 //! rest and opens the editor.
-use super::*;
+use super::{MenuTarget, Shell, terminals};
+use crate::theme::*;
 use crate::ui::icon;
 use crate::workspace::{ACTION_ICONS, ProjectAction};
+use crate::{
+    input,
+    popover::{Anchor, MenuAction, MenuItem, popover},
+};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, Context, Entity, Focusable, FontWeight, Role, SharedString, Subscription, Window,
+    div, px, rgb,
+};
 use monocode_core::util::paths::is_remote_path;
 
 pub(super) struct ActionDialog {
@@ -156,11 +166,11 @@ impl Shell {
         if is_remote_path(&self.workspace.project) {
             return None;
         }
-        let classic = self.workspace.boxy_layout();
+        let squared = self.layout_mode().squared();
         let current = self.current_action().cloned();
         let menu_open = self.menu_open(&MenuTarget::Actions);
         // Each part rounds fully inside the frame's 2px inset.
-        let outer = if classic { 6. } else { 10. };
+        let outer = if squared { 6. } else { 10. };
         let segment = |id: &'static str| {
             div()
                 .id(id)
@@ -175,7 +185,7 @@ impl Shell {
                 .group_hover("footer-actions", |s| s.text_color(content(0.8)))
                 .hover(|s| s.bg(content(0.08)).text_color(content(1.)))
         };
-        let pad = px(if classic { 4. } else { 6. });
+        let pad = px(if squared { 4. } else { 6. });
         let main = match &current {
             Some(action) => {
                 let id = action.id.clone();
@@ -434,7 +444,7 @@ impl Shell {
                 .child(crate::modal::scrim("action-scrim"))
                 .child(
                     popover("action-modal", anchor)
-                        .modal_surface(self.workspace.boxy_layout())
+                        .modal_surface(self.layout_mode().squared())
                         .width(width)
                         .gap(0.)
                         .priority(60)

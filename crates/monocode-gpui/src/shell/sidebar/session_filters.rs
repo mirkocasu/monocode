@@ -1,9 +1,14 @@
 //! SessionFiltersMenu.tsx: persisted status, time and provider checkboxes.
-use super::*;
+use crate::{
+    popover::{MenuAction, MenuItem},
+    shell::Shell,
+};
+use gpui::{App, Context};
+use monocode_core::provider::Kind;
 use monocode_core::session_filters::{Status, TimeFilter};
 
 impl Shell {
-    pub(super) fn filter_menu_items(&self, cx: &App) -> Vec<MenuItem> {
+    pub(in crate::shell) fn filter_menu_items(&self, cx: &App) -> Vec<MenuItem> {
         let filters = &self.workspace.session_filters;
         let mut items = vec![
             MenuAction::new("archived", "Archived")
@@ -65,7 +70,7 @@ impl Shell {
         items
     }
 
-    pub(super) fn change_session_filter(&mut self, action: &str, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn change_session_filter(&mut self, action: &str, cx: &mut Context<Self>) {
         match action {
             "archived" => {
                 self.update_preferences(cx, |p| p.show_archived = !p.show_archived);
@@ -111,7 +116,7 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn filter_session(&self, id: i64, start: u64, cx: &App) -> bool {
+    pub(in crate::shell) fn filter_session(&self, id: i64, start: u64, cx: &App) -> bool {
         let Some(session) = self.session_metadata(id, cx) else {
             return false;
         };
@@ -130,16 +135,17 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::{popover::Anchor, shell::MenuTarget, workspace::Workspace};
     use gpui::TestAppContext;
+    use gpui::px;
 
     #[gpui::test]
     fn filters_persist_and_update_without_closing_the_menu_or_active_chat(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            super::super::bind_keys(cx);
+            crate::shell::bind_keys(cx);
             crate::popover::bind(cx);
         });
-        let (window, a, b) = super::super::tests::window(cx);
+        let (window, a, b) = crate::shell::tests::window(cx);
         window
             .update(cx, |shell, w, cx| {
                 let project = shell.workspace.project.clone();

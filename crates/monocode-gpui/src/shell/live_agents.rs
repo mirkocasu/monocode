@@ -1,7 +1,11 @@
 //! LiveAgentsPreview.tsx: the sidebar's card of working and unseen finished
 //! sessions, across every project.
-use super::*;
+use super::Shell;
+use crate::theme::*;
 use crate::ui::{icon, provider_icon};
+use crate::{schedule, schedule::Next, schedule::Rule};
+use gpui::prelude::*;
+use gpui::{AnyElement, App, BoxShadow, Context, FontWeight, Role, div, px, rgb};
 
 const LIVE_AGENT_MIN: usize = 2;
 const LIVE_AGENT_CAP: usize = 4;
@@ -145,7 +149,7 @@ impl Shell {
                 .aria_label(format!("{count} working agents"))
                 .flex_shrink_0()
                 .px_2()
-                .when(self.workspace.boxy_layout(), |d| d.pb_2())
+                .when(self.layout_mode().squared(), |d| d.pb_2())
                 .child(
                     div()
                         .overflow_hidden()

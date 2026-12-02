@@ -1,7 +1,12 @@
 //! The settings surface replaces the rail body and the workspace, preserving
 //! open conversations. Its breadcrumb/actions occupy the inset title bar.
-use super::*;
+use super::Shell;
 use crate::settings::{ArchivedSession, Section, SettingsContext, SettingsEvent, SettingsView};
+use crate::store::locked;
+use gpui::prelude::*;
+use gpui::{App, Context, Entity, Focusable, PathPromptOptions, Subscription, Window};
+use monocode_core::provider::Kind;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// The settings nav in the sidebar's place. Settings changes draw it again
@@ -136,8 +141,7 @@ impl Shell {
                 .map(|m| m.read(cx).settings_monos(|p| self.project_label(p, cx)))
                 .unwrap_or_default(),
             catalogs,
-            classic: self.workspace.classic_layout,
-            new_layout_boxy: self.workspace.new_layout_boxy,
+            layout: self.layout_mode(),
             cwd: self.workspace.project.clone(),
             project_label: self.project_label(&self.workspace.project, cx),
             archived,
@@ -222,13 +226,13 @@ impl Shell {
                         cx.notify();
                     }
                     SettingsEvent::NewLayout(on) => {
-                        if this.workspace.classic_layout == *on {
+                        if this.layout_mode().is_classic() == *on {
                             this.toggle_layout(cx);
                         }
                         this.sync_settings(cx);
                     }
                     SettingsEvent::NewLayoutBoxy(boxy) => {
-                        this.workspace.new_layout_boxy = *boxy;
+                        this.workspace.set_boxy_frame(*boxy);
                         this.layout_changed(cx);
                         this.sync_settings(cx);
                     }
@@ -717,7 +721,15 @@ fn this_update(this: &mut Shell, cx: &mut Context<Shell>) {
 mod tests {
     use super::*;
     use crate::shell::tests::window;
+    use crate::theme::content;
+    use crate::{
+        shell::Shell,
+        store::{Database, locked},
+        workspace::Workspace,
+    };
     use gpui::TestAppContext;
+    use gpui::px;
+    use std::sync::atomic::Ordering;
 
     struct TempRoot(std::path::PathBuf);
     impl Drop for TempRoot {

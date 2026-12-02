@@ -1,14 +1,26 @@
 //! Sidebar.tsx's original workspace sidebar: working copy, tabs, and search.
 //! Project navigation lives in ProjectRail, independently of these panes.
-use super::*;
+use super::{session_groups, session_preview};
 use crate::motion::reorder::{Reorder, Shifts};
 use crate::right_panel::RightTab;
+use crate::theme::*;
 use crate::ui::{icon, icon_button};
 use crate::worktree_switcher::{Event, TabSession, WorktreeSwitcher};
+use crate::{
+    input,
+    popover::{Align, Anchor, Side, popover},
+    shell::Shell,
+    ui::{AnchorSlot, titlebar_drag_area},
+};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Context, CursorStyle, Entity, FocusHandle, FontWeight, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Role, SharedString, Subscription, Window, div, px,
+};
 use monocode_core::util::paths::is_remote_path;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(super) enum ClassicSidebarTab {
+pub(in crate::shell) enum ClassicSidebarTab {
     #[default]
     Sessions,
     Files,
@@ -16,7 +28,7 @@ pub(super) enum ClassicSidebarTab {
 }
 
 impl ClassicSidebarTab {
-    pub(super) fn id(self) -> &'static str {
+    pub(in crate::shell) fn id(self) -> &'static str {
         match self {
             Self::Sessions => "sessions",
             Self::Files => "files",
@@ -24,7 +36,7 @@ impl ClassicSidebarTab {
         }
     }
 
-    pub(super) fn from_id(id: &str) -> Self {
+    pub(in crate::shell) fn from_id(id: &str) -> Self {
         match id {
             "files" => Self::Files,
             "changes" => Self::Changes,
@@ -32,7 +44,7 @@ impl ClassicSidebarTab {
         }
     }
 
-    pub(super) fn tool_tab(self) -> Option<RightTab> {
+    pub(in crate::shell) fn tool_tab(self) -> Option<RightTab> {
         match self {
             Self::Sessions => None,
             Self::Files => Some(RightTab::Files),
@@ -40,7 +52,7 @@ impl ClassicSidebarTab {
         }
     }
 
-    pub(super) fn label(self) -> &'static str {
+    pub(in crate::shell) fn label(self) -> &'static str {
         match self {
             Self::Sessions => "Sessions",
             Self::Files => "Explorer",
@@ -56,7 +68,7 @@ impl ClassicSidebarTab {
         }
     }
 
-    pub(super) fn normalize(order: &[String]) -> Vec<Self> {
+    pub(in crate::shell) fn normalize(order: &[String]) -> Vec<Self> {
         let mut tabs = Vec::with_capacity(3);
         for id in order
             .iter()
@@ -78,7 +90,7 @@ impl ClassicSidebarTab {
 }
 
 #[derive(Default)]
-pub(super) struct WorkspaceTabs {
+pub(in crate::shell) struct WorkspaceTabs {
     bounds: [AnchorSlot; 3],
     drag: Option<Reorder<ClassicSidebarTab>>,
     shifts: Shifts<ClassicSidebarTab>,
@@ -86,7 +98,7 @@ pub(super) struct WorkspaceTabs {
 }
 
 impl WorkspaceTabs {
-    pub(super) fn animating(&self, now: std::time::Instant) -> bool {
+    pub(in crate::shell) fn animating(&self, now: std::time::Instant) -> bool {
         self.shifts.moving(now)
     }
 
@@ -101,7 +113,7 @@ impl WorkspaceTabs {
     }
 }
 
-pub(super) fn session_search(cx: &mut Context<Shell>) -> Entity<input::Input> {
+pub(in crate::shell) fn session_search(cx: &mut Context<Shell>) -> Entity<input::Input> {
     cx.new(|cx| {
         let mut input = input::Input::field(
             "Search conversations",
@@ -115,7 +127,7 @@ pub(super) fn session_search(cx: &mut Context<Shell>) -> Entity<input::Input> {
     })
 }
 
-pub(super) fn bind_session_search(
+pub(in crate::shell) fn bind_session_search(
     search: &Entity<input::Input>,
     cx: &mut Context<Shell>,
 ) -> Subscription {
@@ -132,7 +144,7 @@ pub(super) fn bind_session_search(
     })
 }
 
-pub(super) struct WorktreePicker {
+pub(in crate::shell) struct WorktreePicker {
     project: String,
     view: Entity<WorktreeSwitcher>,
     restore: Option<FocusHandle>,
@@ -255,14 +267,15 @@ impl gpui::RenderOnce for ChangeStats {
 }
 
 impl Shell {
-    pub(super) fn classic_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(in crate::shell) fn classic_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         self.refresh_sidebar_structure(cx);
         if self
+            .sidebar
             .classic_worktree_picker
             .as_ref()
             .is_some_and(|picker| picker.project != self.workspace.project)
         {
-            self.classic_worktree_picker = None;
+            self.sidebar.classic_worktree_picker = None;
         }
         let sessions = self.classic_sidebar_tab == ClassicSidebarTab::Sessions;
         let live_agents = if self.workspace.project_rail_open {
@@ -402,7 +415,7 @@ impl Shell {
                     .role(Role::Button)
                     .aria_label("Switch working copy")
                     .aria_description(self.working_copy().to_owned())
-                    .aria_expanded(self.classic_worktree_picker.is_some())
+                    .aria_expanded(self.sidebar.classic_worktree_picker.is_some())
                     .cursor_pointer()
                     .relative()
                     .h(px(26.))
@@ -418,7 +431,7 @@ impl Shell {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(content(1.))
                     .hover(|s| s.bg(content(0.08)))
-                    .when(self.classic_worktree_picker.is_some(), |d| {
+                    .when(self.sidebar.classic_worktree_picker.is_some(), |d| {
                         d.bg(content(0.08))
                     })
                     .child(div().min_w_0().truncate().child(title))
@@ -426,14 +439,16 @@ impl Shell {
                     .child(self.project_anchor.probe())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, window, cx| {
-                        if this.classic_worktree_picker.is_some() {
+                        if this.sidebar.classic_worktree_picker.is_some() {
                             this.close_classic_worktree_picker(window, cx);
                         } else {
                             this.open_classic_worktree_picker(window, cx);
                         }
                     }))
                     .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "down" && this.classic_worktree_picker.is_none() {
+                        if event.keystroke.key == "down"
+                            && this.sidebar.classic_worktree_picker.is_none()
+                        {
                             this.open_classic_worktree_picker(window, cx);
                             cx.stop_propagation();
                         }
@@ -462,6 +477,7 @@ impl Shell {
         let changes_width = ((self.workspace.sidebar_width() - 18.) / 3. - 16.).max(0.);
         let now = crate::motion::now(cx);
         let reordering = self
+            .sidebar
             .classic_tabs
             .drag
             .as_ref()
@@ -484,8 +500,9 @@ impl Shell {
                     .into_iter()
                     .map(|tab| {
                         let active = self.classic_sidebar_tab == tab;
-                        let offset = self.classic_tabs.offset(tab, now);
+                        let offset = self.sidebar.classic_tabs.offset(tab, now);
                         let dragging = self
+                            .sidebar
                             .classic_tabs
                             .drag
                             .as_ref()
@@ -497,7 +514,7 @@ impl Shell {
                             .h_full()
                             .flex()
                             .items_center()
-                            .child(self.classic_tabs.bounds[tab.index()].probe())
+                            .child(self.sidebar.classic_tabs.bounds[tab.index()].probe())
                             .child(
                                 div()
                                     .id(SharedString::from(format!(
@@ -554,7 +571,8 @@ impl Shell {
                                         }),
                                     )
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        if std::mem::take(&mut this.classic_tabs.skip_click) {
+                                        if std::mem::take(&mut this.sidebar.classic_tabs.skip_click)
+                                        {
                                             return;
                                         }
                                         this.select_classic_sidebar_tab(tab, window, cx)
@@ -594,11 +612,18 @@ impl Shell {
                             .top_2()
                             .text_color(content(0.5)),
                     )
-                    .child(self.classic_session_search.clone())
+                    .child(self.sidebar.classic_session_search.clone())
                     .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                         if event.keystroke.key == "escape" {
-                            if !this.classic_session_search.read(cx).text().is_empty() {
-                                this.classic_session_search
+                            if !this
+                                .sidebar
+                                .classic_session_search
+                                .read(cx)
+                                .text()
+                                .is_empty()
+                            {
+                                this.sidebar
+                                    .classic_session_search
                                     .update(cx, |input, cx| input.set_text(String::new(), cx));
                             }
                             cx.stop_propagation();
@@ -613,7 +638,7 @@ impl Shell {
         let order = ClassicSidebarTab::normalize(&self.workspace.classic_sidebar_tab_order);
         let Some(bounds) = order
             .iter()
-            .map(|tab| self.classic_tabs.bounds[tab.index()].get())
+            .map(|tab| self.sidebar.classic_tabs.bounds[tab.index()].get())
             .collect::<Option<Vec<_>>>()
         else {
             return;
@@ -622,12 +647,12 @@ impl Shell {
             .iter()
             .position(|candidate| *candidate == tab)
             .unwrap_or(0);
-        self.classic_tabs.skip_click = false;
-        self.classic_tabs.shifts.clear();
-        self.classic_tabs.drag = Reorder::start(order, bounds, from, event.position.x);
+        self.sidebar.classic_tabs.skip_click = false;
+        self.sidebar.classic_tabs.shifts.clear();
+        self.sidebar.classic_tabs.drag = Reorder::start(order, bounds, from, event.position.x);
     }
 
-    pub(super) fn move_classic_sidebar_tab(
+    pub(in crate::shell) fn move_classic_sidebar_tab(
         &mut self,
         event: &MouseMoveEvent,
         cx: &mut Context<Self>,
@@ -636,7 +661,7 @@ impl Shell {
             self.cancel_classic_sidebar_tab(cx);
             return;
         }
-        let Some(drag) = &mut self.classic_tabs.drag else {
+        let Some(drag) = &mut self.sidebar.classic_tabs.drag else {
             return;
         };
         let Some(retarget) = drag.moved(event.position.x, false) else {
@@ -656,7 +681,8 @@ impl Shell {
                     .position(|candidate| candidate == tab)
                     .unwrap();
                 let target = (drag.bounds()[to].left() - drag.bounds()[original].left()).as_f32();
-                self.classic_tabs
+                self.sidebar
+                    .classic_tabs
                     .shifts
                     .retarget(*tab, target, cx.reduce_motion(), now);
             }
@@ -664,8 +690,8 @@ impl Shell {
         self.sidebar_frame.update(cx, |_, cx| cx.notify());
     }
 
-    pub(super) fn end_classic_sidebar_tab(&mut self, cx: &mut Context<Self>) {
-        let Some(drag) = self.classic_tabs.drag.take() else {
+    pub(in crate::shell) fn end_classic_sidebar_tab(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.sidebar.classic_tabs.drag.take() else {
             return;
         };
         if !drag.active {
@@ -675,11 +701,12 @@ impl Shell {
         let tab = reordered.remove(drag.from);
         reordered.insert(drag.to, tab);
         let now = crate::motion::now(cx);
-        let settling = drag.settling(&self.classic_tabs.shifts, &reordered, now);
-        self.classic_tabs
+        let settling = drag.settling(&self.sidebar.classic_tabs.shifts, &reordered, now);
+        self.sidebar
+            .classic_tabs
             .shifts
             .settle(settling, cx.reduce_motion(), now);
-        self.classic_tabs.skip_click = true;
+        self.sidebar.classic_tabs.skip_click = true;
         self.workspace.classic_sidebar_tab_order = reordered
             .into_iter()
             .map(|tab| tab.id().to_owned())
@@ -689,28 +716,29 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn cancel_classic_sidebar_tab(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(drag) = self.classic_tabs.drag.take() else {
+    pub(in crate::shell) fn cancel_classic_sidebar_tab(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(drag) = self.sidebar.classic_tabs.drag.take() else {
             return false;
         };
         if drag.active {
             let now = crate::motion::now(cx);
-            let settling = drag.settling(&self.classic_tabs.shifts, drag.keys(), now);
-            self.classic_tabs
+            let settling = drag.settling(&self.sidebar.classic_tabs.shifts, drag.keys(), now);
+            self.sidebar
+                .classic_tabs
                 .shifts
                 .settle(settling, cx.reduce_motion(), now);
-            self.classic_tabs.skip_click = true;
+            self.sidebar.classic_tabs.skip_click = true;
             self.sidebar_frame.update(cx, |_, cx| cx.notify());
         }
         true
     }
 
-    pub(super) fn close_classic_worktree_picker(
+    pub(in crate::shell) fn close_classic_worktree_picker(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(picker) = self.classic_worktree_picker.take() {
+        if let Some(picker) = self.sidebar.classic_worktree_picker.take() {
             if let Some(restore) = picker.restore {
                 window.focus(&restore, cx);
             } else {
@@ -721,7 +749,7 @@ impl Shell {
         }
     }
 
-    pub(super) fn open_classic_worktree_picker(
+    pub(in crate::shell) fn open_classic_worktree_picker(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -787,7 +815,7 @@ impl Shell {
                     this.invalidate_chrome(cx);
                 }
                 Event::Selected(focus) if this.workspace.project == observed_project => {
-                    this.classic_worktree_picker = None;
+                    this.sidebar.classic_worktree_picker = None;
                     this.select_worktree(focus.clone(), window, cx);
                     this.notify_sidebar(cx);
                 }
@@ -799,7 +827,7 @@ impl Shell {
         });
         let restore = window.focused(cx);
         window.focus(&view.read(cx).focus(cx), cx);
-        self.classic_worktree_picker = Some(WorktreePicker {
+        self.sidebar.classic_worktree_picker = Some(WorktreePicker {
             project,
             view,
             restore,
@@ -810,7 +838,7 @@ impl Shell {
     }
 
     fn classic_worktree_popover(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let picker = self.classic_worktree_picker.as_ref()?;
+        let picker = self.sidebar.classic_worktree_picker.as_ref()?;
         let weak = cx.weak_entity();
         Some(
             popover(
@@ -839,7 +867,10 @@ impl Shell {
     }
 
     /// The hover preview beside a sidebar row, shared by both layouts.
-    pub(super) fn session_preview_popover(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(in crate::shell) fn session_preview_popover(
+        &self,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
         let preview = self.session_preview.as_ref()?;
         let id = preview.id;
         Some(
@@ -864,7 +895,7 @@ impl Shell {
                                 return;
                             }
                             if *hovered {
-                                this.preview_close = None;
+                                this.sidebar.preview_close = None;
                             } else {
                                 this.schedule_preview_close(window, cx);
                             }
@@ -892,14 +923,16 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::Shell;
+    use gpui::{Bounds, MouseButton, Pixels, px};
     use gpui::{TestAppContext, VisualTestContext, WindowHandle, point, size};
 
     fn original_window(cx: &mut TestAppContext) -> WindowHandle<Shell> {
         cx.update(|cx| cx.set_reduce_motion(true));
-        let (window, _, _) = super::super::tests::window(cx);
+        let (window, _, _) = crate::shell::tests::window(cx);
         window
             .update(cx, |shell, _, cx| {
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 shell.workspace.project_rail_open = true;
                 shell.classic_sidebar_tab = ClassicSidebarTab::Sessions;
                 shell.layout_changed(cx);

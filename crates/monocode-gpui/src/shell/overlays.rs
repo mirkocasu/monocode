@@ -1,6 +1,7 @@
 //! What covers the session workspace: a page drawn in its place, a Mono, or
 //! an overlay that holds the keyboard above it.
-use super::*;
+use super::Shell;
+use gpui::App;
 
 impl Shell {
     /// An app view, Settings or the search page replaces the whole
@@ -25,7 +26,7 @@ impl Shell {
             || self.action_dialog.is_some()
             || self.background_dialog.is_some()
             || self.folder_picker.is_some()
-            || self.classic_worktree_picker.is_some()
+            || self.sidebar.worktree_picker_open()
             || self.notification_state.whats_new.is_some()
             || self.resources.read(cx).is_open()
     }

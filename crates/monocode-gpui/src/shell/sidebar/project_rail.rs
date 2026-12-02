@@ -1,18 +1,32 @@
 //! Original project navigation. Its list and shared image cache stay independent
 //! from streamed conversations; Git counters use one visible-project batch.
-use super::*;
+use super::{classic_sidebar, sidebar_list};
 use crate::motion::reorder::{self, Shifts};
+use crate::theme::*;
 use crate::ui::{icon, icon_button};
+use crate::{
+    popover::Anchor,
+    shell::{MenuTarget, Shell, resize_border},
+    ui::{AnchorSlot, titlebar_drag_area},
+};
 use crate::{
     ui::{format_integer, tabular},
     workspace,
 };
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Bounds, BoxShadow, Context, CursorStyle, Entity, FontWeight, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, Point, Role, SharedString, StyleRefinement,
+    Subscription, Window, div, px, rgba,
+};
 use gpui::{ListAlignment, ListState, list};
 use monocode_core::scm::DiffStats;
+use monocode_core::util::paths::basename;
 use monocode_core::util::paths::is_remote_path;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-const ICON_RAIL_WIDTH: f32 = 48.;
+pub(in crate::shell) const ICON_RAIL_WIDTH: f32 = 48.;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ProjectRailRow {
@@ -23,7 +37,7 @@ enum ProjectRailRow {
     Gap,
     Empty,
 }
-pub(super) struct ProjectRailList {
+pub(in crate::shell) struct ProjectRailList {
     state: ListState,
     rows: Vec<ProjectRailRow>,
     monos: usize,
@@ -34,16 +48,17 @@ pub(super) struct ProjectRailList {
     skip_click: bool,
 }
 impl ProjectRailList {
-    pub(super) fn new(cx: &mut Context<Shell>) -> Self {
+    pub(in crate::shell) fn new(cx: &mut Context<Shell>) -> Self {
         let state = ListState::new(0, ListAlignment::Top, px(96.));
         let owner = cx.weak_entity();
         state.set_scroll_handler(move |_, _, cx| {
             let _ = owner.update(cx, |this, cx| {
                 for bounds in this
+                    .sidebar
                     .project_rail_list
                     .bounds
                     .values()
-                    .chain(this.project_rail_list.group_bounds.values())
+                    .chain(this.sidebar.project_rail_list.group_bounds.values())
                 {
                     bounds.set(None);
                 }
@@ -108,13 +123,13 @@ impl ProjectRailList {
     }
 }
 #[derive(Default)]
-pub(super) struct ProjectRailStats {
+pub(in crate::shell) struct ProjectRailStats {
     values: HashMap<String, Option<DiffStats>>,
     queued: HashSet<String>,
     loading: bool,
     deferred: bool,
 }
-pub(super) struct ProjectRailDrag {
+pub(in crate::shell) struct ProjectRailDrag {
     path: String,
     group: bool,
     order: Vec<String>,
@@ -163,16 +178,7 @@ impl Render for ProjectTooltip {
     }
 }
 impl Shell {
-    pub(super) fn project_rail_drawn_width(&self) -> f32 {
-        if !self.workspace.classic_layout {
-            0.
-        } else if self.workspace.project_rail_open || self.settings.is_some() {
-            self.workspace.project_rail_width()
-        } else {
-            ICON_RAIL_WIDTH
-        }
-    }
-    pub(super) fn left_sidebar_width(&self, cx: &App) -> f32 {
+    pub(in crate::shell) fn left_sidebar_width(&self, cx: &App) -> f32 {
         self.project_rail_drawn_width()
             + if !self.session_sidebar_available(cx) {
                 0.
@@ -180,24 +186,7 @@ impl Shell {
                 self.workspace.sidebar_width() * self.sidebar_fraction
             }
     }
-    pub(super) fn toggle_primary_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // The classic layout's settings stand in for the project rail and
-        // can't be hidden.
-        if self.settings.is_some() && self.workspace.classic_layout {
-            return;
-        }
-        if self.workspace.classic_layout && self.settings.is_none() {
-            self.workspace.project_rail_open = !self.workspace.project_rail_open;
-            self.project_resize = None;
-            self.fit_sidebar(cx);
-            self.save(cx);
-            self.invalidate_chrome(cx);
-            cx.notify();
-        } else {
-            self.toggle_sidebar(window, cx);
-        }
-    }
-    pub(super) fn project_rail_frame(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(in crate::shell) fn project_rail_frame(&self, cx: &mut Context<Self>) -> AnyElement {
         let width = self.project_rail_drawn_width();
         let frame = div()
             .id("project-rail-frame")
@@ -279,7 +268,7 @@ impl Shell {
             frame
         }
     }
-    pub(super) fn project_rail(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(in crate::shell) fn project_rail(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let compact = !self.workspace.project_rail_open && self.settings.is_none();
         let header = titlebar_drag_area().h(px(TITLE_BAR_HEIGHT)).flex_shrink_0();
         if self.settings.is_some() {
@@ -319,11 +308,14 @@ impl Shell {
         }
         self.prepare_project_rail(cx);
         let owner = cx.weak_entity();
-        let rows = list(self.project_rail_list.state.clone(), move |ix, _, cx| {
-            owner
-                .update(cx, |this, cx| this.project_rail_list_row(ix, cx))
-                .unwrap_or_else(|_| div().into_any())
-        })
+        let rows = list(
+            self.sidebar.project_rail_list.state.clone(),
+            move |ix, _, cx| {
+                owner
+                    .update(cx, |this, cx| this.project_rail_list_row(ix, cx))
+                    .unwrap_or_else(|_| div().into_any())
+            },
+        )
         .size_full();
         div()
             .id("project-rail")
@@ -418,14 +410,14 @@ impl Shell {
             .monos
             .as_ref()
             .map_or(0, |monos| monos.read(cx).count());
-        self.project_rail_list.update(rows, monos);
+        self.sidebar.project_rail_list.update(rows, monos);
     }
     fn project_rail_list_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
-        let Some(row) = self.project_rail_list.rows.get(ix).cloned() else {
+        let Some(row) = self.sidebar.project_rail_list.rows.get(ix).cloned() else {
             return div().into_any();
         };
         let row_gap = matches!(
-            self.project_rail_list.rows.get(ix + 1),
+            self.sidebar.project_rail_list.rows.get(ix + 1),
             Some(ProjectRailRow::Project { .. })
         );
         match row {
@@ -869,6 +861,7 @@ impl Shell {
         let options = id.clone();
         let drag_id = id.clone();
         let bounds = self
+            .sidebar
             .project_rail_list
             .group_bounds
             .entry(id.clone())
@@ -1011,7 +1004,7 @@ impl Shell {
                         }),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if std::mem::take(&mut this.project_rail_list.skip_click) {
+                        if std::mem::take(&mut this.sidebar.project_rail_list.skip_click) {
                             return;
                         }
                         this.workspace.toggle_project_rail_group_collapsed(&id);
@@ -1026,7 +1019,7 @@ impl Shell {
             row
         }
     }
-    pub(super) fn project_rail_group_controls(
+    pub(in crate::shell) fn project_rail_group_controls(
         &self,
         id: &str,
         events: &mut Vec<Subscription>,
@@ -1118,6 +1111,7 @@ impl Shell {
         let raised = self.project_rail_project_raised(&path, now);
         let reordering = self.project_rail_reordering();
         let bounds = self
+            .sidebar
             .project_rail_list
             .bounds
             .entry(path.clone())
@@ -1125,6 +1119,7 @@ impl Shell {
             .clone();
         self.queue_project_rail_stats(&path, cx);
         let stats = self
+            .sidebar
             .project_rail_stats
             .values
             .get(&path)
@@ -1285,7 +1280,7 @@ impl Shell {
                     .child(bounds.probe())
                     .tooltip(move |_, cx| cx.new(|_| ProjectTooltip(tooltip.clone())).into())
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if std::mem::take(&mut this.project_rail_list.skip_click) {
+                        if std::mem::take(&mut this.sidebar.project_rail_list.skip_click) {
                             return;
                         }
                         this.select_project(path.clone(), window, cx)
@@ -1319,19 +1314,22 @@ impl Shell {
             row
         }
     }
-    pub(super) fn reveal_active_project_rail(&self) {
-        if let Some(ix) = self.project_rail_list.rows.iter().position(
+    pub(in crate::shell) fn reveal_active_project_rail(&self) {
+        if let Some(ix) = self.sidebar.project_rail_list.rows.iter().position(
             |row| matches!(row,ProjectRailRow::Project {path,..} if path==&self.workspace.project),
         ) {
-            self.project_rail_list.state.scroll_to_reveal_item(ix);
+            self.sidebar
+                .project_rail_list
+                .state
+                .scroll_to_reveal_item(ix);
         }
     }
-    pub(super) fn toggle_project_rail_pin(&mut self, path: &str, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn toggle_project_rail_pin(&mut self, path: &str, cx: &mut Context<Self>) {
         self.workspace.toggle_project_rail_pin(path);
         self.save(cx);
         self.projects_frame.update(cx, |_, cx| cx.notify());
     }
-    pub(super) fn assign_project_rail_group(
+    pub(in crate::shell) fn assign_project_rail_group(
         &mut self,
         path: &str,
         group: &str,
@@ -1342,7 +1340,7 @@ impl Shell {
         self.save(cx);
         self.projects_frame.update(cx, |_, cx| cx.notify());
     }
-    pub(super) fn create_project_rail_group(
+    pub(in crate::shell) fn create_project_rail_group(
         &mut self,
         path: Option<&str>,
         cx: &mut Context<Self>,
@@ -1367,14 +1365,15 @@ impl Shell {
         id
     }
     fn project_rail_item_offset(&self, id: &str, group: bool, now: Instant) -> f32 {
-        if let Some(drag) = &self.project_rail_drag
+        if let Some(drag) = &self.sidebar.project_rail_drag
             && drag.group == group
             && drag.path == id
             && drag.active
         {
             return drag.offset.as_f32();
         }
-        self.project_rail_list
+        self.sidebar
+            .project_rail_list
             .shifts
             .at(&rail_shift_key(id, group), now)
     }
@@ -1392,11 +1391,13 @@ impl Shell {
     }
     fn project_rail_item_raised(&self, id: &str, group: bool, now: Instant) -> bool {
         let key = rail_shift_key(id, group);
-        self.project_rail_drag
+        self.sidebar
+            .project_rail_drag
             .as_ref()
             .is_some_and(|drag| drag.active && drag.group == group && drag.path == id)
-            || self.project_rail_list.settling.as_ref() == Some(&key)
+            || self.sidebar.project_rail_list.settling.as_ref() == Some(&key)
                 && self
+                    .sidebar
                     .project_rail_list
                     .shifts
                     .get(&key)
@@ -1412,14 +1413,15 @@ impl Shell {
                     .is_some_and(|id| self.project_rail_item_raised(id, true, now))
     }
     fn project_rail_reordering(&self) -> bool {
-        self.project_rail_drag
+        self.sidebar
+            .project_rail_drag
             .as_ref()
             .is_some_and(|drag| drag.active)
     }
-    pub(super) fn project_rail_animating(&self, now: Instant) -> bool {
-        self.workspace.classic_layout
+    pub(in crate::shell) fn project_rail_animating(&self, now: Instant) -> bool {
+        self.layout_mode().is_classic()
             && self.workspace.project_rail_open
-            && self.project_rail_list.shifts.moving(now)
+            && self.sidebar.project_rail_list.shifts.moving(now)
     }
     fn start_project_rail_drag(
         &mut self,
@@ -1439,6 +1441,7 @@ impl Shell {
                 .iter()
                 .filter_map(|candidate| {
                     let mut bounds = self
+                        .sidebar
                         .project_rail_list
                         .group_bounds
                         .get(&candidate.id)?
@@ -1449,6 +1452,7 @@ impl Shell {
                                 && self.workspace.project_rail_assignments().get(path)
                                     == Some(&candidate.id)
                                 && let Some(row) = self
+                                    .sidebar
                                     .project_rail_list
                                     .bounds
                                     .get(path)
@@ -1470,7 +1474,7 @@ impl Shell {
                 .iter()
                 .filter(|path| self.workspace.project_rail_peers(path, &id))
                 .filter_map(|path| {
-                    let mut bounds = self.project_rail_list.bounds.get(path)?.get()?;
+                    let mut bounds = self.sidebar.project_rail_list.bounds.get(path)?.get()?;
                     bounds.origin.y -= px(self.project_rail_project_offset(path, now));
                     Some((path.clone(), bounds))
                 })
@@ -1480,10 +1484,10 @@ impl Shell {
             return;
         };
         // A new press finishes any previous settling, as useAnimatedReorder does.
-        self.project_rail_list.shifts.clear();
-        self.project_rail_list.settling = None;
-        self.project_rail_list.skip_click = false;
-        self.project_rail_drag = Some(ProjectRailDrag {
+        self.sidebar.project_rail_list.shifts.clear();
+        self.sidebar.project_rail_list.settling = None;
+        self.sidebar.project_rail_list.skip_click = false;
+        self.sidebar.project_rail_drag = Some(ProjectRailDrag {
             path: id,
             group,
             order: items.iter().map(|(id, _)| id.clone()).collect(),
@@ -1495,7 +1499,7 @@ impl Shell {
             active: false,
         });
     }
-    pub(super) fn move_project_rail_drag(
+    pub(in crate::shell) fn move_project_rail_drag(
         &mut self,
         event: &MouseMoveEvent,
         cx: &mut Context<Self>,
@@ -1504,7 +1508,7 @@ impl Shell {
             self.cancel_project_rail_drag(cx);
             return;
         }
-        let Some(drag) = &mut self.project_rail_drag else {
+        let Some(drag) = &mut self.sidebar.project_rail_drag else {
             return;
         };
         let offset = event.position.y - drag.origin.y;
@@ -1512,7 +1516,7 @@ impl Shell {
             return;
         }
         drag.active = true;
-        self.project_rail_list.skip_click = true;
+        self.sidebar.project_rail_list.skip_click = true;
         let slots: Vec<_> = (0..drag.order.len())
             .map(|to| drag.layout(to)[drag.from] - drag.bounds[drag.from].top())
             .collect();
@@ -1527,7 +1531,7 @@ impl Shell {
                     continue;
                 }
                 let target = (starts[ix] - drag.bounds[ix].top()).as_f32();
-                self.project_rail_list.shifts.retarget(
+                self.sidebar.project_rail_list.shifts.retarget(
                     rail_shift_key(id, drag.group),
                     target,
                     cx.reduce_motion(),
@@ -1537,8 +1541,8 @@ impl Shell {
         }
         self.projects_frame.update(cx, |_, cx| cx.notify());
     }
-    pub(super) fn finish_project_rail_drag(&mut self, cx: &mut Context<Self>) {
-        let Some(drag) = self.project_rail_drag.take() else {
+    pub(in crate::shell) fn finish_project_rail_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.sidebar.project_rail_drag.take() else {
             return;
         };
         if !drag.active {
@@ -1554,14 +1558,16 @@ impl Shell {
             let shown = if ix == drag.from {
                 drag.offset.as_f32()
             } else {
-                self.project_rail_list.shifts.at(&key, now)
+                self.sidebar.project_rail_list.shifts.at(&key, now)
             };
             (key, (drag.bounds[ix].top() - starts[ix]).as_f32() + shown)
         });
-        self.project_rail_list
-            .shifts
-            .settle(settling.collect::<Vec<_>>(), cx.reduce_motion(), now);
-        self.project_rail_list.settling = Some(rail_shift_key(&drag.path, drag.group));
+        self.sidebar.project_rail_list.shifts.settle(
+            settling.collect::<Vec<_>>(),
+            cx.reduce_motion(),
+            now,
+        );
+        self.sidebar.project_rail_list.settling = Some(rail_shift_key(&drag.path, drag.group));
         let subset: HashSet<String> = drag.order.iter().cloned().collect();
         if drag.group {
             self.workspace
@@ -1569,16 +1575,16 @@ impl Shell {
         } else {
             self.workspace.reorder_project_subset(&subset, reordered);
         }
-        self.project_rail_list.skip_click = true;
+        self.sidebar.project_rail_list.skip_click = true;
         self.save(cx);
         self.projects_frame.update(cx, |_, cx| cx.notify());
     }
-    pub(super) fn cancel_project_rail_drag(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(drag) = self.project_rail_drag.take() else {
+    pub(in crate::shell) fn cancel_project_rail_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(drag) = self.sidebar.project_rail_drag.take() else {
             return false;
         };
         if drag.active {
-            self.project_rail_list.settling = Some(rail_shift_key(&drag.path, drag.group));
+            self.sidebar.project_rail_list.settling = Some(rail_shift_key(&drag.path, drag.group));
             let now = crate::motion::now(cx);
             let settling: Vec<_> = drag
                 .order
@@ -1589,43 +1595,48 @@ impl Shell {
                     let shown = if ix == drag.from {
                         drag.offset.as_f32()
                     } else {
-                        self.project_rail_list.shifts.at(&key, now)
+                        self.sidebar.project_rail_list.shifts.at(&key, now)
                     };
                     (key, shown)
                 })
                 .collect();
-            self.project_rail_list
+            self.sidebar
+                .project_rail_list
                 .shifts
                 .settle(settling, cx.reduce_motion(), now);
-            self.project_rail_list.skip_click = true;
+            self.sidebar.project_rail_list.skip_click = true;
             self.projects_frame.update(cx, |_, cx| cx.notify());
         }
         true
     }
     fn queue_project_rail_stats(&mut self, path: &str, cx: &mut Context<Self>) {
-        if self.project_rail_stats.values.contains_key(path) || path == "~" || is_remote_path(path)
+        if self.sidebar.project_rail_stats.values.contains_key(path)
+            || path == "~"
+            || is_remote_path(path)
         {
             return;
         }
-        self.project_rail_stats.queued.insert(path.into());
-        if self.project_rail_stats.deferred || self.project_rail_stats.loading {
+        self.sidebar.project_rail_stats.queued.insert(path.into());
+        if self.sidebar.project_rail_stats.deferred || self.sidebar.project_rail_stats.loading {
             return;
         }
-        self.project_rail_stats.deferred = true;
+        self.sidebar.project_rail_stats.deferred = true;
         let owner = cx.weak_entity();
         cx.defer(move |cx| {
             let _ = owner.update(cx, |this, cx| {
-                this.project_rail_stats.deferred = false;
+                this.sidebar.project_rail_stats.deferred = false;
                 this.load_project_rail_stats(cx);
             });
         });
     }
     fn load_project_rail_stats(&mut self, cx: &mut Context<Self>) {
-        if self.project_rail_stats.loading || self.project_rail_stats.queued.is_empty() {
+        if self.sidebar.project_rail_stats.loading
+            || self.sidebar.project_rail_stats.queued.is_empty()
+        {
             return;
         }
-        let paths: Vec<_> = self.project_rail_stats.queued.drain().collect();
-        self.project_rail_stats.loading = true;
+        let paths: Vec<_> = self.sidebar.project_rail_stats.queued.drain().collect();
+        self.sidebar.project_rail_stats.loading = true;
         let work = cx.background_executor().spawn(async move {
             paths
                 .into_iter()
@@ -1638,10 +1649,14 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let values = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.project_rail_stats.loading = false;
+                this.sidebar.project_rail_stats.loading = false;
                 let mut changed = false;
                 for (path, stats) in values {
-                    let old = this.project_rail_stats.values.insert(path, stats.clone());
+                    let old = this
+                        .sidebar
+                        .project_rail_stats
+                        .values
+                        .insert(path, stats.clone());
                     changed |= old != Some(stats);
                 }
                 if changed {
@@ -1652,12 +1667,15 @@ impl Shell {
         })
         .detach();
     }
-    pub(super) fn sync_project_rail_git_stats(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn sync_project_rail_git_stats(&mut self, cx: &mut Context<Self>) {
         let git = self.git.read(cx);
         if let Some(stats) = git.stats() {
             let followed = git.project().to_owned();
-            self.project_rail_stats.values.insert(followed, Some(stats));
-            if self.workspace.classic_layout {
+            self.sidebar
+                .project_rail_stats
+                .values
+                .insert(followed, Some(stats));
+            if self.layout_mode().is_classic() {
                 self.projects_frame.update(cx, |_, cx| cx.notify());
             }
         }
@@ -1665,13 +1683,14 @@ impl Shell {
 
     /// Only the checkout the git observer follows gets change events; the
     /// other rows are reread from here, and rows of removed projects dropped.
-    pub(super) fn refresh_project_rail_stats(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn refresh_project_rail_stats(&mut self, cx: &mut Context<Self>) {
         let projects = self.workspace.projects();
-        self.project_rail_stats
+        self.sidebar
+            .project_rail_stats
             .values
             .retain(|path, _| projects.contains(path));
         if !self.window_active
-            || !self.workspace.classic_layout
+            || !self.layout_mode().is_classic()
             || !self.workspace.project_rail_open
             || self.settings.is_some()
         {
@@ -1679,13 +1698,14 @@ impl Shell {
         }
         let followed = self.git.read(cx).project();
         let stale: Vec<_> = self
+            .sidebar
             .project_rail_stats
             .values
             .keys()
             .filter(|path| path.as_str() != followed)
             .cloned()
             .collect();
-        self.project_rail_stats.queued.extend(stale);
+        self.sidebar.project_rail_stats.queued.extend(stale);
         self.load_project_rail_stats(cx);
     }
 }
@@ -1693,7 +1713,9 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::locked;
     use gpui::{EntityInputHandler, TestAppContext, VisualTestContext, size};
+    use gpui::{MouseButton, px};
     use monocode_core::transcript::Role as RowRole;
 
     #[gpui::test]
@@ -1708,10 +1730,10 @@ mod tests {
             .unwrap();
         assert!(init.success());
         let other = root.to_string_lossy().to_string();
-        let (window, _, _) = super::super::tests::window(cx);
+        let (window, _, _) = crate::shell::tests::window(cx);
         window
             .update(cx, |shell, _, cx| {
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 shell.workspace.project_rail_open = true;
                 shell.workspace.add_project(&other);
                 shell.queue_project_rail_stats(&other, cx);
@@ -1721,7 +1743,7 @@ mod tests {
         let additions = |cx: &mut TestAppContext| {
             window
                 .read_with(cx, |shell, _| {
-                    shell.project_rail_stats.values[&other]
+                    shell.sidebar.project_rail_stats.values[&other]
                         .as_ref()
                         .map(|stats| stats.additions)
                 })
@@ -1739,9 +1761,9 @@ mod tests {
         let refresh = |cx: &mut TestAppContext| {
             window
                 .update(cx, |shell, _, cx| {
-                    assert!(!shell.project_rail_stats.loading);
+                    assert!(!shell.sidebar.project_rail_stats.loading);
                     shell.refresh_project_rail_stats(cx);
-                    shell.project_rail_stats.loading
+                    shell.sidebar.project_rail_stats.loading
                 })
                 .unwrap()
         };
@@ -1771,7 +1793,7 @@ mod tests {
             .update(cx, |shell, _, cx| {
                 shell.workspace.retain_projects(|path| path != &other);
                 shell.refresh_project_rail_stats(cx);
-                assert!(!shell.project_rail_stats.values.contains_key(&other));
+                assert!(!shell.sidebar.project_rail_stats.values.contains_key(&other));
             })
             .unwrap();
         let _ = std::fs::remove_dir_all(&root);
@@ -1779,13 +1801,14 @@ mod tests {
 
     #[gpui::test]
     fn rail_slots_of_removed_projects_are_dropped(cx: &mut TestAppContext) {
-        let (window, _, _) = super::super::tests::window(cx);
+        let (window, _, _) = crate::shell::tests::window(cx);
         window
             .update(cx, |shell, _, cx| {
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 shell.prepare_project_rail(cx);
                 for path in ["/work/another-project", "/work/monocode"] {
                     shell
+                        .sidebar
                         .project_rail_list
                         .bounds
                         .insert(path.into(), Default::default());
@@ -1794,7 +1817,7 @@ mod tests {
                     .workspace
                     .retain_projects(|p| p != "/work/another-project");
                 shell.prepare_project_rail(cx);
-                let kept: Vec<_> = shell.project_rail_list.bounds.keys().collect();
+                let kept: Vec<_> = shell.sidebar.project_rail_list.bounds.keys().collect();
                 assert_eq!(kept, ["/work/monocode"]);
             })
             .unwrap();
@@ -1803,7 +1826,7 @@ mod tests {
     #[gpui::test]
     fn original_layout_keeps_project_icons_when_sessions_are_hidden(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
-        let (window, _, _) = super::super::tests::window(cx);
+        let (window, _, _) = crate::shell::tests::window(cx);
         let visual = &mut VisualTestContext::from_window(window.into(), cx);
         visual.simulate_resize(size(px(1500.), px(900.)));
         window
@@ -1889,12 +1912,12 @@ mod tests {
     fn original_project_rail_reorders_groups_and_projects(cx: &mut TestAppContext) {
         cx.update(crate::shell::bind_keys);
         cx.update(|cx| cx.set_reduce_motion(true));
-        let (window, _, _) = super::super::tests::window(cx);
+        let (window, _, _) = crate::shell::tests::window(cx);
         let visual = &mut VisualTestContext::from_window(window.into(), cx);
         visual.simulate_resize(size(px(1500.), px(900.)));
         window
             .update(visual, |shell, _, cx| {
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 shell.workspace.project_rail_open = true;
                 shell.workspace.preferences.monos = false;
                 shell.workspace.project = "/rail/a".into();
@@ -1938,6 +1961,7 @@ mod tests {
         window
             .update(visual, |shell, _, _| {
                 let drag = shell
+                    .sidebar
                     .project_rail_drag
                     .as_ref()
                     .expect("pressing a group header starts its reorder");
@@ -1949,6 +1973,7 @@ mod tests {
         window
             .update(visual, |shell, _, _| {
                 let drag = shell
+                    .sidebar
                     .project_rail_drag
                     .as_ref()
                     .expect("drag survives pointer movement");
@@ -1985,7 +2010,7 @@ mod tests {
                     !shell.project_rail_animating(crate::motion::now(cx)),
                     "reduced motion must settle immediately"
                 );
-                assert!(shell.project_rail_drag.is_none());
+                assert!(shell.sidebar.project_rail_drag.is_none());
                 assert_eq!(
                     shell.workspace.project_rail_assignments()["/rail/a"],
                     "first"
@@ -2032,7 +2057,7 @@ mod tests {
                         .collect::<Vec<_>>(),
                     vec!["second", "first"]
                 );
-                assert!(shell.project_rail_drag.is_none());
+                assert!(shell.sidebar.project_rail_drag.is_none());
             })
             .unwrap();
     }
@@ -2040,7 +2065,7 @@ mod tests {
     #[gpui::test]
     fn project_rail_virtualizes_projects_without_loading_their_sessions(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
-        let (window, _, _) = super::super::tests::window(cx);
+        let (window, _, _) = crate::shell::tests::window(cx);
         let count = window
             .update(cx, |shell, _, cx| {
                 for i in 0..1000 {
@@ -2066,7 +2091,7 @@ mod tests {
     #[gpui::test]
     fn project_rail_and_transcript_stay_cached_during_independent_updates(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
-        let (window, _, active) = super::super::tests::window(cx);
+        let (window, _, active) = crate::shell::tests::window(cx);
         let visual = &mut VisualTestContext::from_window(window.into(), cx);
         visual.simulate_resize(size(px(1500.), px(900.)));
         window
@@ -2149,7 +2174,7 @@ mod tests {
 
     #[gpui::test]
     fn new_boxy_style_is_independent_of_the_navigation_layout(cx: &mut TestAppContext) {
-        let (window, _, active) = super::super::tests::window(cx);
+        let (window, _, active) = crate::shell::tests::window(cx);
         window
             .update(cx, |shell, w, cx| {
                 shell.open_settings(crate::settings::Section::Appearance, w, cx);
@@ -2161,12 +2186,12 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, _, cx| {
-                assert!(!shell.workspace.classic_layout);
-                assert!(shell.workspace.new_layout_boxy);
+                assert!(!shell.layout_mode().is_classic());
+                assert!(shell.workspace.boxy_frame());
                 shell.toggle_layout(cx);
-                assert!(shell.workspace.classic_layout);
+                assert!(shell.layout_mode().is_classic());
                 shell.toggle_layout(cx);
-                assert!(!shell.workspace.classic_layout && shell.workspace.new_layout_boxy);
+                assert!(!shell.layout_mode().is_classic() && shell.workspace.boxy_frame());
                 assert!(shell.sessions.is_live(active));
             })
             .unwrap();

@@ -21,8 +21,8 @@ const PEEK_DRIFT: f32 = 12.;
 
 /// A fade between hidden (0) and shown (1). A reversal midway starts from
 /// wherever the last one had got to.
-pub(super) struct SidebarPeek {
-    pub(super) open: bool,
+pub(in crate::shell) struct SidebarPeek {
+    pub(in crate::shell) open: bool,
     from: f32,
     start: Instant,
 }
@@ -64,8 +64,8 @@ impl SidebarPeek {
 
 impl Shell {
     /// Only the Focused layout's collapsed sidebar peeks, rounded or boxy.
-    pub(super) fn peek_available(&self) -> bool {
-        !self.workspace.classic_layout
+    pub(in crate::shell) fn peek_available(&self) -> bool {
+        !self.layout_mode().is_classic()
             && !self.workspace.sidebar_visible
             && self.sidebar_slide.is_none()
             && self.settings.is_none()
@@ -73,16 +73,16 @@ impl Shell {
 
     /// Whether the sidebar must paint uncached: inherited opacity is not part
     /// of a cached paint's key, so a fading sidebar repaints every frame.
-    pub(super) fn sidebar_uncached(&self) -> bool {
+    pub(in crate::shell) fn sidebar_uncached(&self) -> bool {
         self.sidebar_slide.is_some() || self.peek_animating
     }
 
-    pub(super) fn peek_open(&self) -> bool {
+    pub(in crate::shell) fn peek_open(&self) -> bool {
         self.sidebar_peek.as_ref().is_some_and(|peek| peek.open)
     }
 
-    pub(super) fn set_peek(&mut self, open: bool, cx: &mut Context<Self>) {
-        self.peek_close = None;
+    pub(in crate::shell) fn set_peek(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.sidebar.peek_close = None;
         if open && !self.peek_available() {
             return;
         }
@@ -101,26 +101,26 @@ impl Shell {
     }
 
     /// Drops the peek at once, as when the sidebar docks or the layout changes.
-    pub(super) fn drop_peek(&mut self) {
-        self.peek_close = None;
+    pub(in crate::shell) fn drop_peek(&mut self) {
+        self.sidebar.peek_close = None;
         self.sidebar_peek = None;
         self.peek_animating = false;
     }
 
-    pub(super) fn hover_peek_toggle(&mut self, hovered: bool, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn hover_peek_toggle(&mut self, hovered: bool, cx: &mut Context<Self>) {
         if hovered {
             self.set_peek(true, cx);
         }
     }
 
     fn schedule_peek_close(&mut self, cx: &mut Context<Self>) {
-        if self.peek_close.is_some() {
+        if self.sidebar.peek_close.is_some() {
             return;
         }
-        self.peek_close = Some(cx.spawn(async move |this, cx| {
+        self.sidebar.peek_close = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PEEK_CLOSE_DELAY).await;
             let _ = this.update(cx, |this, cx| {
-                this.peek_close = None;
+                this.sidebar.peek_close = None;
                 this.set_peek(false, cx);
             });
         }));
@@ -161,7 +161,7 @@ impl Shell {
             return;
         }
         if self.peek_held(event.position) || event.pressed_button.is_some() {
-            self.peek_close = None;
+            self.sidebar.peek_close = None;
         } else {
             self.schedule_peek_close(cx);
         }
@@ -169,7 +169,7 @@ impl Shell {
 
     /// The pointer left the window or the window lost focus: no move event
     /// will follow, so the grace period starts here.
-    pub(super) fn peek_leave(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn peek_leave(&mut self, cx: &mut Context<Self>) {
         if self.peek_open() && self.menu.is_none() {
             self.schedule_peek_close(cx);
         }
@@ -184,7 +184,7 @@ impl Shell {
 
     /// Watches the pointer across the whole window, ahead of any view that
     /// would stop its events, while the sidebar can peek.
-    pub(super) fn peek_watch(
+    pub(in crate::shell) fn peek_watch(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,

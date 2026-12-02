@@ -1,10 +1,14 @@
 //! Orchestrator's reviewed plans create real native sessions. Dependencies and
 //! overlapping file scopes gate dispatch; approvals stay in each worker's chat.
-use super::*;
+use super::Shell;
+use crate::{conversation::Conversation, store::locked};
+use gpui::{Context, Entity, Subscription};
+use monocode_core::provider::Kind;
 use monocode_core::{
     agent::Settings,
     orchestration::{self, Plan, Task},
 };
+use std::collections::HashSet;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Pending,
@@ -448,6 +452,7 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::locked;
     use gpui::TestAppContext;
     #[gpui::test]
     fn reviewed_dispatch_caps_workers_serializes_scopes_and_stops_before_launch(

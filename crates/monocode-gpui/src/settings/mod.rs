@@ -62,8 +62,7 @@ impl PartialEq for SharedRemote {
 pub(crate) struct SettingsContext {
     pub remote: Option<SharedRemote>,
     pub monos: Vec<MonoSetting>,
-    pub classic: bool,
-    pub new_layout_boxy: bool,
+    pub layout: crate::workspace::LayoutMode,
     /// The selected project, or empty outside one.
     pub cwd: String,
     pub project_label: String,

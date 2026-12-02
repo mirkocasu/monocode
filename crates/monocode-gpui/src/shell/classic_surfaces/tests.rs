@@ -1,7 +1,13 @@
 //! Original-layout destinations cover the project sessions without changing
 //! the remembered sidebar or destroying the conversation workspace.
 use super::*;
+use crate::{
+    shell::{Shell, TRAFFIC_LIGHTS, ToggleSidebar, app_views},
+    workspace::TitleTab,
+};
+use gpui::{Context, Pixels, Window, px};
 use gpui::{TestAppContext, VisualTestContext, WindowHandle};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
 enum Surface {
@@ -69,8 +75,8 @@ fn setup(cx: &mut TestAppContext, classic: bool, boxy: bool) -> (WindowHandle<Sh
     cx.simulate_window_resize(window.into(), gpui::size(px(1500.), px(900.)));
     window
         .update(cx, |shell, window, cx| {
-            shell.workspace.classic_layout = classic;
-            shell.workspace.new_layout_boxy = boxy;
+            shell.workspace.set_classic_layout(classic);
+            shell.workspace.set_boxy_frame(boxy);
             shell.workspace.sidebar_visible = true;
             shell.workspace.project_rail_open = true;
             shell.workspace.set_project_rail_width(220.);
@@ -559,7 +565,7 @@ fn new_layout_projects_restore_the_last_session_or_mono_tab(cx: &mut TestAppCont
 
 #[gpui::test]
 fn original_monos_leave_project_tabs_unchanged_and_close_as_surfaces(cx: &mut TestAppContext) {
-    cx.update(super::bind_keys);
+    cx.update(crate::shell::bind_keys);
     for boxy in [false, true] {
         let (window, session) = setup(cx, true, boxy);
         let visual = &mut VisualTestContext::from_window(window.into(), cx);
@@ -885,8 +891,8 @@ fn original_app_surfaces_leave_both_new_layout_styles_tabbed(cx: &mut TestAppCon
             assert!(visual.debug_bounds("project-rail-frame").is_none());
             window
                 .read_with(visual, |shell, _| {
-                    assert!(!shell.workspace.classic_layout);
-                    assert_eq!(shell.workspace.new_layout_boxy, boxy);
+                    assert!(!shell.layout_mode().is_classic());
+                    assert_eq!(shell.workspace.boxy_frame(), boxy);
                     assert!(shell.workspace.sidebar_visible);
                 })
                 .unwrap();
@@ -902,7 +908,7 @@ fn original_app_surfaces_leave_both_new_layout_styles_tabbed(cx: &mut TestAppCon
 
 #[gpui::test]
 fn new_layout_app_tabs_survive_frame_changes_and_close_like_session_tabs(cx: &mut TestAppContext) {
-    cx.update(super::bind_keys);
+    cx.update(crate::shell::bind_keys);
     for boxy in [false, true] {
         let (window, session) = setup(cx, false, boxy);
         let visual = &mut VisualTestContext::from_window(window.into(), cx);
@@ -930,7 +936,7 @@ fn new_layout_app_tabs_survive_frame_changes_and_close_like_session_tabs(cx: &mu
                     );
                 }
                 let order = shell.workspace.title_order().to_vec();
-                shell.workspace.new_layout_boxy = !boxy;
+                shell.workspace.set_boxy_frame(!boxy);
                 shell.layout_changed(cx);
                 order
             })

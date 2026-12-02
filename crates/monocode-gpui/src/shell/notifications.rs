@@ -1,6 +1,7 @@
 //! Hosts the same notification stack as App.tsx, and routes native clicks.
-use super::*;
+use super::{Shell, session_groups::local_reminder_label};
 use crate::{
+    conversation::Conversation,
     notifications::{
         app_update::{self, WhatsNew, WhatsNewEvent},
         approvals::{self, ApprovalNotices, SessionInputs},
@@ -14,9 +15,20 @@ use crate::{
         updater::{self, Event as UpdaterEvent, Updater},
     },
     schedule::{self, Next, Rule},
-    ui::icon_button,
+    store::{Database, locked},
+    ui::{AnchorSlot, icon_button},
+    workspace::Workspace,
 };
-use std::{collections::BTreeMap, time::Duration};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, MouseButton, Subscription, Window,
+    div, px,
+};
+use monocode_core::{provider::Kind, store::Session, util::paths::basename};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    time::Duration,
+};
 
 #[cfg(test)]
 #[derive(Default)]
@@ -1104,7 +1116,7 @@ impl Shell {
                 d.child(div().w(px(340.)).max_w_full().child(state.harness.clone()))
             })
             .when(
-                self.workspace.classic_layout && !self.workspace.new_layout_prompt_dismissed,
+                self.layout_mode().is_classic() && !self.workspace.new_layout_prompt_dismissed,
                 |d| {
                     d.child(div().w(px(340.)).max_w_full().child(layout_notice::render(
                         cx.listener(|this, _, _, cx| {
@@ -1113,7 +1125,7 @@ impl Shell {
                             cx.notify();
                         }),
                         cx.listener(|this, _, _, cx| {
-                            if this.workspace.classic_layout {
+                            if this.layout_mode().is_classic() {
                                 // Dismisses the notice and picks the default frame.
                                 this.toggle_layout(cx);
                             } else {
@@ -1420,25 +1432,10 @@ impl Shell {
                         if !opened_mono {
                             this.open(id, window, cx);
                         }
-                        if let Some(view) = this.notification_chat(id, cx) {
-                            let input = view.read(cx).input().clone();
-                            if !input.read(cx).is_composing() {
-                                input.update(cx, |input, cx| {
-                                    let draft = input.text().to_string();
-                                    let separator = if draft.is_empty() || draft.ends_with("\n\n") {
-                                        ""
-                                    } else if draft.ends_with('\n') {
-                                        "\n"
-                                    } else {
-                                        "\n\n"
-                                    };
-                                    input.set_text(
-                                        format!("{draft}{separator}{}\n\n", prompt.trim()),
-                                        cx,
-                                    );
-                                });
-                                window.focus(&input.focus_handle(cx), cx);
-                            }
+                        if let Some(view) = this.notification_chat(id, cx)
+                            && view.update(cx, |view, cx| view.append_to_draft(&prompt, cx))
+                        {
+                            window.focus(&view.read(cx).composer_focus(cx), cx);
                         }
                         window.activate_window();
                         cx.notify();
@@ -1490,6 +1487,8 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{conversation::Conversation, store::locked};
+    use gpui::px;
     use gpui::{TestAppContext, VisualTestContext};
 
     #[test]
@@ -1717,7 +1716,7 @@ mod tests {
         let visual = &mut VisualTestContext::from_window(window.into(), cx);
         window
             .update(visual, |shell, _, cx| {
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 shell.workspace.new_layout_prompt_dismissed = false;
                 cx.notify();
             })

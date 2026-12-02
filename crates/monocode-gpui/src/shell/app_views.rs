@@ -1,9 +1,21 @@
 //! The three application destinations share one navigation and focus boundary.
-use super::*;
+use super::{MenuTarget, Shell, session_loading, tabs::TAB_CLOSE_MIN_WIDTH};
 use crate::inbox_service::{Changed, InboxService};
 use crate::tab_tile::title_tab_plate;
+use crate::theme::*;
 use crate::ui::icon;
 use crate::{automations, inbox, notes};
+use crate::{
+    popover::Anchor,
+    store::locked,
+    tab_tile::{Face, NARROW_TAB, TAB_TILE, TAB_TILE_GAP, mark_tile},
+    workspace::TitleTab,
+};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Context, Focusable, MouseButton, MouseDownEvent, Role, SharedString,
+    StyleRefinement, Window, div, px,
+};
 
 pub(super) use crate::workspace::AppView;
 
@@ -160,7 +172,7 @@ impl Shell {
                 })
             })
             .on_click(cx.listener(move |this, _, window, cx| {
-                if std::mem::take(&mut this.skip_tab_click) {
+                if this.tabs.take_skip_click() {
                     return;
                 }
                 this.open_title_tab(&tab, window, cx);
@@ -240,7 +252,7 @@ impl Shell {
             self.leave_app_views(cx);
         }
         self.active_app_view = Some(view);
-        if !self.workspace.classic_layout {
+        if !self.layout_mode().is_classic() {
             self.remember_title_tab(TitleTab::App(view));
             self.reveal_active_tab(cx);
         }

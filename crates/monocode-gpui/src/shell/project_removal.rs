@@ -1,8 +1,11 @@
 //! Archiving and deleting projects from their menu, and opening them in an
 //! external editor (useProjectMenu.tsx and App.tsx's onRemoveProject).
-use super::*;
+use super::Shell;
+use crate::popover::MenuAction;
+use gpui::{Context, Window};
 use monocode_core::external_editor::{self, ExternalEditor};
 use monocode_core::util::paths::is_remote_path;
+use std::collections::HashSet;
 
 impl Shell {
     /// Finds installed editors once, off the main thread; the first lookup

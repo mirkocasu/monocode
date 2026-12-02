@@ -8,13 +8,22 @@ mod panes;
 pub(super) use dock::{FOOTER_GAP, footer_separator};
 pub(super) use panes::terminal_drag_ghost;
 
-use super::*;
+use super::Shell;
 use crate::{
     motion::tab_strip::TabMotion,
     settings::TerminalPlacement,
     workspace::{DockSide, DockTerminalId},
 };
+use crate::{
+    motion::{reorder::Shifts, slide::PaneSlide},
+    terminal::{Terminal, TerminalEvent},
+    ui::AnchorSlot,
+};
 use gpui::EntityId;
+use gpui::prelude::*;
+use gpui::{App, Context, Entity, Focusable, ScrollHandle, SharedString, Window};
+use monocode_core::util::paths::{basename, is_remote_path};
+use std::collections::HashMap;
 
 /// Where the current project's terminals open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,7 +130,7 @@ impl Shell {
             // The panel placement belongs to the new layout, wherever its
             // right panel can open.
             TerminalPlacement::Panel
-                if !self.workspace.classic_layout
+                if !self.layout_mode().is_classic()
                     && !self.mono_active(cx)
                     && self.git.read(cx).available() =>
             {
@@ -136,13 +145,7 @@ impl Shell {
     pub(super) fn terminal_cwd(&self, cx: &App) -> String {
         self.active_session()
             .and_then(|id| self.sessions.view(id))
-            .map(|view| {
-                let view = view.read(cx);
-                view.settings()
-                    .worktree_cwd
-                    .clone()
-                    .unwrap_or_else(|| view.summary().cwd.clone())
-            })
+            .map(|view| view.read(cx).working_copy().to_owned())
             .unwrap_or_else(|| self.working_copy().to_owned())
     }
     fn spawn_terminal(&mut self, cwd: String, cx: &mut Context<Self>) -> Entity<Terminal> {
@@ -597,7 +600,15 @@ mod tests {
     use super::*;
     use crate::settings::Section;
     use crate::shell::tests::window;
+    use crate::{
+        shell::{Shell, bind_keys},
+        store::Database,
+        terminal::Terminal,
+        workspace::{TitleTab, Workspace},
+    };
     use gpui::TestAppContext;
+    use gpui::{App, Entity, px};
+    use monocode_core::util::paths::basename;
 
     fn frames(cx: &mut TestAppContext, count: usize) {
         for _ in 0..count {
@@ -702,7 +713,7 @@ mod tests {
         let terminal = window
             .update(cx, |shell, w, cx| {
                 cx.set_reduce_motion(true);
-                shell.workspace.classic_layout = false;
+                shell.workspace.set_classic_layout(false);
                 shell.layout_changed(cx);
                 shell.workspace.preferences.set_terminal_placement("panel");
                 shell.toggle_terminal(w, cx);

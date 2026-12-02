@@ -129,10 +129,11 @@ pub(crate) struct Workspace {
     pub actions: HashMap<String, Vec<ProjectAction>>,
     /// The id of the action each project last ran; the footer shows it.
     pub last_actions: HashMap<String, String>,
-    /// Original layout: separate project and session sidebars.
-    pub classic_layout: bool,
-    /// The new single-sidebar layout can keep its full-height, square frame.
-    pub new_layout_boxy: bool,
+    /// Saved as two flags; read through `layout_mode`. The Focused frame
+    /// choice is kept while the classic layout is on, so leaving it
+    /// restores it.
+    classic_layout: bool,
+    new_layout_boxy: bool,
     pub project_rail_open: bool,
     pub project_rail_monos_pinned: bool,
     project_rail_width: f32,
@@ -529,9 +530,71 @@ impl Iterator for TabLeafIds<'_> {
     }
 }
 
+/// What a pane shows. A session's pane takes the session's id; the others
+/// get ids of their own from the same space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PaneKind {
+    Session,
+    /// A session's review, split off beside its chat.
+    Review,
+    Mono,
+    /// A terminal pulled out of its dock.
+    Terminal,
+}
+
+/// How the shell arranges its navigation around the session workspace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LayoutMode {
+    /// The original layout: a project rail beside the session sidebar.
+    Classic,
+    /// The Focused layout's single sidebar beside a rounded workspace card.
+    #[default]
+    Rounded,
+    /// The Focused layout with a full-height, square workspace frame.
+    Boxy,
+}
+impl LayoutMode {
+    pub fn is_classic(self) -> bool {
+        self == Self::Classic
+    }
+    /// Classic and Boxy draw square, full-height frames; Rounded floats
+    /// the workspace as a card.
+    pub fn squared(self) -> bool {
+        self != Self::Rounded
+    }
+}
+
 impl Workspace {
-    pub fn boxy_layout(&self) -> bool {
-        self.classic_layout || self.new_layout_boxy
+    pub fn layout_mode(&self) -> LayoutMode {
+        match (self.classic_layout, self.new_layout_boxy) {
+            (true, _) => LayoutMode::Classic,
+            (false, true) => LayoutMode::Boxy,
+            (false, false) => LayoutMode::Rounded,
+        }
+    }
+    /// Switches between the classic and Focused layouts; the Focused frame
+    /// choice stays as it was.
+    #[cfg(test)]
+    pub fn set_classic_layout(&mut self, classic: bool) {
+        self.classic_layout = classic;
+    }
+    /// Someone leaving the classic layout before answering the new-layout
+    /// notice has never picked a frame, so they land on the boxy default.
+    /// Those who already went through it keep the frame they had.
+    pub fn toggle_classic_layout(&mut self) {
+        if self.classic_layout && !self.new_layout_prompt_dismissed {
+            self.new_layout_boxy = true;
+            self.new_layout_prompt_dismissed = true;
+        }
+        self.classic_layout = !self.classic_layout;
+    }
+    /// The Focused layout's frame: boxy or rounded. Classic keeps it for
+    /// when the Focused layout returns.
+    pub fn boxy_frame(&self) -> bool {
+        self.new_layout_boxy
+    }
+    pub fn set_boxy_frame(&mut self, boxy: bool) {
+        self.new_layout_boxy = boxy;
     }
 
     pub fn sidebar_width(&self) -> f32 {
@@ -634,6 +697,17 @@ impl Workspace {
     }
     pub fn remove_review(&mut self, id: i64) -> Option<crate::review::ReviewState> {
         self.reviews.remove(&id)
+    }
+    pub fn pane_kind(&self, id: i64) -> PaneKind {
+        if self.review_owners.contains_key(&id) {
+            PaneKind::Review
+        } else if self.mono_panes.contains_key(&id) {
+            PaneKind::Mono
+        } else if self.terminal_panes.contains_key(&id) {
+            PaneKind::Terminal
+        } else {
+            PaneKind::Session
+        }
     }
     pub fn is_review_pane(&self, id: i64) -> bool {
         self.review_owners.contains_key(&id)
@@ -1038,7 +1112,7 @@ impl Workspace {
     /// Projects in the order the current layout shows them. The rail lists
     /// pinned projects, then each group's members, then the rest.
     pub fn visible_project_order(&self) -> Vec<String> {
-        if !self.classic_layout {
+        if !self.layout_mode().is_classic() {
             return self.projects.clone();
         }
         let unpinned = |p: &&String| !self.project_rail_pinned.contains(*p);
@@ -1071,7 +1145,7 @@ impl Workspace {
     pub fn project_peers(&self, path: &str) -> Vec<String> {
         self.visible_project_order()
             .into_iter()
-            .filter(|p| !self.classic_layout || self.project_rail_peers(p, path))
+            .filter(|p| !self.layout_mode().is_classic() || self.project_rail_peers(p, path))
             .collect()
     }
     /// Moves a project to `to` in the saved order. Returns whether it moved.
@@ -1181,7 +1255,7 @@ impl Workspace {
         self.pinned_tabs.retain(|entry| entry != target);
     }
     pub fn remember_title_tab(&mut self, scope: String, tab: TitleTab) {
-        if self.classic_layout && matches!(tab, TitleTab::Mono { .. }) {
+        if self.layout_mode().is_classic() && matches!(tab, TitleTab::Mono { .. }) {
             return;
         }
         if !self.title_order.contains(&tab) {
@@ -1757,14 +1831,31 @@ mod tests {
     }
 
     #[test]
+    fn the_classic_layout_keeps_the_focused_frame_for_its_return() {
+        let mut state = super::Workspace {
+            new_layout_prompt_dismissed: true,
+            ..Default::default()
+        };
+        state.set_boxy_frame(false);
+        state.toggle_classic_layout();
+        assert_eq!(state.layout_mode(), super::LayoutMode::Classic);
+        state.toggle_classic_layout();
+        assert_eq!(state.layout_mode(), super::LayoutMode::Rounded);
+        // Leaving classic before the new-layout notice lands on boxy.
+        state.toggle_classic_layout();
+        state.new_layout_prompt_dismissed = false;
+        state.toggle_classic_layout();
+        assert_eq!(state.layout_mode(), super::LayoutMode::Boxy);
+        assert!(state.new_layout_prompt_dismissed);
+    }
+
+    #[test]
     fn legacy_boxy_layout_and_hidden_rail_migrate_without_changing_appearance() {
         let saved = migrated(
             serde_json::json!({"classic_layout":true,"preferences":{"collapsed_project_rail":"hidden"}}),
         );
         let state = super::Workspace::restore(Some(&saved), &[], "/work");
-        assert!(!state.classic_layout);
-        assert!(state.new_layout_boxy);
-        assert!(state.boxy_layout());
+        assert_eq!(state.layout_mode(), super::LayoutMode::Boxy);
         assert!(
             !serde_json::to_string(&state)
                 .unwrap()
@@ -1777,7 +1868,8 @@ mod tests {
         state.project_rail_width = 248.;
         let saved = serde_json::to_string(&state).unwrap();
         let state = super::Workspace::restore(Some(&saved), &[], "/work");
-        assert!(state.classic_layout && state.new_layout_boxy);
+        assert_eq!(state.layout_mode(), super::LayoutMode::Classic);
+        assert!(state.boxy_frame());
         assert!(!state.project_rail_open);
         assert_eq!(state.project_rail_width, 248.);
     }
@@ -2055,9 +2147,9 @@ mod tests {
         let fresh = Workspace::restore(None, &sessions, "/a");
         assert_eq!(fresh.active, Some(2));
         assert_eq!(fresh.project, "/a");
-        assert!(fresh.new_layout_boxy);
+        assert_eq!(fresh.layout_mode(), LayoutMode::Boxy);
         let rounded = Workspace::restore(Some(r#"{"new_layout_boxy":false}"#), &sessions, "/a");
-        assert!(!rounded.new_layout_boxy);
+        assert_eq!(rounded.layout_mode(), LayoutMode::Rounded);
     }
     #[test]
     fn restoring_history_keeps_only_remembered_or_selected_projects() {

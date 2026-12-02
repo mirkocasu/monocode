@@ -1,5 +1,11 @@
-use super::*;
+use super::{
+    NewCodex, OpenProject, OpenSettings, Shell, SwitchModel, ToggleLayout, ToggleRightPanel,
+    ToggleSidebar, ToggleTerminal, ToggleWorkspaceStyle,
+};
+use crate::popover::{Anchor, popover};
 use crate::quick_open::{Command, Picked, QuickOpen};
+use gpui::prelude::*;
+use gpui::{AnyElement, Context, Entity, FocusHandle, Focusable, Subscription, Window, div, px};
 pub(super) struct Open {
     picker: Entity<QuickOpen>,
     restore: Option<FocusHandle>,
@@ -102,7 +108,7 @@ impl Shell {
                 .child(crate::modal::scrim("quick-open-scrim"))
                 .child(
                     popover("quick-open-modal", anchor)
-                        .modal_surface(self.workspace.boxy_layout())
+                        .modal_surface(self.layout_mode().squared())
                         .width(width)
                         .gap(0.)
                         .priority(80)
@@ -119,6 +125,7 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use gpui::TestAppContext;
     #[gpui::test]
     fn titlebar_search_opens_files_and_sidebar_search_opens_global_search(cx: &mut TestAppContext) {
@@ -133,7 +140,7 @@ mod tests {
         for classic in [false, true] {
             window
                 .update(visual, |shell, _, cx| {
-                    shell.workspace.classic_layout = classic;
+                    shell.workspace.set_classic_layout(classic);
                     shell.invalidate_chrome(cx);
                     cx.notify();
                 })

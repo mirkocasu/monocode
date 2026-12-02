@@ -7,7 +7,7 @@ use monocode_core::{
     store::{Session, SessionPreviewData},
 };
 
-pub(super) fn render(
+pub(in crate::shell) fn render(
     summary: &Session,
     data: Option<&SessionPreviewData>,
     done: bool,

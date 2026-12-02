@@ -1,11 +1,23 @@
 //! AddRemoteProjectDialog.tsx: browse host directories and remember their remote identity.
-use super::*;
+use super::Shell;
+use crate::theme::*;
 use crate::ui::icon;
 use crate::ui::secondary_button;
+use crate::{
+    input,
+    popover::{Anchor, popover},
+    store::{Database, locked},
+};
 use gpui::EventEmitter;
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Role, SharedString,
+    Subscription, Window, div, px, rgb,
+};
 use monocode_core::remote::{Connections, Machine};
 use serde::Deserialize;
 use serde_json::json;
+use std::sync::Arc;
 
 pub(super) struct Open {
     picker: Entity<RemoteProjectPicker>,
@@ -551,7 +563,7 @@ impl Shell {
                 .child(crate::modal::scrim("remote-project-scrim"))
                 .child(
                     popover("remote-project-modal", anchor)
-                        .modal_surface(self.workspace.boxy_layout())
+                        .modal_surface(self.layout_mode().squared())
                         .width(width)
                         .max_height(viewport.height.as_f32() * 0.7)
                         .gap(0.)

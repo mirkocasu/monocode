@@ -1,9 +1,21 @@
 //! SessionFolderPicker.tsx and the composer's local /add-to-folder command.
-use super::*;
+use crate::theme::*;
 use crate::ui::{icon, icon_button};
+use crate::{
+    conversation::Conversation,
+    input,
+    popover::{Anchor, Side, popover},
+    shell::Shell,
+    ui::AnchorSlot,
+};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Context, Entity, Focusable, KeyBinding, Role, ScrollHandle, Subscription,
+    Window, actions, div, px,
+};
 use monocode_core::session_groups::Folder;
 actions!(session_folders, [Dismiss]);
-pub(super) fn bind(cx: &mut App) {
+pub(in crate::shell) fn bind(cx: &mut App) {
     cx.bind_keys([KeyBinding::new(
         "escape",
         Dismiss,
@@ -190,14 +202,14 @@ impl Render for Picker {
     }
 }
 
-pub(super) struct Open {
-    pub(super) session: i64,
+pub(in crate::shell) struct Open {
+    pub(in crate::shell) session: i64,
     picker: Entity<Picker>,
     anchor: AnchorSlot,
     _events: Subscription,
 }
 impl Shell {
-    pub(super) fn observe_session_folders(
+    pub(in crate::shell) fn observe_session_folders(
         &self,
         view: &Entity<Conversation>,
         id: i64,
@@ -212,7 +224,7 @@ impl Shell {
             },
         ));
     }
-    pub(super) fn open_folder_picker(
+    pub(in crate::shell) fn open_folder_picker(
         &mut self,
         id: i64,
         anchor: AnchorSlot,
@@ -260,17 +272,24 @@ impl Shell {
         });
         cx.notify();
     }
-    pub(super) fn close_folder_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn close_folder_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(open) = self.folder_picker.take() {
             if self.workspace.active == Some(open.session)
                 && let Some(session) = self.sessions.view(open.session)
             {
-                window.focus(&session.read(cx).input().focus_handle(cx), cx);
+                window.focus(&session.read(cx).composer_focus(cx), cx);
             }
             cx.notify();
         }
     }
-    pub(super) fn folder_picker_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(in crate::shell) fn folder_picker_popover(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let open = self.folder_picker.as_ref()?;
         let width = open.anchor.get().map_or(400., |b| b.size.width.as_f32());
         let weak = cx.weak_entity();
@@ -292,6 +311,7 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::locked;
     use gpui::TestAppContext;
 
     #[gpui::test]
@@ -299,10 +319,10 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         cx.update(|cx| {
-            super::super::bind_keys(cx);
+            crate::shell::bind_keys(cx);
             crate::input::bind(cx);
         });
-        let (window, _, id) = super::super::tests::window(cx);
+        let (window, _, id) = crate::shell::tests::window(cx);
         window
             .update(cx, |shell, _, cx| {
                 shell.sessions[&id].update(cx, |view, cx| {

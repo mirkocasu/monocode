@@ -3,17 +3,15 @@ mod actions;
 mod app_commands;
 mod app_views;
 mod automation_runs;
-mod classic_sidebar;
 mod classic_surfaces;
-mod file_panes;
 mod github_star;
 mod idle_agents;
 #[cfg(test)]
 mod image_lightbox_tests;
 mod layout;
+mod layout_mode;
 mod live_agents;
 mod mobile_host;
-mod mono_panes;
 pub(crate) mod monos;
 pub(crate) mod new_chat_choice;
 #[cfg(test)]
@@ -21,48 +19,41 @@ mod new_chat_choice_tests;
 mod notifications;
 mod orchestration;
 mod overlays;
-mod pinned_tabs;
-mod project_rail;
+mod panes;
 mod project_removal;
 mod project_settings;
 mod quick_composer;
 mod quick_open;
-mod rails;
 mod remote_projects;
 mod remote_sessions;
 mod search;
-mod session_filters;
-mod session_folders;
-mod session_groups;
 mod session_loading;
-mod session_preview;
 mod session_shortcuts;
 mod settings;
 mod shortcuts;
-mod sidebar_list;
-mod sidebar_peek;
-mod space_reorder;
+mod sidebar;
 mod sync;
+mod tabs;
 mod terminals;
-use crate::tab_tile::{provider_glyph, title_tab_plate};
 use crate::ui::AnchorSlot;
 use crate::ui::MOD;
 use crate::ui::{DismissMenu, client_controls_width, corner_controls_width, titlebar_drag_area};
-use crate::ui::{icon, icon_button, icon_button_enabled, provider_icon};
+use crate::ui::{icon, icon_button, icon_button_enabled};
 use monocode_core::util::paths::is_remote_path;
-use terminals::{Placement, terminal_drag_ghost};
-mod title_tabs;
+use panes::{DragSource, PaneDrag, PaneTarget};
+use sidebar::{
+    SessionPreview, classic_sidebar, project_rail, session_folders, session_groups, sidebar_peek,
+};
+#[cfg(test)]
+use tabs::SELECTED_TAB_MIN_WIDTH;
+use terminals::Placement;
 mod worktrees;
 
 use crate::{
     conversation::{Conversation, SessionChanged, Transfer},
-    input,
-    motion::{
-        reorder::{Reorder, Shifts},
-        slide::PaneSlide,
-    },
+    motion::slide::PaneSlide,
     notes::Notes,
-    pane_layout::{Edge, LayoutLeaf, Rect, SplitDir},
+    pane_layout::{Edge, SplitDir},
     pickers::{ProjectPicked, ProjectPicker},
     popover::{
         Align, Anchor, Flyout, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, Side,
@@ -73,22 +64,19 @@ use crate::{
     schedule::{self, Next, Rule},
     session_mark::{SessionMark, State as MarkState},
     store::{Database, locked},
-    tab_tile::{Face, NARROW_TAB, TAB_TILE, TAB_TILE_GAP, mark_tile},
-    terminal::{Terminal, TerminalEvent},
+    terminal::Terminal,
     theme::*,
     usage_footer::UsageFooter,
     workspace::{DockSide, TitleTab, VisitHistory, Workspace},
 };
 use gpui::{
-    AnyElement, App, Bounds, BoxShadow, ClipboardItem, Context, CursorStyle, DispatchPhase, Entity,
-    FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PathPromptOptions, Pixels, Point, Role, ScrollHandle, SharedString,
-    StyleRefinement, Subscription, Window, actions, canvas, div, prelude::*, px, rgb, rgba,
+    AnyElement, App, Bounds, Context, CursorStyle, DispatchPhase, Entity, FocusHandle, Focusable,
+    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
+    Pixels, Point, Role, SharedString, StyleRefinement, Subscription, Window, actions, canvas, div,
+    prelude::*, px,
 };
-use monocode_core::remote::sessions::RemoteSessions;
 use monocode_core::util::paths::basename;
 use monocode_core::{provider::Kind, store::Session};
-use session_groups::local_reminder_label;
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -154,10 +142,6 @@ actions!(
     ]
 );
 
-/// Spaces shown at once by the project spaces bar.
-const VISIBLE_SPACES: usize = 5;
-const SPACES_NUDGE: std::time::Duration = crate::motion::MOTION;
-
 #[derive(Clone, Copy, Debug)]
 enum ChromeKind {
     Sidebar,
@@ -179,7 +163,7 @@ impl Render for Chrome {
                     let sidebar = shell.sidebar(cx);
                     let now = crate::motion::now(cx);
                     if shell.spaces_nudging(now)
-                        || shell.classic_tabs.animating(now)
+                        || shell.sidebar.classic_tabs_animating(now)
                         || shell.rails_moving(now)
                     {
                         window.request_animation_frame();
@@ -346,17 +330,6 @@ pub(crate) struct ShellMenu {
 /// where the window has none, as in macOS fullscreen).
 const TRAFFIC_LIGHTS: f32 = if cfg!(target_os = "macos") { 78. } else { 10. };
 const NO_TRAFFIC_LIGHTS: f32 = 10.;
-// The tab strip's padding; the trailing side also has the 2px gap before the
-// strip's drag area.
-const STRIP_LEAD: f32 = 6.;
-const STRIP_TRAIL: f32 = 6.;
-const STRIP_PAD: f32 = STRIP_LEAD + STRIP_TRAIL;
-/// The selected title tab shrinks with the others only down to this.
-const SELECTED_TAB_MIN_WIDTH: f32 = 112.;
-/// Narrower tabs drop their close button.
-const TAB_CLOSE_MIN_WIDTH: f32 = 72.;
-/// The new-tab button and its leading margin.
-const STRIP_NEW_TAB: f32 = TAB_PLATE_HEIGHT + 2.;
 const CORNER_TABS_LEAD: f32 = 7.;
 const CORNER_CONTROL_GAP: f32 = 4.;
 const CORNER_BUTTONS_WIDTH: f32 = 48. + 2. * CORNER_CONTROL_GAP;
@@ -394,58 +367,6 @@ const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
     "Open Containing Folder"
 };
 
-struct TabDrag {
-    reorder: Reorder<TitleTab>,
-    /// Pulled far enough below the strip to drop on a pane.
-    armed: bool,
-}
-
-/// What a pane drop carries: a split pane by its header, a title tab
-/// pulled down out of the strip, or a sidebar session.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum DragSource {
-    Pane(i64),
-    Review(i64),
-    Tab(i64),
-    Session(i64),
-    /// A Mono tab pulled down out of the strip; it has no pane yet.
-    MonoTab,
-    /// A dock terminal pulled off the dock's strip; it has no pane yet.
-    DockTerminal(usize),
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PaneTarget {
-    Pane(i64),
-    MonoView,
-}
-impl DragSource {
-    fn session(self) -> Option<i64> {
-        match self {
-            DragSource::Pane(id)
-            | DragSource::Review(id)
-            | DragSource::Tab(id)
-            | DragSource::Session(id) => Some(id),
-            DragSource::MonoTab | DragSource::DockTerminal(_) => None,
-        }
-    }
-}
-/// PaneTree.tsx's pane drag and the external drops from TitleBar/Sidebar.
-struct PaneDrag {
-    source: DragSource,
-    start: Point<Pixels>,
-    position: Point<Pixels>,
-    active: bool,
-    over: Option<(PaneTarget, Edge)>,
-    /// A pane pulled onto the title strip becomes a tab at this index.
-    insert: Option<usize>,
-}
-struct SashDrag {
-    tab: i64,
-    path: Vec<usize>,
-    index: usize,
-    dir: SplitDir,
-    group: Rect,
-}
 /// Something the user resizes by dragging its edge.
 #[derive(Clone, PartialEq)]
 enum ResizeTarget {
@@ -459,68 +380,8 @@ enum ResizeTarget {
         index: usize,
     },
 }
-/// A pane split into the tree pushes in from its edge while its neighbours
-/// follow; a closed pane's neighbours grow back over its room.
-struct PaneMotion {
-    tab: i64,
-    from: HashMap<i64, Rect>,
-    entering: HashMap<i64, Edge>,
-    /// Closed panes riding their edge out: the old leaf, its edge and the
-    /// collapsed rect it ends at.
-    leaving: Vec<(LayoutLeaf, Edge, Rect)>,
-    /// The split header grows as a lone pane gains a neighbour, and shrinks
-    /// as the split closes back to one pane.
-    header: Option<bool>,
-    slide: PaneSlide,
-}
-struct TabCopy {
-    headline: String,
-    /// Every pane in layout order; the tab shows one line at a time.
-    panes: Vec<TabPane>,
-    /// The pane in `panes` that has focus.
-    focus: usize,
-}
-/// One line of a tab's headline: a chat, or the file beside it.
-struct TabPane {
-    /// The pane's leaf, and whether this is its file side.
-    key: (i64, bool),
-    title: String,
-    mark: PaneMark,
-}
-enum PaneMark {
-    /// The provider, with the session id when its mark is lit.
-    Session(String, Option<i64>),
-    /// A file's name, or `None` for changes and commits.
-    File(Option<String>),
-    /// A Mono's mascot and colour.
-    Mono(String, u32),
-    /// A terminal pulled out of its dock.
-    Terminal,
-}
-/// A split tab's headline rolling to the newly focused pane: the next pane
-/// rises from below, the previous one drops from above.
-struct PaneTick {
-    shown: (i64, bool),
-    from: Option<(i64, bool)>,
-    /// 1 when the new line rises, -1 when it drops.
-    dir: f32,
-    start: std::time::Instant,
-}
-const PANE_TICK_DURATION: f32 = 0.24;
-/// The tab tiles' deck shuffle on the same focus change.
-const TILE_SHUFFLE_DURATION: f32 = 0.34;
 /// Below this a chat column stops being comfortable to read.
 const MIN_CHAT_WIDTH: f32 = 420.;
-/// A sideways tab drag sags; only a deliberate pull below the strip
-/// targets a pane (TitleBar's PANE_DROP_PULL).
-const PANE_DROP_PULL: f32 = 32.;
-
-struct SessionPreview {
-    id: i64,
-    data: Option<monocode_core::store::SessionPreviewData>,
-    anchor: AnchorSlot,
-    surface: AnchorSlot,
-}
 
 pub(crate) struct Shell {
     monos: Option<Entity<crate::monos::Monos>>,
@@ -530,23 +391,14 @@ pub(crate) struct Shell {
     app_bridge: Option<monocode_core::mono::bridge::Server>,
     mobile: mobile_host::Mobile,
     app_ledger: monocode_core::app_access::ledger::Ledger,
-    /// The sidebar rails under orchestrators and /operator threads.
-    rails: rails::Rails,
     usage_footer: Entity<UsageFooter>,
     /// The footer's high-usage chip and its running-work dialog.
     resources: Entity<ResourceMonitor>,
     sidebar_frame: Entity<Chrome>,
     projects_frame: Entity<Chrome>,
-    project_rail_list: project_rail::ProjectRailList,
-    project_rail_drag: Option<project_rail::ProjectRailDrag>,
-    space_reorder: space_reorder::SpaceReorder,
-    project_rail_stats: project_rail::ProjectRailStats,
     project_resize: Option<(Pixels, f32)>,
     classic_sidebar_tab: classic_sidebar::ClassicSidebarTab,
-    classic_tabs: classic_sidebar::WorkspaceTabs,
-    classic_session_search: Entity<input::Input>,
-    classic_worktree_picker: Option<classic_sidebar::WorktreePicker>,
-    sidebar_list: sidebar_list::SidebarList,
+    sidebar: sidebar::Sidebar,
     sidebar_slide: Option<PaneSlide>,
     sidebar_fraction: f32,
     /// Settings' own nav collapse, apart from the project sidebar's saved
@@ -555,7 +407,6 @@ pub(crate) struct Shell {
     /// The collapsed inset sidebar peeking out over the workspace.
     sidebar_peek: Option<sidebar_peek::SidebarPeek>,
     peek_animating: bool,
-    peek_close: Option<gpui::Task<()>>,
     peek_toggle_bounds: AnchorSlot,
     /// useTrafficLightsVisible: fullscreen hides the native buttons, so the
     /// title bar takes their room back.
@@ -568,6 +419,7 @@ pub(crate) struct Shell {
     #[cfg(target_os = "linux")]
     client_decorations: bool,
     tabs_frame: Entity<Chrome>,
+    tabs: tabs::Tabs,
     store: Database,
     remote: Arc<monocode_core::remote::Connections>,
     /// Project appearances; the workspace carries them only to be saved.
@@ -594,7 +446,6 @@ pub(crate) struct Shell {
     link_dialog: Option<session_groups::LinkDialog>,
     action_dialog: Option<actions::ActionDialog>,
     actions_anchor: AnchorSlot,
-    new_tab_anchor: AnchorSlot,
     /// The dock terminal each action last ran in, by project and action id.
     action_terminals: HashMap<(String, String), gpui::WeakEntity<Terminal>>,
     deleting: HashSet<i64>,
@@ -602,13 +453,9 @@ pub(crate) struct Shell {
     selection_anchor: Option<i64>,
     context_selection: bool,
     sidebar_target: Option<session_groups::RenameTarget>,
-    session_row_bounds: HashMap<i64, AnchorSlot>,
-    folder_bounds: HashMap<String, AnchorSlot>,
     sidebar_drop: Option<session_groups::ListDrop>,
     drop_targets: Option<session_groups::DropTargets>,
     folder_drag: Option<session_groups::FolderDrag>,
-    skip_folder_click: bool,
-    filter_anchor: AnchorSlot,
     folder_picker: Option<session_folders::Open>,
     pending_folder: Option<(i64, AnchorSlot)>,
     notes: Option<Entity<Notes>>,
@@ -630,22 +477,7 @@ pub(crate) struct Shell {
     focus: FocusHandle,
     sidebar_focus: FocusHandle,
     query: String,
-    tab_hover: Option<i64>,
-    /// The pinned deck at the strip's left edge: how far it has fanned out,
-    /// and the card under the pointer.
-    pin_fan: pinned_tabs::PinFan,
-    pin_deck: pinned_tabs::PinDeck,
-    pin_card_hover: Option<TitleTab>,
-    /// Tab animations: opening and closing title tabs, with each tab's last label.
-    title_tab_motion: crate::motion::tab_strip::TabMotion<TitleTab, ()>,
-    /// Tab animations: the selected tab before the last switch, the one now
-    /// selected and when it changed, so one eases down as the other widens.
-    title_tab_selection: (Option<TitleTab>, Option<TitleTab>, std::time::Instant),
-    session_hover: Option<i64>,
     session_preview: Option<SessionPreview>,
-    preview_close: Option<gpui::Task<()>>,
-    preview_open: Option<gpui::Task<()>>,
-    sidebar_last_scroll: Option<std::time::Instant>,
     /// A colour blend is waiting for the next frame to step.
     theme_stepping: bool,
     #[cfg(test)]
@@ -674,20 +506,7 @@ pub(crate) struct Shell {
     new_tab_task: Option<gpui::Task<()>>,
     worktree_focus: HashMap<String, crate::worktree_switcher::WorktreeFocus>,
     worktree_returns: HashMap<(String, String), i64>,
-    tab_drag: Option<TabDrag>,
-    /// Tabs sliding between slots: neighbours making room for a drag and,
-    /// after a drop, every tab gliding from where it was drawn into place.
-    tab_shifts: Shifts<TitleTab>,
-    pane_ticks: HashMap<i64, PaneTick>,
-    skip_tab_click: bool,
-    spaces_start: usize,
-    /// The spaces bar's short nudge after a chevron pages it.
-    spaces_nudge: Option<(f32, crate::motion::Tween)>,
-    /// The space under the pointer, whose name and shortcuts show above it.
-    hovered_space: Option<String>,
-    space_anchor: AnchorSlot,
     error: Option<String>,
-    tab_scroll: ScrollHandle,
     resize: Option<(Pixels, f32)>,
     pub(crate) git: Entity<crate::git_status::ProjectGit>,
     pub(crate) right_panel: Option<Entity<RightPanel>>,
@@ -709,13 +528,8 @@ pub(crate) struct Shell {
     pending_composer_focus: Option<i64>,
     review_focused: bool,
     review_drag: bool,
-    split_bounds: HashMap<i64, AnchorSlot>,
-    pane_bounds: AnchorSlot,
-    /// The visible Mono's view, a drop target for tabs and panes.
-    mono_bounds: AnchorSlot,
     pane_drag: Option<PaneDrag>,
-    pane_sash: Option<SashDrag>,
-    pane_motion: Option<PaneMotion>,
+    panes: panes::Panes,
     skip_session_click: bool,
     terminals: terminals::Terminals,
     /// The right panel's drawn width this frame, 0 while it is hidden.
@@ -845,7 +659,7 @@ impl Shell {
         let git_observation = cx.observe(&git, |this, _, cx| {
             // The title bar's dot and the panel's tab label follow its stats.
             this.sync_project_rail_git_stats(cx);
-            if this.workspace.classic_layout {
+            if this.layout_mode().is_classic() {
                 this.sidebar_frame.update(cx, |_, cx| cx.notify());
             }
             cx.notify();
@@ -897,27 +711,18 @@ impl Shell {
                 256,
                 monocode_core::store::keys::operator_receipt,
             ),
-            rails: Default::default(),
             usage_footer: cx.new(|cx| UsageFooter::new(active_kind, cx)),
             resources,
             sidebar_frame,
             projects_frame,
-            project_rail_list: project_rail::ProjectRailList::new(cx),
-            project_rail_drag: None,
-            space_reorder: Default::default(),
-            project_rail_stats: Default::default(),
             project_resize: None,
             classic_sidebar_tab,
-            classic_tabs: Default::default(),
-            classic_session_search,
-            classic_worktree_picker: None,
-            sidebar_list: sidebar_list::SidebarList::new(cx),
+            sidebar: sidebar::Sidebar::new(classic_session_search, cx),
             sidebar_slide: None,
             sidebar_fraction: if workspace.sidebar_visible { 1. } else { 0. },
             settings_nav_visible: true,
             sidebar_peek: None,
             peek_animating: false,
-            peek_close: None,
             peek_toggle_bounds: AnchorSlot::default(),
             fullscreen: false,
             window_controls: 0.,
@@ -925,6 +730,7 @@ impl Shell {
             #[cfg(target_os = "linux")]
             client_decorations: false,
             tabs_frame,
+            tabs: tabs::Tabs::new(),
             store,
             remote,
             remote_project_picker: None,
@@ -946,20 +752,15 @@ impl Shell {
             link_dialog: None,
             action_dialog: None,
             actions_anchor: AnchorSlot::default(),
-            new_tab_anchor: AnchorSlot::default(),
             action_terminals: HashMap::new(),
             deleting: HashSet::new(),
             selected_sessions: HashSet::new(),
             selection_anchor: None,
             context_selection: false,
             sidebar_target: None,
-            session_row_bounds: HashMap::new(),
-            folder_bounds: HashMap::new(),
             sidebar_drop: None,
             drop_targets: None,
             folder_drag: None,
-            skip_folder_click: false,
-            filter_anchor: AnchorSlot::default(),
             folder_picker: None,
             pending_folder: None,
             notes: None,
@@ -981,17 +782,7 @@ impl Shell {
             focus: cx.focus_handle(),
             sidebar_focus: cx.focus_handle(),
             query: String::new(),
-            tab_hover: None,
-            pin_fan: Default::default(),
-            pin_deck: Default::default(),
-            pin_card_hover: None,
-            title_tab_motion: Default::default(),
-            title_tab_selection: (None, None, std::time::Instant::now()),
-            session_hover: None,
             session_preview: None,
-            preview_close: None,
-            preview_open: None,
-            sidebar_last_scroll: None,
             theme_stepping: false,
             #[cfg(test)]
             probe: Default::default(),
@@ -1014,16 +805,7 @@ impl Shell {
             new_tab_task: None,
             worktree_focus,
             worktree_returns: HashMap::new(),
-            tab_drag: None,
-            tab_shifts: Shifts::default(),
-            pane_ticks: HashMap::new(),
-            skip_tab_click: false,
-            spaces_start: 0,
-            spaces_nudge: None,
-            hovered_space: None,
-            space_anchor: AnchorSlot::default(),
             error: None,
-            tab_scroll: ScrollHandle::new(),
             resize: None,
             git,
             right_panel: None,
@@ -1038,12 +820,8 @@ impl Shell {
             pending_composer_focus: None,
             review_focused: false,
             review_drag: false,
-            split_bounds: HashMap::new(),
-            pane_bounds: AnchorSlot::default(),
-            mono_bounds: AnchorSlot::default(),
             pane_drag: None,
-            pane_sash: None,
-            pane_motion: None,
+            panes: panes::Panes::default(),
             skip_session_click: false,
             sidebar_auto_hidden: false,
             sidebar_fitted_room: None,
@@ -1267,9 +1045,7 @@ impl Shell {
                 view.set_app_environment(bridge.environment(id));
             }
             view.set_project_appearance(&appearance, cx);
-            view.transcript().update(cx, |transcript, cx| {
-                transcript.apply_preferences(&self.workspace.preferences, cx)
-            });
+            view.apply_preferences(&self.workspace.preferences, cx);
         });
         self.wire_session(view, cx);
     }
@@ -1369,19 +1145,19 @@ impl Shell {
             .sessions
             .live_views()
             .filter(|(_, view)| view.read(cx).is_busy())
-            .map(|(id, view)| (id, view.read(cx).review().read(cx).session().1.to_owned()))
+            .map(|(id, view)| (id, view.read(cx).review_checkout(cx)))
             .collect();
-        let reviews: Vec<_> = self
+        let views: Vec<_> = self
             .sessions
             .live_views()
-            .map(|(id, view)| (id, view.read(cx).review().clone()))
+            .map(|(id, view)| (id, view.clone()))
             .collect();
-        for (id, review) in reviews {
-            let cwd = review.read(cx).session().1.to_owned();
+        for (id, view) in views {
+            let cwd = view.read(cx).review_checkout(cx);
             let locked = running
                 .iter()
                 .any(|(other, path)| *other != id && *path == cwd);
-            review.update(cx, |review, cx| review.set_undo_locked(locked, cx));
+            view.update(cx, |view, cx| view.set_review_undo_locked(locked, cx));
         }
     }
     fn refresh_session_mark(&mut self, id: i64, cx: &mut Context<Self>) {
@@ -1572,7 +1348,7 @@ impl Shell {
     /// The sidebar's sessions, folders, order or filters changed: list its
     /// rows again before drawing it.
     fn notify_sidebar(&self, cx: &mut Context<Self>) {
-        self.sidebar_list.invalidate_structure();
+        self.sidebar.invalidate_structure();
         self.repaint_sidebar(cx);
     }
     /// Draws the sidebar again with the rows it lists, for what its cards
@@ -1581,19 +1357,19 @@ impl Shell {
         self.sidebar_frame.update(cx, |_, cx| cx.notify());
     }
     fn invalidate_chrome(&self, cx: &mut Context<Self>) {
-        self.sidebar_list.invalidate_structure();
+        self.sidebar.invalidate_structure();
         self.repaint_chrome(cx);
     }
     /// [`Self::repaint_sidebar`] for the sidebar, tab strip and project rail.
     fn repaint_chrome(&self, cx: &mut Context<Self>) {
         self.repaint_sidebar(cx);
         self.tabs_frame.update(cx, |_, cx| cx.notify());
-        if self.workspace.classic_layout {
+        if self.layout_mode().is_classic() {
             self.projects_frame.update(cx, |_, cx| cx.notify());
         }
     }
     fn reveal_active_tab(&self, cx: &App) {
-        if self.workspace.classic_layout {
+        if self.layout_mode().is_classic() {
             self.reveal_active_project_rail();
         }
         if let Some(ix) = self
@@ -1601,7 +1377,7 @@ impl Shell {
             .iter()
             .position(|tab| Some(tab) == self.active_title_tab(cx).as_ref())
         {
-            self.tab_scroll.scroll_to_item(ix);
+            self.tabs.reveal(ix);
         }
     }
     pub(super) fn sync_classic_sidebar_tab(&mut self) {
@@ -1620,10 +1396,7 @@ impl Shell {
             .map(|view| {
                 let view = view.read(cx);
                 (
-                    view.settings()
-                        .worktree_cwd
-                        .clone()
-                        .unwrap_or_else(|| view.summary().cwd.clone()),
+                    view.working_copy().to_owned(),
                     Kind::from_id(&view.summary().provider),
                 )
             });
@@ -1642,19 +1415,19 @@ impl Shell {
     /// project, and not covered by an app view.
     fn right_panel_shown(&self, cx: &App) -> bool {
         (self.workspace.right_panel_open || self.right_slide.is_some())
-            && (!self.workspace.classic_layout || self.mono_active(cx))
+            && (!self.layout_mode().is_classic() || self.mono_active(cx))
             && !self.page_open()
             && (self.mono_active(cx) || self.git.read(cx).available())
     }
     fn sync_right_panel(&mut self, cx: &mut Context<Self>) {
         let opening = self.right_slide.as_ref().is_some_and(PaneSlide::opening);
         let shown = !self.mono_active(cx)
-            && !self.workspace.classic_layout
+            && !self.layout_mode().is_classic()
             && self.workspace.right_panel_open
             && !self.page_open()
             && !opening;
         if let Some(panel) = &self.right_panel {
-            let sidebar_tab = (self.workspace.classic_layout
+            let sidebar_tab = (self.layout_mode().is_classic()
                 && self.session_sidebar_available(cx)
                 && self.workspace.sidebar_visible
                 && self.settings.is_none())
@@ -2042,21 +1815,9 @@ impl Shell {
         let Some(view) = self.ensure_session(id, cx) else {
             return;
         };
-        let input = view.read(cx).input().clone();
-        if input.read(cx).is_composing() {
+        if !view.update(cx, |view, cx| view.append_to_draft(text, cx)) {
             return;
         }
-        input.update(cx, |input, cx| {
-            let draft = input.text().to_string();
-            let separator = if draft.is_empty() || draft.ends_with("\n\n") {
-                ""
-            } else if draft.ends_with('\n') {
-                "\n"
-            } else {
-                "\n\n"
-            };
-            input.set_text(format!("{draft}{separator}{}\n\n", text.trim()), cx);
-        });
         self.chat_hidden_off(id, cx);
         self.pending_composer_focus = Some(id);
         cx.notify();
@@ -2065,619 +1826,6 @@ impl Shell {
         if let Some(review) = self.reviews.get(&id) {
             review.update(cx, |r, cx| r.set_chat_hidden(false, cx));
         }
-    }
-    /// The session pane's split header (SessionPane.tsx): grip, focus dot,
-    /// title and a close button. The header moves the chat independently of
-    /// its review; closing a lone chat leaves the review in the tab.
-    /// `shown` is the review split's progress: the header grows and fades
-    /// with the slide instead of shifting the chat at once.
-    fn split_header(
-        &self,
-        id: i64,
-        shown: f32,
-        in_split: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let title = self
-            .sessions
-            .view(id)
-            .map(|s| s.read(cx).display_title())
-            .or_else(|| self.mono_pane_title(id, cx))
-            .or_else(|| self.terminal_pane_title(id, cx))
-            .unwrap_or_default();
-        let focused = self.workspace.active == Some(id) && !self.review_focused;
-        div()
-            .id(("split-chat-header", id as usize))
-            .debug_selector(move || format!("split-header-{id}"))
-            .h(px(36. * shown))
-            .opacity(shown)
-            .overflow_hidden()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .px_2()
-            .border_b_1()
-            .border_color(crate::ui::stroke())
-            .cursor(CursorStyle::OpenHand)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    this.review_focused = false;
-                    this.focus_pane(id, window, cx);
-                    this.tab_drag = None;
-                    this.pane_drag = Some(PaneDrag {
-                        source: DragSource::Pane(id),
-                        start: event.position,
-                        position: event.position,
-                        active: false,
-                        over: None,
-                        insert: None,
-                    });
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .id(("drag-session-pane", id as usize))
-                    .debug_selector(move || format!("drag-session-pane-{id}"))
-                    .role(Role::Button)
-                    .aria_label("Drag to reorder pane")
-                    .w(px(20.))
-                    .h(px(30.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_md()
-                    .text_color(content(0.35))
-                    .hover(|s| s.bg(content(0.05)).text_color(content(0.7)))
-                    .child(icon("grip-vertical", 14.)),
-            )
-            .child(
-                div()
-                    .size(px(8.))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .when(focused, |d| d.bg(accent_color())),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .text_size(px(12.))
-                    .text_color(content(1.))
-                    .child(title),
-            )
-            .child(
-                div()
-                    .id(("close-chat-pane", id as usize))
-                    .role(Role::Button)
-                    .aria_label("Close pane")
-                    .group("close-chat-pane")
-                    .size(px(20.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(content(0.1)))
-                    .child(
-                        icon("x", 12.)
-                            .text_color(content(0.5))
-                            .group_hover("close-chat-pane", |s| s.text_color(content(1.))),
-                    )
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        if in_split {
-                            this.close_pane(id, window, cx);
-                        } else if let Some(review) = this.reviews.get(&id).cloned() {
-                            this.review_focused = true;
-                            review.update(cx, |r, cx| {
-                                r.set_chat_hidden(true, cx);
-                                r.focus_active(window, cx);
-                            });
-                        }
-                    })),
-            )
-            .into_any_element()
-    }
-    fn split_width(&self) -> f32 {
-        self.workspace
-            .active
-            .and_then(|id| self.split_bounds.get(&id))
-            .and_then(AnchorSlot::get)
-            .map_or(800., |b| b.size.width.as_f32())
-    }
-    /// The card's workspace: the active tab's pane tree, or its one session.
-    fn workspace_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(view) = self.app_view_body() {
-            return view;
-        }
-        let Some(id) = self.workspace.active else {
-            return div().size_full().into_any_element();
-        };
-        let tab = self.workspace.tab_of(id).unwrap_or(id);
-        let layout = self.workspace.layout(tab);
-        if layout.is_split() || self.pane_motion.as_ref().is_some_and(|m| m.tab == tab) {
-            let leaves = layout.leaves();
-            drop(layout);
-            return self.pane_tree(tab, leaves, window, cx);
-        }
-        drop(layout);
-        let hint = self.drop_hint(PaneTarget::Pane(id), cx);
-        div()
-            .size_full()
-            .relative()
-            .child(self.pane_bounds.layout_probe())
-            .child(self.session_surface(id, None, window, cx))
-            .children(hint)
-            .into_any_element()
-    }
-    /// PaneTree.tsx: absolutely placed panes, sashes on shared edges and a
-    /// drop hint on the pane under a drag.
-    fn pane_tree(
-        &mut self,
-        tab: i64,
-        leaves: Vec<LayoutLeaf>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let size = self.pane_bounds.get().map_or((800., 600.), |b| {
-            (b.size.width.as_f32(), b.size.height.as_f32())
-        });
-        let motion = match self.pane_motion.as_ref().filter(|m| m.tab == tab) {
-            Some(motion) => {
-                let (t, done) = motion.slide.at(crate::motion::now(cx));
-                if done {
-                    self.pane_motion = None;
-                    None
-                } else {
-                    window.request_animation_frame();
-                    Some(t)
-                }
-            }
-            None => {
-                self.pane_motion = None;
-                None
-            }
-        };
-        let dragging = self
-            .pane_drag
-            .as_ref()
-            .filter(|d| d.active && !matches!(d.source, DragSource::Review(_)))
-            .and_then(|d| d.source.session());
-        let (header, leaving) = match (motion, self.pane_motion.as_ref()) {
-            (Some(_), Some(m)) => (m.header, m.leaving.clone()),
-            _ => (None, Vec::new()),
-        };
-        let t = motion.unwrap_or(1.);
-        // A sliding pane holds its full size against the edge it rides; its
-        // neighbours rewrap as they give way.
-        let pinned = |leaf: &LayoutLeaf, edge: Edge, surface: AnyElement| {
-            div()
-                .absolute()
-                .w(px(leaf.rect.w * size.0))
-                .h(px(leaf.rect.h * size.1))
-                .map(|d| match edge {
-                    Edge::Left => d.top_0().right_0(),
-                    Edge::Top => d.left_0().bottom_0(),
-                    Edge::Right | Edge::Bottom => d.top_0().left_0(),
-                })
-                .flex()
-                .flex_col()
-                .child(surface)
-        };
-        let frame = |id: i64, rect: Rect| {
-            div()
-                .id(("pane", id as usize))
-                .debug_selector(move || format!("pane-{id}"))
-                .absolute()
-                .left(gpui::relative(rect.x))
-                .top(gpui::relative(rect.y))
-                .w(gpui::relative(rect.w))
-                .h(gpui::relative(rect.h))
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .border_color(crate::ui::stroke())
-                .when(rect.x > 0.001, |d| d.border_l_1())
-                .when(rect.y > 0.001, |d| d.border_t_1())
-        };
-        let mut panes = Vec::with_capacity(leaves.len() + leaving.len());
-        for leaf in &leaves {
-            let id = leaf.id;
-            let (rect, entering) = match (motion, self.pane_motion.as_ref()) {
-                (Some(t), Some(m)) => (
-                    m.from
-                        .get(&id)
-                        .copied()
-                        .unwrap_or(leaf.rect)
-                        .lerp(leaf.rect, t),
-                    m.entering.get(&id).copied(),
-                ),
-                _ => (leaf.rect, None),
-            };
-            // A pane with its review keeps its header either way.
-            let shown = if entering.is_some() || self.review_for(id, cx).is_some() {
-                1.
-            } else {
-                match header {
-                    Some(true) => t,
-                    Some(false) => 1. - t,
-                    None => 1.,
-                }
-            };
-            // Once the last neighbour has left, render the lone-pane header
-            // state on this frame too, rather than flashing a full header.
-            let split = (leaves.len() > 1 || motion.is_some()).then_some(shown);
-            let surface = self.session_surface(id, split, window, cx);
-            let content = match entering {
-                Some(edge) => pinned(leaf, edge, surface),
-                None => div().size_full().flex().flex_col().child(surface),
-            };
-            panes.push(
-                frame(id, rect)
-                    .when(
-                        dragging == Some(id)
-                            && self.review_state(id, cx).is_none_or(|r| r.chat_hidden),
-                        |d| d.opacity(0.4),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| this.focus_pane(id, window, cx)),
-                    )
-                    .child(content)
-                    .children(self.drop_hint(PaneTarget::Pane(id), cx))
-                    .into_any_element(),
-            );
-        }
-        // Leaving panes paint over the neighbours growing into their room.
-        for (leaf, edge, to) in &leaving {
-            let surface = self.session_surface(leaf.id, Some(1.), window, cx);
-            panes.push(
-                frame(leaf.id, leaf.rect.lerp(*to, t))
-                    .opacity(1. - 0.5 * t)
-                    .child(pinned(leaf, *edge, surface))
-                    .into_any_element(),
-            );
-        }
-        let sashes = if motion.is_some() {
-            Vec::new()
-        } else {
-            self.workspace.layout(tab).sashes()
-        };
-        div()
-            .id("pane-tree")
-            .size_full()
-            .relative()
-            .child(self.pane_bounds.layout_probe())
-            .children(panes)
-            .children(sashes.into_iter().map(|sash| {
-                let row = sash.dir == SplitDir::Right;
-                let g = sash.group;
-                let key = sash.path.iter().fold(sash.index, |k, ix| k * 31 + ix + 1);
-                div()
-                    .id(("pane-sash", key))
-                    .group("resize-handle")
-                    .role(Role::Splitter)
-                    .aria_label("Resize panes")
-                    .absolute()
-                    .map(|d| {
-                        if row {
-                            d.left(gpui::relative(g.x + sash.boundary * g.w))
-                                .top(gpui::relative(g.y))
-                                .h(gpui::relative(g.h))
-                                .ml(px(-5.5))
-                                .w(px(12.))
-                                .cursor(CursorStyle::ResizeLeftRight)
-                        } else {
-                            d.top(gpui::relative(g.y + sash.boundary * g.h))
-                                .left(gpui::relative(g.x))
-                                .w(gpui::relative(g.w))
-                                .mt(px(-5.5))
-                                .h(px(12.))
-                                .cursor(CursorStyle::ResizeUpDown)
-                        }
-                    })
-                    .child(resize_border(
-                        row,
-                        self.pane_sash
-                            .as_ref()
-                            .is_some_and(|drag| drag.path == sash.path && drag.index == sash.index),
-                    ))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.pane_sash = Some(SashDrag {
-                                tab,
-                                path: sash.path.clone(),
-                                index: sash.index,
-                                dir: sash.dir,
-                                group: g,
-                            });
-                        }),
-                    )
-            }))
-            .into_any_element()
-    }
-    /// PaneDropHint: half the pane washed toward the edge it will take.
-    fn drop_hint(&self, id: PaneTarget, cx: &App) -> Option<AnyElement> {
-        let drag = self.pane_drag.as_ref().filter(|d| d.active)?;
-        let (target, edge) = drag.over?;
-        if target != id {
-            return None;
-        }
-        let wash = div().absolute().bg(accent_color()).opacity(0.15);
-        let line = div().absolute().bg(accent_color());
-        let (wash, line) = match edge {
-            Edge::Left => (
-                wash.top_0().bottom_0().left_0().w_1_2(),
-                line.top_0().bottom_0().left_0().w(px(2.)),
-            ),
-            Edge::Right => (
-                wash.top_0().bottom_0().right_0().w_1_2(),
-                line.top_0().bottom_0().right_0().w(px(2.)),
-            ),
-            Edge::Top => (
-                wash.left_0().right_0().top_0().h_1_2(),
-                line.left_0().right_0().top_0().h(px(2.)),
-            ),
-            Edge::Bottom => (
-                wash.left_0().right_0().bottom_0().h_1_2(),
-                line.left_0().right_0().bottom_0().h(px(2.)),
-            ),
-        };
-        let review_ratio = match id {
-            PaneTarget::Pane(id) if drag.source == DragSource::Pane(id) => self
-                .review_state(id, cx)
-                .filter(|state| !state.chat_hidden)
-                .map(|state| state.ratio),
-            _ => None,
-        };
-        Some(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .when_some(review_ratio, |d, ratio| {
-                    d.left(gpui::relative(1. - ratio)).w(gpui::relative(ratio))
-                })
-                .child(wash)
-                .child(line)
-                .into_any_element(),
-        )
-    }
-    /// One session's surface: its chat, with its review pane beside it.
-    /// `split` is the split header's progress while this is a pane of a
-    /// split tab; None for a tab's lone session.
-    fn session_surface(
-        &mut self,
-        id: i64,
-        split: Option<f32>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if self.workspace.is_mono_pane(id) {
-            return self.mono_pane_surface(id, split, cx);
-        }
-        if self.workspace.is_terminal_pane(id) {
-            return self.terminal_pane_surface(id, split, cx);
-        }
-        let in_split = split.is_some();
-        let chat = self.sessions.view(id).cloned();
-        let now = crate::motion::now(cx);
-        let sliding = self
-            .review_slide
-            .as_ref()
-            .filter(|(sid, _, _)| *sid == id)
-            .map(|(_, slide, review)| {
-                let (width, done) = slide.at(now);
-                (width, done, slide.opening(), review.clone())
-            });
-        // A completed close must use the same surface as the next frame.
-        // Keeping the removed review here would retain its collapsing header
-        // and change the layout again on the following redraw.
-        let sliding = match sliding {
-            Some((_, true, _, _)) => {
-                self.review_slide = None;
-                None
-            }
-            sliding => sliding,
-        };
-        let review = sliding
-            .as_ref()
-            .map(|(_, _, _, review)| review.clone())
-            .or_else(|| self.review_for(id, cx));
-        if let Some(chat) = &chat {
-            let beside = in_split || review.is_some();
-            chat.update(cx, |session, cx| session.set_beside_pane(beside, cx));
-        }
-        let Some(review) = review else {
-            return div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .when_some(split.filter(|p| *p > 0.), |d, p| {
-                    d.child(self.split_header(id, p, true, cx))
-                })
-                .child(self.chat_with_background(id, chat, cx))
-                .into_any_element();
-        };
-        let (state_ratio, chat_hidden) = {
-            let state = review.read(cx).state();
-            (state.ratio, state.chat_hidden)
-        };
-        let (ratio, deferred) = match sliding {
-            Some((width, _, opening, _)) => {
-                window.request_animation_frame();
-                (width, opening)
-            }
-            None => (state_ratio, false),
-        };
-        self.mounted_reviews.insert(id);
-        // Mount the body once the pane has arrived; cold file reads and diff
-        // construction cannot compete with its opening frames.
-        review.update(cx, |r, cx| {
-            r.set_visible(true, cx);
-            r.set_deferred(deferred, cx);
-        });
-        let header = if in_split {
-            1.
-        } else if state_ratio > 0. {
-            (ratio / state_ratio).clamp(0., 1.)
-        } else {
-            1.
-        };
-        let header_shown = split.unwrap_or(header);
-        let ratio = if chat_hidden { 1. } else { ratio.clamp(0., 1.) };
-        let bounds = self.split_bounds.entry(id).or_default().clone();
-        let full_width = bounds
-            .get()
-            .map_or(600., |b| b.size.width.as_f32() * state_ratio);
-        let dragging = self.review_drag && self.workspace.active == Some(id);
-        let moving = self
-            .pane_drag
-            .as_ref()
-            .is_some_and(|d| d.active && d.source == DragSource::Review(id));
-        let moving_chat = self
-            .pane_drag
-            .as_ref()
-            .is_some_and(|d| d.active && d.source == DragSource::Pane(id));
-        let sliding_now = self
-            .review_slide
-            .as_ref()
-            .is_some_and(|(sid, _, _)| *sid == id);
-        div()
-            .size_full()
-            .relative()
-            .flex()
-            .child(bounds.layout_probe())
-            .when(!chat_hidden, |d| {
-                d.child(
-                    div()
-                        .h_full()
-                        .min_w_0()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .when(moving_chat, |d| d.opacity(0.4))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                if this.review_focused {
-                                    this.review_focused = false;
-                                    cx.notify();
-                                }
-                            }),
-                        )
-                        .child(self.split_header(id, header_shown, in_split, cx))
-                        .child(self.chat_with_background(id, chat, cx)),
-                )
-            })
-            .child(
-                div()
-                    .id(("review-frame", id as usize))
-                    .debug_selector(|| "review-frame".into())
-                    .relative()
-                    .h_full()
-                    .flex_shrink_0()
-                    .w(gpui::relative(ratio))
-                    .overflow_hidden()
-                    .when(moving, |d| d.opacity(0.4))
-                    .when(!chat_hidden, |d| {
-                        d.border_l_1().border_color(crate::ui::stroke())
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            if !this.review_focused {
-                                this.review_focused = true;
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    // Ride the moving leading edge at a fixed layout width.
-                    // Pinning to the outer right edge would only uncover the
-                    // contents, losing the slide React gives the whole surface.
-                    .map(|d| {
-                        // The same progress drives both directions, so a
-                        // reversal cannot flash from a faded exit to opaque.
-                        let d = d.opacity(if moving { header * 0.4 } else { header });
-                        let review = review.cached(StyleRefinement::default().size_full());
-                        if sliding_now && !chat_hidden {
-                            d.child(
-                                div()
-                                    .id("review-content")
-                                    .debug_selector(|| "review-content".into())
-                                    .absolute()
-                                    .top_0()
-                                    .left_0()
-                                    .h_full()
-                                    .w(px(full_width))
-                                    .child(review),
-                            )
-                        } else {
-                            d.child(div().id("review-content").size_full().child(review))
-                        }
-                    }),
-            )
-            .when(!chat_hidden && !sliding_now, |d| {
-                d.child(
-                    div()
-                        .id(("review-sash", id as usize))
-                        .group("resize-handle")
-                        .role(Role::Splitter)
-                        .aria_label("Resize panes")
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(gpui::relative(1. - ratio))
-                        .ml(px(-5.5))
-                        .w(px(12.))
-                        .cursor(CursorStyle::ResizeLeftRight)
-                        .child(resize_border(true, dragging))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                this.focus_pane(id, window, cx);
-                                this.review_drag = true;
-                                cx.stop_propagation();
-                                cx.notify();
-                            }),
-                        ),
-                )
-            })
-            .into_any_element()
-    }
-    fn drag_review(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if !self.review_drag {
-            return;
-        }
-        if event.pressed_button != Some(MouseButton::Left) {
-            self.review_drag = false;
-            if let Some(review) = self.active_review(cx) {
-                review.update(cx, |r, cx| r.commit_state(cx));
-            }
-            return;
-        }
-        let bounds = self
-            .workspace
-            .active
-            .and_then(|id| self.split_bounds.get(&id))
-            .and_then(AnchorSlot::get);
-        let (Some(bounds), Some(review)) = (bounds, self.active_review(cx)) else {
-            return;
-        };
-        let width = bounds.size.width.as_f32().max(1.);
-        let ratio = (1. - (event.position.x - bounds.left()).as_f32() / width).clamp(0.15, 0.85);
-        review.update(cx, |r, cx| r.set_ratio(ratio, cx));
-        cx.notify();
     }
     /// The narrowest chat column the active tab would have, with or without
     /// the sidebar: each pane's share of the card, less its review.
@@ -2744,7 +1892,7 @@ impl Shell {
         if self.resize.is_some()
             || self.right_resize.is_some()
             || self.review_drag
-            || self.pane_sash.is_some()
+            || self.panes.resizing()
             || self.terminals.resizing()
             || self.project_resize.is_some()
         {
@@ -2769,505 +1917,6 @@ impl Shell {
                 }
             });
         });
-    }
-    /// A click anywhere in a pane focuses it (PaneTree's onFocus).
-    fn focus_pane(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.is_review_pane(id) {
-            self.open_file_pane(id, window, cx);
-            return;
-        }
-        if self.workspace.is_mono_pane(id) {
-            if self.workspace.active != Some(id) {
-                self.open_mono_pane(id, window, cx);
-            }
-            return;
-        }
-        if self.workspace.is_terminal_pane(id) {
-            self.open_terminal_pane(id, window, cx);
-            return;
-        }
-        if self.workspace.active == Some(id) {
-            return;
-        }
-        self.navigation_revision += 1;
-        self.history.record(id);
-        self.workspace.open(id);
-        if let Some(view) = self.sessions.view(id).cloned() {
-            self.workspace.project = view.read(cx).summary().cwd.clone();
-            self.workspace
-                .project_focus
-                .insert(self.workspace.project.clone(), id);
-            view.update(cx, |v, cx| v.load(cx));
-            self.record_worktree_session(id, cx);
-        }
-        if !self.review_focused {
-            self.focus_active(window, cx);
-        }
-        self.reconcile_navigation(cx);
-        cx.notify();
-    }
-    /// Close one pane of a split tab; the tab's only pane closes the tab.
-    fn close_pane(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        if !self
-            .workspace
-            .tab_of(id)
-            .is_some_and(|tab| self.workspace.is_split(tab))
-        {
-            self.close(id, window, cx);
-            return;
-        }
-        self.confirm_close_terminal_panes(&[id], window, cx, move |this, window, cx| {
-            this.finish_close_pane(id, window, cx);
-        });
-    }
-    fn finish_close_pane(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        let active = self.workspace.active;
-        let before = self.active_leaves();
-        if !self.workspace.close_pane(id) {
-            self.close(id, window, cx);
-            return;
-        }
-        self.prune_terminal_panes();
-        self.history
-            .prune(&self.workspace.open_sessions(), self.workspace.active);
-        self.navigation_revision += 1;
-        self.begin_pane_motion(before, cx);
-        self.fit_sidebar(cx);
-        // A Mono left alone becomes its tab again, and shows when focused.
-        self.settle_mono_panes(window, cx);
-        if self.mono_active(cx) {
-            return;
-        }
-        if self.workspace.active != active {
-            if let Some(active) = self.workspace.active {
-                self.open(active, window, cx);
-            }
-        } else {
-            self.reconcile_navigation(cx);
-            cx.notify();
-        }
-    }
-    /// cmd-d / shift-cmd-d: a new session beside the focused pane, with the
-    /// focused session's provider.
-    fn split_session(&mut self, dir: SplitDir, cx: &mut Context<Self>) {
-        if self.app_view_open() || self.workspace.active.is_none() {
-            return;
-        }
-        let kind = self
-            .active_session()
-            .and_then(|id| self.sessions.view(id))
-            .and_then(|s| Kind::parse(&s.read(cx).summary().provider))
-            .unwrap_or(Kind::Codex);
-        let defaults = session_loading::NewSessionDefaults::read(
-            self.explicit_choice(kind),
-            &self.workspace.project,
-            cx,
-        );
-        let navigation_revision = self.navigation_revision;
-        let target = self.workspace.active;
-        let store = self.store.clone();
-        let cwd = self.workspace.project.clone();
-        let worktree = target.and_then(|id| {
-            let path = self.session_working_copy(id, cx);
-            (monocode_core::files::path_key(path) != monocode_core::files::path_key(&cwd)).then(
-                || crate::worktree_switcher::WorktreeFocus {
-                    path: path.into(),
-                    branch: self.worktree_focus.get(&cwd).and_then(|f| f.branch.clone()),
-                },
-            )
-        });
-        let worktree_cwd = worktree.as_ref().map(|f| f.path.clone());
-        let work = cx
-            .background_executor()
-            .spawn(async move { defaults.create(&*locked(&store)?, &cwd, worktree_cwd) });
-        cx.spawn(async move |this, cx| {
-            let result = work.await;
-            let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok((summary, settings)) => {
-                    let id = summary.id;
-                    this.add(summary, cx);
-                    if let Some(view) = this.sessions.view(id).cloned() {
-                        view.update(cx, |view, cx| view.seed_new_settings(settings, cx));
-                    }
-                    this.seed_worktree(id, worktree.as_ref(), cx);
-                    this.order.retain(|s| *s != id);
-                    this.order.insert(0, id);
-                    if this.navigation_revision != navigation_revision
-                        || this.workspace.active != target
-                    {
-                        this.invalidate_chrome(cx);
-                        cx.notify();
-                        return;
-                    }
-                    let before = this.active_leaves();
-                    this.workspace.split(id, dir);
-                    this.begin_pane_motion(before, cx);
-                    this.fit_sidebar(cx);
-                    this.activate_session(id, window, cx);
-                }
-                Err(error) => {
-                    this.error = Some(error);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-    fn focus_neighbor(&mut self, dir: Edge, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.workspace.neighbor(dir) {
-            self.review_focused = false;
-            self.open(id, window, cx);
-        }
-    }
-    fn active_leaves(&self) -> Vec<LayoutLeaf> {
-        self.workspace
-            .active_tab()
-            .map(|tab| self.workspace.layout(tab).leaves())
-            .unwrap_or_default()
-    }
-    /// Animate the active tab from `before` to its current tree. New panes
-    /// enter from the outer edge they sit on, or open from their middle.
-    fn begin_pane_motion(&mut self, before: Vec<LayoutLeaf>, cx: &mut Context<Self>) {
-        let Some(tab) = self.workspace.active_tab() else {
-            return;
-        };
-        let after = self.workspace.layout(tab).leaves();
-        if cx.reduce_motion() || (after.len() < 2 && before.len() < 2) || before.is_empty() {
-            self.pane_motion = None;
-            return;
-        }
-        let (width, height) = self.pane_bounds.get().map_or((800., 600.), |b| {
-            (b.size.width.as_f32(), b.size.height.as_f32())
-        });
-        let mut from = HashMap::new();
-        let mut entering = HashMap::new();
-        let mut travel: f32 = 0.;
-        for leaf in &after {
-            let start = match before.iter().find(|b| b.id == leaf.id) {
-                Some(old) => old.rect,
-                None => {
-                    let (edge, start) = enter_from(leaf);
-                    entering.insert(leaf.id, edge);
-                    start
-                }
-            };
-            travel = travel.max(
-                ((start.w - leaf.rect.w).abs() * width)
-                    .max((start.h - leaf.rect.h).abs() * height)
-                    .max((start.x - leaf.rect.x).abs() * width)
-                    .max((start.y - leaf.rect.y).abs() * height),
-            );
-            from.insert(leaf.id, start);
-        }
-        // A closed pane slides back out the way a new one comes in. One that
-        // moved to another tab is shown there instead.
-        let open = self.workspace.open_sessions();
-        let leaving: Vec<_> = before
-            .iter()
-            .filter(|old| {
-                !after.iter().any(|leaf| leaf.id == old.id)
-                    && !open.contains(&old.id)
-                    && self.sessions.is_live(old.id)
-            })
-            .map(|old| {
-                let (edge, to) = enter_from(old);
-                travel = travel.max((old.rect.w * width).max(old.rect.h * height) * 0.5);
-                (*old, edge, to)
-            })
-            .collect();
-        if travel < 1. {
-            self.pane_motion = None;
-            return;
-        }
-        let header = match (before.len() > 1, after.len() > 1) {
-            (false, true) => Some(true),
-            (true, false) => Some(false),
-            _ => None,
-        };
-        self.pane_motion = Some(PaneMotion {
-            tab,
-            from,
-            entering,
-            leaving,
-            header,
-            slide: PaneSlide::new(0., 1., travel),
-        });
-    }
-    /// The pane under a point and the edge it would take, in the active tab.
-    fn pane_hit(&self, position: Point<Pixels>, cx: &App) -> Option<(PaneTarget, Edge)> {
-        if self.app_view_open() {
-            return None;
-        }
-        // The visible Mono hides the tab's panes and stands in for them.
-        if self.mono_active(cx) {
-            return self.mono_view_hit(position, cx);
-        }
-        let bounds = self.pane_bounds.get()?;
-        if !bounds.contains(&position) {
-            return None;
-        }
-        let tab = self.workspace.active_tab()?;
-        let (w, h) = (bounds.size.width.as_f32(), bounds.size.height.as_f32());
-        let (x, y) = (
-            (position.x - bounds.left()).as_f32(),
-            (position.y - bounds.top()).as_f32(),
-        );
-        self.workspace
-            .layout(tab)
-            .leaves()
-            .into_iter()
-            .find_map(|leaf| {
-                let r = Rect {
-                    x: leaf.rect.x * w,
-                    y: leaf.rect.y * h,
-                    w: leaf.rect.w * w,
-                    h: leaf.rect.h * h,
-                };
-                (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h).then(|| {
-                    (
-                        PaneTarget::Pane(leaf.id),
-                        crate::pane_layout::edge_from_point(x, y, r),
-                    )
-                })
-            })
-    }
-    /// titleTabDropFromPoint: the strip slot nearest the pointer.
-    fn tab_insert_at(&self, position: Point<Pixels>, cx: &App) -> Option<usize> {
-        let strip = self.tab_scroll.bounds();
-        if !strip.contains(&position) {
-            return None;
-        }
-        let count = self.strip_tabs(cx).len();
-        let bounds: Vec<_> = (0..count)
-            .filter_map(|ix| self.tab_scroll.bounds_for_item(ix))
-            .collect();
-        if bounds.len() != count {
-            return Some(count);
-        }
-        Some(
-            bounds
-                .iter()
-                .position(|b| position.x < b.center().x)
-                .unwrap_or(count),
-        )
-    }
-    fn move_pane_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some(drag) = self.pane_drag.as_ref() else {
-            return;
-        };
-        if matches!(drag.source, DragSource::Tab(_)) {
-            return;
-        }
-        if event.pressed_button != Some(MouseButton::Left) {
-            self.cancel_pane_drag(cx);
-            return;
-        }
-        let source = drag.source;
-        let start = drag.start;
-        let delta = event.position - start;
-        if !drag.active && delta.x.as_f32().hypot(delta.y.as_f32()) < 5. {
-            return;
-        }
-        let insert = match source {
-            DragSource::Pane(_) | DragSource::Review(_) | DragSource::DockTerminal(_) => {
-                self.tab_insert_at(event.position, cx)
-            }
-            _ => None,
-        };
-        let over = if insert.is_some() {
-            None
-        } else {
-            self.pane_hit(event.position, cx)
-                .and_then(|(target, edge)| match target {
-                    PaneTarget::MonoView => Some((target, edge)),
-                    PaneTarget::Pane(id) => {
-                        if Some(id) != source.session()
-                            || matches!(source, DragSource::Review(id) if self.review_state(id, cx).is_some_and(|r| !r.chat_hidden))
-                        {
-                            Some((target, edge))
-                        } else if matches!(source, DragSource::Pane(_)) {
-                            self.session_review_hit(id, event.position, cx)
-                                .map(|edge| (target, edge))
-                        } else {
-                            None
-                        }
-                    }
-                })
-        };
-        let drag = self.pane_drag.as_mut().unwrap();
-        if !drag.active {
-            self.drop_targets = None;
-            if matches!(source, DragSource::Session(_)) {
-                self.skip_session_click = true;
-            }
-        }
-        drag.active = true;
-        drag.position = event.position;
-        drag.over = over;
-        if drag.insert != insert {
-            drag.insert = insert;
-            self.tabs_frame.update(cx, |_, cx| cx.notify());
-        }
-        let drop = if let DragSource::Session(id) = source {
-            let targets = match self.drop_targets.take() {
-                Some(targets) => targets,
-                None => self.sidebar_drop_targets(id, cx),
-            };
-            let drop = self.sidebar_drop_at(event.position, &targets);
-            self.drop_targets = Some(targets);
-            drop
-        } else {
-            None
-        };
-        if self.sidebar_drop != drop {
-            self.sidebar_drop = drop;
-            self.repaint_sidebar(cx);
-        }
-        cx.notify();
-    }
-    fn cancel_pane_drag(&mut self, cx: &mut Context<Self>) {
-        self.drop_targets = None;
-        if self.sidebar_drop.take().is_some() {
-            self.repaint_sidebar(cx);
-        }
-        if let Some(drag) = self.pane_drag.take() {
-            if drag.insert.is_some() {
-                self.tabs_frame.update(cx, |_, cx| cx.notify());
-            }
-            cx.notify();
-        }
-    }
-    fn finish_pane_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(drag) = self.pane_drag.take() else {
-            return;
-        };
-        self.drop_targets = None;
-        self.tabs_frame.update(cx, |_, cx| cx.notify());
-        cx.notify();
-        if !drag.active {
-            return;
-        }
-        if let (Some(id), Some(target)) = (drag.source.session(), self.sidebar_drop.take()) {
-            self.apply_sidebar_drop(id, target, window, cx);
-            return;
-        }
-        let mono = match drag.source {
-            DragSource::Pane(pane) => self.workspace.mono_pane_tab(pane).cloned(),
-            _ => None,
-        };
-        if let DragSource::DockTerminal(ix) = drag.source {
-            self.drop_dock_terminal(ix, drag.over, drag.insert, window, cx);
-            return;
-        }
-        let mut over = drag
-            .over
-            .and_then(|(target, edge)| self.resolve_mono_target(target, cx).map(|id| (id, edge)));
-        let mut before = self.active_leaves();
-        let Some(id) = drag.source.session() else {
-            return;
-        };
-        if matches!(drag.source, DragSource::Pane(_))
-            && (over.is_some() || drag.insert.is_some())
-            && let Some(review) = self.separate_session_review(id, cx)
-        {
-            // The file keeps the old pane's place while the chat moves.
-            for leaf in &mut before {
-                if leaf.id == id {
-                    leaf.id = review;
-                }
-            }
-            if let Some((target, _)) = &mut over
-                && *target == id
-            {
-                *target = review;
-            }
-        }
-        match (drag.source, over, drag.insert) {
-            (DragSource::Review(_), over, insert) if over.is_some() || insert.is_some() => {
-                let Some(id) = self.independent_file_pane(id, cx) else {
-                    return;
-                };
-                if let Some(to) = insert {
-                    self.workspace.detach(id, self.workspace.tabs().len());
-                    self.reorder_title_tab(&TitleTab::Session(id), to, cx);
-                    self.pane_motion = None;
-                } else if let Some((target, edge)) = over {
-                    self.workspace.place(id, target, edge);
-                    self.begin_pane_motion(before, cx);
-                }
-            }
-            (DragSource::Pane(_), _, Some(to)) => {
-                let tabs = self.strip_tabs(cx);
-                let session_index = tabs
-                    .get(to)
-                    .and_then(TitleTab::session)
-                    .and_then(|next| self.workspace.tabs().iter().position(|id| *id == next))
-                    .unwrap_or(self.workspace.tabs().len());
-                self.workspace.detach(id, session_index);
-                self.reorder_title_tab(&TitleTab::Session(id), to, cx);
-                self.pane_motion = None;
-            }
-            (DragSource::Tab(tab), Some((target, edge)), _) => {
-                self.workspace.place_tab(tab, target, edge);
-                self.begin_pane_motion(before, cx);
-            }
-            (DragSource::Pane(_) | DragSource::Session(_), Some((target, edge)), _) => {
-                self.workspace.place(id, target, edge);
-                self.begin_pane_motion(before, cx);
-            }
-            _ => return,
-        }
-        self.history
-            .prune(&self.workspace.open_sessions(), self.workspace.active);
-        self.fit_sidebar(cx);
-        // A Mono pulled out of its split onto the strip is its tab again.
-        self.settle_mono_panes(window, cx);
-        if let (Some(mono), Some(to)) = (mono, drag.insert)
-            && self.workspace.title_order().contains(&mono)
-        {
-            self.reorder_title_tab(&mono, to, cx);
-        }
-        if self.mono_active(cx) {
-            self.reconcile_navigation(cx);
-            return;
-        }
-        if let Some(active) = self.workspace.active {
-            self.open(active, window, cx);
-        }
-    }
-    fn drag_sash(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some(sash) = self.pane_sash.as_ref() else {
-            return;
-        };
-        if event.pressed_button != Some(MouseButton::Left) {
-            self.release_resizes(cx);
-            return;
-        }
-        let Some(bounds) = self.pane_bounds.get() else {
-            return;
-        };
-        let g = sash.group;
-        let (at, origin, span) = if sash.dir == SplitDir::Right {
-            let width = bounds.size.width.as_f32();
-            (
-                event.position.x.as_f32(),
-                bounds.left().as_f32() + g.x * width,
-                g.w * width,
-            )
-        } else {
-            let height = bounds.size.height.as_f32();
-            (
-                event.position.y.as_f32(),
-                bounds.top().as_f32() + g.y * height,
-                g.h * height,
-            )
-        };
-        let target = ResizeTarget::Sash {
-            tab: sash.tab,
-            path: sash.path.clone(),
-            index: sash.index,
-        };
-        self.drag_resize(target, (at - origin) / span.max(1.), cx);
     }
     /// The range the target rests in.
     fn resize_limits(&self, target: &ResizeTarget) -> Option<(f32, f32)> {
@@ -3328,7 +1977,7 @@ impl Shell {
     /// Ends every resize in progress.
     fn release_resizes(&mut self, cx: &mut Context<Self>) -> bool {
         let any = [
-            self.pane_sash.take().is_some(),
+            self.panes.end_resize(),
             self.resize.take().is_some(),
             self.project_resize.take().is_some(),
             self.right_resize.take().is_some(),
@@ -3519,23 +2168,13 @@ impl Shell {
             return;
         }
         if let Some(view) = self.active_session().and_then(|id| self.sessions.view(id)) {
-            let focus = view.read(cx).input().read(cx).focus_handle(cx);
-            window.focus(&focus, cx);
+            window.focus(&view.read(cx).composer_focus(cx), cx);
         } else {
             window.focus(&self.focus, cx);
         }
     }
     pub(crate) fn open(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.is_review_pane(id) {
-            self.open_file_pane(id, window, cx);
-            return;
-        }
-        if self.workspace.is_mono_pane(id) {
-            self.open_mono_pane(id, window, cx);
-            return;
-        }
-        if self.workspace.is_terminal_pane(id) {
-            self.open_terminal_pane(id, window, cx);
+        if self.open_side_pane(id, window, cx) {
             return;
         }
         if !self.sessions.contains(id) || self.deleting.contains(&id) {
@@ -3590,16 +2229,7 @@ impl Shell {
         }
     }
     fn activate_session(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.is_review_pane(id) {
-            self.open_file_pane(id, window, cx);
-            return;
-        }
-        if self.workspace.is_mono_pane(id) {
-            self.open_mono_pane(id, window, cx);
-            return;
-        }
-        if self.workspace.is_terminal_pane(id) {
-            self.open_terminal_pane(id, window, cx);
+        if self.open_side_pane(id, window, cx) {
             return;
         }
         if let Some(monos) = &self.monos {
@@ -3770,7 +2400,7 @@ impl Shell {
             .workspace
             .scope_focus(&self.tab_scope())
             .is_some_and(|tab| matches!(tab, TitleTab::Session(_)));
-        if (!self.workspace.classic_layout || remembered_session)
+        if (!self.layout_mode().is_classic() || remembered_session)
             && self.restore_scope_tab(window, cx)
         {
             return;
@@ -3931,27 +2561,6 @@ impl Shell {
         }));
         cx.notify();
     }
-    /// The title bar's navigation (`data-inset-title-nav`): as wide as the
-    /// open sidebar, with history at its far edge; with the sidebar closed,
-    /// just the traffic lights' gap and its three buttons.
-    fn traffic_lights(&self) -> f32 {
-        if self.fullscreen {
-            NO_TRAFFIC_LIGHTS
-        } else {
-            TRAFFIC_LIGHTS
-        }
-    }
-    fn navigation_width(&self) -> f32 {
-        let closed = self.traffic_lights() + 3. * 24.;
-        if self.workspace.classic_layout {
-            return if self.workspace.project_rail_open || self.settings.is_some() {
-                self.project_rail_drawn_width().max(closed + 6.)
-            } else {
-                closed
-            };
-        }
-        closed + (self.workspace.sidebar_width().max(closed + 6.) - closed) * self.sidebar_fraction
-    }
     /// Classic: the strip's room before its tabs, wherever the navigation
     /// overhangs the sidebar.
     fn strip_lead(&self, cx: &App) -> f32 {
@@ -3966,17 +2575,7 @@ impl Shell {
             .flex_shrink_0()
             .flex()
             .items_center()
-            // `pr-1.5` only beside the open sidebar; closed, the tab
-            // strip's own inset is gap enough after the arrows.
-            .pr(px(if self.workspace.classic_layout {
-                if self.workspace.project_rail_open || self.settings.is_some() {
-                    6.
-                } else {
-                    0.
-                }
-            } else {
-                6. * self.sidebar_fraction
-            }))
+            .pr(px(self.navigation_pad()))
             .child(
                 // Fixed, so the toggle holds still as the sidebar opens
                 // and closes.
@@ -3992,18 +2591,12 @@ impl Shell {
                     BACK_LABEL,
                     "chevron-left",
                     self.settings.is_some()
-                        || (self.workspace.classic_layout && self.mono_active(cx))
+                        || (self.layout_mode().is_classic() && self.mono_active(cx))
                         || !self.history.back.is_empty(),
                 )
                 .debug_selector(|| "visit-back".into())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if this.workspace.classic_layout {
-                        this.classic_rail_back(window, cx)
-                    } else {
-                        this.visit(-1, window, cx)
-                    }
-                })),
+                .on_click(cx.listener(|this, _, window, cx| this.visit_back(window, cx))),
             )
             .child(
                 icon_button_enabled(
@@ -4020,7 +2613,7 @@ impl Shell {
     /// The classic layout's settings fill the project rail, so its toggle
     /// steps aside. Its slot stays, so nothing beside it moves.
     fn sidebar_toggle(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        if self.settings.is_some() && self.workspace.classic_layout {
+        if self.settings.is_some() && self.layout_mode().is_classic() {
             return div()
                 .id("toggle-sidebar")
                 .debug_selector(|| "toggle-sidebar".into())
@@ -4034,7 +2627,7 @@ impl Shell {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             // Hovering the toggle peeks a collapsed sidebar out.
             .on_hover(cx.listener(|this, hovered, _, cx| {
-                if !this.workspace.classic_layout {
+                if !this.layout_mode().is_classic() {
                     this.hover_peek_toggle(*hovered, cx)
                 }
             }))
@@ -4225,22 +2818,22 @@ impl Shell {
         // corner (`toggle_room`, `corner_room`).
         let controls = px(self.window_controls);
         if let Some(settings) = self.settings.clone() {
-            let classic = self.workspace.boxy_layout();
-            let lead = if classic {
+            let squared = self.layout_mode().squared();
+            let lead = if squared {
                 self.strip_lead(cx)
             } else {
                 self.navigation_width() + 6.
             };
-            let search = !self.workspace.classic_layout && !self.settings_nav_visible;
-            let header = settings.update(cx, |v, cx| v.header(!classic, search, cx));
+            let search = !self.layout_mode().is_classic() && !self.settings_nav_visible;
+            let header = settings.update(cx, |v, cx| v.header(!squared, search, cx));
             return div()
                 .h(px(TITLE_BAR_HEIGHT))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .pr(controls)
-                .when(classic, |d| d.border_b_1().border_color(content(0.1)))
-                .child(if classic {
+                .when(squared, |d| d.border_b_1().border_color(content(0.1)))
+                .child(if squared {
                     titlebar_drag_area()
                         .w(px(lead))
                         .flex_shrink_0()
@@ -4252,26 +2845,26 @@ impl Shell {
                 .into_any_element();
         }
         let tabs_width = px(self.tabs_width(window, cx));
-        let classic = self.workspace.boxy_layout();
+        let squared = self.layout_mode().squared();
         div()
             .h(px(TITLE_BAR_HEIGHT))
             .flex_shrink_0()
             .flex()
             .items_center()
-            .when(self.workspace.classic_layout, |d| d.items_start())
+            .when(self.layout_mode().is_classic(), |d| d.items_start())
             // Classic: the strip heads the workspace column, above a rule.
-            .when(classic, |d| {
+            .when(squared, |d| {
                 d.border_b_1().border_color(crate::ui::stroke())
             })
-            .child(if classic && !self.classic_titlebar_spans_window(cx) {
+            .child(if self.titlebar_holds_navigation(cx) {
+                self.navigation(cx).into_any_element()
+            } else {
                 // The navigation floats over the sidebar's header
                 // (classic_body); the strip keeps only the part it uncovers.
                 titlebar_drag_area()
                     .w(px(self.strip_lead(cx)))
                     .flex_shrink_0()
                     .into_any_element()
-            } else {
-                self.navigation(cx).into_any_element()
             })
             .child(
                 self.tabs_frame.clone().cached(
@@ -4280,15 +2873,15 @@ impl Shell {
                         .h(px(TITLE_BAR_HEIGHT)),
                 ),
             )
-            .child(if classic {
+            .child(if self.titlebar_holds_panel_toggle() {
+                self.panel_toggle(window, cx)
+            } else {
                 // The toggle holds the window's corner (classic_body); the
                 // strip keeps only the part an open panel leaves uncovered.
                 titlebar_drag_area()
                     .w(px(self.strip_trail(cx)))
                     .flex_shrink_0()
                     .into_any_element()
-            } else {
-                self.panel_toggle(window, cx)
             })
             .into_any()
     }
@@ -4296,12 +2889,6 @@ impl Shell {
     /// TitleBar.tsx's right panel toggle, `pl-1.5 pr-3` clear of the edge.
     fn panel_toggle(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let mono = self.mono_active(cx);
-        if self.workspace.classic_layout && !mono {
-            return div().into_any_element();
-        }
-        if self.workspace.boxy_layout() && !mono {
-            return self.classic_corner(window, cx);
-        }
         let toggle = mono || self.git.read(cx).available();
         let panel_off = self.app_view_open();
         let dot = !mono && !panel_off && self.git.read(cx).has_changes();
@@ -4350,7 +2937,7 @@ impl Shell {
                 }
                 let ink = if panel_off {
                     content(0.25)
-                } else if panel_active && !self.workspace.boxy_layout() {
+                } else if panel_active && !self.layout_mode().squared() {
                     content(1.)
                 } else {
                     content(0.5)
@@ -4362,7 +2949,7 @@ impl Shell {
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .pl(px(if show_tabs && !self.workspace.boxy_layout() {
+                        .pl(px(if show_tabs && !self.layout_mode().squared() {
                             CORNER_TABS_LEAD
                         } else {
                             6.
@@ -4431,7 +3018,7 @@ impl Shell {
                         ),
                 )
             })
-            .when(show_tabs && !self.workspace.boxy_layout(), |d| {
+            .when(show_tabs && !self.layout_mode().squared(), |d| {
                 // The card has 6px of outer padding and a 1px right border.
                 // Keep the rule on its divider even during the opening slide.
                 let offset = self.toggle_room(cx) - (self.right_drawn + 7.);
@@ -4527,7 +3114,7 @@ impl Shell {
         natural.min((self.right_panel_width() - controls).max(48.))
     }
     fn project_tabs_width(&self, cx: &App) -> f32 {
-        let padding = if self.workspace.boxy_layout() {
+        let padding = if self.layout_mode().squared() {
             24.
         } else {
             12.
@@ -4549,7 +3136,7 @@ impl Shell {
     }
     /// The toggle's room at the end of the strip: `pl-1.5`, the button, `pr-3`.
     fn toggle_room(&self, cx: &App) -> f32 {
-        if self.workspace.boxy_layout() {
+        if self.layout_mode().squared() {
             return self.corner_room(cx);
         }
         // Client-drawn window controls hold the corner's right end.
@@ -4852,7 +3439,7 @@ impl Shell {
                 let (monos, active) = self
                     .monos
                     .as_ref()
-                    .filter(|_| self.workspace.classic_layout && self.workspace.preferences.monos)
+                    .filter(|_| self.layout_mode().is_classic() && self.workspace.preferences.monos)
                     .map(|manager| {
                         let manager = manager.read(cx);
                         (
@@ -5043,7 +3630,7 @@ impl Shell {
                 if peers.len() > 1 {
                     let ix = peers.iter().position(|p| p == path).unwrap_or(0);
                     let (first, last) = (ix == 0, ix + 1 == peers.len());
-                    let (back, forward) = if self.workspace.classic_layout {
+                    let (back, forward) = if self.layout_mode().is_classic() {
                         ("Move up", "Move down")
                     } else {
                         ("Move left", "Move right")
@@ -5218,744 +3805,6 @@ impl Shell {
             }
         }
     }
-    fn close_preview(&mut self, cx: &mut Context<Self>) {
-        self.preview_open = None;
-        self.preview_close = None;
-        if self.session_preview.take().is_some() {
-            self.sidebar_frame.update(cx, |_, cx| cx.notify());
-        }
-    }
-    fn sidebar_scrolled(&mut self, cx: &mut Context<Self>) {
-        self.sidebar_last_scroll = Some(std::time::Instant::now());
-        self.close_preview(cx);
-        if let Some(id) = self.session_hover
-            && let Some(anchor) = self.session_row_bounds.get(&id).cloned()
-        {
-            self.schedule_preview(id, anchor, cx);
-        }
-    }
-    fn schedule_preview(&mut self, id: i64, anchor: AnchorSlot, cx: &mut Context<Self>) {
-        if self.menu.is_some() || self.classic_worktree_picker.is_some() {
-            return;
-        }
-        let settle = std::time::Duration::from_millis(180);
-        let delay = self
-            .sidebar_last_scroll
-            .map(|last| settle.saturating_sub(last.elapsed()))
-            .unwrap_or_default()
-            + std::time::Duration::from_millis(120);
-        self.preview_open = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(delay).await;
-            let Ok(Some(store)) = this.update_in(cx, |this, window, cx| {
-                if this.session_hover != Some(id)
-                    || this.menu.is_some()
-                    || !this.sessions.contains(id)
-                    || !anchor
-                        .get()
-                        .is_some_and(|bounds| bounds.contains(&window.mouse_position()))
-                {
-                    return None;
-                }
-                this.session_preview = Some(SessionPreview {
-                    id,
-                    data: None,
-                    anchor,
-                    surface: AnchorSlot::default(),
-                });
-                this.sidebar_frame.update(cx, |_, cx| cx.notify());
-                // An already-open conversation has its own live metadata.
-                (!this.sessions.is_live(id)).then(|| this.store.clone())
-            }) else {
-                return;
-            };
-            let data = cx
-                .background_executor()
-                .spawn(async move { locked(&store).and_then(|store| store.session_preview(id)) })
-                .await
-                .ok();
-            let _ = this.update(cx, |this, cx| {
-                if let Some(preview) = this
-                    .session_preview
-                    .as_mut()
-                    .filter(|preview| preview.id == id)
-                {
-                    preview.data = data;
-                    this.sidebar_frame.update(cx, |_, cx| cx.notify());
-                }
-            });
-        }));
-    }
-    fn hover_session(
-        &mut self,
-        id: i64,
-        anchor: AnchorSlot,
-        hovered: bool,
-        compact: bool,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.deleting.contains(&id) {
-            return;
-        }
-        let previous = self.session_hover;
-        if hovered {
-            self.session_hover = Some(id);
-        } else if self.session_hover == Some(id) {
-            self.session_hover = None;
-        }
-        if previous != self.session_hover {
-            self.sidebar_frame.update(cx, |_, cx| cx.notify());
-        }
-        if hovered && compact {
-            self.preview_close = None;
-            if self
-                .session_preview
-                .as_ref()
-                .is_none_or(|preview| preview.id != id)
-            {
-                self.close_preview(cx);
-                self.schedule_preview(id, anchor, cx);
-            }
-        } else {
-            // A row's leave can arrive after the next row's enter. Do not
-            // cancel that newer hover, or metadata loading for an open card.
-            if self.session_hover.is_none()
-                && self
-                    .session_preview
-                    .as_ref()
-                    .is_none_or(|preview| preview.id != id)
-            {
-                self.preview_open = None;
-            }
-            if self
-                .session_preview
-                .as_ref()
-                .is_some_and(|preview| preview.id == id)
-            {
-                self.schedule_preview_close(window, cx);
-            }
-        }
-    }
-    fn schedule_preview_close(&mut self, window: &Window, cx: &mut Context<Self>) {
-        // During the entrance the card can already cover the gap beside its
-        // row. The row's leave event must not undo the card's enter event.
-        if self.session_preview.as_ref().is_some_and(|preview| {
-            preview
-                .surface
-                .get()
-                .is_some_and(|bounds| bounds.contains(&window.mouse_position()))
-        }) {
-            self.preview_close = None;
-            return;
-        }
-        self.preview_close = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(120))
-                .await;
-            let _ = this.update(cx, |this, cx| this.close_preview(cx));
-        }));
-    }
-    /// SessionCard, dense: `nested` for a session on another's rail; `rail`
-    /// for a thread with one under it, and whether it is open.
-    fn session_row_with(
-        &self,
-        id: i64,
-        nested: bool,
-        rail: Option<(&rails::Rail<'_>, bool)>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if let Some(row) = self.rename_row(&session_groups::RenameTarget::Session(id), cx) {
-            return row;
-        }
-        // A collapsed thread shows a chevron in its mark's place on hover:
-        // selecting it opens the rail below.
-        let expandable = rail.is_some_and(|(_, open)| !open);
-        let mode = rail.map(|(rail, _)| match rail {
-            rails::Rail::Agents(summary) => (
-                "share",
-                // fuchsia-200/90
-                gpui::Hsla::from(rgb(0xf5d0fe)).opacity(0.9),
-                format!(
-                    "Orchestrator, {} {}",
-                    summary.tasks.len(),
-                    if summary.tasks.len() == 1 {
-                        "agent"
-                    } else {
-                        "agents"
-                    }
-                ),
-            ),
-            rails::Rail::Started(children) => (
-                "cursor-magic",
-                // sky-200/90
-                gpui::Hsla::from(rgb(0xbae6fd)).opacity(0.9),
-                format!(
-                    "Operator, started {} {}",
-                    children.len(),
-                    if children.len() == 1 {
-                        "session"
-                    } else {
-                        "sessions"
-                    }
-                ),
-            ),
-        });
-        // startedInView: one of its sessions is the one in view or chosen,
-        // so the thread keeps its hover fill as the group's head.
-        let started_in_view = match rail {
-            Some((rails::Rail::Started(children), _)) => children.iter().any(|c| {
-                self.selected_sessions.contains(c)
-                    || (self.workspace.active == Some(*c)
-                        && !self.mono_active(cx)
-                        && !self.app_view_open())
-            }),
-            _ => false,
-        };
-        let compact = nested || self.workspace.compact_session_cards;
-        let side = if nested || !compact { 14. } else { 16. };
-        if let Some(mark) = self.sessions.sidebar_mark(id) {
-            mark.update(cx, |mark, cx| mark.set_size(side, cx));
-        }
-        let work_item = self.work_item_badge(id, compact, cx);
-        let has_badges = work_item.is_some()
-            || mode.is_some()
-            || self.automation_state.session_automations.contains_key(&id);
-        let Some(session) = self.session_metadata(id, cx) else {
-            return div().into_any_element();
-        };
-        let active = self.selected_sessions.contains(&id)
-            || (self.workspace.active == Some(id)
-                && !self.mono_active(cx)
-                && !self.app_view_open());
-        let anchor = self
-            .session_row_bounds
-            .get(&id)
-            .cloned()
-            .unwrap_or_default();
-        self.sidebar_list.track_anchor(anchor.clone());
-        let draft = session.has_saved_draft();
-        let (model, branch, workspace_label) = if compact {
-            (SharedString::default(), None, String::new())
-        } else {
-            let saved = self.sessions.details(id);
-            let live = self
-                .sessions
-                .view(id)
-                .and_then(|view| view.read(cx).sidebar_details());
-            let (model, branch) = live.unwrap_or_else(|| {
-                (
-                    crate::pickers::cached_model_name(
-                        Kind::from_id(&session.summary.provider),
-                        saved.and_then(|data| data.model.as_deref()),
-                    ),
-                    None,
-                )
-            });
-            let cwd = self
-                .sessions
-                .worktree(id)
-                .flatten()
-                .unwrap_or(&session.summary.cwd);
-            let branch = branch
-                .or_else(|| saved.and_then(|data| data.branch.clone()))
-                .or_else(|| {
-                    let git = self.git.read(cx);
-                    (git.project() == cwd)
-                        .then(|| git.index.as_ref().and_then(|index| index.branch.clone()))
-                        .flatten()
-                });
-            let workspace_label = branch.clone().unwrap_or_else(|| basename(cwd));
-            (model, branch, workspace_label)
-        };
-        let pinned = session.summary.pinned;
-        let unseen = self.sessions.is_unseen_finished(id);
-        let mark = {
-            let mark = match self.sessions.sidebar_mark(id) {
-                Some(mark) if self.sidebar_uncached() => div()
-                    .size(px(side))
-                    .flex_shrink_0()
-                    .child(mark.clone())
-                    .into_any_element(),
-                Some(mark) => mark
-                    .clone()
-                    .cached(StyleRefinement::default().size(px(side)).flex_shrink_0())
-                    .into_any_element(),
-                None if unseen => div()
-                    .id(("session-done", id as usize))
-                    .role(Role::Image)
-                    .aria_label("Done")
-                    .child(icon("check-circle-2", 14.).text_color(rgb(crate::ui::DONE)))
-                    .into_any_element(),
-                None => provider_icon(&session.summary.provider, side).into_any_element(),
-            };
-            div()
-                .relative()
-                .size(px(side))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(nested, |d| d.overflow_hidden())
-                .child(
-                    div()
-                        .size_full()
-                        .when(expandable, |d| {
-                            d.group_hover("session-row", |s| s.opacity(0.))
-                        })
-                        .child(mark),
-                )
-                .when(expandable, |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .opacity(0.)
-                            .group_hover("session-row", |s| s.opacity(1.))
-                            .child(icon("chevron-down", 14.).text_color(content(0.6))),
-                    )
-                })
-        };
-        let title = div()
-            .debug_selector(move || format!("session-title-{id}"))
-            .flex_1()
-            .min_w_0()
-            .h(px(20.))
-            .when(nested, |d| {
-                d.text_size(px(13.))
-                    .text_color(content(if active { 1. } else { 0.55 }))
-                    .when(!active, |d| {
-                        d.group_hover("session-row", |s| s.text_color(content(0.8)))
-                    })
-            })
-            .when(!nested && compact, |d| {
-                d.text_size(px(14.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(content(1.))
-            })
-            .when(!compact, |d| {
-                d.text_size(px(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(content(1.))
-            })
-            .child(crate::particle_text::particle_text(session.display_title()));
-        let badges = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .flex_shrink_0()
-            .children(work_item)
-            .when(
-                self.automation_state.session_automations.contains_key(&id),
-                |row| row.child(icon("zap", 12.).text_color(content(0.35))),
-            )
-            // Marked on the right like a linked issue or PR, in its mode's colour.
-            .when_some(mode, |d, (glyph, color, label)| {
-                d.child(
-                    div()
-                        .id(("session-mode", id as usize))
-                        .role(Role::Image)
-                        .aria_label(label)
-                        .size(px(16.))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon(glyph, 12.).text_color(color)),
-                )
-            });
-        let suffix = self.session_suffix(id, &session, compact, cx);
-        let body = if compact {
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .gap(px(if nested { 6. } else { 8. }))
-                .child(mark)
-                .child(title)
-                .when(has_badges, |d| d.child(badges))
-                .child(suffix)
-                .into_any_element()
-        } else {
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(
-                    div()
-                        .h(px(20.))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .when(pinned, |d| {
-                            d.child(icon("pin", 12.).text_color(content(0.45)))
-                        })
-                        .child(title)
-                        .child(suffix),
-                )
-                .child(
-                    div()
-                        .h(px(20.))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .text_size(px(11.))
-                                .text_color(content(0.45))
-                                .child(icon(
-                                    if branch.is_some() {
-                                        "git-branch"
-                                    } else {
-                                        "folder"
-                                    },
-                                    12.,
-                                ))
-                                .child(
-                                    div()
-                                        .debug_selector(move || format!("session-workspace-{id}"))
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(workspace_label),
-                                ),
-                        )
-                        .when(has_badges, |d| d.child(badges))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .min_w_0()
-                                .max_w(gpui::relative(0.5))
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .text_size(px(11.))
-                                .text_color(content(0.5))
-                                .child(
-                                    div()
-                                        .debug_selector(move || format!("session-model-{id}"))
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(model),
-                                )
-                                .child(provider_icon(&session.summary.provider, 14.)),
-                        ),
-                )
-                .into_any_element()
-        };
-        div()
-            .id(("sidebar-session", id as usize))
-            .debug_selector(move || format!("sidebar-session-{id}"))
-            .group("session-row")
-            .role(Role::Button)
-            .aria_label(session.display_title())
-            .aria_description(format!(
-                "{} conversation",
-                Kind::from_id(&session.summary.provider).label()
-            ))
-            .cursor_pointer()
-            // A nested row's `h-5` line and `px-1.5`, inside the card border.
-            .h(px(if compact {
-                if nested { 28. } else { 32. }
-            } else if nested {
-                56.
-            } else {
-                60.
-            }))
-            // Sidebar.tsx's `px-2` inside its 1px card border.
-            .px(px(if nested { 7. } else { 9. }))
-            .rounded_md()
-            // The border is dashed for a saved draft. It overlays the row, so
-            // the hover anchor still spans the whole card.
-            .when(draft, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .rounded_md()
-                        .border_1()
-                        .border_dashed()
-                        .border_color(content(if active { 0.3 } else { 0.25 })),
-                )
-            })
-            .flex()
-            .items_center()
-            .when(active, |d| d.bg(content(0.1)))
-            .when(started_in_view && !active, |d| d.bg(content(0.05)))
-            .hover(|s| s.bg(content(if active { 0.1 } else { 0.05 })))
-            .when(
-                self.sidebar_drop == Some(session_groups::ListDrop::Session(id)),
-                |d| d.bg(content(0.14)),
-            )
-            .when(self.deleting.contains(&id), |d| d.opacity(0.5))
-            .child(body)
-            .child(anchor.probe())
-            .relative()
-            .on_hover(cx.listener(move |this, hovered, window, cx| {
-                this.hover_session(id, anchor.clone(), *hovered, compact, window, cx);
-            }))
-            .on_click(
-                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                    if std::mem::take(&mut this.skip_session_click) {
-                        return;
-                    }
-                    this.select_sidebar_session(id, event.modifiers(), window, cx)
-                }),
-            )
-            // Sidebar.tsx: a session card dragged onto a pane edge opens there.
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, _| {
-                    this.skip_session_click = false;
-                    this.tab_drag = None;
-                    this.pane_drag = Some(PaneDrag {
-                        source: DragSource::Session(id),
-                        start: event.position,
-                        position: event.position,
-                        active: false,
-                        over: None,
-                        insert: None,
-                    });
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    let anchor = Anchor::Point(event.position);
-                    this.select_for_context(id);
-                    this.open_menu(MenuTarget::Session(id), anchor, window, cx);
-                }),
-            )
-            .into_any()
-    }
-
-    fn session_archive_button(
-        &self,
-        id: i64,
-        session: &session_loading::Metadata<'_>,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        div()
-            .id(("archive-session", id as usize))
-            .debug_selector(move || format!("archive-session-{id}"))
-            .role(Role::Button)
-            .aria_label(format!(
-                "{} {}",
-                if session.summary.archived {
-                    "Unarchive"
-                } else {
-                    "Archive"
-                },
-                session.display_title()
-            ))
-            .group("session-archive")
-            .size(px(20.))
-            .mr(px(-3.))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_md()
-            .opacity(if self.archiving.contains(&id) {
-                0.4
-            } else {
-                1.
-            })
-            .hover(|s| s.bg(content(0.1)))
-            .child(
-                icon("archive", 12.).group_hover("session-archive", |s| s.text_color(content(1.))),
-            )
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.toggle_archive(id, cx);
-            }))
-            .into_any()
-    }
-
-    fn session_suffix(
-        &self,
-        id: i64,
-        session: &session_loading::Metadata<'_>,
-        compact: bool,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let detailed = !compact;
-        if self.session_hover == Some(id) {
-            return self.session_archive_button(id, session, cx);
-        }
-        div()
-            .flex_shrink_0()
-            .text_size(px(11.))
-            .line_height(px(16.))
-            .font_weight(FontWeight::NORMAL)
-            .text_color(content(0.4))
-            .child(if session.needs_approval() {
-                div()
-                    .id(("session-approval", id as usize))
-                    .role(Role::Image)
-                    .aria_label("Needs approval")
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_color(rgb(crate::ui::WARNING))
-                    .child(icon("circle-alert", 14.))
-                    .when(detailed, |d| d.child("Needs approval"))
-                    .into_any()
-            } else if detailed && session.responding() {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_color(content(0.5))
-                    .children(self.sessions.sidebar_mark(id).cloned())
-                    .child("Working…")
-                    .into_any()
-            } else if detailed && self.sessions.is_unseen_finished(id) {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_color(rgb(crate::ui::DONE))
-                    .child(icon("check-circle-2", 14.).text_color(rgb(crate::ui::DONE)))
-                    .child("Done")
-                    .into_any()
-            } else if session.has_saved_draft() {
-                div()
-                    .id(("session-draft", id as usize))
-                    .role(Role::Image)
-                    .aria_label("Draft")
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(icon("circle-dashed-hi", 14.).text_color(content(0.4)))
-                    .when(detailed, |d| d.child("Draft"))
-                    .into_any()
-            } else if let Some(reminder) = self.reminders.iter().find(|r| r.session_id == id) {
-                div()
-                    .id(("session-reminder", id as usize))
-                    .aria_label(local_reminder_label(reminder.due_at))
-                    .text_color(rgb(crate::ui::WARNING))
-                    .child(session_groups::reminder_caption(reminder.due_at))
-                    .into_any()
-            } else {
-                div()
-                    .child(monocode_core::time::relative(
-                        session.summary.updated_at,
-                        monocode_core::time::now_ms(),
-                    ))
-                    .into_any()
-            })
-            .into_any()
-    }
-
-    /// The project's sessions as the sidebar lists them, top to bottom.
-    fn sidebar_session_ids(&self, cx: &App) -> Vec<i64> {
-        let start = self
-            .workspace
-            .session_filters
-            .time
-            .start(monocode_core::time::now_ms());
-        let monos = self.monos.as_ref().map(|m| m.read(cx));
-        let workers: HashSet<i64> = self
-            .sessions
-            .orchestration_summaries()
-            .flat_map(|(_, summary)| summary.tasks.iter().filter_map(|task| task.session))
-            .collect();
-        // No selected worktree means the whole project, as in the desktop
-        // sidebar. Tab restoration still uses the stricter execution scope.
-        // The project's own sessions are few next to the whole history, so
-        // they are found before anything that scans Monos.
-        let listed: Vec<(u64, i64)> = self
-            .order
-            .iter()
-            .filter_map(|&id| {
-                #[cfg(test)]
-                self.sidebar_list.count_listable_check();
-                let summary = self.session_metadata(id, cx)?.summary;
-                (summary.cwd == self.workspace.project
-                    && summary.has_messages
-                    && !workers.contains(&id)
-                    && !monos.is_some_and(|m| m.hidden_session(id))
-                    && self.in_sidebar_worktree_scope(id, cx))
-                .then_some((summary.updated_at, id))
-            })
-            .collect();
-        let shown: HashSet<_> = listed
-            .iter()
-            .map(|&(_, id)| id)
-            .filter(|id| !self.sessions.is_sidebar_hidden(*id))
-            .collect();
-        let mut ids: Vec<_> = listed
-            .into_iter()
-            .filter(|&(_, id)| {
-                (shown.contains(&id)
-                    || self
-                        .sessions
-                        .started_by(id)
-                        .is_some_and(|caller| shown.contains(&caller)))
-                    && self.filter_session(id, start, cx)
-                    && (self.query.is_empty()
-                        || if self.workspace.classic_layout {
-                            self.classic_session_matches_query(id, cx)
-                        } else if let Some(meta) = self.session_metadata(id, cx) {
-                            let s = meta.summary;
-                            format!("{} {}", s.title, s.provider)
-                                .to_lowercase()
-                                .contains(&self.query)
-                        } else {
-                            false
-                        })
-            })
-            .collect();
-        ids.sort_by_key(|&(updated_at, id)| std::cmp::Reverse((updated_at, id)));
-        ids.into_iter().map(|(_, id)| id).collect()
-    }
-    /// `Session: Previous/Next` opens the sidebar's neighbour of the active
-    /// session; `in_tab` swaps it into the current tab instead.
-    fn step_session(
-        &mut self,
-        step: isize,
-        in_tab: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.menu.is_some() {
-            return;
-        }
-        let ids = self.sidebar_navigation_ids(cx);
-        let current = self.workspace.active;
-        let Some(next) = adjacent(&ids, current.as_ref(), step) else {
-            return;
-        };
-        if Some(next) == current {
-            return;
-        }
-        if in_tab
-            && self.workspace.tab_of(next).is_none()
-            && let Some(active) = current
-        {
-            let previous_tab = self.workspace.tab_of(active);
-            self.workspace.swap_session(active, next);
-            if let Some((from, to)) = previous_tab.zip(self.workspace.tab_of(next)) {
-                self.replace_title_tab_key(from, to);
-            }
-        }
-        self.open(next, window, cx);
-    }
-    /// `Project: Move Back/Forward` moves the current project one place.
     fn move_current_project(&mut self, step: isize, cx: &mut Context<Self>) {
         if self.menu.is_some() {
             return;
@@ -6008,1568 +3857,6 @@ impl Shell {
             self.open_title_tab(tab, window, cx);
         }
     }
-    fn sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(nav) = &self.settings_nav {
-            return nav.clone().into_any_element();
-        }
-        if self.workspace.classic_layout {
-            return self.classic_sidebar(cx);
-        }
-        self.refresh_sidebar_structure(cx);
-        let live_agents = self.live_agents_preview(cx);
-        div()
-            .id("monocode-sidebar")
-            .debug_selector(|| "sidebar-content".into())
-            .track_focus(&self.sidebar_focus)
-            .key_context("SessionSidebar")
-            .on_action(
-                cx.listener(|this, _: &session_groups::RenameSidebarItem, window, cx| {
-                    this.rename_sidebar_item(window, cx)
-                }),
-            )
-            .on_action(cx.listener(
-                |this, _: &session_groups::DeleteSidebarSelection, window, cx| {
-                    this.delete_sidebar_selection(window, cx)
-                },
-            ))
-            .w(px(self.workspace.sidebar_width()))
-            .flex_shrink_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .child(
-                div().flex_1().min_h_0().child(
-                    div()
-                        .relative()
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .h(px(39.))
-                                .flex_shrink_0()
-                                .px_3()
-                                .pb_px()
-                                .relative()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div().flex_1().min_w_0().flex().items_center().child(
-                                        div()
-                                            .id("workspace-project")
-                                            .debug_selector(|| "sidebar-project-button".into())
-                                            .relative()
-                                            .role(Role::Button)
-                                            .aria_label(format!(
-                                                "Switch project, {}",
-                                                self.project_label(&self.workspace.project, cx)
-                                            ))
-                                            .aria_description(self.workspace.project.clone())
-                                            .aria_expanded(self.menu_open(&MenuTarget::Header))
-                                            .cursor_pointer()
-                                            .h(px(28.))
-                                            // The whole picker shares Search's left edge.
-                                            .px_1p5()
-                                            .ml(px(-4.))
-                                            .rounded_md()
-                                            .max_w_full()
-                                            .hover(|s| s.bg(content(0.08)))
-                                            .when(self.menu_open(&MenuTarget::Header), |d| {
-                                                d.bg(content(0.08))
-                                            })
-                                            .min_w_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .text_size(px(13.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(crate::project_settings::header_project_icon(
-                                                &self.appearance(&self.workspace.project, cx),
-                                                &self.workspace.project,
-                                            ))
-                                            .child(div().min_w_0().truncate().child(
-                                                self.project_label(&self.workspace.project, cx),
-                                            ))
-                                            .when_some(
-                                                self.worktree_focus.get(&self.workspace.project),
-                                                |d, focus| {
-                                                    d.child(
-                                                        div()
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .font_weight(FontWeight::NORMAL)
-                                                            .text_color(content(0.45))
-                                                            .child(
-                                                                focus
-                                                                    .branch
-                                                                    .clone()
-                                                                    .unwrap_or_else(|| {
-                                                                        "detached".into()
-                                                                    }),
-                                                            ),
-                                                    )
-                                                },
-                                            )
-                                            .child(icon("chevron-down", 14.))
-                                            .child(self.project_anchor.probe())
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                if this.menu_open(&MenuTarget::Header) {
-                                                    this.close_menu(cx);
-                                                } else {
-                                                    let anchor =
-                                                        Anchor::Slot(this.project_anchor.clone());
-                                                    this.open_menu(
-                                                        MenuTarget::Header,
-                                                        anchor,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }
-                                            })),
-                                    ),
-                                )
-                                .when(self.workspace.sidebar_search_visible, |d| {
-                                    d.child(
-                                        icon_button("sidebar-search", "Search", "search")
-                                            .debug_selector(|| "sidebar-search-button".into())
-                                            .when(self.app_search.is_some(), |d| d.bg(content(0.1)))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                if this.app_search.is_some() {
-                                                    this.close_app_search(window, cx)
-                                                } else {
-                                                    this.open_app_search(window, cx)
-                                                }
-                                            })),
-                                    )
-                                })
-                                .child(
-                                    icon_button(
-                                        "sidebar-options",
-                                        "Sidebar options",
-                                        "more-horizontal",
-                                    )
-                                    .debug_selector(|| "sidebar-options".into())
-                                    .aria_expanded(self.menu_open(&MenuTarget::SidebarOptions))
-                                    .relative()
-                                    .child(self.sidebar_options_anchor.probe())
-                                    .on_click(cx.listener(
-                                        |this, _, window, cx| {
-                                            if this.menu_open(&MenuTarget::SidebarOptions) {
-                                                this.close_menu(cx);
-                                            } else {
-                                                this.open_menu(
-                                                    MenuTarget::SidebarOptions,
-                                                    Anchor::Slot(
-                                                        this.sidebar_options_anchor.clone(),
-                                                    ),
-                                                    window,
-                                                    cx,
-                                                );
-                                            }
-                                        },
-                                    )),
-                                ),
-                        )
-                        .child(self.virtual_sidebar(cx))
-                        .children(live_agents)
-                        .child(self.app_update_footer(cx))
-                        // The Focused layout has no project rail footer to hold it.
-                        .when(!self.workspace.classic_layout, |d| {
-                            d.children(
-                                self.github_star_prompt(cx)
-                                    .map(|prompt| div().mx_2().my_2().child(prompt)),
-                            )
-                        }),
-                ),
-            )
-            .when(!self.workspace.classic_layout, |d| {
-                d.child(self.project_spaces(cx))
-            })
-            .children(self.session_preview_popover(cx))
-            .into_any()
-    }
-
-    /// Pages the spaces bar just far enough to show `path`.
-    fn reveal_space(&mut self, path: &str) {
-        if let Some(ix) = self.workspace.projects().iter().position(|p| p == path) {
-            if ix < self.spaces_start {
-                self.spaces_start = ix;
-            } else if ix >= self.spaces_start + VISIBLE_SPACES {
-                self.spaces_start = ix + 1 - VISIBLE_SPACES;
-            }
-        }
-    }
-
-    /// True while the spaces bar is sliding; an expired nudge is dropped here,
-    /// so a sidebar that no longer draws the bar cannot keep asking for frames.
-    fn spaces_nudging(&mut self, now: std::time::Instant) -> bool {
-        if self.spaces_nudge.is_some_and(|(_, nudge)| nudge.done(now)) {
-            self.spaces_nudge = None;
-        }
-        self.spaces_nudge.is_some()
-    }
-
-    fn project_spaces(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        // Sidebar.tsx's ProjectSpacesBar: five equal spaces, paged by chevrons.
-        let shown = self.workspace.projects().len().min(VISIBLE_SPACES);
-        let last = self.workspace.projects().len().saturating_sub(shown);
-        self.spaces_start = self.spaces_start.min(last);
-        let first = self.spaces_start;
-        let projects: Vec<_> = self
-            .space_reorder
-            .order(self.workspace.projects())
-            .into_iter()
-            .enumerate()
-            .skip(first)
-            .take(shown)
-            .collect();
-        if self
-            .hovered_space
-            .as_ref()
-            .is_some_and(|hovered| !projects.iter().any(|(_, path)| path == hovered))
-        {
-            self.hovered_space = None;
-        }
-        let prefs = &self.workspace.preferences;
-        let shortcuts = ["Project: Previous", "Project: Next"]
-            .into_iter()
-            .filter_map(|command| crate::settings::command_shortcut(prefs, command))
-            .collect::<Vec<_>>()
-            .join(" / ");
-        // A short slide in from the side the new spaces come from.
-        let now = crate::motion::now(cx);
-        let (nudge_x, nudge_opacity) = match self.spaces_nudge.filter(|_| self.spaces_nudging(now))
-        {
-            Some((direction, nudge)) => {
-                let eased = nudge.at(now).0;
-                (direction * 12. * (1. - eased), 0.4 + 0.6 * eased)
-            }
-            None => (0., 1.),
-        };
-        let tooltip = self.hovered_space.clone().map(|path| {
-            popover(
-                "project-space-tooltip",
-                Anchor::Slot(self.space_anchor.clone()),
-            )
-            .side(Side::Top)
-            .align(Align::Center)
-            .gap(8.)
-            .padding(8.)
-            .without_animation()
-            .allow_outside_press()
-            .child(
-                div()
-                    .id("project-space-tip")
-                    .role(Role::Tooltip)
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .whitespace_nowrap()
-                    .text_size(px(12.))
-                    .line_height(px(15.))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(content(1.))
-                            .child(self.project_label(&path, cx)),
-                    )
-                    .when(!shortcuts.is_empty(), |d| {
-                        d.child(div().text_color(content(0.55)).child(shortcuts.clone()))
-                    }),
-            )
-        });
-        div()
-            .h(px(30.))
-            .flex_shrink_0()
-            .px_2()
-            .pb_0p5()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(
-                icon_button("previous-projects", "Previous projects", "chevron-left")
-                    .size(px(20.))
-                    .opacity(if first == 0 { 0.3 } else { 1. })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.spaces_start > 0 {
-                            this.spaces_start -= 1;
-                            this.nudge_spaces(-1., cx);
-                        }
-                    })),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .relative()
-                    .left(px(nudge_x))
-                    .opacity(nudge_opacity)
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(self.space_reorder.strip.probe())
-                    .children(projects.into_iter().map(|(ix, path)| {
-                        let active = path == self.workspace.project;
-                        let hovered = self.hovered_space.as_ref() == Some(&path);
-                        let dragging = self.space_reorder.dragging(&path);
-                        let offset = self.space_reorder.offset(&path, ix, first);
-                        div()
-                            .id(("project-space", ix))
-                            .debug_selector(move || format!("project-space-{ix}"))
-                            .group("project-space")
-                            .role(Role::Tab)
-                            .aria_label(format!("Project {}", self.project_label(&path, cx)))
-                            .aria_description(path.clone())
-                            .aria_selected(active)
-                            .cursor_pointer()
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(20.))
-                            .rounded_md()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .relative()
-                            .left(px(offset))
-                            .opacity(if active || dragging { 1. } else { 0.45 })
-                            .when(active || dragging, |d| d.bg(content(0.1)))
-                            .when(dragging, |d| d.cursor(CursorStyle::ClosedHand))
-                            .hover(|s| s.opacity(1.).bg(content(if active { 0.1 } else { 0.05 })))
-                            .child(self.project_mark(&path, 12., cx))
-                            .when(hovered, |d| d.child(self.space_anchor.probe()))
-                            .on_hover({
-                                let path = path.clone();
-                                cx.listener(move |this, hovered: &bool, _, cx| {
-                                    if *hovered {
-                                        this.hovered_space = Some(path.clone());
-                                    } else if this.hovered_space.as_ref() == Some(&path) {
-                                        this.hovered_space = None;
-                                    } else {
-                                        return;
-                                    }
-                                    this.repaint_sidebar(cx);
-                                })
-                            })
-                            .on_mouse_down(MouseButton::Left, {
-                                let path = path.clone();
-                                cx.listener(move |this, event: &MouseDownEvent, _, _| {
-                                    this.start_space_drag(&path, event);
-                                })
-                            })
-                            .on_mouse_down(MouseButton::Right, {
-                                let path = path.clone();
-                                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                    let anchor = Anchor::Point(event.position);
-                                    // Spaces have no pins or groups to offer.
-                                    let target = MenuTarget::Project {
-                                        path: path.clone(),
-                                        rail: false,
-                                    };
-                                    this.open_menu(target, anchor, window, cx);
-                                })
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if this.space_reorder.take_click() {
-                                    return;
-                                }
-                                // The tip steps aside once a space is clicked.
-                                this.hovered_space = None;
-                                this.select_project(path.clone(), window, cx)
-                            }))
-                    })),
-            )
-            .child(
-                icon_button("more-projects", "More projects", "chevron-right")
-                    .size(px(20.))
-                    .opacity(if first >= last { 0.3 } else { 1. })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.spaces_start < last {
-                            this.spaces_start += 1;
-                            this.nudge_spaces(1., cx);
-                        }
-                    })),
-            )
-            .children(tooltip)
-            .into_any()
-    }
-
-    fn nudge_spaces(&mut self, direction: f32, cx: &mut Context<Self>) {
-        fn nudge_curve(t: f32) -> f32 {
-            crate::motion::bezier(t, 0.32, 0.72, 0., 1.)
-        }
-        if !cx.reduce_motion() {
-            self.spaces_nudge = Some((
-                direction,
-                crate::motion::Tween::eased(
-                    0.,
-                    1.,
-                    crate::motion::now(cx),
-                    SPACES_NUDGE,
-                    nudge_curve,
-                ),
-            ));
-        }
-        self.repaint_sidebar(cx);
-    }
-
-    /// App.tsx's toTitleTab with TitleBar's tabCopy: a split tab, or a chat
-    /// with a file beside it, heads with the focused pane and names the rest
-    /// on a second line.
-    fn tab_copy(&self, tab: i64, cx: &App) -> TabCopy {
-        let focus = self.workspace.tab_focus(tab);
-        let review = |id: &i64| self.non_empty_review_state(*id, cx);
-        let mut leaves = self.workspace.layout(tab).leaf_ids();
-        // Focused first, as harnesses and files are ordered.
-        if let Some(ix) = leaves.iter().position(|id| *id == focus) {
-            let id = leaves.remove(ix);
-            leaves.insert(0, id);
-        }
-        // A chat closed beside its file leaves only the file pane.
-        let sessions: Vec<i64> = leaves
-            .iter()
-            .copied()
-            .filter(|id| !review(id).is_some_and(|r| r.chat_hidden))
-            .filter(|id| self.sessions.contains(*id))
-            .collect();
-        let mut files = Vec::new();
-        for id in &leaves {
-            if let Some(r) = review(id) {
-                let mut labels = r.tabs.iter().map(|t| t.label());
-                let active = r.tabs.get(r.active).map(|t| t.label());
-                for label in active.into_iter().chain(&mut labels) {
-                    if !files.contains(&label) {
-                        files.push(label);
-                    }
-                }
-            }
-        }
-        let file_panes = leaves.iter().filter(|id| review(id).is_some()).count();
-        let mono_panes = leaves
-            .iter()
-            .filter(|id| self.workspace.is_mono_pane(**id) || self.workspace.is_terminal_pane(**id))
-            .count();
-        let multi_pane = sessions.len() + file_panes + mono_panes > 1;
-        let session_focused = sessions.first() == Some(&focus);
-        let file_focused =
-            !session_focused || (self.tab_review_focused(tab, cx) && review(&focus).is_some());
-        let title = |id: &i64| {
-            let title = self
-                .session_metadata(*id, cx)
-                .map(|m| m.display_title())
-                .unwrap_or_default();
-            if title == "New session" {
-                String::new()
-            } else {
-                title
-            }
-        };
-        let conversation = sessions.first().map(title).unwrap_or_default();
-        let file = files.first().cloned().unwrap_or_default();
-        let untitled = "New session".to_owned();
-        let mono = self
-            .mono_pane_title(focus, cx)
-            .or_else(|| self.terminal_pane_title(focus, cx));
-        let headline = if let Some(mono) = mono {
-            mono
-        } else if multi_pane && file_focused && !file.is_empty() {
-            file
-        } else {
-            [conversation, file]
-                .into_iter()
-                .find(|t| !t.is_empty())
-                .unwrap_or_else(|| untitled.clone())
-        };
-        // Layout order, a chat before the file beside it, so moving focus
-        // right or down rolls the headline up.
-        let mut panes = Vec::new();
-        for id in self.workspace.iter_tab_leaf_ids(tab) {
-            if let (Some(title), Some(mark)) = (
-                self.mono_pane_title(id, cx)
-                    .or_else(|| self.terminal_pane_title(id, cx)),
-                self.mono_pane_mark(id, cx).or_else(|| {
-                    self.workspace
-                        .is_terminal_pane(id)
-                        .then_some(PaneMark::Terminal)
-                }),
-            ) {
-                panes.push(TabPane {
-                    key: (id, false),
-                    title,
-                    mark,
-                });
-            }
-            if let Some(session) = sessions
-                .contains(&id)
-                .then(|| self.session_metadata(id, cx))
-                .flatten()
-            {
-                let lit = session.responding()
-                    || session.needs_approval()
-                    || self.sessions.is_unseen_finished(id);
-                let title = title(&id);
-                panes.push(TabPane {
-                    key: (id, false),
-                    title: if title.is_empty() {
-                        untitled.clone()
-                    } else {
-                        title
-                    },
-                    mark: PaneMark::Session(session.summary.provider.clone(), lit.then_some(id)),
-                });
-            }
-            if let Some(r) = review(&id)
-                && let Some(t) = r.tabs.get(r.active)
-            {
-                panes.push(TabPane {
-                    key: (id, true),
-                    title: t.label(),
-                    mark: PaneMark::File(
-                        matches!(t, crate::review::ReviewTab::File { .. }).then(|| t.label()),
-                    ),
-                });
-            }
-        }
-        let focused = (focus, file_focused && review(&focus).is_some());
-        let focus = panes.iter().position(|p| p.key == focused).unwrap_or(0);
-        TabCopy {
-            headline,
-            panes,
-            focus,
-        }
-    }
-    /// A pane's mark: its provider, spinning while it works and checked when
-    /// it finished unseen, or the file's icon.
-    fn pane_mark(&self, mark: &PaneMark, active: bool) -> AnyElement {
-        let ink = content(if active { 1. } else { 0.5 });
-        let mark = match mark {
-            PaneMark::Session(provider, lit) => {
-                match lit.and_then(|id| self.sessions.tab_mark(id)) {
-                    Some(mark) => mark
-                        .clone()
-                        .cached(StyleRefinement::default().size(px(14.)))
-                        .into_any_element(),
-                    None => provider_icon(provider, 14.)
-                        .opacity(if active { 1. } else { 0.55 })
-                        .into_any_element(),
-                }
-            }
-            PaneMark::File(Some(name)) => {
-                crate::file_icons::file_type_icon(name, false, false, 14.)
-            }
-            PaneMark::File(None) => icon("git-compare", 14.).text_color(ink).into_any_element(),
-            PaneMark::Terminal => icon("terminal", 14.).text_color(ink).into_any_element(),
-            PaneMark::Mono(mascot, color) => div()
-                .opacity(if active { 1. } else { 0.55 })
-                .child(crate::monos::avatar::avatar(
-                    mascot, *color, "idle", 14., true,
-                ))
-                .into_any_element(),
-        };
-        div()
-            .size(px(14.))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(mark)
-            .into_any_element()
-    }
-    /// The focused pane's mark and title on one line; while focus moves,
-    /// the line leaving rolls out as the new one rolls in behind it.
-    fn pane_headline(
-        &self,
-        copy: &TabCopy,
-        (leaving, dir, progress): (Option<usize>, f32, f32),
-        active: bool,
-        hovered: bool,
-    ) -> AnyElement {
-        const LINE: f32 = 20.;
-        let line = |pane: &TabPane, top: f32, opacity: f32| {
-            div()
-                .absolute()
-                .left_0()
-                .top(px(top))
-                .w_full()
-                .h(px(LINE))
-                .opacity(opacity)
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .child(crate::tab_label::tab_label(pane.title.clone())),
-                )
-        };
-        div()
-            .flex_1()
-            .min_w_0()
-            .h(px(LINE))
-            .relative()
-            .overflow_hidden()
-            .text_size(px(TITLE_TAB_TEXT_SIZE))
-            .text_color(content(if active || hovered { 1. } else { 0.5 }))
-            .group_hover("title-tab", |s| s.text_color(content(1.)))
-            .when_some(copy.panes.get(copy.focus), |d, pane| {
-                d.child(line(pane, dir * (1. - progress) * LINE, progress.max(0.2)))
-            })
-            .when_some(leaving.and_then(|ix| copy.panes.get(ix)), |d, pane| {
-                d.child(line(pane, -dir * progress * LINE, 1. - progress))
-            })
-            .into_any_element()
-    }
-    /// Where tab `tab`'s headline is in its roll to the focused pane: the
-    /// pane leaving, its direction, and the eased progress.
-    /// Also the tiles' shuffle, linear: it runs longer than the title's
-    /// roll so the card being put back can be seen lifting over the stack.
-    fn pane_tick(
-        &mut self,
-        tab: i64,
-        copy: &TabCopy,
-        animate: bool,
-        now: std::time::Instant,
-    ) -> ((Option<usize>, f32, f32), f32) {
-        let Some(shown) = copy.panes.get(copy.focus).map(|p| p.key) else {
-            self.pane_ticks.remove(&tab);
-            return ((None, 0., 1.), 1.);
-        };
-        let position = |key: (i64, bool)| copy.panes.iter().position(|p| p.key == key);
-        let tick = self.pane_ticks.entry(tab).or_insert(PaneTick {
-            shown,
-            from: None,
-            dir: 0.,
-            start: now,
-        });
-        if tick.shown != shown {
-            let from = position(tick.shown).filter(|_| animate);
-            tick.dir = if from.is_some_and(|ix| ix > copy.focus) {
-                -1.
-            } else {
-                1.
-            };
-            tick.from = from.map(|_| tick.shown);
-            tick.shown = shown;
-            tick.start = now;
-        }
-        if !animate {
-            tick.from = None;
-        }
-        let elapsed = now.saturating_duration_since(tick.start).as_secs_f32();
-        let t = (elapsed / PANE_TICK_DURATION).min(1.);
-        let shuffle = elapsed / TILE_SHUFFLE_DURATION;
-        let from = tick.from.and_then(position).filter(|_| shuffle < 1.);
-        if from.is_none() {
-            tick.from = None;
-            return ((None, 0., 1.), 1.);
-        }
-        ((from, tick.dir, crate::motion::ease_out(t)), shuffle)
-    }
-    /// The focused pane's mark on a frosted tile, with the tab's other panes
-    /// tucked behind it.
-    /// `leaving` is the pane that had focus while `shuffle` (linear) runs
-    /// the deck shuffle that deals the focused pane's tile to the front.
-    fn pane_tile_stack(&self, copy: &TabCopy, leaving: Option<usize>, shuffle: f32) -> AnyElement {
-        // The focused pane in front, the rest behind in layout order.
-        // A tab with no panes yet (still loading, or closing) has no focus
-        // to put in front, so an index past the end is skipped, never used.
-        let depths = |focus: usize| {
-            let count = copy.panes.len();
-            let mut depth = vec![0; count];
-            for (d, ix) in std::iter::once(focus)
-                .filter(|ix| *ix < count)
-                .chain((0..count).filter(|ix| *ix != focus))
-                .enumerate()
-            {
-                depth[ix] = d;
-            }
-            depth
-        };
-        let to = depths(copy.focus);
-        let from = leaving.map(depths).unwrap_or_else(|| to.clone());
-        let tiles = copy
-            .panes
-            .iter()
-            .enumerate()
-            .map(|(ix, pane)| {
-                // Only the front tile borrows a lit session's live mark: the
-                // view can draw in one place at a time.
-                let (face, mark) = self.pane_tile(&pane.mark, to[ix] == 0);
-                crate::tab_tile::StackTile {
-                    face,
-                    mark,
-                    from: from[ix],
-                    to: to[ix],
-                }
-            })
-            .collect();
-        crate::tab_tile::tile_stack(
-            &TAB_TILE,
-            tiles,
-            if leaving.is_some() { shuffle } else { 1. },
-        )
-        .debug_selector(|| "title-tab-tile-stack".into())
-        .into_any_element()
-    }
-    /// A pane's tile: a session on its provider's colour with a white mark,
-    /// or, while it works or waits to be seen, its live mark on a neutral
-    /// tile; files and Monos neutral.
-    fn pane_tile(&self, mark: &PaneMark, live: bool) -> (Face, AnyElement) {
-        match mark {
-            PaneMark::Session(provider, lit) => {
-                match lit
-                    .filter(|_| live)
-                    .and_then(|id| self.sessions.tab_mark(id))
-                {
-                    Some(view) => (
-                        Face::Neutral,
-                        view.clone()
-                            .cached(StyleRefinement::default().size(px(14.)))
-                            .into_any_element(),
-                    ),
-                    None => (Face::provider(provider), provider_glyph(provider, 14.)),
-                }
-            }
-            PaneMark::File(Some(name)) => (
-                Face::Neutral,
-                crate::file_icons::file_type_glyph(name, 14., crate::tab_tile::tile_ink()),
-            ),
-            PaneMark::File(None) => (
-                Face::Neutral,
-                icon("git-compare", 14.)
-                    .text_color(crate::tab_tile::tile_ink())
-                    .into_any_element(),
-            ),
-            PaneMark::Terminal => (
-                Face::Neutral,
-                icon("terminal", 14.)
-                    .text_color(crate::tab_tile::tile_ink())
-                    .into_any_element(),
-            ),
-            // A Mono keeps its mascot's own colours.
-            mark => (Face::Neutral, self.pane_mark(mark, true)),
-        }
-    }
-    /// The dragged session's title, following the pointer.
-    fn drag_ghost(&self, cx: &App) -> Option<AnyElement> {
-        let drag = self.pane_drag.as_ref().filter(|d| d.active)?;
-        if let Some(title) = self.dragged_terminal_title(drag.source, cx) {
-            return Some(terminal_drag_ghost(drag.position, title));
-        }
-        let id = drag.source.session()?;
-        let review = (matches!(drag.source, DragSource::Review(_))
-            || self.workspace.is_review_pane(id))
-        .then(|| self.review_state(id, cx))
-        .flatten()
-        .and_then(|r| r.tabs.get(r.active));
-        let owner = self.workspace.session_for_pane(id);
-        let session = self.session_metadata(owner, cx)?;
-        let title = if let Some(tab) = review {
-            tab.label()
-        } else if self.workspace.is_review_pane(id) {
-            self.tab_copy(id, cx).headline
-        } else {
-            session.display_title()
-        };
-        Some(
-            div()
-                .absolute()
-                .left(drag.position.x + px(14.))
-                .top(drag.position.y + px(10.))
-                .max_w(px(240.))
-                .h(px(28.))
-                .px_2()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .rounded_md()
-                .border_1()
-                .border_color(content(0.1))
-                .bg(pane_fill())
-                .shadow_md()
-                .text_size(px(12.))
-                .text_color(content(1.))
-                .child(if let Some(tab) = review {
-                    if matches!(tab, crate::review::ReviewTab::File { .. }) {
-                        crate::file_icons::file_type_icon(&tab.label(), false, false, 14.)
-                    } else {
-                        icon("git-compare", 14.).into_any_element()
-                    }
-                } else {
-                    provider_icon(&session.summary.provider, 14.).into_any_element()
-                })
-                .child(div().min_w_0().truncate().child(title))
-                .into_any_element(),
-        )
-    }
-    fn tab_can_close(&self, id: i64, cx: &App) -> bool {
-        let Some(tab) = self.workspace.tab_of(id) else {
-            return false;
-        };
-        // Beside the pins, the strip's last tab counts as the only one.
-        let tabs = if self.tab_pinned(&TitleTab::Session(tab)) {
-            self.visible_tabs(cx)
-        } else {
-            self.strip_tabs(cx)
-        };
-        self.tab_closes_beside(id, tabs.len(), cx)
-    }
-    /// [`Self::tab_can_close`] for a tab drawn with `tabs` tabs in its part
-    /// of the strip, the pins or the rest.
-    fn tab_closes_beside(&self, id: i64, tabs: usize, cx: &App) -> bool {
-        let Some(tab) = self.workspace.tab_of(id) else {
-            return false;
-        };
-        tabs > 1
-            || self.workspace.is_split(tab)
-            || self.workspace.iter_tab_leaf_ids(tab).any(|id| {
-                if self.sessions.contains(id) {
-                    !self.is_blank_session(id, cx)
-                } else {
-                    self.review_state(id, cx)
-                        .is_some_and(|r| !r.tabs.is_empty())
-                }
-            })
-    }
-    fn start_tab_drag(&mut self, id: TitleTab, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        self.skip_tab_click = false;
-        self.close_menu(cx);
-        let tabs = self.strip_tabs(cx);
-        let Some(from) = tabs.iter().position(|tab| *tab == id) else {
-            return;
-        };
-        if tabs.len() < 2 {
-            return;
-        }
-        let bounds: Vec<_> = (0..tabs.len())
-            .filter_map(|ix| self.tab_scroll.bounds_for_item(ix))
-            .collect();
-        let Some(reorder) = Reorder::start(tabs, bounds, from, event.position.x) else {
-            return;
-        };
-        self.tab_drag = Some(TabDrag {
-            reorder,
-            armed: false,
-        });
-        self.tabs_frame.update(cx, |_, cx| cx.notify());
-    }
-    fn move_tab_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if self.tab_drag.is_none() {
-            return;
-        }
-        // A press whose release never reached the shell (the title bar can
-        // swallow it) must not wake up on the next drag elsewhere. A strip
-        // that gained or lost a tab since the press no longer matches the
-        // slots the drag measured.
-        if event.pressed_button != Some(MouseButton::Left)
-            || !self
-                .tab_drag
-                .as_ref()
-                .is_some_and(|drag| drag.reorder.matches(&self.strip_tabs(cx)))
-        {
-            self.tab_drag = None;
-            self.cancel_pane_drag(cx);
-            self.tabs_frame.update(cx, |_, cx| cx.notify());
-            return;
-        }
-        let drag = self.tab_drag.as_mut().expect("checked above");
-        let pulled = event.position.y.as_f32() - TITLE_BAR_HEIGHT;
-        if drag.reorder.moved(event.position.x, pulled >= 4.).is_none() {
-            return;
-        }
-        self.skip_tab_click = true;
-        // Once armed it stays armed until the pointer is back over the tabs.
-        if pulled <= 0. {
-            drag.armed = false;
-        } else if pulled >= PANE_DROP_PULL {
-            drag.armed = true;
-        }
-        if drag.armed {
-            // Pulled out of the strip: the tab settles back into its slot
-            // and the strip holds still while the drag targets a pane.
-            drag.reorder.rest();
-        }
-        let (id, armed) = (drag.reorder.key().clone(), drag.armed);
-        // The active tab has no other pane to land on, but its title still
-        // follows the pointer.
-        let own = self.active_title_tab(cx).as_ref() == Some(&id);
-        let source = match &id {
-            TitleTab::Session(tab) => Some(DragSource::Tab(*tab)),
-            TitleTab::Mono { .. } => Some(DragSource::MonoTab),
-            TitleTab::Search | TitleTab::App(_) => None,
-        };
-        let was = self.pane_drag.is_some();
-        self.pane_drag = source.filter(|_| armed).map(|source| PaneDrag {
-            source,
-            start: event.position,
-            position: event.position,
-            active: true,
-            over: if own {
-                None
-            } else {
-                self.pane_hit(event.position, cx)
-            },
-            insert: None,
-        });
-        if armed || was {
-            cx.notify();
-        }
-        self.tabs_frame.update(cx, |_, cx| cx.notify());
-    }
-    fn finish_tab_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(drag) = self.tab_drag.take() {
-            let id = drag.reorder.key().clone();
-            let onto_pane = self.pane_drag.as_ref().is_some_and(|d| {
-                d.over.is_some()
-                    && match d.source {
-                        DragSource::Tab(tab) => id.session() == Some(tab),
-                        DragSource::MonoTab => matches!(id, TitleTab::Mono { .. }),
-                        _ => false,
-                    }
-            });
-            if onto_pane {
-                self.skip_tab_click = true;
-                if matches!(id, TitleTab::Mono { .. }) {
-                    self.drop_mono_tab(id, window, cx);
-                } else {
-                    self.finish_pane_drag(window, cx);
-                }
-            } else if drag.reorder.active {
-                self.cancel_pane_drag(cx);
-                // The strip may have changed since the press; its slots then
-                // mean nothing, and the tabs stay where they are.
-                if drag.reorder.matches(&self.strip_tabs(cx)) {
-                    self.reorder_title_tab(&id, drag.reorder.to, cx);
-                    // Each tab glides from where it is drawn into its new slot.
-                    let now = crate::motion::now(cx);
-                    let settling =
-                        drag.reorder
-                            .settling(&self.tab_shifts, &self.strip_tabs(cx), now);
-                    self.tab_shifts.settle(settling, cx.reduce_motion(), now);
-                } else {
-                    self.tab_shifts.clear();
-                }
-                self.skip_tab_click = true;
-                self.reconcile_navigation(cx);
-            }
-            self.tabs_frame.update(cx, |_, cx| cx.notify());
-        }
-    }
-    fn tab_shift(&self, ix: usize) -> Pixels {
-        self.tab_drag
-            .as_ref()
-            .map_or(px(0.), |d| d.reorder.shift(ix))
-    }
-    /// The tab strip's width: between the navigation and TitleBar.tsx's right
-    /// panel toggle, `pl-1.5 pr-3` clear of the edge.
-    fn tabs_width(&self, window: &Window, cx: &App) -> f32 {
-        let trailing = if self.workspace.boxy_layout() {
-            self.right_drawn + self.strip_trail(cx)
-        } else {
-            self.toggle_room(cx)
-        };
-        // The classic strip starts beside the sidebar, after whatever the
-        // navigation leaves uncovered.
-        let lead = if self.workspace.boxy_layout() && !self.classic_titlebar_spans_window(cx) {
-            self.left_sidebar_width(cx) + self.strip_lead(cx)
-        } else {
-            self.navigation_width()
-        };
-        (window.viewport_size().width.as_f32()
-            - lead
-            - trailing
-            - (client_controls_width(window) - self.window_controls))
-            .max(0.)
-    }
-    fn tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let strip_width = self.tabs_width(window, cx);
-        let tabs = self.strip_tabs(cx);
-        let count = tabs.len();
-        let visible = self.visible_tabs(cx).len();
-        let insert = self.pane_drag.as_ref().and_then(|d| d.insert);
-        let reduced = cx.reduce_motion();
-        let pane_motion = !reduced && !self.tab_drag.as_ref().is_some_and(|d| d.reorder.active);
-        let animate = self.workspace.preferences.tab_animations && pane_motion;
-        let (slots, opening) = self.title_tab_motion.sync(
-            tabs.iter().map(|tab| (tab.clone(), ())).collect(),
-            animate,
-            crate::motion::now(cx),
-        );
-        // Pinned tabs leave the strip for the deck at its left edge; as it
-        // fans out it takes more of the strip and the tabs give way.
-        let closing: HashSet<TitleTab> = slots
-            .iter()
-            .filter_map(|s| match s {
-                crate::motion::tab_strip::Slot::Closing { key, .. } => Some(key.clone()),
-                crate::motion::tab_strip::Slot::Live { .. } => None,
-            })
-            .collect();
-        let (dock, dock_width) = self
-            .pinned_dock(&closing, window, cx)
-            .map_or((None, 0.), |(dock, w)| (Some(dock), w));
-        let viewport = (strip_width - dock_width).max(0.);
-        // Every tab fits: they share the strip, however many there are. A tab
-        // easing in or out holds its share of a slot, so the others give way
-        // to it gradually, as flex-shrink does in TitleBar.tsx.
-        let share: f32 = slots
-            .iter()
-            .map(|s| match s {
-                crate::motion::tab_strip::Slot::Live { open, .. }
-                | crate::motion::tab_strip::Slot::Closing { open, .. } => *open,
-            })
-            .sum();
-        let avail = viewport - STRIP_PAD - STRIP_NEW_TAB - share * 2.;
-        let width = if share <= 0. {
-            TITLE_TAB_MAX_WIDTH
-        } else {
-            (avail / share).clamp(0., TITLE_TAB_MAX_WIDTH)
-        };
-        // The selected tab keeps a wider share; the others split the rest.
-        let selected = self.active_title_tab(cx);
-        let now = crate::motion::now(cx);
-        let selection_changed = self.title_tab_selection.1 != selected;
-        if selection_changed {
-            let previous = self.title_tab_selection.1.take();
-            self.title_tab_selection = (previous.filter(|_| animate), selected.clone(), now);
-        }
-        let switch = crate::motion::tab_strip::progress(self.title_tab_selection.2, now);
-        if switch >= 1. {
-            self.title_tab_selection.0 = None;
-        }
-        let leaving = self.title_tab_selection.0.clone();
-        let switching = leaving.is_some();
-        // How much of the selected tab's wider share each tab holds: the new
-        // one eases in while the previous one eases out.
-        let weight = |tab: &TitleTab| {
-            if Some(tab) == selected.as_ref() {
-                if switching { switch } else { 1. }
-            } else if leaving.as_ref() == Some(tab) {
-                1. - switch
-            } else {
-                0.
-            }
-        };
-        let held: f32 = slots
-            .iter()
-            .map(|s| match s {
-                crate::motion::tab_strip::Slot::Live { key, open } => weight(key) * open,
-                crate::motion::tab_strip::Slot::Closing { .. } => 0.,
-            })
-            .sum();
-        // The selected tab shrinks with the rest down to a floor, then holds
-        // there while the others keep giving way.
-        let (width, floor) = if width < SELECTED_TAB_MIN_WIDTH && held > 0. && share - held > 0. {
-            let floor = SELECTED_TAB_MIN_WIDTH.min(avail.max(0.));
-            (((avail - floor * held) / (share - held)).max(0.), floor)
-        } else {
-            (width, width)
-        };
-        // Fractional widths round differently from tab to tab and the error
-        // adds up along the strip, so a full strip's new-tab button would
-        // wander as tabs come and go. Every slot snaps to device pixels and
-        // the button's margin takes what is left, keeping it still.
-        let scale = window.scale_factor();
-        let snap = |x: f32| (x * scale).floor() / scale;
-        let crowded = width < TITLE_TAB_MAX_WIDTH;
-        let base_width = |tab: &TitleTab| snap(width + (floor - width) * weight(tab));
-        let slot_size = |tab: &TitleTab, open: f32| {
-            (
-                snap(base_width(tab) * open),
-                snap(crate::motion::tab_strip::GAP * (1. - open)),
-            )
-        };
-        let used: f32 = slots
-            .iter()
-            .map(|s| match s {
-                crate::motion::tab_strip::Slot::Live { key, open }
-                | crate::motion::tab_strip::Slot::Closing { key, open, .. } => {
-                    if *open >= 1. {
-                        base_width(key) + 2.
-                    } else {
-                        let (w, give) = slot_size(key, *open);
-                        w + 2. - give
-                    }
-                }
-            })
-            .sum();
-        // The settled tabs take back what snapping left over, a device pixel
-        // each from the left, so the new-tab button keeps its usual 2px gap.
-        let mut extra: HashMap<TitleTab, f32> = HashMap::new();
-        let mut new_tab_lead = 2.;
-        if crowded {
-            let leftover = (viewport - STRIP_PAD - STRIP_NEW_TAB - used).max(0.);
-            let settled: Vec<&TitleTab> = slots
-                .iter()
-                .filter_map(|s| match s {
-                    crate::motion::tab_strip::Slot::Live { key, open } if *open >= 1. => Some(key),
-                    _ => None,
-                })
-                .collect();
-            let units = (leftover * scale).floor() as usize;
-            if !settled.is_empty() {
-                for i in 0..units {
-                    *extra.entry(settled[i % settled.len()].clone()).or_default() += 1. / scale;
-                }
-                new_tab_lead += leftover - units as f32 / scale;
-            } else {
-                new_tab_lead += leftover;
-            }
-        }
-        let tab_width = |tab: &TitleTab| base_width(tab) + extra.get(tab).copied().unwrap_or(0.);
-        let dragged = self
-            .tab_drag
-            .as_ref()
-            .filter(|d| d.reorder.active && !d.armed)
-            .map(|d| d.reorder.key().clone());
-        let mut moving = false;
-        let shifts: Vec<Pixels> = tabs
-            .clone()
-            .into_iter()
-            .enumerate()
-            .map(|(ix, id)| {
-                let target = self.tab_shift(ix).as_f32();
-                let (value, active) = self.tab_shifts.ease(
-                    id.clone(),
-                    target,
-                    dragged.as_ref() == Some(&id),
-                    reduced,
-                    now,
-                );
-                moving |= active;
-                px(value)
-            })
-            .collect();
-        // Keep inactive headlines on their last pane. Only an in-tab focus
-        // change rolls the title; selecting a tab settles it in the same frame.
-        self.pane_ticks
-            .retain(|id, _| self.workspace.tabs().contains(id));
-        let mut copies = HashMap::new();
-        for id in tabs.iter().filter_map(|tab| tab.session()) {
-            if self.sessions.contains(self.workspace.session_for_pane(id)) {
-                let copy = self.tab_copy(id, cx);
-                // Moving focus inside a tab rolls its title and shuffles its
-                // tiles whatever the open/close Tab animations setting says;
-                // only Reduce Motion or a drag holds them still.
-                let tick = self.pane_tick(
-                    id,
-                    &copy,
-                    pane_motion && !selection_changed && selected == Some(TitleTab::Session(id)),
-                    now,
-                );
-                moving |= tick.0.0.is_some();
-                copies.insert(id, (copy, tick));
-            }
-        }
-        let mut session_elements: HashMap<i64, AnyElement> = tabs
-            .iter()
-            .enumerate()
-            .filter_map(|(ix, tab)| {
-                tab.session().and_then(|id| {
-                    self.sessions
-                        .contains(self.workspace.session_for_pane(id))
-                        .then_some((ix, id))
-                })
-            })
-            .filter_map(|(ix, id)| {
-                let (copy, ((leaving, dir, progress), shuffle)) = copies.remove(&id)?;
-                let active = self.workspace.active_tab() == Some(id)
-                    && !self.app_view_open()
-                    && !self.mono_active(cx)
-                    && !self.search_page();
-                // The press itself redraws the strip to arm tab dragging.
-                // Keep its ink stable until that press is released, even if
-                // hover hitboxes are being replaced during that redraw.
-                let hovered = self.tab_hover == Some(id)
-                    || self.tab_drag.as_ref().is_some_and(|drag| {
-                        *drag.reorder.key() == TitleTab::Session(id) && !drag.reorder.active
-                    });
-                // A collapsed tab drops its close button, so a click anywhere
-                // on it selects it; selected, it is wide enough to show it again.
-                let beside = if self.tab_pinned(&TitleTab::Session(id)) {
-                    visible
-                } else {
-                    count
-                };
-                let close = self.tab_closes_beside(id, beside, cx)
-                    && (active || tab_width(&TitleTab::Session(id)) >= TAB_CLOSE_MIN_WIDTH);
-                let dragging = self
-                    .tab_drag
-                    .as_ref()
-                    .is_some_and(|d| *d.reorder.key() == TitleTab::Session(id) && d.reorder.active);
-                // Any chat in the tab with a saved draft dashes its plate, as
-                // the sidebar card does.
-                let draft = self
-                    .workspace
-                    .iter_tab_leaf_ids(id)
-                    .filter_map(|pane| self.session_metadata(pane, cx))
-                    .any(|meta| meta.has_saved_draft());
-                let tab = div()
-                    .id(("tab", id as usize))
-                    .debug_selector(move || format!("title-tab-{id}"))
-                    .group("title-tab")
-                    .role(Role::Tab)
-                    .aria_label(copy.headline.clone())
-                    .aria_selected(active)
-                    .cursor_pointer()
-                    .w(px(tab_width(&TitleTab::Session(id))))
-                    .flex_shrink_0()
-                    .h(px(TITLE_BAR_HEIGHT))
-                    .relative()
-                    .left(shifts[ix])
-                    .flex()
-                    .items_center()
-                    .child(
-                        title_tab_plate(active, hovered)
-                            .id(("tab-plate", id as usize))
-                            .w_full()
-                            .min_w_0()
-                            // A narrow tab keeps its mark; the close button
-                            // overlays it on hover instead of taking room.
-                            .when(
-                                close && tab_width(&TitleTab::Session(id)) >= TAB_CLOSE_MIN_WIDTH,
-                                |d| d.pr_7(),
-                            )
-                            // Too narrow for the plate's padding: the mark sits centred.
-                            .when(tab_width(&TitleTab::Session(id)) < NARROW_TAB, |d| {
-                                d.px(px(
-                                    ((tab_width(&TitleTab::Session(id)) - TAB_TILE.w) / 2.).max(0.)
-                                ))
-                            })
-                            .gap(px(TAB_TILE_GAP))
-                            .group_hover("title-tab", |s| s.bg(title_tab_fill(active, true)))
-                            // Overlaid so the dashes take no room from the content.
-                            .when(draft, |d| {
-                                d.relative().child(
-                                    div()
-                                        .debug_selector(move || format!("title-tab-draft-{id}"))
-                                        .absolute()
-                                        .top_0()
-                                        .left_0()
-                                        .size_full()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_dashed()
-                                        .border_color(content(if active { 0.3 } else { 0.25 })),
-                                )
-                            })
-                            .child(self.pane_tile_stack(&copy, leaving, shuffle))
-                            .child(self.pane_headline(
-                                &copy,
-                                (leaving, dir, progress),
-                                active,
-                                hovered,
-                            )),
-                    )
-                    .when(close, |d| {
-                        d.child(
-                            div()
-                                .id(("close-tab", id as usize))
-                                .debug_selector(move || format!("close-title-tab-{id}"))
-                                .group("tab-close")
-                                .role(Role::Button)
-                                .aria_label(format!("Close tab {}", copy.headline))
-                                .absolute()
-                                .right_1()
-                                .top(px(10.))
-                                .size(px(20.))
-                                .rounded_sm()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .hover(|s| s.bg(content(0.1)))
-                                .when(copy.panes.len() > 1, |d| {
-                                    d.child(
-                                        div()
-                                            .debug_selector(move || {
-                                                format!("title-tab-pane-count-{id}")
-                                            })
-                                            .text_size(px(11.))
-                                            .line_height(px(20.))
-                                            .text_color(content(0.4))
-                                            .group_hover("title-tab", |s| s.opacity(0.))
-                                            .child(copy.panes.len().to_string()),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .top_1()
-                                        .left_1()
-                                        .size(px(12.))
-                                        .opacity(0.)
-                                        .group_hover("title-tab", |s| s.opacity(1.))
-                                        .child(icon("close", 12.).group_hover("tab-close", |s| {
-                                            s.text_color(content(1.))
-                                        })),
-                                )
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.close(id, window, cx);
-                                })),
-                        )
-                    })
-                    .map(|d| {
-                        let bar = || {
-                            div()
-                                .absolute()
-                                .top(px(9.))
-                                .h(px(22.))
-                                .w(px(2.))
-                                .rounded_full()
-                                .bg(accent_color())
-                        };
-                        d.when(insert == Some(ix), |d| d.child(bar().left(px(-2.))))
-                            .when(insert == Some(count) && ix + 1 == count, |d| {
-                                d.child(bar().right(px(-2.)))
-                            })
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event, _, cx| {
-                            this.start_tab_drag(TitleTab::Session(id), event, cx)
-                        }),
-                    )
-                    .on_hover(cx.listener(move |this, hovered, _, cx| {
-                        if *hovered {
-                            this.tab_hover = Some(id);
-                        } else if this.tab_hover == Some(id) {
-                            this.tab_hover = None;
-                        }
-                        this.tabs_frame.update(cx, |_, cx| cx.notify());
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                            this.open_menu(
-                                MenuTarget::Tab(id),
-                                Anchor::Point(event.position),
-                                window,
-                                cx,
-                            );
-                        }),
-                    )
-                    .on_mouse_up(
-                        MouseButton::Middle,
-                        cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.close(id, window, cx);
-                        }),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if std::mem::take(&mut this.skip_tab_click) {
-                            return;
-                        }
-                        this.open_title_tab(&TitleTab::Session(id), window, cx);
-                    }));
-                let element = if dragging {
-                    gpui::deferred(tab).with_priority(1).into_any()
-                } else {
-                    tab.into_any()
-                };
-                Some((id, element))
-            })
-            .collect();
-        let elements: Vec<AnyElement> = tabs
-            .iter()
-            .enumerate()
-            .filter_map(|(ix, tab)| match tab {
-                TitleTab::Session(id) => session_elements.remove(id),
-                TitleTab::App(view) => {
-                    let element = self
-                        .app_title_tab(*view, tab_width(tab), cx)
-                        .left(shifts[ix]);
-                    Some(if dragged.as_ref() == Some(tab) {
-                        gpui::deferred(element).with_priority(1).into_any_element()
-                    } else {
-                        element.into_any_element()
-                    })
-                }
-                TitleTab::Search => {
-                    let element = self.search_title_tab(tab_width(tab), cx).left(shifts[ix]);
-                    Some(if dragged.as_ref() == Some(tab) {
-                        gpui::deferred(element).with_priority(1).into_any_element()
-                    } else {
-                        element.into_any_element()
-                    })
-                }
-                TitleTab::Mono { id, .. } => {
-                    let manager = self.monos.clone()?;
-                    let w = tab_width(tab);
-                    let element = manager.update(cx, |m, cx| m.title_tab(id, w, cx))?;
-                    let drag_id = tab.clone();
-                    let menu_id = id.clone();
-                    let dragging = dragged.as_ref() == Some(tab);
-                    let element = div()
-                        .id(SharedString::from(format!("mono-tab-slot-{id}")))
-                        .h(px(TITLE_BAR_HEIGHT))
-                        .w(px(w))
-                        .flex_shrink_0()
-                        .relative()
-                        .left(shifts[ix])
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, event, _, cx| {
-                                this.start_tab_drag(drag_id.clone(), event, cx);
-                            }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                this.open_menu(
-                                    MenuTarget::MonoTab(menu_id.clone()),
-                                    Anchor::Point(event.position),
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        )
-                        .child(element);
-                    Some(if dragging {
-                        gpui::deferred(element).with_priority(1).into_any()
-                    } else {
-                        element.into_any()
-                    })
-                }
-            })
-            .collect();
-        if moving || opening || switching {
-            window.request_animation_frame();
-        }
-        let mut live: HashMap<TitleTab, AnyElement> = tabs.iter().cloned().zip(elements).collect();
-        // TabWidthMotion: the slot's width eases while the tab keeps its own.
-        let slot = |tab: &TitleTab, open: f32| {
-            let (w, give) = slot_size(tab, open);
-            div()
-                .flex_shrink_0()
-                .h(px(TITLE_BAR_HEIGHT))
-                .w(px(w))
-                .mr(px(-give))
-                .overflow_hidden()
-        };
-        let elements: Vec<AnyElement> = slots
-            .into_iter()
-            .filter_map(|s| match s {
-                crate::motion::tab_strip::Slot::Live { key, open } => {
-                    let element = live.remove(&key)?;
-                    Some(if open >= 1. {
-                        element
-                    } else {
-                        slot(&key, open)
-                            // In a full strip the tab opens out of the new-tab
-                            // button: its right edge shows first, so it grows
-                            // leftward instead of sliding under the button.
-                            .when(crowded, |d| d.flex().justify_end())
-                            .child(element)
-                            .into_any_element()
-                    })
-                }
-                crate::motion::tab_strip::Slot::Closing { key, open, .. } => {
-                    let w = tab_width(&key);
-                    // A closed conversation stays loaded, so its copy still reads.
-                    let headline = key
-                        .session()
-                        .filter(|id| self.sessions.contains(self.workspace.session_for_pane(*id)))
-                        .map(|id| {
-                            let copy = self.tab_copy(id, cx);
-                            [
-                                self.pane_tile_stack(&copy, None, 1.),
-                                self.pane_headline(&copy, (None, 0., 1.), false, false),
-                            ]
-                        })
-                        .into_iter()
-                        .flatten();
-                    Some(
-                        slot(&key, open)
-                            .child(
-                                div()
-                                    .w(px(w))
-                                    .h(px(TITLE_BAR_HEIGHT))
-                                    .flex()
-                                    .items_center()
-                                    .child(
-                                        title_tab_plate(false, false)
-                                            .w_full()
-                                            .min_w_0()
-                                            .gap(px(TAB_TILE_GAP))
-                                            .children(headline),
-                                    ),
-                            )
-                            .into_any_element(),
-                    )
-                }
-            })
-            .collect();
-        div()
-            .id("title-tab-strip")
-            .debug_selector(|| "title-tab-strip".into())
-            .w(px(strip_width))
-            .min_w_0()
-            .h(px(TITLE_BAR_HEIGHT))
-            .relative()
-            .flex()
-            .items_center()
-            .overflow_hidden()
-            .children(dock)
-            .child(
-                div()
-                    .id("session-tabs")
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .overflow_hidden()
-                    .track_scroll(&self.tab_scroll)
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .pl(px(STRIP_LEAD))
-                    .pr(px(STRIP_TRAIL - 2.))
-                    .children(elements)
-                    .child(
-                        div()
-                            .id("new-tab")
-                            .debug_selector(|| "new-tab".into())
-                            .group("new-tab")
-                            .role(Role::Button)
-                            .aria_label("New session tab")
-                            .cursor_pointer()
-                            .size(px(TAB_PLATE_HEIGHT))
-                            .flex_shrink_0()
-                            .ml(px(new_tab_lead))
-                            .rounded_md()
-                            .bg(content(0.04))
-                            .opacity(0.65)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.opacity(1.).bg(content(0.07)))
-                            .relative()
-                            .when(self.menu_open(&MenuTarget::NewTab), |d| {
-                                d.opacity(1.).bg(content(0.07))
-                            })
-                            .child(self.new_tab_anchor.probe())
-                            .child(
-                                icon("plus", 14.)
-                                    .group_hover("new-tab", |s| s.text_color(content(1.))),
-                            )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                // Title bar terminals: pick a session or a terminal.
-                                if this.terminal_placement(cx) != Placement::Title {
-                                    this.new_chat(cx);
-                                } else if this.menu_open(&MenuTarget::NewTab) {
-                                    this.close_menu(cx);
-                                } else {
-                                    let anchor = Anchor::Slot(this.new_tab_anchor.clone());
-                                    this.open_menu(MenuTarget::NewTab, anchor, window, cx);
-                                }
-                            })),
-                    )
-                    .child(titlebar_drag_area().flex_1().min_w_0()),
-            )
-            .into_any()
-    }
 }
 /// Highlight only the existing hairline; its parent keeps the wider, transparent
 /// grab area centered on that line. The wash brightens the underlying border.
@@ -7596,57 +3883,6 @@ fn resize_border(vertical: bool, dragging: bool) -> gpui::Div {
         })
 }
 
-/// paneEnterFrom/collapsedRect: a pane on an outer edge slides in from it;
-/// one in the middle opens from its centre line.
-fn enter_from(leaf: &LayoutLeaf) -> (Edge, Rect) {
-    let r = leaf.rect;
-    let edge = 0.001;
-    if leaf.axis == SplitDir::Right {
-        if r.x + r.w >= 1. - edge {
-            return (
-                Edge::Right,
-                Rect {
-                    x: r.x + r.w,
-                    w: 0.,
-                    ..r
-                },
-            );
-        }
-        if r.x <= edge {
-            return (Edge::Left, Rect { w: 0., ..r });
-        }
-        (
-            Edge::Right,
-            Rect {
-                x: r.x + r.w / 2.,
-                w: 0.,
-                ..r
-            },
-        )
-    } else {
-        if r.y + r.h >= 1. - edge {
-            return (
-                Edge::Bottom,
-                Rect {
-                    y: r.y + r.h,
-                    h: 0.,
-                    ..r
-                },
-            );
-        }
-        if r.y <= edge {
-            return (Edge::Top, Rect { h: 0., ..r });
-        }
-        (
-            Edge::Bottom,
-            Rect {
-                y: r.y + r.h / 2.,
-                h: 0.,
-                ..r
-            },
-        )
-    }
-}
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
@@ -7674,7 +3910,7 @@ impl Shell {
             && let Some(view) = self.sessions.view(id)
         {
             self.review_focused = false;
-            window.focus(&view.read(cx).input().focus_handle(cx), cx);
+            window.focus(&view.read(cx).composer_focus(cx), cx);
         }
         if let Some(m) = &self.monos {
             m.read(cx).hide_html(cx);
@@ -7729,7 +3965,7 @@ impl Shell {
             }
         };
         // The classic layout's settings nav is the project rail, which stays.
-        if self.settings.is_some() && self.workspace.classic_layout {
+        if self.settings.is_some() && self.layout_mode().is_classic() {
             self.sidebar_fraction = 1.;
         }
         let sidebar_width = self.workspace.sidebar_width() * self.sidebar_fraction;
@@ -7898,7 +4134,7 @@ impl Shell {
                     return;
                 }
                 if let Some(view) = this.active_app_view.filter(|_| this.settings.is_none()) {
-                    if this.workspace.classic_layout {
+                    if this.layout_mode().is_classic() {
                         this.close_app_view(window, cx);
                     } else {
                         this.close_title_tabs(&[TitleTab::App(view)], None, window, cx);
@@ -8068,10 +4304,10 @@ impl Shell {
                     view.update(cx, |v, cx| v.stop_if_busy(cx));
                 }
                 this.close_menu(cx);
-                this.tab_drag = None;
+                this.tabs.cancel_drag();
                 this.folder_drag = None;
                 this.cancel_pane_drag(cx);
-                this.pane_sash = None;
+                this.panes.end_resize();
                 this.invalidate_chrome(cx);
                 cx.notify();
             }))
@@ -8079,11 +4315,7 @@ impl Shell {
                 this.toggle_primary_sidebar(window, cx)
             }))
             .on_action(cx.listener(|this, _: &ToggleRightPanel, window, cx| {
-                if this.workspace.classic_layout {
-                    this.toggle_sidebar(window, cx)
-                } else {
-                    this.toggle_right_panel(window, cx)
-                }
+                this.toggle_secondary_sidebar(window, cx)
             }))
             .on_action(cx.listener(|this, _: &SearchFiles, window, cx| {
                 if this.app_view_open() || this.settings.is_some() || this.mono_active(cx) {
@@ -8091,7 +4323,7 @@ impl Shell {
                 }
                 this.close_app_search(window, cx);
                 this.ensure_right_panel(window, cx);
-                if this.workspace.classic_layout {
+                if this.layout_mode().is_classic() {
                     this.select_classic_sidebar_tab(
                         classic_sidebar::ClassicSidebarTab::Files,
                         window,
@@ -8217,7 +4449,7 @@ impl Shell {
                 // does; TabGroupMenu hangs its top-left corner there.
                 menu_popover(&open.menu, open.anchor.clone(), cx)
                     .when(
-                        self.workspace.classic_layout && open.target == MenuTarget::SessionFilter,
+                        self.layout_mode().is_classic() && open.target == MenuTarget::SessionFilter,
                         |p| p.align(Align::End).gap(2.),
                     )
                     .when(point, |p| p.gap(0.))
@@ -8278,9 +4510,13 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input;
+    use crate::pane_layout::Rect;
     use gpui::{EntityInputHandler, TestAppContext, WindowHandle};
     use monocode_core::store::Store;
     use monocode_core::transcript::Role as RowRole;
+    use panes::PANE_DROP_PULL;
+    use tabs::TAB_CLOSE_MIN_WIDTH;
     #[gpui::test]
     fn window_state_is_saved_on_resize_and_restored_with_the_workspace(cx: &mut TestAppContext) {
         let (window, _, _) = window(cx);
@@ -8445,7 +4681,7 @@ mod tests {
         let (id, count) = window
             .update(cx, |shell, window, cx| {
                 // Classic previews remain available without loading a conversation.
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 let mut summary = locked(&shell.store)
                     .unwrap()
                     .create("codex", "/work/monocode")
@@ -8549,7 +4785,7 @@ mod tests {
             .update(cx, |shell, _, _| {
                 assert!(shell.session_preview.is_some());
                 assert!(
-                    shell.preview_close.is_none(),
+                    !shell.sidebar.preview_closing(),
                     "entering the card cancels the close timer"
                 );
             })
@@ -9537,7 +5773,7 @@ mod tests {
             cx.run_until_parked();
             window
                 .update(cx, |shell, _, _| {
-                    assert_eq!(shell.workspace.classic_layout, classic);
+                    assert_eq!(shell.layout_mode().is_classic(), classic);
                     assert!(!shell.workspace.right_panel_open);
                 })
                 .unwrap();
@@ -9839,8 +6075,8 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 assert_eq!(shell.visible_tabs(cx).len(), 3);
-                assert_eq!(shell.tab_scroll.bounds_for_item(2), Some(mono));
-                assert_eq!(shell.tab_scroll.bounds_for_item(0), Some(first));
+                assert_eq!(shell.tabs.scroll().bounds_for_item(2), Some(mono));
+                assert_eq!(shell.tabs.scroll().bounds_for_item(0), Some(first));
             })
             .unwrap();
     }
@@ -9928,7 +6164,11 @@ mod tests {
         }
         window
             .update(cx, |shell, _, cx| {
-                assert_eq!(shell.tab_scroll.max_offset().x, px(0.), "nothing scrolls");
+                assert_eq!(
+                    shell.tabs.scroll().max_offset().x,
+                    px(0.),
+                    "nothing scrolls"
+                );
                 shell.create(Kind::Codex, cx);
             })
             .unwrap();
@@ -10129,7 +6369,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, window, cx| {
-                shell.workspace.new_layout_boxy = true;
+                shell.workspace.set_boxy_frame(true);
                 shell.layout_changed(cx);
                 shell.toggle_sidebar(window, cx);
             })
@@ -10145,7 +6385,7 @@ mod tests {
         // The classic layout never peeks.
         window
             .update(cx, |shell, _, cx| {
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 shell.layout_changed(cx);
             })
             .unwrap();
@@ -10162,7 +6402,7 @@ mod tests {
         visual.simulate_resize(gpui::size(px(1500.), px(900.)));
         window
             .update(visual, |shell, _, cx| {
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 shell.workspace.project_rail_open = true;
                 shell.classic_sidebar_tab = classic_sidebar::ClassicSidebarTab::Sessions;
                 shell.layout_changed(cx);
@@ -10214,7 +6454,7 @@ mod tests {
         visual.simulate_resize(gpui::size(px(1500.), px(900.)));
         window
             .update(visual, |shell, _, cx| {
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 shell.workspace.project_rail_open = true;
                 shell.layout_changed(cx);
             })
@@ -10271,7 +6511,7 @@ mod tests {
         visual.simulate_resize(gpui::size(px(1500.), px(900.)));
         window
             .update(visual, |shell, _, cx| {
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 shell.workspace.project_rail_open = true;
                 shell.layout_changed(cx);
             })
@@ -10340,7 +6580,7 @@ mod tests {
         visual.simulate_resize(gpui::size(px(1500.), px(900.)));
         window
             .update(visual, |shell, _, cx| {
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 shell.workspace.project_rail_open = true;
                 shell.layout_changed(cx);
             })
@@ -10425,7 +6665,7 @@ mod tests {
         assert!(tabs.bottom() <= main.top());
         window
             .update(cx, |shell, _, cx| {
-                shell.workspace.new_layout_boxy = true;
+                shell.workspace.set_boxy_frame(true);
                 shell.layout_changed(cx)
             })
             .unwrap();
@@ -10539,12 +6779,14 @@ mod tests {
         cx.update(|cx| cx.set_reduce_motion(false));
         window
             .update(cx, |shell, _, cx| {
-                assert!(shell.workspace.new_layout_boxy);
+                assert!(shell.workspace.boxy_frame());
                 let saved = serde_json::to_string(&shell.workspace).unwrap();
-                assert!(Workspace::restore(Some(&saved), &[], "/work/monocode").new_layout_boxy);
-                shell.workspace.new_layout_boxy = !shell.workspace.new_layout_boxy;
+                assert!(Workspace::restore(Some(&saved), &[], "/work/monocode").boxy_frame());
+                shell
+                    .workspace
+                    .set_boxy_frame(!shell.workspace.boxy_frame());
                 shell.layout_changed(cx);
-                assert!(!shell.workspace.new_layout_boxy);
+                assert!(!shell.workspace.boxy_frame());
             })
             .unwrap();
     }
@@ -10795,7 +7037,7 @@ mod tests {
                         tabs,
                         [TitleTab::Session(first), TitleTab::Session(expected)]
                     );
-                    let (slots, moving) = shell.title_tab_motion.sync(
+                    let (slots, moving) = shell.tabs.motion_mut().sync(
                         tabs.into_iter().map(|tab| (tab, ())).collect(),
                         true,
                         std::time::Instant::now(),
@@ -10808,12 +7050,9 @@ mod tests {
                         slot,
                         crate::motion::tab_strip::Slot::Live { open, .. } if *open == 1.
                     )));
-                    assert_eq!(
-                        shell.title_tab_selection.1,
-                        Some(TitleTab::Session(expected))
-                    );
+                    assert_eq!(shell.tabs.selection().1, Some(TitleTab::Session(expected)));
                     assert!(
-                        shell.title_tab_selection.0.is_none(),
+                        shell.tabs.selection().0.is_none(),
                         "the selected slot did not change"
                     );
                 })
@@ -11040,15 +7279,16 @@ mod tests {
             .update(cx, |shell, w, cx| {
                 // The tabs share the strip instead of scrolling it.
                 assert_eq!(
-                    shell.tab_scroll.max_offset().x,
+                    shell.tabs.scroll().max_offset().x,
                     px(0.),
                     "viewport {:?}, strip {:?}, children {}, first {:?}, last {:?}",
                     w.viewport_size(),
-                    shell.tab_scroll.bounds(),
-                    shell.tab_scroll.children_count(),
-                    shell.tab_scroll.bounds_for_item(0),
+                    shell.tabs.scroll().bounds(),
+                    shell.tabs.scroll().children_count(),
+                    shell.tabs.scroll().bounds_for_item(0),
                     shell
-                        .tab_scroll
+                        .tabs
+                        .scroll()
                         .bounds_for_item(shell.workspace.tabs().len() - 1)
                 );
                 let id = shell.workspace.active.unwrap();
@@ -11118,7 +7358,7 @@ mod tests {
         let ids = (a.id, b.id);
         // Layout tests start from the rounded frame and opt into boxy.
         let mut state = Workspace::default();
-        state.new_layout_boxy = false;
+        state.set_boxy_frame(false);
         state.add_project("/work/another-project");
         state.add_project("/work/monocode");
         state.open(a.id);
@@ -11155,18 +7395,18 @@ mod tests {
         let (window, _, _) = window(cx);
         window
             .update(cx, |shell, _, cx| {
-                shell.workspace.classic_layout = true;
-                shell.workspace.new_layout_boxy = false;
+                shell.workspace.set_classic_layout(true);
+                shell.workspace.set_boxy_frame(false);
                 shell.workspace.new_layout_prompt_dismissed = false;
                 shell.toggle_layout(cx);
-                assert!(!shell.workspace.classic_layout);
-                assert!(shell.workspace.new_layout_boxy);
+                assert!(!shell.layout_mode().is_classic());
+                assert!(shell.workspace.boxy_frame());
                 assert!(shell.workspace.new_layout_prompt_dismissed);
 
-                shell.workspace.classic_layout = true;
-                shell.workspace.new_layout_boxy = false;
+                shell.workspace.set_classic_layout(true);
+                shell.workspace.set_boxy_frame(false);
                 shell.toggle_layout(cx);
-                assert!(!shell.workspace.new_layout_boxy);
+                assert!(!shell.workspace.boxy_frame());
             })
             .unwrap();
     }
@@ -11175,16 +7415,16 @@ mod tests {
         let (window, _, _) = window(cx);
         window
             .update(cx, |shell, _, cx| {
-                shell.workspace.classic_layout = false;
-                shell.workspace.new_layout_boxy = false;
+                shell.workspace.set_classic_layout(false);
+                shell.workspace.set_boxy_frame(false);
                 shell.toggle_workspace_style(cx);
-                assert!(shell.workspace.new_layout_boxy);
+                assert!(shell.workspace.boxy_frame());
                 shell.toggle_workspace_style(cx);
-                assert!(!shell.workspace.new_layout_boxy);
+                assert!(!shell.workspace.boxy_frame());
 
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 shell.toggle_workspace_style(cx);
-                assert!(!shell.workspace.new_layout_boxy);
+                assert!(!shell.workspace.boxy_frame());
             })
             .unwrap();
     }
@@ -11199,7 +7439,7 @@ mod tests {
                 for has_messages in [false, true] {
                     window
                         .update(visual, |shell, window, cx| {
-                            shell.workspace.new_layout_boxy = boxy;
+                            shell.workspace.set_boxy_frame(boxy);
                             shell.layout_changed(cx);
                             shell.open(id, window, cx);
                             shell.sessions[&id].update(cx, |view, cx| {
@@ -11270,16 +7510,16 @@ mod tests {
         window
             .update(cx, |shell, w, cx| {
                 shell.open(id, w, cx);
-                shell.workspace.classic_layout = true;
-                shell.spaces_nudge = Some((
+                shell.workspace.set_classic_layout(true);
+                shell.sidebar.set_spaces_nudge(Some((
                     1.,
                     crate::motion::Tween::new(
                         0.,
                         1.,
                         crate::motion::now(cx) - std::time::Duration::from_secs(1),
-                        SPACES_NUDGE,
+                        sidebar::SPACES_NUDGE,
                     ),
-                ));
+                )));
                 shell.invalidate_chrome(cx);
             })
             .unwrap();
@@ -11298,7 +7538,7 @@ mod tests {
         })
         .unwrap();
         window
-            .update(cx, |shell, _, _| assert!(shell.spaces_nudge.is_none()))
+            .update(cx, |shell, _, _| assert!(!shell.sidebar.spaces_nudging()))
             .unwrap();
     }
 
@@ -11862,7 +8102,7 @@ mod tests {
                     first_mouse: false,
                 };
                 shell.start_tab_drag(TitleTab::Session(b), &event, cx);
-                assert!(shell.tab_drag.is_some());
+                assert!(shell.tabs.dragging());
             })
             .unwrap();
         cx.simulate_mouse_move(
@@ -11871,7 +8111,7 @@ mod tests {
             Modifiers::default(),
         );
         window
-            .update(cx, |shell, _, _| assert!(shell.tab_drag.is_none()))
+            .update(cx, |shell, _, _| assert!(!shell.tabs.dragging()))
             .unwrap();
         // A title tab pulled down onto a pane's left half moves in beside it.
         window
@@ -11904,7 +8144,7 @@ mod tests {
         );
         window
             .update(cx, |shell, _, _| {
-                let drag = shell.tab_drag.as_ref().unwrap();
+                let drag = shell.tabs.drag().unwrap();
                 assert!(drag.armed);
                 assert_eq!(
                     (drag.reorder.offset, drag.reorder.to),
@@ -11955,8 +8195,8 @@ mod tests {
                 shell.workspace.split(new, SplitDir::Right);
                 shell.begin_pane_motion(before, cx);
                 shell
-                    .pane_motion
-                    .as_ref()
+                    .panes
+                    .motion()
                     .unwrap()
                     .slide
                     .freeze_elapsed(std::time::Duration::from_millis(16));
@@ -11968,7 +8208,7 @@ mod tests {
         let new = window
             .update(cx, |shell, _, _| {
                 let new = shell.workspace.active.unwrap();
-                let motion = shell.pane_motion.as_ref().expect("the split animates");
+                let motion = shell.panes.motion().expect("the split animates");
                 assert_eq!(motion.entering.get(&new), Some(&Edge::Right));
                 assert_eq!(motion.from[&b].w, 1.);
                 new
@@ -11988,8 +8228,8 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 shell
-                    .pane_motion
-                    .as_ref()
+                    .panes
+                    .motion()
                     .unwrap()
                     .slide
                     .elapsed(std::time::Duration::from_secs(1));
@@ -11999,7 +8239,7 @@ mod tests {
         cx.refresh().unwrap();
         cx.run_until_parked();
         window
-            .update(cx, |shell, _, _| assert!(shell.pane_motion.is_none()))
+            .update(cx, |shell, _, _| assert!(shell.panes.motion().is_none()))
             .unwrap();
         let entering = cx
             .debug_bounds(Box::leak(format!("pane-{new}").into_boxed_str()))
@@ -12031,7 +8271,7 @@ mod tests {
             .update(cx, |shell, w, cx| {
                 let new = shell.workspace.active.unwrap();
                 shell.close_pane(new, w, cx);
-                let motion = shell.pane_motion.as_ref().expect("closing animates");
+                let motion = shell.panes.motion().expect("closing animates");
                 assert_eq!(motion.header, Some(false));
                 assert_eq!(motion.leaving.len(), 1);
                 assert_eq!(
@@ -12052,7 +8292,7 @@ mod tests {
             .update(cx, |shell, _, _| {
                 // Midway it has slid half its width toward the right edge,
                 // and the lone pane has grown over the same distance.
-                let motion = shell.pane_motion.as_ref().unwrap();
+                let motion = shell.panes.motion().unwrap();
                 let (leaf, _, to) = motion.leaving[0];
                 let mid = leaf.rect.lerp(to, 0.5);
                 let grown = motion.from[&b].lerp(Rect::FULL, 0.5);
@@ -12062,7 +8302,7 @@ mod tests {
             .unwrap();
         window
             .update(cx, |shell, _, cx| {
-                let motion = shell.pane_motion.as_ref().unwrap();
+                let motion = shell.panes.motion().unwrap();
                 motion.slide.elapsed(std::time::Duration::from_secs(1));
                 cx.notify();
             })
@@ -12070,7 +8310,7 @@ mod tests {
         cx.refresh().unwrap();
         cx.run_until_parked();
         window
-            .update(cx, |shell, _, _| assert!(shell.pane_motion.is_none()))
+            .update(cx, |shell, _, _| assert!(shell.panes.motion().is_none()))
             .unwrap();
         assert!(
             cx.debug_bounds(Box::leak(format!("pane-{new}").into_boxed_str()))
@@ -12139,8 +8379,8 @@ mod tests {
                             .elapsed(Duration::from_secs(1));
                     } else {
                         shell
-                            .pane_motion
-                            .as_ref()
+                            .panes
+                            .motion()
                             .unwrap()
                             .slide
                             .elapsed(Duration::from_secs(1));
@@ -12371,7 +8611,7 @@ mod tests {
         window
             .update(cx, |shell, _, _| {
                 // The neighbour makes room by easing toward the vacated slot.
-                let shift = *shell.tab_shifts.get(&TitleTab::Session(b)).unwrap();
+                let shift = *shell.tabs.shift(&TitleTab::Session(b)).unwrap();
                 assert_eq!(shift.to, -slot);
                 assert!(shift.at(shift.start()).0 == 0.);
                 let (later, _) = shift.at(shift.start() + std::time::Duration::from_millis(80));
@@ -12388,7 +8628,7 @@ mod tests {
                 assert_eq!(shell.workspace.tabs(), [b, a]);
                 // Released short of its slot, the tab glides the rest of
                 // the way rather than snapping there.
-                let shift = *shell.tab_shifts.get(&TitleTab::Session(a)).unwrap();
+                let shift = *shell.tabs.shift(&TitleTab::Session(a)).unwrap();
                 assert!((shift.from - (-slot * 0.2)).abs() < 2., "{}", shift.from);
                 assert_eq!(shift.to, 0.);
                 let end = shift.start() + std::time::Duration::from_millis(200);
@@ -12420,7 +8660,7 @@ mod tests {
         );
         window
             .update(cx, |shell, _, _| {
-                let drag = shell.tab_drag.as_ref().expect("the press started a drag");
+                let drag = shell.tabs.drag().expect("the press started a drag");
                 assert_eq!((drag.reorder.from, drag.reorder.to), (0, 1));
                 assert_eq!(shell.workspace.tabs(), [a, b]);
             })
@@ -12442,13 +8682,13 @@ mod tests {
         );
         window
             .update(cx, |shell, _, _| {
-                assert!(shell.tab_drag.is_none());
+                assert!(!shell.tabs.dragging());
                 assert_eq!(
                     shell.workspace.tabs(),
                     tabs.as_slice(),
                     "the order stays as it was"
                 );
-                assert!(shell.tab_shifts.get(&TitleTab::Session(a)).is_none());
+                assert!(shell.tabs.shift(&TitleTab::Session(a)).is_none());
             })
             .unwrap();
     }
@@ -12868,7 +9108,7 @@ mod tests {
         visual.run_until_parked();
         let start = window
             .read_with(visual, |shell, cx| {
-                let bounds = shell.split_bounds[&b].get().unwrap();
+                let bounds = shell.panes.split_bounds(b).get().unwrap();
                 let ratio = shell.review_state(b, cx).unwrap().ratio;
                 point(
                     bounds.left() + bounds.size.width * (1. - ratio),
@@ -13005,7 +9245,7 @@ mod tests {
         let (window, _, _) = window(cx);
         window
             .update(cx, |shell, w, cx| {
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 shell.layout_changed(cx);
                 shell.select_classic_sidebar_tab(
                     crate::shell::classic_sidebar::ClassicSidebarTab::Files,

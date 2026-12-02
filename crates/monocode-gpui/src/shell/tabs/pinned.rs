@@ -3,11 +3,22 @@
 //! like a split tab's panes, and fan out into the row when the pointer
 //! comes over them, pushing the strip's tabs along. Each card's title
 //! shows beneath it on hover.
-use super::*;
+use super::{STRIP_LEAD, TILE_SHUFFLE_DURATION};
 use crate::motion::Tween;
 use crate::tab_tile::{FanCard, fan_card, fan_tile, fan_width};
+use crate::theme::*;
 use crate::ui::icon;
 use crate::workspace::TitleTab;
+use crate::{
+    popover::Anchor,
+    shell::{MenuTarget, Shell},
+    tab_tile::{Face, TAB_TILE},
+};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Context, MouseButton, MouseDownEvent, Role, SharedString, Window, div, px,
+};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 /// How long the deck takes to fan out or gather back.
@@ -18,7 +29,7 @@ const DOCK_GAP: f32 = 6.;
 const ROW_MAX: usize = 3;
 
 /// The deck's fan: whether it is heading open, and how far along it is.
-pub(super) struct PinFan {
+pub(in crate::shell) struct PinFan {
     /// Whether the pointer is over the deck.
     hovered: bool,
     open: bool,
@@ -59,7 +70,7 @@ impl PinFan {
 /// Which card tops the stacked deck, and the shuffle dealing it there:
 /// the card it replaced and when that began.
 #[derive(Default)]
-pub(super) struct PinDeck {
+pub(in crate::shell) struct PinDeck {
     front: Option<TitleTab>,
     shuffle: Option<(TitleTab, Instant)>,
 }
@@ -73,13 +84,13 @@ struct PinCard {
 }
 
 impl Shell {
-    pub(super) fn tab_pinned(&self, tab: &TitleTab) -> bool {
+    pub(in crate::shell) fn tab_pinned(&self, tab: &TitleTab) -> bool {
         self.workspace.is_pinned(tab)
     }
 
     /// Pins `tab` to the end of the deck, or puts it back at the strip's
     /// left end.
-    pub(super) fn toggle_pin_tab(&mut self, tab: TitleTab, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn toggle_pin_tab(&mut self, tab: TitleTab, cx: &mut Context<Self>) {
         let Some(pinned) = self.workspace.toggle_pin_tab(tab.clone()) else {
             return;
         };
@@ -87,15 +98,15 @@ impl Shell {
             // Unpinned, it rejoins the strip where the deck let go of it.
             self.reorder_title_tab(&tab, 0, cx);
         }
-        self.tab_drag = None;
-        self.tab_shifts.clear();
-        self.pin_card_hover = None;
+        self.tabs.drag = None;
+        self.tabs.shifts.clear();
+        self.tabs.pin_card_hover = None;
         self.save(cx);
         self.tabs_frame.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
 
-    pub(super) fn tab_menu_target(&self, tab: &TitleTab) -> MenuTarget {
+    pub(in crate::shell) fn tab_menu_target(&self, tab: &TitleTab) -> MenuTarget {
         match tab {
             TitleTab::Session(id) => MenuTarget::Tab(*id),
             TitleTab::Mono { id, .. } => MenuTarget::MonoTab(id.clone()),
@@ -160,7 +171,7 @@ impl Shell {
     /// The pinned deck and the width it holds at the strip's left edge,
     /// or nothing when no tab here is pinned. `closing` are tabs still
     /// easing out of the strip, which already draw their own live marks.
-    pub(super) fn pinned_dock(
+    pub(in crate::shell) fn pinned_dock(
         &mut self,
         closing: &HashSet<TitleTab>,
         window: &mut Window,
@@ -168,8 +179,8 @@ impl Shell {
     ) -> Option<(AnyElement, f32)> {
         let pinned = self.pinned_visible(cx);
         if pinned.is_empty() {
-            self.pin_fan = PinFan::default();
-            self.pin_card_hover = None;
+            self.tabs.pin_fan = PinFan::default();
+            self.tabs.pin_card_hover = None;
             return None;
         }
         let reduced = cx.reduce_motion();
@@ -183,13 +194,13 @@ impl Shell {
                 .any(|tab| self.tab_menu_target(tab) == menu.target)
         });
         let (fan, moving) = if stacks {
-            let open = self.pin_fan.hovered || menu_on_pin;
+            let open = self.tabs.pin_fan.hovered || menu_on_pin;
             let now = crate::motion::now(cx);
-            self.pin_fan.set(open, reduced, now);
-            self.pin_fan.at(now, reduced)
+            self.tabs.pin_fan.set(open, reduced, now);
+            self.tabs.pin_fan.at(now, reduced)
         } else {
-            self.pin_fan = PinFan {
-                hovered: self.pin_fan.hovered,
+            self.tabs.pin_fan = PinFan {
+                hovered: self.tabs.pin_fan.hovered,
                 ..PinFan::default()
             };
             (1., false)
@@ -205,27 +216,32 @@ impl Shell {
         // open, and shuffles the next one chosen to the front.
         let top = front
             .or_else(|| {
-                let kept = self.pin_deck.front.as_ref()?;
+                let kept = self.tabs.pin_deck.front.as_ref()?;
                 pinned.iter().position(|p| p == kept)
             })
             .unwrap_or(0);
         let now = crate::motion::now(cx);
-        if self.pin_deck.front.as_ref() != Some(&pinned[top]) {
-            let was = self.pin_deck.front.replace(pinned[top].clone());
-            self.pin_deck.shuffle = was
+        if self.tabs.pin_deck.front.as_ref() != Some(&pinned[top]) {
+            let was = self.tabs.pin_deck.front.replace(pinned[top].clone());
+            self.tabs.pin_deck.shuffle = was
                 .filter(|was| stacks && !reduced && pinned.contains(was))
                 .map(|was| (was, now));
         }
         if !stacks {
-            self.pin_deck.shuffle = None;
+            self.tabs.pin_deck.shuffle = None;
         }
-        let shuffle = self.pin_deck.shuffle.as_ref().and_then(|(was, start)| {
-            let t = now.saturating_duration_since(*start).as_secs_f32() / TILE_SHUFFLE_DURATION;
-            let was = pinned.iter().position(|p| p == was)?;
-            (t < 1.).then_some((was, t))
-        });
+        let shuffle = self
+            .tabs
+            .pin_deck
+            .shuffle
+            .as_ref()
+            .and_then(|(was, start)| {
+                let t = now.saturating_duration_since(*start).as_secs_f32() / TILE_SHUFFLE_DURATION;
+                let was = pinned.iter().position(|p| p == was)?;
+                (t < 1.).then_some((was, t))
+            });
         if shuffle.is_none() {
-            self.pin_deck.shuffle = None;
+            self.tabs.pin_deck.shuffle = None;
         } else {
             window.request_animation_frame();
         }
@@ -234,6 +250,7 @@ impl Shell {
         let scale = window.scale_factor();
         let width = ((fan_width(&TAB_TILE, count, fan) + inset * 2.) * scale).round() / scale;
         let hovered_card = self
+            .tabs
             .pin_card_hover
             .clone()
             .filter(|tab| pinned.contains(tab));
@@ -308,9 +325,9 @@ impl Shell {
                     })
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         if *hovered {
-                            this.pin_card_hover = Some(hover.clone());
-                        } else if this.pin_card_hover.as_ref() == Some(&hover) {
-                            this.pin_card_hover = None;
+                            this.tabs.pin_card_hover = Some(hover.clone());
+                        } else if this.tabs.pin_card_hover.as_ref() == Some(&hover) {
+                            this.tabs.pin_card_hover = None;
                         }
                         this.tabs_frame.update(cx, |_, cx| cx.notify());
                     }))
@@ -340,7 +357,7 @@ impl Shell {
                         }),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.skip_tab_click = false;
+                        this.tabs.skip_click = false;
                         this.open_title_tab(&open, window, cx);
                     }))
                     .into_any_element(),
@@ -368,9 +385,9 @@ impl Shell {
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 // The deck spreads or gathers on the next frame, which
                 // also weighs an open card menu.
-                this.pin_fan.hovered = *hovered;
+                this.tabs.pin_fan.hovered = *hovered;
                 if !*hovered {
-                    this.pin_card_hover = None;
+                    this.tabs.pin_card_hover = None;
                 }
                 this.tabs_frame.update(cx, |_, cx| cx.notify());
             }));
@@ -425,6 +442,12 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        shell::{MenuTarget, Shell, bind_keys},
+        store::locked,
+    };
+    use gpui::{Context, MouseButton, Window, px};
+
     use crate::shell::tests::window;
     use gpui::TestAppContext;
 
@@ -622,8 +645,8 @@ mod tests {
         window
             .update(visual, |shell, _, cx| {
                 assert_eq!(shell.active_title_tab(cx), Some(TitleTab::Session(ids[1])));
-                assert_eq!(shell.pin_deck.front, Some(TitleTab::Session(ids[1])));
-                let (was, _) = shell.pin_deck.shuffle.clone().unwrap();
+                assert_eq!(shell.tabs.pin_deck.front, Some(TitleTab::Session(ids[1])));
+                let (was, _) = shell.tabs.pin_deck.shuffle.clone().unwrap();
                 assert_eq!(was, TitleTab::Session(first));
             })
             .unwrap();

@@ -275,14 +275,60 @@ impl Conversation {
     pub(crate) fn transcript(&self) -> &Entity<TranscriptView> {
         &self.transcript
     }
-    pub(crate) fn review(&self) -> &Entity<crate::session_review::SessionReview> {
-        &self.review
-    }
     pub(crate) fn input(&self) -> &Entity<input::Input> {
         self.composer.input()
     }
     pub(crate) fn settings(&self) -> &Settings {
         &self.settings
+    }
+    /// Where the session works: its worktree, else its folder.
+    pub(crate) fn working_copy(&self) -> &str {
+        self.settings
+            .worktree_cwd
+            .as_deref()
+            .unwrap_or(&self.summary.cwd)
+    }
+    /// The checkout the session's review reads and undoes in.
+    pub(crate) fn review_checkout(&self, cx: &gpui::App) -> String {
+        self.review.read(cx).session().1.to_owned()
+    }
+    pub(crate) fn set_review_undo_locked(&mut self, locked: bool, cx: &mut Context<Self>) {
+        self.review
+            .update(cx, |review, cx| review.set_undo_locked(locked, cx));
+    }
+    pub(crate) fn composer_focus(&self, cx: &gpui::App) -> gpui::FocusHandle {
+        self.composer.input().focus_handle(cx)
+    }
+    pub(crate) fn draft_is_empty(&self, cx: &gpui::App) -> bool {
+        self.composer.input().read(cx).text().is_empty()
+    }
+    /// Appends `text` to the draft as its own paragraph. Returns false and
+    /// leaves the draft alone while an input method is composing.
+    pub(crate) fn append_to_draft(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        let input = self.composer.input().clone();
+        if input.read(cx).is_composing() {
+            return false;
+        }
+        input.update(cx, |input, cx| {
+            let draft = input.text().to_string();
+            let separator = if draft.is_empty() || draft.ends_with("\n\n") {
+                ""
+            } else if draft.ends_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            };
+            input.set_text(format!("{draft}{separator}{}\n\n", text.trim()), cx);
+        });
+        true
+    }
+    pub(crate) fn apply_preferences(
+        &mut self,
+        prefs: &crate::settings::Preferences,
+        cx: &mut Context<Self>,
+    ) {
+        self.transcript
+            .update(cx, |transcript, cx| transcript.apply_preferences(prefs, cx));
     }
     pub(crate) fn is_busy(&self) -> bool {
         self.turn.busy()

@@ -1,5 +1,6 @@
 use super::{app_views::SurfaceTab, *};
 use crate::search::{Event, SearchView, Sources};
+use gpui::Focusable;
 use monocode_core::search::Target;
 
 pub(super) struct Open {
@@ -37,7 +38,7 @@ impl Shell {
                 .child(crate::modal::scrim("app-search-scrim"))
                 .child(
                     popover("app-search-modal", anchor)
-                        .modal_surface(self.workspace.boxy_layout())
+                        .modal_surface(self.layout_mode().squared())
                         .width(width)
                         .gap(0.)
                         .priority(80)
@@ -174,7 +175,7 @@ impl Shell {
                     live,
                     projects,
                     recent,
-                    classic: self.workspace.boxy_layout(),
+                    classic: self.layout_mode().squared(),
                     panel,
                     logos: self
                         .appearances
@@ -344,6 +345,7 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input;
     use gpui::TestAppContext;
     #[gpui::test]
     fn app_search_restores_draft_and_opens_cross_project_result(cx: &mut TestAppContext) {
@@ -476,7 +478,7 @@ mod tests {
         assert_eq!(search.size.width, px(SELECTED_TAB_MIN_WIDTH));
         window
             .update(visual, |shell, w, cx| {
-                assert_eq!(shell.tab_scroll.max_offset().x, px(0.));
+                assert_eq!(shell.tabs.scroll().max_offset().x, px(0.));
                 shell.cycle(-1, w, cx);
                 assert!(shell.app_search.is_none());
                 assert!(matches!(

@@ -1,4 +1,9 @@
 use super::*;
+use crate::{
+    shell::Shell,
+    store::{Database, locked},
+};
+use gpui::prelude::*;
 use gpui::{TestAppContext, WindowHandle};
 use monocode_core::store::Store;
 use std::sync::mpsc;

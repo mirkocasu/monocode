@@ -9,7 +9,6 @@ use crate::{
     resource_pressure::SessionInfo,
     right_panel::{RightPanel, RightTab},
     theme::*,
-    workspace::TitleTab,
 };
 use gpui::{
     AnyElement, Context, CursorStyle, Entity, MouseButton, MouseDownEvent, Role, StyleRefinement,
@@ -153,73 +152,9 @@ fn panel_button(enabled: bool, dot: bool) -> gpui::Stateful<gpui::Div> {
 impl Shell {
     pub(super) fn classic_titlebar_spans_window(&self, cx: &gpui::App) -> bool {
         cfg!(target_os = "macos")
-            && self.workspace.classic_layout
+            && self.layout_mode().is_classic()
             && !self.workspace.project_rail_open
             && !self.workspace_covered(cx)
-    }
-    /// Switch navigation layouts without changing the new layout's frame style.
-    pub(super) fn toggle_layout(&mut self, cx: &mut Context<Self>) {
-        // Someone leaving the original layout before answering the new-layout
-        // notice has never picked a frame, so they land on the boxy default.
-        // Those who already went through it keep the frame they had.
-        if self.workspace.classic_layout && !self.workspace.new_layout_prompt_dismissed {
-            self.workspace.new_layout_boxy = true;
-            self.workspace.new_layout_prompt_dismissed = true;
-        }
-        self.workspace.classic_layout = !self.workspace.classic_layout;
-        self.project_resize = None;
-        self.layout_changed(cx);
-        self.sync_settings(cx);
-    }
-    /// Flip the Focused layout between its rounded card and boxy frame.
-    /// Classic has no frame choice, so the shortcut does nothing there.
-    pub(super) fn toggle_workspace_style(&mut self, cx: &mut Context<Self>) {
-        if self.workspace.classic_layout {
-            return;
-        }
-        self.workspace.new_layout_boxy = !self.workspace.new_layout_boxy;
-        self.layout_changed(cx);
-        self.sync_settings(cx);
-    }
-    fn sync_footer_layout(&mut self, cx: &mut Context<Self>) {
-        let classic = self.workspace.boxy_layout();
-        self.usage_footer
-            .update(cx, |footer, cx| footer.set_classic(classic, cx));
-        self.resources
-            .update(cx, |monitor, cx| monitor.set_classic(classic, cx));
-    }
-    pub(super) fn layout_changed(&mut self, cx: &mut Context<Self>) {
-        let classic = self.workspace.boxy_layout();
-        if !self.workspace.classic_layout
-            && let Some(view) = self.active_app_view
-        {
-            self.remember_title_tab(TitleTab::App(view));
-        }
-        if !self.workspace.classic_layout
-            && let Some(id) = self
-                .monos
-                .as_ref()
-                .and_then(|m| m.read(cx).active_id().map(str::to_owned))
-        {
-            self.remember_title_tab(self.mono_tab(id));
-            self.reveal_active_tab(cx);
-        }
-        if let Some(search) = &self.app_search {
-            search.view.update(cx, |v, cx| v.set_classic(classic, cx));
-        }
-        self.sync_footer_layout(cx);
-        self.invalidate_chrome(cx);
-        self.drop_peek();
-        if !self.workspace.classic_layout && !self.query.is_empty() {
-            self.query.clear();
-            self.classic_session_search
-                .update(cx, |input, cx| input.set_text(String::new(), cx));
-        }
-        self.sync_right_panel(cx);
-        self.fit_sidebar(cx);
-        self.sync_classic_sidebar_tab();
-        self.save(cx);
-        cx.notify();
     }
     pub(super) fn layout_body(
         &mut self,
@@ -231,7 +166,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         self.sync_footer_layout(cx);
-        if self.workspace.boxy_layout() {
+        if self.layout_mode().squared() {
             return vec![self.classic_body(
                 sidebar_width,
                 right_shown,
@@ -370,7 +305,7 @@ impl Shell {
             .map(|panel| self.right_panel_frame(panel, right_width, full, window, cx));
         let footer = (!self.classic_surface_open(cx)).then(|| self.footer_row(cx));
         let spans_window = self.classic_titlebar_spans_window(cx);
-        let original = self.workspace.classic_layout;
+        let original = self.layout_mode().is_classic();
         let compact_surface = cfg!(target_os = "macos")
             && original
             && !self.workspace.project_rail_open
@@ -391,13 +326,20 @@ impl Shell {
         };
         let show_navigation = !spans_window;
         let navigation = show_navigation.then(|| self.navigation(cx));
-        let corner = (self.settings.is_none() && !original).then(|| self.panel_toggle(window, cx));
+        // The boxy corner holds the panel toggle, or a Mono's own controls.
+        let corner = (self.settings.is_none() && !original).then(|| {
+            if self.mono_active(cx) {
+                self.panel_toggle(window, cx)
+            } else {
+                self.classic_corner(window, cx)
+            }
+        });
         let body = div()
             .flex_1()
             .min_h_0()
             .flex()
             .relative()
-            .when(self.workspace.classic_layout, |d| {
+            .when(self.layout_mode().is_classic(), |d| {
                 d.child(self.project_rail_frame(cx))
             })
             .when(sidebar_width > 0., |d| {
@@ -518,7 +460,7 @@ impl Shell {
     pub(super) fn corner_room(&self, cx: &gpui::App) -> f32 {
         // Client-drawn window controls hold the corner's right end.
         let controls = self.window_controls;
-        if self.workspace.classic_layout && !self.mono_active(cx) {
+        if self.layout_mode().is_classic() && !self.mono_active(cx) {
             return controls;
         }
         if self.mono_active(cx) {
@@ -695,7 +637,7 @@ impl Shell {
             // owns the rule just beyond the sidebar's edge.
             let border = self.project_rail_drawn_width()
                 + self.workspace.sidebar_width()
-                + if self.workspace.boxy_layout() {
+                + if self.layout_mode().squared() {
                     -0.5
                 } else {
                     0.5
@@ -771,7 +713,7 @@ impl Shell {
                                 div()
                                     .relative()
                                     .size_full()
-                                    .child(self.mono_bounds.layout_probe())
+                                    .child(self.panes.mono_view_probe())
                                     .child(monos)
                                     .children(self.drop_hint(super::PaneTarget::MonoView, cx))
                                     .children(linked.map(|notice| {
@@ -797,7 +739,7 @@ impl Shell {
     }
     /// The usage chips with the terminal controls at the far end.
     fn footer_row(&mut self, cx: &mut Context<Self>) -> gpui::Div {
-        let height = if self.workspace.boxy_layout() {
+        let height = if self.layout_mode().squared() {
             28.
         } else {
             30.
@@ -806,7 +748,7 @@ impl Shell {
             .w_full()
             .h(px(30.))
             .flex_shrink_0()
-            .when(!self.workspace.boxy_layout(), |d| {
+            .when(!self.layout_mode().squared(), |d| {
                 d.overflow_hidden().bg(inset_chrome_wash())
             })
             .flex()
@@ -825,7 +767,7 @@ impl Shell {
                         d.child(
                             super::terminals::footer_separator()
                                 .mr(px(super::terminals::FOOTER_GAP + 3.))
-                                .when(!self.workspace.boxy_layout(), |d| d.mb(px(2.))),
+                                .when(!self.layout_mode().squared(), |d| d.mb(px(2.))),
                         )
                     })
                     .children(terminal)
@@ -836,13 +778,13 @@ impl Shell {
         if !self.resources.read(cx).chip_shown() {
             return None;
         }
-        let classic = self.workspace.boxy_layout();
+        let squared = self.layout_mode().squared();
         // The terminal group sits one footer gap on; alone, the chip takes its inset margin.
         let alone = self.app_view_open() || self.workspace.project.is_empty();
         Some(
             div()
                 .flex_shrink_0()
-                .map(|d| match (classic, alone) {
+                .map(|d| match (squared, alone) {
                     (true, true) => d,
                     (true, false) => d.mr(px(super::terminals::FOOTER_GAP)),
                     (false, true) => d.mr(px(6.)).pb(px(2.)),
@@ -895,7 +837,7 @@ impl Shell {
                 .child(crate::modal::scrim("running-work-scrim"))
                 .child(
                     popover("running-work-modal", anchor)
-                        .modal_surface(self.workspace.boxy_layout())
+                        .modal_surface(self.layout_mode().squared())
                         .width(width)
                         .gap(0.)
                         .max_height(viewport.height.as_f32() - 32.)
@@ -962,7 +904,7 @@ mod tests {
             for width in [420., 290., 270., 260., 220., 420.] {
                 window
                     .update(visual, |shell, _, cx| {
-                        shell.workspace.new_layout_boxy = boxy;
+                        shell.workspace.set_boxy_frame(boxy);
                         shell.workspace.set_right_panel_width(width);
                         shell
                             .right_panel
@@ -1025,7 +967,7 @@ mod tests {
         for classic in [false, true] {
             window
                 .update(visual, |shell, _, cx| {
-                    shell.workspace.classic_layout = classic;
+                    shell.workspace.set_classic_layout(classic);
                     assert!(
                         !shell.workspace.right_panel_open,
                         "opening a Mono respects the session's closed sidebar"

@@ -1,4 +1,5 @@
 use super::*;
+use crate::workspace::LayoutMode;
 use gpui::{
     Bounds, MouseButton, TestAppContext, VisualTestContext, WindowBounds, WindowHandle,
     WindowOptions, point, size,
@@ -42,8 +43,11 @@ fn workspace_style_is_only_offered_under_the_new_layout(cx: &mut TestAppContext)
     for classic in [false, true, false] {
         window
             .update(visual, |view, _, cx| {
-                view.ctx.classic = classic;
-                view.ctx.new_layout_boxy = true;
+                view.ctx.layout = if classic {
+                    LayoutMode::Classic
+                } else {
+                    LayoutMode::Boxy
+                };
                 cx.notify();
             })
             .unwrap();

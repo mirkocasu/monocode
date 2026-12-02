@@ -1,5 +1,8 @@
-use super::*;
+use super::{Shell, new_chat_choice, session_loading};
 use crate::accounts::{AccountEvent, AccountUiEvent};
+use crate::store::locked;
+use gpui::Context;
+use monocode_core::provider::Kind;
 impl Shell {
     pub(super) fn observe_accounts(&mut self, cx: &mut Context<Self>) {
         if let Some(data) = crate::accounts::get(cx) {
@@ -179,6 +182,8 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::locked;
+    use monocode_core::provider::Kind;
     use monocode_core::transcript::Role as RowRole;
 
     fn account_switch(cx: &mut gpui::TestAppContext, carry: bool, cold: bool, limited: bool) {
