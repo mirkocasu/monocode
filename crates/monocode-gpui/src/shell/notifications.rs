@@ -181,7 +181,7 @@ impl Shell {
         if ended {
             if chat.notification_was_cancelled()
                 || chat.summary.archived
-                || !self.sessions.contains_key(&id)
+                || !self.sessions.is_live(id)
                 || self
                     .monos
                     .as_ref()
@@ -213,7 +213,7 @@ impl Shell {
         self.notification_state
             .approvals
             .update(cx, |notices, _| notices.remove_session(id));
-        if !self.session_summaries.contains_key(&id) && self.notification_chat(id, cx).is_none() {
+        if !self.sessions.contains(id) && self.notification_chat(id, cx).is_none() {
             let prefix = format!("{id}:");
             self.notification_state
                 .linked_revisions
@@ -448,7 +448,11 @@ impl Shell {
     }
 
     fn notification_chats(&self, cx: &App) -> Vec<Entity<Conversation>> {
-        let mut views: Vec<_> = self.sessions.values().cloned().collect();
+        let mut views: Vec<_> = self
+            .sessions
+            .live_views()
+            .map(|(_, view)| view.clone())
+            .collect();
         if let Some(monos) = &self.monos {
             views.extend(monos.read(cx).all_notification_chats(cx));
         }
@@ -460,7 +464,7 @@ impl Shell {
 
     pub(super) fn notification_chat(&self, id: i64, cx: &App) -> Option<Entity<Conversation>> {
         self.sessions
-            .get(&id)
+            .view(id)
             .cloned()
             .or_else(|| self.monos.as_ref()?.read(cx).notification_entity(id, cx))
     }
@@ -546,7 +550,7 @@ impl Shell {
             .mono_chat_ids
             .iter()
             .copied()
-            .filter(|id| !next_ids.contains(id) && !self.sessions.contains_key(id))
+            .filter(|id| !next_ids.contains(id) && !self.sessions.is_live(*id))
             .collect();
         self.notification_state.mono_chat_ids = next_ids;
         for id in stale {
@@ -670,7 +674,7 @@ impl Shell {
             .iter()
             .filter(|r| r.due_at <= now)
             .filter_map(|r| {
-                let summary = self.session_summaries.get(&r.session_id)?;
+                let summary = self.sessions.summary(r.session_id)?;
                 delivery::allows_path(
                     &prefs.project_notifications,
                     &prefs.notification_projects,
@@ -743,7 +747,7 @@ impl Shell {
     }
 
     pub(super) fn deliver_reminder_notice(&mut self, id: i64, due_at: u64, cx: &mut Context<Self>) {
-        if let Some(summary) = self.session_summaries.get(&id).cloned() {
+        if let Some(summary) = self.sessions.summary(id).cloned() {
             self.dispatch_notice(
                 &summary,
                 "reminders",
@@ -869,30 +873,12 @@ impl Shell {
                 // Habit runs share their live Conversation with the Mono
                 // manager. Adopt that entity so controls answer the running
                 // provider, rather than constructing a disconnected history.
-                if !this.sessions.contains_key(&id)
+                if !this.sessions.is_live(id)
                     && let Some(view) = this.notification_chat(id, cx)
                 {
-                    let summary = view.read(cx).summary.clone();
-                    this.session_summaries.insert(id, summary.clone());
-                    this.session_marks
-                        .insert(id, cx.new(|_| SessionMark::new(summary.provider.clone())));
-                    this.tab_marks
-                        .insert(id, cx.new(|_| SessionMark::tab(summary.provider.clone())));
-                    this.observations.push(cx.subscribe(
-                        &view,
-                        move |this, _, _: &SessionChanged, cx| {
-                            this.refresh_session_mark(id, cx);
-                            this.notification_session_changed(id, cx);
-                            this.invalidate_chrome(cx);
-                            cx.notify();
-                        },
-                    ));
-                    this.sessions.insert(id, view);
-                    if !this.order.contains(&id) {
-                        this.order.push(id);
-                    }
+                    this.wire_session(view, cx);
                 }
-                if this.session_summaries.contains_key(&id) {
+                if this.sessions.contains(id) {
                     // `open` normally dismisses today's due reminder. A stale
                     // OS target must preserve a newer occurrence instead.
                     let newer = match target {
@@ -1252,9 +1238,9 @@ impl Shell {
     }
 
     fn has_linked_sessions(&self, cx: &App) -> bool {
-        self.session_summaries
-            .values()
-            .any(github_activity::has_linked_item)
+        self.sessions
+            .summaries()
+            .any(|(_, s)| github_activity::has_linked_item(s))
             || self
                 .notification_chats(cx)
                 .into_iter()
@@ -1266,10 +1252,10 @@ impl Shell {
             return;
         }
         let mut sessions: HashMap<i64, Session> = self
-            .session_summaries
-            .iter()
+            .sessions
+            .summaries()
             .filter(|(_, s)| github_activity::has_linked_item(s))
-            .map(|(&id, s)| (id, s.clone()))
+            .map(|(id, s)| (id, s.clone()))
             .collect();
         for view in self.notification_chats(cx) {
             let summary = &view.read(cx).summary;
@@ -1382,7 +1368,7 @@ impl Shell {
             .iter()
             .filter(|(_, card)| self.linked_activity_allowed(card))
             .map(|(&id, _)| {
-                let can_cleanup = self.session_summaries.get(&id).is_some_and(|s| !s.archived);
+                let can_cleanup = self.sessions.summary(id).is_some_and(|s| !s.archived);
                 (id, can_cleanup)
             })
             .collect();
@@ -1426,11 +1412,7 @@ impl Shell {
             LinkedActivityEvent::OpenUrl(url) => cx.open_url(&url),
             LinkedActivityEvent::OpenDiscussion(id) => {
                 // A native threaded discussion pane is not implemented yet.
-                if let Some(item) = self
-                    .session_summaries
-                    .get(&id)
-                    .and_then(|s| s.work_item.as_ref())
-                {
+                if let Some(item) = self.sessions.summary(id).and_then(|s| s.work_item.as_ref()) {
                     cx.open_url(&item.url);
                 }
             }
@@ -1846,7 +1828,7 @@ mod tests {
         };
         window
             .update(visual, |shell, _, cx| {
-                if let Some(summary) = shell.session_summaries.get_mut(&a) {
+                if let Some(summary) = shell.sessions.summary_mut(a) {
                     summary.work_item = Some(item.clone());
                 }
                 let chat = shell.sessions[&a].clone();
@@ -1873,6 +1855,46 @@ mod tests {
                     shell.notification_state.probe.linked_polls, 1,
                     "active linked polling must not re-wake on every SessionChanged"
                 );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn adopted_mono_notification_session_receives_full_shell_wiring(cx: &mut TestAppContext) {
+        let (window, _, _) = crate::shell::tests::window(cx);
+        let (id, view) = window
+            .update(cx, |shell, window, cx| {
+                let summary = locked(&shell.store)
+                    .unwrap()
+                    .create("codex", "/work/habit")
+                    .unwrap();
+                let id = summary.id;
+                let store = shell.store.clone();
+                let view = cx.new(|cx| Conversation::new(summary, store, cx));
+                assert!(!shell.sessions.is_live(id));
+                shell.wire_session(view.clone(), cx);
+                assert!(shell.sessions.is_live(id));
+                assert!(shell.order.contains(&id));
+                shell.open(id, window, cx);
+                (id, view)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        view.update(cx, |chat, cx| {
+            chat.settings.worktree_cwd = Some("/work/habit-wt".into());
+            cx.emit(crate::conversation::SessionChanged);
+            cx.emit(crate::conversation::ChooseFolder(
+                crate::ui::AnchorSlot::default(),
+            ));
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                assert_eq!(
+                    shell.sessions.worktree(id).flatten(),
+                    Some("/work/habit-wt")
+                );
+                assert!(shell.folder_picker.is_some());
             })
             .unwrap();
     }

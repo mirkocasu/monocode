@@ -36,6 +36,8 @@ pub(crate) const VISUALS_RETAINED: usize = 8;
 /// more than this many, or their estimated weight passes the byte budget.
 pub(crate) const INACTIVE_HISTORIES: usize = 8;
 pub(crate) const INACTIVE_HISTORY_BYTES: usize = 32 << 20;
+/// Closed idle conversations kept warm before dropping the entity and its observers.
+pub(crate) const INACTIVE_CONVERSATIONS: usize = 8;
 /// A history's weight is its source text times this, for the copies the
 /// parsed and presented rows hold.
 pub(crate) const HISTORY_COPIES: usize = 4;

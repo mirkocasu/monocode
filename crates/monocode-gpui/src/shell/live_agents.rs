@@ -56,8 +56,8 @@ impl Shell {
             .order
             .iter()
             .filter_map(|id| {
-                let view = self.sessions.get(id)?.read(cx);
-                let done = !view.busy && self.unseen_finished.contains(id);
+                let view = self.sessions.view(*id)?.read(cx);
+                let done = !view.busy && self.sessions.is_unseen_finished(*id);
                 if view.summary.archived || !(view.responding() || done) {
                     return None;
                 }
@@ -97,8 +97,6 @@ impl Shell {
             Vec::new()
         };
         let shown = agents.len() >= LIVE_AGENT_MIN;
-        self.live_marks
-            .retain(|id, _| shown && agents.iter().any(|a| a.id == *id && !a.done));
         let ticking = shown && agents.iter().any(|a| !a.done && a.started_at.is_some());
         let now = monocode_core::time::now_ms();
         self.live_next_change = agents
@@ -272,25 +270,13 @@ impl Shell {
                 .text_color(rgb(crate::ui::SUCCESS))
                 .into_any_element()
         } else {
-            let provider = agent.provider.clone();
-            let mark = self
-                .live_marks
-                .entry(id)
-                .or_insert_with(|| {
-                    cx.new(|cx| {
-                        let mut mark = SessionMark::tab(provider.clone());
-                        mark.set(&provider, MarkState::Working, cx);
-                        mark
-                    })
-                })
-                .clone();
             div()
                 .size(px(12.))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(mark)
+                .child(crate::ui::live::spinner(crate::pulse::Rate::Smooth))
                 .into_any_element()
         };
         let label = [

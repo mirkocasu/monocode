@@ -11,7 +11,12 @@ impl Shell {
             return;
         }
         self.refresh_remote_projects(cx);
-        for view in self.sessions.values() {
+        let views: Vec<_> = self
+            .sessions
+            .live_views()
+            .map(|(_, view)| view.clone())
+            .collect();
+        for view in views {
             view.update(cx, |view, cx| view.poll_remote(cx));
         }
     }
@@ -73,16 +78,14 @@ impl Shell {
                             .iter()
                             .copied()
                             .filter(|id| {
-                                this.session_summaries
-                                    .get(id)
+                                this.sessions
+                                    .summary(*id)
                                     .is_some_and(|s| s.cwd == project && !retained.contains(id))
                             })
                             .collect();
                         changed |= !removed.is_empty();
                         for id in removed {
-                            this.remote_marks.remove(&id);
-                            this.order.retain(|existing| *existing != id);
-                            if let Some(view) = this.sessions.get(&id) {
+                            if let Some(view) = this.sessions.view(id).cloned() {
                                 view.update(cx, |view, cx| {
                                     view.remote_connection_error(
                                         "This conversation was deleted on the host.",
@@ -93,12 +96,10 @@ impl Shell {
                             // Open tabs retain an explanatory placeholder. A stale
                             // tab must not be rebound to a new host conversation.
                             if this.workspace.tab_of(id).is_none() {
-                                this.session_summaries.remove(&id);
-                                this.sessions.remove(&id);
-                                this.notification_state
-                                    .github
-                                    .update(cx, |feed, cx| feed.remove_session(id, cx));
-                                this.forget_notification_session(id, cx);
+                                this.forget_session(id, cx);
+                            } else {
+                                this.sessions.clear_remote_mark(id);
+                                this.order.retain(|existing| *existing != id);
                             }
                         }
                         let mut has_linked = false;
@@ -106,17 +107,10 @@ impl Shell {
                             let id = summary.id;
                             has_linked |=
                                 crate::notifications::github_activity::has_linked_item(&summary);
-                            changed |= this.remote_marks.insert(id, (running, waiting))
-                                != Some((running, waiting));
-                            changed |= if draft {
-                                this.draft_sessions.insert(id)
-                            } else {
-                                this.draft_sessions.remove(&id)
-                            };
-                            if !this.session_summaries.contains_key(&id) {
+                            if !this.sessions.contains(id) {
                                 this.order.push(id);
                             }
-                            if let Some(view) = this.sessions.get(&id) {
+                            if let Some(view) = this.sessions.view(id).cloned() {
                                 view.update(cx, |view, cx| {
                                     if !view.busy {
                                         if view.summary != summary {
@@ -131,8 +125,11 @@ impl Shell {
                                     }
                                 });
                             }
-                            changed |=
-                                this.session_summaries.insert(id, summary.clone()) != Some(summary);
+                            let prev_summary = this.sessions.summary(id).cloned();
+                            this.sessions.register_summary(summary.clone());
+                            changed |= prev_summary != Some(summary);
+                            changed |= this.sessions.set_remote_mark(id, (running, waiting));
+                            changed |= this.sessions.set_draft(id, draft);
                         }
                         if changed {
                             this.sync_reminder_notices(cx);
@@ -150,9 +147,8 @@ impl Shell {
                         // A transient disconnect retains the last host index.
                         // The active conversation exposes the error and Retry, when
                         // it is one of the project that failed.
-                        if let Some(id) = this.workspace.active
-                            && let Some(view) =
-                                this.sessions.get(&this.workspace.session_for_pane(id))
+                        if let Some(id) = this.active_session()
+                            && let Some(view) = this.sessions.view(id).cloned()
                             && view.read(cx).summary.cwd == failed_project
                         {
                             view.update(cx, |view, cx| view.remote_connection_error(&error, cx));

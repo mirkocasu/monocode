@@ -79,8 +79,8 @@ impl Shell {
 
     pub(super) fn pane_in_project_scope(&self, id: i64, project: &str, cx: &App) -> bool {
         let session = self.workspace.session_for_pane(id);
-        self.session_summaries.contains_key(&session)
-            && self.session_metadata(session, cx).summary.cwd == project
+        self.session_metadata(session, cx)
+            .is_some_and(|m| m.summary.cwd == project)
             && self.in_worktree_scope(id, cx)
     }
 

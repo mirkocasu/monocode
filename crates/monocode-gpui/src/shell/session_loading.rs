@@ -4,7 +4,7 @@ use super::*;
 pub(super) struct Metadata<'a> {
     pub summary: &'a Session,
     pub busy: bool,
-    live: Option<&'a Conversation>,
+    pub live: Option<&'a Conversation>,
     draft: bool,
     remote_waiting: bool,
 }
@@ -24,17 +24,483 @@ impl Metadata<'_> {
     }
 }
 
-impl Shell {
-    pub(super) fn session_metadata<'a>(&'a self, id: i64, cx: &'a App) -> Metadata<'a> {
-        let live = self.sessions.get(&id).map(|view| view.read(cx));
-        Metadata {
-            summary: live.map_or_else(|| &self.session_summaries[&id], |v| &v.summary),
-            busy: live.is_some_and(|v| v.busy)
-                || self.remote_marks.get(&id).is_some_and(|state| state.0),
-            live,
-            draft: self.draft_sessions.contains(&id),
-            remote_waiting: self.remote_marks.get(&id).is_some_and(|state| state.1),
+pub(super) struct SessionMarks {
+    pub(super) sidebar: Entity<crate::session_mark::SessionMark>,
+    pub(super) tab: Entity<crate::session_mark::SessionMark>,
+}
+
+pub(super) struct SessionEntry {
+    pub(super) summary: Session,
+    pub(super) view: Option<Entity<Conversation>>,
+    subscriptions: Vec<Subscription>,
+    pub(super) marks: Option<SessionMarks>,
+    pub(super) draft: bool,
+    pub(super) busy: bool,
+    pub(super) unseen_finished: bool,
+    pub(super) remote_mark: Option<(bool, bool)>,
+    pub(super) worktree: Option<Option<String>>,
+    pub(super) details: Option<monocode_core::store::MobileSessionMetadata>,
+    pub(super) sidebar_hidden: bool,
+    pub(super) history_recency: u64,
+    pub(super) orchestration: Option<super::orchestration::Run>,
+    pub(super) orchestration_summary: Option<monocode_core::orchestration::Summary>,
+    pub(super) started_by: Option<i64>,
+}
+
+impl SessionEntry {
+    fn new(summary: Session) -> Self {
+        Self {
+            summary,
+            view: None,
+            subscriptions: Vec::new(),
+            marks: None,
+            draft: false,
+            busy: false,
+            unseen_finished: false,
+            remote_mark: None,
+            worktree: None,
+            details: None,
+            sidebar_hidden: false,
+            history_recency: 0,
+            orchestration: None,
+            orchestration_summary: None,
+            started_by: None,
         }
+    }
+}
+
+/// Single registry for per-session state, live conversation handles and their
+/// subscriptions. Dropping a session here releases all of them together.
+#[derive(Default)]
+pub(super) struct SessionRegistry {
+    entries: HashMap<i64, SessionEntry>,
+    live_ids: HashSet<i64>,
+    pending_drafts: HashSet<i64>,
+    pending_sidebar_hidden: HashSet<i64>,
+    pending_worktrees: HashMap<i64, Option<String>>,
+    pending_details: HashMap<i64, monocode_core::store::MobileSessionMetadata>,
+    pending_orchestration_summaries: HashMap<i64, monocode_core::orchestration::Summary>,
+    pending_started_by: HashMap<i64, i64>,
+}
+
+impl SessionRegistry {
+    pub(super) fn from_metadata(
+        metadata: monocode_core::store::SessionSidebarMetadata,
+    ) -> (
+        Self,
+        HashMap<String, monocode_core::session_groups::Groups>,
+        Vec<monocode_core::store::Reminder>,
+    ) {
+        let registry = Self {
+            entries: HashMap::new(),
+            live_ids: HashSet::new(),
+            pending_drafts: metadata.drafts,
+            pending_sidebar_hidden: metadata.sidebar_hidden,
+            pending_worktrees: metadata.worktrees,
+            pending_details: metadata.details,
+            pending_orchestration_summaries: metadata.orchestrations,
+            pending_started_by: metadata.started_by,
+        };
+        (registry, metadata.groups, metadata.reminders)
+    }
+
+    pub(super) fn register_summary(&mut self, summary: Session) {
+        let id = summary.id;
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.summary = summary;
+            return;
+        }
+        let mut entry = SessionEntry::new(summary);
+        if self.pending_drafts.remove(&id) {
+            entry.draft = true;
+        }
+        if self.pending_sidebar_hidden.remove(&id) {
+            entry.sidebar_hidden = true;
+        }
+        if let Some(worktree) = self.pending_worktrees.remove(&id) {
+            entry.worktree = Some(worktree);
+        }
+        if let Some(details) = self.pending_details.remove(&id) {
+            entry.details = Some(details);
+        }
+        if let Some(summary) = self.pending_orchestration_summaries.remove(&id) {
+            entry.orchestration_summary = Some(summary);
+        }
+        if let Some(parent) = self.pending_started_by.remove(&id) {
+            entry.started_by = Some(parent);
+        }
+        self.entries.insert(id, entry);
+    }
+
+    pub(super) fn wire_view(
+        &mut self,
+        id: i64,
+        view: Entity<Conversation>,
+        marks: SessionMarks,
+        subscriptions: Vec<Subscription>,
+    ) {
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return;
+        };
+        entry.view = Some(view);
+        entry.marks = Some(marks);
+        entry.subscriptions = subscriptions;
+        self.live_ids.insert(id);
+    }
+
+    pub(super) fn evict_view(&mut self, id: i64, cx: &App) -> bool {
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return false;
+        };
+        let Some(view) = entry.view.take() else {
+            return false;
+        };
+        {
+            let chat = view.read(cx);
+            entry.summary = chat.summary.clone();
+            entry.draft = chat.has_saved_draft();
+            entry.worktree = Some(chat.settings.worktree_cwd.clone());
+        }
+        entry.subscriptions.clear();
+        entry.marks = None;
+        self.live_ids.remove(&id);
+        true
+    }
+
+    pub(super) fn forget(&mut self, id: i64) {
+        self.entries.remove(&id);
+        self.live_ids.remove(&id);
+        self.pending_drafts.remove(&id);
+        self.pending_sidebar_hidden.remove(&id);
+        self.pending_worktrees.remove(&id);
+        self.pending_details.remove(&id);
+        self.pending_orchestration_summaries.remove(&id);
+        self.pending_started_by.remove(&id);
+        for entry in self.entries.values_mut() {
+            if entry.started_by == Some(id) {
+                entry.started_by = None;
+            }
+        }
+        self.pending_started_by.retain(|_, parent| *parent != id);
+    }
+
+    pub(super) fn contains(&self, id: i64) -> bool {
+        self.entries.contains_key(&id)
+    }
+
+    pub(super) fn is_live(&self, id: i64) -> bool {
+        self.live_ids.contains(&id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn live_count(&self) -> usize {
+        self.live_ids.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn summary_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(super) fn view(&self, id: i64) -> Option<&Entity<Conversation>> {
+        self.entries.get(&id).and_then(|entry| entry.view.as_ref())
+    }
+
+    pub(super) fn live_views(&self) -> impl Iterator<Item = (i64, &Entity<Conversation>)> {
+        self.live_ids.iter().filter_map(|&id| {
+            self.entries
+                .get(&id)
+                .and_then(|entry| entry.view.as_ref().map(|view| (id, view)))
+        })
+    }
+
+    pub(super) fn summary(&self, id: i64) -> Option<&Session> {
+        self.entries.get(&id).map(|entry| &entry.summary)
+    }
+
+    pub(super) fn summary_mut(&mut self, id: i64) -> Option<&mut Session> {
+        self.entries.get_mut(&id).map(|entry| &mut entry.summary)
+    }
+
+    pub(super) fn summaries(&self) -> impl Iterator<Item = (i64, &Session)> {
+        self.entries.iter().map(|(&id, entry)| (id, &entry.summary))
+    }
+
+    pub(super) fn summary_ids(&self) -> impl Iterator<Item = i64> + '_ {
+        self.entries.keys().copied()
+    }
+
+    pub(super) fn marks(&self, id: i64) -> Option<&SessionMarks> {
+        self.entries.get(&id).and_then(|entry| entry.marks.as_ref())
+    }
+
+    pub(super) fn sidebar_mark(
+        &self,
+        id: i64,
+    ) -> Option<&Entity<crate::session_mark::SessionMark>> {
+        self.marks(id).map(|marks| &marks.sidebar)
+    }
+
+    pub(super) fn tab_mark(&self, id: i64) -> Option<&Entity<crate::session_mark::SessionMark>> {
+        self.marks(id).map(|marks| &marks.tab)
+    }
+
+    pub(super) fn is_draft(&self, id: i64) -> bool {
+        self.entries
+            .get(&id)
+            .map_or_else(|| self.pending_drafts.contains(&id), |entry| entry.draft)
+    }
+
+    pub(super) fn set_draft(&mut self, id: i64, draft: bool) -> bool {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            let changed = entry.draft != draft;
+            entry.draft = draft;
+            changed
+        } else if draft {
+            self.pending_drafts.insert(id)
+        } else {
+            self.pending_drafts.remove(&id)
+        }
+    }
+
+    pub(super) fn set_busy(&mut self, id: i64, busy: bool) -> bool {
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return false;
+        };
+        let prev = entry.busy;
+        entry.busy = busy;
+        prev
+    }
+
+    pub(super) fn is_unseen_finished(&self, id: i64) -> bool {
+        self.entries
+            .get(&id)
+            .is_some_and(|entry| entry.unseen_finished)
+    }
+
+    pub(super) fn set_unseen_finished(&mut self, id: i64, unseen: bool) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.unseen_finished = unseen;
+        }
+    }
+
+    pub(super) fn set_remote_mark(&mut self, id: i64, mark: (bool, bool)) -> bool {
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return false;
+        };
+        let changed = entry.remote_mark != Some(mark);
+        entry.remote_mark = Some(mark);
+        changed
+    }
+
+    pub(super) fn clear_remote_mark(&mut self, id: i64) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.remote_mark = None;
+        }
+    }
+
+    pub(super) fn remote_busy_ids(&self) -> impl Iterator<Item = i64> + '_ {
+        self.entries
+            .iter()
+            .filter_map(|(&id, entry)| entry.remote_mark.is_some_and(|state| state.0).then_some(id))
+    }
+
+    pub(super) fn worktree(&self, id: i64) -> Option<Option<&str>> {
+        self.entries
+            .get(&id)
+            .and_then(|entry| entry.worktree.as_ref().map(|w| w.as_deref()))
+            .or_else(|| self.pending_worktrees.get(&id).map(|w| w.as_deref()))
+    }
+
+    pub(super) fn set_worktree(&mut self, id: i64, worktree: Option<String>) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.worktree = Some(worktree);
+        } else {
+            self.pending_worktrees.insert(id, worktree);
+        }
+    }
+
+    pub(super) fn details(&self, id: i64) -> Option<&monocode_core::store::MobileSessionMetadata> {
+        self.entries
+            .get(&id)
+            .and_then(|entry| entry.details.as_ref())
+            .or_else(|| self.pending_details.get(&id))
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_details(
+        &mut self,
+        id: i64,
+        details: monocode_core::store::MobileSessionMetadata,
+    ) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.details = Some(details);
+        } else {
+            self.pending_details.insert(id, details);
+        }
+    }
+
+    pub(super) fn is_sidebar_hidden(&self, id: i64) -> bool {
+        self.entries
+            .get(&id)
+            .is_some_and(|entry| entry.sidebar_hidden)
+            || self.pending_sidebar_hidden.contains(&id)
+    }
+
+    pub(super) fn set_sidebar_hidden(&mut self, id: i64, hidden: bool) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.sidebar_hidden = hidden;
+        } else if hidden {
+            self.pending_sidebar_hidden.insert(id);
+        } else {
+            self.pending_sidebar_hidden.remove(&id);
+        }
+    }
+
+    pub(super) fn recency(&self, id: i64) -> u64 {
+        self.entries
+            .get(&id)
+            .map_or(0, |entry| entry.history_recency)
+    }
+
+    pub(super) fn mark_recency(&mut self, id: i64, tick: u64) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.history_recency = tick;
+        }
+    }
+
+    pub(super) fn orchestration(&self, id: i64) -> Option<&super::orchestration::Run> {
+        self.entries
+            .get(&id)
+            .and_then(|entry| entry.orchestration.as_ref())
+    }
+
+    pub(super) fn orchestration_mut(&mut self, id: i64) -> Option<&mut super::orchestration::Run> {
+        self.entries
+            .get_mut(&id)
+            .and_then(|entry| entry.orchestration.as_mut())
+    }
+
+    pub(super) fn insert_orchestration(&mut self, id: i64, run: super::orchestration::Run) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.orchestration = Some(run);
+        }
+    }
+
+    pub(super) fn remove_orchestration(&mut self, id: i64) -> Option<super::orchestration::Run> {
+        self.entries
+            .get_mut(&id)
+            .and_then(|entry| entry.orchestration.take())
+    }
+
+    pub(super) fn orchestration_leads_for(&self, id: i64) -> Vec<i64> {
+        self.entries
+            .iter()
+            .filter_map(|(&lead, entry)| {
+                let run = entry.orchestration.as_ref()?;
+                (lead == id || run.has_worker(id)).then_some(lead)
+            })
+            .collect()
+    }
+
+    pub(super) fn orchestration_uses_cwd(&self, cwd: &str) -> bool {
+        self.entries
+            .values()
+            .filter_map(|entry| entry.orchestration.as_ref())
+            .any(|run| run.uses_cwd(cwd))
+    }
+
+    pub(super) fn is_live_orchestration_worker(&self, id: i64) -> bool {
+        self.entries
+            .values()
+            .filter_map(|entry| entry.orchestration.as_ref())
+            .any(|run| run.has_worker(id))
+    }
+
+    pub(super) fn orchestration_summary(
+        &self,
+        id: i64,
+    ) -> Option<&monocode_core::orchestration::Summary> {
+        self.entries
+            .get(&id)
+            .and_then(|entry| entry.orchestration_summary.as_ref())
+            .or_else(|| self.pending_orchestration_summaries.get(&id))
+    }
+
+    pub(super) fn set_orchestration_summary(
+        &mut self,
+        id: i64,
+        summary: monocode_core::orchestration::Summary,
+    ) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.orchestration_summary = Some(summary);
+        } else {
+            self.pending_orchestration_summaries.insert(id, summary);
+        }
+    }
+
+    pub(super) fn orchestration_summaries(
+        &self,
+    ) -> impl Iterator<Item = (i64, &monocode_core::orchestration::Summary)> {
+        self.entries
+            .iter()
+            .filter_map(|(&id, entry)| entry.orchestration_summary.as_ref().map(|s| (id, s)))
+            .chain(
+                self.pending_orchestration_summaries
+                    .iter()
+                    .map(|(&id, s)| (id, s)),
+            )
+    }
+
+    pub(super) fn is_orchestration_worker(&self, id: i64) -> bool {
+        self.orchestration_summaries()
+            .any(|(_, s)| s.tasks.iter().any(|t| t.session == Some(id)))
+    }
+
+    pub(super) fn started_by(&self, id: i64) -> Option<i64> {
+        self.entries
+            .get(&id)
+            .and_then(|entry| entry.started_by)
+            .or_else(|| self.pending_started_by.get(&id).copied())
+    }
+
+    pub(super) fn set_started_by(&mut self, id: i64, parent: i64) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.started_by = Some(parent);
+        } else {
+            self.pending_started_by.insert(id, parent);
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Index<&i64> for SessionRegistry {
+    type Output = Entity<Conversation>;
+    fn index(&self, id: &i64) -> &Self::Output {
+        self.view(*id).expect("missing live session in test")
+    }
+}
+
+impl Shell {
+    pub(super) fn session_metadata<'a>(&'a self, id: i64, cx: &'a App) -> Option<Metadata<'a>> {
+        let entry = self.sessions.entries.get(&id)?;
+        let live = entry.view.as_ref().map(|view| view.read(cx));
+        Some(Metadata {
+            summary: live.map_or(&entry.summary, |v| &v.summary),
+            busy: live.is_some_and(|v| v.busy) || entry.remote_mark.is_some_and(|state| state.0),
+            live,
+            draft: entry.draft,
+            remote_waiting: entry.remote_mark.is_some_and(|state| state.1),
+        })
+    }
+    pub(super) fn is_blank_session(&self, id: i64, cx: &App) -> bool {
+        self.session_metadata(id, cx).is_some_and(|s| {
+            !s.summary.archived
+                && !s.summary.has_messages
+                && !s.busy
+                && !s.has_saved_draft()
+                && s.live.is_none_or(|v| v.input.read(cx).text().is_empty())
+        }) && self.review_state(id, cx).is_none_or(|r| r.tabs.is_empty())
     }
     /// Opening and explicit previews materialize chats; enumerating or scrolling
     /// history only reads summaries. Restored background tabs stay metadata-only.
@@ -43,32 +509,82 @@ impl Shell {
         id: i64,
         cx: &mut Context<Self>,
     ) -> Option<Entity<Conversation>> {
-        if let Some(view) = self.sessions.get(&id) {
+        if let Some(view) = self.sessions.view(id) {
             let view = view.clone();
             self.arm_mobile_watches_for_session(id, cx);
             return Some(view);
         }
-        let summary = self.session_summaries.get(&id)?.clone();
+        let summary = self.sessions.summary(id)?.clone();
         self.add_loaded(summary, cx);
-        self.sessions.get(&id).cloned()
+        self.sessions.view(id).cloned()
     }
     pub(super) fn trim_session_histories(&mut self, shown: &HashSet<i64>, cx: &mut Context<Self>) {
-        use crate::memory_policy::{INACTIVE_HISTORIES, INACTIVE_HISTORY_BYTES};
+        use crate::memory_policy::{
+            INACTIVE_CONVERSATIONS, INACTIVE_HISTORIES, INACTIVE_HISTORY_BYTES,
+        };
+        let open: HashSet<i64> = self.workspace.iter_open_sessions().collect();
         let preview = self.session_preview.as_ref().map(|p| p.id);
+        let mut evictable: Vec<(i64, u64, Entity<Conversation>)> = self
+            .sessions
+            .live_views()
+            .filter_map(|(id, view)| {
+                let chat = view.read(cx);
+                let in_mono = self.monos.as_ref().is_some_and(|m| {
+                    let m = m.read(cx);
+                    m.is_mono_session(id)
+                        || m.routed_session() == Some(id)
+                        || m.notification_entity(id, cx).is_some()
+                });
+                let pinned_by_shell = open.contains(&id)
+                    || shown.contains(&id)
+                    || preview == Some(id)
+                    || in_mono
+                    || self.sessions.orchestration(id).is_some()
+                    || self.sessions.is_live_orchestration_worker(id)
+                    || self.deleting.contains(&id)
+                    || self.archiving.contains(&id)
+                    || self.automation_state.has_active_session(id)
+                    || self.pending_review.as_ref().is_some_and(|(p, _)| *p == id)
+                    || self.pending_folder.as_ref().is_some_and(|(p, _)| *p == id)
+                    || self.folder_picker.as_ref().is_some_and(|p| p.session == id)
+                    || self.renaming.as_ref().is_some_and(|r| {
+                        r.target == super::session_groups::RenameTarget::Session(id)
+                    });
+                let idle = !chat.busy
+                    && !chat.needs_approval()
+                    && !chat.responding()
+                    && !chat.external_submission_pending(cx)
+                    && chat.available_for_managed_run(cx)
+                    && chat.mono.is_none()
+                    && chat.orchestration_plan.is_none()
+                    && chat.orchestration_progress.is_none()
+                    && chat.settings.usage_limit.is_none();
+                (!pinned_by_shell && idle).then(|| (id, self.sessions.recency(id), view.clone()))
+            })
+            .collect();
+        if evictable.len() > INACTIVE_CONVERSATIONS {
+            evictable.sort_unstable_by_key(|&(id, recency, _)| (recency, id));
+            let mut remaining = evictable.len();
+            for (id, _, view) in evictable {
+                if remaining <= INACTIVE_CONVERSATIONS {
+                    break;
+                }
+                let ok = view.update(cx, |chat, cx| {
+                    !chat.history_loaded() || chat.unload_history(cx)
+                });
+                if ok && self.sessions.evict_view(id, cx) {
+                    self.invalidate_mobile_watch_saved(id);
+                    remaining -= 1;
+                }
+            }
+        }
         let mut inactive: Vec<_> = self
             .sessions
-            .values()
-            .filter_map(|view| {
+            .live_views()
+            .filter_map(|(id, view)| {
                 let chat = view.read(cx);
-                let id = chat.summary.id;
                 (!shown.contains(&id) && preview != Some(id) && !chat.busy && chat.history_loaded())
-                    .then(|| {
-                        (
-                            id,
-                            self.history_recency.get(&id).copied().unwrap_or(0),
-                            chat.history_weight(cx),
-                        )
-                    })
+                    .then(|| (id, self.sessions.recency(id), chat.history_weight(cx)))
             })
             .collect();
         inactive.sort_unstable_by_key(|&(id, recency, _)| (recency, id));
@@ -78,7 +594,7 @@ impl Shell {
             if count <= INACTIVE_HISTORIES && bytes <= INACTIVE_HISTORY_BYTES {
                 break;
             }
-            let view = self.sessions.get(&id).cloned();
+            let view = self.sessions.view(id).cloned();
             if view.is_some_and(|view| view.update(cx, |chat, cx| chat.unload_history(cx))) {
                 self.invalidate_mobile_watch_saved(id);
                 count -= 1;
@@ -136,6 +652,26 @@ pub(super) fn start_effort(
     }
 }
 
+#[derive(Default)]
+pub(super) struct NewSessionOverrides {
+    pub title: Option<String>,
+    pub work_item: Option<monocode_core::session_groups::WorkItem>,
+    pub automation_id: Option<String>,
+    pub access: Option<monocode_core::agent::AccessMode>,
+    pub account: Option<monocode_core::accounts::Profile>,
+    pub effort: Option<Option<String>>,
+    pub fast: Option<bool>,
+    pub service_tier: Option<Option<String>>,
+    pub thinking: Option<Option<bool>>,
+    pub model_settings: Option<std::collections::HashMap<String, String>>,
+    pub merge_model_settings: bool,
+    pub new_worktree: bool,
+    pub worktree_base: Option<String>,
+    pub worktree_cwd: Option<String>,
+    pub base_settings: Option<monocode_core::agent::Settings>,
+    pub clear_modes: bool,
+}
+
 /// The user's defaults for a new session: provider, model, access, effort and
 /// account. Read on the UI thread, applied with the store in the background,
 /// so every way of starting a session (new tab, split) begins the same way.
@@ -161,12 +697,29 @@ impl NewSessionDefaults {
         }
     }
 
-    /// Create the session and save its starting settings.
     pub(super) fn create(
         self,
         store: &monocode_core::store::Store,
         cwd: &str,
         worktree_cwd: Option<String>,
+    ) -> Result<(Session, monocode_core::agent::Settings), String> {
+        self.create_with(
+            store,
+            cwd,
+            NewSessionOverrides {
+                worktree_cwd,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Create the session and save its starting settings, applying any
+    /// caller-specific overrides over the user's defaults.
+    pub(super) fn create_with(
+        self,
+        store: &monocode_core::store::Store,
+        cwd: &str,
+        overrides: NewSessionOverrides,
     ) -> Result<(Session, monocode_core::agent::Settings), String> {
         let Self {
             kind,
@@ -175,21 +728,85 @@ impl NewSessionDefaults {
             access,
             effort,
         } = self;
-        let summary = store.create(kind.id(), cwd)?;
-        let mut settings = new_session_settings(
-            store.desktop_preferences().session_defaults(kind.id(), cwd),
-            model,
-        );
-        settings.access = access;
-        start_effort(kind, &mut settings, effort);
-        settings.account = account;
-        settings.worktree_cwd = worktree_cwd;
+        let mut summary = store.create(kind.id(), cwd)?;
+        if let Some(title) = overrides.title {
+            store.title(summary.id, &title)?;
+            summary.title = title;
+        }
+        if let Some(automation_id) = overrides.automation_id {
+            store.set_automation_id(summary.id, &automation_id)?;
+        }
+        if let Some(item) = overrides.work_item {
+            store.set_work_item(summary.id, Some(&item))?;
+            summary.work_item = Some(item);
+        }
+        let mut settings = if let Some(base) = overrides.base_settings {
+            base
+        } else {
+            let mut settings = new_session_settings(
+                store.desktop_preferences().session_defaults(kind.id(), cwd),
+                model,
+            );
+            settings.access = overrides.access.unwrap_or(access);
+            settings.account = overrides.account.unwrap_or(account);
+            let mut chosen = None;
+            if let Some(mut extra) = overrides.model_settings {
+                if overrides.merge_model_settings {
+                    chosen = chosen_effort(&mut extra);
+                    if let Some(fast) = extra.remove("fast") {
+                        settings.fast = fast == "true";
+                    }
+                    if let Some(thinking) = extra.remove("thinking") {
+                        settings.thinking = Some(thinking == "true");
+                    }
+                    settings.model_settings.extend(extra);
+                } else {
+                    settings.model_settings = extra;
+                }
+            }
+            let next_effort = match overrides.effort {
+                Some(explicit) => explicit,
+                None => chosen.or(effort),
+            };
+            start_effort(kind, &mut settings, next_effort);
+            if let Some(fast) = overrides.fast {
+                settings.fast = fast;
+            }
+            if let Some(service_tier) = overrides.service_tier {
+                settings.service_tier = service_tier;
+            }
+            if let Some(thinking) = overrides.thinking {
+                settings.thinking = thinking;
+            }
+            settings
+        };
+        if overrides.clear_modes {
+            settings.plan = false;
+            settings.operator = false;
+            settings.orchestrator = false;
+        }
+        if overrides.new_worktree {
+            settings.new_worktree = true;
+        }
+        if let Some(base) = overrides.worktree_base {
+            settings.worktree_base = Some(base);
+        }
+        if let Some(worktree) = overrides.worktree_cwd {
+            settings.worktree_cwd = Some(worktree);
+        }
         if settings.model.is_some()
             || settings.effort.is_some()
             || !settings.model_settings.is_empty()
+            || settings.fast
+            || settings.service_tier.is_some()
+            || settings.thinking.is_some()
+            || settings.new_worktree
+            || settings.worktree_base.is_some()
             || settings.worktree_cwd.is_some()
             || settings.account.id != monocode_core::accounts::DEFAULT
-            || access != Default::default()
+            || settings.access != Default::default()
+            || settings.handoff.is_some()
+            || settings.revision != 0
         {
             store.save_agent_settings(summary.id, &settings)?;
         }
@@ -260,7 +877,7 @@ mod tests {
         });
         window
             .update(cx, |shell, _, cx| {
-                let entities = shell.sessions.len();
+                let entities = shell.sessions.live_count();
                 assert_eq!(shell.sidebar_session_ids(cx).len(), 7);
                 shell.worktree_focus.insert(
                     "/work/project".into(),
@@ -293,7 +910,7 @@ mod tests {
                 shell.worktree_focus.clear();
                 assert_eq!(shell.sidebar_session_ids(cx).len(), 7);
                 assert_eq!(
-                    shell.sessions.len(),
+                    shell.sessions.live_count(),
                     entities,
                     "counting and narrowing history stays metadata-only"
                 );
@@ -416,10 +1033,10 @@ mod tests {
         });
         window
             .update(cx, |shell, window, cx| {
-                assert_eq!(shell.session_summaries.len(), 1200);
-                assert_eq!(shell.sessions.len(), 1);
-                assert_eq!(shell.session_marks.len(), 1);
-                assert_eq!(shell.tab_marks.len(), 1);
+                assert_eq!(shell.sessions.summary_count(), 1200);
+                assert_eq!(shell.sessions.live_count(), 1);
+                assert!(shell.sessions.marks(first).is_some());
+                assert!(shell.sessions.marks(oldest).is_none());
                 assert_eq!(shell.sidebar_session_ids(cx).len(), 1000);
                 assert_eq!(shell.visible_tabs(cx).len(), 2);
                 assert_eq!(
@@ -429,21 +1046,21 @@ mod tests {
                 shell.query = "saved conversation 999".into();
                 assert_eq!(shell.sidebar_session_ids(cx), [oldest]);
                 assert_eq!(
-                    shell.sessions.len(),
+                    shell.sessions.live_count(),
                     1,
                     "filtering old history must remain metadata-only"
                 );
                 shell.query.clear();
                 shell.run_session_menu(oldest, "pin", window, cx);
-                assert!(shell.session_metadata(oldest, cx).summary.pinned);
+                assert!(shell.session_metadata(oldest, cx).unwrap().summary.pinned);
                 assert_eq!(
-                    shell.sessions.len(),
+                    shell.sessions.live_count(),
                     1,
                     "metadata actions must not construct chats"
                 );
                 shell.open(oldest, window, cx);
                 assert_eq!(shell.workspace.active, Some(oldest));
-                assert_eq!(shell.sessions.len(), 2);
+                assert_eq!(shell.sessions.live_count(), 2);
             })
             .unwrap();
     }
@@ -480,8 +1097,12 @@ mod tests {
                     let id = summary.id;
                     shell.add(summary, cx);
                     shell.history_clock += 1;
-                    shell.history_recency.insert(id, shell.history_clock);
-                    shell.sessions[&id].update(cx, |view, cx| view.load(cx));
+                    shell.sessions.mark_recency(id, shell.history_clock);
+                    shell
+                        .sessions
+                        .view(id)
+                        .unwrap()
+                        .update(cx, |view, cx| view.load(cx));
                 }
                 ids
             })
@@ -493,25 +1114,174 @@ mod tests {
                 assert_eq!(shell.workspace.active, Some(active));
                 let retained = ids
                     .iter()
-                    .filter(|&&id| shell.sessions[&id].read(cx).history_loaded())
+                    .filter(|&&id| {
+                        shell
+                            .sessions
+                            .view(id)
+                            .is_some_and(|v| v.read(cx).history_loaded())
+                    })
                     .count();
                 assert!(
                     retained <= 8,
                     "inactive cache must stay bounded: {retained}"
                 );
-                assert!(!shell.sessions[&ids[0]].read(cx).history_loaded());
+                assert!(
+                    shell
+                        .sessions
+                        .view(ids[0])
+                        .is_none_or(|v| !v.read(cx).history_loaded())
+                );
+                assert!(shell.sessions.contains(ids[0]));
                 shell.open(ids[0], window, cx);
             })
             .unwrap();
         cx.run_until_parked();
         window
             .update(cx, |shell, _, cx| {
-                let chat = shell.sessions[&ids[0]].read(cx);
+                let chat = shell.sessions.view(ids[0]).unwrap().read(cx);
                 assert!(chat.history_loaded());
                 assert_eq!(
                     chat.transcript.read(cx).source_rows()[0].text,
                     "Saved answer 0"
                 );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn opening_and_closing_30_idle_chats_evicts_lru_views_while_keeping_summaries(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _, active) = super::super::tests::window(cx);
+        let ids = window
+            .update(cx, |shell, window, cx| {
+                let project = shell.workspace.project.clone();
+                let summaries: Vec<Session> = {
+                    let store = locked(&shell.store).unwrap();
+                    (0..30)
+                        .map(|_| store.create("codex", &project).unwrap())
+                        .collect()
+                };
+                let ids: Vec<i64> = summaries.iter().map(|s| s.id).collect();
+                for summary in summaries {
+                    let id = summary.id;
+                    shell.add(summary, cx);
+                    shell.open(id, window, cx);
+                    shell.close(id, window, cx);
+                    assert!(shell.workspace.tab_of(id).is_none());
+                }
+                shell.open(active, window, cx);
+                ids
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                shell.update_chat_visibility(cx);
+            })
+            .unwrap();
+        window
+            .update(cx, |shell, window, cx| {
+                assert!(shell.sessions.summary_count() >= 31);
+                assert!(
+                    shell.sessions.live_count() <= crate::memory_policy::INACTIVE_CONVERSATIONS + 2,
+                    "expected idle live views bounded near {}, got {}",
+                    crate::memory_policy::INACTIVE_CONVERSATIONS,
+                    shell.sessions.live_count()
+                );
+                assert!(!shell.sessions.is_live(ids[0]));
+                assert!(shell.sessions.contains(ids[0]));
+                assert!(shell.sessions.is_live(ids[29]));
+                shell.open(ids[0], window, cx);
+                assert!(shell.sessions.is_live(ids[0]));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn session_metadata_and_drag_sentinels_are_safe_for_unknown_and_pane_ids(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _, active) = super::super::tests::window(cx);
+        window
+            .update(cx, |shell, _, cx| {
+                let project = shell.workspace.project.clone();
+                let pane = shell.workspace.add_terminal_pane(active, project.clone());
+                assert!(shell.session_metadata(i64::MIN, cx).is_none());
+                assert!(shell.session_metadata(i64::MIN + 1, cx).is_none());
+                assert!(shell.session_metadata(999_999, cx).is_none());
+                assert!(shell.session_metadata(pane, cx).is_none());
+
+                assert!(DragSource::DockTerminal(0).session().is_none());
+                assert_eq!(DragSource::Pane(pane).session(), Some(pane));
+                assert_eq!(DragSource::Session(active).session(), Some(active));
+
+                let err = shell
+                    .app_placement(
+                        &serde_json::json!({"placement": "right", "besideSessionId": pane}),
+                        active,
+                        &project,
+                        cx,
+                    )
+                    .unwrap_err();
+                assert!(err.contains("besideSessionId"));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn new_session_defaults_and_mobile_effort_normalization_stay_consistent(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _, _) = super::super::tests::window(cx);
+        window
+            .update(cx, |shell, _, cx| {
+                let store = locked(&shell.store).unwrap();
+                let cwd = "/work/defaults";
+                let desktop_defaults = NewSessionDefaults::read(
+                    crate::shell::new_chat_choice::NewChatChoice {
+                        kind: Kind::Codex,
+                        model: Some("codex:gpt-5.3-codex".into()),
+                    },
+                    cwd,
+                    cx,
+                );
+                let (desktop_summary, desktop_settings) = desktop_defaults
+                    .create_with(&store, cwd, NewSessionOverrides::default())
+                    .unwrap();
+                let mut model_settings = HashMap::new();
+                model_settings.insert("reasoning_effort".into(), "high".into());
+                model_settings.insert("fast".into(), "true".into());
+                let mobile_defaults = NewSessionDefaults::read(
+                    crate::shell::new_chat_choice::NewChatChoice {
+                        kind: Kind::Codex,
+                        model: Some("codex:gpt-5.3-codex".into()),
+                    },
+                    cwd,
+                    cx,
+                );
+                let (mobile_summary, mobile_settings) = mobile_defaults
+                    .create_with(
+                        &store,
+                        cwd,
+                        NewSessionOverrides {
+                            model_settings: Some(model_settings),
+                            merge_model_settings: true,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(desktop_summary.provider, mobile_summary.provider);
+                assert_eq!(desktop_settings.model, mobile_settings.model);
+                assert_eq!(desktop_settings.access, mobile_settings.access);
+                assert_eq!(mobile_settings.effort.as_deref(), Some("high"));
+                assert!(mobile_settings.fast);
+                assert!(
+                    !mobile_settings
+                        .model_settings
+                        .contains_key("reasoning_effort")
+                );
+                assert!(!mobile_settings.model_settings.contains_key("fast"));
             })
             .unwrap();
     }

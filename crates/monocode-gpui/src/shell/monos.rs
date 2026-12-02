@@ -21,11 +21,13 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let id = summary.id;
-        self.draft_sessions.insert(id);
-        self.session_worktrees
-            .insert(id, settings.worktree_cwd.clone());
+        self.sessions.set_draft(id, true);
+        self.sessions
+            .set_worktree(id, settings.worktree_cwd.clone());
         self.add_loaded(summary, cx);
-        self.sessions[&id].update(cx, |view, cx| view.install_app_launch(settings, !draft, cx));
+        if let Some(view) = self.sessions.view(id).cloned() {
+            view.update(cx, |view, cx| view.install_app_launch(settings, !draft, cx));
+        }
         self.invalidate_chrome(cx);
     }
     pub(crate) fn close_mono_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -35,8 +37,7 @@ impl Shell {
     #[cfg(test)]
     pub(crate) fn mono_forget_session(&mut self, id: i64) {
         self.order.retain(|s| *s != id);
-        self.session_summaries.remove(&id);
-        self.sessions.remove(&id);
+        self.sessions.forget(id);
     }
     #[cfg(test)]
     pub(crate) fn mono_manager(&self) -> Entity<crate::monos::Monos> {
@@ -57,11 +58,8 @@ impl Shell {
     /// A session as a Mono's panels show it. A Mono's launches are usually
     /// hidden from the sidebar, so most are known by summary only.
     pub(crate) fn mono_session_view(&self, id: i64, cx: &App) -> Option<MonoSession> {
-        if !self.sessions.contains_key(&id) && !self.session_summaries.contains_key(&id) {
-            return None;
-        }
-        let metadata = self.session_metadata(id, cx);
-        let live = self.sessions.get(&id).map(|v| v.read(cx));
+        let metadata = self.session_metadata(id, cx)?;
+        let live = self.sessions.view(id).map(|v| v.read(cx));
         Some(MonoSession {
             id,
             title: metadata.summary.title.clone(),
@@ -92,18 +90,13 @@ impl Shell {
     /// The sessions working now, here or on a remote host.
     pub(crate) fn mono_busy_sessions(&self, cx: &App) -> HashSet<i64> {
         self.sessions
-            .iter()
+            .live_views()
             .filter(|(_, v)| {
                 let v = v.read(cx);
                 v.busy || v.mono_external_pending()
             })
-            .map(|(&id, _)| id)
-            .chain(
-                self.remote_marks
-                    .iter()
-                    .filter(|(_, state)| state.0)
-                    .map(|(&id, _)| id),
-            )
+            .map(|(id, _)| id)
+            .chain(self.sessions.remote_busy_ids())
             .collect()
     }
     /// Load the sessions a Mono launched that the sidebar hides, so its panel
@@ -111,7 +104,7 @@ impl Shell {
     pub(crate) fn mono_track_sessions(&mut self, ids: Vec<i64>, cx: &mut Context<Self>) {
         let missing: Vec<_> = ids
             .into_iter()
-            .filter(|id| !self.session_summaries.contains_key(id) && !self.deleting.contains(id))
+            .filter(|id| !self.sessions.contains(*id) && !self.deleting.contains(id))
             .collect();
         if missing.is_empty() {
             return;
@@ -132,11 +125,12 @@ impl Shell {
             };
             let _ = this.update(cx, |this, cx| {
                 for summary in found {
-                    if this.session_summaries.contains_key(&summary.id) {
+                    let id = summary.id;
+                    if this.sessions.contains(id) {
                         continue;
                     }
-                    this.sidebar_hidden_sessions.insert(summary.id);
-                    this.session_summaries.insert(summary.id, summary);
+                    this.sessions.register_summary(summary);
+                    this.sessions.set_sidebar_hidden(id, true);
                 }
                 if let Some(monos) = &this.monos {
                     monos.update(cx, |_, cx| cx.notify());
@@ -146,7 +140,7 @@ impl Shell {
         .detach();
     }
     pub(crate) fn mono_session_entity(&self, id: i64) -> Option<Entity<Conversation>> {
-        self.sessions.get(&id).cloned()
+        self.sessions.view(id).cloned()
     }
     pub(crate) fn mono_groups(&self, project: &str) -> monocode_core::session_groups::Groups {
         self.groups.get(project).cloned().unwrap_or_default()
@@ -169,8 +163,9 @@ impl Shell {
     ) {
         if delete {
             self.delete_session(id, window, cx);
-        } else if self.session_summaries.contains_key(&id)
-            && !self.session_metadata(id, cx).summary.archived
+        } else if self
+            .session_metadata(id, cx)
+            .is_some_and(|m| !m.summary.archived)
         {
             self.toggle_archive(id, cx);
         }

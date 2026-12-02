@@ -386,7 +386,10 @@ impl Shell {
             .collect();
         build_list(
             ids,
-            |id| self.session_metadata(id, cx).summary.pinned,
+            |id| {
+                self.session_metadata(id, cx)
+                    .is_some_and(|m| m.summary.pinned)
+            },
             self.project_groups(),
             &reminders,
         )
@@ -487,16 +490,21 @@ impl Shell {
         cx.notify();
     }
     pub(super) fn session_menu_items(&self, id: i64, cx: &App) -> Vec<MenuItem> {
-        let summary = self.session_metadata(id, cx).summary;
+        let Some(meta) = self.session_metadata(id, cx) else {
+            return Vec::new();
+        };
+        let summary = meta.summary;
         let ids = self.session_menu_ids(id, cx);
         let multiple = ids.len() > 1;
         let groups = self.project_groups();
-        let all_pinned = ids
-            .iter()
-            .all(|id| self.session_metadata(*id, cx).summary.pinned);
-        let all_archived = ids
-            .iter()
-            .all(|id| self.session_metadata(*id, cx).summary.archived);
+        let all_pinned = ids.iter().all(|id| {
+            self.session_metadata(*id, cx)
+                .is_some_and(|m| m.summary.pinned)
+        });
+        let all_archived = ids.iter().all(|id| {
+            self.session_metadata(*id, cx)
+                .is_some_and(|m| m.summary.archived)
+        });
         let mut items = Vec::new();
         if self.reminders.iter().any(|r| ids.contains(&r.session_id)) {
             items.push(MenuAction::new("reminder:cancel", "Cancel reminder").into());
@@ -581,10 +589,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.session_summaries.contains_key(&id) {
+        let Some(summary) = self.session_metadata(id, cx).map(|m| m.summary.clone()) else {
             return;
-        }
-        let summary = self.session_metadata(id, cx).summary.clone();
+        };
         let ids = self.session_menu_ids(id, cx);
         match action {
             "copy-harness-session-id" | "copy-monocode-session-id" => {
@@ -609,14 +616,15 @@ impl Shell {
                 }
             }
             "pin" => {
-                let pinned = !ids
-                    .iter()
-                    .all(|id| self.session_metadata(*id, cx).summary.pinned);
+                let pinned = !ids.iter().all(|id| {
+                    self.session_metadata(*id, cx)
+                        .is_some_and(|m| m.summary.pinned)
+                });
                 for id in &ids {
-                    if let Some(summary) = self.session_summaries.get_mut(id) {
+                    if let Some(summary) = self.sessions.summary_mut(*id) {
                         summary.pinned = pinned;
                     }
-                    if let Some(view) = self.sessions.get(id) {
+                    if let Some(view) = self.sessions.view(*id).cloned() {
                         view.update(cx, |s, _| s.summary.pinned = pinned);
                     }
                 }
@@ -673,11 +681,15 @@ impl Shell {
                 });
             }
             "archive" => {
-                let archived = !ids
-                    .iter()
-                    .all(|id| self.session_metadata(*id, cx).summary.archived);
+                let archived = !ids.iter().all(|id| {
+                    self.session_metadata(*id, cx)
+                        .is_some_and(|m| m.summary.archived)
+                });
                 for id in ids {
-                    if self.session_metadata(id, cx).summary.archived != archived {
+                    if self
+                        .session_metadata(id, cx)
+                        .is_some_and(|m| m.summary.archived != archived)
+                    {
                         self.toggle_archive(id, cx);
                     }
                 }
@@ -839,11 +851,11 @@ impl Shell {
             cx.notify();
             return;
         }
-        if !self.session_summaries.contains_key(&id) || !self.deleting.insert(id) {
+        if !self.sessions.contains(id) || !self.deleting.insert(id) {
             return;
         }
         self.close_preview(cx);
-        if let Some(view) = self.sessions.get(&id) {
+        if let Some(view) = self.sessions.view(id).cloned() {
             view.update(cx, |session, cx| session.stop_if_busy(cx));
         }
         if self.workspace.tab_of(id).is_some() {
@@ -868,11 +880,7 @@ impl Shell {
                 match result {
                     Ok(()) => {
                         this.forget_session(id, cx);
-                        this.finish_linked_cleanup(
-                            id,
-                            !this.session_summaries.contains_key(&id),
-                            cx,
-                        );
+                        this.finish_linked_cleanup(id, !this.sessions.contains(id), cx);
                     }
                     Err(error) => {
                         this.finish_linked_cleanup(id, false, cx);
@@ -886,7 +894,7 @@ impl Shell {
         })
         .detach();
     }
-    fn forget_session(&mut self, id: i64, cx: &mut Context<Self>) {
+    pub(super) fn forget_session(&mut self, id: i64, cx: &mut Context<Self>) {
         // A tab opened on it while the store was deleting keeps it alive.
         if self.workspace.tab_of(id).is_some() {
             return;
@@ -899,16 +907,19 @@ impl Shell {
             self.session_preview = None;
             self.preview_close = None;
         }
-        self.sessions.remove(&id);
-        self.session_summaries.remove(&id);
-        self.draft_sessions.remove(&id);
-        self.history_recency.remove(&id);
-        self.session_marks.remove(&id);
-        self.tab_marks.remove(&id);
+        self.stop_orchestration_for_delete(id, cx);
+        self.notification_state
+            .github
+            .update(cx, |feed, cx| feed.remove_session(id, cx));
+        self.sessions.forget(id);
         self.order.retain(|s| *s != id);
-        self.busy_sessions.remove(&id);
-        self.unseen_finished.remove(&id);
         self.selected_sessions.remove(&id);
+        self.session_row_bounds.remove(&id);
+        self.backgrounds.remove(&id);
+        self.pane_ticks.remove(&id);
+        self.archiving.remove(&id);
+        self.worktree_returns.retain(|_, s| *s != id);
+        self.automation_state.session_automations.remove(&id);
         self.reminders.retain(|r| r.session_id != id);
         self.forget_notification_session(id, cx);
         self.workspace.project_focus.retain(|_, s| *s != id);
@@ -939,7 +950,10 @@ impl Shell {
     fn start_rename(&mut self, target: RenameTarget, window: &mut Window, cx: &mut Context<Self>) {
         self.close_preview(cx);
         let text = match &target {
-            RenameTarget::Session(id) => self.session_metadata(*id, cx).display_title(),
+            RenameTarget::Session(id) => self
+                .session_metadata(*id, cx)
+                .map(|m| m.display_title())
+                .unwrap_or_default(),
             RenameTarget::Folder(folder) => self
                 .project_groups()
                 .folder(folder)
@@ -993,14 +1007,15 @@ impl Shell {
         if commit && !name.is_empty() {
             match renaming.target {
                 RenameTarget::Session(id) => {
-                    if self.session_summaries.contains_key(&id)
-                        && self.session_metadata(id, cx).summary.title != name
+                    if self
+                        .session_metadata(id, cx)
+                        .is_some_and(|m| m.summary.title != name)
                     {
-                        if let Some(summary) = self.session_summaries.get_mut(&id) {
+                        if let Some(summary) = self.sessions.summary_mut(id) {
                             summary.title = name.clone();
                         }
                         self.sync_reminder_notices(cx);
-                        if let Some(session) = self.sessions.get(&id) {
+                        if let Some(session) = self.sessions.view(id).cloned() {
                             session.update(cx, |s, cx| {
                                 s.rename(name.clone(), cx);
                             });
@@ -1089,7 +1104,8 @@ impl Shell {
                 let (active, approval) = match target {
                     RenameTarget::Session(id) => (
                         self.workspace.active == Some(*id),
-                        self.session_metadata(*id, cx).needs_approval(),
+                        self.session_metadata(*id, cx)
+                            .is_some_and(|m| m.needs_approval()),
                     ),
                     _ => (false, false),
                 };
@@ -1155,7 +1171,7 @@ impl Shell {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let item = self.session_metadata(id, cx).summary.work_item.clone()?;
+        let item = self.session_metadata(id, cx)?.summary.work_item.clone()?;
         let noun = if item.kind == "pr" { "PR" } else { "issue" };
         let url = item.url.clone();
         Some(
@@ -1282,10 +1298,13 @@ impl Shell {
         if self.workspace.classic_layout {
             return self.classic_group_row(key, name, glyph, color, expanded, sessions, cx);
         }
-        let approval = sessions
+        let approval = sessions.iter().any(|id| {
+            self.session_metadata(*id, cx)
+                .is_some_and(|m| m.needs_approval())
+        });
+        let done = sessions
             .iter()
-            .any(|id| self.session_metadata(*id, cx).needs_approval());
-        let done = sessions.iter().any(|id| self.unseen_finished.contains(id));
+            .any(|id| self.sessions.is_unseen_finished(*id));
         let group = SharedString::from(format!("group-row-{key}"));
         let toggle_key = key.to_string();
         let menu_key = key.to_string();
@@ -1449,18 +1468,25 @@ impl Shell {
         sessions: &[i64],
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let approval = sessions
-            .iter()
-            .any(|id| self.session_metadata(*id, cx).needs_approval());
-        let busy = sessions
-            .iter()
-            .any(|id| self.session_metadata(*id, cx).responding());
+        let approval = sessions.iter().any(|id| {
+            self.session_metadata(*id, cx)
+                .is_some_and(|m| m.needs_approval())
+        });
+        let busy = sessions.iter().any(|id| {
+            self.session_metadata(*id, cx)
+                .is_some_and(|m| m.responding())
+        });
         let busy_mark = sessions
             .iter()
-            .find(|id| self.session_metadata(**id, cx).responding())
-            .and_then(|id| self.session_marks.get(id))
+            .find(|id| {
+                self.session_metadata(**id, cx)
+                    .is_some_and(|m| m.responding())
+            })
+            .and_then(|id| self.sessions.sidebar_mark(*id))
             .cloned();
-        let done = sessions.iter().any(|id| self.unseen_finished.contains(id));
+        let done = sessions
+            .iter()
+            .any(|id| self.sessions.is_unseen_finished(*id));
         let group = SharedString::from(format!("classic-group-row-{key}"));
         let toggle_key = key.to_owned();
         let menu_key = key.to_owned();
@@ -1707,7 +1733,9 @@ impl Shell {
 
     fn open_link_dialog(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         self.close_preview(cx);
-        let initial = self.session_metadata(id, cx).summary.work_item.clone();
+        let initial = self
+            .session_metadata(id, cx)
+            .and_then(|m| m.summary.work_item.clone());
         let input = cx.new(|cx| {
             input::Input::field(
                 "GitHub issue or pull request URL",
@@ -1768,15 +1796,15 @@ impl Shell {
         } else {
             None
         };
-        if let Some(summary) = self.session_summaries.get_mut(&id) {
+        if let Some(summary) = self.sessions.summary_mut(id) {
             summary.work_item = item.clone();
         }
-        if let Some(session) = self.sessions.get(&id) {
+        if let Some(session) = self.sessions.view(id).cloned() {
             session.update(cx, |s, _| s.summary.work_item = item.clone());
         }
         if self
-            .session_summaries
-            .get(&id)
+            .sessions
+            .summary(id)
             .is_some_and(crate::notifications::github_activity::has_linked_item)
         {
             self.ensure_linked_polling(cx);
@@ -1790,7 +1818,10 @@ impl Shell {
     /// LinkSessionWorkItemDialog, centred over the window.
     pub(super) fn link_modal(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let dialog = self.link_dialog.as_ref()?;
-        let title = self.session_metadata(dialog.id, cx).display_title();
+        let title = self
+            .session_metadata(dialog.id, cx)
+            .map(|m| m.display_title())
+            .unwrap_or_default();
         let viewport = window.viewport_size();
         let width = 384f32.min(viewport.width.as_f32() - 24.);
         let anchor = Anchor::Center;
@@ -2013,7 +2044,7 @@ mod tests {
                         ..Default::default()
                     },
                 );
-                shell.started_by.insert(child, a);
+                shell.sessions.set_started_by(child, a);
                 shell.workspace.active = Some(a);
                 shell.invalidate_chrome(cx);
                 (plain, child)
@@ -2557,8 +2588,8 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, _, _| {
-                assert!(!shell.sessions.contains_key(&a));
-                assert!(shell.sessions.contains_key(&b));
+                assert!(!shell.sessions.is_live(a));
+                assert!(shell.sessions.is_live(b));
                 assert!(shell.project_groups().folders.is_empty());
                 let store = locked(&shell.store).unwrap();
                 assert!(!store.sessions().unwrap().iter().any(|s| s.id == a));
@@ -2673,8 +2704,8 @@ mod tests {
         visual.run_until_parked();
         window
             .read_with(visual, |shell, _| {
-                assert!(shell.session_summaries.contains_key(&a));
-                assert!(shell.session_summaries.contains_key(&b));
+                assert!(shell.sessions.contains(a));
+                assert!(shell.sessions.contains(b));
             })
             .unwrap();
         window
@@ -2687,8 +2718,8 @@ mod tests {
         visual.run_until_parked();
         window
             .read_with(visual, |shell, _| {
-                assert!(!shell.session_summaries.contains_key(&a));
-                assert!(!shell.session_summaries.contains_key(&b));
+                assert!(!shell.sessions.contains(a));
+                assert!(!shell.sessions.contains(b));
             })
             .unwrap();
     }

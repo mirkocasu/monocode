@@ -76,13 +76,13 @@ impl Shell {
                         Effect::Start(start) => {
                             let (summary, settings, draft, reveal, placement) = *start;
                             let id = summary.id;
-                            this.draft_sessions.insert(id);
-                            this.sidebar_hidden_sessions.remove(&id);
-                            this.session_worktrees
-                                .insert(id, settings.worktree_cwd.clone());
+                            this.sessions.set_draft(id, true);
+                            this.sessions.set_sidebar_hidden(id, false);
+                            this.sessions
+                                .set_worktree(id, settings.worktree_cwd.clone());
                             this.add(summary, cx);
-                            this.started_by.insert(id, call.session);
-                            if let Some(view) = this.sessions.get(&id) {
+                            this.sessions.set_started_by(id, call.session);
+                            if let Some(view) = this.sessions.view(id).cloned() {
                                 view.update(cx, |v, cx| v.install_app_launch(settings, !draft, cx));
                             }
                             this.app_place_launch(id, placement, reveal, window, cx);
@@ -91,10 +91,10 @@ impl Shell {
                             this.groups.insert(project, groups);
                         }
                         Effect::Archive(id) => {
-                            if let Some(summary) = this.session_summaries.get_mut(&id) {
+                            if let Some(summary) = this.sessions.summary_mut(id) {
                                 summary.archived = true;
                             }
-                            if let Some(view) = this.sessions.get(&id) {
+                            if let Some(view) = this.sessions.view(id).cloned() {
                                 view.update(cx, |v, _| v.summary.archived = true);
                             }
                             this.refresh_session_mark(id, cx);
@@ -125,7 +125,7 @@ impl Shell {
         }
         let caller = self
             .sessions
-            .get(&call.session)
+            .view(call.session)
             .map(|v| v.read(cx))
             .filter(|v| v.settings.operator_enabled)
             .ok_or("Operator is not enabled for this thread.")?;
@@ -174,8 +174,8 @@ impl Shell {
     ) -> Result<i64, String> {
         let id = session_id(input, "sessionId", &self.store)?;
         let summary = self
-            .session_summaries
-            .get(&id)
+            .sessions
+            .summary(id)
             .ok_or("Session was not found in this project")?;
         if !same_project(&summary.cwd, project) {
             return Err("Session is outside this project.".into());
@@ -211,7 +211,9 @@ impl Shell {
             caller
         };
         if self.workspace.tab_of(id).is_none()
-            || !same_project(&self.session_metadata(id, cx).summary.cwd, project)
+            || !self
+                .session_metadata(id, cx)
+                .is_some_and(|m| same_project(&m.summary.cwd, project))
         {
             return Err("besideSessionId must be an open session pane in this project".into());
         }
@@ -244,7 +246,7 @@ impl Shell {
             .order
             .iter()
             .filter_map(|id| {
-                let metadata = self.session_metadata(*id, cx);
+                let metadata = self.session_metadata(*id, cx)?;
                 if !same_project(&metadata.summary.cwd, project)
                     || self
                         .monos
@@ -254,13 +256,13 @@ impl Shell {
                 {
                     return None;
                 }
-                let live = self.sessions.get(id).map(|v| v.read(cx));
+                let live = self.sessions.view(*id).map(|v| v.read(cx));
                 let model = live
                     .and_then(|v| v.settings.model.clone())
-                    .or_else(|| self.session_details.get(id).and_then(|m| m.model.clone()));
+                    .or_else(|| self.sessions.details(*id).and_then(|m| m.model.clone()));
                 let has_draft = live
                     .is_some_and(|v| v.has_saved_draft() || !v.input.read(cx).text().is_empty())
-                    || self.draft_sessions.contains(id);
+                    || self.sessions.is_draft(*id);
                 Some(json!({
                     "id": id,
                     "sessionId": id,
@@ -284,7 +286,10 @@ impl Shell {
             self.finish_app_call(call, Err("Unknown Operator action".into()), cx);
             return;
         };
-        let caller = self.sessions[&call.session].read(cx);
+        let Some(caller) = self.sessions.view(call.session).map(|v| v.read(cx)) else {
+            self.finish_app_call(call, Err("Caller session is no longer active".into()), cx);
+            return;
+        };
         let project = caller.summary.cwd.clone();
         let provider = caller.summary.provider.clone();
         let inherited = caller.settings.clone();
@@ -374,12 +379,12 @@ impl Shell {
             Action::SessionsRead => {
                 match self.app_target(&input, call.session, &project, false, cx) {
                     Ok(id) => {
-                        let busy = self.session_metadata(id, cx).busy;
+                        let busy = self.session_metadata(id, cx).is_some_and(|m| m.busy);
                         let draft = self
                             .sessions
-                            .get(&id)
+                            .view(id)
                             .is_some_and(|v| v.read(cx).has_saved_draft())
-                            || self.draft_sessions.contains(&id);
+                            || self.sessions.is_draft(id);
                         self.app_background(
                             call,
                             move |store| {

@@ -4,9 +4,6 @@
 //! stands alone.
 use super::*;
 
-/// The drop target standing for the visible Mono, before it becomes a pane.
-pub(super) const MONO_VIEW: i64 = i64::MIN + 1;
-
 impl Shell {
     pub(super) fn mono_pane_id(&self, id: i64) -> Option<&str> {
         match self.workspace.mono_pane_tab(id)? {
@@ -16,7 +13,11 @@ impl Shell {
     }
 
     /// The visible Mono as a drop target: its whole view, by edge.
-    pub(super) fn mono_view_hit(&self, position: Point<Pixels>, cx: &App) -> Option<(i64, Edge)> {
+    pub(super) fn mono_view_hit(
+        &self,
+        position: Point<Pixels>,
+        cx: &App,
+    ) -> Option<(PaneTarget, Edge)> {
         if !self.mono_active(cx) || self.app_view_open() {
             return None;
         }
@@ -32,25 +33,31 @@ impl Shell {
         };
         let x = (position.x - bounds.left()).as_f32();
         let y = (position.y - bounds.top()).as_f32();
-        Some((MONO_VIEW, crate::pane_layout::edge_from_point(x, y, rect)))
+        Some((
+            PaneTarget::MonoView,
+            crate::pane_layout::edge_from_point(x, y, rect),
+        ))
     }
 
     /// A drop on the visible Mono first turns it into a lone pane in its own
     /// tab, so the drop can split beside it like any other pane.
-    pub(super) fn resolve_mono_target(&mut self, target: i64, cx: &mut Context<Self>) -> i64 {
-        if target != MONO_VIEW {
-            return target;
+    pub(super) fn resolve_mono_target(
+        &mut self,
+        target: PaneTarget,
+        cx: &mut Context<Self>,
+    ) -> Option<i64> {
+        match target {
+            PaneTarget::Pane(id) => Some(id),
+            PaneTarget::MonoView => {
+                let mono = self
+                    .active_title_tab(cx)
+                    .filter(|tab| matches!(tab, TitleTab::Mono { .. }))?;
+                if let Some(monos) = self.monos.clone() {
+                    monos.update(cx, |m, cx| m.close(cx));
+                }
+                Some(self.workspace.mono_tab_pane(mono))
+            }
         }
-        let Some(mono) = self
-            .active_title_tab(cx)
-            .filter(|tab| matches!(tab, TitleTab::Mono { .. }))
-        else {
-            return target;
-        };
-        if let Some(monos) = self.monos.clone() {
-            monos.update(cx, |m, cx| m.close(cx));
-        }
-        self.workspace.mono_tab_pane(mono)
     }
 
     /// A Mono tab released over a pane, or over another visible Mono.
@@ -64,7 +71,9 @@ impl Shell {
             return;
         };
         self.tabs_frame.update(cx, |_, cx| cx.notify());
-        let target = self.resolve_mono_target(target, cx);
+        let Some(target) = self.resolve_mono_target(target, cx) else {
+            return;
+        };
         let before = self.active_leaves();
         let Some(pane) = self.workspace.place_mono(mono, target, edge) else {
             return;

@@ -137,24 +137,29 @@ impl Shell {
         let attachments = std::mem::take(&mut choice.attachments);
         crate::pickers::remember_access(choice.access, cx);
         crate::pickers::remember_model(choice.kind, choice.model.clone(), cx);
-        let account = crate::accounts::get(cx)
-            .map(|a| a.read(cx).selected(launch.kind, &launch.cwd))
-            .unwrap_or_default();
+        let defaults = session_loading::NewSessionDefaults::read(
+            new_chat_choice::NewChatChoice {
+                kind: choice.kind,
+                model: choice.model.clone(),
+            },
+            &choice.cwd,
+            cx,
+        );
         let work = cx.background_executor().spawn(async move {
             let store = locked(&store)?;
-            let summary = store.create(choice.kind.id(), &choice.cwd)?;
-            let settings = monocode_core::agent::Settings {
-                account,
-                model: choice.model,
-                access: choice.access,
-                effort: choice.effort,
-                fast: choice.fast,
-                new_worktree: choice.new_worktree,
-                worktree_base: choice.worktree_base,
-                worktree_cwd: choice.worktree_cwd,
-                ..Default::default()
-            };
-            store.save_agent_settings(summary.id, &settings)?;
+            let (summary, settings) = defaults.create_with(
+                &store,
+                &choice.cwd,
+                session_loading::NewSessionOverrides {
+                    access: Some(choice.access),
+                    effort: Some(choice.effort),
+                    fast: Some(choice.fast),
+                    new_worktree: choice.new_worktree,
+                    worktree_base: choice.worktree_base,
+                    worktree_cwd: choice.worktree_cwd,
+                    ..Default::default()
+                },
+            )?;
             let attachments = store.adopt_attachments(
                 summary.id,
                 &crate::quick_composer::paste_staging_dir(),
@@ -170,10 +175,12 @@ impl Shell {
                     let id = summary.id;
                     this.workspace.add_project(&launch.cwd);
                     this.add(summary, cx);
-                    this.sessions[&id].update(cx, |v, cx| {
-                        v.quick_attach(attachments, cx);
-                        v.quick_submit(launch.prompt, settings, cx)
-                    });
+                    if let Some(view) = this.sessions.view(id).cloned() {
+                        view.update(cx, |v, cx| {
+                            v.quick_attach(attachments, cx);
+                            v.quick_submit(launch.prompt, settings, cx)
+                        });
+                    }
                     this.order.retain(|i| *i != id);
                     this.order.insert(0, id);
                     if launch.foreground {

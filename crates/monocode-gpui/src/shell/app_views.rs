@@ -480,34 +480,22 @@ impl Shell {
             .filter(|path| !path.is_empty())
             .unwrap_or_else(|| self.workspace.project.clone());
         let choice = self.new_chat_choice(&cwd);
-        let kind = choice.kind;
+        let defaults = session_loading::NewSessionDefaults::read(choice, &cwd, cx);
         let store = self.store.clone();
-        let settings = monocode_core::agent::Settings {
-            model: choice.model,
-            effort: crate::pickers::preferred_effort(kind.id(), cx),
-            access: self
-                .workspace
-                .preferences
-                .default_access
-                .as_deref()
-                .map(monocode_core::agent::AccessMode::from_id)
-                .unwrap_or_default(),
-            account: crate::accounts::get(cx)
-                .map(|accounts| accounts.read(cx).selected(kind, &cwd))
-                .unwrap_or_default(),
-            ..Default::default()
-        };
         self.leave_app_views(cx);
         self.navigation_revision += 1;
         let revision = self.navigation_revision;
         let work = cx.background_executor().spawn(async move {
             let store = locked(&store)?;
-            let mut summary = store.create(kind.id(), &cwd)?;
-            if !note.title.trim().is_empty() {
-                store.title(summary.id, &note.title)?;
-                summary.title = note.title.clone();
-            }
-            store.save_agent_settings(summary.id, &settings)?;
+            let title = (!note.title.trim().is_empty()).then(|| note.title.clone());
+            let (summary, settings) = defaults.create_with(
+                &store,
+                &cwd,
+                session_loading::NewSessionOverrides {
+                    title,
+                    ..Default::default()
+                },
+            )?;
             Ok::<_, String>((summary, settings, note))
         });
         cx.spawn(async move |this, cx| {
@@ -516,12 +504,14 @@ impl Shell {
                 Ok((summary, settings, note)) => {
                     let id = summary.id;
                     this.add(summary, cx);
-                    this.sessions[&id].update(cx, |view, cx| {
-                        view.seed_new_settings(settings, cx);
-                        view.input.update(cx, |input, cx| {
-                            input.set_text(format!("@note/{} ", note.slug), cx)
+                    if let Some(view) = this.sessions.view(id).cloned() {
+                        view.update(cx, |view, cx| {
+                            view.seed_new_settings(settings, cx);
+                            view.input.update(cx, |input, cx| {
+                                input.set_text(format!("@note/{} ", note.slug), cx)
+                            });
                         });
-                    });
+                    }
                     if this.navigation_revision == revision {
                         this.activate_session(id, window, cx);
                     }
@@ -550,22 +540,7 @@ impl Shell {
             item.project_path.clone()
         };
         let choice = self.new_chat_choice(&cwd);
-        let kind = choice.kind;
-        let settings = monocode_core::agent::Settings {
-            model: choice.model,
-            effort: crate::pickers::preferred_effort(kind.id(), cx),
-            access: self
-                .workspace
-                .preferences
-                .default_access
-                .as_deref()
-                .map(monocode_core::agent::AccessMode::from_id)
-                .unwrap_or_default(),
-            account: crate::accounts::get(cx)
-                .map(|accounts| accounts.read(cx).selected(kind, &cwd))
-                .unwrap_or_default(),
-            ..Default::default()
-        };
+        let defaults = session_loading::NewSessionDefaults::read(choice, &cwd, cx);
         let store = self.store.clone();
         self.navigation_revision += 1;
         let revision = self.navigation_revision;
@@ -574,12 +549,15 @@ impl Shell {
                 return Err("Choose a project folder before starting work on this item".into());
             }
             let store = locked(&store)?;
-            let mut summary = store.create(kind.id(), &cwd)?;
-            summary.title = format!("{} · {}", item.reference(), item.title);
-            summary.work_item = Some(item.work_item());
-            store.title(summary.id, &summary.title)?;
-            store.set_work_item(summary.id, summary.work_item.as_ref())?;
-            store.save_agent_settings(summary.id, &settings)?;
+            let (summary, settings) = defaults.create_with(
+                &store,
+                &cwd,
+                session_loading::NewSessionOverrides {
+                    title: Some(format!("{} · {}", item.reference(), item.title)),
+                    work_item: Some(item.work_item()),
+                    ..Default::default()
+                },
+            )?;
             Ok::<_, String>((summary, settings, prompt))
         });
         cx.spawn(async move |this, cx| {
@@ -588,8 +566,9 @@ impl Shell {
                 Ok((summary, settings, prompt)) => {
                     let id = summary.id;
                     this.add(summary, cx);
-                    this.sessions[&id]
-                        .update(cx, |view, cx| view.quick_submit(prompt, settings, cx));
+                    if let Some(view) = this.sessions.view(id).cloned() {
+                        view.update(cx, |view, cx| view.quick_submit(prompt, settings, cx));
+                    }
                     if this.navigation_revision == revision {
                         this.activate_session(id, window, cx);
                     }

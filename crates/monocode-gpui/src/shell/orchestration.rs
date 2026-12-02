@@ -28,28 +28,38 @@ pub(super) struct Run {
     tasks: Vec<Assignment>,
     stopped: bool,
 }
+
+impl Run {
+    pub(super) fn uses_cwd(&self, cwd: &str) -> bool {
+        self.cwd == cwd
+    }
+
+    pub(super) fn has_worker(&self, id: i64) -> bool {
+        self.tasks.iter().any(|t| t.session == Some(id))
+    }
+}
 impl Shell {
     pub(super) fn observe_orchestration(
         &mut self,
         view: &Entity<Conversation>,
         id: i64,
         cx: &mut Context<Self>,
+        subscriptions: &mut Vec<Subscription>,
     ) {
         use crate::conversation::composer_features::{StartOrchestration, StopOrchestration};
-        self.observations.push(cx.subscribe(
-            view,
-            move |this, _, event: &StartOrchestration, cx| {
+        subscriptions.push(
+            cx.subscribe(view, move |this, _, event: &StartOrchestration, cx| {
                 this.start_orchestration(id, event.0.clone(), cx)
-            },
-        ));
-        self.observations.push(
+            }),
+        );
+        subscriptions.push(
             cx.subscribe(view, move |this, _, _: &StopOrchestration, cx| {
                 this.stop_orchestration(id, cx)
             }),
         );
     }
     fn start_orchestration(&mut self, lead: i64, plan: Plan, cx: &mut Context<Self>) {
-        if self.orchestrations.contains_key(&lead) {
+        if self.sessions.orchestration(lead).is_some() {
             return;
         }
         if let Err(error) = orchestration::validate(&plan) {
@@ -57,7 +67,7 @@ impl Shell {
             cx.notify();
             return;
         }
-        let Some(view) = self.sessions.get(&lead) else {
+        let Some(view) = self.sessions.view(lead) else {
             return;
         };
         let conversation = view.read(cx);
@@ -69,7 +79,7 @@ impl Shell {
             .worktree_cwd
             .clone()
             .unwrap_or_else(|| conversation.summary.cwd.clone());
-        if self.orchestrations.values().any(|run| run.cwd == cwd) {
+        if self.sessions.orchestration_uses_cwd(&cwd) {
             self.error = Some("An orchestration is already using this checkout.".into());
             cx.notify();
             return;
@@ -91,7 +101,7 @@ impl Shell {
                 report: String::new(),
             })
             .collect();
-        self.orchestrations.insert(
+        self.sessions.insert_orchestration(
             lead,
             Run {
                 cwd,
@@ -104,41 +114,57 @@ impl Shell {
         self.schedule_orchestration(lead, cx);
     }
     fn stop_orchestration(&mut self, lead: i64, cx: &mut Context<Self>) {
-        if let Some(run) = self.orchestrations.get_mut(&lead) {
+        let running_workers: Vec<_> = if let Some(run) = self.sessions.orchestration_mut(lead) {
             run.stopped = true;
-            for task in &mut run.tasks {
-                if matches!(task.state, State::Pending | State::Starting) {
-                    task.state = State::Blocked;
-                }
-                if task.state == State::Running
-                    && let Some(view) = task.session.and_then(|id| self.sessions.get(&id))
-                {
-                    view.update(cx, |v, cx| v.stop_if_busy(cx));
-                }
+            run.tasks
+                .iter_mut()
+                .filter_map(|task| {
+                    if matches!(task.state, State::Pending | State::Starting) {
+                        task.state = State::Blocked;
+                    }
+                    (task.state == State::Running)
+                        .then_some(task.session)
+                        .flatten()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for worker in running_workers {
+            if let Some(view) = self.sessions.view(worker).cloned() {
+                view.update(cx, |v, cx| v.stop_if_busy(cx));
             }
         }
         self.schedule_orchestration(lead, cx);
     }
+    pub(super) fn stop_orchestration_for_delete(&mut self, lead: i64, cx: &mut Context<Self>) {
+        let Some(run) = self.sessions.remove_orchestration(lead) else {
+            return;
+        };
+        for task in run.tasks {
+            if task.state == State::Running
+                && let Some(view) = task.session.and_then(|id| self.sessions.view(id)).cloned()
+            {
+                view.update(cx, |v, cx| v.stop_if_busy(cx));
+            }
+        }
+    }
     pub(super) fn orchestration_session_changed(&mut self, id: i64, cx: &mut Context<Self>) {
-        let leads: Vec<_> = self
-            .orchestrations
-            .iter()
-            .filter(|(lead, run)| **lead == id || run.tasks.iter().any(|t| t.session == Some(id)))
-            .map(|(lead, _)| *lead)
-            .collect();
+        let leads = self.sessions.orchestration_leads_for(id);
         for lead in leads {
-            if let Some(run) = self.orchestrations.get_mut(&lead) {
+            let outcome = self
+                .sessions
+                .view(id)
+                .map(|view| view.read(cx))
+                .filter(|view| !view.busy)
+                .map(|view| view.external_outcome(cx));
+            if let Some((success, report)) = outcome
+                && let Some(run) = self.sessions.orchestration_mut(lead)
+            {
                 for task in &mut run.tasks {
-                    if task.session == Some(id)
-                        && task.state == State::Running
-                        && let Some(view) = self.sessions.get(&id)
-                    {
-                        let view = view.read(cx);
-                        if !view.busy {
-                            let (success, report) = view.external_outcome(cx);
-                            task.report = report;
-                            task.state = if success { State::Done } else { State::Failed };
-                        }
+                    if task.session == Some(id) && task.state == State::Running {
+                        task.report = report.clone();
+                        task.state = if success { State::Done } else { State::Failed };
                     }
                 }
             }
@@ -146,124 +172,146 @@ impl Shell {
         }
     }
     fn schedule_orchestration(&mut self, lead: i64, cx: &mut Context<Self>) {
-        let Some(run) = self.orchestrations.get_mut(&lead) else {
-            return;
-        };
-        // Failed dependencies transitively block their dependants.
-        loop {
-            let failed: HashSet<_> = run
-                .tasks
-                .iter()
-                .filter(|t| matches!(t.state, State::Failed | State::Blocked))
-                .map(|t| t.task.id.clone())
-                .collect();
-            let mut changed = false;
-            for task in &mut run.tasks {
-                if task.state == State::Pending
-                    && task.task.depends_on.iter().any(|id| failed.contains(id))
-                {
-                    task.state = State::Blocked;
-                    changed = true;
+        let (summary, progress, done, stopped, reports, jobs) = {
+            let Some(run) = self.sessions.orchestration_mut(lead) else {
+                return;
+            };
+            // Failed dependencies transitively block their dependants.
+            loop {
+                let failed: HashSet<_> = run
+                    .tasks
+                    .iter()
+                    .filter(|t| matches!(t.state, State::Failed | State::Blocked))
+                    .map(|t| t.task.id.clone())
+                    .collect();
+                let mut changed = false;
+                for task in &mut run.tasks {
+                    if task.state == State::Pending
+                        && task.task.depends_on.iter().any(|id| failed.contains(id))
+                    {
+                        task.state = State::Blocked;
+                        changed = true;
+                    }
                 }
-            }
-            if !changed {
-                break;
-            }
-        }
-        let mut occupied: Vec<Vec<String>> = run
-            .tasks
-            .iter()
-            .filter(|t| matches!(t.state, State::Starting | State::Running))
-            .map(|t| t.task.files.clone())
-            .collect();
-        let completed: HashSet<_> = run
-            .tasks
-            .iter()
-            .filter(|t| t.state == State::Done)
-            .map(|t| t.task.id.clone())
-            .collect();
-        let reports = run
-            .tasks
-            .iter()
-            .filter(|t| t.state == State::Done)
-            .map(|t| format!("{}: {}", t.task.title, t.report))
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        let mut jobs = Vec::new();
-        if !run.stopped {
-            for (ix, task) in run.tasks.iter_mut().enumerate() {
-                if occupied.len() >= 4 {
+                if !changed {
                     break;
                 }
-                if task.state != State::Pending
-                    || !task.task.depends_on.iter().all(|id| completed.contains(id))
-                    || occupied
-                        .iter()
-                        .any(|files| orchestration::overlaps(files, &task.task.files))
-                {
-                    continue;
-                }
-                task.state = State::Starting;
-                occupied.push(task.task.files.clone());
-                jobs.push((
-                    ix,
-                    task.task.clone(),
-                    run.cwd.clone(),
-                    run.provider.clone(),
-                    run.settings.clone(),
-                    reports.clone(),
-                ));
             }
-        }
-        let done = run
-            .tasks
-            .iter()
-            .all(|t| matches!(t.state, State::Done | State::Failed | State::Blocked));
-        let progress = run
-            .tasks
-            .iter()
-            .map(|t| {
-                format!(
-                    "{}: {}{}",
-                    t.task.title,
-                    match t.state {
-                        State::Pending => "waiting",
-                        State::Starting => "starting",
-                        State::Running => "working",
-                        State::Done => "done",
-                        State::Failed => "failed",
-                        State::Blocked => "blocked",
-                    },
-                    t.session
-                        .map(|id| format!(" (session {id})"))
-                        .unwrap_or_default()
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        // The sidebar lists the lead's agents from this, during and after the run.
-        let summary = orchestration::Summary {
-            live: !done,
-            tasks: run
+            let mut occupied: Vec<Vec<String>> = run
                 .tasks
                 .iter()
-                .map(|t| orchestration::SummaryTask {
-                    session: t.session,
-                    title: t.task.title.clone(),
-                    provider: run.provider.clone(),
-                    model: run.settings.model.clone(),
-                    status: match t.state {
-                        State::Pending | State::Starting => "queued",
-                        State::Running => "running",
-                        State::Done => "completed",
-                        State::Failed => "failed",
-                        State::Blocked => "blocked",
+                .filter(|t| matches!(t.state, State::Starting | State::Running))
+                .map(|t| t.task.files.clone())
+                .collect();
+            let completed: HashSet<_> = run
+                .tasks
+                .iter()
+                .filter(|t| t.state == State::Done)
+                .map(|t| t.task.id.clone())
+                .collect();
+            let reports = run
+                .tasks
+                .iter()
+                .filter(|t| t.state == State::Done)
+                .map(|t| format!("{}: {}", t.task.title, t.report))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let mut jobs = Vec::new();
+            if !run.stopped {
+                for (ix, task) in run.tasks.iter_mut().enumerate() {
+                    if occupied.len() >= 4 {
+                        break;
                     }
-                    .into(),
+                    if task.state != State::Pending
+                        || !task.task.depends_on.iter().all(|id| completed.contains(id))
+                        || occupied
+                            .iter()
+                            .any(|files| orchestration::overlaps(files, &task.task.files))
+                    {
+                        continue;
+                    }
+                    task.state = State::Starting;
+                    occupied.push(task.task.files.clone());
+                    jobs.push((
+                        ix,
+                        task.task.clone(),
+                        run.cwd.clone(),
+                        run.provider.clone(),
+                        run.settings.clone(),
+                        reports.clone(),
+                    ));
+                }
+            }
+            let done = run
+                .tasks
+                .iter()
+                .all(|t| matches!(t.state, State::Done | State::Failed | State::Blocked));
+            let progress = run
+                .tasks
+                .iter()
+                .map(|t| {
+                    format!(
+                        "{}: {}{}",
+                        t.task.title,
+                        match t.state {
+                            State::Pending => "waiting",
+                            State::Starting => "starting",
+                            State::Running => "working",
+                            State::Done => "done",
+                            State::Failed => "failed",
+                            State::Blocked => "blocked",
+                        },
+                        t.session
+                            .map(|id| format!(" (session {id})"))
+                            .unwrap_or_default()
+                    )
                 })
-                .collect(),
+                .collect::<Vec<_>>()
+                .join("\n");
+            let summary = orchestration::Summary {
+                live: !done,
+                tasks: run
+                    .tasks
+                    .iter()
+                    .map(|t| orchestration::SummaryTask {
+                        session: t.session,
+                        title: t.task.title.clone(),
+                        provider: run.provider.clone(),
+                        model: run.settings.model.clone(),
+                        status: match t.state {
+                            State::Pending | State::Starting => "queued",
+                            State::Running => "running",
+                            State::Done => "completed",
+                            State::Failed => "failed",
+                            State::Blocked => "blocked",
+                        }
+                        .into(),
+                    })
+                    .collect(),
+            };
+            let final_reports = if done {
+                run.tasks
+                    .iter()
+                    .map(|t| {
+                        format!(
+                            "{} [{}]\n{}",
+                            t.task.title,
+                            if t.state == State::Done {
+                                "completed"
+                            } else {
+                                "incomplete"
+                            },
+                            t.report
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            } else {
+                String::new()
+            };
+            (summary, progress, done, run.stopped, final_reports, jobs)
         };
-        if self.orchestration_summaries.get(&lead) != Some(&summary) {
+        if self.sessions.orchestration_summary(lead) != Some(&summary) {
             let store = self.store.clone();
             let saved = summary.clone();
             cx.background_executor()
@@ -271,41 +319,23 @@ impl Shell {
                     let _ = locked(&store).and_then(|s| s.save_orchestration_summary(lead, &saved));
                 })
                 .detach();
-            self.orchestration_summaries.insert(lead, summary);
+            self.sessions.set_orchestration_summary(lead, summary);
             self.invalidate_chrome(cx);
         }
-        let Some(run) = self.orchestrations.get_mut(&lead) else {
+        if self.sessions.orchestration(lead).is_none() {
             return;
-        };
-        if let Some(view) = self.sessions.get(&lead) {
+        }
+        if let Some(view) = self.sessions.view(lead).cloned() {
             view.update(cx, |v, cx| v.set_orchestration_progress(Some(progress), cx));
         }
         if done {
-            let stopped = run.stopped;
-            let reports = run
-                .tasks
-                .iter()
-                .map(|t| {
-                    format!(
-                        "{} [{}]\n{}",
-                        t.task.title,
-                        if t.state == State::Done {
-                            "completed"
-                        } else {
-                            "incomplete"
-                        },
-                        t.report
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n\n");
             let ready = self
                 .sessions
-                .get(&lead)
+                .view(lead)
                 .is_some_and(|v| v.read(cx).ready_for_external(cx));
             if stopped || ready {
-                self.orchestrations.remove(&lead);
-                if let Some(view) = self.sessions.get(&lead) {
+                self.sessions.remove_orchestration(lead);
+                if let Some(view) = self.sessions.view(lead).cloned() {
                     view.update(cx, |v, cx| {
                         v.orchestration_plan = None;
                         v.set_orchestration_progress(None, cx);
@@ -316,9 +346,24 @@ impl Shell {
                 }
             }
         }
-        for (ix, task, cwd, provider, mut settings, reports) in jobs {
+        for (ix, task, cwd, provider, settings, reports) in jobs {
+            let Some(project) = self
+                .sessions
+                .view(lead)
+                .map(|v| v.read(cx).summary.cwd.clone())
+            else {
+                return;
+            };
             let store = self.store.clone();
-            let project = self.sessions[&lead].read(cx).summary.cwd.clone();
+            let kind = Kind::from_id(&provider);
+            let defaults = super::session_loading::NewSessionDefaults::read(
+                super::new_chat_choice::NewChatChoice {
+                    kind,
+                    model: settings.model.clone(),
+                },
+                &project,
+                cx,
+            );
             let work = cx.background_executor().spawn(async move {
                 let root = std::path::Path::new(&cwd)
                     .canonicalize()
@@ -340,11 +385,16 @@ impl Shell {
                     }
                 }
                 let store = locked(&store)?;
-                let mut summary = store.create(&provider, &project)?;
-                summary.title = format!("Agent · {}", task.title);
-                store.title(summary.id, &summary.title)?;
-                settings.worktree_cwd = Some(cwd);
-                store.save_agent_settings(summary.id, &settings)?;
+                let (summary, settings) = defaults.create_with(
+                    &store,
+                    &project,
+                    super::session_loading::NewSessionOverrides {
+                        title: Some(format!("Agent · {}", task.title)),
+                        worktree_cwd: Some(cwd),
+                        base_settings: Some(settings),
+                        ..Default::default()
+                    },
+                )?;
                 Ok::<_, String>((
                     summary,
                     settings,
@@ -358,21 +408,23 @@ impl Shell {
                         Ok((summary, settings, prompt)) => {
                             let id = summary.id;
                             this.add(summary, cx);
-                            let start = this.orchestrations.get(&lead).is_some_and(|run| {
+                            let start = this.sessions.orchestration(lead).is_some_and(|run| {
                                 !run.stopped && run.tasks[ix].state == State::Starting
                             });
                             if start {
-                                if let Some(run) = this.orchestrations.get_mut(&lead) {
+                                if let Some(run) = this.sessions.orchestration_mut(lead) {
                                     run.tasks[ix].session = Some(id);
                                     run.tasks[ix].state = State::Running;
                                 }
-                                this.sessions[&id].update(cx, |v, cx| {
-                                    v.install_transfer(settings, Some(prompt), cx)
-                                });
+                                if let Some(view) = this.sessions.view(id).cloned() {
+                                    view.update(cx, |v, cx| {
+                                        v.install_transfer(settings, Some(prompt), cx)
+                                    });
+                                }
                             }
                         }
                         Err(error) => {
-                            if let Some(run) = this.orchestrations.get_mut(&lead) {
+                            if let Some(run) = this.sessions.orchestration_mut(lead) {
                                 run.tasks[ix].state = State::Failed;
                                 run.tasks[ix].report = error;
                             }
@@ -422,7 +474,7 @@ mod tests {
                     },
                     cx,
                 );
-                let run = shell.orchestrations.get(&lead).unwrap();
+                let run = shell.sessions.orchestration(lead).unwrap();
                 assert_eq!(
                     run.tasks
                         .iter()
@@ -435,13 +487,80 @@ mod tests {
                     "overlapping src/main.rs waits for src"
                 );
                 shell.stop_orchestration(lead, cx);
-                assert!(!shell.orchestrations.contains_key(&lead));
+                assert!(shell.sessions.orchestration(lead).is_none());
             })
             .unwrap();
         cx.run_until_parked();
         window
             .update(cx, |shell, _, cx| {
-                assert!(shell.sessions.values().all(|v| !v.read(cx).busy))
+                assert!(shell.sessions.live_views().all(|(_, v)| !v.read(cx).busy))
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn deleting_orchestration_lead_clears_state_and_survives_worker_completion(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _, lead) = crate::shell::tests::window(cx);
+        let worker = window
+            .update(cx, |shell, window, cx| {
+                let worker = locked(&shell.store)
+                    .unwrap()
+                    .create("codex", &shell.workspace.project)
+                    .unwrap();
+                let worker_id = worker.id;
+                shell.add(worker, cx);
+                shell.open(worker_id, window, cx);
+                shell.sessions.set_started_by(worker_id, lead);
+                shell
+                    .sessions
+                    .set_worktree(lead, Some("/work/custom-wt".into()));
+                shell.sessions.set_details(
+                    lead,
+                    monocode_core::store::MobileSessionMetadata {
+                        model: Some("codex:test".into()),
+                        ..Default::default()
+                    },
+                );
+                shell.sessions.set_unseen_finished(lead, true);
+                shell.sessions[&lead].update(cx, |v, cx| {
+                    v.install_transfer(Settings::default(), None, cx)
+                });
+                shell.start_orchestration(
+                    lead,
+                    Plan {
+                        title: "Review".into(),
+                        summary: String::new(),
+                        tasks: vec![Task {
+                            id: "task-0".into(),
+                            title: "Task 0".into(),
+                            prompt: "Inspect".into(),
+                            files: vec!["src".into()],
+                            depends_on: Vec::new(),
+                        }],
+                    },
+                    cx,
+                );
+                assert!(shell.sessions.orchestration(lead).is_some());
+                shell.delete_session(lead, window, cx);
+                assert!(shell.deleting.contains(&lead));
+                worker_id
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(!shell.sessions.contains(lead));
+                assert!(shell.sessions.orchestration(lead).is_none());
+                assert!(shell.sessions.started_by(worker).is_none());
+                assert!(shell.sessions.worktree(lead).is_none());
+                assert!(shell.sessions.details(lead).is_none());
+                assert!(!shell.sessions.is_unseen_finished(lead));
+                // Late worker or lead events after lead deletion must not panic.
+                shell.orchestration_session_changed(worker, cx);
+                shell.orchestration_session_changed(lead, cx);
+                shell.schedule_orchestration(lead, cx);
             })
             .unwrap();
     }

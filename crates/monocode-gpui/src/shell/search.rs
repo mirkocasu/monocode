@@ -120,8 +120,8 @@ impl Shell {
         let restore = window.focused(cx);
         let conversations = self
             .sessions
-            .values()
-            .cloned()
+            .live_views()
+            .map(|(_, v)| v.clone())
             .chain(
                 self.monos
                     .as_ref()
@@ -132,7 +132,10 @@ impl Shell {
         let mut summaries: HashMap<_, _> = self
             .order
             .iter()
-            .map(|&id| (id, self.session_metadata(id, cx).summary.clone()))
+            .filter_map(|&id| {
+                self.session_metadata(id, cx)
+                    .map(|m| (id, m.summary.clone()))
+            })
             .collect();
         summaries.extend(
             conversations
@@ -282,8 +285,10 @@ impl Shell {
                     Ok(summary) => {
                         this.add(summary, cx);
                         this.open(id, window, cx);
-                        if let Some((row, query)) = jump {
-                            this.sessions[&id].update(cx, |v, cx| v.reveal_search(row, query, cx));
+                        if let Some((row, query)) = jump
+                            && let Some(view) = this.sessions.view(id).cloned()
+                        {
+                            view.update(cx, |v, cx| v.reveal_search(row, query, cx));
                         }
                     }
                     Err(error) => {
@@ -320,7 +325,7 @@ impl Shell {
         let Some(search) = &self.app_search else {
             return;
         };
-        let Some(session) = self.sessions.get(&id) else {
+        let Some(session) = self.sessions.view(id) else {
             return;
         };
         let session = session.read(cx);

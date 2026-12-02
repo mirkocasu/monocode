@@ -435,7 +435,14 @@ fn project_clicks_leave_monos_in_original_layout(cx: &mut TestAppContext) {
                             "original-layout project clicks leave the Mono (boxy={boxy})"
                         );
                         let session = shell.workspace.active.expect("the project shows a session");
-                        assert_eq!(shell.session_metadata(session, cx).summary.cwd, *path);
+                        assert_eq!(
+                            shell
+                                .session_metadata(session, cx)
+                                .expect("active session metadata")
+                                .summary
+                                .cwd,
+                            *path
+                        );
                     })
                     .unwrap();
                 if reopen {

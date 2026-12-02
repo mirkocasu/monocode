@@ -91,7 +91,7 @@ impl Shell {
             || self.selected_sessions.contains(&id)
             || self
                 .sessions
-                .get(&id)
+                .view(id)
                 .is_some_and(|s| s.read(cx).responding())
     }
     /// groupStartedSessions: each listed session another started joins the
@@ -99,12 +99,7 @@ impl Shell {
     /// stays where it is.
     pub(super) fn started_groups(&self, ids: &[i64]) -> (HashMap<i64, Vec<i64>>, HashSet<i64>) {
         let listed: HashSet<i64> = ids.iter().copied().collect();
-        let caller = |id: i64| {
-            self.started_by
-                .get(&id)
-                .copied()
-                .filter(|p| listed.contains(p))
-        };
+        let caller = |id: i64| self.sessions.started_by(id).filter(|p| listed.contains(p));
         let mut groups: HashMap<i64, Vec<i64>> = HashMap::new();
         let mut children = HashSet::new();
         for &id in ids {
@@ -125,12 +120,10 @@ impl Shell {
     }
     /// Orchestrated workers live on their lead's rail, never in the list.
     pub(super) fn orchestration_worker(&self, id: i64) -> bool {
-        self.orchestration_summaries
-            .values()
-            .any(|s| s.tasks.iter().any(|t| t.session == Some(id)))
+        self.sessions.is_orchestration_worker(id)
     }
     fn rail<'a>(&'a self, id: i64, started: &'a HashMap<i64, Vec<i64>>) -> Option<Rail<'a>> {
-        if let Some(summary) = self.orchestration_summaries.get(&id)
+        if let Some(summary) = self.sessions.orchestration_summary(id)
             && !summary.tasks.is_empty()
         {
             return Some(Rail::Agents(summary));
@@ -183,14 +176,15 @@ impl Shell {
             }
         }
         self.rails.motions.retain(|id, _| seen.contains(id));
-        let summaries = &self.orchestration_summaries;
         self.rails.open_tasks.retain(|(lead, session, title)| {
-            summaries.get(lead).is_some_and(|summary| {
-                summary
-                    .tasks
-                    .iter()
-                    .any(|task| task.session == *session && task.title == *title)
-            })
+            self.sessions
+                .orchestration_summary(*lead)
+                .is_some_and(|summary| {
+                    summary
+                        .tasks
+                        .iter()
+                        .any(|task| task.session == *session && task.title == *title)
+                })
         });
         self.rails.started = started;
         self.rails.children = children;
@@ -313,7 +307,9 @@ impl Shell {
             Some((Rail::Agents(summary), true)) => Some(self.agents(id, summary, cx)),
             _ => None,
         };
-        let session = self.session_metadata(id, cx);
+        let Some(session) = self.session_metadata(id, cx) else {
+            return div().into_any_element();
+        };
         let selected = self.selected_sessions.contains(&id);
         let active =
             self.workspace.active == Some(id) && !self.mono_active(cx) && !self.app_view_open();
@@ -330,10 +326,10 @@ impl Shell {
             }),
             _ => false,
         };
-        let saved = self.session_details.get(&id);
+        let saved = self.sessions.details(id);
         let (model, branch) = self
             .sessions
-            .get(&id)
+            .view(id)
             .and_then(|view| view.read(cx).sidebar_details())
             .unwrap_or_else(|| {
                 (
@@ -345,9 +341,9 @@ impl Shell {
                 )
             });
         let cwd = self
-            .session_worktrees
-            .get(&id)
-            .and_then(|cwd| cwd.as_deref())
+            .sessions
+            .worktree(id)
+            .flatten()
             .unwrap_or(&session.summary.cwd);
         let branch = branch
             .or_else(|| saved.and_then(|details| details.branch.clone()))
@@ -610,11 +606,13 @@ impl Shell {
         if query.is_empty() {
             return true;
         }
-        let session = self.session_metadata(id, cx);
-        let saved = self.session_details.get(&id);
+        let Some(session) = self.session_metadata(id, cx) else {
+            return false;
+        };
+        let saved = self.sessions.details(id);
         let live = self
             .sessions
-            .get(&id)
+            .view(id)
             .and_then(|view| view.read(cx).sidebar_details());
         let model = live
             .as_ref()
@@ -627,9 +625,9 @@ impl Shell {
                 .to_string()
             });
         let cwd = self
-            .session_worktrees
-            .get(&id)
-            .and_then(|cwd| cwd.as_deref())
+            .sessions
+            .worktree(id)
+            .flatten()
             .unwrap_or(&session.summary.cwd);
         let branch = live
             .and_then(|(_, branch)| branch)
@@ -681,7 +679,7 @@ impl Shell {
             status
                 .text_color(rgb(crate::ui::WARNING))
                 .child(icon("circle-alert", 12.))
-                .child(if self.orchestration_summaries.contains_key(&id) {
+                .child(if self.sessions.orchestration_summary(id).is_some() {
                     "Needs input"
                 } else {
                     "Need approval"
@@ -690,10 +688,10 @@ impl Shell {
         } else if session.responding() {
             status
                 .text_color(crate::theme::accent_color())
-                .children(self.session_marks.get(&id).cloned())
+                .children(self.sessions.sidebar_mark(id).cloned())
                 .child("Working...")
                 .into_any_element()
-        } else if self.unseen_finished.contains(&id) {
+        } else if self.sessions.is_unseen_finished(id) {
             status
                 .text_color(rgb(crate::ui::SUCCESS))
                 .child(icon("check", 12.))
@@ -765,7 +763,7 @@ impl Shell {
                     .children(summary.tasks.iter().enumerate().map(|(ix, task)| {
                         let needs_input = task.session.is_some_and(|s| {
                             self.sessions
-                                .get(&s)
+                                .view(s)
                                 .is_some_and(|v| v.read(cx).needs_approval())
                         });
                         let key = open_task(lead, task);
@@ -901,7 +899,7 @@ impl Shell {
                             summary.live
                                 && self
                                     .sessions
-                                    .get(&s)
+                                    .view(s)
                                     .is_some_and(|v| v.read(cx).responding())
                         });
                         let solid = |id: &'static str, label: &'static str| {
@@ -959,7 +957,7 @@ impl Shell {
                                                 solid("rail-agent-cancel", "Cancel task").on_click(
                                                     cx.listener(move |this, _, _, cx| {
                                                         if let Some(view) =
-                                                            this.sessions.get(&worker)
+                                                            this.sessions.view(worker)
                                                         {
                                                             view.update(cx, |v, cx| {
                                                                 v.stop_if_busy(cx)
@@ -1033,8 +1031,8 @@ mod tests {
                     shell.sessions[&id].update(cx, |s, _| s.summary.has_messages = true);
                 }
                 let (child, other, worker) = (ids[0], ids[1], ids[2]);
-                shell.started_by.insert(child, lead);
-                shell.orchestration_summaries.insert(
+                shell.sessions.set_started_by(child, lead);
+                shell.sessions.set_orchestration_summary(
                     other,
                     monocode_core::orchestration::Summary {
                         live: false,
@@ -1146,7 +1144,7 @@ mod tests {
                 for id in [other, lead] {
                     shell.sessions[&id].update(cx, |s, _| s.summary.has_messages = true);
                 }
-                shell.orchestration_summaries.insert(
+                shell.sessions.set_orchestration_summary(
                     other,
                     monocode_core::orchestration::Summary {
                         live: false,
@@ -1249,7 +1247,7 @@ mod tests {
         };
         window
             .update(cx, |shell, _, cx| {
-                shell.orchestration_summaries.insert(
+                shell.sessions.set_orchestration_summary(
                     lead,
                     monocode_core::orchestration::Summary {
                         live: false,
@@ -1261,7 +1259,7 @@ mod tests {
                     .open_tasks
                     .insert((lead, Some(8), "Fix the bug".into()));
                 // The planner's next run starts with a task at the same index.
-                shell.orchestration_summaries.insert(
+                shell.sessions.set_orchestration_summary(
                     lead,
                     monocode_core::orchestration::Summary {
                         live: false,
@@ -1276,7 +1274,7 @@ mod tests {
                         .contains(&(lead, Some(8), "Fix the bug".into())),
                     "the task keeps its details when it moves"
                 );
-                shell.orchestration_summaries.insert(
+                shell.sessions.set_orchestration_summary(
                     lead,
                     monocode_core::orchestration::Summary {
                         live: false,
