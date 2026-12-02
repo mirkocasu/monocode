@@ -15,14 +15,10 @@ pub(crate) enum Command {
     Orchestrator,
 }
 impl Command {
+    /// In the floating composer's command picker order.
+    pub(crate) const ALL: [Self; 4] = [Self::Plan, Self::Operator, Self::Orchestrator, Self::Draft];
     pub(crate) fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "draft" => Some(Self::Draft),
-            "plan" => Some(Self::Plan),
-            "operator" => Some(Self::Operator),
-            "orchestrator" => Some(Self::Orchestrator),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|command| command.name() == name)
     }
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -30,6 +26,15 @@ impl Command {
             Self::Plan => "plan",
             Self::Operator => "operator",
             Self::Orchestrator => "orchestrator",
+        }
+    }
+    /// What the floating composer's command picker says it does.
+    pub(crate) fn summary(self) -> &'static str {
+        match self {
+            Self::Plan => "Create a reviewable implementation plan before changing files.",
+            Self::Operator => "Give this thread access to MonoCode sessions, folders, and notes.",
+            Self::Orchestrator => "Plan and coordinate agent work.",
+            Self::Draft => "Save this message without starting the agent.",
         }
     }
     pub(crate) fn icon(self) -> &'static str {
