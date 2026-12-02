@@ -193,3 +193,13 @@ fn foreign_actions_read_as_words() {
         "Session Groups: Rename Sidebar Item"
     );
 }
+
+#[test]
+fn only_the_tables_actions_are_forwarded_as_workspace_commands() {
+    assert!(is_command_action(&ToggleSidebar));
+    assert!(is_command_action(&ActivateTab(3)));
+    assert!(is_command_action(&lightbox::ZoomIn));
+    assert!(!is_command_action(&FocusNext));
+    assert!(!is_command_action(&FocusPrevious));
+    assert!(!is_command_action(&crate::ui::DismissMenu));
+}

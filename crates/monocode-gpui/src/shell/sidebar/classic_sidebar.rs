@@ -336,11 +336,7 @@ impl Shell {
                                     .child(
                                         icon_button(
                                             "classic-new-session",
-                                            if cfg!(target_os = "macos") {
-                                                "New session (⌘T)"
-                                            } else {
-                                                "New session (Ctrl+T)"
-                                            },
+                                            self.titled("New session", &crate::commands::NEW_TAB),
                                             "plus",
                                         )
                                         .debug_selector(|| "classic-new-session".into())

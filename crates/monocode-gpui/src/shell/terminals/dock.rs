@@ -862,7 +862,9 @@ impl Shell {
                                 .debug_selector(|| "new-terminal".into())
                                 .group("new-terminal")
                                 .role(Role::Button)
-                                .aria_label(NEW_TERMINAL_LABEL)
+                                .aria_label(
+                                    self.titled("New Terminal", &crate::commands::NEW_TERMINAL),
+                                )
                                 .cursor_pointer()
                                 .size(px(TAB_PLATE_HEIGHT))
                                 .flex_shrink_0()
@@ -895,7 +897,12 @@ impl Shell {
                         .gap(px(2.))
                         .pr(px(6.))
                         .child(
-                            icon_button("new-terminal", NEW_TERMINAL_LABEL, "plus").on_click(
+                            icon_button(
+                                "new-terminal",
+                                self.titled("New Terminal", &crate::commands::NEW_TERMINAL),
+                                "plus",
+                            )
+                            .on_click(
                                 cx.listener(|this, _, window, cx| this.new_terminal(window, cx)),
                             ),
                         )
@@ -919,7 +926,12 @@ impl Shell {
                                 })),
                         )
                         .child(
-                            icon_button("hide-terminal", HIDE_TERMINAL_LABEL, hide).on_click(
+                            icon_button(
+                                "hide-terminal",
+                                self.titled("Hide Terminal", &crate::commands::TOGGLE_TERMINAL),
+                                hide,
+                            )
+                            .on_click(
                                 cx.listener(|this, _, window, cx| this.toggle_dock(window, cx)),
                             ),
                         ),
@@ -966,7 +978,8 @@ impl Shell {
             let label: SharedString = if has_terminals {
                 "Terminal".into()
             } else {
-                NEW_TERMINAL_LABEL.into()
+                self.titled("New Terminal", &crate::commands::NEW_TERMINAL)
+                    .into()
             };
             return Some(
                 group
@@ -1108,17 +1121,6 @@ pub(in crate::shell) fn footer_separator() -> gpui::Div {
         .rounded_full()
         .bg(content(0.12))
 }
-const NEW_TERMINAL_LABEL: &str = if cfg!(target_os = "macos") {
-    "New Terminal (⌘`)"
-} else {
-    "New Terminal (Ctrl+`)"
-};
-const HIDE_TERMINAL_LABEL: &str = if cfg!(target_os = "macos") {
-    "Hide Terminal (⌘J)"
-} else {
-    "Hide Terminal (Ctrl+J)"
-};
-
 #[cfg(test)]
 mod tests {
     use super::*;
