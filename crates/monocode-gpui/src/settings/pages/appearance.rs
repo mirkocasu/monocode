@@ -91,13 +91,17 @@ impl SettingsView {
             vec![self.segmented(
                 "theme",
                 "Theme",
-                &p.theme,
-                &[("system", "System"), ("dark", "Dark"), ("light", "Light")],
+                p.theme_mode().id(),
+                &[
+                    (crate::settings::ThemeMode::System.id(), "System"),
+                    (crate::settings::ThemeMode::Dark.id(), "Dark"),
+                    (crate::settings::ThemeMode::Light.id(), "Light"),
+                ],
                 cx,
                 |this, v, cx| this.update(cx, |p| p.theme = v.into()),
             )],
         )];
-        let options = crate::settings::palettes::PALETTES
+        let options = crate::settings::PALETTES
             .iter()
             .map(|&(id, label, dark, pale)| {
                 let palette = if light { pale } else { dark };
@@ -163,11 +167,14 @@ impl SettingsView {
             vec![self.segmented(
                 "diff-colors",
                 "Diff colors",
-                &p.diff_palette,
+                p.diff_palette_mode().id(),
                 &[
-                    ("default", "Default"),
-                    ("colorblind", "Colorblind"),
-                    ("high-contrast", "High contrast"),
+                    (crate::settings::DiffPalette::Default.id(), "Default"),
+                    (crate::settings::DiffPalette::Colorblind.id(), "Colorblind"),
+                    (
+                        crate::settings::DiffPalette::HighContrast.id(),
+                        "High contrast",
+                    ),
                 ],
                 cx,
                 |this, v, cx| this.update(cx, |p| p.diff_palette = v.into()),

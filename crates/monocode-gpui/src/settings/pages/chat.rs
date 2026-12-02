@@ -14,8 +14,11 @@ impl SettingsView {
                 vec![self.segmented(
                     "transcript-layout",
                     "Transcript layout",
-                    &p.transcript_layout,
-                    &[("full", "Full width"), ("chat", "Chat")],
+                    p.transcript_layout_mode().id(),
+                    &[
+                        (crate::settings::TranscriptLayout::Full.id(), "Full width"),
+                        (crate::settings::TranscriptLayout::Chat.id(), "Chat"),
+                    ],
                     cx,
                     |this, v, cx| this.update(cx, |p| p.transcript_layout = v.into()),
                 )],
@@ -86,8 +89,11 @@ impl SettingsView {
                 vec![self.segmented(
                     "follow-up",
                     "Follow-up behavior",
-                    &p.follow_up,
-                    &[("queue", "Queue"), ("steer", "Steer")],
+                    p.follow_up_mode().id(),
+                    &[
+                        (crate::settings::FollowUpMode::Queue.id(), "Queue"),
+                        (crate::settings::FollowUpMode::Steer.id(), "Steer"),
+                    ],
                     cx,
                     |this, v, cx| this.update(cx, |p| p.follow_up = v.into()),
                 )],
@@ -100,8 +106,11 @@ impl SettingsView {
                 vec![self.segmented(
                     "model-controls",
                     "Model controls",
-                    &p.model_controls,
-                    &[("menu", "Menu"), ("beside", "Beside")],
+                    p.model_controls_mode().id(),
+                    &[
+                        (crate::settings::ModelControls::Menu.id(), "Menu"),
+                        (crate::settings::ModelControls::Beside.id(), "Beside"),
+                    ],
                     cx,
                     |this, v, cx| this.update(cx, |p| p.model_controls = v.into()),
                 )],
@@ -143,8 +152,11 @@ impl SettingsView {
             vec![self.segmented(
                 "diff-view",
                 "Diff view",
-                &p.diff_view,
-                &[("editor", "Editor"), ("unified", "Unified")],
+                p.diff_view_mode().id(),
+                &[
+                    (crate::settings::DiffViewMode::Editor.id(), "Editor"),
+                    (crate::settings::DiffViewMode::Unified.id(), "Unified"),
+                ],
                 cx,
                 |this, v, cx| this.update(cx, |p| p.diff_view = v.into()),
             )],
@@ -172,8 +184,12 @@ impl SettingsView {
                 vec![self.segmented(
                     "empty-session",
                     "Empty session",
-                    &p.empty_session,
-                    &[("ink", "Ink"), ("games", "Games"), ("none", "Off")],
+                    p.empty_session_fill().id(),
+                    &[
+                        (crate::settings::EmptySession::Ink.id(), "Ink"),
+                        (crate::settings::EmptySession::Games.id(), "Games"),
+                        (crate::settings::EmptySession::None.id(), "Off"),
+                    ],
                     cx,
                     |this, v, cx| this.update(cx, |p| p.empty_session = v.into()),
                 )],

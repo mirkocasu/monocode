@@ -44,35 +44,29 @@ pub(crate) fn cached_model_name(kind: Kind, id: Option<&str>) -> SharedString {
 }
 /// saveRecentModelChoice: the pick moves to the front of the six recents.
 pub(crate) fn remember_model(kind: Kind, model: Option<String>, cx: &mut gpui::App) {
-    if cx.has_global::<crate::settings::Preferences>() {
-        cx.update_global::<crate::settings::Preferences, _>(|prefs, _| {
-            let choice = crate::settings::ModelChoice {
-                provider: kind.id().into(),
-                model,
-            };
-            prefs.recent_models.retain(|old| old != &choice);
-            prefs.recent_models.insert(0, choice);
-            prefs.recent_models.truncate(6);
-        });
-    }
+    crate::settings::Preferences::update(cx, |prefs| {
+        let choice = crate::settings::ModelChoice {
+            provider: kind.id().into(),
+            model,
+        };
+        prefs.recent_models.retain(|old| old != &choice);
+        prefs.recent_models.insert(0, choice);
+        prefs.recent_models.truncate(6);
+    });
 }
 /// The access mode the last composer pick left as the default for new chats.
 pub(crate) fn default_access(cx: &gpui::App) -> AccessMode {
-    cx.try_global::<crate::settings::Preferences>()
-        .and_then(|prefs| prefs.default_access.as_deref())
+    crate::settings::Preferences::default_access_id_in(cx)
         .map(AccessMode::from_id)
         .unwrap_or_default()
 }
 pub(crate) fn remember_access(mode: AccessMode, cx: &mut gpui::App) {
-    if cx.has_global::<crate::settings::Preferences>() {
-        cx.update_global::<crate::settings::Preferences, _>(|prefs, _| {
-            prefs.default_access = Some(mode.id().into());
-        });
-    }
+    crate::settings::Preferences::update(cx, |prefs| {
+        prefs.default_access = Some(mode.id().into());
+    });
 }
 pub(crate) fn preferred_effort(provider: &str, cx: &gpui::App) -> Option<String> {
-    cx.try_global::<crate::settings::Preferences>()
-        .and_then(|prefs| prefs.provider_efforts.get(provider).cloned())
+    crate::settings::Preferences::provider_effort_in(provider, cx)
 }
 pub(crate) fn effort_name(value: &str) -> String {
     monocode_core::agent::control::effort_label(value)
@@ -372,11 +366,21 @@ mod model_label_tests {
             .update(cx, |list, window, cx| {
                 list.search
                     .update(cx, |search, cx| search.set_text("exam".into(), cx));
-                list.select_tab(ModelTab::Favorites, true, window, cx);
+                list.select_tab(ModelTab::Favorites, true, false, window, cx);
                 assert!(list.tab == ModelTab::Favorites);
                 assert_eq!(list.search.read(cx).text().as_ref(), "exam");
-                list.select_tab(ModelTab::Harness(Kind::Codex), false, window, cx);
+                assert_eq!(
+                    crate::settings::Preferences::picker_tab_in(cx),
+                    None,
+                    "hovering a tab stays picker-local"
+                );
+                list.select_tab(ModelTab::Harness(Kind::Codex), false, true, window, cx);
                 assert_eq!(list.search.read(cx).text().as_ref(), "");
+                assert_eq!(
+                    crate::settings::Preferences::picker_tab_in(cx),
+                    Some("codex"),
+                    "clicking a tab persists it"
+                );
             })
             .unwrap();
     }
@@ -499,6 +503,19 @@ struct RowState {
 }
 
 impl ModelTab {
+    fn pref_id(self) -> &'static str {
+        match self {
+            Self::Favorites => "favorites",
+            Self::Harness(kind) => kind.id(),
+        }
+    }
+    fn from_pref(tab: &str, fallback: Kind) -> Self {
+        if tab == "favorites" {
+            Self::Favorites
+        } else {
+            Self::Harness(Kind::parse(tab).unwrap_or(fallback))
+        }
+    }
     fn label(self) -> &'static str {
         match self {
             Self::Favorites => "Favorites",
@@ -551,6 +568,7 @@ pub(crate) struct ModelList {
     /// QuickModelSelector.tsx: providers as tabs above the search and list.
     quick: bool,
     tab: ModelTab,
+    tab_dirty: bool,
     highlighted: usize,
     search: Entity<input::Input>,
     _changed: Subscription,
@@ -592,21 +610,15 @@ impl ModelList {
             switch_allowed: true,
             hidden: Vec::new(),
             quick: false,
-            tab: cx
-                .try_global::<crate::settings::Preferences>()
-                .and_then(|prefs| prefs.model_picker_tab.as_deref())
-                .map(|tab| {
-                    if tab == "favorites" {
-                        ModelTab::Favorites
-                    } else {
-                        ModelTab::Harness(Kind::parse(tab).unwrap_or(provider))
-                    }
-                })
+            tab: crate::settings::Preferences::picker_tab_in(cx)
+                .map(|tab| ModelTab::from_pref(tab, provider))
                 .unwrap_or(ModelTab::Harness(provider)),
+            tab_dirty: false,
             highlighted: 0,
             search,
             _changed: changed,
         };
+        cx.on_release(|this, cx| this.persist_tab(cx)).detach();
         list.highlighted = list.current_index(cx);
         list.probe_installed(cx);
         list.discover(
@@ -660,19 +672,12 @@ impl ModelList {
         }
     }
     fn favorite(&self, kind: Kind, id: Option<&str>, cx: &gpui::App) -> bool {
-        cx.try_global::<crate::settings::Preferences>()
-            .is_some_and(|prefs| {
-                prefs
-                    .favorite_models
-                    .iter()
-                    .any(|c| c.provider == kind.id() && c.model.as_deref() == id)
-            })
+        crate::settings::Preferences::favorites_in(cx)
+            .iter()
+            .any(|c| c.provider == kind.id() && c.model.as_deref() == id)
     }
     fn toggle_favorite(&mut self, kind: Kind, id: Option<String>, cx: &mut Context<Self>) {
-        if !cx.has_global::<crate::settings::Preferences>() {
-            return;
-        }
-        cx.update_global::<crate::settings::Preferences, _>(|prefs, _| {
+        if crate::settings::Preferences::update(cx, |prefs| {
             let before = prefs.favorite_models.len();
             prefs
                 .favorite_models
@@ -683,8 +688,9 @@ impl ModelList {
                     model: id,
                 });
             }
-        });
-        cx.notify();
+        }) {
+            cx.notify();
+        }
     }
     pub(crate) fn allow_provider_switch(mut self, allowed: bool) -> Self {
         self.switch_allowed = allowed;
@@ -811,10 +817,8 @@ impl ModelList {
     fn entries(&self, cx: &gpui::App) -> Vec<ModelEntry> {
         let ModelTab::Harness(kind) = self.tab else {
             let query = self.query(cx);
-            return cx
-                .try_global::<crate::settings::Preferences>()
-                .into_iter()
-                .flat_map(|prefs| &prefs.favorite_models)
+            return crate::settings::Preferences::favorites_in(cx)
+                .iter()
                 .filter_map(|choice| {
                     let kind = Kind::parse(&choice.provider)?;
                     if kind != self.provider && self.hidden.iter().any(|id| id == kind.id()) {
@@ -841,19 +845,17 @@ impl ModelList {
             name: "Default".into(),
             enabled,
         }];
-        if let Some(prefs) = cx.try_global::<crate::settings::Preferences>() {
-            for choice in &prefs.recent_models {
-                if choice.provider == kind.id()
-                    && choice.model.is_some()
-                    && !entries.iter().any(|entry| entry.id == choice.model)
-                {
-                    entries.push(ModelEntry {
-                        kind,
-                        id: choice.model.clone(),
-                        name: self.saved_model_name(kind, choice.model.as_deref()),
-                        enabled,
-                    });
-                }
+        for choice in crate::settings::Preferences::recents_in(cx) {
+            if choice.provider == kind.id()
+                && choice.model.is_some()
+                && !entries.iter().any(|entry| entry.id == choice.model)
+            {
+                entries.push(ModelEntry {
+                    kind,
+                    id: choice.model.clone(),
+                    name: self.saved_model_name(kind, choice.model.as_deref()),
+                    enabled,
+                });
             }
         }
         if let Some((_, catalog)) = self.catalogs.iter().find(|(k, _)| *k == kind) {
@@ -933,27 +935,31 @@ impl ModelList {
             .position(|entry| entry.kind == self.provider && entry.id == self.current)
             .unwrap_or(0)
     }
+    fn persist_tab(&mut self, cx: &mut gpui::App) {
+        if !self.tab_dirty {
+            return;
+        }
+        self.tab_dirty = false;
+        crate::settings::Preferences::set_picker_tab(Some(self.tab.pref_id().into()), cx);
+    }
     fn select_tab(
         &mut self,
         tab: ModelTab,
         keep_query: bool,
+        persist: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.tab == tab {
+            if persist && self.tab_dirty {
+                self.persist_tab(cx);
+            }
             return;
         }
         self.tab = tab;
-        if cx.has_global::<crate::settings::Preferences>() {
-            cx.update_global::<crate::settings::Preferences, _>(|prefs, _| {
-                prefs.model_picker_tab = Some(
-                    match tab {
-                        ModelTab::Favorites => "favorites",
-                        ModelTab::Harness(kind) => kind.id(),
-                    }
-                    .into(),
-                );
-            });
+        self.tab_dirty = true;
+        if persist {
+            self.persist_tab(cx);
         }
         if let ModelTab::Harness(kind) = tab
             && !self.catalogs.iter().any(|(k, _)| *k == kind)
@@ -982,6 +988,7 @@ impl ModelList {
         if let Some(entry) = self.entries(cx).into_iter().nth(ix)
             && entry.enabled
         {
+            self.persist_tab(cx);
             remember_model(entry.kind, entry.id.clone(), cx);
             cx.emit(ModelPicked(entry.kind, entry.id));
         }
@@ -1019,6 +1026,10 @@ impl ModelList {
         };
         div()
             .id(id.clone())
+            .debug_selector({
+                let selector = id.clone();
+                move || selector.to_string()
+            })
             .role(Role::Tab)
             .aria_label(tab.label())
             .aria_selected(selected)
@@ -1042,11 +1053,13 @@ impl ModelList {
             // pointer crossing the rail must not erase what was typed.
             .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
                 if *hovered && !this.quick {
-                    this.select_tab(tab, true, window, cx);
+                    this.select_tab(tab, true, false, window, cx);
                 }
             }))
             .on_click(
-                cx.listener(move |this, _, window, cx| this.select_tab(tab, false, window, cx)),
+                cx.listener(move |this, _, window, cx| {
+                    this.select_tab(tab, false, true, window, cx)
+                }),
             )
             .into_any()
     }
@@ -1452,7 +1465,7 @@ impl ModelList {
                         })
                         .child(tab.glyph(selected, 16., content(1.), None))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.select_tab(tab, false, window, cx)
+                            this.select_tab(tab, false, true, window, cx)
                         }))
                 })),
         )

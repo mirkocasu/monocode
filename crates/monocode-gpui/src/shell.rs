@@ -20,7 +20,6 @@ mod new_chat_choice;
 mod new_chat_choice_tests;
 mod notifications;
 mod orchestration;
-mod picker_preferences;
 mod pinned_tabs;
 mod project_rail;
 mod project_removal;
@@ -1106,7 +1105,7 @@ impl Shell {
         }
         this.observe_accounts(cx);
         this.load_note_count(cx);
-        this.observe_picker_preferences(cx);
+        this.observe_preferences(cx);
         let mono_owner = cx.weak_entity();
         let mono_active =
             this.workspace
@@ -1205,7 +1204,7 @@ impl Shell {
         this.reveal_active_tab(cx);
         this.update_chat_visibility(cx);
         this.update_usage_provider(cx);
-        this.apply_preferences(cx);
+        this.apply_preferences(None, cx);
         this.poll_reminders(cx);
         this.initialize_automations(cx);
         if this.workspace.active.is_none() {
@@ -1884,8 +1883,7 @@ impl Shell {
         if next == current {
             return;
         }
-        self.workspace.preferences.ui_scale = next;
-        self.apply_preferences(cx);
+        self.update_preferences(cx, |p| p.ui_scale = next);
         self.sync_settings(cx);
         self.persist(cx);
         cx.notify();
@@ -1893,7 +1891,7 @@ impl Shell {
     /// The interface scale as a window zoom, applied after the frame that
     /// noticed it so layout never runs against a viewport that changes mid-draw.
     fn sync_ui_scale(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let zoom = self.workspace.preferences.ui_scale.clamp(50, 200) as f32 / 100.;
+        let zoom = self.workspace.preferences.zoom_scale();
         if (window.content_zoom() - zoom).abs() < f32::EPSILON {
             return;
         }
@@ -8307,8 +8305,7 @@ impl Shell {
             }))
             .on_action(
                 cx.listener(|this, _: &crate::file_editor::ToggleAutosave, _, cx| {
-                    this.workspace.preferences.autosave = !this.workspace.preferences.autosave;
-                    this.apply_preferences(cx);
+                    this.update_preferences(cx, |p| p.autosave = !p.autosave);
                     this.persist(cx);
                     cx.notify();
                 }),
@@ -10808,7 +10805,10 @@ mod tests {
 
     #[gpui::test]
     fn new_boxy_layout_runs_the_sidebar_and_workspace_full_height(cx: &mut TestAppContext) {
-        crate::theme::configure(&crate::settings::Preferences::default(), false);
+        crate::theme::configure(
+            &crate::settings::Preferences::default().theme_input(),
+            false,
+        );
         let (window, _, _) = window(cx);
         let frames = |cx: &mut TestAppContext| {
             cx.update_window(window.into(), |_, w, cx| {

@@ -636,20 +636,20 @@ impl Shell {
     }
 
     pub(super) fn change_sidebar_option(&mut self, action: &str, cx: &mut Context<Self>) {
-        let value = match action {
-            "sidebar-search" => &mut self.workspace.sidebar_search_visible,
-            "sidebar-notes" => &mut self.workspace.sidebar_notes_visible,
-            "sidebar-automations" => &mut self.workspace.sidebar_automations_visible,
-            "sidebar-inbox" => &mut self.workspace.sidebar_inbox_visible,
-            "sidebar-monos" => &mut self.workspace.preferences.monos,
-            "sidebar-activity" => &mut self.workspace.sidebar_activity_visible,
-            "compact-session-cards" => &mut self.workspace.compact_session_cards,
-            _ => return,
-        };
-        *value = !*value;
         if action == "sidebar-monos" {
-            self.apply_preferences(cx);
+            self.update_preferences(cx, |p| p.monos = !p.monos);
             self.sync_settings(cx);
+        } else {
+            let value = match action {
+                "sidebar-search" => &mut self.workspace.sidebar_search_visible,
+                "sidebar-notes" => &mut self.workspace.sidebar_notes_visible,
+                "sidebar-automations" => &mut self.workspace.sidebar_automations_visible,
+                "sidebar-inbox" => &mut self.workspace.sidebar_inbox_visible,
+                "sidebar-activity" => &mut self.workspace.sidebar_activity_visible,
+                "compact-session-cards" => &mut self.workspace.compact_session_cards,
+                _ => return,
+            };
+            *value = !*value;
         }
         self.close_preview(cx);
         self.sidebar_list.remeasure();

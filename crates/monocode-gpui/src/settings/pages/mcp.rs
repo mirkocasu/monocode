@@ -354,8 +354,8 @@ impl SettingsView {
             let mut found = false;
             for server in &mut self.discovery.mcp {
                 if server.provider == Provider::Claude && server.name == health.name {
-                    if server.status != "Disabled" {
-                        server.status = health.status.into();
+                    if server.status != super::super::data::McpStatus::Disabled {
+                        server.status = super::super::data::McpStatus::Live(health.status);
                     }
                     found = true;
                 }
@@ -367,7 +367,7 @@ impl SettingsView {
                     scope: Scope::Local,
                     path: Default::default(),
                     transport: if health.http { "http" } else { "" }.into(),
-                    status: health.status.into(),
+                    status: super::super::data::McpStatus::Live(health.status),
                 });
             }
         }

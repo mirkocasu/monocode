@@ -1869,7 +1869,7 @@ mod tests {
             theme: "light".into(),
             ..Default::default()
         });
-        crate::theme::configure(&light, false);
+        crate::theme::configure(&light.theme_input(), false);
         let colors = Colors::default();
         let background = hex(color_rgb(257, &colors));
         let foreground = hex(color_rgb(256, &colors));
@@ -1890,7 +1890,10 @@ mod tests {
         assert_ne!(indexed_rgb(7, true), indexed_rgb(7, false));
         let inverse_fallback = surface();
         assert!(inverse_fallback.l > 0.8, "{inverse_fallback:?}");
-        crate::theme::configure(&crate::settings::Preferences::default(), false);
+        crate::theme::configure(
+            &crate::settings::Preferences::default().theme_input(),
+            false,
+        );
         assert!(surface().l < 0.2);
     }
 

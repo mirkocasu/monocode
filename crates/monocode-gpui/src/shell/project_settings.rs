@@ -411,35 +411,41 @@ impl Shell {
             return;
         }
         let now = monocode_core::time::now_ms();
-        let prefs = &mut *self.workspace.preferences;
-        if action == "mute:resume" {
-            crate::notifications::delivery::mute_path(
-                &mut prefs.project_notifications,
-                &prefs.notification_projects,
-                cwd,
-                None,
-                now,
-            );
-        } else {
-            let hours = match action {
-                "mute:1h" => Some(1),
-                "mute:4h" => Some(4),
-                "mute:8h" => Some(8),
-                "mute:forever" => None,
-                _ => return,
-            };
-            let mute = hours.map_or(crate::notifications::delivery::Mute::Indefinite, |hours| {
-                crate::notifications::delivery::Mute::Until(now + hours * 3_600_000)
-            });
-            crate::notifications::delivery::mute_path(
-                &mut prefs.project_notifications,
-                &prefs.notification_projects,
-                cwd,
-                Some(mute),
-                now,
-            );
-        }
-        self.apply_preferences(cx);
+        let hours = match action {
+            "mute:resume" => None,
+            "mute:1h" => Some(Some(1)),
+            "mute:4h" => Some(Some(4)),
+            "mute:8h" => Some(Some(8)),
+            "mute:forever" => Some(None),
+            _ => return,
+        };
+        self.update_preferences(cx, |prefs| {
+            let prefs = &mut **prefs;
+            match hours {
+                None => {
+                    crate::notifications::delivery::mute_path(
+                        &mut prefs.project_notifications,
+                        &prefs.notification_projects,
+                        cwd,
+                        None,
+                        now,
+                    );
+                }
+                Some(hours) => {
+                    let mute =
+                        hours.map_or(crate::notifications::delivery::Mute::Indefinite, |hours| {
+                            crate::notifications::delivery::Mute::Until(now + hours * 3_600_000)
+                        });
+                    crate::notifications::delivery::mute_path(
+                        &mut prefs.project_notifications,
+                        &prefs.notification_projects,
+                        cwd,
+                        Some(mute),
+                        now,
+                    );
+                }
+            }
+        });
         self.sync_settings(cx);
         self.persist(cx);
         cx.notify();

@@ -523,3 +523,71 @@ fn a_small_svg_is_rendered_at_the_width_its_pane_shows(cx: &mut TestAppContext) 
     assert!(shown >= 256, "the pane reported no width");
     assert_eq!(rendered, Some(shown as i32));
 }
+
+#[gpui::test]
+fn toggling_preview_mode_updates_global_without_notifying_other_editors(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("monocode-editor-preview-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let md_path = dir.join("doc.md");
+    let txt_path = dir.join("notes.txt");
+    std::fs::write(&md_path, "# Title\n").unwrap();
+    std::fs::write(&txt_path, "hello\n").unwrap();
+    cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
+    let (md_editor, txt_editor, window) = {
+        let mut editors = None;
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                let git = cx.new(|cx| ProjectGit::new(dir.to_string_lossy().into_owned(), cx));
+                let md = cx.new(|cx| {
+                    FileEditor::new(md_path.to_string_lossy().into_owned(), git.clone(), cx)
+                });
+                let txt =
+                    cx.new(|cx| FileEditor::new(txt_path.to_string_lossy().into_owned(), git, cx));
+                editors = Some((md.clone(), txt));
+                md
+            })
+            .unwrap()
+        });
+        let (md, txt) = editors.unwrap();
+        (md, txt, window)
+    };
+    cx.run_until_parked();
+    let txt_notifies = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let _sub = {
+        let count = txt_notifies.clone();
+        cx.update(|cx| {
+            cx.observe(&txt_editor, move |_, _| {
+                count.set(count.get() + 1);
+            })
+        })
+    };
+    assert_eq!(
+        cx.read(crate::settings::Preferences::view_mode_in),
+        crate::settings::FileViewMode::Preview
+    );
+    window
+        .update(cx, |e, w, cx| {
+            e.toggle_preview(w, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(crate::settings::Preferences::view_mode_in),
+        crate::settings::FileViewMode::Source
+    );
+    assert_eq!(
+        txt_notifies.get(),
+        0,
+        "toggling preview mode must not re-notify unrelated open editors"
+    );
+    md_editor.update(cx, |e, cx| e.toggle_word_wrap(cx));
+    cx.run_until_parked();
+    assert!(!cx.read(crate::settings::Preferences::word_wrap_in));
+    assert_eq!(
+        txt_notifies.get(),
+        1,
+        "word wrap change reaches the other editor"
+    );
+    assert!(!txt_editor.read_with(cx, |e, cx| e.input.read(cx).word_wrap()));
+    std::fs::remove_dir_all(dir).ok();
+}

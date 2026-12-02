@@ -103,9 +103,8 @@ impl Conversation {
     /// Whether a plain follow-up sent now steers the turn rather than queuing;
     /// `invert` flips the preference, as Cmd+Enter does.
     pub(super) fn steers_follow_up(&self, invert: bool, cx: &gpui::App) -> bool {
-        let prefers_steer = cx
-            .try_global::<crate::settings::Preferences>()
-            .is_none_or(|prefs| prefs.follow_up == "steer");
+        let prefers_steer =
+            crate::settings::Preferences::follow_up_in(cx) == crate::settings::FollowUpMode::Steer;
         // Once the agent has answered and only background work is left, which
         // may never end (a dev server), queuing would park the message behind
         // it, so hand it to the agent now.
@@ -221,9 +220,8 @@ impl Conversation {
             return;
         };
         if send {
-            message.steer = cx
-                .try_global::<crate::settings::Preferences>()
-                .is_none_or(|prefs| prefs.follow_up == "steer")
+            message.steer = crate::settings::Preferences::follow_up_in(cx)
+                == crate::settings::FollowUpMode::Steer
                 && Kind::from_id(&self.summary.provider).can_steer();
             if !self.busy {
                 self.follow_ups.requested = Some(message.id.clone());

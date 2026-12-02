@@ -1142,9 +1142,7 @@ impl EntityInputHandler for Input {
             && !self.single_line
             && self.inline_commands
             && self.code.is_none()
-            && cx
-                .try_global::<crate::settings::Preferences>()
-                .is_some_and(|p| p.autocorrect);
+            && crate::settings::Preferences::autocorrect_in(cx);
         gpui::TextInputConfiguration {
             autocorrect: enabled,
             suggestions: enabled,
@@ -1207,9 +1205,7 @@ impl EntityInputHandler for Input {
             && r.start == r.end
             && text.len() == 1
             && text.chars().all(char::is_whitespace)
-            && cx
-                .try_global::<crate::settings::Preferences>()
-                .is_some_and(|p| p.autocorrect)
+            && crate::settings::Preferences::autocorrect_in(cx)
         {
             let start = self.content[..r.start]
                 .rfind(|c: char| !c.is_alphabetic())

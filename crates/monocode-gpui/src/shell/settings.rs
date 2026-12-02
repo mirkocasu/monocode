@@ -232,8 +232,7 @@ impl Shell {
                     {
                         window.request_decorations(decorations);
                     }
-                    this.workspace.preferences = *prefs.clone();
-                    this.apply_preferences(cx);
+                    this.set_preferences(*prefs.clone(), cx);
                     this.persist(cx);
                     this.invalidate_chrome(cx);
                     cx.notify();
@@ -384,31 +383,161 @@ impl Shell {
         })
         .detach();
     }
-    pub(super) fn apply_preferences(&mut self, cx: &mut Context<Self>) {
-        self.sync_notification_preferences(cx);
-        self.configure_quick_composer(cx);
+    /// Keeps the workspace copy, open Settings and persisted state in sync
+    /// when a widget or editor updates the `Preferences` global.
+    pub(super) fn observe_preferences(&mut self, cx: &mut Context<Self>) {
+        let observer = cx.observe_global::<crate::settings::Preferences>(|this, cx| {
+            let prefs = cx.global::<crate::settings::Preferences>().clone();
+            if this.workspace.preferences == prefs {
+                return;
+            }
+            let old = std::mem::replace(&mut this.workspace.preferences, prefs);
+            this.apply_preferences(Some(&old), cx);
+            this.sync_settings(cx);
+            this.persist(cx);
+            cx.notify();
+        });
+        self.observations.push(observer);
+    }
+
+    pub(super) fn set_preferences(
+        &mut self,
+        prefs: crate::settings::Preferences,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.workspace.preferences == prefs {
+            return false;
+        }
+        let old = std::mem::replace(&mut self.workspace.preferences, prefs.clone());
+        crate::settings::Preferences::set(prefs, cx);
+        self.apply_preferences(Some(&old), cx);
+        true
+    }
+
+    pub(super) fn update_preferences(
+        &mut self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut crate::settings::Preferences),
+    ) -> bool {
+        let mut next = self.workspace.preferences.clone();
+        change(&mut next);
+        self.set_preferences(next, cx)
+    }
+
+    pub(super) fn apply_preferences(
+        &mut self,
+        old: Option<&crate::settings::Preferences>,
+        cx: &mut Context<Self>,
+    ) {
+        let changed =
+            |pred: fn(&crate::settings::Preferences, &crate::settings::Preferences) -> bool| {
+                old.is_none_or(|prev| pred(prev, &self.workspace.preferences))
+            };
+        let notifications_changed = changed(|a, b| {
+            a.sounds != b.sounds
+                || a.notifications != b.notifications
+                || a.project_notifications != b.project_notifications
+                || a.notification_projects != b.notification_projects
+        });
+        let quick_changed =
+            changed(|a, b| a.quick_composer != b.quick_composer || a.keybindings != b.keybindings);
+        let search_changed = changed(|a, b| a.search_panel != b.search_panel);
+        let agents_changed = changed(|a, b| {
+            a.idle_agents != b.idle_agents || a.claude_entrypoint != b.claude_entrypoint
+        });
+        let monos_changed = changed(|a, b| {
+            a.monos != b.monos
+                || a.mono_menu_bar_icon != b.mono_menu_bar_icon
+                || a.default_provider != b.default_provider
+                || a.default_models != b.default_models
+                || a.project_providers != b.project_providers
+                || a.hidden_providers != b.hidden_providers
+                || a.recent_models != b.recent_models
+                || a.background_model != b.background_model
+                || a.default_access != b.default_access
+                || a.provider_efforts != b.provider_efforts
+        });
+        let keybindings_changed = changed(|a, b| a.keybindings != b.keybindings);
+        let menu_changed = changed(|a, b| {
+            a.keybindings != b.keybindings
+                || a.autosave != b.autosave
+                || a.file_word_wrap != b.file_word_wrap
+        });
+        let terminal_changed = changed(|a, b| a.terminal_placement != b.terminal_placement);
+        let accounts_changed = changed(|a, b| {
+            a.mask_emails != b.mask_emails || a.show_remaining_usage != b.show_remaining_usage
+        });
+        let transcripts_changed = changed(|a, b| {
+            a.transcript_layout != b.transcript_layout
+                || a.anchor_prompts != b.anchor_prompts
+                || a.paced_reveal != b.paced_reveal
+                || a.collapse_tool_groups != b.collapse_tool_groups
+                || a.fold_finished_work != b.fold_finished_work
+        });
+        let usage_changed = changed(|a, b| a.show_remaining_usage != b.show_remaining_usage);
+        let conversation_changed = old.is_some()
+            && changed(|a, b| {
+                a.chat_background != b.chat_background
+                    || a.empty_session != b.empty_session
+                    || a.composer_mascot != b.composer_mascot
+                    || a.model_controls != b.model_controls
+            });
+
+        if old.is_none() {
+            crate::settings::Preferences::set(self.workspace.preferences.clone(), cx);
+        }
+        if notifications_changed {
+            #[cfg(test)]
+            {
+                self.probe.notification_syncs += 1;
+            }
+            self.sync_notification_preferences(cx);
+        }
+        if quick_changed {
+            self.configure_quick_composer(cx);
+        }
         // Switching search styles closes an open search of the other style.
-        if self
-            .app_search
-            .as_ref()
-            .is_some_and(|s| s.panel != self.workspace.preferences.search_panel)
+        if search_changed
+            && self
+                .app_search
+                .as_ref()
+                .is_some_and(|s| s.panel != self.workspace.preferences.search_panel)
         {
             self.leave_app_search(cx);
             self.update_chat_visibility(cx);
             self.invalidate_chrome(cx);
         }
-        self.keep_visible_idle_agents(cx);
-        crate::services::reconfigure(&self.workspace.preferences);
-        if let Some(monos) = &self.monos {
+        if agents_changed {
+            crate::services::reconfigure(&self.workspace.preferences);
+            self.keep_visible_idle_agents(cx);
+        }
+        if monos_changed && let Some(monos) = &self.monos {
+            #[cfg(test)]
+            {
+                self.probe.monos_applies += 1;
+            }
             let prefs = self.workspace.preferences.clone();
             monos.update(cx, |m, cx| m.set_preferences(prefs, cx));
         }
-        crate::settings::apply_keybindings(&self.workspace.preferences, cx);
+        if keybindings_changed {
+            #[cfg(test)]
+            {
+                self.probe.keymap_reinstalls += 1;
+            }
+            crate::settings::apply_keybindings(&self.workspace.preferences, cx);
+        }
         // After the keymap, so the menu shows rebound shortcuts.
-        crate::app_menu::install(&self.workspace.preferences, cx);
-        cx.set_global(self.workspace.preferences.clone());
-        self.sync_right_panel(cx);
-        if let Some(center) = crate::accounts::ui(cx) {
+        if menu_changed {
+            #[cfg(test)]
+            {
+                self.probe.menu_installs += 1;
+            }
+            crate::app_menu::install(&self.workspace.preferences, cx);
+        }
+        if terminal_changed {
+            self.sync_right_panel(cx);
+        }
+        if accounts_changed && let Some(center) = crate::accounts::ui(cx) {
             center.update(cx, |center, cx| {
                 center.set_display(
                     self.workspace.preferences.mask_emails,
@@ -417,14 +546,27 @@ impl Shell {
                 );
             });
         }
-        for session in self.sessions.values() {
-            session.read(cx).transcript.clone().update(cx, |view, cx| {
-                view.apply_preferences(&self.workspace.preferences, cx)
+        if transcripts_changed {
+            #[cfg(test)]
+            {
+                self.probe.transcript_applies += 1;
+            }
+            for session in self.sessions.values() {
+                session.read(cx).transcript.clone().update(cx, |view, cx| {
+                    view.apply_preferences(&self.workspace.preferences, cx)
+                });
+            }
+        }
+        if usage_changed {
+            self.usage_footer.update(cx, |footer, cx| {
+                footer.set_remaining(self.workspace.preferences.show_remaining_usage, cx)
             });
         }
-        self.usage_footer.update(cx, |footer, cx| {
-            footer.set_remaining(self.workspace.preferences.show_remaining_usage, cx)
-        });
+        if conversation_changed {
+            for session in self.sessions.values() {
+                session.update(cx, |_, cx| cx.notify());
+            }
+        }
     }
     fn choose_chat_background(&mut self, cx: &mut Context<Self>) {
         let prompt = cx.prompt_for_paths(PathPromptOptions {
@@ -446,12 +588,7 @@ impl Shell {
                 });
                 let result = work.await;
                 let _ = this.update_in(cx, |this, window, cx| match result {
-                    Ok(path) => {
-                        this.workspace.preferences.chat_background = Some(path);
-                        this.persist(cx);
-                        this.sync_settings(cx);
-                        cx.notify();
-                    }
+                    Ok(path) => this.apply_chat_background(path, cx),
                     Err(error) => {
                         let prompt = window.prompt(
                             gpui::PromptLevel::Warning,
@@ -469,6 +606,12 @@ impl Shell {
             }
         })
         .detach();
+    }
+    fn apply_chat_background(&mut self, path: String, cx: &mut Context<Self>) {
+        self.update_preferences(cx, |p| p.chat_background = Some(path));
+        self.persist(cx);
+        self.sync_settings(cx);
+        cx.notify();
     }
     fn finish_worktree_action(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
         if let Some(view) = &self.settings {
@@ -1136,6 +1279,187 @@ mod tests {
                     shell.settings.is_some(),
                     "reset restores the native default shortcut"
                 )
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn favorite_models_reach_the_workspace_and_the_saved_state(cx: &mut TestAppContext) {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let summary = store.create("codex", "/work/monocode").unwrap();
+        let summaries = store.sessions().unwrap();
+        let mut state = Workspace::default();
+        state.open(summary.id);
+        let saved = serde_json::to_string(&state).unwrap();
+        let database = Arc::new(Mutex::new(store));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| {
+                    Shell::new(
+                        database.clone(),
+                        summaries,
+                        "/work/monocode".into(),
+                        Some(saved),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        let favorite = crate::settings::ModelChoice {
+            provider: "hermes".into(),
+            model: Some("hermes:example-vendor:example-model".into()),
+        };
+        let stored = |favorites: &[crate::settings::ModelChoice]| {
+            let state = locked(&database).unwrap().ui_state().unwrap().unwrap();
+            let state: Workspace = serde_json::from_str(&state).unwrap();
+            assert_eq!(state.preferences.favorite_models, favorites);
+        };
+        cx.update(|cx| {
+            crate::settings::Preferences::update(cx, |prefs| {
+                prefs.favorite_models.push(favorite.clone());
+            });
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                assert_eq!(
+                    shell.workspace.preferences.favorite_models,
+                    std::slice::from_ref(&favorite)
+                )
+            })
+            .unwrap();
+        stored(std::slice::from_ref(&favorite));
+        cx.update(|cx| {
+            crate::settings::Preferences::update(cx, |prefs| {
+                prefs.favorite_models.clear();
+            });
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                assert!(shell.workspace.preferences.favorite_models.is_empty())
+            })
+            .unwrap();
+        stored(&[]);
+    }
+
+    #[gpui::test]
+    fn choosing_a_chat_background_updates_the_global_and_clears_empty_canvas_at_once(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _, active) = window(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, cx| {
+                assert!(
+                    shell.sessions[&active].read(cx).empty_canvas_active(),
+                    "empty session starts with its configured canvas"
+                );
+                shell.apply_chat_background("/tmp/bg.png".into(), cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, cx| {
+                assert_eq!(
+                    cx.global::<crate::settings::Preferences>()
+                        .chat_background
+                        .as_deref(),
+                    Some("/tmp/bg.png")
+                );
+                assert!(
+                    !shell.sessions[&active].read(cx).empty_canvas_active(),
+                    "empty session clears its canvas immediately once the global sees the background"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn project_mute_toggle_skips_keymap_menu_and_transcript_reapplies(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, w, cx| {
+                shell.probe.keymap_reinstalls = 0;
+                shell.probe.menu_installs = 0;
+                shell.probe.transcript_applies = 0;
+                shell.probe.monos_applies = 0;
+                shell.probe.notification_syncs = 0;
+                shell.run_project_notification_menu("/work/monocode", "mute:1h", w, cx);
+                assert_eq!(shell.probe.notification_syncs, 1);
+                assert_eq!(shell.probe.keymap_reinstalls, 0);
+                assert_eq!(shell.probe.menu_installs, 0);
+                assert_eq!(shell.probe.transcript_applies, 0);
+                assert_eq!(shell.probe.monos_applies, 0);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn hovering_model_picker_tabs_does_not_persist_until_commit(cx: &mut TestAppContext) {
+        let (window, _, active) = window(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        let generation_before = window
+            .update(visual, |shell, w, cx| {
+                let before = shell.generation.load(Ordering::SeqCst);
+                shell.sessions[&active].update(cx, |c, cx| c.toggle_model_menu(w, cx));
+                before
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let model_row = visual.debug_bounds("menu-action-model").unwrap();
+        visual.simulate_mouse_move(model_row.center(), None, Default::default());
+        visual.run_until_parked();
+        let fav_tab = visual.debug_bounds("model-tab-favorites").unwrap();
+        visual.simulate_mouse_move(fav_tab.center(), None, Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, cx| {
+                assert_eq!(
+                    shell.generation.load(Ordering::SeqCst),
+                    generation_before,
+                    "hovering provider tabs must not trigger workspace persist"
+                );
+                assert_eq!(shell.workspace.preferences.model_picker_tab, None);
+                assert_eq!(crate::settings::Preferences::picker_tab_in(cx), None);
+            })
+            .unwrap();
+        visual.simulate_click(fav_tab.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, cx| {
+                assert_eq!(
+                    crate::settings::Preferences::picker_tab_in(cx),
+                    Some("favorites")
+                );
+                assert_eq!(
+                    shell.workspace.preferences.model_picker_tab.as_deref(),
+                    Some("favorites")
+                );
+                assert!(shell.generation.load(Ordering::SeqCst) > generation_before);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn archived_filter_toggle_updates_the_preferences_global(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(!cx.global::<crate::settings::Preferences>().show_archived);
+                shell.change_session_filter("archived", cx);
+                assert!(shell.workspace.preferences.show_archived);
+                assert!(cx.global::<crate::settings::Preferences>().show_archived);
+                shell.change_session_filter("clear", cx);
+                assert!(!shell.workspace.preferences.show_archived);
+                assert!(!cx.global::<crate::settings::Preferences>().show_archived);
             })
             .unwrap();
     }

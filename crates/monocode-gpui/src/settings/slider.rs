@@ -44,10 +44,10 @@ impl SliderKind {
     }
     pub(crate) fn range(self) -> (u32, u32) {
         match self {
-            SliderKind::Hue => (0, 360),
-            SliderKind::Saturation => (0, 100),
-            SliderKind::DarkLightness => (0, 30),
-            SliderKind::SidebarOpacity => (15, 100),
+            SliderKind::Hue => crate::theme::HUE_RANGE,
+            SliderKind::Saturation => crate::theme::SATURATION_RANGE,
+            SliderKind::DarkLightness => crate::theme::DARK_LIGHTNESS_RANGE,
+            SliderKind::SidebarOpacity => crate::theme::SIDEBAR_OPACITY_RANGE,
             SliderKind::BackgroundEmpty | SliderKind::BackgroundSession => (5, 65),
         }
     }

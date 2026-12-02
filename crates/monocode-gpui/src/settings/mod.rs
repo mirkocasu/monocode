@@ -9,18 +9,21 @@ mod management;
 mod model;
 mod notification_preferences;
 mod pages;
-mod palettes;
 mod preferences;
 mod skill_document;
 pub(crate) mod slider;
-pub(crate) use palettes::{PALETTES, palette, preset_tint};
+pub(crate) use crate::theme::{PALETTES, preset_tint};
 pub(crate) use slider::SliderKind;
 pub(crate) mod widgets;
 
+pub(crate) use crate::theme::{DiffPalette, ThemeMode};
 pub(crate) use keymap::apply as apply_keybindings;
 pub(crate) use model::Section;
 pub(crate) use pages::{ACCENTS, command_shortcut, swatch};
-pub(crate) use preferences::{ModelChoice, Preferences, UI_SCALE_PERCENTS};
+pub(crate) use preferences::{
+    DiffViewMode, EmptySession, FileTabMode, FileViewMode, FollowUpMode, ModelChoice,
+    ModelControls, Preferences, TerminalPlacement, TranscriptLayout, UI_SCALE_PERCENTS,
+};
 
 use crate::ui::AnchorSlot;
 use crate::ui::icon;
@@ -204,6 +207,7 @@ pub(crate) struct SettingsView {
     skill_preview_generation: u64,
     skill_preview_task: Option<Task<()>>,
     skill_documents: HashMap<(std::path::PathBuf, bool), Entity<skill_document::SkillDocument>>,
+    skill_source_paths: std::collections::HashSet<std::path::PathBuf>,
     skill_surface: AnchorSlot,
     skill_filter: Entity<Input>,
     skill_query: String,
@@ -371,6 +375,7 @@ impl SettingsView {
             skill_preview_generation: 0,
             skill_preview_task: None,
             skill_documents: HashMap::new(),
+            skill_source_paths: std::collections::HashSet::new(),
             skill_surface: AnchorSlot::default(),
             skill_filter,
             skill_query: String::new(),

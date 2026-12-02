@@ -215,9 +215,10 @@ pub(crate) fn palette(id: &str, light: bool) -> Palette {
 /// its dark surface's, so the window tint follows the preset.
 pub(crate) fn preset_tint(id: &str) -> (u32, u32, u32) {
     let surface: gpui::Hsla = gpui::rgb(palette(id, false).surface).into();
+    let (min_l, max_l) = super::DARK_LIGHTNESS_RANGE;
     (
         (surface.h * 360.).round() as u32,
         (surface.s * 100.).round() as u32,
-        super::SliderKind::DarkLightness.clamp((surface.l * 100.).round() as u32),
+        ((surface.l * 100.).round() as u32).clamp(min_l, max_l),
     )
 }

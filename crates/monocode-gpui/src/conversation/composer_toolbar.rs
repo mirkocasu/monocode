@@ -11,9 +11,8 @@ impl Conversation {
         access_id: &'static str,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let beside = cx
-            .try_global::<crate::settings::Preferences>()
-            .is_some_and(|p| p.model_controls == "beside");
+        let beside = crate::settings::Preferences::model_controls_in(cx)
+            == crate::settings::ModelControls::Beside;
         let trigger_effort = (!beside).then(|| self.trigger_effort_label()).flatten();
         let trigger_fast = self.trigger_fast(beside);
         let controls = if beside {

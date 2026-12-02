@@ -1834,7 +1834,7 @@ mod tests {
         let painted = |theme: &str| {
             let mut preferences = crate::settings::Preferences::default();
             preferences.theme = theme.into();
-            crate::theme::configure(&preferences, false);
+            crate::theme::configure(&preferences.theme_input(), false);
             line_styles(Some(spans), text.len())
         };
         let dark = painted("dark");
@@ -1863,7 +1863,7 @@ mod tests {
         let configure = |theme: &str| {
             let mut preferences = crate::settings::Preferences::default();
             preferences.theme = theme.into();
-            crate::theme::configure(&preferences, false);
+            crate::theme::configure(&preferences.theme_input(), false);
         };
         configure("dark");
         let view = cx.new(DiffView::new);
