@@ -330,6 +330,8 @@ impl SearchView {
             };
             if self.file_hits_query != self.query || !same_index {
                 self.file_hits.clear();
+                self.file_hits_query.clear();
+                self.file_hits_index = None;
                 if let Some(index) = self.index.clone()
                     && !index.is_empty()
                 {
@@ -341,23 +343,28 @@ impl SearchView {
                     let check = flag.clone();
                     let query = self.query.clone();
                     let recent = self.recent.clone();
+                    let ranked_index = index.clone();
+                    let ranked_query = self.query.clone();
                     let work = cx.background_executor().spawn(async move {
                         search::file_hits(&index, &query, &recent, 40, Some(&flag))
                     });
-                    let ranked_index = self.index.clone();
-                    let ranked_query = self.query.clone();
                     cx.spawn(async move |this, cx| {
                         let hits = work.await;
                         if check.load(Ordering::Acquire) {
                             return;
                         }
                         let _ = this.update(cx, |this, cx| {
-                            if this.query != ranked_query {
+                            if this.query != ranked_query
+                                || !this
+                                    .index
+                                    .as_ref()
+                                    .is_some_and(|cur| Arc::ptr_eq(cur, &ranked_index))
+                            {
                                 return;
                             }
                             this.file_hits = hits;
                             this.file_hits_query = ranked_query;
-                            this.file_hits_index = ranked_index;
+                            this.file_hits_index = Some(ranked_index);
                             this.regroup(cx);
                         });
                     })
@@ -1582,8 +1589,18 @@ mod tests {
         cx.executor().advance_clock(crate::motion::DEBOUNCE);
         cx.run_until_parked();
         window
-            .update(cx, |view, _, _| {
+            .update(cx, |view, _, cx| {
                 assert_eq!(view.file_rank_runs, runs_after_query);
+                assert!(view.hits.iter().any(|h| h.title == "alpha_target.rs"));
+                view.input
+                    .update(cx, |i, cx| i.set_text("alphax".into(), cx));
+                view.input
+                    .update(cx, |i, cx| i.set_text("alpha".into(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
                 assert!(view.hits.iter().any(|h| h.title == "alpha_target.rs"));
             })
             .unwrap();

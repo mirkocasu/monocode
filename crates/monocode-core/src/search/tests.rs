@@ -248,6 +248,7 @@ fn quick_open_search_and_completion_rank_identically_and_respect_limit_and_cance
         "docs/search-notes.md",
         "a/b/c/search_extra.rs",
         "İstanbul/CaféSearch.rs",
+        "src/fooΣ.rs",
     ]
     .into_iter()
     .chain((0..60).map(|i| match i % 3 {
@@ -257,7 +258,7 @@ fn quick_open_search_and_completion_rank_identically_and_respect_limit_and_cance
     }))
     .enumerate()
     .map(|(ix, rel)| {
-        let relative = if ix >= 7 {
+        let relative = if ix >= 8 {
             format!(
                 "z/item_{ix:03}_{}.rs",
                 if ix % 3 == 2 { "other" } else { "search" }
@@ -275,7 +276,7 @@ fn quick_open_search_and_completion_rank_identically_and_respect_limit_and_cance
     .collect();
     let index = ProjectIndex::from_project_files("/repo", raw.clone());
 
-    for query in ["search", "sv", "srch rs", "café", "İ"] {
+    for query in ["search", "sv", "srch rs", "café", "İ", "Σ"] {
         let ranked: Vec<&str> = rank_files(&index, query, 40, None)
             .into_iter()
             .map(IndexedFile::relative)

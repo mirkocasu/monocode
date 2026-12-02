@@ -45,9 +45,9 @@ impl IndexedFile {
             (relative.to_ascii_lowercase(), name_start)
         } else {
             let (dir, name) = relative.split_at(name_start);
-            let mut lower = dir.to_lowercase();
+            let mut lower: String = dir.chars().flat_map(char::to_lowercase).collect();
             let name_lower_start = lower.len();
-            lower.push_str(&name.to_lowercase());
+            lower.extend(name.chars().flat_map(char::to_lowercase));
             (lower, name_lower_start)
         };
         Self {
