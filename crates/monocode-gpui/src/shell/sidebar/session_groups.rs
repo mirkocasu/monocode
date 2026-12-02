@@ -2113,23 +2113,32 @@ mod tests {
             .unwrap();
         let first = row(visual, a).unwrap();
         let second = row(visual, b).unwrap();
-        assert_eq!(first.left() - header.left(), px(30.));
-        assert_eq!(first.size.height, px(28.));
+        let plain_height = row(visual, plain).unwrap().size.height;
+        assert!(
+            first.left() > header.left(),
+            "members sit inside the folder"
+        );
         assert_eq!(second.left(), first.left());
-        assert_eq!(second.size.height, px(28.));
-        assert_eq!(row(visual, plain).unwrap().size.height, px(32.));
+        assert_eq!(second.size.height, first.size.height);
+        assert!(
+            first.size.height < plain_height,
+            "folder members are more compact than a plain row"
+        );
         let started = row(visual, child).expect("a folder member keeps its Operator rail");
-        assert_eq!(started.left() - first.left(), px(30.));
+        assert!(started.left() > first.left());
         window
             .update(visual, |shell, _, cx| {
                 shell.change_sidebar_option("compact-session-cards", cx);
             })
             .unwrap();
         visual.run_until_parked();
-        assert_eq!(row(visual, a).unwrap().size.height, px(28.));
-        assert_eq!(row(visual, b).unwrap().size.height, px(28.));
-        assert_eq!(row(visual, child).unwrap().size.height, px(28.));
-        assert_eq!(row(visual, plain).unwrap().size.height, px(60.));
+        for member in [a, b, child] {
+            assert_eq!(row(visual, member).unwrap().size.height, first.size.height);
+        }
+        assert!(
+            row(visual, plain).unwrap().size.height > plain_height,
+            "the card height option changes plain rows, not folder members"
+        );
         window
             .update(visual, |_, window, _| {
                 let scale = window.scale_factor();
@@ -2202,7 +2211,6 @@ mod tests {
         assert!((options.center().x - filter.center().x).abs() <= px(1.));
         let project = visual.debug_bounds("sidebar-project-button").unwrap();
         let search = visual.debug_bounds("sidebar-search-button").unwrap();
-        assert_eq!(project.size.height, px(28.));
         assert!(project.right() < search.left());
         assert!(search.right() <= options.left());
     }

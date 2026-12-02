@@ -24,6 +24,7 @@ struct FakeHost {
     environment: String,
     state: Arc<Mutex<HostState>>,
     stop: Arc<AtomicBool>,
+    address: std::net::SocketAddr,
     server: Option<std::thread::JoinHandle<()>>,
     directory: std::path::PathBuf,
 }
@@ -47,8 +48,8 @@ impl FakeHost {
         let environment = format!("remote-title-{}-{nonce}-{serial}", std::process::id());
         let directory = std::env::temp_dir().join(&environment);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let address = listener.local_addr().unwrap();
+        let url = format!("http://{address}");
         let state = Arc::new(Mutex::new(HostState {
             rows,
             ..Default::default()
@@ -57,15 +58,10 @@ impl FakeHost {
         let (served, done, env) = (state.clone(), stop.clone(), environment.clone());
         let server = std::thread::spawn(move || {
             while !done.load(Ordering::Relaxed) {
-                let (mut stream, _) = match listener.accept() {
-                    Ok(value) => value,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                        continue;
-                    }
-                    Err(error) => panic!("host accept: {error}"),
-                };
-                stream.set_nonblocking(false).unwrap();
+                let (mut stream, _) = listener.accept().expect("host accept");
+                if done.load(Ordering::Relaxed) {
+                    break;
+                }
                 stream
                     .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                     .unwrap();
@@ -109,6 +105,7 @@ impl FakeHost {
             environment,
             state,
             stop,
+            address,
             server: Some(server),
             directory,
         }
@@ -136,6 +133,8 @@ impl FakeHost {
 impl Drop for FakeHost {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // Unblocks the server thread's pending accept.
+        let _ = std::net::TcpStream::connect(self.address);
         if let Some(server) = self.server.take() {
             let _ = server.join();
         }
@@ -208,16 +207,10 @@ fn read<R>(
     ui.window.update(cx, |shell, _, cx| f(shell, cx)).unwrap()
 }
 
-/// Bounded: a failed condition panics rather than hanging the suite.
+/// A failed condition panics rather than hanging the suite.
 fn wait(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) {
-    for _ in 0..3000 {
-        cx.run_until_parked();
-        if done(cx) {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    panic!("condition not reached");
+    cx.run_until_parked();
+    assert!(done(cx), "condition not reached");
 }
 
 fn refresh(ui: &Ui, cx: &mut TestAppContext) {

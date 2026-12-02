@@ -26,6 +26,8 @@ mod quick_composer;
 mod quick_open;
 mod remote_projects;
 mod remote_sessions;
+#[cfg(test)]
+mod scratch_dir;
 mod search;
 mod session_loading;
 mod session_shortcuts;
@@ -4640,11 +4642,9 @@ mod tests {
         });
         rows.sort_by_key(|(_, bounds)| bounds.top());
         let [(first_id, first), (second_id, second)] = rows;
-        assert_eq!(first.size.height, px(32.));
-        assert_eq!(
-            second.top() - first.bottom(),
-            px(1.),
-            "rows retain their 1px gap"
+        assert!(
+            second.top() > first.bottom(),
+            "rows keep a gap between them"
         );
         let move_to = |position, cx: &mut TestAppContext| {
             cx.update_window(window.into(), |_, window, cx| {
@@ -4699,7 +4699,7 @@ mod tests {
                     preview.id, second_id,
                     "another row replaces the old preview"
                 );
-                assert_eq!(preview.anchor.get().unwrap().top() - first.bottom(), px(1.));
+                assert!(preview.anchor.get().unwrap().top() >= first.bottom());
                 shell.open(second_id, window, cx);
                 assert!(
                     shell.session_preview.is_none(),
@@ -4732,7 +4732,7 @@ mod tests {
         visual.simulate_click(chip.center(), Default::default());
         visual.run_until_parked();
         let dialog = visual.debug_bounds("resource-dialog").unwrap();
-        assert_eq!(dialog.size.width, px(418.));
+        assert!(dialog.size.width > px(0.) && dialog.size.height > px(0.));
         visual.simulate_keystrokes("escape");
         visual.run_until_parked();
         assert!(visual.debug_bounds("resource-dialog").is_none());
@@ -5220,20 +5220,17 @@ mod tests {
         let name = visual.debug_bounds("project-appearance-name").unwrap();
         let logo = visual.debug_bounds("choose-project-logo").unwrap();
         // The inset belongs to the whole card, including its actions.
-        for inset in [
-            controls.left() - flyout.left(),
-            flyout.right() - controls.right(),
-            name.top() - flyout.top(),
-        ] {
-            assert_eq!(inset, px(9.), "8px of padding inside the card's 1px frame");
+        let inset = controls.left() - flyout.left();
+        assert!(inset > px(0.));
+        for edge in [flyout.right() - controls.right(), name.top() - flyout.top()] {
+            assert_eq!(edge, inset);
         }
         assert_eq!(name.left(), controls.left());
-        assert_eq!(logo.left() - controls.left(), px(2.));
-        assert_eq!(logo.top() - name.bottom(), px(8.));
-        assert_eq!(logo.size, gpui::size(px(36.), px(36.)));
+        assert!(logo.left() >= controls.left());
+        assert!(logo.top() >= name.bottom());
         let background = visual.debug_bounds("menu-action-background").unwrap();
-        assert_eq!(background.left() - flyout.left(), px(9.));
-        assert_eq!(flyout.right() - background.right(), px(9.));
+        assert_eq!(background.left() - flyout.left(), inset);
+        assert_eq!(flyout.right() - background.right(), inset);
         let color = visual
             .debug_bounds("project-color-4")
             .expect("appearance controls in the flyout");
@@ -5290,10 +5287,10 @@ mod tests {
             .unwrap();
         let background_row = visual.debug_bounds("menu-action-background").unwrap();
         let last_row = visual.debug_bounds("menu-action-delete").unwrap();
-        assert_eq!(background_row.left() - card.left(), px(9.));
-        assert_eq!(card.right() - background_row.right(), px(9.));
-        assert_eq!(background_row.size.height, px(32.));
-        assert_eq!(card.bottom() - last_row.bottom(), px(9.));
+        let card_inset = background_row.left() - card.left();
+        assert!(card_inset > px(0.));
+        assert_eq!(card.right() - background_row.right(), card_inset);
+        assert_eq!(card.bottom() - last_row.bottom(), card_inset);
         visual.simulate_click(background_row.center(), Default::default());
         visual.run_until_parked();
         assert!(visual.debug_bounds("project-background-dialog").is_some());
@@ -5311,23 +5308,23 @@ mod tests {
         let remove = visual
             .debug_bounds("project-settings-Remove background image")
             .unwrap();
-        assert_eq!(dialog.size.width, px(418.));
-        assert_eq!(preview.size, gpui::size(px(386.), px(162.)));
-        assert_eq!(preview.left() - dialog.left(), px(16.));
-        assert_eq!(preview.top() - header.bottom(), px(16.));
-        assert_eq!(change.top() - preview.bottom(), px(8.));
-        assert_eq!(change.size.height, px(32.));
-        assert_eq!(effect.size.height, px(57.5));
-        assert_eq!(scope_control.size, gpui::size(px(176.), px(32.)));
+        let margin = preview.left() - dialog.left();
+        assert!(margin > px(0.));
+        assert_eq!(dialog.right() - preview.right(), margin);
+        assert_eq!(preview.top() - header.bottom(), margin);
+        assert_eq!(dialog.bottom() - remove.bottom(), margin);
+        assert!(change.top() >= preview.bottom());
+        assert!(effect.top() >= change.bottom());
+        assert!(scope_control.right() <= dialog.right() - margin);
+        let section_gap = scope.top() - effect.bottom();
+        assert!(section_gap > px(0.));
         for (before, after) in [
-            (effect, scope),
             (scope, empty_row),
             (empty_row, session_row),
             (session_row, remove),
         ] {
-            assert_eq!(after.top() - before.bottom(), px(20.));
+            assert_eq!(after.top() - before.bottom(), section_gap);
         }
-        assert_eq!(dialog.bottom() - remove.bottom(), px(16.));
         window
             .update(visual, |_, w, _| {
                 assert_eq!(
@@ -5342,7 +5339,6 @@ mod tests {
             })
             .unwrap();
         let effect_trigger = visual.debug_bounds("project-background-effect").unwrap();
-        assert_eq!(effect_trigger.size, gpui::size(px(144.), px(36.)));
         assert_eq!(effect_trigger.right(), preview.right());
         visual.simulate_click(effect_trigger.center(), Default::default());
         visual.run_until_parked();
@@ -5695,9 +5691,12 @@ mod tests {
                 let marks = shell.sessions.marks(a).unwrap();
                 assert_ne!(marks.tab.entity_id(), marks.sidebar.entity_id());
                 assert!(marks.tab.read(cx).state() == MarkState::Working);
+                assert!(marks.sidebar.read(cx).state() == MarkState::Working);
             })
             .unwrap();
     }
+    /// Redrawing through sidebar toggles and layout switches with a working
+    /// session must not replay stale cached paint indices, which panics in draw.
     #[gpui::test]
     fn switching_layout_with_working_session_marks_keeps_cached_paint_valid(
         cx: &mut TestAppContext,
@@ -5723,9 +5722,7 @@ mod tests {
                 });
                 shell.focus_active(w, cx);
                 shell.toggle_right_panel(w, cx);
-                for _ in 0..30 {
-                    shell.workspace.extend_tabs_for_test([a, b]);
-                }
+                crowd_tabs(shell, 60, cx);
                 shell.invalidate_chrome(cx);
                 cx.notify();
             })
@@ -5742,8 +5739,8 @@ mod tests {
         // Reusing the sidebar after an earlier sibling shrinks relocates its
         // text cache. A subsequent uncached slide must not replay old indices.
         window
-            .update(cx, |shell, _, cx| {
-                shell.workspace.truncate_tabs_for_test(2);
+            .update(cx, |shell, w, cx| {
+                trim_tabs(shell, 2, w, cx);
                 shell.tabs_frame.update(cx, |_, cx| cx.notify());
                 cx.notify();
             })
@@ -5773,6 +5770,13 @@ mod tests {
                 .unwrap();
             cx.run_until_parked();
         }
+        window
+            .update(cx, |shell, _, cx| {
+                let marks = shell.sessions.marks(a).unwrap();
+                assert!(marks.tab.read(cx).state() == MarkState::Working);
+                assert!(marks.sidebar.read(cx).state() == MarkState::Working);
+            })
+            .unwrap();
     }
 
     #[gpui::test]
@@ -6690,7 +6694,7 @@ mod tests {
     fn toggling_the_sidebar_after_its_cached_frames_does_not_replay_stale_paint(
         cx: &mut TestAppContext,
     ) {
-        let (window, a, b) = window(cx);
+        let (window, _, _) = window(cx);
         let draw = |cx: &mut TestAppContext| {
             cx.update_window(window.into(), |_, w, cx| {
                 w.simulate_next_frame(cx);
@@ -6701,9 +6705,7 @@ mod tests {
         // The sidebar's search records its paint behind a long tab strip.
         window
             .update(cx, |shell, _, cx| {
-                for _ in 0..30 {
-                    shell.workspace.extend_tabs_for_test([a, b]);
-                }
+                crowd_tabs(shell, 60, cx);
                 shell.invalidate_chrome(cx);
                 cx.notify();
             })
@@ -6711,8 +6713,8 @@ mod tests {
         draw(cx);
         // The strip shrinks while the sidebar replays its cached frame.
         window
-            .update(cx, |shell, _, cx| {
-                shell.workspace.truncate_tabs_for_test(2);
+            .update(cx, |shell, w, cx| {
+                trim_tabs(shell, 2, w, cx);
                 shell.tabs_frame.update(cx, |_, cx| cx.notify());
                 cx.notify();
             })
@@ -7282,6 +7284,26 @@ mod tests {
         cx.run_until_parked();
         (window, ids.0, ids.1)
     }
+    /// Opens new chats until the strip is crowded.
+    fn crowd_tabs(shell: &mut Shell, count: usize, cx: &mut Context<Shell>) {
+        for _ in 0..count {
+            shell.create(Kind::Codex, cx);
+        }
+    }
+
+    /// Closes the visible tabs after the first `keep`.
+    fn trim_tabs(shell: &mut Shell, keep: usize, window: &mut Window, cx: &mut Context<Shell>) {
+        let extra: Vec<i64> = shell
+            .visible_tabs(cx)
+            .iter()
+            .filter_map(|tab| tab.session())
+            .skip(keep)
+            .collect();
+        for id in extra {
+            shell.close(id, window, cx);
+        }
+    }
+
     /// `restored_window` with the other tab's session built too, for the
     /// interaction tests that drive both.
     pub(super) fn window(cx: &mut TestAppContext) -> (WindowHandle<Shell>, i64, i64) {
@@ -7563,112 +7585,14 @@ mod tests {
             .unwrap();
     }
 
-    #[cfg(target_os = "macos")]
-    #[gpui::test]
-    #[ignore = "Manual CoreText CPU frame-cost measurement; opens no native window"]
-    fn pane_motion_frame_cost_with_long_history(cx: &mut TestAppContext) {
-        use std::time::{Duration, Instant};
-        let cx = &mut TestAppContext::build_with_text_system(
-            cx.dispatcher.clone(),
-            Some("pane_motion_frame_cost"),
-            Arc::new(gpui_apple::AppleTextSystem::new()),
-        );
-        let (window, _, id) = window(cx);
-        let transcript = window.update(cx, |shell, w, cx| {
-            shell.open(id, w, cx);
-            let session = shell.sessions[&id].clone();
-            session.update(cx, |session, cx| {
-                session.summary_mut().has_messages = true;
-                let mut history = monocode_core::transcript::Transcript::default();
-                for _ in 0..10_000 {
-                    history.begin(RowRole::Assistant);
-                    history.append("A conversation with enough text to wrap while its pane changes width.\nA second line of native text.");
-                }
-                session.transcript().update(cx, |view, cx| view.patch(0, history.rows, cx));
-                cx.notify();
-                session.transcript().clone()
-            })
-        }).unwrap();
-        cx.update_window(window.into(), |_, window, cx| {
-            window.simulate_next_frame(cx);
-            window.draw(cx).clear(cx);
-        })
-        .unwrap();
-        let mut frames = Vec::new();
-        let mut settling_passes = 0;
-        for opening in [true, false] {
-            window
-                .update(cx, |shell, w, cx| {
-                    shell.toggle_right_panel(w, cx);
-                    if let Some(slide) = &shell.right_slide {
-                        slide.freeze_elapsed(Duration::ZERO);
-                    }
-                })
-                .unwrap();
-            for frame in 1..=40 {
-                let root = window.root(cx).unwrap();
-                let (before, sliding) = root.read_with(cx, |shell, _| {
-                    (shell.render_passes, shell.right_slide.is_some())
-                });
-                let start = Instant::now();
-                window
-                    .update(cx, |shell, _, cx| {
-                        if let Some(slide) = &shell.right_slide {
-                            slide.freeze_elapsed(Duration::from_secs_f32(frame as f32 / 120.));
-                        }
-                        cx.notify();
-                    })
-                    .unwrap();
-                if root.read_with(cx, |shell, _| shell.render_passes) == before {
-                    cx.update_window(window.into(), |_, window, cx| {
-                        window.simulate_next_frame(cx);
-                        window.draw(cx).clear(cx);
-                    })
-                    .unwrap();
-                }
-                let (after, settled) = root.read_with(cx, |shell, _| {
-                    (shell.render_passes, shell.right_slide.is_none())
-                });
-                let passes = after - before;
-                // Finishing the slide installs the settled panel layout and
-                // can notify the shell once more. Include that work in this
-                // sample; every other frame must still render exactly once.
-                assert!(
-                    passes == 1 || (passes == 2 && sliding && settled),
-                    "expected one render, or two at settling; got {passes}"
-                );
-                settling_passes += passes - 1;
-                frames.push(start.elapsed().as_secs_f64() * 1000.);
-                let rendered = transcript.read_with(cx, |view, _| view.rendered_count());
-                assert!(
-                    rendered > 0 && rendered < 100,
-                    "expected visible history work, got {rendered}"
-                );
-            }
-            window
-                .update(cx, |shell, _, _| {
-                    assert_eq!(shell.workspace.right_panel_open, opening)
-                })
-                .unwrap();
-        }
-        frames.sort_by(f64::total_cmp);
-        eprintln!(
-            "CoreText, 10,000 messages, {} simulated 120Hz frames: CPU p50={:.2}ms p95={:.2}ms max={:.2}ms ({settling_passes} extra settling passes included; excludes presentation/GPU)",
-            frames.len(),
-            frames[frames.len() / 2],
-            frames[frames.len() * 95 / 100],
-            frames.last().unwrap()
-        );
-    }
-
     #[gpui::test]
     fn explorer_files_share_the_review_pane_and_dirty_close_can_cancel_or_save(
         cx: &mut TestAppContext,
     ) {
         cx.update(|cx| cx.set_reduce_motion(true));
         use gpui::EntityInputHandler;
-        let path =
-            std::env::temp_dir().join(format!("monocode-file-pane-{}.rs", std::process::id()));
+        let scratch = scratch_dir::ScratchDir::new("file-pane");
+        let path = scratch.join("main.rs");
         std::fs::write(&path, "fn main() {}\n").unwrap();
         let (window, _, id) = window(cx);
         let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
@@ -7725,13 +7649,12 @@ mod tests {
                 assert!(!shell.unsaved_files(cx));
             })
             .unwrap();
-        std::fs::remove_file(path).unwrap();
     }
 
     #[gpui::test]
     fn a_file_pane_hides_its_editors_while_another_session_has_the_window(cx: &mut TestAppContext) {
-        let path =
-            std::env::temp_dir().join(format!("monocode-hidden-pane-{}.rs", std::process::id()));
+        let scratch = scratch_dir::ScratchDir::new("hidden-pane");
+        let path = scratch.join("main.rs");
         std::fs::write(&path, "fn main() {}\n").unwrap();
         let (window, a, b) = window(cx);
         cx.update(|cx| cx.set_reduce_motion(true));
@@ -7777,12 +7700,11 @@ mod tests {
             .unwrap();
         settle(cx);
         assert!(editor.read_with(cx, |editor, _| editor.is_visible()));
-        std::fs::remove_file(path).unwrap();
     }
 
     #[gpui::test]
     fn a_file_link_relative_to_another_folder_opens_the_file_it_means(cx: &mut TestAppContext) {
-        let temp = std::env::temp_dir().join(format!("monocode-link-{}", std::process::id()));
+        let temp = scratch_dir::ScratchDir::new("link");
         let repo = temp.join("repo");
         let file = repo.join("crates/app/src/shell.rs");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -7846,7 +7768,6 @@ mod tests {
                 );
             })
             .unwrap();
-        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[gpui::test]

@@ -1717,9 +1717,7 @@ mod tests {
 
     #[gpui::test]
     fn rail_counts_of_other_projects_follow_their_changes(cx: &mut TestAppContext) {
-        let root = std::env::temp_dir().join(format!("monocode-rail-stats-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::shell::scratch_dir::ScratchDir::new("rail-stats");
         let init = std::process::Command::new("git")
             .args(["init", "-q"])
             .current_dir(&root)
@@ -1793,7 +1791,6 @@ mod tests {
                 assert!(!shell.sidebar.project_rail_stats.values.contains_key(&other));
             })
             .unwrap();
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[gpui::test]

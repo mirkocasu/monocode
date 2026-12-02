@@ -3000,31 +3000,77 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
-        window.update(cx, |shell, window, cx| {
-            let store = locked(&shell.store).unwrap();
-            let summary = shell.sessions.summary(id).unwrap().clone();
-            let saved = Saved { id, settings: store.agent_settings(id).unwrap().unwrap(), receipts: Default::default(), rows: store.load(id).unwrap().rows, harness: summary.provider, cwd: summary.cwd, history: None, mono: None, launches: HashMap::new() };
-            drop(store);
-            let from_disk = saved_snapshot(&saved).usage_limit;
-            let live = shell.with_live_snapshot(&Target::Session(id), cx, |s| s.usage_limit.clone()).unwrap();
-            assert_eq!(from_disk["token"], live["token"]);
-            let params = json!({"conversationId":conversation, "token":from_disk["token"], "enabled":false});
-            shell.mobile_session_command(AppMethod::SessionResumeUsageAtReset, &params, window, cx).unwrap();
-            assert!(!shell.sessions[&id].read(cx).settings().usage_limit.as_ref().unwrap().resume_at_reset);
-            assert!(shell.mobile_session_command(AppMethod::SessionResumeUsageAtReset, &params, window, cx).unwrap_err().contains("changed"));
-            shell.sessions[&id].update(cx, |v, _| {
-                v.settings_mut().usage_limit.as_mut().unwrap().resets_at = None;
-                v.set_mono_for_test(Some(monocode_core::agent::MonoContext { mono: Default::default(), root: "/fixture".into(), executable: "/fixture/binary".into() }));
-            });
-            let token = shell.sessions[&id].read(cx).mobile_usage_limit(cx)["token"].clone();
-            let params = json!({"conversationId":conversation, "token":token});
-            shell.mobile_session_command(AppMethod::SessionResumeUsage, &params, window, cx).unwrap();
-            assert!(shell.sessions[&id].read(cx).settings().usage_limit.is_none());
-            assert!(shell.mobile_session_command(AppMethod::SessionResumeUsage, &params, window, cx).unwrap_err().contains("no longer paused"));
-            shell.close_pane(id, window, cx);
-            shell.forget_session(id, cx);
-            assert!(shell.mobile_session_command(AppMethod::SessionResumeUsage, &params, window, cx).unwrap_err().contains("no longer available"));
-        }).unwrap();
+        window
+            .update(cx, |shell, window, cx| {
+                let store = locked(&shell.store).unwrap();
+                let summary = shell.sessions.summary(id).unwrap().clone();
+                let saved = Saved {
+                    id,
+                    settings: store.agent_settings(id).unwrap().unwrap(),
+                    receipts: Default::default(),
+                    rows: store.load(id).unwrap().rows,
+                    harness: summary.provider,
+                    cwd: summary.cwd,
+                    history: None,
+                    mono: None,
+                    launches: HashMap::new(),
+                };
+                drop(store);
+                let from_disk = saved_snapshot(&saved).usage_limit;
+                let live = shell
+                    .with_live_snapshot(&Target::Session(id), cx, |s| s.usage_limit.clone())
+                    .unwrap();
+                assert_eq!(from_disk["token"], live["token"]);
+                let params = json!({
+                    "conversationId": conversation,
+                    "token": from_disk["token"],
+                    "enabled": false,
+                });
+                let at_reset = AppMethod::SessionResumeUsageAtReset;
+                shell
+                    .mobile_session_command(at_reset, &params, window, cx)
+                    .unwrap();
+                let resume_at_reset = |shell: &Shell, cx: &gpui::App| {
+                    shell.sessions[&id]
+                        .read(cx)
+                        .settings()
+                        .usage_limit
+                        .as_ref()
+                        .unwrap()
+                        .resume_at_reset
+                };
+                assert!(!resume_at_reset(shell, cx));
+                let stale = shell.mobile_session_command(at_reset, &params, window, cx);
+                assert!(stale.unwrap_err().contains("changed"));
+                shell.sessions[&id].update(cx, |v, _| {
+                    v.settings_mut().usage_limit.as_mut().unwrap().resets_at = None;
+                    v.set_mono_for_test(Some(monocode_core::agent::MonoContext {
+                        mono: Default::default(),
+                        root: "/fixture".into(),
+                        executable: "/fixture/binary".into(),
+                    }));
+                });
+                let token = shell.sessions[&id].read(cx).mobile_usage_limit(cx)["token"].clone();
+                let params = json!({"conversationId": conversation, "token": token});
+                let resume = AppMethod::SessionResumeUsage;
+                shell
+                    .mobile_session_command(resume, &params, window, cx)
+                    .unwrap();
+                assert!(
+                    shell.sessions[&id]
+                        .read(cx)
+                        .settings()
+                        .usage_limit
+                        .is_none()
+                );
+                let paused = shell.mobile_session_command(resume, &params, window, cx);
+                assert!(paused.unwrap_err().contains("no longer paused"));
+                shell.close_pane(id, window, cx);
+                shell.forget_session(id, cx);
+                let gone = shell.mobile_session_command(resume, &params, window, cx);
+                assert!(gone.unwrap_err().contains("no longer available"));
+            })
+            .unwrap();
     }
 
     #[test]
@@ -3225,10 +3271,7 @@ mod tests {
     fn a_rejected_attachment_leaves_no_files_behind() {
         use base64::Engine;
         let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
-        let root = std::env::temp_dir().join(format!(
-            "monocode-mobile-attachments-{}",
-            monocode_core::util::ids::new_id()
-        ));
+        let root = crate::shell::scratch_dir::ScratchDir::new("mobile-attachments");
         let files = || std::fs::read_dir(&root).map_or(0, |dir| dir.count());
         let good = json!({"name": "a.txt", "data": encode(b"first")});
 
@@ -3247,7 +3290,6 @@ mod tests {
         let paths = write_attachments(&root, &[good]).unwrap();
         assert_eq!(paths.len(), 1);
         assert_eq!(std::fs::read(&paths[0]).unwrap(), b"first");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3266,11 +3308,7 @@ mod tests {
     ) {
         use monocode_core::transcript::Role as RowRole;
         let (window, saved_id, _) = super::super::tests::window(cx);
-        let dir = std::env::temp_dir().join(format!(
-            "monocode-mobile-host-b4-{}",
-            monocode_core::util::ids::new_id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::shell::scratch_dir::ScratchDir::new("mobile-host-b4");
         let (host, _events) = MobileHost::open(dir.join("mobile-access.json")).unwrap();
         let (conv_id, mut frames, watch_id) = window
             .update(cx, |shell, _, cx| {
@@ -3367,18 +3405,13 @@ mod tests {
                 assert!(shell.mobile.watches[&watch_id].saved.is_none());
             })
             .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]
     fn only_changed_mobile_watches_are_pushed(cx: &mut gpui::TestAppContext) {
         use monocode_core::transcript::Role as RowRole;
         let (window, session_a, session_b) = super::super::tests::window(cx);
-        let dir = std::env::temp_dir().join(format!(
-            "monocode-mobile-host-p6-{}",
-            monocode_core::util::ids::new_id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::shell::scratch_dir::ScratchDir::new("mobile-host-p6");
         let (host, _events) = MobileHost::open(dir.join("mobile-access.json")).unwrap();
         window
             .update(cx, |shell, _, cx| {
@@ -3467,7 +3500,6 @@ mod tests {
                 assert_eq!(shell.mobile.watches[&watch_b_id].turns.builds, 0);
             })
             .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]
@@ -3498,11 +3530,7 @@ mod tests {
     fn mono_reset_drops_stale_saved_snapshot_on_watched_mono(cx: &mut gpui::TestAppContext) {
         use monocode_core::transcript::Role as RowRole;
         let (window, _, _) = super::super::tests::window(cx);
-        let dir = std::env::temp_dir().join(format!(
-            "monocode-mobile-mono-reset-{}",
-            monocode_core::util::ids::new_id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::shell::scratch_dir::ScratchDir::new("mobile-mono-reset");
         let (host, _events) = MobileHost::open(dir.join("mobile-access.json")).unwrap();
         let (mono_id, mut frames, watch_id) = window
             .update(cx, |shell, _, cx| {
@@ -3578,17 +3606,12 @@ mod tests {
         }
         let after_reset = after_reset.expect("watch should emit cleared frame after mono reset");
         assert_eq!(after_reset["order"], json!([]));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]
     fn disabling_mobile_cancels_queued_git_jobs(cx: &mut gpui::TestAppContext) {
         let (window, _, _) = super::super::tests::window(cx);
-        let dir = std::env::temp_dir().join(format!(
-            "monocode-mobile-git-cancel-{}",
-            monocode_core::util::ids::new_id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::shell::scratch_dir::ScratchDir::new("mobile-git-cancel");
         let (host, _events) = MobileHost::open(dir.join("mobile-access.json")).unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         window
@@ -3607,16 +3630,11 @@ mod tests {
             })
             .unwrap();
         assert!(cancel.load(Ordering::Relaxed));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]
     fn mobile_target_session_id_and_models_skip_the_writer_mutex(cx: &mut gpui::TestAppContext) {
-        let dir = std::env::temp_dir().join(format!(
-            "monocode-mobile-nonblocking-{}",
-            monocode_core::util::ids::new_id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::shell::scratch_dir::ScratchDir::new("mobile-nonblocking");
         let store = monocode_core::store::Store::open(&dir.join("native.db")).unwrap();
         let closed = store.create("codex", "/work/app").unwrap();
         let persisted = store.persisted_session_id(closed.id).unwrap();
@@ -3665,6 +3683,5 @@ mod tests {
 
         done_tx.send(()).unwrap();
         holder.join().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

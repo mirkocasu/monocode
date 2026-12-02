@@ -826,14 +826,6 @@ impl Workspace {
             dock.reset_size();
         }
     }
-    #[cfg(test)]
-    pub fn extend_tabs_for_test(&mut self, tabs: impl IntoIterator<Item = i64>) {
-        self.tabs.extend(tabs);
-    }
-    #[cfg(test)]
-    pub fn truncate_tabs_for_test(&mut self, len: usize) {
-        self.tabs.truncate(len);
-    }
 
     pub fn restore(saved: Option<&str>, sessions: &[(i64, String)], cwd: &str) -> Self {
         #[cfg(test)]

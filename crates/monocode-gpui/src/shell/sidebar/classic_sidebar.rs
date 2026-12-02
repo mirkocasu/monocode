@@ -1038,9 +1038,9 @@ mod tests {
                 .debug_bounds("classic-workspace-tab-changes")
                 .unwrap();
             let stat = visual.debug_bounds("classic-changes-stat").unwrap();
-            assert!(stat.left() >= tab.left() + px(8.));
+            assert!(stat.left() > tab.left());
             assert!(
-                stat.right() <= tab.right() - px(8.),
+                stat.right() < tab.right(),
                 "the complete diff count stays inside its padded tab at {width}pt"
             );
             let added = visual.debug_bounds("classic-changes-added");

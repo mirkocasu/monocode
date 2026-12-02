@@ -776,16 +776,8 @@ mod tests {
 
         let (window, _, _) = window(cx);
         cx.run_until_parked();
-        let project = std::env::temp_dir().join(format!(
-            "monocode-automation-event-{}",
-            monocode_core::util::ids::new_id()
-        ));
-        let other = std::env::temp_dir().join(format!(
-            "monocode-automation-other-{}",
-            monocode_core::util::ids::new_id()
-        ));
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::create_dir_all(&other).unwrap();
+        let project = crate::shell::scratch_dir::ScratchDir::new("automation-event");
+        let other = crate::shell::scratch_dir::ScratchDir::new("automation-other");
         let cwd = project.to_string_lossy().into_owned();
         let other_cwd = other.to_string_lossy().into_owned();
 
@@ -873,9 +865,6 @@ mod tests {
             .unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].event_key.as_deref(), Some("github:pr:acme/app:42"));
-
-        let _ = std::fs::remove_dir_all(&project);
-        let _ = std::fs::remove_dir_all(&other);
     }
 
     fn due_run(cwd: &str, session: i64) -> DueAutomationRun {
@@ -904,11 +893,7 @@ mod tests {
     fn a_reused_session_that_turns_unavailable_keeps_its_work_item(cx: &mut gpui::TestAppContext) {
         let (window, _, _) = window(cx);
         cx.run_until_parked();
-        let project = std::env::temp_dir().join(format!(
-            "monocode-automation-reuse-{}",
-            monocode_core::util::ids::new_id()
-        ));
-        std::fs::create_dir_all(&project).unwrap();
+        let project = crate::shell::scratch_dir::ScratchDir::new("automation-reuse");
         let cwd = project.to_string_lossy().into_owned();
         let previous = monocode_core::session_groups::parse_github_work_item(
             "https://github.com/acme/app/issues/3",
@@ -943,6 +928,5 @@ mod tests {
             .find(|s| s.id == id)
             .and_then(|s| s.work_item);
         assert_eq!(item, Some(previous));
-        let _ = std::fs::remove_dir_all(&project);
     }
 }
