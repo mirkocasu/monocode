@@ -2561,9 +2561,6 @@ impl Shell {
         }));
         cx.notify();
     }
-    /// The title bar's navigation (`data-inset-title-nav`): as wide as the
-    /// open sidebar, with history at its far edge; with the sidebar closed,
-    /// just the traffic lights' gap and its three buttons.
     /// Classic: the strip's room before its tabs, wherever the navigation
     /// overhangs the sidebar.
     fn strip_lead(&self, cx: &App) -> f32 {
@@ -2859,15 +2856,15 @@ impl Shell {
             .when(squared, |d| {
                 d.border_b_1().border_color(crate::ui::stroke())
             })
-            .child(if squared && !self.classic_titlebar_spans_window(cx) {
+            .child(if self.titlebar_holds_navigation(cx) {
+                self.navigation(cx).into_any_element()
+            } else {
                 // The navigation floats over the sidebar's header
                 // (classic_body); the strip keeps only the part it uncovers.
                 titlebar_drag_area()
                     .w(px(self.strip_lead(cx)))
                     .flex_shrink_0()
                     .into_any_element()
-            } else {
-                self.navigation(cx).into_any_element()
             })
             .child(
                 self.tabs_frame.clone().cached(
@@ -2876,15 +2873,15 @@ impl Shell {
                         .h(px(TITLE_BAR_HEIGHT)),
                 ),
             )
-            .child(if squared {
+            .child(if self.titlebar_holds_panel_toggle() {
+                self.panel_toggle(window, cx)
+            } else {
                 // The toggle holds the window's corner (classic_body); the
                 // strip keeps only the part an open panel leaves uncovered.
                 titlebar_drag_area()
                     .w(px(self.strip_trail(cx)))
                     .flex_shrink_0()
                     .into_any_element()
-            } else {
-                self.panel_toggle(window, cx)
             })
             .into_any()
     }
@@ -2892,12 +2889,6 @@ impl Shell {
     /// TitleBar.tsx's right panel toggle, `pl-1.5 pr-3` clear of the edge.
     fn panel_toggle(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let mono = self.mono_active(cx);
-        if self.layout_mode().is_classic() && !mono {
-            return div().into_any_element();
-        }
-        if self.layout_mode().squared() && !mono {
-            return self.classic_corner(window, cx);
-        }
         let toggle = mono || self.git.read(cx).available();
         let panel_off = self.app_view_open();
         let dot = !mono && !panel_off && self.git.read(cx).has_changes();

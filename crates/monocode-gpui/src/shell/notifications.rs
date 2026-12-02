@@ -2,11 +2,6 @@
 use super::{Shell, session_groups::local_reminder_label};
 use crate::{
     conversation::Conversation,
-    store::{Database, locked},
-    ui::AnchorSlot,
-    workspace::Workspace,
-};
-use crate::{
     notifications::{
         app_update::{self, WhatsNew, WhatsNewEvent},
         approvals::{self, ApprovalNotices, SessionInputs},
@@ -20,7 +15,9 @@ use crate::{
         updater::{self, Event as UpdaterEvent, Updater},
     },
     schedule::{self, Next, Rule},
-    ui::icon_button,
+    store::{Database, locked},
+    ui::{AnchorSlot, icon_button},
+    workspace::Workspace,
 };
 use gpui::prelude::*;
 use gpui::{
@@ -28,8 +25,10 @@ use gpui::{
     div, px,
 };
 use monocode_core::{provider::Kind, store::Session, util::paths::basename};
-use std::collections::{HashMap, HashSet};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    time::Duration,
+};
 
 #[cfg(test)]
 #[derive(Default)]

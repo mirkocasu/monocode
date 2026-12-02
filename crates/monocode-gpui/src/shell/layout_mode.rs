@@ -3,7 +3,7 @@
 //! sidebar, or the Focused layout's single sidebar.
 use super::{NO_TRAFFIC_LIGHTS, Shell, TRAFFIC_LIGHTS};
 use crate::workspace::{LayoutMode, TitleTab};
-use gpui::{Context, Window};
+use gpui::{App, Context, Window};
 
 impl Shell {
     pub(super) fn layout_mode(&self) -> LayoutMode {
@@ -132,6 +132,25 @@ impl Shell {
                     + (self.workspace.sidebar_width().max(closed + 6.) - closed)
                         * self.sidebar_fraction
             }
+        }
+    }
+    /// Whether the title bar draws the navigation before the tab strip. The
+    /// squared layouts float it over the sidebar's header instead
+    /// (classic_body), unless the classic title bar spans the window.
+    pub(super) fn titlebar_holds_navigation(&self, cx: &App) -> bool {
+        match self.layout_mode() {
+            LayoutMode::Rounded => true,
+            LayoutMode::Classic => self.classic_titlebar_spans_window(cx),
+            LayoutMode::Boxy => false,
+        }
+    }
+    /// Whether the title bar draws the right panel toggle after the tab
+    /// strip. The squared layouts keep it in the window's corner
+    /// (classic_body).
+    pub(super) fn titlebar_holds_panel_toggle(&self) -> bool {
+        match self.layout_mode() {
+            LayoutMode::Rounded => true,
+            LayoutMode::Classic | LayoutMode::Boxy => false,
         }
     }
     /// `pr-1.5` only beside the open sidebar; closed, the tab strip's own

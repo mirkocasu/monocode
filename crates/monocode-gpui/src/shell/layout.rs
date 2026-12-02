@@ -326,7 +326,14 @@ impl Shell {
         };
         let show_navigation = !spans_window;
         let navigation = show_navigation.then(|| self.navigation(cx));
-        let corner = (self.settings.is_none() && !original).then(|| self.panel_toggle(window, cx));
+        // The boxy corner holds the panel toggle, or a Mono's own controls.
+        let corner = (self.settings.is_none() && !original).then(|| {
+            if self.mono_active(cx) {
+                self.panel_toggle(window, cx)
+            } else {
+                self.classic_corner(window, cx)
+            }
+        });
         let body = div()
             .flex_1()
             .min_h_0()

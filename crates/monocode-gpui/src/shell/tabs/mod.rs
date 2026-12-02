@@ -676,17 +676,17 @@ impl Shell {
     /// The tab strip's width: between the navigation and TitleBar.tsx's right
     /// panel toggle, `pl-1.5 pr-3` clear of the edge.
     pub(super) fn tabs_width(&self, window: &Window, cx: &App) -> f32 {
-        let trailing = if self.layout_mode().squared() {
-            self.right_drawn + self.strip_trail(cx)
-        } else {
+        let trailing = if self.titlebar_holds_panel_toggle() {
             self.toggle_room(cx)
+        } else {
+            self.right_drawn + self.strip_trail(cx)
         };
         // The classic strip starts beside the sidebar, after whatever the
         // navigation leaves uncovered.
-        let lead = if self.layout_mode().squared() && !self.classic_titlebar_spans_window(cx) {
-            self.left_sidebar_width(cx) + self.strip_lead(cx)
-        } else {
+        let lead = if self.titlebar_holds_navigation(cx) {
             self.navigation_width()
+        } else {
+            self.left_sidebar_width(cx) + self.strip_lead(cx)
         };
         (window.viewport_size().width.as_f32()
             - lead

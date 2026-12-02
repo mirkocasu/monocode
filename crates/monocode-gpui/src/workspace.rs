@@ -129,8 +129,9 @@ pub(crate) struct Workspace {
     pub actions: HashMap<String, Vec<ProjectAction>>,
     /// The id of the action each project last ran; the footer shows it.
     pub last_actions: HashMap<String, String>,
-    /// Saved as two flags; read through `layout`. The Focused frame choice
-    /// is kept while the classic layout is on, so leaving it restores it.
+    /// Saved as two flags; read through `layout_mode`. The Focused frame
+    /// choice is kept while the classic layout is on, so leaving it
+    /// restores it.
     classic_layout: bool,
     new_layout_boxy: bool,
     pub project_rail_open: bool,
