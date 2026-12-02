@@ -8664,7 +8664,7 @@ impl Shell {
             .children(self.remote_project_modal(window, cx))
             .children(self.notice_modals(window, cx))
             .children(self.folder_picker_popover(cx))
-            .children(crate::accounts::get(cx))
+            .children(crate::accounts::ui(cx))
             .children(
                 self.settings
                     .clone()

@@ -8,10 +8,7 @@ use gpui::{
     App, Context, FocusHandle, FontWeight, KeyBinding, Role, Window, actions, div, prelude::*, px,
     rgb,
 };
-#[cfg(test)]
-use monocode_core::usage::{FetchError, Snapshot};
 use monocode_core::{provider::Kind, usage};
-use std::time::{Duration, Instant};
 
 mod resets;
 
@@ -26,15 +23,7 @@ pub(crate) fn bind(cx: &mut App) {
     ]);
 }
 
-use crate::accounts::{Cached as CachedUsage, Key};
-
-/// A provider this build does not know takes the slot after the known ones.
-fn index(kind: Kind) -> usize {
-    Kind::ALL
-        .iter()
-        .position(|k| *k == kind)
-        .unwrap_or(Kind::ALL.len())
-}
+use crate::accounts::{Cached as CachedUsage, Key, UsageWatch};
 
 /// Its own cached surface: clock ticks and probe completions don't rebuild chat.
 pub(crate) struct UsageFooter {
@@ -46,7 +35,7 @@ pub(crate) struct UsageFooter {
     confirm_reset: Option<String>,
     _accounts_observation: Option<gpui::Subscription>,
     _account_events: Option<gpui::Subscription>,
-    cache: [CachedUsage; Kind::ALL.len() + 1],
+    _usage_watch: Option<UsageWatch>,
     anchor: AnchorSlot,
     trigger: FocusHandle,
     refresh_focus: FocusHandle,
@@ -72,34 +61,22 @@ impl UsageFooter {
         self.session = session;
         if self.key != key {
             self.kind = kind;
-            self.key = key;
+            self.key = key.clone();
             self.open = false;
             self.show_accounts = false;
             self.confirm_reset = None;
-            self.cache[index(kind)] = Default::default();
+            self._usage_watch =
+                crate::accounts::get(cx).map(|data| data.update(cx, |data, _| data.watch_key(key)));
             self.refresh(false, cx);
             cx.notify();
         }
     }
     pub(crate) fn new(kind: Kind, cx: &mut Context<Self>) -> Self {
-        crate::schedule::every(
-            cx,
-            Duration::from_secs(30),
-            crate::schedule::Rule::Visible,
-            |this: &mut Self, _, cx| {
-                this.refresh(false, cx);
-                cx.notify();
-                crate::schedule::Next::Every
-            },
-        );
-        let observation = crate::accounts::get(cx).map(|center| {
-            cx.observe(&center, |this, center, cx| {
-                if let Some(state) = center.read(cx).usage.get(&this.key).cloned() {
-                    this.cache[index(this.kind)] = state;
-                }
-                cx.notify();
-            })
-        });
+        let key = Key::new(kind, Default::default(), None);
+        let observation =
+            crate::accounts::get(cx).map(|data| cx.observe(&data, |_, _, cx| cx.notify()));
+        let usage_watch = crate::accounts::get(cx)
+            .map(|data| data.update(cx, |data, _| data.watch_key(key.clone())));
         let mut this = Self {
             _account_events: crate::accounts::get(cx).map(|center| {
                 cx.subscribe(
@@ -126,13 +103,13 @@ impl UsageFooter {
                 )
             }),
             kind,
-            key: Key::new(kind, Default::default(), None),
+            key,
             project: String::new(),
             session: None,
             show_accounts: false,
             confirm_reset: None,
             _accounts_observation: observation,
-            cache: Default::default(),
+            _usage_watch: usage_watch,
             anchor: AnchorSlot::default(),
             trigger: cx.focus_handle(),
             refresh_focus: cx.focus_handle(),
@@ -144,6 +121,11 @@ impl UsageFooter {
         };
         this.refresh(false, cx);
         this
+    }
+    fn cached_usage(&self, cx: &App) -> CachedUsage {
+        crate::accounts::get(cx)
+            .and_then(|data| data.read(cx).cached(&self.key).cloned())
+            .unwrap_or_default()
     }
     pub(crate) fn set_remaining(&mut self, remaining: bool, cx: &mut Context<Self>) {
         if self.show_remaining != remaining {
@@ -175,59 +157,20 @@ impl UsageFooter {
     pub(crate) fn provider(&mut self, kind: Kind, cx: &mut Context<Self>) {
         if self.kind != kind {
             self.kind = kind;
-            self.key = Key::new(kind, Default::default(), None);
+            let key = Key::new(kind, Default::default(), None);
+            self.key = key.clone();
             self.open = false;
+            self._usage_watch =
+                crate::accounts::get(cx).map(|data| data.update(cx, |data, _| data.watch_key(key)));
             self.refresh(false, cx);
             cx.notify();
         }
     }
     fn refresh(&mut self, force: bool, cx: &mut Context<Self>) {
-        if let Some(center) = crate::accounts::get(cx) {
+        if let Some(data) = crate::accounts::get(cx) {
             let key = self.key.clone();
-            center.update(cx, |center, cx| center.refresh(key.clone(), force, cx));
-            if let Some(state) = center.read(cx).usage.get(&key).cloned() {
-                self.cache[index(self.kind)] = state;
-            }
-            cx.notify();
-            return;
+            data.update(cx, |data, cx| data.refresh(key, force, cx));
         }
-        if cfg!(test) {
-            return;
-        }
-        let slot = index(self.kind);
-        let state = &mut self.cache[slot];
-        let reset = state.snapshot.as_ref().is_some_and(|s| {
-            s.windows.iter().any(|w| {
-                w.resets_at.is_some_and(|at| {
-                    at > s.updated_at && at <= monocode_core::time::now_ms() as i64
-                })
-            })
-        });
-        let interval = if reset { 300 } else { 900 };
-        if state.fetching
-            || (!force
-                && state
-                    .attempted
-                    .is_some_and(|at| at.elapsed() < Duration::from_secs(interval)))
-        {
-            return;
-        }
-        state.fetching = true;
-        state.attempted = Some(Instant::now());
-        let kind = self.kind;
-        let work = cx
-            .background_executor()
-            .spawn(async move { usage::fetch(kind) });
-        cx.spawn(async move |this, cx| {
-            let result = work.await;
-            let _ = this.update(cx, |this, cx| {
-                // Store by the requested provider, even if the user changed tabs.
-                this.cache[slot].complete(result);
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
     }
     #[cfg(test)]
     pub(crate) fn kind(&self) -> Kind {
@@ -240,19 +183,15 @@ impl UsageFooter {
             self.previous_focus = window.focused(cx).filter(|f| *f != self.trigger);
             self.open = true;
             self.show_accounts = false;
-            if let Some(center) = crate::accounts::get(cx) {
+            if let Some(center) = crate::accounts::ui(cx) {
+                center.update(cx, |center, _| center.hide_emails());
+            }
+            if let Some(data) = crate::accounts::get(cx) {
                 let kind = self.kind;
                 let key = self.key.clone();
-                center.update(cx, |center, cx| {
-                    if center
-                        .reset_actions
-                        .get(&key)
-                        .is_some_and(|a| !a.applying() && a.row.is_none())
-                    {
-                        center.reset_actions.remove(&key);
-                    }
-                    center.hide_emails();
-                    center.load_provider(kind, false, cx);
+                data.update(cx, |data, cx| {
+                    data.clear_stale_reset_action(&key);
+                    data.load_provider(kind, false, cx);
                 });
             }
             window.focus(&self.details, cx);
@@ -269,7 +208,7 @@ impl UsageFooter {
         cx.notify();
     }
     fn login_view(&self, cx: &App) -> bool {
-        let state = &self.cache[index(self.kind)];
+        let state = self.cached_usage(cx);
         monocode_core::accounts::login_arguments(
             self.kind,
             monocode_core::accounts::AuthAction::SignIn,
@@ -277,24 +216,15 @@ impl UsageFooter {
         .is_some()
             && state.snapshot.as_ref().is_none_or(|s| s.windows.is_empty())
             && (state.error.as_ref().is_some_and(|e| e.unavailable)
-                || crate::accounts::get(cx).is_some_and(|center| {
-                    center
-                        .read(cx)
+                || crate::accounts::get(cx).is_some_and(|data| {
+                    data.read(cx)
                         .has_footer_auth(self.kind, &self.key.profile.id)
                 }))
     }
     /// React's AccountSwitchRow, above the sign-in panel.
     fn account_row(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let label = crate::accounts::get(cx)
-            .and_then(|center| {
-                center
-                    .read(cx)
-                    .book
-                    .list(self.kind)
-                    .into_iter()
-                    .find(|a| a.id == self.key.profile.id)
-            })
-            .map(|a| a.label)
+            .and_then(|data| data.read(cx).account_label(self.kind, &self.key.profile.id))
             .unwrap_or_else(|| "Removed account".into());
         div()
             .id("usage-switch-account")
@@ -325,7 +255,7 @@ impl UsageFooter {
     }
     fn details(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         if self.show_accounts
-            && let Some(center) = crate::accounts::get(cx)
+            && let Some(center) = crate::accounts::ui(cx)
         {
             let kind = self.kind;
             let selected = self.key.profile.id.clone();
@@ -362,7 +292,7 @@ impl UsageFooter {
         }
 
         if self.login_view(cx)
-            && let Some(center) = crate::accounts::get(cx)
+            && let Some(center) = crate::accounts::ui(cx)
         {
             let panel = center.update(cx, |center, cx| {
                 center.footer_auth_panel(self.kind, &self.key.profile.id, cx)
@@ -384,7 +314,7 @@ impl UsageFooter {
                 .child(panel)
                 .into_any_element();
         }
-        let state = &self.cache[index(self.kind)];
+        let state = self.cached_usage(cx);
         let now = monocode_core::time::now_ms() as i64;
         let updated = match &state.snapshot {
             Some(snapshot) if snapshot.updated_at > 0 => {
@@ -473,7 +403,7 @@ impl UsageFooter {
                     }),
             )
             .when(
-                state.error.is_some() && (has_windows || self.has_banked_resets()),
+                state.error.is_some() && (has_windows || self.has_banked_resets(cx)),
                 |d| {
                     d.child(
                         div()
@@ -489,7 +419,7 @@ impl UsageFooter {
                     )
                 },
             )
-            .when(!has_windows && !self.has_banked_resets(), |d| {
+            .when(!has_windows && !self.has_banked_resets(cx), |d| {
                 let loading = state.fetching || (state.snapshot.is_none() && state.error.is_none());
                 d.child(
                     div()
@@ -573,18 +503,9 @@ impl UsageFooter {
     fn account_line(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let kind = self.kind;
         let id = self.key.profile.id.clone();
-        let center = crate::accounts::get(cx);
-        let label = center
-            .as_ref()
-            .and_then(|center| {
-                center
-                    .read(cx)
-                    .book
-                    .list(kind)
-                    .into_iter()
-                    .find(|a| a.id == id)
-            })
-            .map(|a| a.label)
+        let center = crate::accounts::ui(cx);
+        let label = crate::accounts::get(cx)
+            .and_then(|data| data.read(cx).account_label(kind, &id))
             .unwrap_or_else(|| "Removed account".into());
         let subtitle = center
             .and_then(|center| center.update(cx, |center, cx| center.subtitle(kind, &id, cx)));
@@ -620,7 +541,7 @@ impl UsageFooter {
     fn open_accounts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm_reset = None;
         self.show_accounts = true;
-        if let Some(center) = crate::accounts::get(cx) {
+        if let Some(center) = crate::accounts::ui(cx) {
             center.update(cx, |center, cx| {
                 center.open_picker(
                     self.kind,
@@ -714,18 +635,16 @@ impl UsageFooter {
             )
     }
     fn suggestion(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let center = crate::accounts::get(cx)?;
-        let account = center
-            .read(cx)
-            .suggestion(self.kind, &self.key.profile.id)?;
+        let data = crate::accounts::get(cx)?;
+        let account = data.read(cx).suggestion(self.kind, &self.key.profile.id)?;
         let kind = self.kind;
         let project = self.project.clone();
         let session = self.session;
         let (status, exhausted) = {
-            let center = center.read(cx);
+            let data = data.read(cx);
             (
-                center.status(kind, &account.id),
-                center.status(kind, &self.key.profile.id).tone == crate::accounts::Tone::Exhausted,
+                data.status(kind, &account.id),
+                data.status(kind, &self.key.profile.id).tone == crate::accounts::Tone::Exhausted,
             )
         };
         Some(
@@ -786,14 +705,8 @@ impl UsageFooter {
                         .text_size(px(11.))
                         .child("Switch")
                         .on_click(cx.listener(move |_, _, _, cx| {
-                            center.update(cx, |center, cx| {
-                                center.choose(
-                                    kind,
-                                    account.id.clone(),
-                                    project.clone(),
-                                    session,
-                                    cx,
-                                )
+                            data.update(cx, |data, cx| {
+                                data.choose(kind, account.id.clone(), project.clone(), session, cx)
                             });
                         })),
                 )
@@ -804,7 +717,7 @@ impl UsageFooter {
 use crate::accounts::ui::bar_color as usage_color;
 impl Render for UsageFooter {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let state = &self.cache[index(self.kind)];
+        let state = self.cached_usage(cx);
         let now = monocode_core::time::now_ms() as i64;
         let label = if let Some(snapshot) = &state.snapshot {
             snapshot
@@ -963,38 +876,47 @@ impl Render for UsageFooter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn every_provider_and_an_unknown_one_has_its_own_usage_slot() {
-        let slots: std::collections::HashSet<_> = Kind::ALL
-            .into_iter()
-            .chain([Kind::Unknown])
-            .map(index)
-            .collect();
-        assert_eq!(slots.len(), Kind::ALL.len() + 1);
-        assert!(slots.iter().all(|slot| *slot <= Kind::ALL.len()));
-    }
+    use monocode_core::usage::Snapshot;
+    use std::{
+        path::Path,
+        sync::{Arc, Mutex},
+    };
+
     #[gpui::test]
     fn details_open_with_keyboard_escape_restores_focus_and_provider_caches_stay_separate(
         cx: &mut gpui::TestAppContext,
     ) {
-        cx.update(bind);
+        let store = Arc::new(Mutex::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        cx.update(|cx| {
+            bind(cx);
+            crate::accounts::install(store, cx);
+        });
+        let data = cx.update(|cx| crate::accounts::get(cx).unwrap());
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| UsageFooter::new(Kind::Codex, cx))
             })
             .unwrap()
         });
-        window
-            .update(cx, |footer, w, cx| {
-                footer.cache[index(Kind::Codex)].complete(Ok(Snapshot {
-                    windows: vec![usage::Window {
+        data.update(cx, |data, cx| {
+            data.set_usage_entry(
+                Key::new(Kind::Codex, Default::default(), None),
+                Snapshot {
+                    windows: vec![monocode_core::usage::Window {
                         used_percent: 28.,
                         minutes: 300,
                         resets_at: None,
                     }],
                     updated_at: monocode_core::time::now_ms() as i64,
                     ..Default::default()
-                }));
+                },
+                cx,
+            );
+        });
+        window
+            .update(cx, |footer, w, cx| {
                 w.focus(&footer.trigger, cx);
             })
             .unwrap();
@@ -1015,50 +937,34 @@ mod tests {
                 assert!(!footer.open);
                 assert!(footer.trigger.is_focused(w));
                 footer.provider(Kind::Claude, cx);
-                assert!(footer.cache[index(footer.kind)].snapshot.is_none());
-                // A late Codex response belongs to Codex, while Claude stays in view.
-                footer.cache[index(Kind::Codex)].complete(Ok(Snapshot {
-                    windows: vec![usage::Window {
+                assert!(footer.cached_usage(cx).snapshot.is_none());
+            })
+            .unwrap();
+        // A late Codex response belongs to Codex, while Claude stays in view.
+        data.update(cx, |data, cx| {
+            data.set_usage_entry(
+                Key::new(Kind::Codex, Default::default(), None),
+                Snapshot {
+                    windows: vec![monocode_core::usage::Window {
                         used_percent: 42.,
                         minutes: 300,
                         resets_at: None,
                     }],
                     updated_at: monocode_core::time::now_ms() as i64,
                     ..Default::default()
-                }));
-                assert!(footer.cache[index(footer.kind)].snapshot.is_none());
+                },
+                cx,
+            );
+        });
+        window
+            .update(cx, |footer, _, cx| {
+                assert!(footer.cached_usage(cx).snapshot.is_none());
                 footer.provider(Kind::Codex, cx);
                 assert_eq!(
-                    footer.cache[index(Kind::Codex)]
-                        .snapshot
-                        .as_ref()
-                        .unwrap()
-                        .windows[0]
-                        .used_percent,
+                    footer.cached_usage(cx).snapshot.as_ref().unwrap().windows[0].used_percent,
                     42.
                 );
             })
             .unwrap();
-    }
-    #[test]
-    fn failed_refresh_keeps_snapshot_but_sign_out_clears_it() {
-        let mut state = CachedUsage {
-            snapshot: Some(Snapshot::default()),
-            fetching: true,
-            ..Default::default()
-        };
-        state.complete(Err(FetchError {
-            message: "Offline".into(),
-            unavailable: false,
-        }));
-        assert!(state.snapshot.is_some());
-        assert!(!state.fetching);
-        state.complete(Err(FetchError {
-            message: "Signed out".into(),
-            unavailable: true,
-        }));
-        assert!(state.snapshot.is_none());
-        state.complete(Ok(Snapshot::default()));
-        assert!(state.error.is_none());
     }
 }

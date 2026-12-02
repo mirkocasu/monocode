@@ -1,5 +1,7 @@
 //! Provider-owned sign-ins. Metadata never contains credentials.
 pub(crate) mod claude_json;
+#[cfg(target_os = "macos")]
+pub(crate) mod claude_keychain;
 mod desktop;
 mod identity;
 pub(crate) use desktop::DesktopOverrides;
@@ -59,12 +61,21 @@ impl Default for Profile {
 }
 impl Profile {
     pub fn new(id: &str, root: &Path) -> Self {
-        if id == DEFAULT {
-            return Self::default();
-        }
-        Self {
+        Self::at(id, Some(root))
+    }
+    pub fn at(id: &str, root: Option<&Path>) -> Self {
+        let mut profile = Self {
             id: id.into(),
-            root: Some(root.into()),
+            root: None,
+        };
+        profile.attach_root(root);
+        profile
+    }
+    pub fn attach_root(&mut self, root: Option<&Path>) {
+        if self.id == DEFAULT {
+            self.root = None;
+        } else if self.root.is_none() {
+            self.root = root.map(Path::to_path_buf);
         }
     }
     pub fn directory(&self, kind: Kind) -> Result<Option<PathBuf>, String> {
@@ -85,7 +96,40 @@ impl Profile {
                 .join(&self.id),
         ))
     }
+    pub(crate) fn claude_config_dir(&self) -> Result<Option<PathBuf>, String> {
+        self.claude_config_dir_with(|var| std::env::var_os(var))
+    }
+    fn claude_config_dir_with(
+        &self,
+        env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Result<Option<PathBuf>, String> {
+        Ok(self
+            .directory(Kind::Claude)?
+            .or_else(|| env_dir_with("CLAUDE_CONFIG_DIR", env)))
+    }
+    pub(crate) fn claude_json(&self) -> Result<PathBuf, String> {
+        self.claude_json_with(|var| std::env::var_os(var), crate::util::env::home)
+    }
+    fn claude_json_with(
+        &self,
+        env: impl Fn(&str) -> Option<std::ffi::OsString>,
+        home: impl FnOnce() -> Option<PathBuf>,
+    ) -> Result<PathBuf, String> {
+        let dir = self
+            .claude_config_dir_with(env)?
+            .or_else(home)
+            .ok_or("Could not find the Claude Code home directory")?;
+        Ok(dir.join(".claude.json"))
+    }
     pub fn home(&self, kind: Kind) -> Result<PathBuf, String> {
+        self.home_with(kind, |var| std::env::var_os(var), crate::util::env::home)
+    }
+    fn home_with(
+        &self,
+        kind: Kind,
+        env: impl Fn(&str) -> Option<std::ffi::OsString>,
+        home: impl FnOnce() -> Option<PathBuf>,
+    ) -> Result<PathBuf, String> {
         if let Some(dir) = self.directory(kind)? {
             return Ok(dir);
         }
@@ -94,10 +138,8 @@ impl Profile {
             Kind::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
             _ => return Err(format!("{} has no account home folder", kind.label())),
         };
-        std::env::var_os(var)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| crate::util::env::home().map(|p| p.join(dir)))
+        env_dir_with(var, env)
+            .or_else(|| home().map(|p| p.join(dir)))
             .ok_or_else(|| format!("Could not find the {} home directory", kind.label()))
     }
     pub fn apply(&self, kind: Kind, command: &mut Command) -> Result<(), String> {
@@ -154,7 +196,7 @@ impl Profile {
             .ok_or("The default provider account cannot be removed")?;
         #[cfg(target_os = "macos")]
         if kind == Kind::Claude {
-            crate::usage::claude::delete_keychain(&dir)?;
+            claude_keychain::delete(&dir)?;
         }
         match std::fs::symlink_metadata(&dir) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -165,6 +207,10 @@ impl Profile {
             Ok(_) => std::fs::remove_file(dir).map_err(|e| e.to_string()),
         }
     }
+}
+
+fn env_dir_with(var: &str, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    env(var).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
 pub fn supports_profiles(kind: Kind) -> bool {
@@ -284,7 +330,40 @@ impl Book {
         Ok(())
     }
     pub fn exists(&self, kind: Kind, id: &str) -> bool {
-        self.list(kind).iter().any(|a| a.id == id)
+        if !supports_accounts(kind) {
+            return false;
+        }
+        if id == DEFAULT {
+            return true;
+        }
+        supports_profiles(kind)
+            && validate_id(id).is_ok()
+            && self.accounts.iter().any(|a| {
+                a.provider == kind.id() && a.id == id && a.label.split_whitespace().next().is_some()
+            })
+    }
+    pub fn account_label(&self, kind: Kind, id: &str) -> Option<String> {
+        if !supports_accounts(kind) {
+            return None;
+        }
+        if id == DEFAULT {
+            return Some(
+                self.accounts
+                    .iter()
+                    .find(|a| a.provider == kind.id() && a.is_default())
+                    .map(|a| clean_label(&a.label))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Default account".into()),
+            );
+        }
+        if !supports_profiles(kind) || validate_id(id).is_err() {
+            return None;
+        }
+        self.accounts
+            .iter()
+            .find(|a| a.provider == kind.id() && a.id == id)
+            .map(|a| clean_label(&a.label))
+            .filter(|s| !s.is_empty())
     }
     pub fn remove(&mut self, kind: Kind, id: &str) -> Result<(), String> {
         if id == DEFAULT || !self.exists(kind, id) {

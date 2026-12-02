@@ -59,7 +59,7 @@ impl Conversation {
         if automatic != Some(false)
             && self.settings.account.id != monocode_core::accounts::DEFAULT
             && crate::accounts::get(cx)
-                .is_some_and(|center| !center.read(cx).book.exists(kind, &self.settings.account.id))
+                .is_some_and(|center| !center.read(cx).exists(kind, &self.settings.account.id))
         {
             return Err(
                 "This provider account was removed. Choose an account on desktop and try again."

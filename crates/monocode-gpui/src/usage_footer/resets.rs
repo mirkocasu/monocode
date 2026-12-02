@@ -4,6 +4,9 @@ use crate::{
     ui::{primary_button, secondary_button},
 };
 
+#[cfg(test)]
+use monocode_core::usage;
+
 #[derive(Clone)]
 enum Command {
     Confirm(String),
@@ -12,9 +15,10 @@ enum Command {
 }
 
 impl UsageFooter {
-    pub(super) fn has_banked_resets(&self) -> bool {
+    pub(super) fn has_banked_resets(&self, cx: &App) -> bool {
         self.kind.facts().usage_resets
-            && self.cache[index(self.kind)]
+            && self
+                .cached_usage(cx)
                 .snapshot
                 .as_ref()
                 .and_then(|s| s.reset_credits.as_ref())
@@ -25,12 +29,13 @@ impl UsageFooter {
         if !self.kind.facts().usage_resets {
             return None;
         }
-        let snapshot = self.cache[index(self.kind)].snapshot.as_ref();
+        let cached = self.cached_usage(cx);
+        let snapshot = cached.snapshot.as_ref();
         let rows = rows(snapshot);
-        let center = crate::accounts::get(cx);
-        let action = center
+        let data = crate::accounts::get(cx);
+        let action = data
             .as_ref()
-            .and_then(|c| c.read(cx).reset_actions.get(&self.key))
+            .and_then(|d| d.read(cx).reset_action(&self.key))
             .cloned();
         let action = action.as_ref();
         if rows.is_empty() && action.is_none() {
@@ -79,7 +84,7 @@ impl UsageFooter {
                             self.reset_card(
                                 row,
                                 selected && busy,
-                                busy || spent || center.is_none(),
+                                busy || spent || data.is_none(),
                                 cx,
                             )
                         })),
@@ -264,14 +269,13 @@ impl UsageFooter {
     }
 
     fn reset_command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(center) = crate::accounts::get(cx) else {
+        let Some(data) = crate::accounts::get(cx) else {
             return;
         };
         if !self.kind.facts().usage_resets
-            || center
+            || data
                 .read(cx)
-                .reset_actions
-                .get(&self.key)
+                .reset_action(&self.key)
                 .is_some_and(|a| a.applying())
         {
             return;
@@ -284,8 +288,8 @@ impl UsageFooter {
                     return;
                 }
                 self.confirm_reset = None;
-                center.update(cx, |center, cx| {
-                    center.consume_reset(self.key.clone(), &row, cx)
+                data.update(cx, |data, cx| {
+                    data.consume_reset(self.key.clone(), &row, cx)
                 });
             }
         }
@@ -313,17 +317,15 @@ mod tests {
         cx.update(|cx| crate::accounts::install(store, cx));
         let center = cx.update(|cx| crate::accounts::get(cx).unwrap());
         let key = Key::new(Kind::Codex, Default::default(), None);
-        center.update(cx, |accounts, _| {
-            accounts
-                .usage
-                .entry(key.clone())
-                .or_default()
-                .complete(Ok(Snapshot {
+        center.update(cx, |accounts, cx| {
+            accounts.set_usage_entry(
+                key.clone(),
+                usage::Snapshot {
                     reset_credits: Some(usage::ResetCredits {
                         available_count: 2,
                         credits: vec![usage::ResetCredit {
                             id: "one".into(),
-                            status: "available".into(),
+                            status: usage::ResetCreditStatus::Available,
                             reset_type: "codexRateLimits".into(),
                             granted_at: None,
                             expires_at: Some(monocode_core::time::now_ms() as i64 + 3_600_000),
@@ -332,7 +334,9 @@ mod tests {
                         }],
                     }),
                     ..Default::default()
-                }));
+                },
+                cx,
+            );
         });
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |_, cx| {
@@ -342,7 +346,7 @@ mod tests {
         });
         window
             .update(cx, |footer, window, cx| {
-                assert!(footer.has_banked_resets());
+                assert!(footer.has_banked_resets(cx));
                 footer.toggle(window, cx);
             })
             .unwrap();
@@ -378,12 +382,7 @@ mod tests {
             .unwrap();
         assert!(center.read_with(visual, |accounts, _| accounts.reset_actions.is_empty()));
         center.update(visual, |accounts, cx| {
-            accounts
-                .usage
-                .get_mut(&key)
-                .unwrap()
-                .complete(Ok(Snapshot::default()));
-            cx.notify();
+            accounts.set_usage_entry(key.clone(), usage::Snapshot::default(), cx);
         });
         visual.run_until_parked();
         visual.refresh().unwrap();

@@ -172,6 +172,9 @@ pub(crate) struct Conversation {
     catalog_epoch: u64,
     account_switching: bool,
     _account_usage: Option<Subscription>,
+    _account_tick: Option<Subscription>,
+    _limited_watch: Option<crate::accounts::LimitedWatch>,
+    last_usage_reset_label: Option<String>,
     approvals: std::collections::VecDeque<Approval>,
     approval_ui: approvals::State,
     questions:
@@ -681,18 +684,15 @@ impl Conversation {
                     .selected(Kind::from_id(&summary.provider), &summary.cwd)
             })
             .unwrap_or_default();
-        // A usage limit resumes the session when it resets, hidden or not.
-        crate::schedule::every(
-            cx,
-            std::time::Duration::from_secs(30),
-            crate::schedule::Rule::Always,
-            |this: &mut Self, _, cx| {
-                this.tick_usage(cx);
-                crate::schedule::Next::Every
-            },
-        );
         let account_usage = crate::accounts::get(cx).map(|center| {
             cx.observe(&center, |this, _, cx| {
+                if this.settings.usage_limit.is_some() {
+                    this.tick_usage(cx);
+                }
+            })
+        });
+        let account_tick = crate::accounts::get(cx).map(|center| {
+            cx.subscribe(&center, |this, _, _: &crate::accounts::UsageTick, cx| {
                 if this.settings.usage_limit.is_some() {
                     this.tick_usage(cx);
                 }
@@ -763,6 +763,9 @@ impl Conversation {
             catalog_epoch: 0,
             account_switching: false,
             _account_usage: account_usage,
+            _account_tick: account_tick,
+            _limited_watch: None,
+            last_usage_reset_label: None,
             approvals: Default::default(),
             approval_ui: Default::default(),
             questions: Default::default(),
@@ -932,6 +935,7 @@ impl Conversation {
                     this.model = settings.model.clone();
                     this.settings = settings;
                     this.attach_account(cx);
+                    this.sync_usage_watch(cx);
                 }
                 match result {
                     Ok((history, edits)) => {
@@ -1169,7 +1173,7 @@ impl Conversation {
         let kind = Kind::from_id(&self.summary.provider);
         if self.settings.account.id != monocode_core::accounts::DEFAULT
             && crate::accounts::get(cx)
-                .is_some_and(|center| !center.read(cx).book.exists(kind, &self.settings.account.id))
+                .is_some_and(|center| !center.read(cx).exists(kind, &self.settings.account.id))
         {
             self.account_unavailable(cx);
             return Launched::Refused;
@@ -1221,6 +1225,7 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) {
         self.settings.usage_limit = None;
+        self.sync_usage_watch(cx);
         self.attach_account(cx);
         let composer: &[std::path::PathBuf] = if own_attachments {
             &[]
@@ -1854,7 +1859,7 @@ impl Conversation {
         if let Some(id) = id.strip_prefix("usage-account:") {
             if let Some(center) = crate::accounts::get(cx) {
                 let kind = Kind::from_id(&self.summary.provider);
-                if center.read(cx).book.exists(kind, id) {
+                if center.read(cx).exists(kind, id) {
                     let profile = center.read(cx).profile(id);
                     self.switch_account(profile, cx);
                 }
@@ -2308,13 +2313,12 @@ impl Conversation {
                     .map(|center| {
                         center
                             .read(cx)
-                            .book
-                            .list(provider)
-                            .into_iter()
+                            .accounts(provider)
+                            .iter()
                             .map(|account| {
                                 MenuAction::new(
                                     format!("usage-account:{}", account.id),
-                                    account.label,
+                                    account.label.clone(),
                                 )
                                 .checked(account.id == self.settings.account.id)
                                 .into()

@@ -668,7 +668,7 @@ fn the_account_rows_follow_the_preferences_without_a_frame(cx: &mut TestAppConte
     let window = window(Section::Providers, cx);
     let shown = |cx: &mut TestAppContext| {
         cx.update(|cx| {
-            let center = crate::accounts::get(cx).unwrap().read(cx);
+            let center = crate::accounts::ui(cx).unwrap().read(cx);
             (center.mask_emails, center.show_remaining)
         })
     };

@@ -4,7 +4,7 @@ use crate::util::json::text_field;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 #[derive(Clone, Serialize, Deserialize, Default, Debug, PartialEq)]
 pub struct Identity {
     pub email: Option<String>,
@@ -13,10 +13,9 @@ pub struct Identity {
     pub organization: Option<String>,
 }
 pub(super) fn read(profile: &Profile, kind: Kind) -> Option<Identity> {
-    let dir = profile.directory(kind).ok()?;
     match kind {
-        Kind::Claude => claude_identity(dir),
-        Kind::Codex => codex_identity(dir),
+        Kind::Claude => claude_identity(profile),
+        Kind::Codex => codex_identity(profile),
         _ => None,
     }
 }
@@ -33,11 +32,8 @@ fn capitalize(value: &str) -> String {
         .unwrap_or_default()
 }
 
-fn claude_identity(dir: Option<PathBuf>) -> Option<Identity> {
-    let path = match dir {
-        Some(dir) => dir.join(".claude.json"),
-        None => crate::util::env::home()?.join(".claude.json"),
-    };
+fn claude_identity(profile: &Profile) -> Option<Identity> {
+    let path = profile.claude_json().ok()?;
     parse_claude_identity(super::claude_json::read(&path)?.as_ref())
 }
 
@@ -55,13 +51,8 @@ fn parse_claude_identity(config: &Value) -> Option<Identity> {
     })
 }
 
-fn codex_identity(dir: Option<PathBuf>) -> Option<Identity> {
-    let dir = match dir {
-        Some(dir) => dir,
-        None => std::env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .or_else(|| crate::util::env::home().map(|home| home.join(".codex")))?,
-    };
+fn codex_identity(profile: &Profile) -> Option<Identity> {
+    let dir = profile.home(Kind::Codex).ok()?;
     parse_codex_identity(&read_json(&dir.join("auth.json"))?)
 }
 

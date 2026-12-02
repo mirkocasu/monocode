@@ -225,7 +225,7 @@ for line in sys.stdin:
         );
         assert_eq!(
             usage::consume_reset(&profile, Some("fixture-credit")).unwrap(),
-            "reset"
+            usage::ResetOutcome::Reset
         );
         let request = Request {
             owner: None,
@@ -271,4 +271,86 @@ fn claude_entrypoint_label_is_opt_in_for_every_profile() {
         assert_eq!(label(true, &profile), Some("monocode".into()));
         assert_eq!(label(false, &profile), Some("sdk-cli".into()));
     }
+}
+
+#[test]
+fn profile_layout_honours_non_empty_env_overrides_and_attaches_root_only_for_profiles() {
+    let root = Path::new("/data");
+    let home = Path::new("/home/user");
+    let default = Profile::default();
+
+    assert_eq!(
+        default
+            .claude_json_with(|_| Some("".into()), || Some(home.into()))
+            .unwrap(),
+        home.join(".claude.json")
+    );
+    assert_eq!(
+        default
+            .claude_json_with(
+                |k| (k == "CLAUDE_CONFIG_DIR").then(|| "/custom/claude".into()),
+                || Some(home.into()),
+            )
+            .unwrap(),
+        PathBuf::from("/custom/claude/.claude.json")
+    );
+    assert_eq!(
+        default
+            .home_with(Kind::Codex, |_| Some("".into()), || Some(home.into()))
+            .unwrap(),
+        home.join(".codex")
+    );
+    assert_eq!(
+        default
+            .home_with(
+                Kind::Codex,
+                |k| (k == "CODEX_HOME").then(|| "/custom/codex".into()),
+                || Some(home.into()),
+            )
+            .unwrap(),
+        PathBuf::from("/custom/codex")
+    );
+
+    let profile = Profile::new("work", root);
+    assert_eq!(
+        profile
+            .claude_json_with(|_| Some("/ignored".into()), || Some(home.into()))
+            .unwrap(),
+        root.join("provider-accounts/claude/work/.claude.json")
+    );
+
+    let mut default_with_root = Profile {
+        id: DEFAULT.into(),
+        root: Some(root.into()),
+    };
+    default_with_root.attach_root(Some(root));
+    assert!(default_with_root.root.is_none());
+
+    let mut pending = Profile {
+        id: "work".into(),
+        root: None,
+    };
+    pending.attach_root(Some(root));
+    assert_eq!(pending.root.as_deref(), Some(root));
+}
+
+#[test]
+fn book_exists_and_label_match_list_without_allocating_for_other_entries() {
+    let mut book = Book::default();
+    let added = book.add(Kind::Codex, "  Work   ").unwrap();
+    assert!(book.exists(Kind::Codex, DEFAULT));
+    assert!(book.exists(Kind::Codex, &added.id));
+    assert!(!book.exists(Kind::Codex, "missing"));
+    assert!(!book.exists(Kind::Devin, &added.id));
+    assert!(book.exists(Kind::Devin, DEFAULT));
+    assert!(!book.exists(Kind::Cursor, DEFAULT));
+    assert_eq!(
+        book.account_label(Kind::Codex, DEFAULT).as_deref(),
+        Some("Default account")
+    );
+    assert_eq!(
+        book.account_label(Kind::Codex, &added.id).as_deref(),
+        Some("Work")
+    );
+    assert_eq!(book.account_label(Kind::Codex, "missing"), None);
 }

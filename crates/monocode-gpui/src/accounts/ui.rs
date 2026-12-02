@@ -30,15 +30,21 @@ impl Accounts {
         let Some(editor) = &self.editor else {
             return div().into_any_element();
         };
+        let data = self.data.read(cx);
+        let working = data.working();
+        let error = data.error().map(str::to_owned);
         if editor.surface == Surface::Footer {
             let back = cx.listener(|this, _: &(), window, cx| {
-                if this.working {
+                if this.data.read(cx).working() {
                     this.cancel_auth(cx);
                 }
                 if let Some(focus) = this.editor.take().and_then(|e| e.previous_focus) {
                     window.focus(&focus, cx);
                 }
-                this.error = None;
+                this.data.update(cx, |data, cx| {
+                    data.error = None;
+                    cx.notify();
+                });
                 cx.notify();
             });
             return div()
@@ -80,14 +86,14 @@ impl Accounts {
                         .border_1()
                         .border_color(content(0.1))
                         .text_size(px(11.))
-                        .when(self.working, |d| d.opacity(0.55))
+                        .when(working, |d| d.opacity(0.55))
                         .child(editor.input.clone()),
                 )
                 .child(
                     primary_button(
                         "save-account-edit",
                         "Sign in and add account",
-                        self.working || editor.input.read(cx).text().trim().is_empty(),
+                        working || editor.input.read(cx).text().trim().is_empty(),
                     )
                     .mt_3()
                     .h_8()
@@ -96,7 +102,7 @@ impl Accounts {
                     .justify_center()
                     .gap(px(6.))
                     .text_size(px(11.))
-                    .when(self.working, |d| {
+                    .when(working, |d| {
                         d.child(crate::ui::live::turning(
                             "refresh-cw",
                             14.,
@@ -104,14 +110,14 @@ impl Accounts {
                             crate::theme::content(0.5),
                         ))
                     })
-                    .child(if self.working {
+                    .child(if working {
                         "Waiting for browser…"
                     } else {
                         "Sign in and add account"
                     })
                     .on_click(cx.listener(|this, _, _, cx| this.submit_editor(cx))),
                 )
-                .children(self.error.as_ref().map(|error| {
+                .children(error.as_ref().map(|error| {
                     div()
                         .mt_2()
                         .text_size(px(10.))
@@ -148,7 +154,7 @@ impl Accounts {
                             .min_w_0()
                             .flex_1()
                             .px(px(10.))
-                            .when(self.working, |d| d.opacity(0.5))
+                            .when(working, |d| d.opacity(0.5))
                             .child(editor.input.clone()),
                     )
                     .child(
@@ -162,7 +168,7 @@ impl Accounts {
                             .text_color(content(0.45))
                             .child("Cancel")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if this.working {
+                                if this.data.read(cx).working() {
                                     this.cancel_auth(cx);
                                 }
                                 if let Some(focus) =
@@ -170,8 +176,11 @@ impl Accounts {
                                 {
                                     window.focus(&focus, cx);
                                 }
-                                this.error = None;
-                                this.signin = None;
+                                this.data.update(cx, |data, cx| {
+                                    data.error = None;
+                                    data.signin = None;
+                                    cx.notify();
+                                });
                                 cx.notify();
                             })),
                     )
@@ -183,7 +192,7 @@ impl Accounts {
                             } else {
                                 "Save account"
                             },
-                            self.working || editor.input.read(cx).text().trim().is_empty(),
+                            working || editor.input.read(cx).text().trim().is_empty(),
                         )
                         .ml_1()
                         .h_6()
@@ -191,7 +200,7 @@ impl Accounts {
                         .rounded(px(4.5))
                         .gap(px(6.))
                         .text_size(px(11.))
-                        .when(self.working, |d| {
+                        .when(working, |d| {
                             d.child(crate::ui::live::turning(
                                 "refresh-cw",
                                 12.,
@@ -200,7 +209,7 @@ impl Accounts {
                             ))
                         })
                         .child(if adding {
-                            if self.working {
+                            if working {
                                 "Waiting for browser…"
                             } else {
                                 "Sign in and add"
@@ -216,8 +225,9 @@ impl Accounts {
 
     pub(crate) fn settings_rows(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut rows = Vec::new();
+        let working = self.data.read(cx).working();
         for kind in accounts::providers() {
-            let accounts = self.book.list(kind);
+            let accounts: Vec<_> = self.data.read(cx).accounts(kind).to_vec();
             let count = accounts.len();
             let adding = self.editor.as_ref().is_some_and(|e| {
                 e.kind == kind && e.id.is_none() && e.surface == Surface::Settings
@@ -273,7 +283,7 @@ impl Accounts {
                             SharedString::from(format!("add-account-{}", kind.id())),
                             "Add account",
                             false,
-                            self.working,
+                            working,
                         )
                         .child(icon("plus", 14.))
                         .child("Add account")
@@ -301,8 +311,14 @@ impl Accounts {
                 let id = account.id.clone();
                 let rename_id = id.clone();
                 let key = (kind, id.clone());
-                let identity = self.identities.get(&key);
-                let status = self.status(kind, &id);
+                let (identity, status) = {
+                    let data = self.data.read(cx);
+                    (
+                        data.identity_for(kind, &id).cloned(),
+                        data.status(kind, &id),
+                    )
+                };
+                let identity = identity.as_ref();
                 let subtitle = identity
                     .and_then(|i| i.email.clone().or(i.name.clone()))
                     .unwrap_or_else(|| {
@@ -439,7 +455,7 @@ impl Accounts {
                                     ),
                             ),
                     )
-                    .child(self.meters(kind, &id))
+                    .child(self.meters(kind, &id, cx))
                     .child(controls);
                 body = body.child(row);
             }
@@ -455,7 +471,7 @@ impl Accounts {
                     .into_any_element(),
             );
         }
-        if let Some(error) = &self.error {
+        if let Some(error) = self.data.read(cx).error() {
             rows.push(
                 div()
                     .id("account-settings-error")
@@ -464,15 +480,19 @@ impl Accounts {
                     .py_2()
                     .text_size(px(11.))
                     .text_color(gpui::rgb(crate::ui::DANGER))
-                    .child(error.clone())
+                    .child(error.to_owned())
                     .into_any_element(),
             );
         }
         rows
     }
-    fn meters(&self, kind: Kind, id: &str) -> AnyElement {
-        let key = Key::new(kind, self.profile(id), None);
-        let Some(snapshot) = self.usage.get(&key).and_then(|s| s.snapshot.as_ref()) else {
+    fn meters(&self, kind: Kind, id: &str, cx: &App) -> AnyElement {
+        let Some(snapshot) = self
+            .data
+            .read(cx)
+            .usage_state(kind, id, None)
+            .and_then(|s| s.snapshot.as_ref())
+        else {
             return div().into_any_element();
         };
         div()
@@ -529,7 +549,7 @@ impl Accounts {
     }
     /// ProviderAccountSubtitle: "Pro · email", the email blurred until clicked.
     pub(crate) fn subtitle(&self, kind: Kind, id: &str, cx: &mut Context<Self>) -> Option<Div> {
-        let identity = self.identities.get(&(kind, id.to_owned()))?;
+        let identity = self.data.read(cx).identity_for(kind, id)?;
         if identity.plan.is_none() && identity.email.is_none() {
             return None;
         }
@@ -597,21 +617,24 @@ impl Accounts {
             .flex()
             .flex_col()
             .gap_1();
-        for (index, account) in self.book.list(kind).into_iter().enumerate() {
-            let status = self.status(kind, &account.id);
+        let accounts: Vec<_> = self.data.read(cx).accounts(kind).to_vec();
+        let working = self.data.read(cx).working();
+        for (index, account) in accounts.into_iter().enumerate() {
+            let (status, org, windows) = {
+                let data = self.data.read(cx);
+                (
+                    data.status(kind, &account.id),
+                    data.identity_for(kind, &account.id)
+                        .and_then(organization_tag),
+                    data.usage_state(kind, &account.id, None)
+                        .and_then(|s| s.snapshot.as_ref())
+                        .map(|s| s.windows.clone())
+                        .unwrap_or_default(),
+                )
+            };
             let active = account.id == selected;
             let id = account.id.clone();
             let project = project.to_owned();
-            let org = self
-                .identities
-                .get(&(kind, id.clone()))
-                .and_then(organization_tag);
-            let windows = self
-                .usage
-                .get(&Key::new(kind, self.profile(&id), None))
-                .and_then(|s| s.snapshot.as_ref())
-                .map(|s| s.windows.clone())
-                .unwrap_or_default();
             let highlighted = self
                 .picker
                 .as_ref()
@@ -752,11 +775,11 @@ impl Accounts {
                 d.child(
                     list_row("footer-add-account", "Add account", 0.55)
                         .mt_2()
-                        .when(self.working, |d| d.opacity(0.4))
+                        .when(working, |d| d.opacity(0.4))
                         .child(icon("plus", 14.))
                         .child("Add account")
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            if !this.working {
+                            if !this.data.read(cx).working() {
                                 this.start_edit(kind, None, Surface::Footer, window, cx)
                             }
                         })),
@@ -939,12 +962,14 @@ fn meter(w: &usage::Window, now: i64, show_remaining: bool) -> Div {
 
 impl Render for Accounts {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(signin) = &self.signin else {
-            return div().into_any_element();
-        };
-        if !self.has_modal_auth() {
+        if !self.has_modal_auth(cx) {
             return div().into_any_element();
         }
+        let data = self.data.read(cx);
+        let Some(signin) = &data.signin else {
+            return div().into_any_element();
+        };
+        let working = data.working;
         let kind = signin.kind;
         let complete = signin.complete;
         let failed = signin.error.is_some();
@@ -958,12 +983,13 @@ impl Render for Accounts {
         let error = signin.error.clone();
         let retry_id = signin.profile.id.clone();
         let adding = signin.adding.clone();
+        let is_adding = adding.is_some();
         if !self.dialog_presented {
             self.dialog_presented = true;
             self.previous_focus = self
                 .editor
                 .as_ref()
-                .filter(|e| signin.adding.is_some() && e.surface == Surface::Settings)
+                .filter(|e| is_adding && e.surface == Surface::Settings)
                 .and_then(|e| e.previous_focus.clone())
                 .or_else(|| window.focused(cx));
             window.focus(&self.dialog_focus, cx);
@@ -1045,7 +1071,7 @@ impl Render for Accounts {
                                 "Waiting for browser"
                             },
                             true,
-                            (!complete && !failed) || self.working,
+                            (!complete && !failed) || working,
                         )
                         .mt_4()
                         .child(if complete {
@@ -1091,20 +1117,7 @@ impl Accounts {
     /// that its browser tab was closed and would otherwise wait 10 minutes,
     /// leaving every Sign in button disabled until then.
     pub(crate) fn cancel_auth(&mut self, cx: &mut Context<Self>) {
-        if let Some(signin) = self.signin.take() {
-            signin.cancel.store(true, Ordering::Relaxed);
-            if !signin.complete {
-                self.working = false;
-                if signin.adding.is_some() {
-                    cx.background_executor()
-                        .spawn(async move {
-                            accounts::stop_processes(signin.kind, &signin.profile);
-                            let _ = signin.profile.remove_credentials(signin.kind);
-                        })
-                        .detach();
-                }
-            }
-        }
+        self.data.update(cx, |data, cx| data.cancel_auth(cx));
         if let Some(editor) = &self.editor {
             editor
                 .input

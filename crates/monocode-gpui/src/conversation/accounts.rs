@@ -75,12 +75,27 @@ impl Conversation {
             self.settings.account = Default::default();
             return;
         }
-        if self.settings.account.id == monocode_core::accounts::DEFAULT {
-            self.settings.account.root = None;
-            return;
-        }
         if let Some(center) = crate::accounts::get(cx) {
-            self.settings.account.root = Some(center.read(cx).root.clone());
+            center.read(cx).attach_root(&mut self.settings.account);
+        } else {
+            self.settings.account.attach_root(None);
+        }
+    }
+    pub(super) fn sync_usage_watch(&mut self, cx: &mut App) {
+        if self.settings.usage_limit.is_some() {
+            if self._limited_watch.is_none() {
+                self._limited_watch = crate::accounts::get(cx)
+                    .map(|center| center.update(cx, |center, cx| center.watch_limited(cx)));
+            }
+            let now = monocode_core::time::now_ms() as i64;
+            self.last_usage_reset_label = self
+                .settings
+                .usage_limit
+                .as_ref()
+                .and_then(|l| usage_reset_label(l, now));
+        } else {
+            self._limited_watch = None;
+            self.last_usage_reset_label = None;
         }
     }
     pub(crate) fn account_model(&self) -> Option<&str> {
@@ -109,6 +124,7 @@ impl Conversation {
                 pending.skip_outgoing_recap = true;
             }
             self.settings.usage_limit = Some(limit);
+            self.sync_usage_watch(cx);
             self.save_settings(cx);
             self.follow_ups.state.paused = true;
             self.save_follow_ups(cx);
@@ -145,8 +161,11 @@ impl Conversation {
     }
     pub(super) fn tick_usage(&mut self, cx: &mut Context<Self>) {
         let Some(limit) = self.settings.usage_limit.clone() else {
+            self._limited_watch = None;
+            self.last_usage_reset_label = None;
             return;
         };
+        let mut changed = false;
         if limit.resets_at.is_none() {
             let kind = Kind::from_id(&self.summary.provider);
             let key = crate::accounts::Key::new(
@@ -160,25 +179,35 @@ impl Conversation {
             let reset = crate::accounts::get(cx).and_then(|center| {
                 center
                     .read(cx)
-                    .usage
-                    .get(&key)
+                    .cached(&key)
                     .and_then(|state| state.snapshot.as_ref())
                     .and_then(|s| s.exhausted_reset())
             });
             if let Some(at) = reset {
                 self.settings.usage_limit.as_mut().unwrap().resets_at = Some(at);
                 self.save_settings(cx);
+                changed = true;
             }
         }
+        let now = monocode_core::time::now_ms() as i64;
         if self
             .settings
             .usage_limit
             .as_ref()
-            .is_some_and(|l| l.resume_due(monocode_core::time::now_ms() as i64, self.busy))
+            .is_some_and(|l| l.resume_due(now, self.busy))
         {
             self.resume_usage(cx);
+            return;
         }
-        cx.notify();
+        let label = self
+            .settings
+            .usage_limit
+            .as_ref()
+            .and_then(|l| usage_reset_label(l, now));
+        if changed || label != self.last_usage_reset_label {
+            self.last_usage_reset_label = label;
+            cx.notify();
+        }
     }
     pub(crate) fn resume_usage(&mut self, cx: &mut Context<Self>) {
         if self.needs_history_restore() {
@@ -192,6 +221,7 @@ impl Conversation {
         {
             return;
         }
+        self.sync_usage_watch(cx);
         self.status = "Ready".into();
         self.save_settings(cx);
         if self.mono.is_some() {
@@ -212,6 +242,7 @@ impl Conversation {
         if self.busy || self.stopping || self.settings.usage_limit.take().is_none() {
             return;
         }
+        self.sync_usage_watch(cx);
         self.status = "Ready".into();
         self.follow_ups.state.paused = false;
         for message in &mut self.follow_ups.state.messages {
@@ -247,6 +278,7 @@ impl Conversation {
         let limited = limit.is_some();
         if limited {
             self.settings.usage_limit = limit;
+            self.sync_usage_watch(cx);
         }
         self.attach_account(cx);
         let from = self.settings.account.clone();
@@ -271,7 +303,7 @@ impl Conversation {
                     || this.settings.account.id != old
                     || this.summary.provider_id != expected
                     || crate::accounts::get(cx)
-                        .is_some_and(|center| !center.read(cx).book.exists(kind, &profile.id))
+                        .is_some_and(|center| !center.read(cx).exists(kind, &profile.id))
                 {
                     return;
                 }
@@ -372,8 +404,7 @@ impl Conversation {
             && crate::accounts::get(cx).is_some_and(|center| {
                 center
                     .read(cx)
-                    .book
-                    .list(kind)
+                    .accounts(kind)
                     .iter()
                     .any(|a| a.id != self.settings.account.id)
             })
@@ -474,6 +505,7 @@ impl Conversation {
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.settings.usage_limit = None;
+                        this.sync_usage_watch(cx);
                         this.save_settings(cx);
                         cx.notify();
                     })),
@@ -708,7 +740,7 @@ mod tests {
         let window = cx.update(|cx| {
             crate::accounts::install(store.clone(), cx);
             crate::accounts::get(cx).unwrap().update(cx, |center, _| {
-                center.book.add(Kind::Claude, "Other account").unwrap();
+                center.add_test_account(Kind::Claude, "Other account");
             });
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
@@ -854,5 +886,74 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(resumed.get(), 1);
+    }
+
+    #[gpui::test]
+    fn shared_usage_clock_ticks_only_limited_conversations_and_notifies_only_when_label_changes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        cx.update(|cx| crate::accounts::install(store.clone(), cx));
+        let data = cx.update(|cx| crate::accounts::get(cx).unwrap());
+        let unlimited = locked(&store)
+            .unwrap()
+            .create("claude", "/fixture")
+            .unwrap();
+        let limited = locked(&store)
+            .unwrap()
+            .create("claude", "/fixture")
+            .unwrap();
+        let unlimited_view = cx.new(|cx| Conversation::new(unlimited, store.clone(), cx));
+        let limited_view = cx.new(|cx| Conversation::new(limited, store, cx));
+        let unlimited_notifies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let limited_notifies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let u_count = unlimited_notifies.clone();
+        let l_count = limited_notifies.clone();
+        cx.update(|cx| {
+            cx.observe(&unlimited_view, move |_, _| {
+                u_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+            .detach();
+            cx.observe(&limited_view, move |_, _| {
+                l_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+            .detach();
+        });
+        limited_view.update(cx, |v, cx| {
+            v.settings.usage_limit = Some(Limit {
+                resets_at: Some(monocode_core::time::now_ms() as i64 + 1_800_000),
+                resume_at_reset: false,
+            });
+            v.sync_usage_watch(cx);
+        });
+        let u_before = unlimited_notifies.load(std::sync::atomic::Ordering::SeqCst);
+        let l_before = limited_notifies.load(std::sync::atomic::Ordering::SeqCst);
+        data.update(cx, |_, cx| {
+            cx.emit(crate::accounts::UsageTick);
+        });
+        assert_eq!(
+            unlimited_notifies.load(std::sync::atomic::Ordering::SeqCst),
+            u_before,
+            "unlimited conversation must not notify on UsageTick"
+        );
+        assert_eq!(
+            limited_notifies.load(std::sync::atomic::Ordering::SeqCst),
+            l_before,
+            "limited conversation must not notify when countdown text is unchanged"
+        );
+        limited_view.update(cx, |v, _| {
+            v.settings.usage_limit.as_mut().unwrap().resets_at =
+                Some(monocode_core::time::now_ms() as i64 + 1_200_000);
+        });
+        data.update(cx, |_, cx| {
+            cx.emit(crate::accounts::UsageTick);
+        });
+        assert_eq!(
+            limited_notifies.load(std::sync::atomic::Ordering::SeqCst),
+            l_before + 1,
+            "limited conversation notifies once when countdown text changes"
+        );
     }
 }

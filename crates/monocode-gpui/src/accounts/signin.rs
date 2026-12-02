@@ -4,38 +4,22 @@ use crate::ui::{icon, provider_icon};
 use gpui::{AnyElement, FontWeight, Role, SharedString, div, px};
 
 impl Accounts {
-    pub(crate) fn has_modal_auth(&self) -> bool {
-        self.signin
-            .as_ref()
-            .is_some_and(|s| s.surface == Surface::Settings)
-    }
-    pub(crate) fn has_footer_auth(&self, kind: Kind, id: &str) -> bool {
-        self.footer_signin(kind, id).is_some()
-    }
-    fn footer_signin(&self, kind: Kind, id: &str) -> Option<&SignIn> {
-        self.signin.as_ref().filter(|s| {
-            s.surface == Surface::Footer
-                && s.kind == kind
-                && s.profile.id == id
-                && s.adding.is_none()
-        })
-    }
-    /// ProviderSignInPanel.tsx, embedded in the usage popover.
     pub(crate) fn footer_auth_panel(
         &self,
         kind: Kind,
         id: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let signin = self.footer_signin(kind, id);
+        let data = self.data.read(cx);
+        let signin = data.footer_signin(kind, id);
         let complete = signin.is_some_and(|s| s.complete);
         let error = signin.and_then(|s| s.error.clone());
         let running = signin.is_some_and(|s| !s.complete && s.error.is_none());
-        let auth_running = self
+        let auth_running = data
             .signin
             .as_ref()
             .is_some_and(|s| !s.complete && s.error.is_none());
-        let disabled = auth_running || complete || self.working;
+        let disabled = auth_running || complete || data.working;
         let label: SharedString = if running {
             "Waiting for browser…".into()
         } else if complete {
@@ -202,21 +186,24 @@ mod tests {
         let view =
             cx.new(|cx| Accounts::new(PathBuf::from("/fixture"), Book::default(), store, cx));
         view.update(cx, |accounts, cx| {
-            accounts.signin = Some(SignIn {
-                kind: Kind::Codex,
-                profile: Profile::default(),
-                surface: Surface::InlineSettings,
-                cancel: Arc::new(AtomicBool::new(false)),
-                complete: false,
-                error: None,
-                adding: None,
-                started: std::time::Instant::now(),
+            accounts.data.update(cx, |data, _| {
+                data.signin = Some(SignIn {
+                    kind: Kind::Codex,
+                    profile: Profile::default(),
+                    surface: Surface::InlineSettings,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    complete: false,
+                    error: None,
+                    adding: None,
+                    started: std::time::Instant::now(),
+                });
             });
-            assert!(!accounts.has_modal_auth());
-            accounts.signin.as_mut().unwrap().complete = true;
-            assert!(!accounts.has_modal_auth());
-            assert!(!accounts.has_footer_auth(Kind::Codex, accounts::DEFAULT));
-            let _ = cx;
+            assert!(!accounts.has_modal_auth(cx));
+            accounts.data.update(cx, |data, _| {
+                data.signin.as_mut().unwrap().complete = true;
+            });
+            assert!(!accounts.has_modal_auth(cx));
+            assert!(!accounts.has_footer_auth(Kind::Codex, accounts::DEFAULT, cx));
         });
     }
     #[gpui::test]
@@ -234,15 +221,18 @@ mod tests {
             .update(cx, |accounts, window, cx| {
                 let previous = cx.focus_handle();
                 window.focus(&previous, cx);
-                accounts.signin = Some(SignIn {
-                    kind: Kind::Codex,
-                    profile: Profile::default(),
-                    surface: Surface::Footer,
-                    cancel: Arc::new(AtomicBool::new(false)),
-                    complete: false,
-                    error: None,
-                    adding: None,
-                    started: std::time::Instant::now(),
+                accounts.data.update(cx, |data, cx| {
+                    data.signin = Some(SignIn {
+                        kind: Kind::Codex,
+                        profile: Profile::default(),
+                        surface: Surface::Footer,
+                        cancel: Arc::new(AtomicBool::new(false)),
+                        complete: false,
+                        error: None,
+                        adding: None,
+                        started: std::time::Instant::now(),
+                    });
+                    cx.notify();
                 });
                 cx.notify();
                 previous
@@ -251,9 +241,12 @@ mod tests {
         for (complete, error) in [(false, None), (false, Some("Retry sign-in")), (true, None)] {
             window
                 .update(cx, |accounts, _, cx| {
-                    let signin = accounts.signin.as_mut().unwrap();
-                    signin.complete = complete;
-                    signin.error = error.map(str::to_owned);
+                    accounts.data.update(cx, |data, cx| {
+                        let signin = data.signin.as_mut().unwrap();
+                        signin.complete = complete;
+                        signin.error = error.map(str::to_owned);
+                        cx.notify();
+                    });
                     cx.notify();
                 })
                 .unwrap();
@@ -262,10 +255,10 @@ mod tests {
                 .update(cx, |accounts, window, cx| {
                     assert!(previous.is_focused(window));
                     assert!(!accounts.dialog_presented);
-                    assert!(!accounts.has_modal_auth());
-                    assert!(accounts.has_footer_auth(Kind::Codex, accounts::DEFAULT));
-                    assert!(!accounts.has_footer_auth(Kind::Claude, accounts::DEFAULT));
-                    assert!(!accounts.has_footer_auth(Kind::Codex, "another-account"));
+                    assert!(!accounts.has_modal_auth(cx));
+                    assert!(accounts.has_footer_auth(Kind::Codex, accounts::DEFAULT, cx));
+                    assert!(!accounts.has_footer_auth(Kind::Claude, accounts::DEFAULT, cx));
+                    assert!(!accounts.has_footer_auth(Kind::Codex, "another-account", cx));
                     let _ = accounts.footer_auth_panel(Kind::Codex, accounts::DEFAULT, cx);
                 })
                 .unwrap();
@@ -273,7 +266,10 @@ mod tests {
         // The existing Settings presentation still owns its dialog focus.
         window
             .update(cx, |accounts, _, cx| {
-                accounts.signin.as_mut().unwrap().surface = Surface::Settings;
+                accounts.data.update(cx, |data, cx| {
+                    data.signin.as_mut().unwrap().surface = Surface::Settings;
+                    cx.notify();
+                });
                 cx.notify();
             })
             .unwrap();
@@ -303,24 +299,33 @@ mod tests {
             started: std::time::Instant::now() - std::time::Duration::from_secs(30),
         };
         view.update(cx, |accounts, cx| {
-            accounts.signin = Some(waiting(false));
+            accounts.data.update(cx, |data, _| {
+                data.signin = Some(waiting(false));
+            });
             accounts.app_reactivated(cx);
         });
         cx.executor()
             .advance_clock(std::time::Duration::from_secs(6));
         cx.run_until_parked();
-        view.update(cx, |accounts, _| {
-            assert!(accounts.signin.is_none(), "an abandoned sign-in resets");
-            assert!(!accounts.has_footer_auth(Kind::Claude, accounts::DEFAULT));
+        view.update(cx, |accounts, cx| {
+            assert!(
+                accounts.data.read(cx).signin.is_none(),
+                "an abandoned sign-in resets"
+            );
+            assert!(!accounts.has_footer_auth(Kind::Claude, accounts::DEFAULT, cx));
         });
         // A sign-in that finished while the user was away is left alone.
         view.update(cx, |accounts, cx| {
-            accounts.signin = Some(waiting(true));
+            accounts.data.update(cx, |data, _| {
+                data.signin = Some(waiting(true));
+            });
             accounts.app_reactivated(cx);
         });
         cx.executor()
             .advance_clock(std::time::Duration::from_secs(6));
         cx.run_until_parked();
-        view.update(cx, |accounts, _| assert!(accounts.signin.is_some()));
+        view.update(cx, |accounts, cx| {
+            assert!(accounts.data.read(cx).signin.is_some())
+        });
     }
 }

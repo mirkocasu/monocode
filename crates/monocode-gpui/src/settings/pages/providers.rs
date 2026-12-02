@@ -17,11 +17,8 @@ impl SettingsView {
     /// The account rows show emails and usage as the preferences ask.
     pub(in crate::settings) fn sync_account_display(&mut self, cx: &mut Context<Self>) {
         let (mask, remaining) = (self.prefs.mask_emails, self.prefs.show_remaining_usage);
-        if let Some(center) = crate::accounts::get(cx) {
-            center.update(cx, |center, _| {
-                center.mask_emails = mask;
-                center.show_remaining = remaining;
-            });
+        if let Some(center) = crate::accounts::ui(cx) {
+            center.update(cx, |center, cx| center.set_display(mask, remaining, cx));
         }
     }
     /// Loads each provider's accounts and usage as the page opens, and again
@@ -48,7 +45,7 @@ impl SettingsView {
     }
     pub(super) fn providers_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = &self.prefs;
-        let accounts = if let Some(center) = crate::accounts::get(cx) {
+        let accounts = if let Some(center) = crate::accounts::ui(cx) {
             center.update(cx, |center, cx| center.settings_rows(cx))
         } else {
             vec![note("Provider accounts load with the workspace.")]
