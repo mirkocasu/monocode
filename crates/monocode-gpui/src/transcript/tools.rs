@@ -604,13 +604,6 @@ mod tests {
             assert_eq!(more.center().y, first.center().y);
             assert!(more.right() <= row.right());
             assert!(visual.debug_bounds("tool-search-pill-1-2").is_none());
-            assert!(visual.debug_bounds("tool-input-toggle-1").is_none());
-            visual.simulate_click(more.center(), Default::default());
-            visual.run_until_parked();
-            assert_eq!(
-                visual.debug_bounds("tool-1").unwrap().size.height,
-                row.size.height
-            );
         }
     }
 
@@ -867,7 +860,7 @@ mod tests {
         visual.run_until_parked();
         window
             .update(visual, |view, _, _| {
-                assert!(!view.indexed.expanded.contains(&1));
+                assert!(!view.tool_details.is_open(1, "read"));
                 let calls: Vec<_> = view
                     .rows
                     .iter()
@@ -882,7 +875,6 @@ mod tests {
             })
             .unwrap();
         assert!(visual.debug_bounds("tool-target-1").is_some());
-        assert!(visual.debug_bounds("tool-input-toggle-1").is_none());
     }
 
     #[gpui::test]

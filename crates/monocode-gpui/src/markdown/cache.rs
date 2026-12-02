@@ -386,7 +386,10 @@ mod tests {
         assert!(!Rc::ptr_eq(&first, &changed));
         cache.begin_frame(&None, &None);
         cache.begin_frame(&None, &None);
-        assert!(cache.entries.is_empty());
+        assert!(
+            !Rc::ptr_eq(&changed, &cache.get(RowKey::prose(1, 0), &source)),
+            "a row unused for two frames is prepared again"
+        );
     }
 
     #[test]

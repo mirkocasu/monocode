@@ -506,9 +506,10 @@ mod tests {
         assert_eq!(names(&rest), ["lost.png", "notes.txt"]);
     }
 
+    use crate::shell::scratch_dir::ScratchDir;
     use gpui::{
-        AppContext, Context, ImageSource, ImgResourceLoader, IntoElement, Render, Resource, Styled,
-        TestAppContext, Window, img, px,
+        AppContext, Context, ImageSource, IntoElement, Render, Styled, TestAppContext, Window, img,
+        px,
     };
 
     struct Viewer(ImageSource);
@@ -520,27 +521,29 @@ mod tests {
     }
 
     #[gpui::test]
-    fn evicting_a_decoded_source_frees_its_sprite(cx: &mut TestAppContext) {
-        let path = std::env::temp_dir().join(format!("photo-evict-{}.png", std::process::id()));
+    fn releasing_a_photo_frees_its_sprite(cx: &mut TestAppContext) {
+        let dir = ScratchDir::new("photo-release");
+        let path = dir.join("red.png");
         image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]))
             .save(&path)
             .unwrap();
-        let resource = Resource::Path(path.clone().into());
-        let source = ImageSource::Resource(resource.clone());
-        let (_view, cx) = cx.add_window_view(|_, _| Viewer(source.clone()));
+        let photo = cx
+            .new(|cx| super::Photo::new(super::Origin::Path(path), "image/png".into(), false, cx));
         cx.run_until_parked();
-        let image = cx
-            .update(|_, cx| cx.fetch_asset::<ImgResourceLoader>(&resource))
-            .and_then(Result::ok)
-            .expect("the image should have decoded");
-        assert!(cx.update(|window, _| window.has_image_atlas_entry(&image)));
+        let source = photo
+            .read_with(cx, |photo, _| photo.source.clone())
+            .expect("the photo should have decoded");
+        let ImageSource::Render(sprite) = source.clone() else {
+            panic!("a decoded photo keeps a render image");
+        };
+        let (_view, cx) = cx.add_window_view(|_, _| Viewer(source));
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| window.has_image_atlas_entry(&sprite)));
 
-        // Views release their images from outside any window update.
-        let app: &TestAppContext = cx;
-        app.update(|cx| source.evict(cx));
-        assert!(!cx.update(|window, _| window.has_image_atlas_entry(&image)));
-        assert!(!cx.update(|_, cx| source.is_asset_cached(cx)));
-        let _ = std::fs::remove_file(path);
+        drop(photo);
+        cx.update(|_, _| {});
+        cx.run_until_parked();
+        assert!(!cx.update(|window, _| window.has_image_atlas_entry(&sprite)));
     }
 
     fn manifest_row(text: String) -> monocode_core::transcript::Row {

@@ -1330,11 +1330,7 @@ mod tests {
 
     #[gpui::test]
     fn ui_mutations_queue_off_the_store_mutex(cx: &mut TestAppContext) {
-        let dir = std::env::temp_dir().join(format!(
-            "monocode-conv-nonblocking-{}",
-            monocode_core::util::ids::new_id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::shell::scratch_dir::ScratchDir::new("conv-nonblocking");
         let store = Store::open(&dir.join("native.db")).unwrap();
         let session = store.create("claude", "/work/app").unwrap();
         let id = session.id;
@@ -1370,6 +1366,5 @@ mod tests {
         let loaded = db.read(|s| Ok((s.session(id)?, s.load(id)?))).unwrap();
         assert_eq!(loaded.0.unwrap().provider, "codex");
         assert_eq!(loaded.1.rows.last().unwrap().text, "Queued status");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

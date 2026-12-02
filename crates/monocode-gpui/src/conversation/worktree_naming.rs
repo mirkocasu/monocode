@@ -97,12 +97,7 @@ mod tests {
     fn new_worktrees_receive_names_and_deleted_sessions_reject_late_names(
         cx: &mut gpui::TestAppContext,
     ) {
-        let root = std::env::temp_dir().join(format!(
-            "monocode-worktree-naming-{}-{}",
-            std::process::id(),
-            monocode_core::util::ids::new_id(),
-        ));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::shell::scratch_dir::ScratchDir::new("worktree-naming");
         let project = root.join("project");
         std::fs::create_dir(&project).unwrap();
         let run = |args: &[&str]| {
@@ -191,6 +186,5 @@ mod tests {
                 assert!(locked(&store).unwrap().load(id).unwrap().rows.is_empty());
             }
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

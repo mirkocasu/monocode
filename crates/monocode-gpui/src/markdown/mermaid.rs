@@ -17,6 +17,7 @@ mod media;
 #[path = "mermaid_sequence.rs"]
 mod sequence;
 
+const RENDER_DEBOUNCE: Duration = Duration::from_millis(150);
 const SOURCE_HEIGHT: f32 = 320.;
 const LOADING_HEIGHT: f32 = 128.;
 const MAX_PREVIEW_HEIGHT: f32 = 640.;
@@ -206,7 +207,7 @@ impl Preview {
         self.task = Some(cx.spawn(async move |this, cx| {
             // Dropping this task on the next source edit cancels the debounce.
             // Completed work belongs only to this revision and theme.
-            executor.timer(Duration::from_millis(150)).await;
+            executor.timer(RENDER_DEBOUNCE).await;
             let result = executor
                 .spawn(async move { rasterize(&source, dark, device_scale, &renderer) })
                 .await;
@@ -535,7 +536,7 @@ mod tests {
         visual.run_until_parked();
         assert!(visual.debug_bounds("mermaid-source").is_none());
         assert!(visual.debug_bounds("mermaid-loading").is_some());
-        visual.executor().advance_clock(Duration::from_millis(200));
+        visual.executor().advance_clock(RENDER_DEBOUNCE);
         visual.run_until_parked();
         let image = visual.debug_bounds("mermaid-image").unwrap();
         assert!(image.size.width > px(0.) && image.size.height > px(0.));
@@ -606,7 +607,7 @@ mod tests {
                 .unwrap();
             visual.run_until_parked();
             assert!(visual.debug_bounds("mermaid-source").is_none());
-            visual.executor().advance_clock(Duration::from_millis(200));
+            visual.executor().advance_clock(RENDER_DEBOUNCE);
             visual.run_until_parked();
             for width in [400., 900., 600.] {
                 window
@@ -635,6 +636,12 @@ mod tests {
         }
     }
 
+    fn path_data(svg: &str) -> impl Iterator<Item = &str> {
+        svg.split(" d=\"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+    }
+
     #[test]
     fn renders_common_diagrams_in_both_themes() {
         for source in [
@@ -659,7 +666,7 @@ mod tests {
             .0;
         assert!(svg.contains("class=\"edgePath\""));
         assert!(
-            svg.contains(" C "),
+            path_data(&svg).any(|d| d.contains('C')),
             "flowchart arrows should use smooth basis curves"
         );
         assert!(
@@ -792,15 +799,7 @@ mod tests {
     #[test]
     fn mermaid_svg_policy_does_not_resolve_a_harmless_local_image() {
         use base64::Engine as _;
-        let root = std::env::temp_dir().join(format!(
-            "mermaid-image-policy-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&root).unwrap();
+        let root = crate::shell::scratch_dir::ScratchDir::new("mermaid-image-policy");
         let path = root.join("harmless.png");
         image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]))
             .save(&path)
@@ -854,8 +853,6 @@ mod tests {
                 "Mermaid policy must not load direct or nested images"
             );
         }
-        std::fs::remove_file(root.join("harmless.png")).unwrap();
-        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]
@@ -910,7 +907,7 @@ mod tests {
         });
         cx.run_until_parked();
         preview.read_with(cx, |this, _| assert!(this.result.is_none()));
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.executor().advance_clock(RENDER_DEBOUNCE);
         cx.run_until_parked();
         let first = preview.read_with(cx, |this, _| {
             this.result.as_ref().unwrap().as_ref().unwrap().clone()
@@ -932,7 +929,7 @@ mod tests {
         });
         preview.read_with(cx, |this, _| assert!(this.result.is_none()));
         cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.executor().advance_clock(RENDER_DEBOUNCE);
         cx.run_until_parked();
         preview.read_with(cx, |this, _| {
             assert!(!Arc::ptr_eq(
@@ -944,7 +941,7 @@ mod tests {
             this.prepare("not a diagram".into(), true, 2., cx)
         });
         cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.executor().advance_clock(RENDER_DEBOUNCE);
         cx.run_until_parked();
         preview.read_with(cx, |this, _| assert!(matches!(this.result, Some(Err(_)))));
     }
@@ -1011,7 +1008,7 @@ mod tests {
         let show = |cx: &mut gpui::TestAppContext, source: &'static str, dark| {
             preview.update(cx, |this, cx| this.prepare(source.into(), dark, 2., cx));
             cx.run_until_parked();
-            cx.executor().advance_clock(Duration::from_millis(200));
+            cx.executor().advance_clock(RENDER_DEBOUNCE);
             cx.run_until_parked();
         };
         let cached_now = |cx: &mut gpui::TestAppContext, source: &'static str, dark| {
@@ -1067,7 +1064,7 @@ mod tests {
             this.prepare("graph LR; A-->B".into(), false, 2., cx)
         });
         cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.executor().advance_clock(RENDER_DEBOUNCE);
         cx.run_until_parked();
         let image = preview.read_with(cx, |this, _| {
             this.result.as_ref().unwrap().as_ref().unwrap().clone()
