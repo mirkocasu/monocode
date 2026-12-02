@@ -476,7 +476,7 @@ mod tests {
         assert_eq!(search.size.width, px(SELECTED_TAB_MIN_WIDTH));
         window
             .update(visual, |shell, w, cx| {
-                assert_eq!(shell.tab_scroll.max_offset().x, px(0.));
+                assert_eq!(shell.tabs.scroll().max_offset().x, px(0.));
                 shell.cycle(-1, w, cx);
                 assert!(shell.app_search.is_none());
                 assert!(matches!(

@@ -142,7 +142,7 @@ impl Shell {
                     }
                     ReviewEvent::Empty => this.close_review(id, cx),
                     ReviewEvent::DragPane(position) => {
-                        this.tab_drag = None;
+                        this.tabs.cancel_drag();
                         this.pane_drag = Some(PaneDrag {
                             source: DragSource::Review(id),
                             start: *position,

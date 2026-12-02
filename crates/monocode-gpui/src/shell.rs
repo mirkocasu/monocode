@@ -23,7 +23,6 @@ mod notifications;
 mod orchestration;
 mod overlays;
 mod panes;
-mod pinned_tabs;
 mod project_rail;
 mod project_removal;
 mod project_settings;
@@ -45,6 +44,7 @@ mod sidebar_list;
 mod sidebar_peek;
 mod space_reorder;
 mod sync;
+mod tabs;
 mod terminals;
 use crate::tab_tile::{provider_glyph, title_tab_plate};
 use crate::ui::AnchorSlot;
@@ -52,8 +52,10 @@ use crate::ui::MOD;
 use crate::ui::{DismissMenu, client_controls_width, corner_controls_width, titlebar_drag_area};
 use crate::ui::{icon, icon_button, icon_button_enabled, provider_icon};
 use monocode_core::util::paths::is_remote_path;
+#[cfg(test)]
+use tabs::SELECTED_TAB_MIN_WIDTH;
+use tabs::{PaneMark, TAB_CLOSE_MIN_WIDTH};
 use terminals::{Placement, terminal_drag_ghost};
-mod title_tabs;
 mod worktrees;
 
 use crate::{
@@ -348,17 +350,6 @@ pub(crate) struct ShellMenu {
 /// where the window has none, as in macOS fullscreen).
 const TRAFFIC_LIGHTS: f32 = if cfg!(target_os = "macos") { 78. } else { 10. };
 const NO_TRAFFIC_LIGHTS: f32 = 10.;
-// The tab strip's padding; the trailing side also has the 2px gap before the
-// strip's drag area.
-const STRIP_LEAD: f32 = 6.;
-const STRIP_TRAIL: f32 = 6.;
-const STRIP_PAD: f32 = STRIP_LEAD + STRIP_TRAIL;
-/// The selected title tab shrinks with the others only down to this.
-const SELECTED_TAB_MIN_WIDTH: f32 = 112.;
-/// Narrower tabs drop their close button.
-const TAB_CLOSE_MIN_WIDTH: f32 = 72.;
-/// The new-tab button and its leading margin.
-const STRIP_NEW_TAB: f32 = TAB_PLATE_HEIGHT + 2.;
 const CORNER_TABS_LEAD: f32 = 7.;
 const CORNER_CONTROL_GAP: f32 = 4.;
 const CORNER_BUTTONS_WIDTH: f32 = 48. + 2. * CORNER_CONTROL_GAP;
@@ -395,12 +386,6 @@ const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
 } else {
     "Open Containing Folder"
 };
-
-struct TabDrag {
-    reorder: Reorder<TitleTab>,
-    /// Pulled far enough below the strip to drop on a pane.
-    armed: bool,
-}
 
 /// What a pane drop carries: a split pane by its header, a title tab
 /// pulled down out of the strip, or a sidebar session.
@@ -475,42 +460,6 @@ struct PaneMotion {
     header: Option<bool>,
     slide: PaneSlide,
 }
-struct TabCopy {
-    headline: String,
-    /// Every pane in layout order; the tab shows one line at a time.
-    panes: Vec<TabPane>,
-    /// The pane in `panes` that has focus.
-    focus: usize,
-}
-/// One line of a tab's headline: a chat, or the file beside it.
-struct TabPane {
-    /// The pane's leaf, and whether this is its file side.
-    key: (i64, bool),
-    title: String,
-    mark: PaneMark,
-}
-enum PaneMark {
-    /// The provider, with the session id when its mark is lit.
-    Session(String, Option<i64>),
-    /// A file's name, or `None` for changes and commits.
-    File(Option<String>),
-    /// A Mono's mascot and colour.
-    Mono(String, u32),
-    /// A terminal pulled out of its dock.
-    Terminal,
-}
-/// A split tab's headline rolling to the newly focused pane: the next pane
-/// rises from below, the previous one drops from above.
-struct PaneTick {
-    shown: (i64, bool),
-    from: Option<(i64, bool)>,
-    /// 1 when the new line rises, -1 when it drops.
-    dir: f32,
-    start: std::time::Instant,
-}
-const PANE_TICK_DURATION: f32 = 0.24;
-/// The tab tiles' deck shuffle on the same focus change.
-const TILE_SHUFFLE_DURATION: f32 = 0.34;
 /// Below this a chat column stops being comfortable to read.
 const MIN_CHAT_WIDTH: f32 = 420.;
 /// A sideways tab drag sags; only a deliberate pull below the strip
@@ -570,6 +519,7 @@ pub(crate) struct Shell {
     #[cfg(target_os = "linux")]
     client_decorations: bool,
     tabs_frame: Entity<Chrome>,
+    tabs: tabs::Tabs,
     store: Database,
     remote: Arc<monocode_core::remote::Connections>,
     /// Project appearances; the workspace carries them only to be saved.
@@ -596,7 +546,6 @@ pub(crate) struct Shell {
     link_dialog: Option<session_groups::LinkDialog>,
     action_dialog: Option<actions::ActionDialog>,
     actions_anchor: AnchorSlot,
-    new_tab_anchor: AnchorSlot,
     /// The dock terminal each action last ran in, by project and action id.
     action_terminals: HashMap<(String, String), gpui::WeakEntity<Terminal>>,
     deleting: HashSet<i64>,
@@ -632,17 +581,6 @@ pub(crate) struct Shell {
     focus: FocusHandle,
     sidebar_focus: FocusHandle,
     query: String,
-    tab_hover: Option<i64>,
-    /// The pinned deck at the strip's left edge: how far it has fanned out,
-    /// and the card under the pointer.
-    pin_fan: pinned_tabs::PinFan,
-    pin_deck: pinned_tabs::PinDeck,
-    pin_card_hover: Option<TitleTab>,
-    /// Tab animations: opening and closing title tabs, with each tab's last label.
-    title_tab_motion: crate::motion::tab_strip::TabMotion<TitleTab, ()>,
-    /// Tab animations: the selected tab before the last switch, the one now
-    /// selected and when it changed, so one eases down as the other widens.
-    title_tab_selection: (Option<TitleTab>, Option<TitleTab>, std::time::Instant),
     session_hover: Option<i64>,
     session_preview: Option<SessionPreview>,
     preview_close: Option<gpui::Task<()>>,
@@ -676,12 +614,6 @@ pub(crate) struct Shell {
     new_tab_task: Option<gpui::Task<()>>,
     worktree_focus: HashMap<String, crate::worktree_switcher::WorktreeFocus>,
     worktree_returns: HashMap<(String, String), i64>,
-    tab_drag: Option<TabDrag>,
-    /// Tabs sliding between slots: neighbours making room for a drag and,
-    /// after a drop, every tab gliding from where it was drawn into place.
-    tab_shifts: Shifts<TitleTab>,
-    pane_ticks: HashMap<i64, PaneTick>,
-    skip_tab_click: bool,
     spaces_start: usize,
     /// The spaces bar's short nudge after a chevron pages it.
     spaces_nudge: Option<(f32, crate::motion::Tween)>,
@@ -689,7 +621,6 @@ pub(crate) struct Shell {
     hovered_space: Option<String>,
     space_anchor: AnchorSlot,
     error: Option<String>,
-    tab_scroll: ScrollHandle,
     resize: Option<(Pixels, f32)>,
     pub(crate) git: Entity<crate::git_status::ProjectGit>,
     pub(crate) right_panel: Option<Entity<RightPanel>>,
@@ -927,6 +858,7 @@ impl Shell {
             #[cfg(target_os = "linux")]
             client_decorations: false,
             tabs_frame,
+            tabs: tabs::Tabs::new(),
             store,
             remote,
             remote_project_picker: None,
@@ -948,7 +880,6 @@ impl Shell {
             link_dialog: None,
             action_dialog: None,
             actions_anchor: AnchorSlot::default(),
-            new_tab_anchor: AnchorSlot::default(),
             action_terminals: HashMap::new(),
             deleting: HashSet::new(),
             selected_sessions: HashSet::new(),
@@ -983,12 +914,6 @@ impl Shell {
             focus: cx.focus_handle(),
             sidebar_focus: cx.focus_handle(),
             query: String::new(),
-            tab_hover: None,
-            pin_fan: Default::default(),
-            pin_deck: Default::default(),
-            pin_card_hover: None,
-            title_tab_motion: Default::default(),
-            title_tab_selection: (None, None, std::time::Instant::now()),
             session_hover: None,
             session_preview: None,
             preview_close: None,
@@ -1016,16 +941,11 @@ impl Shell {
             new_tab_task: None,
             worktree_focus,
             worktree_returns: HashMap::new(),
-            tab_drag: None,
-            tab_shifts: Shifts::default(),
-            pane_ticks: HashMap::new(),
-            skip_tab_click: false,
             spaces_start: 0,
             spaces_nudge: None,
             hovered_space: None,
             space_anchor: AnchorSlot::default(),
             error: None,
-            tab_scroll: ScrollHandle::new(),
             resize: None,
             git,
             right_panel: None,
@@ -1601,7 +1521,7 @@ impl Shell {
             .iter()
             .position(|tab| Some(tab) == self.active_title_tab(cx).as_ref())
         {
-            self.tab_scroll.scroll_to_item(ix);
+            self.tabs.reveal(ix);
         }
     }
     pub(super) fn sync_classic_sidebar_tab(&mut self) {
@@ -2084,7 +2004,7 @@ impl Shell {
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     this.review_focused = false;
                     this.focus_pane(id, window, cx);
-                    this.tab_drag = None;
+                    this.tabs.cancel_drag();
                     this.pane_drag = Some(PaneDrag {
                         source: DragSource::Pane(id),
                         start: event.position,
@@ -3002,26 +2922,6 @@ impl Shell {
                     )
                 })
             })
-    }
-    /// titleTabDropFromPoint: the strip slot nearest the pointer.
-    fn tab_insert_at(&self, position: Point<Pixels>, cx: &App) -> Option<usize> {
-        let strip = self.tab_scroll.bounds();
-        if !strip.contains(&position) {
-            return None;
-        }
-        let count = self.strip_tabs(cx).len();
-        let bounds: Vec<_> = (0..count)
-            .filter_map(|ix| self.tab_scroll.bounds_for_item(ix))
-            .collect();
-        if bounds.len() != count {
-            return Some(count);
-        }
-        Some(
-            bounds
-                .iter()
-                .position(|b| position.x < b.center().x)
-                .unwrap_or(count),
-        )
     }
     fn move_pane_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         let Some(drag) = self.pane_drag.as_ref() else {
@@ -5638,7 +5538,7 @@ impl Shell {
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, _| {
                     this.skip_session_click = false;
-                    this.tab_drag = None;
+                    this.tabs.cancel_drag();
                     this.pane_drag = Some(PaneDrag {
                         source: DragSource::Session(id),
                         start: event.position,
@@ -6335,339 +6235,6 @@ impl Shell {
     /// App.tsx's toTitleTab with TitleBar's tabCopy: a split tab, or a chat
     /// with a file beside it, heads with the focused pane and names the rest
     /// on a second line.
-    fn tab_copy(&self, tab: i64, cx: &App) -> TabCopy {
-        let focus = self.workspace.tab_focus(tab);
-        let review = |id: &i64| self.non_empty_review_state(*id, cx);
-        let mut leaves = self.workspace.layout(tab).leaf_ids();
-        // Focused first, as harnesses and files are ordered.
-        if let Some(ix) = leaves.iter().position(|id| *id == focus) {
-            let id = leaves.remove(ix);
-            leaves.insert(0, id);
-        }
-        // A chat closed beside its file leaves only the file pane.
-        let sessions: Vec<i64> = leaves
-            .iter()
-            .copied()
-            .filter(|id| !review(id).is_some_and(|r| r.chat_hidden))
-            .filter(|id| self.sessions.contains(*id))
-            .collect();
-        let mut files = Vec::new();
-        for id in &leaves {
-            if let Some(r) = review(id) {
-                let mut labels = r.tabs.iter().map(|t| t.label());
-                let active = r.tabs.get(r.active).map(|t| t.label());
-                for label in active.into_iter().chain(&mut labels) {
-                    if !files.contains(&label) {
-                        files.push(label);
-                    }
-                }
-            }
-        }
-        let file_panes = leaves.iter().filter(|id| review(id).is_some()).count();
-        let mono_panes = leaves
-            .iter()
-            .filter(|id| {
-                matches!(
-                    self.workspace.pane_kind(**id),
-                    PaneKind::Mono | PaneKind::Terminal
-                )
-            })
-            .count();
-        let multi_pane = sessions.len() + file_panes + mono_panes > 1;
-        let session_focused = sessions.first() == Some(&focus);
-        let file_focused =
-            !session_focused || (self.tab_review_focused(tab, cx) && review(&focus).is_some());
-        let title = |id: &i64| {
-            let title = self
-                .session_metadata(*id, cx)
-                .map(|m| m.display_title())
-                .unwrap_or_default();
-            if title == "New session" {
-                String::new()
-            } else {
-                title
-            }
-        };
-        let conversation = sessions.first().map(title).unwrap_or_default();
-        let file = files.first().cloned().unwrap_or_default();
-        let untitled = "New session".to_owned();
-        let mono = self.side_pane_title(focus, cx);
-        let headline = if let Some(mono) = mono {
-            mono
-        } else if multi_pane && file_focused && !file.is_empty() {
-            file
-        } else {
-            [conversation, file]
-                .into_iter()
-                .find(|t| !t.is_empty())
-                .unwrap_or_else(|| untitled.clone())
-        };
-        // Layout order, a chat before the file beside it, so moving focus
-        // right or down rolls the headline up.
-        let mut panes = Vec::new();
-        for id in self.workspace.iter_tab_leaf_ids(tab) {
-            if let (Some(title), Some(mark)) =
-                (self.side_pane_title(id, cx), self.side_pane_mark(id, cx))
-            {
-                panes.push(TabPane {
-                    key: (id, false),
-                    title,
-                    mark,
-                });
-            }
-            if let Some(session) = sessions
-                .contains(&id)
-                .then(|| self.session_metadata(id, cx))
-                .flatten()
-            {
-                let lit = session.responding()
-                    || session.needs_approval()
-                    || self.sessions.is_unseen_finished(id);
-                let title = title(&id);
-                panes.push(TabPane {
-                    key: (id, false),
-                    title: if title.is_empty() {
-                        untitled.clone()
-                    } else {
-                        title
-                    },
-                    mark: PaneMark::Session(session.summary.provider.clone(), lit.then_some(id)),
-                });
-            }
-            if let Some(r) = review(&id)
-                && let Some(t) = r.tabs.get(r.active)
-            {
-                panes.push(TabPane {
-                    key: (id, true),
-                    title: t.label(),
-                    mark: PaneMark::File(
-                        matches!(t, crate::review::ReviewTab::File { .. }).then(|| t.label()),
-                    ),
-                });
-            }
-        }
-        let focused = (focus, file_focused && review(&focus).is_some());
-        let focus = panes.iter().position(|p| p.key == focused).unwrap_or(0);
-        TabCopy {
-            headline,
-            panes,
-            focus,
-        }
-    }
-    /// A pane's mark: its provider, spinning while it works and checked when
-    /// it finished unseen, or the file's icon.
-    fn pane_mark(&self, mark: &PaneMark, active: bool) -> AnyElement {
-        let ink = content(if active { 1. } else { 0.5 });
-        let mark = match mark {
-            PaneMark::Session(provider, lit) => {
-                match lit.and_then(|id| self.sessions.tab_mark(id)) {
-                    Some(mark) => mark
-                        .clone()
-                        .cached(StyleRefinement::default().size(px(14.)))
-                        .into_any_element(),
-                    None => provider_icon(provider, 14.)
-                        .opacity(if active { 1. } else { 0.55 })
-                        .into_any_element(),
-                }
-            }
-            PaneMark::File(Some(name)) => {
-                crate::file_icons::file_type_icon(name, false, false, 14.)
-            }
-            PaneMark::File(None) => icon("git-compare", 14.).text_color(ink).into_any_element(),
-            PaneMark::Terminal => icon("terminal", 14.).text_color(ink).into_any_element(),
-            PaneMark::Mono(mascot, color) => div()
-                .opacity(if active { 1. } else { 0.55 })
-                .child(crate::monos::avatar::avatar(
-                    mascot, *color, "idle", 14., true,
-                ))
-                .into_any_element(),
-        };
-        div()
-            .size(px(14.))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(mark)
-            .into_any_element()
-    }
-    /// The focused pane's mark and title on one line; while focus moves,
-    /// the line leaving rolls out as the new one rolls in behind it.
-    fn pane_headline(
-        &self,
-        copy: &TabCopy,
-        (leaving, dir, progress): (Option<usize>, f32, f32),
-        active: bool,
-        hovered: bool,
-    ) -> AnyElement {
-        const LINE: f32 = 20.;
-        let line = |pane: &TabPane, top: f32, opacity: f32| {
-            div()
-                .absolute()
-                .left_0()
-                .top(px(top))
-                .w_full()
-                .h(px(LINE))
-                .opacity(opacity)
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .child(crate::tab_label::tab_label(pane.title.clone())),
-                )
-        };
-        div()
-            .flex_1()
-            .min_w_0()
-            .h(px(LINE))
-            .relative()
-            .overflow_hidden()
-            .text_size(px(TITLE_TAB_TEXT_SIZE))
-            .text_color(content(if active || hovered { 1. } else { 0.5 }))
-            .group_hover("title-tab", |s| s.text_color(content(1.)))
-            .when_some(copy.panes.get(copy.focus), |d, pane| {
-                d.child(line(pane, dir * (1. - progress) * LINE, progress.max(0.2)))
-            })
-            .when_some(leaving.and_then(|ix| copy.panes.get(ix)), |d, pane| {
-                d.child(line(pane, -dir * progress * LINE, 1. - progress))
-            })
-            .into_any_element()
-    }
-    /// Where tab `tab`'s headline is in its roll to the focused pane: the
-    /// pane leaving, its direction, and the eased progress.
-    /// Also the tiles' shuffle, linear: it runs longer than the title's
-    /// roll so the card being put back can be seen lifting over the stack.
-    fn pane_tick(
-        &mut self,
-        tab: i64,
-        copy: &TabCopy,
-        animate: bool,
-        now: std::time::Instant,
-    ) -> ((Option<usize>, f32, f32), f32) {
-        let Some(shown) = copy.panes.get(copy.focus).map(|p| p.key) else {
-            self.pane_ticks.remove(&tab);
-            return ((None, 0., 1.), 1.);
-        };
-        let position = |key: (i64, bool)| copy.panes.iter().position(|p| p.key == key);
-        let tick = self.pane_ticks.entry(tab).or_insert(PaneTick {
-            shown,
-            from: None,
-            dir: 0.,
-            start: now,
-        });
-        if tick.shown != shown {
-            let from = position(tick.shown).filter(|_| animate);
-            tick.dir = if from.is_some_and(|ix| ix > copy.focus) {
-                -1.
-            } else {
-                1.
-            };
-            tick.from = from.map(|_| tick.shown);
-            tick.shown = shown;
-            tick.start = now;
-        }
-        if !animate {
-            tick.from = None;
-        }
-        let elapsed = now.saturating_duration_since(tick.start).as_secs_f32();
-        let t = (elapsed / PANE_TICK_DURATION).min(1.);
-        let shuffle = elapsed / TILE_SHUFFLE_DURATION;
-        let from = tick.from.and_then(position).filter(|_| shuffle < 1.);
-        if from.is_none() {
-            tick.from = None;
-            return ((None, 0., 1.), 1.);
-        }
-        ((from, tick.dir, crate::motion::ease_out(t)), shuffle)
-    }
-    /// The focused pane's mark on a frosted tile, with the tab's other panes
-    /// tucked behind it.
-    /// `leaving` is the pane that had focus while `shuffle` (linear) runs
-    /// the deck shuffle that deals the focused pane's tile to the front.
-    fn pane_tile_stack(&self, copy: &TabCopy, leaving: Option<usize>, shuffle: f32) -> AnyElement {
-        // The focused pane in front, the rest behind in layout order.
-        // A tab with no panes yet (still loading, or closing) has no focus
-        // to put in front, so an index past the end is skipped, never used.
-        let depths = |focus: usize| {
-            let count = copy.panes.len();
-            let mut depth = vec![0; count];
-            for (d, ix) in std::iter::once(focus)
-                .filter(|ix| *ix < count)
-                .chain((0..count).filter(|ix| *ix != focus))
-                .enumerate()
-            {
-                depth[ix] = d;
-            }
-            depth
-        };
-        let to = depths(copy.focus);
-        let from = leaving.map(depths).unwrap_or_else(|| to.clone());
-        let tiles = copy
-            .panes
-            .iter()
-            .enumerate()
-            .map(|(ix, pane)| {
-                // Only the front tile borrows a lit session's live mark: the
-                // view can draw in one place at a time.
-                let (face, mark) = self.pane_tile(&pane.mark, to[ix] == 0);
-                crate::tab_tile::StackTile {
-                    face,
-                    mark,
-                    from: from[ix],
-                    to: to[ix],
-                }
-            })
-            .collect();
-        crate::tab_tile::tile_stack(
-            &TAB_TILE,
-            tiles,
-            if leaving.is_some() { shuffle } else { 1. },
-        )
-        .debug_selector(|| "title-tab-tile-stack".into())
-        .into_any_element()
-    }
-    /// A pane's tile: a session on its provider's colour with a white mark,
-    /// or, while it works or waits to be seen, its live mark on a neutral
-    /// tile; files and Monos neutral.
-    fn pane_tile(&self, mark: &PaneMark, live: bool) -> (Face, AnyElement) {
-        match mark {
-            PaneMark::Session(provider, lit) => {
-                match lit
-                    .filter(|_| live)
-                    .and_then(|id| self.sessions.tab_mark(id))
-                {
-                    Some(view) => (
-                        Face::Neutral,
-                        view.clone()
-                            .cached(StyleRefinement::default().size(px(14.)))
-                            .into_any_element(),
-                    ),
-                    None => (Face::provider(provider), provider_glyph(provider, 14.)),
-                }
-            }
-            PaneMark::File(Some(name)) => (
-                Face::Neutral,
-                crate::file_icons::file_type_glyph(name, 14., crate::tab_tile::tile_ink()),
-            ),
-            PaneMark::File(None) => (
-                Face::Neutral,
-                icon("git-compare", 14.)
-                    .text_color(crate::tab_tile::tile_ink())
-                    .into_any_element(),
-            ),
-            PaneMark::Terminal => (
-                Face::Neutral,
-                icon("terminal", 14.)
-                    .text_color(crate::tab_tile::tile_ink())
-                    .into_any_element(),
-            ),
-            // A Mono keeps its mascot's own colours.
-            mark => (Face::Neutral, self.pane_mark(mark, true)),
-        }
-    }
     /// The dragged session's title, following the pointer.
     fn drag_ghost(&self, cx: &App) -> Option<AnyElement> {
         let drag = self.pane_drag.as_ref().filter(|d| d.active)?;
@@ -6719,772 +6286,6 @@ impl Shell {
                 .child(div().min_w_0().truncate().child(title))
                 .into_any_element(),
         )
-    }
-    fn tab_can_close(&self, id: i64, cx: &App) -> bool {
-        let Some(tab) = self.workspace.tab_of(id) else {
-            return false;
-        };
-        // Beside the pins, the strip's last tab counts as the only one.
-        let tabs = if self.tab_pinned(&TitleTab::Session(tab)) {
-            self.visible_tabs(cx)
-        } else {
-            self.strip_tabs(cx)
-        };
-        self.tab_closes_beside(id, tabs.len(), cx)
-    }
-    /// [`Self::tab_can_close`] for a tab drawn with `tabs` tabs in its part
-    /// of the strip, the pins or the rest.
-    fn tab_closes_beside(&self, id: i64, tabs: usize, cx: &App) -> bool {
-        let Some(tab) = self.workspace.tab_of(id) else {
-            return false;
-        };
-        tabs > 1
-            || self.workspace.is_split(tab)
-            || self.workspace.iter_tab_leaf_ids(tab).any(|id| {
-                if self.sessions.contains(id) {
-                    !self.is_blank_session(id, cx)
-                } else {
-                    self.review_state(id, cx)
-                        .is_some_and(|r| !r.tabs.is_empty())
-                }
-            })
-    }
-    fn start_tab_drag(&mut self, id: TitleTab, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        self.skip_tab_click = false;
-        self.close_menu(cx);
-        let tabs = self.strip_tabs(cx);
-        let Some(from) = tabs.iter().position(|tab| *tab == id) else {
-            return;
-        };
-        if tabs.len() < 2 {
-            return;
-        }
-        let bounds: Vec<_> = (0..tabs.len())
-            .filter_map(|ix| self.tab_scroll.bounds_for_item(ix))
-            .collect();
-        let Some(reorder) = Reorder::start(tabs, bounds, from, event.position.x) else {
-            return;
-        };
-        self.tab_drag = Some(TabDrag {
-            reorder,
-            armed: false,
-        });
-        self.tabs_frame.update(cx, |_, cx| cx.notify());
-    }
-    fn move_tab_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if self.tab_drag.is_none() {
-            return;
-        }
-        // A press whose release never reached the shell (the title bar can
-        // swallow it) must not wake up on the next drag elsewhere. A strip
-        // that gained or lost a tab since the press no longer matches the
-        // slots the drag measured.
-        if event.pressed_button != Some(MouseButton::Left)
-            || !self
-                .tab_drag
-                .as_ref()
-                .is_some_and(|drag| drag.reorder.matches(&self.strip_tabs(cx)))
-        {
-            self.tab_drag = None;
-            self.cancel_pane_drag(cx);
-            self.tabs_frame.update(cx, |_, cx| cx.notify());
-            return;
-        }
-        let drag = self.tab_drag.as_mut().expect("checked above");
-        let pulled = event.position.y.as_f32() - TITLE_BAR_HEIGHT;
-        if drag.reorder.moved(event.position.x, pulled >= 4.).is_none() {
-            return;
-        }
-        self.skip_tab_click = true;
-        // Once armed it stays armed until the pointer is back over the tabs.
-        if pulled <= 0. {
-            drag.armed = false;
-        } else if pulled >= PANE_DROP_PULL {
-            drag.armed = true;
-        }
-        if drag.armed {
-            // Pulled out of the strip: the tab settles back into its slot
-            // and the strip holds still while the drag targets a pane.
-            drag.reorder.rest();
-        }
-        let (id, armed) = (drag.reorder.key().clone(), drag.armed);
-        // The active tab has no other pane to land on, but its title still
-        // follows the pointer.
-        let own = self.active_title_tab(cx).as_ref() == Some(&id);
-        let source = match &id {
-            TitleTab::Session(tab) => Some(DragSource::Tab(*tab)),
-            TitleTab::Mono { .. } => Some(DragSource::MonoTab),
-            TitleTab::Search | TitleTab::App(_) => None,
-        };
-        let was = self.pane_drag.is_some();
-        self.pane_drag = source.filter(|_| armed).map(|source| PaneDrag {
-            source,
-            start: event.position,
-            position: event.position,
-            active: true,
-            over: if own {
-                None
-            } else {
-                self.pane_hit(event.position, cx)
-            },
-            insert: None,
-        });
-        if armed || was {
-            cx.notify();
-        }
-        self.tabs_frame.update(cx, |_, cx| cx.notify());
-    }
-    fn finish_tab_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(drag) = self.tab_drag.take() {
-            let id = drag.reorder.key().clone();
-            let onto_pane = self.pane_drag.as_ref().is_some_and(|d| {
-                d.over.is_some()
-                    && match d.source {
-                        DragSource::Tab(tab) => id.session() == Some(tab),
-                        DragSource::MonoTab => matches!(id, TitleTab::Mono { .. }),
-                        _ => false,
-                    }
-            });
-            if onto_pane {
-                self.skip_tab_click = true;
-                if matches!(id, TitleTab::Mono { .. }) {
-                    self.drop_mono_tab(id, window, cx);
-                } else {
-                    self.finish_pane_drag(window, cx);
-                }
-            } else if drag.reorder.active {
-                self.cancel_pane_drag(cx);
-                // The strip may have changed since the press; its slots then
-                // mean nothing, and the tabs stay where they are.
-                if drag.reorder.matches(&self.strip_tabs(cx)) {
-                    self.reorder_title_tab(&id, drag.reorder.to, cx);
-                    // Each tab glides from where it is drawn into its new slot.
-                    let now = crate::motion::now(cx);
-                    let settling =
-                        drag.reorder
-                            .settling(&self.tab_shifts, &self.strip_tabs(cx), now);
-                    self.tab_shifts.settle(settling, cx.reduce_motion(), now);
-                } else {
-                    self.tab_shifts.clear();
-                }
-                self.skip_tab_click = true;
-                self.reconcile_navigation(cx);
-            }
-            self.tabs_frame.update(cx, |_, cx| cx.notify());
-        }
-    }
-    fn tab_shift(&self, ix: usize) -> Pixels {
-        self.tab_drag
-            .as_ref()
-            .map_or(px(0.), |d| d.reorder.shift(ix))
-    }
-    /// The tab strip's width: between the navigation and TitleBar.tsx's right
-    /// panel toggle, `pl-1.5 pr-3` clear of the edge.
-    fn tabs_width(&self, window: &Window, cx: &App) -> f32 {
-        let trailing = if self.layout_mode().squared() {
-            self.right_drawn + self.strip_trail(cx)
-        } else {
-            self.toggle_room(cx)
-        };
-        // The classic strip starts beside the sidebar, after whatever the
-        // navigation leaves uncovered.
-        let lead = if self.layout_mode().squared() && !self.classic_titlebar_spans_window(cx) {
-            self.left_sidebar_width(cx) + self.strip_lead(cx)
-        } else {
-            self.navigation_width()
-        };
-        (window.viewport_size().width.as_f32()
-            - lead
-            - trailing
-            - (client_controls_width(window) - self.window_controls))
-            .max(0.)
-    }
-    fn tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let strip_width = self.tabs_width(window, cx);
-        let tabs = self.strip_tabs(cx);
-        let count = tabs.len();
-        let visible = self.visible_tabs(cx).len();
-        let insert = self.pane_drag.as_ref().and_then(|d| d.insert);
-        let reduced = cx.reduce_motion();
-        let pane_motion = !reduced && !self.tab_drag.as_ref().is_some_and(|d| d.reorder.active);
-        let animate = self.workspace.preferences.tab_animations && pane_motion;
-        let (slots, opening) = self.title_tab_motion.sync(
-            tabs.iter().map(|tab| (tab.clone(), ())).collect(),
-            animate,
-            crate::motion::now(cx),
-        );
-        // Pinned tabs leave the strip for the deck at its left edge; as it
-        // fans out it takes more of the strip and the tabs give way.
-        let closing: HashSet<TitleTab> = slots
-            .iter()
-            .filter_map(|s| match s {
-                crate::motion::tab_strip::Slot::Closing { key, .. } => Some(key.clone()),
-                crate::motion::tab_strip::Slot::Live { .. } => None,
-            })
-            .collect();
-        let (dock, dock_width) = self
-            .pinned_dock(&closing, window, cx)
-            .map_or((None, 0.), |(dock, w)| (Some(dock), w));
-        let viewport = (strip_width - dock_width).max(0.);
-        // Every tab fits: they share the strip, however many there are. A tab
-        // easing in or out holds its share of a slot, so the others give way
-        // to it gradually, as flex-shrink does in TitleBar.tsx.
-        let share: f32 = slots
-            .iter()
-            .map(|s| match s {
-                crate::motion::tab_strip::Slot::Live { open, .. }
-                | crate::motion::tab_strip::Slot::Closing { open, .. } => *open,
-            })
-            .sum();
-        let avail = viewport - STRIP_PAD - STRIP_NEW_TAB - share * 2.;
-        let width = if share <= 0. {
-            TITLE_TAB_MAX_WIDTH
-        } else {
-            (avail / share).clamp(0., TITLE_TAB_MAX_WIDTH)
-        };
-        // The selected tab keeps a wider share; the others split the rest.
-        let selected = self.active_title_tab(cx);
-        let now = crate::motion::now(cx);
-        let selection_changed = self.title_tab_selection.1 != selected;
-        if selection_changed {
-            let previous = self.title_tab_selection.1.take();
-            self.title_tab_selection = (previous.filter(|_| animate), selected.clone(), now);
-        }
-        let switch = crate::motion::tab_strip::progress(self.title_tab_selection.2, now);
-        if switch >= 1. {
-            self.title_tab_selection.0 = None;
-        }
-        let leaving = self.title_tab_selection.0.clone();
-        let switching = leaving.is_some();
-        // How much of the selected tab's wider share each tab holds: the new
-        // one eases in while the previous one eases out.
-        let weight = |tab: &TitleTab| {
-            if Some(tab) == selected.as_ref() {
-                if switching { switch } else { 1. }
-            } else if leaving.as_ref() == Some(tab) {
-                1. - switch
-            } else {
-                0.
-            }
-        };
-        let held: f32 = slots
-            .iter()
-            .map(|s| match s {
-                crate::motion::tab_strip::Slot::Live { key, open } => weight(key) * open,
-                crate::motion::tab_strip::Slot::Closing { .. } => 0.,
-            })
-            .sum();
-        // The selected tab shrinks with the rest down to a floor, then holds
-        // there while the others keep giving way.
-        let (width, floor) = if width < SELECTED_TAB_MIN_WIDTH && held > 0. && share - held > 0. {
-            let floor = SELECTED_TAB_MIN_WIDTH.min(avail.max(0.));
-            (((avail - floor * held) / (share - held)).max(0.), floor)
-        } else {
-            (width, width)
-        };
-        // Fractional widths round differently from tab to tab and the error
-        // adds up along the strip, so a full strip's new-tab button would
-        // wander as tabs come and go. Every slot snaps to device pixels and
-        // the button's margin takes what is left, keeping it still.
-        let scale = window.scale_factor();
-        let snap = |x: f32| (x * scale).floor() / scale;
-        let crowded = width < TITLE_TAB_MAX_WIDTH;
-        let base_width = |tab: &TitleTab| snap(width + (floor - width) * weight(tab));
-        let slot_size = |tab: &TitleTab, open: f32| {
-            (
-                snap(base_width(tab) * open),
-                snap(crate::motion::tab_strip::GAP * (1. - open)),
-            )
-        };
-        let used: f32 = slots
-            .iter()
-            .map(|s| match s {
-                crate::motion::tab_strip::Slot::Live { key, open }
-                | crate::motion::tab_strip::Slot::Closing { key, open, .. } => {
-                    if *open >= 1. {
-                        base_width(key) + 2.
-                    } else {
-                        let (w, give) = slot_size(key, *open);
-                        w + 2. - give
-                    }
-                }
-            })
-            .sum();
-        // The settled tabs take back what snapping left over, a device pixel
-        // each from the left, so the new-tab button keeps its usual 2px gap.
-        let mut extra: HashMap<TitleTab, f32> = HashMap::new();
-        let mut new_tab_lead = 2.;
-        if crowded {
-            let leftover = (viewport - STRIP_PAD - STRIP_NEW_TAB - used).max(0.);
-            let settled: Vec<&TitleTab> = slots
-                .iter()
-                .filter_map(|s| match s {
-                    crate::motion::tab_strip::Slot::Live { key, open } if *open >= 1. => Some(key),
-                    _ => None,
-                })
-                .collect();
-            let units = (leftover * scale).floor() as usize;
-            if !settled.is_empty() {
-                for i in 0..units {
-                    *extra.entry(settled[i % settled.len()].clone()).or_default() += 1. / scale;
-                }
-                new_tab_lead += leftover - units as f32 / scale;
-            } else {
-                new_tab_lead += leftover;
-            }
-        }
-        let tab_width = |tab: &TitleTab| base_width(tab) + extra.get(tab).copied().unwrap_or(0.);
-        let dragged = self
-            .tab_drag
-            .as_ref()
-            .filter(|d| d.reorder.active && !d.armed)
-            .map(|d| d.reorder.key().clone());
-        let mut moving = false;
-        let shifts: Vec<Pixels> = tabs
-            .clone()
-            .into_iter()
-            .enumerate()
-            .map(|(ix, id)| {
-                let target = self.tab_shift(ix).as_f32();
-                let (value, active) = self.tab_shifts.ease(
-                    id.clone(),
-                    target,
-                    dragged.as_ref() == Some(&id),
-                    reduced,
-                    now,
-                );
-                moving |= active;
-                px(value)
-            })
-            .collect();
-        // Keep inactive headlines on their last pane. Only an in-tab focus
-        // change rolls the title; selecting a tab settles it in the same frame.
-        self.pane_ticks
-            .retain(|id, _| self.workspace.tabs().contains(id));
-        let mut copies = HashMap::new();
-        for id in tabs.iter().filter_map(|tab| tab.session()) {
-            if self.sessions.contains(self.workspace.session_for_pane(id)) {
-                let copy = self.tab_copy(id, cx);
-                // Moving focus inside a tab rolls its title and shuffles its
-                // tiles whatever the open/close Tab animations setting says;
-                // only Reduce Motion or a drag holds them still.
-                let tick = self.pane_tick(
-                    id,
-                    &copy,
-                    pane_motion && !selection_changed && selected == Some(TitleTab::Session(id)),
-                    now,
-                );
-                moving |= tick.0.0.is_some();
-                copies.insert(id, (copy, tick));
-            }
-        }
-        let mut session_elements: HashMap<i64, AnyElement> = tabs
-            .iter()
-            .enumerate()
-            .filter_map(|(ix, tab)| {
-                tab.session().and_then(|id| {
-                    self.sessions
-                        .contains(self.workspace.session_for_pane(id))
-                        .then_some((ix, id))
-                })
-            })
-            .filter_map(|(ix, id)| {
-                let (copy, ((leaving, dir, progress), shuffle)) = copies.remove(&id)?;
-                let active = self.workspace.active_tab() == Some(id)
-                    && !self.app_view_open()
-                    && !self.mono_active(cx)
-                    && !self.search_page();
-                // The press itself redraws the strip to arm tab dragging.
-                // Keep its ink stable until that press is released, even if
-                // hover hitboxes are being replaced during that redraw.
-                let hovered = self.tab_hover == Some(id)
-                    || self.tab_drag.as_ref().is_some_and(|drag| {
-                        *drag.reorder.key() == TitleTab::Session(id) && !drag.reorder.active
-                    });
-                // A collapsed tab drops its close button, so a click anywhere
-                // on it selects it; selected, it is wide enough to show it again.
-                let beside = if self.tab_pinned(&TitleTab::Session(id)) {
-                    visible
-                } else {
-                    count
-                };
-                let close = self.tab_closes_beside(id, beside, cx)
-                    && (active || tab_width(&TitleTab::Session(id)) >= TAB_CLOSE_MIN_WIDTH);
-                let dragging = self
-                    .tab_drag
-                    .as_ref()
-                    .is_some_and(|d| *d.reorder.key() == TitleTab::Session(id) && d.reorder.active);
-                // Any chat in the tab with a saved draft dashes its plate, as
-                // the sidebar card does.
-                let draft = self
-                    .workspace
-                    .iter_tab_leaf_ids(id)
-                    .filter_map(|pane| self.session_metadata(pane, cx))
-                    .any(|meta| meta.has_saved_draft());
-                let tab = div()
-                    .id(("tab", id as usize))
-                    .debug_selector(move || format!("title-tab-{id}"))
-                    .group("title-tab")
-                    .role(Role::Tab)
-                    .aria_label(copy.headline.clone())
-                    .aria_selected(active)
-                    .cursor_pointer()
-                    .w(px(tab_width(&TitleTab::Session(id))))
-                    .flex_shrink_0()
-                    .h(px(TITLE_BAR_HEIGHT))
-                    .relative()
-                    .left(shifts[ix])
-                    .flex()
-                    .items_center()
-                    .child(
-                        title_tab_plate(active, hovered)
-                            .id(("tab-plate", id as usize))
-                            .w_full()
-                            .min_w_0()
-                            // A narrow tab keeps its mark; the close button
-                            // overlays it on hover instead of taking room.
-                            .when(
-                                close && tab_width(&TitleTab::Session(id)) >= TAB_CLOSE_MIN_WIDTH,
-                                |d| d.pr_7(),
-                            )
-                            // Too narrow for the plate's padding: the mark sits centred.
-                            .when(tab_width(&TitleTab::Session(id)) < NARROW_TAB, |d| {
-                                d.px(px(
-                                    ((tab_width(&TitleTab::Session(id)) - TAB_TILE.w) / 2.).max(0.)
-                                ))
-                            })
-                            .gap(px(TAB_TILE_GAP))
-                            .group_hover("title-tab", |s| s.bg(title_tab_fill(active, true)))
-                            // Overlaid so the dashes take no room from the content.
-                            .when(draft, |d| {
-                                d.relative().child(
-                                    div()
-                                        .debug_selector(move || format!("title-tab-draft-{id}"))
-                                        .absolute()
-                                        .top_0()
-                                        .left_0()
-                                        .size_full()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_dashed()
-                                        .border_color(content(if active { 0.3 } else { 0.25 })),
-                                )
-                            })
-                            .child(self.pane_tile_stack(&copy, leaving, shuffle))
-                            .child(self.pane_headline(
-                                &copy,
-                                (leaving, dir, progress),
-                                active,
-                                hovered,
-                            )),
-                    )
-                    .when(close, |d| {
-                        d.child(
-                            div()
-                                .id(("close-tab", id as usize))
-                                .debug_selector(move || format!("close-title-tab-{id}"))
-                                .group("tab-close")
-                                .role(Role::Button)
-                                .aria_label(format!("Close tab {}", copy.headline))
-                                .absolute()
-                                .right_1()
-                                .top(px(10.))
-                                .size(px(20.))
-                                .rounded_sm()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .hover(|s| s.bg(content(0.1)))
-                                .when(copy.panes.len() > 1, |d| {
-                                    d.child(
-                                        div()
-                                            .debug_selector(move || {
-                                                format!("title-tab-pane-count-{id}")
-                                            })
-                                            .text_size(px(11.))
-                                            .line_height(px(20.))
-                                            .text_color(content(0.4))
-                                            .group_hover("title-tab", |s| s.opacity(0.))
-                                            .child(copy.panes.len().to_string()),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .top_1()
-                                        .left_1()
-                                        .size(px(12.))
-                                        .opacity(0.)
-                                        .group_hover("title-tab", |s| s.opacity(1.))
-                                        .child(icon("close", 12.).group_hover("tab-close", |s| {
-                                            s.text_color(content(1.))
-                                        })),
-                                )
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.close(id, window, cx);
-                                })),
-                        )
-                    })
-                    .map(|d| {
-                        let bar = || {
-                            div()
-                                .absolute()
-                                .top(px(9.))
-                                .h(px(22.))
-                                .w(px(2.))
-                                .rounded_full()
-                                .bg(accent_color())
-                        };
-                        d.when(insert == Some(ix), |d| d.child(bar().left(px(-2.))))
-                            .when(insert == Some(count) && ix + 1 == count, |d| {
-                                d.child(bar().right(px(-2.)))
-                            })
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event, _, cx| {
-                            this.start_tab_drag(TitleTab::Session(id), event, cx)
-                        }),
-                    )
-                    .on_hover(cx.listener(move |this, hovered, _, cx| {
-                        if *hovered {
-                            this.tab_hover = Some(id);
-                        } else if this.tab_hover == Some(id) {
-                            this.tab_hover = None;
-                        }
-                        this.tabs_frame.update(cx, |_, cx| cx.notify());
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                            this.open_menu(
-                                MenuTarget::Tab(id),
-                                Anchor::Point(event.position),
-                                window,
-                                cx,
-                            );
-                        }),
-                    )
-                    .on_mouse_up(
-                        MouseButton::Middle,
-                        cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.close(id, window, cx);
-                        }),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if std::mem::take(&mut this.skip_tab_click) {
-                            return;
-                        }
-                        this.open_title_tab(&TitleTab::Session(id), window, cx);
-                    }));
-                let element = if dragging {
-                    gpui::deferred(tab).with_priority(1).into_any()
-                } else {
-                    tab.into_any()
-                };
-                Some((id, element))
-            })
-            .collect();
-        let elements: Vec<AnyElement> = tabs
-            .iter()
-            .enumerate()
-            .filter_map(|(ix, tab)| match tab {
-                TitleTab::Session(id) => session_elements.remove(id),
-                TitleTab::App(view) => {
-                    let element = self
-                        .app_title_tab(*view, tab_width(tab), cx)
-                        .left(shifts[ix]);
-                    Some(if dragged.as_ref() == Some(tab) {
-                        gpui::deferred(element).with_priority(1).into_any_element()
-                    } else {
-                        element.into_any_element()
-                    })
-                }
-                TitleTab::Search => {
-                    let element = self.search_title_tab(tab_width(tab), cx).left(shifts[ix]);
-                    Some(if dragged.as_ref() == Some(tab) {
-                        gpui::deferred(element).with_priority(1).into_any_element()
-                    } else {
-                        element.into_any_element()
-                    })
-                }
-                TitleTab::Mono { id, .. } => {
-                    let manager = self.monos.clone()?;
-                    let w = tab_width(tab);
-                    let element = manager.update(cx, |m, cx| m.title_tab(id, w, cx))?;
-                    let drag_id = tab.clone();
-                    let menu_id = id.clone();
-                    let dragging = dragged.as_ref() == Some(tab);
-                    let element = div()
-                        .id(SharedString::from(format!("mono-tab-slot-{id}")))
-                        .h(px(TITLE_BAR_HEIGHT))
-                        .w(px(w))
-                        .flex_shrink_0()
-                        .relative()
-                        .left(shifts[ix])
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, event, _, cx| {
-                                this.start_tab_drag(drag_id.clone(), event, cx);
-                            }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                this.open_menu(
-                                    MenuTarget::MonoTab(menu_id.clone()),
-                                    Anchor::Point(event.position),
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        )
-                        .child(element);
-                    Some(if dragging {
-                        gpui::deferred(element).with_priority(1).into_any()
-                    } else {
-                        element.into_any()
-                    })
-                }
-            })
-            .collect();
-        if moving || opening || switching {
-            window.request_animation_frame();
-        }
-        let mut live: HashMap<TitleTab, AnyElement> = tabs.iter().cloned().zip(elements).collect();
-        // TabWidthMotion: the slot's width eases while the tab keeps its own.
-        let slot = |tab: &TitleTab, open: f32| {
-            let (w, give) = slot_size(tab, open);
-            div()
-                .flex_shrink_0()
-                .h(px(TITLE_BAR_HEIGHT))
-                .w(px(w))
-                .mr(px(-give))
-                .overflow_hidden()
-        };
-        let elements: Vec<AnyElement> = slots
-            .into_iter()
-            .filter_map(|s| match s {
-                crate::motion::tab_strip::Slot::Live { key, open } => {
-                    let element = live.remove(&key)?;
-                    Some(if open >= 1. {
-                        element
-                    } else {
-                        slot(&key, open)
-                            // In a full strip the tab opens out of the new-tab
-                            // button: its right edge shows first, so it grows
-                            // leftward instead of sliding under the button.
-                            .when(crowded, |d| d.flex().justify_end())
-                            .child(element)
-                            .into_any_element()
-                    })
-                }
-                crate::motion::tab_strip::Slot::Closing { key, open, .. } => {
-                    let w = tab_width(&key);
-                    // A closed conversation stays loaded, so its copy still reads.
-                    let headline = key
-                        .session()
-                        .filter(|id| self.sessions.contains(self.workspace.session_for_pane(*id)))
-                        .map(|id| {
-                            let copy = self.tab_copy(id, cx);
-                            [
-                                self.pane_tile_stack(&copy, None, 1.),
-                                self.pane_headline(&copy, (None, 0., 1.), false, false),
-                            ]
-                        })
-                        .into_iter()
-                        .flatten();
-                    Some(
-                        slot(&key, open)
-                            .child(
-                                div()
-                                    .w(px(w))
-                                    .h(px(TITLE_BAR_HEIGHT))
-                                    .flex()
-                                    .items_center()
-                                    .child(
-                                        title_tab_plate(false, false)
-                                            .w_full()
-                                            .min_w_0()
-                                            .gap(px(TAB_TILE_GAP))
-                                            .children(headline),
-                                    ),
-                            )
-                            .into_any_element(),
-                    )
-                }
-            })
-            .collect();
-        div()
-            .id("title-tab-strip")
-            .debug_selector(|| "title-tab-strip".into())
-            .w(px(strip_width))
-            .min_w_0()
-            .h(px(TITLE_BAR_HEIGHT))
-            .relative()
-            .flex()
-            .items_center()
-            .overflow_hidden()
-            .children(dock)
-            .child(
-                div()
-                    .id("session-tabs")
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .overflow_hidden()
-                    .track_scroll(&self.tab_scroll)
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .pl(px(STRIP_LEAD))
-                    .pr(px(STRIP_TRAIL - 2.))
-                    .children(elements)
-                    .child(
-                        div()
-                            .id("new-tab")
-                            .debug_selector(|| "new-tab".into())
-                            .group("new-tab")
-                            .role(Role::Button)
-                            .aria_label("New session tab")
-                            .cursor_pointer()
-                            .size(px(TAB_PLATE_HEIGHT))
-                            .flex_shrink_0()
-                            .ml(px(new_tab_lead))
-                            .rounded_md()
-                            .bg(content(0.04))
-                            .opacity(0.65)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.opacity(1.).bg(content(0.07)))
-                            .relative()
-                            .when(self.menu_open(&MenuTarget::NewTab), |d| {
-                                d.opacity(1.).bg(content(0.07))
-                            })
-                            .child(self.new_tab_anchor.probe())
-                            .child(
-                                icon("plus", 14.)
-                                    .group_hover("new-tab", |s| s.text_color(content(1.))),
-                            )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                // Title bar terminals: pick a session or a terminal.
-                                if this.terminal_placement(cx) != Placement::Title {
-                                    this.new_chat(cx);
-                                } else if this.menu_open(&MenuTarget::NewTab) {
-                                    this.close_menu(cx);
-                                } else {
-                                    let anchor = Anchor::Slot(this.new_tab_anchor.clone());
-                                    this.open_menu(MenuTarget::NewTab, anchor, window, cx);
-                                }
-                            })),
-                    )
-                    .child(titlebar_drag_area().flex_1().min_w_0()),
-            )
-            .into_any()
     }
 }
 /// Highlight only the existing hairline; its parent keeps the wider, transparent
@@ -7984,7 +6785,7 @@ impl Shell {
                     view.update(cx, |v, cx| v.stop_if_busy(cx));
                 }
                 this.close_menu(cx);
-                this.tab_drag = None;
+                this.tabs.cancel_drag();
                 this.folder_drag = None;
                 this.cancel_pane_drag(cx);
                 this.pane_sash = None;
@@ -9751,8 +8552,8 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 assert_eq!(shell.visible_tabs(cx).len(), 3);
-                assert_eq!(shell.tab_scroll.bounds_for_item(2), Some(mono));
-                assert_eq!(shell.tab_scroll.bounds_for_item(0), Some(first));
+                assert_eq!(shell.tabs.scroll().bounds_for_item(2), Some(mono));
+                assert_eq!(shell.tabs.scroll().bounds_for_item(0), Some(first));
             })
             .unwrap();
     }
@@ -9840,7 +8641,11 @@ mod tests {
         }
         window
             .update(cx, |shell, _, cx| {
-                assert_eq!(shell.tab_scroll.max_offset().x, px(0.), "nothing scrolls");
+                assert_eq!(
+                    shell.tabs.scroll().max_offset().x,
+                    px(0.),
+                    "nothing scrolls"
+                );
                 shell.create(Kind::Codex, cx);
             })
             .unwrap();
@@ -10709,7 +9514,7 @@ mod tests {
                         tabs,
                         [TitleTab::Session(first), TitleTab::Session(expected)]
                     );
-                    let (slots, moving) = shell.title_tab_motion.sync(
+                    let (slots, moving) = shell.tabs.motion_mut().sync(
                         tabs.into_iter().map(|tab| (tab, ())).collect(),
                         true,
                         std::time::Instant::now(),
@@ -10722,12 +9527,9 @@ mod tests {
                         slot,
                         crate::motion::tab_strip::Slot::Live { open, .. } if *open == 1.
                     )));
-                    assert_eq!(
-                        shell.title_tab_selection.1,
-                        Some(TitleTab::Session(expected))
-                    );
+                    assert_eq!(shell.tabs.selection().1, Some(TitleTab::Session(expected)));
                     assert!(
-                        shell.title_tab_selection.0.is_none(),
+                        shell.tabs.selection().0.is_none(),
                         "the selected slot did not change"
                     );
                 })
@@ -10954,15 +9756,16 @@ mod tests {
             .update(cx, |shell, w, cx| {
                 // The tabs share the strip instead of scrolling it.
                 assert_eq!(
-                    shell.tab_scroll.max_offset().x,
+                    shell.tabs.scroll().max_offset().x,
                     px(0.),
                     "viewport {:?}, strip {:?}, children {}, first {:?}, last {:?}",
                     w.viewport_size(),
-                    shell.tab_scroll.bounds(),
-                    shell.tab_scroll.children_count(),
-                    shell.tab_scroll.bounds_for_item(0),
+                    shell.tabs.scroll().bounds(),
+                    shell.tabs.scroll().children_count(),
+                    shell.tabs.scroll().bounds_for_item(0),
                     shell
-                        .tab_scroll
+                        .tabs
+                        .scroll()
                         .bounds_for_item(shell.workspace.tabs().len() - 1)
                 );
                 let id = shell.workspace.active.unwrap();
@@ -11776,7 +10579,7 @@ mod tests {
                     first_mouse: false,
                 };
                 shell.start_tab_drag(TitleTab::Session(b), &event, cx);
-                assert!(shell.tab_drag.is_some());
+                assert!(shell.tabs.dragging());
             })
             .unwrap();
         cx.simulate_mouse_move(
@@ -11785,7 +10588,7 @@ mod tests {
             Modifiers::default(),
         );
         window
-            .update(cx, |shell, _, _| assert!(shell.tab_drag.is_none()))
+            .update(cx, |shell, _, _| assert!(!shell.tabs.dragging()))
             .unwrap();
         // A title tab pulled down onto a pane's left half moves in beside it.
         window
@@ -11818,7 +10621,7 @@ mod tests {
         );
         window
             .update(cx, |shell, _, _| {
-                let drag = shell.tab_drag.as_ref().unwrap();
+                let drag = shell.tabs.drag().unwrap();
                 assert!(drag.armed);
                 assert_eq!(
                     (drag.reorder.offset, drag.reorder.to),
@@ -12285,7 +11088,7 @@ mod tests {
         window
             .update(cx, |shell, _, _| {
                 // The neighbour makes room by easing toward the vacated slot.
-                let shift = *shell.tab_shifts.get(&TitleTab::Session(b)).unwrap();
+                let shift = *shell.tabs.shift(&TitleTab::Session(b)).unwrap();
                 assert_eq!(shift.to, -slot);
                 assert!(shift.at(shift.start()).0 == 0.);
                 let (later, _) = shift.at(shift.start() + std::time::Duration::from_millis(80));
@@ -12302,7 +11105,7 @@ mod tests {
                 assert_eq!(shell.workspace.tabs(), [b, a]);
                 // Released short of its slot, the tab glides the rest of
                 // the way rather than snapping there.
-                let shift = *shell.tab_shifts.get(&TitleTab::Session(a)).unwrap();
+                let shift = *shell.tabs.shift(&TitleTab::Session(a)).unwrap();
                 assert!((shift.from - (-slot * 0.2)).abs() < 2., "{}", shift.from);
                 assert_eq!(shift.to, 0.);
                 let end = shift.start() + std::time::Duration::from_millis(200);
@@ -12334,7 +11137,7 @@ mod tests {
         );
         window
             .update(cx, |shell, _, _| {
-                let drag = shell.tab_drag.as_ref().expect("the press started a drag");
+                let drag = shell.tabs.drag().expect("the press started a drag");
                 assert_eq!((drag.reorder.from, drag.reorder.to), (0, 1));
                 assert_eq!(shell.workspace.tabs(), [a, b]);
             })
@@ -12356,13 +11159,13 @@ mod tests {
         );
         window
             .update(cx, |shell, _, _| {
-                assert!(shell.tab_drag.is_none());
+                assert!(!shell.tabs.dragging());
                 assert_eq!(
                     shell.workspace.tabs(),
                     tabs.as_slice(),
                     "the order stays as it was"
                 );
-                assert!(shell.tab_shifts.get(&TitleTab::Session(a)).is_none());
+                assert!(shell.tabs.shift(&TitleTab::Session(a)).is_none());
             })
             .unwrap();
     }

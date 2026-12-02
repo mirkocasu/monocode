@@ -916,7 +916,7 @@ impl Shell {
         self.selected_sessions.remove(&id);
         self.session_row_bounds.remove(&id);
         self.backgrounds.remove(&id);
-        self.pane_ticks.remove(&id);
+        self.tabs.forget_pane(id);
         self.archiving.remove(&id);
         self.worktree_returns.retain(|_, s| *s != id);
         self.automation_state.session_automations.remove(&id);

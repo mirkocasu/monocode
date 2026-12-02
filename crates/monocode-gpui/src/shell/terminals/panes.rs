@@ -550,7 +550,7 @@ mod tests {
         let (window, _, b) = window(cx);
         let (mut visual, _project, shell_id) = dock_with_one_terminal(window, b, cx);
         let strip = window
-            .update(&mut visual, |shell, _, _| shell.tab_scroll.bounds())
+            .update(&mut visual, |shell, _, _| shell.tabs.scroll().bounds())
             .unwrap();
         pull_dock_tab(&mut visual, point(strip.right() - px(4.), strip.center().y));
         window

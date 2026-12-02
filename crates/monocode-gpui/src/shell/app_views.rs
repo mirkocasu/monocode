@@ -160,7 +160,7 @@ impl Shell {
                 })
             })
             .on_click(cx.listener(move |this, _, window, cx| {
-                if std::mem::take(&mut this.skip_tab_click) {
+                if this.tabs.take_skip_click() {
                     return;
                 }
                 this.open_title_tab(&tab, window, cx);

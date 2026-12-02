@@ -6,43 +6,40 @@ use monocode_core::files::path_key;
 impl Shell {
     /// The workspace keys a tab by one of its sessions. Replacing that session
     /// changes the key, but the same slot and selected width stay on screen.
-    pub(super) fn replace_title_tab_key(&mut self, from: i64, to: i64) {
+    pub(in crate::shell) fn replace_title_tab_key(&mut self, from: i64, to: i64) {
         if from == to {
             return;
         }
         let previous = TitleTab::Session(from);
         let next = TitleTab::Session(to);
-        self.title_tab_motion.replace_key(&previous, next.clone());
-        for selected in [
-            &mut self.title_tab_selection.0,
-            &mut self.title_tab_selection.1,
-        ] {
+        self.tabs.motion.replace_key(&previous, next.clone());
+        for selected in [&mut self.tabs.selection.0, &mut self.tabs.selection.1] {
             if selected.as_ref() == Some(&previous) {
                 *selected = Some(next.clone());
             }
         }
-        let shift = self.tab_shifts.remove(&previous);
-        self.tab_shifts.remove(&next);
+        let shift = self.tabs.shifts.remove(&previous);
+        self.tabs.shifts.remove(&next);
         if let Some(shift) = shift {
-            self.tab_shifts.insert(next, shift);
+            self.tabs.shifts.insert(next, shift);
         }
-        self.pane_ticks.remove(&from);
-        self.pane_ticks.remove(&to);
-        if self.tab_hover == Some(from) {
-            self.tab_hover = Some(to);
+        self.tabs.pane_ticks.remove(&from);
+        self.tabs.pane_ticks.remove(&to);
+        if self.tabs.hover == Some(from) {
+            self.tabs.hover = Some(to);
         }
-        if self.pin_card_hover.as_ref() == Some(&previous) {
-            self.pin_card_hover = Some(TitleTab::Session(to));
+        if self.tabs.pin_card_hover.as_ref() == Some(&previous) {
+            self.tabs.pin_card_hover = Some(TitleTab::Session(to));
         }
     }
 
     pub(crate) fn click_mono_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.skip_tab_click) {
+        if std::mem::take(&mut self.tabs.skip_click) {
             return;
         }
         self.open_title_tab(&self.mono_tab(id.into()), window, cx);
     }
-    pub(super) fn tab_scope(&self) -> String {
+    pub(in crate::shell) fn tab_scope(&self) -> String {
         format!(
             "{}\0{}",
             path_key(&self.workspace.project),
@@ -50,7 +47,7 @@ impl Shell {
         )
     }
 
-    pub(super) fn mono_tab(&self, id: String) -> TitleTab {
+    pub(in crate::shell) fn mono_tab(&self, id: String) -> TitleTab {
         TitleTab::Mono {
             id,
             project: self.workspace.project.clone(),
@@ -60,7 +57,7 @@ impl Shell {
 
     /// Every tab this scope shows, pinned ones first in pin order, then the
     /// strip's own. Shortcuts and cycling walk this order.
-    pub(super) fn visible_tabs(&self, cx: &App) -> Vec<TitleTab> {
+    pub(in crate::shell) fn visible_tabs(&self, cx: &App) -> Vec<TitleTab> {
         let mut tabs = self.scoped_tabs(cx);
         let pinned = self.workspace.pinned_tabs();
         // Stable, so the strip keeps its own order behind the pins.
@@ -70,14 +67,14 @@ impl Shell {
 
     /// The tabs drawn as plates in the strip, right of the pinned deck.
     /// Drags, drops and strip indices count only these.
-    pub(super) fn strip_tabs(&self, cx: &App) -> Vec<TitleTab> {
+    pub(in crate::shell) fn strip_tabs(&self, cx: &App) -> Vec<TitleTab> {
         self.scoped_tabs(cx)
             .into_iter()
             .filter(|tab| !self.workspace.is_pinned(tab))
             .collect()
     }
 
-    pub(super) fn pane_in_project_scope(&self, id: i64, project: &str, cx: &App) -> bool {
+    pub(in crate::shell) fn pane_in_project_scope(&self, id: i64, project: &str, cx: &App) -> bool {
         let session = self.workspace.session_for_pane(id);
         self.session_metadata(session, cx)
             .is_some_and(|m| m.summary.cwd == project)
@@ -121,7 +118,7 @@ impl Shell {
             .collect()
     }
 
-    pub(super) fn active_title_tab(&self, cx: &App) -> Option<TitleTab> {
+    pub(in crate::shell) fn active_title_tab(&self, cx: &App) -> Option<TitleTab> {
         if let Some(view) = self.active_app_view {
             return Some(TitleTab::App(view));
         }
@@ -137,22 +134,23 @@ impl Shell {
 
     /// The active tab follows live focus; other tabs keep their last displayed
     /// pane instead of borrowing the currently selected tab's preview focus.
-    pub(super) fn tab_review_focused(&self, tab: i64, cx: &App) -> bool {
+    pub(in crate::shell) fn tab_review_focused(&self, tab: i64, cx: &App) -> bool {
         if self.active_title_tab(cx) == Some(TitleTab::Session(tab)) {
             self.review_focused
         } else {
-            self.pane_ticks
+            self.tabs
+                .pane_ticks
                 .get(&tab)
                 .is_some_and(|tick| tick.shown == (self.workspace.tab_focus(tab), true))
         }
     }
 
-    pub(super) fn remember_title_tab(&mut self, tab: TitleTab) {
+    pub(in crate::shell) fn remember_title_tab(&mut self, tab: TitleTab) {
         let scope = self.tab_scope();
         self.workspace.remember_title_tab(scope, tab);
     }
 
-    pub(super) fn mono_opened(&mut self, id: String, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn mono_opened(&mut self, id: String, cx: &mut Context<Self>) {
         if !self
             .monos
             .as_ref()
@@ -176,7 +174,7 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn open_title_tab(
+    pub(in crate::shell) fn open_title_tab(
         &mut self,
         tab: &TitleTab,
         window: &mut Window,
@@ -209,7 +207,7 @@ impl Shell {
         }
     }
 
-    pub(super) fn restore_scope_tab(
+    pub(in crate::shell) fn restore_scope_tab(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -239,7 +237,7 @@ impl Shell {
         self.close_title_tabs(&[self.mono_tab(id.into())], None, window, cx);
     }
 
-    pub(super) fn run_title_tab_menu(
+    pub(in crate::shell) fn run_title_tab_menu(
         &mut self,
         tab: TitleTab,
         action: &str,
@@ -279,7 +277,7 @@ impl Shell {
         self.close_title_tabs(&closing, (action == "others").then_some(tab), window, cx);
     }
 
-    pub(super) fn close_title_tabs(
+    pub(in crate::shell) fn close_title_tabs(
         &mut self,
         tabs: &[TitleTab],
         preferred: Option<TitleTab>,
@@ -343,9 +341,9 @@ impl Shell {
         };
         self.navigation_revision += 1;
         self.close_menu(cx);
-        self.tab_drag = None;
-        self.tab_shifts.clear();
-        self.tab_hover = None;
+        self.tabs.drag = None;
+        self.tabs.shifts.clear();
+        self.tabs.hover = None;
         self.cancel_pane_drag(cx);
         let session_active = self.workspace.active;
         for tab in &closing {
@@ -389,7 +387,7 @@ impl Shell {
     }
 
     /// Moves `tab` to strip slot `to`; pinned tabs keep their places.
-    pub(super) fn reorder_title_tab(&mut self, tab: &TitleTab, to: usize, cx: &App) {
+    pub(in crate::shell) fn reorder_title_tab(&mut self, tab: &TitleTab, to: usize, cx: &App) {
         let visible = self.strip_tabs(cx);
         self.workspace.reorder_title_subset(&visible, tab, to);
     }

@@ -508,7 +508,7 @@ impl Shell {
             let (source, start) = (DragSource::DockTerminal(drag.reorder.from), drag.start);
             self.terminals.drag = None;
             self.terminals.skip_click = true;
-            self.tab_drag = None;
+            self.tabs.cancel_drag();
             self.pane_drag = Some(PaneDrag {
                 source,
                 start,
