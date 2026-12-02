@@ -95,8 +95,14 @@ impl Outside for Live {
 struct Installed(Arc<dyn Outside>);
 impl Global for Installed {}
 
+/// Set only with `Live`: a test that installs its own `Outside` still runs
+/// on the test executor.
+struct Threads;
+impl Global for Threads {}
+
 pub(crate) fn go_live(cx: &mut App) {
     install(Arc::new(Live), cx);
+    cx.set_global(Threads);
 }
 
 pub(crate) fn install(outside: Arc<dyn Outside>, cx: &mut App) {
@@ -110,7 +116,7 @@ pub(crate) fn get(cx: &App) -> Option<Arc<dyn Outside>> {
 /// Whether the app runs on real threads and an OS, rather than on the test
 /// executor, which cannot be woken from another thread.
 pub(crate) fn live(cx: &App) -> bool {
-    cx.has_global::<Installed>()
+    cx.has_global::<Threads>()
 }
 
 #[cfg(test)]
@@ -172,5 +178,36 @@ pub(crate) mod fake {
         fn github_star(&self) -> StarStatus {
             StarStatus::Unavailable
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, rc::Rc};
+
+    #[gpui::test]
+    fn a_test_double_answers_without_moving_work_off_the_test_executor(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| install(Arc::new(fake::Fake::default()), cx));
+        let beaten = Rc::new(Cell::new(false));
+        cx.spawn({
+            let beaten = beaten.clone();
+            async move |mut cx| {
+                crate::pulse::beat(&mut cx).await;
+                beaten.set(true);
+            }
+        })
+        .detach();
+        cx.run_until_parked();
+        assert!(
+            beaten.get(),
+            "the beat waited for a clock tests never advance"
+        );
+        cx.update(|cx| {
+            assert!(get(cx).is_some());
+            assert!(!live(cx));
+        });
     }
 }

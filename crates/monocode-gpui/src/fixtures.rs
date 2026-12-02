@@ -1,12 +1,15 @@
 //! Sample sessions for local runs, seeded into isolated development data.
+#[cfg(feature = "dev")]
 use monocode_core::store::Store;
 use monocode_core::transcript::Role as RowRole;
 use monocode_core::{
     tool::{ToolCall, ToolState},
     transcript::Transcript,
 };
+#[cfg(feature = "dev")]
 use std::time::Instant;
 
+#[cfg(feature = "dev")]
 #[derive(Default)]
 pub(crate) struct Seeds {
     pub stress: bool,
@@ -14,6 +17,7 @@ pub(crate) struct Seeds {
     pub visual: bool,
 }
 
+#[cfg(feature = "dev")]
 impl Seeds {
     pub(crate) fn any(&self) -> bool {
         self.stress || self.chat || self.visual
@@ -58,6 +62,7 @@ impl Seeds {
     }
 }
 
+#[cfg(feature = "dev")]
 pub(crate) fn chat() -> Transcript {
     let mut t = Transcript::default();
     t.begin(RowRole::Assistant);

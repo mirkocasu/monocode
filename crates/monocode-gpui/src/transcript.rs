@@ -36,7 +36,6 @@ mod user_links;
 pub(crate) use user_links::WorkItems;
 mod visuals;
 #[cfg(test)]
-#[cfg(all(test, feature = "dev"))]
 pub(crate) use visuals::placements;
 
 use crate::markdown_model::MarkdownParser;

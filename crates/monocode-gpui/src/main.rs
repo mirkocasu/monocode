@@ -28,7 +28,7 @@ mod editor_scrollbar;
 mod explorer;
 mod file_editor;
 mod file_icons;
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", test))]
 mod fixtures;
 mod fonts;
 mod frame;
