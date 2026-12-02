@@ -302,7 +302,7 @@ fn metadata_row(role: Role, value: &Value) -> Row {
         action: None,
     }
 }
-fn project_block(block: &Value) -> Result<Vec<Row>, String> {
+pub(super) fn project_block(block: &Value) -> Result<Vec<Row>, String> {
     if block["draft"] == true || (block["internal"] == true && block["role"] != "user") {
         return Ok(Vec::new());
     }

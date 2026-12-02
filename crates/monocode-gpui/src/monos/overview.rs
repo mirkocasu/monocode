@@ -102,6 +102,8 @@ impl Focusable for Overview {
 
 impl Render for Overview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        let _frame_guard = crate::store::frame_lock_guard();
         let now = Instant::now();
         let state = self
             .manager

@@ -54,7 +54,7 @@ for line in sys.stdin:
     let store = Store::open(&fixture.0.join("sessions.db")).unwrap();
     let summary = store.create("codex", fixture.0.to_str().unwrap()).unwrap();
     let session = summary.id;
-    let store = Arc::new(Mutex::new(store));
+    let store = Database::new(store);
     let worker_store = store.clone();
     let (updates, receive) = async_channel::bounded(64);
     let (_controls, control_rx) = std::sync::mpsc::channel();

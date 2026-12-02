@@ -162,23 +162,11 @@ impl Conversation {
         if self.editing_last_turn.active || self.editing_last_turn.blocked {
             return true;
         }
-        let recovery =
-            locked(&self.store).and_then(|store| store.edit_recovery_reason(self.summary.id));
-        match recovery {
-            Ok(Some(reason)) => {
-                self.editing_last_turn.blocked = true;
-                self.status = reason;
-                cx.notify();
-                return true;
-            }
-            Err(error) => {
-                self.status = format!(
-                    "Could not verify conversation history: {error}. Your draft is preserved."
-                );
-                cx.notify();
-                return true;
-            }
-            Ok(None) => {}
+        if let Some(reason) = self.store.edit_recovery_reason_cached(self.summary.id) {
+            self.editing_last_turn.blocked = true;
+            self.status = reason;
+            cx.notify();
+            return true;
         }
         let Some(edit) = self.editing_last_turn.prepared.clone() else {
             return false;
@@ -361,7 +349,6 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
     use monocode_core::{store::Store, transcript::Transcript};
-    use std::sync::Mutex;
     #[gpui::test]
     fn cancelled_recall_preserves_history_and_native_provider_binding(cx: &mut TestAppContext) {
         let store = Store::open(Path::new(":memory:")).unwrap();
@@ -377,7 +364,7 @@ mod tests {
         let edit = store
             .prepare_edit_last_turn(session.id, &transcript.rows, Some("turn"))
             .unwrap();
-        let chat = cx.new(|cx| Conversation::new(session, Arc::new(Mutex::new(store)), cx));
+        let chat = cx.new(|cx| Conversation::new(session, Database::new(store), cx));
         chat.update(cx, |chat, cx| {
             chat.loaded = true;
             chat.transcript
@@ -401,7 +388,7 @@ mod tests {
     fn newer_composer_and_saved_draft_survive_interrupted_edit_recovery(cx: &mut TestAppContext) {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let session = store.create("codex", "/project").unwrap();
-        let chat = cx.new(|cx| Conversation::new(session, Arc::new(Mutex::new(store)), cx));
+        let chat = cx.new(|cx| Conversation::new(session, Database::new(store), cx));
         chat.update(cx, |chat, cx| {
             chat.loaded = true;
             chat.input
@@ -438,7 +425,7 @@ mod tests {
         let edit = store
             .prepare_edit_last_turn(session.id, &transcript.rows, Some("turn"))
             .unwrap();
-        let chat = cx.new(|cx| Conversation::new(session, Arc::new(Mutex::new(store)), cx));
+        let chat = cx.new(|cx| Conversation::new(session, Database::new(store), cx));
         chat.update(cx, |chat, cx| {
             chat.loaded = true;
             chat.transcript
@@ -483,7 +470,7 @@ mod tests {
                 .finish_edit_last_turn(session.id, &edit, "fork")
                 .is_err()
         );
-        let chat = cx.new(|cx| Conversation::new(session, Arc::new(Mutex::new(store)), cx));
+        let chat = cx.new(|cx| Conversation::new(session, Database::new(store), cx));
         chat.update(cx, |chat, cx| {
             chat.loaded = true;
             chat.input.update(cx, |input, cx| {

@@ -913,18 +913,15 @@ impl Render for UsageFooter {
 mod tests {
     use super::*;
     use monocode_core::usage::Snapshot;
-    use std::{
-        path::Path,
-        sync::{Arc, Mutex},
-    };
+    use std::{path::Path, sync::Arc};
 
     #[gpui::test]
     fn details_open_with_keyboard_escape_restores_focus_and_provider_caches_stay_separate(
         cx: &mut gpui::TestAppContext,
     ) {
-        let store = Arc::new(Mutex::new(
+        let store = crate::store::Database::new(
             monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
-        ));
+        );
         cx.update(|cx| {
             bind(cx);
             crate::accounts::install(store, cx);
@@ -1006,9 +1003,9 @@ mod tests {
 
     #[gpui::test]
     fn picker_dismiss_and_manage_events_close_the_usage_popover(cx: &mut gpui::TestAppContext) {
-        let store = Arc::new(Mutex::new(
+        let store = crate::store::Database::new(
             monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
-        ));
+        );
         cx.update(|cx| {
             bind(cx);
             crate::accounts::install(store, cx);
@@ -1054,9 +1051,9 @@ mod tests {
     fn providers_without_usage_source_do_not_trigger_login_panel_and_removed_accounts_do_not_spin(
         cx: &mut gpui::TestAppContext,
     ) {
-        let store = Arc::new(Mutex::new(
+        let store = crate::store::Database::new(
             monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
-        ));
+        );
         cx.update(|cx| {
             bind(cx);
             crate::accounts::install(store, cx);
@@ -1107,9 +1104,9 @@ mod tests {
     fn typing_account_name_does_not_notify_closed_footer_or_account_data(
         cx: &mut gpui::TestAppContext,
     ) {
-        let store = Arc::new(Mutex::new(
+        let store = crate::store::Database::new(
             monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
-        ));
+        );
         cx.update(|cx| {
             bind(cx);
             crate::accounts::install(store, cx);
@@ -1165,9 +1162,9 @@ mod tests {
 
     #[gpui::test]
     fn remaining_mode_and_expired_windows_render_consistently(cx: &mut gpui::TestAppContext) {
-        let store = Arc::new(Mutex::new(
+        let store = crate::store::Database::new(
             monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
-        ));
+        );
         cx.update(|cx| {
             bind(cx);
             let mut prefs = crate::settings::Preferences::default();

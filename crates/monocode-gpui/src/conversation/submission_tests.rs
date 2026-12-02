@@ -15,7 +15,7 @@ fn conversation(cx: &mut TestAppContext) -> WindowHandle<Conversation> {
         input::bind(cx);
         cx.open_window(Default::default(), |_, cx| {
             cx.new(|cx| {
-                let mut view = Conversation::new(summary, Arc::new(Mutex::new(store)), cx);
+                let mut view = Conversation::new(summary, Database::new(store), cx);
                 view.loaded = true;
                 view
             })

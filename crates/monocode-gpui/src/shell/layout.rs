@@ -1128,7 +1128,7 @@ mod tests {
             window
                 .update(visual, |shell, _, _| {
                     assert_eq!(shell.workspace.right_panel_width, width);
-                    let saved = crate::runtime::locked(&shell.store)
+                    let saved = crate::store::locked(&shell.store)
                         .unwrap()
                         .ui_state()
                         .unwrap()

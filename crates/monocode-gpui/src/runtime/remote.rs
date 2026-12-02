@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     io::Read,
+    sync::Mutex,
 };
 
 fn update(status: impl Into<String>, end: Option<End>) -> Update {
@@ -48,7 +49,7 @@ fn operation_lock(store: &Database, id: i64) -> Arc<Mutex<()>> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     locks.retain(|_, lock| lock.strong_count() > 0);
-    let key = (Arc::as_ptr(store) as usize, id);
+    let key = (store.identity(), id);
     if let Some(lock) = locks.get(&key).and_then(std::sync::Weak::upgrade) {
         return lock;
     }

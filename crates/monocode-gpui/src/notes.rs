@@ -7,7 +7,7 @@ use crate::{
     explorer::DraggedFile,
     input::{self, Input},
     popover::{Anchor, popover},
-    runtime::{Database, locked},
+    store::Database,
     theme::*,
 };
 use gpui::{
@@ -297,9 +297,10 @@ impl Notes {
         }
         let revision = self.revision;
         let store = self.store.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { locked(&store)?.list_notes() });
+        let work = cx.background_executor().spawn(async move {
+            store.flush_writes().await;
+            store.read(|db| db.list_notes())
+        });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -390,25 +391,56 @@ impl Notes {
                 saved_title
             };
         }
-        let result =
-            locked(&self.store).and_then(|store| store.upsert_note(&draft.upsert(finalize)));
-        match result {
-            Ok(saved) => {
-                self.revision = self.revision.wrapping_add(1);
-                if finalize {
-                    self.title.update(cx, |input, cx| {
-                        input.set_text_silently(saved.title.clone(), cx)
-                    });
-                }
-                self.notes.retain(|note| note.id != saved.id);
-                self.notes.push(saved);
-                self.notes
-                    .sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
-                self.dirty = false;
-                self.error = None;
+        let note_id = draft.id.clone();
+        let save_revision = self.revision;
+        let upsert = draft.upsert(finalize);
+        self.dirty = false;
+        self.error = None;
+        if let Some(note) = self.notes.iter_mut().find(|note| note.id == note_id) {
+            note.title = upsert.title.clone();
+            note.body = upsert.body.clone();
+            note.tags = upsert.tags.clone();
+            note.source_cwd = upsert.source_cwd.clone();
+            if finalize {
+                note.slug_pending = false;
             }
-            Err(error) => self.error = Some(format!("Could not save note: {error}")),
         }
+        let task = self
+            .store
+            .write(cx, move |store| store.upsert_note(&upsert));
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(saved) => {
+                        if this.revision == save_revision {
+                            this.notes.retain(|note| note.id != saved.id);
+                            this.notes.push(saved.clone());
+                            this.notes.sort_by(|a, b| {
+                                b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id))
+                            });
+                            this.revision = this.revision.wrapping_add(1);
+                            if finalize && this.selected.as_deref() == Some(&note_id) {
+                                this.title.update(cx, |input, cx| {
+                                    input.set_text_silently(saved.title.clone(), cx)
+                                });
+                            }
+                            this.error = None;
+                        }
+                    }
+                    Err(error) => {
+                        this.error = Some(format!("Could not save note: {error}"));
+                        if this.selected.as_deref() == Some(&note_id)
+                            && this.revision == save_revision
+                        {
+                            this.dirty = true;
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -466,11 +498,12 @@ impl Notes {
 
     fn update_preview(&mut self, cx: &mut Context<Self>) {
         self.document = self.draft(cx).map(|note| {
+            let data_dir = self.store.data_dir();
             cx.new(|_| {
                 preview::Preview::new(
                     &note.body,
                     note.source_cwd.as_deref().unwrap_or(&self.cwd),
-                    &self.store,
+                    data_dir,
                 )
             })
         });
@@ -481,21 +514,29 @@ impl Notes {
         if self.dirty {
             return;
         }
-        let result =
-            locked(&self.store).and_then(|store| store.create_note(Some(self.cwd.clone())));
-        match result {
-            Ok(note) => {
-                self.revision = self.revision.wrapping_add(1);
-                let id = note.id.clone();
-                self.notes.insert(0, note);
-                self.query
-                    .update(cx, |input, cx| input.set_text(String::new(), cx));
-                self.load_selection(Some(id), cx);
-                window.focus(&self.body.focus_handle(cx), cx);
-            }
-            Err(error) => self.error = Some(error),
-        }
-        cx.notify();
+        let cwd = self.cwd.clone();
+        let task = self
+            .store
+            .write(cx, move |store| store.create_note(Some(cwd)));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(note) => {
+                        this.revision = this.revision.wrapping_add(1);
+                        let id = note.id.clone();
+                        this.notes.insert(0, note);
+                        this.query
+                            .update(cx, |input, cx| input.set_text(String::new(), cx));
+                        this.load_selection(Some(id), cx);
+                        window.focus(&this.body.focus_handle(cx), cx);
+                    }
+                    Err(error) => this.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn delete(&mut self, cx: &mut Context<Self>) {
@@ -503,17 +544,21 @@ impl Notes {
             return;
         };
         self.debounce = None;
-        let result = locked(&self.store).and_then(|store| store.delete_note(&id));
-        match result {
-            Ok(()) => {
-                self.revision = self.revision.wrapping_add(1);
-                self.notes.retain(|note| note.id != id);
-                self.modes.remove(&id);
-                self.dirty = false;
-                self.load_selection(self.notes.first().map(|note| note.id.clone()), cx);
+        self.revision = self.revision.wrapping_add(1);
+        self.notes.retain(|note| note.id != id);
+        self.modes.remove(&id);
+        self.dirty = false;
+        self.load_selection(self.notes.first().map(|note| note.id.clone()), cx);
+        let task = self.store.write(cx, move |store| store.delete_note(&id));
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = task.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.error = Some(error);
+                    cx.notify();
+                });
             }
-            Err(error) => self.error = Some(error),
-        }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -587,11 +632,15 @@ impl Notes {
         self.image_busy = true;
         self.image_drag = false;
         let work = cx.background_executor().spawn(async move {
-            let store = locked(&store)?;
+            store.flush_writes().await;
+            if store.read(|s| Ok(s.get_note(&id)?.is_none()))? {
+                return Err("Note no longer exists".into());
+            }
+            let data_dir = store.data_dir();
             let mut images = Vec::new();
             let mut failure = None;
             for path in paths {
-                match store.save_note_image(&id, &path) {
+                match monocode_core::store::copy_note_image(data_dir, &id, &path) {
                     Ok(image) => images.push(image),
                     Err(error) => failure = Some(error),
                 }
@@ -665,11 +714,18 @@ impl Notes {
                                 block
                             );
                             let update = note.upsert(false);
-                            if let Err(error) =
-                                locked(&this.store).and_then(|store| store.upsert_note(&update))
-                            {
-                                this.error = Some(error);
-                            }
+                            let task = this
+                                .store
+                                .write(cx, move |store| store.upsert_note(&update));
+                            cx.spawn(async move |this, cx| {
+                                if let Err(error) = task.await {
+                                    let _ = this.update(cx, |this, cx| {
+                                        this.error = Some(error);
+                                        cx.notify();
+                                    });
+                                }
+                            })
+                            .detach();
                         }
                     }
                     Err(error) => this.error = Some(error),
@@ -926,20 +982,32 @@ impl Notes {
                             if this.dirty {
                                 return;
                             }
-                            match locked(&this.store) {
-                                Ok(store) => {
-                                    if let Some(id) = store.resolve_existing_session_id(&source) {
-                                        cx.emit(Event::OpenSource(id));
-                                    } else {
-                                        this.error =
-                                            Some("Source conversation no longer exists.".into());
-                                        cx.notify();
-                                    }
-                                }
-                                Err(error) => {
-                                    this.error = Some(error);
-                                    cx.notify();
-                                }
+                            if let Some(id) = this.store.resolve_existing_session_id_cached(&source)
+                            {
+                                cx.emit(Event::OpenSource(id));
+                            } else {
+                                let store = this.store.clone();
+                                let source = source.clone();
+                                let work = cx.background_executor().spawn(async move {
+                                    store.read(|s| Ok(s.resolve_existing_session_id(&source)))
+                                });
+                                cx.spawn(async move |this, cx| {
+                                    let result = work.await;
+                                    let _ = this.update(cx, |this, cx| match result {
+                                        Ok(Some(id)) => cx.emit(Event::OpenSource(id)),
+                                        Ok(None) => {
+                                            this.error = Some(
+                                                "Source conversation no longer exists.".into(),
+                                            );
+                                            cx.notify();
+                                        }
+                                        Err(error) => {
+                                            this.error = Some(error);
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .detach();
                             }
                         })),
                 )
@@ -1274,7 +1342,6 @@ fn relative_time(at: i64) -> String {
 mod tests {
     use super::*;
     use gpui::{TestAppContext, WindowHandle};
-    use std::sync::{Arc, Mutex};
 
     fn note(id: &str, title: &str, body: &str) -> Note {
         Note {
@@ -1296,7 +1363,7 @@ mod tests {
         for _ in 0..notes {
             store.create_note(Some("/work/app".into())).unwrap();
         }
-        let store: Database = Arc::new(Mutex::new(store));
+        let store = Database::new(store);
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |window, cx| {
                 cx.new(|cx| Notes::new(store, window, cx))
@@ -1424,5 +1491,94 @@ mod tests {
         notes.pop();
         index.sync(&notes);
         assert_eq!(index.rows.len(), 1);
+    }
+
+    #[gpui::test]
+    fn note_mutations_on_ui_thread_skip_the_writer_mutex(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!(
+            "monocode-notes-nonblocking-{}",
+            monocode_core::util::ids::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("shot.png");
+        std::fs::write(&image, b"png").unwrap();
+        let store = monocode_core::store::Store::open(&dir.join("native.db")).unwrap();
+        let n1 = store.create_note(Some("/work/app".into())).unwrap();
+        let n2 = store.create_note(Some("/work/app".into())).unwrap();
+        let db = Database::new(store);
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| Notes::new(db.clone(), window, cx))
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn({
+            let db = db.clone();
+            move || {
+                let _guard = db.lock().unwrap();
+                held_tx.send(()).unwrap();
+                let _ = done_rx.recv();
+            }
+        });
+        held_rx.recv().unwrap();
+
+        crate::store::forbid_store_locks(|| {
+            window
+                .update(cx, |notes, _, cx| {
+                    notes.select(n2.id.clone(), cx);
+                    notes.delete(cx);
+                    notes.select(n1.id.clone(), cx);
+                    notes.title.update(cx, |input, cx| {
+                        input.set_text("Queued Note".into(), cx);
+                    });
+                    notes.body.update(cx, |input, cx| {
+                        input.set_text("Body".into(), cx);
+                    });
+                    notes.persist(true, cx);
+                    notes.add_images(vec![image.clone()], cx);
+                })
+                .unwrap();
+        });
+
+        let _ = done_tx.send(());
+        holder.join().unwrap();
+        cx.run_until_parked();
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn({
+            let db = db.clone();
+            move || {
+                let _guard = db.lock().unwrap();
+                held_tx.send(()).unwrap();
+                let _ = done_rx.recv();
+            }
+        });
+        held_rx.recv().unwrap();
+
+        crate::store::forbid_store_locks(|| {
+            window
+                .update(cx, |notes, window, cx| {
+                    notes.create(window, cx);
+                })
+                .unwrap();
+        });
+
+        let _ = done_tx.send(());
+        holder.join().unwrap();
+        cx.run_until_parked();
+
+        let saved = db.read(|s| s.list_notes()).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert!(saved.iter().all(|n| n.id != n2.id));
+        let edited = saved.iter().find(|n| n.id == n1.id).unwrap();
+        assert_eq!(edited.title, "Queued Note");
+        assert!(edited.body.contains("Body"));
+        assert_ne!(edited.body.trim(), "Body");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

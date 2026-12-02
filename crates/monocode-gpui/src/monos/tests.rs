@@ -83,7 +83,7 @@ fn saved_desktop_mono_opens_in_actual_manager_without_replacing_its_conversation
     });
     roster.save(&db).unwrap();
     let summaries = db.sessions().unwrap();
-    let store = Arc::new(Mutex::new(db));
+    let store = Database::new(db);
     let database = store.clone();
     let window = cx.update(|cx| {
         cx.open_window(Default::default(), |window, cx| {
@@ -332,7 +332,7 @@ fn setup(cx: &mut TestAppContext) -> Setup {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let project = dir.to_string_lossy().to_string();
-    let store = Arc::new(Mutex::new(Store::open(&dir.join("native.sqlite")).unwrap()));
+    let store = Database::new(Store::open(&dir.join("native.sqlite")).unwrap());
     let db = store.clone();
     let cwd = project.clone();
     let window = cx.update(|cx| {

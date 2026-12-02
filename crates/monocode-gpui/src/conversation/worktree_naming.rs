@@ -81,7 +81,6 @@ impl Conversation {
 mod tests {
     use super::*;
     use monocode_core::store::Store;
-    use std::sync::Mutex;
 
     #[gpui::test]
     fn new_worktrees_receive_names_and_deleted_sessions_reject_late_names(
@@ -120,7 +119,7 @@ mod tests {
             "-m",
             "Base",
         ]);
-        let store = Arc::new(Mutex::new(Store::open(Path::new(":memory:")).unwrap()));
+        let store = Database::new(Store::open(Path::new(":memory:")).unwrap());
 
         for deleted in [false, true] {
             let summary = locked(&store)

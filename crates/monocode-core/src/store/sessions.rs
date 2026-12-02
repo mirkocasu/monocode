@@ -102,6 +102,96 @@ impl Store {
         }
         Ok(Some(summary))
     }
+    /// Checks whether `id` is still configured for `(provider, account)` without
+    /// scanning the full session table or decoding settings JSON.
+    pub fn context_owner_matches(
+        &self,
+        id: i64,
+        provider: &str,
+        account: &str,
+    ) -> Result<bool, String> {
+        if id < 0 || self.is_remote_id(id)? {
+            return Ok(self
+                .agent_settings(id)?
+                .is_some_and(|settings| settings.account.id == account)
+                && self
+                    .remote_session(id)?
+                    .is_some_and(|remote| remote.summary.provider == provider));
+        }
+        let Ok(original) = self.persisted_session_id(id) else {
+            return Ok(false);
+        };
+        let account_col = self.column_or("provider_account_id", "NULL");
+        let row: Option<(String, Option<String>)> =
+            sql(rusqlite::OptionalExtension::optional(self.conn.query_row(
+                &format!("SELECT harness,{account_col} FROM sessions WHERE id=?1"),
+                [&original],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )))?;
+        Ok(row.is_some_and(|(saved_provider, saved_account)| {
+            saved_provider == provider
+                && saved_account.as_deref().unwrap_or(crate::accounts::DEFAULT) == account
+        }))
+    }
+    /// Whether any visible session (local or remote) uses `path` as its working
+    /// copy or cwd, without loading and sorting every session.
+    pub fn has_session_in_path(&self, path: &str) -> Result<bool, String> {
+        let hidden = self.hidden_legacy_remote_sessions()?;
+        let worktree_col = self.column_or("worktree_cwd", "NULL");
+        let mut query = sql(self.conn.prepare(&format!(
+            "SELECT id,cwd,{worktree_col} FROM sessions WHERE {}",
+            self.visibility_filter()?
+        )))?;
+        let mut rows = sql(query.query([]))?;
+        while let Some(row) = sql(rows.next())? {
+            let original: String = sql(row.get(0))?;
+            let id = self.register(&original)?;
+            if hidden.contains(&id) {
+                continue;
+            }
+            let cwd: String = sql(row.get(1))?;
+            let worktree: Option<String> = sql(row.get(2))?;
+            if crate::util::paths::is_equal_or_inside(worktree.as_deref().unwrap_or(&cwd), path) {
+                return Ok(true);
+            }
+        }
+        Ok(self
+            .remote_sessions()?
+            .values()
+            .any(|remote| crate::util::paths::is_equal_or_inside(&remote.summary.cwd, path)))
+    }
+    /// Sessions linked to a work item, without loading unlinked sessions.
+    pub fn linked_sessions(
+        &self,
+    ) -> Result<Vec<(i64, String, crate::session_groups::WorkItem)>, String> {
+        let mut out = Vec::new();
+        if self.has_column("linked_work_item_json") {
+            let hidden = self.hidden_legacy_remote_sessions()?;
+            let mut query = sql(self.conn.prepare(&format!(
+                "SELECT id,title,linked_work_item_json FROM sessions WHERE linked_work_item_json IS NOT NULL AND {}",
+                self.visibility_filter()?
+            )))?;
+            let mut rows = sql(query.query([]))?;
+            while let Some(row) = sql(rows.next())? {
+                let original: String = sql(row.get(0))?;
+                let id = self.register(&original)?;
+                if hidden.contains(&id) {
+                    continue;
+                }
+                let title: String = sql(row.get(1))?;
+                let raw: Option<String> = sql(row.get(2))?;
+                if let Some(work) = raw.and_then(|r| parse(&r).ok()) {
+                    out.push((id, title, work));
+                }
+            }
+        }
+        for (&id, remote) in &self.remote_sessions()? {
+            if let Some(work) = remote.summary.work_item.clone() {
+                out.push((id, remote.summary.title.clone(), work));
+            }
+        }
+        Ok(out)
+    }
     fn session_columns(&self) -> String {
         [
             "id",

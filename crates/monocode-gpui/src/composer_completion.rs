@@ -76,7 +76,7 @@ impl Choice {
 }
 pub(crate) struct Completion {
     input: Entity<input::Input>,
-    store: Option<crate::runtime::Database>,
+    store: Option<crate::store::Database>,
     notes: Vec<monocode_core::notes::Note>,
     cwd: String,
     token: Option<Token>,
@@ -204,7 +204,7 @@ impl Completion {
             _observe: observe,
         }
     }
-    pub(crate) fn with_store(mut self, store: crate::runtime::Database) -> Self {
+    pub(crate) fn with_store(mut self, store: crate::store::Database) -> Self {
         self.store = Some(store);
         self
     }
@@ -341,8 +341,7 @@ impl Completion {
         } else {
             self.store
                 .as_ref()
-                .and_then(|store| crate::runtime::locked(store).ok())
-                .and_then(|store| store.apply_notes_to_turn(&text).ok())
+                .and_then(|store| store.apply_notes_to_turn_cached(&text))
                 .unwrap_or(text)
         };
         let live = composer::live_text(&text);
@@ -523,11 +522,7 @@ impl Completion {
         let accounts = crate::accounts::mcp_accounts(cx, &cwd);
         let work = cx.background_executor().spawn(async move {
             let notes = store
-                .and_then(|s| {
-                    crate::runtime::locked(&s)
-                        .ok()
-                        .and_then(|s| s.list_notes().ok())
-                })
+                .and_then(|s| s.read(|s| s.list_notes()).ok())
                 .unwrap_or_default();
             let skills =
                 monocode_core::skills::list_skills(cwd.clone(), Some(disabled)).unwrap_or_default();
@@ -1286,9 +1281,9 @@ mod tests {
     #[gpui::test]
     fn a_send_without_note_mentions_does_not_wait_for_the_store(cx: &mut TestAppContext) {
         let window = window(cx);
-        let store: crate::runtime::Database = std::sync::Arc::new(std::sync::Mutex::new(
+        let store = crate::store::Database::new(
             monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
-        ));
+        );
         window
             .update(cx, |view, _, _| view.store = Some(store.clone()))
             .unwrap();
@@ -1312,6 +1307,46 @@ mod tests {
             "prepare_prompt waited for the store lock"
         );
         assert_eq!(prepared, "Ordinary request");
+    }
+    #[gpui::test]
+    fn note_mention_prompt_uses_read_cache_without_locking_store(cx: &mut TestAppContext) {
+        let window = window(cx);
+        let store = crate::store::Database::new(
+            monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        );
+        let note = crate::store::locked(&store)
+            .unwrap()
+            .create_note(Some("/work".into()))
+            .unwrap();
+        let mut upsert = note.upsert(true);
+        upsert.title = "Runbook".into();
+        upsert.body = "Follow these steps".into();
+        crate::store::locked(&store)
+            .unwrap()
+            .upsert_note(&upsert)
+            .unwrap();
+        window
+            .update(cx, |view, _, _| view.store = Some(store.clone()))
+            .unwrap();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn({
+            let store = store.clone();
+            move || {
+                let _guard = store.lock().unwrap();
+                held_tx.send(()).unwrap();
+                done_rx.recv().unwrap();
+            }
+        });
+        held_rx.recv().unwrap();
+        let prepared = crate::store::forbid_store_locks(|| {
+            window
+                .update(cx, |view, _, _| view.prepare_prompt("Check @note/runbook"))
+                .unwrap()
+        });
+        done_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(prepared.contains("Follow these steps"));
     }
     #[gpui::test]
     fn notifies_that_keep_the_text_and_caret_do_not_rescan_the_draft(cx: &mut TestAppContext) {

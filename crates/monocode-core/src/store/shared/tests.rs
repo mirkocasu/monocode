@@ -1834,3 +1834,159 @@ fn a_save_counts_internal_and_draft_user_blocks_for_the_sidebar_flag() {
         .unwrap();
     assert!(flag(&store));
 }
+
+#[test]
+fn streaming_tail_flush_skips_prefix_reparse_and_remerge() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let session = store.create("codex", "/project").unwrap().id;
+    let mut t = Transcript::default();
+    for i in 0..80 {
+        t.begin(Role::User);
+        t.append(&format!("Prompt {i}"));
+        t.begin(Role::Assistant);
+        t.append(&format!("Answer {i}"));
+    }
+    store.write_rows(session, 0, &t.rows).unwrap();
+    let tail = t.begin(Role::Assistant);
+    t.append("Streaming token 1");
+    store.shared.full_block_parses.set(0);
+    store.shared.merged_blocks_count.set(0);
+    store.write_rows(session, tail, &t.rows[tail..]).unwrap();
+    assert_eq!(store.shared.full_block_parses.get(), 0);
+    assert_eq!(store.shared.merged_blocks_count.get(), 0);
+
+    t.append(" token 2");
+    store.shared.full_block_parses.set(0);
+    store.shared.merged_blocks_count.set(0);
+    store.write_rows(session, tail, &t.rows[tail..]).unwrap();
+    assert_eq!(store.shared.full_block_parses.get(), 0);
+    assert_eq!(store.shared.merged_blocks_count.get(), 1);
+    assert_eq!(store.load(session).unwrap().rows, t.rows);
+}
+
+#[test]
+fn open_conversation_parses_history_once_and_matches_individual_reads() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let session = store.create("codex", "/project").unwrap().id;
+    let mut t = Transcript::default();
+    t.begin_prompt(Role::User, Some(100), "/mono run");
+    t.begin(Role::Assistant);
+    t.append("Done");
+    store.write_rows(session, 0, &t.rows).unwrap();
+    store
+        .save_follow_ups(
+            session,
+            &crate::follow_up::State {
+                revision: 1,
+                messages: vec![crate::follow_up::Message {
+                    id: "q1".into(),
+                    text: "Next".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store.shared.full_block_parses.set(0);
+    let opened = store.open_conversation(session, true).unwrap();
+    assert_eq!(store.shared.full_block_parses.get(), 1);
+    assert_eq!(opened.transcript.rows, t.rows);
+    assert!(opened.settings.unwrap().operator_enabled);
+    assert_eq!(opened.follow_ups.messages.len(), 1);
+
+    store.shared.full_block_parses.set(0);
+    let follow_ups = store.follow_ups(session).unwrap();
+    assert_eq!(store.shared.full_block_parses.get(), 1);
+    assert_eq!(follow_ups.messages.len(), 1);
+}
+
+#[test]
+fn search_reader_skips_sidecar_and_search_skips_non_matching_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("monocode.db");
+    let store = Store::open(&path).unwrap();
+    let hit = store.create("codex", "/project").unwrap().id;
+    let miss_blob = store.create("codex", "/project").unwrap().id;
+    let miss_mono = store.create("codex", "/project").unwrap().id;
+    desktop_contract::tests::create_mono_tables(&store.conn);
+    let original_mono = store.persisted_session_id(miss_mono).unwrap();
+    store
+        .conn
+        .execute("INSERT INTO mono_transcripts VALUES(?1)", [&original_mono])
+        .unwrap();
+
+    let mut t = Transcript::default();
+    t.begin(Role::User);
+    t.append("needle in blob");
+    store.write_rows(hit, 0, &t.rows).unwrap();
+    let mut t_miss = Transcript::default();
+    t_miss.begin(Role::User);
+    t_miss.append("unrelated conversation");
+    store.write_rows(miss_blob, 0, &t_miss.rows).unwrap();
+    store.write_rows(miss_mono, 0, &t_miss.rows).unwrap();
+
+    let reader = store.search_reader().unwrap().unwrap();
+    assert_eq!(reader.shared.sidecar_opens.get(), 0);
+    reader.shared.search_projected_sessions.set(0);
+    let (hits, _) = reader
+        .search_sessions("needle", Default::default())
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(reader.shared.search_projected_sessions.get(), 1);
+}
+
+#[test]
+fn detach_worktree_decodes_settings_only_for_matching_sessions() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let matched = store.create("codex", "/repo").unwrap().id;
+    store
+        .save_agent_settings(
+            matched,
+            &Settings {
+                worktree_cwd: Some("/repo-wt/feat".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for ix in 0..5 {
+        let other = store.create("codex", &format!("/other-{ix}")).unwrap().id;
+        store
+            .save_setting(&keys::agent(other), "{not valid json")
+            .unwrap();
+    }
+    store.shared.detach_agent_decodes.set(0);
+    let detached = store.detach_worktree("/repo-wt/feat", "/repo").unwrap();
+    assert_eq!(detached.len(), 1);
+    assert_eq!(detached[0].0.id, matched);
+    // 1 decode in read_agent + 1 inside save_agent, never for the 5 unrelated sessions.
+    assert_eq!(store.shared.detach_agent_decodes.get(), 2);
+}
+
+#[test]
+fn context_owner_matches_and_targeted_session_queries_avoid_full_scans() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let s = store.create("codex", "/repo-a").unwrap().id;
+    let original = store.persisted_session_id(s).unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE sessions SET sidebar_hidden=1 WHERE id=?1",
+            [&original],
+        )
+        .unwrap();
+    assert!(store
+        .context_owner_matches(s, "codex", crate::accounts::DEFAULT)
+        .unwrap());
+    assert!(!store
+        .context_owner_matches(s, "claude", crate::accounts::DEFAULT)
+        .unwrap());
+    assert!(store.has_session_in_path("/repo-a").unwrap());
+    assert!(!store.has_session_in_path("/repo-b").unwrap());
+    assert!(store.linked_sessions().unwrap().is_empty());
+    let item = crate::session_groups::parse_github_work_item("https://github.com/acme/app/pull/42")
+        .unwrap();
+    store.set_work_item(s, Some(&item)).unwrap();
+    let linked = store.linked_sessions().unwrap();
+    assert_eq!(linked.len(), 1);
+    assert_eq!(linked[0].0, s);
+}

@@ -45,6 +45,20 @@ fn session_id(folder: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+pub fn threads_root_for(database_path: &Path) -> Option<PathBuf> {
+    if database_path == Path::new(":memory:") || database_path.parent().is_none() {
+        return None;
+    }
+    let path = std::fs::canonicalize(database_path).unwrap_or_else(|_| database_path.to_path_buf());
+    let mut root = path.into_os_string();
+    root.push(".threads");
+    Some(root.into())
+}
+
+pub fn thread_folder_session_id(folder: &str) -> Option<String> {
+    session_id(folder)
+}
+
 impl Store {
     fn threads_root(&self) -> Option<PathBuf> {
         self.shared
@@ -52,12 +66,25 @@ impl Store {
             .get_or_init(|| {
                 // The old shared `threads` directory has no database ownership; leave it intact.
                 self.data_dir()?;
-                let path = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
-                let mut root = path.into_os_string();
-                root.push(".threads");
-                Some(root.into())
+                threads_root_for(&self.path)
             })
             .clone()
+    }
+    /// Returns the subset of `ids` that do not exist in `sessions`.
+    pub fn missing_session_ids(
+        &self,
+        ids: &[String],
+    ) -> Result<std::collections::HashSet<String>, String> {
+        if self.writer().is_err() || ids.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        let mut missing = std::collections::HashSet::new();
+        for id in ids {
+            if !id.starts_with(REMOTE_PREFIX) && !self.session_row_exists(id)? {
+                missing.insert(id.clone());
+            }
+        }
+        Ok(missing)
     }
     /// The conversation's own folder, or `None` for in-memory stores.
     pub fn thread_dir(&self, id: i64) -> Result<Option<PathBuf>, String> {

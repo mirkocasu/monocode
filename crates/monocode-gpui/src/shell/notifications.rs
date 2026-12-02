@@ -938,16 +938,11 @@ impl Shell {
             }
             .tag(0),
         );
-        let store = self.store.clone();
-        let previous = self.group_writes.take();
-        self.group_writes = Some(cx.spawn(async move |this, cx| {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            let work = cx.background_executor().spawn(async move {
-                locked(&store).and_then(|s| s.clear_reminders(&[id], Some(expected)))
-            });
-            let result = work.await;
+        let task = self
+            .store
+            .write(cx, move |s| s.clear_reminders(&[id], Some(expected)));
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Err(error) => {
@@ -965,7 +960,8 @@ impl Shell {
                 this.reschedule_notification_deadlines(cx);
                 cx.notify();
             });
-        }));
+        })
+        .detach();
         self.sync_reminder_notices(cx);
         self.reschedule_notification_deadlines(cx);
         self.invalidate_chrome(cx);
@@ -986,16 +982,11 @@ impl Shell {
         {
             return;
         }
-        let store = self.store.clone();
-        let previous = self.group_writes.take();
-        self.group_writes = Some(cx.spawn(async move |this, cx| {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            let work = cx.background_executor().spawn(async move {
-                locked(&store).and_then(|s| s.snooze_reminder_if(id, expected, due_at))
-            });
-            let result = work.await;
+        let task = self
+            .store
+            .write(cx, move |s| s.snooze_reminder_if(id, expected, due_at));
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(_) => {
                     platform::dismiss(
@@ -1014,21 +1005,15 @@ impl Shell {
                     cx.notify();
                 }
             });
-        }));
+        })
+        .detach();
     }
 
     fn reload_notification_reminders(&mut self, cx: &mut Context<Self>) {
         let expected_snapshot = self.reminders.clone();
-        let store = self.store.clone();
-        let previous = self.group_writes.take();
-        self.group_writes = Some(cx.spawn(async move |this, cx| {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            let work = cx
-                .background_executor()
-                .spawn(async move { locked(&store).and_then(|s| s.reminders()) });
-            let result = work.await;
+        let task = self.store.write(cx, |s| s.reminders());
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(reminders) => {
@@ -1047,7 +1032,8 @@ impl Shell {
                 this.invalidate_chrome(cx);
                 cx.notify();
             });
-        }));
+        })
+        .detach();
     }
 
     pub(super) fn open_whats_new(&mut self, version: String, cx: &mut Context<Self>) {

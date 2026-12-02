@@ -647,7 +647,7 @@ fn the_chat_background_is_looked_up_once_per_path(cx: &mut TestAppContext) {
 fn the_providers_page_loads_usage_once_per_visit_not_per_frame(cx: &mut TestAppContext) {
     cx.update(|cx| {
         let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
-        crate::accounts::install(std::sync::Arc::new(std::sync::Mutex::new(store)), cx)
+        crate::accounts::install(crate::store::Database::new(store), cx)
     });
     let loads = |cx: &mut TestAppContext| {
         cx.update(|cx| crate::accounts::get(cx).unwrap().read(cx).provider_loads)
@@ -673,7 +673,7 @@ fn the_account_rows_follow_the_preferences_without_a_frame(cx: &mut TestAppConte
     cx.skip_drawing();
     cx.update(|cx| {
         let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
-        crate::accounts::install(std::sync::Arc::new(std::sync::Mutex::new(store)), cx);
+        crate::accounts::install(crate::store::Database::new(store), cx);
     });
     let ui = cx.update(|cx| crate::accounts::ui(cx).unwrap());
     let ui_notifies = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -708,7 +708,7 @@ fn settings_observes_accounts_only_while_providers_section_is_open(cx: &mut Test
     cx.skip_drawing();
     cx.update(|cx| {
         let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
-        crate::accounts::install(std::sync::Arc::new(std::sync::Mutex::new(store)), cx);
+        crate::accounts::install(crate::store::Database::new(store), cx);
     });
     let window = window(Section::General, cx);
     let settings = window.entity(cx).unwrap();

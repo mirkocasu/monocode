@@ -1885,9 +1885,8 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let project = dir.to_string_lossy().to_string();
-        let store: Database = std::sync::Arc::new(std::sync::Mutex::new(
-            monocode_core::store::Store::open(&dir.join("native.sqlite")).unwrap(),
-        ));
+        let store =
+            Database::new(monocode_core::store::Store::open(&dir.join("native.sqlite")).unwrap());
         let root = dir.join("monos");
         let (chat, left) = {
             let db = locked(&store).unwrap();

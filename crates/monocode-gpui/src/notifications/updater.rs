@@ -2,7 +2,7 @@
 use super::app_update as installed;
 use crate::ui::icon;
 use crate::{
-    runtime::{Database, locked},
+    store::{Database, locked},
     theme::*,
 };
 use gpui::{App, Context, Entity, EventEmitter, Global, Role, div, prelude::*, px};
@@ -447,12 +447,11 @@ pub(crate) fn row(entity: Entity<Updater>, cx: &App) -> gpui::AnyElement {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
-    use std::sync::{Arc, Mutex};
     #[gpui::test]
     fn quit_waits_for_installation_to_finish(cx: &mut TestAppContext) {
-        let store = Arc::new(Mutex::new(
+        let store = crate::store::Database::new(
             monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
-        ));
+        );
         let updater = cx.update(|cx| shared(store, cx));
         let gate = updater.read_with(cx, |updater, _| updater.gate.clone());
         gate.lock().unwrap().installing = true;
@@ -463,9 +462,9 @@ mod tests {
     }
     #[gpui::test]
     fn reload_waits_for_installation_to_finish(cx: &mut TestAppContext) {
-        let store = Arc::new(Mutex::new(
+        let store = crate::store::Database::new(
             monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
-        ));
+        );
         let updater = cx.update(|cx| shared(store, cx));
         let gate = updater.read_with(cx, |updater, _| updater.gate.clone());
         gate.lock().unwrap().installing = true;
@@ -484,9 +483,9 @@ mod tests {
     }
     #[gpui::test]
     fn an_exit_that_was_not_held_back_is_not_repeated(cx: &mut TestAppContext) {
-        let store = Arc::new(Mutex::new(
+        let store = crate::store::Database::new(
             monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
-        ));
+        );
         let updater = cx.update(|cx| shared(store, cx));
         let gate = updater.read_with(cx, |updater, _| updater.gate.clone());
         assert!(!cx.update(|cx| defer_restart(cx)));
@@ -499,9 +498,9 @@ mod tests {
     }
     #[gpui::test]
     fn windows_share_one_updater_and_busy_operations_cannot_start_again(cx: &mut TestAppContext) {
-        let store = Arc::new(Mutex::new(
+        let store = crate::store::Database::new(
             monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
-        ));
+        );
         let first = cx.update(|cx| shared(store.clone(), cx));
         let second = cx.update(|cx| shared(store, cx));
         assert_eq!(first.entity_id(), second.entity_id());
@@ -535,9 +534,9 @@ mod tests {
             }
         }
         cx.update(|cx| cx.set_reduce_motion(false));
-        let store = Arc::new(Mutex::new(
+        let store = crate::store::Database::new(
             monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
-        ));
+        );
         let updater = cx.update(|cx| shared(store, cx));
         updater.update(cx, |updater, _| updater.phase = Phase::Downloading);
         let renders = Rc::new(Cell::new(0));

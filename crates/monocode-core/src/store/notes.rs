@@ -362,6 +362,9 @@ impl Store {
             Vec::new()
         };
         notes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+        if only.is_none() {
+            self.shared.read_cache.set_notes(notes.clone());
+        }
         Ok(notes)
     }
 
@@ -395,7 +398,9 @@ impl Store {
             valid_id(id)?;
         }
         let conn = self.notes_writer()?;
-        upsert_note(conn, note).map_err(|e| e.to_string())
+        let saved = upsert_note(conn, note).map_err(|e| e.to_string())?;
+        self.shared.read_cache.upsert_note(saved.clone());
+        Ok(saved)
     }
 
     pub fn delete_note(&self, id: &str) -> Result<(), String> {
@@ -404,6 +409,7 @@ impl Store {
         if super::shared::table_exists(conn, "notes")? {
             delete_note(self.notes_writer()?, id).map_err(|e| e.to_string())?;
         }
+        self.shared.read_cache.remove_note(id);
         // A deleted row stays deleted even if best-effort asset cleanup fails.
         if let Some(root) = self.data_dir() {
             let _ = std::fs::remove_dir_all(root.join("note-assets").join(id));
@@ -483,88 +489,100 @@ impl Store {
         if self.get_note(note_id)?.is_none() {
             return Err("Note no longer exists".into());
         }
-        let source = source.canonicalize().map_err(|e| e.to_string())?;
-        let meta = source.metadata().map_err(|e| e.to_string())?;
-        if !meta.is_file() {
-            return Err("Drop an image file.".into());
-        }
-        if meta.len() > 20 * 1024 * 1024 {
-            return Err("Image is too large (maximum 20 MB).".into());
-        }
-        let extension = source
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if !["png", "jpg", "jpeg", "gif", "webp", "svg"].contains(&extension.as_str()) {
-            return Err("Drop a PNG, JPG, GIF, WebP, or SVG image.".into());
-        }
-        let name = source
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        let stem = source
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .chars()
-            .map(|ch| {
-                if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                    ch
-                } else {
-                    '-'
-                }
-            })
-            .take(80)
-            .collect::<String>()
-            .trim_matches('-')
-            .to_owned();
-        let stem = if stem.is_empty() { "image" } else { &stem };
-        let filename = format!(
-            "{}-{:016x}-{stem}.{extension}",
-            crate::time::now_ms(),
-            rand::random::<u64>()
-        );
-        let root = self.data_dir().ok_or("Note image storage is unavailable")?;
-        let directory = root.join("note-assets").join(note_id);
-        std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-        std::fs::copy(source, directory.join(&filename)).map_err(|e| e.to_string())?;
-        Ok(NoteImageAsset {
-            name,
-            markdown_path: format!("/note-assets/{note_id}/{filename}"),
-        })
+        copy_note_image(self.data_dir(), note_id, source)
     }
 
     pub fn note_image_path(&self, asset: &str) -> Result<PathBuf, String> {
-        let path = Path::new(asset.strip_prefix('/').ok_or("Invalid note image path")?);
-        let parts = path
-            .components()
-            .map(|part| match part {
-                Component::Normal(value) => value.to_str(),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or("Invalid note image path")?;
-        if parts.len() != 3 || parts[0] != "note-assets" {
-            return Err("Invalid note image path".into());
-        }
-        valid_id(parts[1])?;
-        if !parts[2]
-            .bytes()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.'))
-        {
-            return Err("Invalid note image path".into());
-        }
-        let path = self
-            .data_dir()
-            .ok_or("Note image storage is unavailable")?
-            .join(path);
-        if !path.is_file() {
-            return Err("Note image was not found".into());
-        }
-        Ok(path)
+        note_image_path(self.data_dir(), asset)
     }
+}
+
+pub fn copy_note_image(
+    data_dir: Option<&Path>,
+    note_id: &str,
+    source: &Path,
+) -> Result<NoteImageAsset, String> {
+    valid_id(note_id)?;
+    let source = source.canonicalize().map_err(|e| e.to_string())?;
+    let meta = source.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("Drop an image file.".into());
+    }
+    if meta.len() > 20 * 1024 * 1024 {
+        return Err("Image is too large (maximum 20 MB).".into());
+    }
+    let extension = source
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !["png", "jpg", "jpeg", "gif", "webp", "svg"].contains(&extension.as_str()) {
+        return Err("Drop a PNG, JPG, GIF, WebP, or SVG image.".into());
+    }
+    let name = source
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let stem = source
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .take(80)
+        .collect::<String>()
+        .trim_matches('-')
+        .to_owned();
+    let stem = if stem.is_empty() { "image" } else { &stem };
+    let filename = format!(
+        "{}-{:016x}-{stem}.{extension}",
+        crate::time::now_ms(),
+        rand::random::<u64>()
+    );
+    let root = data_dir.ok_or("Note image storage is unavailable")?;
+    let directory = root.join("note-assets").join(note_id);
+    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    std::fs::copy(source, directory.join(&filename)).map_err(|e| e.to_string())?;
+    Ok(NoteImageAsset {
+        name,
+        markdown_path: format!("/note-assets/{note_id}/{filename}"),
+    })
+}
+
+pub fn note_image_path(data_dir: Option<&Path>, asset: &str) -> Result<PathBuf, String> {
+    let path = Path::new(asset.strip_prefix('/').ok_or("Invalid note image path")?);
+    let parts = path
+        .components()
+        .map(|part| match part {
+            Component::Normal(value) => value.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or("Invalid note image path")?;
+    if parts.len() != 3 || parts[0] != "note-assets" {
+        return Err("Invalid note image path".into());
+    }
+    valid_id(parts[1])?;
+    if !parts[2]
+        .bytes()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.'))
+    {
+        return Err("Invalid note image path".into());
+    }
+    let path = data_dir
+        .ok_or("Note image storage is unavailable")?
+        .join(path);
+    if !path.is_file() {
+        return Err("Note image was not found".into());
+    }
+    Ok(path)
 }
 
 #[cfg(test)]

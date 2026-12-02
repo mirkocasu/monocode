@@ -3,7 +3,7 @@
 use crate::ui::icon;
 use crate::{
     input, popover,
-    runtime::{Database, locked},
+    store::{Database, locked},
     theme::*,
 };
 use gpui::{
@@ -564,11 +564,7 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
     use monocode_core::{git::Worktree, store::Store};
-    use std::{
-        cell::RefCell,
-        rc::Rc,
-        sync::{Arc, Mutex},
-    };
+    use std::{cell::RefCell, rc::Rc};
     fn snapshot() -> Snapshot {
         Snapshot {
             worktrees: vec![
@@ -683,7 +679,7 @@ mod tests {
                     busy: true,
                 }],
                 vec![session.id],
-                Arc::new(Mutex::new(store)),
+                Database::new(store),
                 cx,
             )
         });
@@ -731,7 +727,7 @@ mod tests {
     #[gpui::test]
     fn search_keyboard_selection_and_create_footer_match_the_flyout(cx: &mut TestAppContext) {
         cx.update(input::bind);
-        let store = Arc::new(Mutex::new(Store::open(Path::new(":memory:")).unwrap()));
+        let store = Database::new(Store::open(Path::new(":memory:")).unwrap());
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
@@ -808,7 +804,7 @@ mod tests {
     }
     #[gpui::test]
     fn new_names_that_match_a_path_or_label_can_still_be_created(cx: &mut TestAppContext) {
-        let store = Arc::new(Mutex::new(Store::open(Path::new(":memory:")).unwrap()));
+        let store = Database::new(Store::open(Path::new(":memory:")).unwrap());
         let window = cx.update(|cx| {
             input::bind(cx);
             cx.open_window(Default::default(), |_, cx| {

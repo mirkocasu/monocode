@@ -302,18 +302,15 @@ impl UsageFooter {
 mod tests {
     use super::*;
     use gpui::VisualTestContext;
-    use std::{
-        path::Path,
-        sync::{Arc, Mutex},
-    };
+    use std::path::Path;
 
     #[gpui::test]
     fn banked_cards_require_confirmation_cancel_without_claiming_and_hide_when_empty(
         cx: &mut gpui::TestAppContext,
     ) {
-        let store = Arc::new(Mutex::new(
+        let store = crate::store::Database::new(
             monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
-        ));
+        );
         cx.update(|cx| crate::accounts::install(store, cx));
         let center = cx.update(|cx| crate::accounts::get(cx).unwrap());
         let key = Key::new(Kind::Codex, Default::default(), None);

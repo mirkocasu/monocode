@@ -655,9 +655,8 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         use monocode_core::transcript::Row;
-        let store = Arc::new(std::sync::Mutex::new(
-            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
-        ));
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
         let summary = locked(&store)
             .unwrap()
             .create("claude", "/fixture")
@@ -700,9 +699,8 @@ mod tests {
     fn claude_limit_code_opens_recovery_and_preserves_the_reported_reset(
         cx: &mut gpui::TestAppContext,
     ) {
-        let store = Arc::new(std::sync::Mutex::new(
-            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
-        ));
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
         let summary = locked(&store)
             .unwrap()
             .create("claude", "/fixture")
@@ -727,9 +725,8 @@ mod tests {
     fn usage_banner_matches_the_composer_and_can_arm_cancel_and_dismiss(
         cx: &mut gpui::TestAppContext,
     ) {
-        let store = Arc::new(std::sync::Mutex::new(
-            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
-        ));
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
         let mut summary = locked(&store)
             .unwrap()
             .create("claude", "/fixture")
@@ -838,9 +835,8 @@ mod tests {
     fn subscription_limits_persist_and_release_a_mono_only_once_when_armed(
         cx: &mut gpui::TestAppContext,
     ) {
-        let store = Arc::new(std::sync::Mutex::new(
-            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
-        ));
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
         let summary = locked(&store).unwrap().create("codex", "/fixture").unwrap();
         let id = summary.id;
         let view = cx.new(|cx| Conversation::new(summary, store.clone(), cx));
@@ -892,9 +888,8 @@ mod tests {
     fn shared_usage_clock_ticks_only_limited_conversations_and_notifies_only_when_label_changes(
         cx: &mut gpui::TestAppContext,
     ) {
-        let store = Arc::new(std::sync::Mutex::new(
-            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
-        ));
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
         cx.update(|cx| crate::accounts::install(store.clone(), cx));
         let data = cx.update(|cx| crate::accounts::get(cx).unwrap());
         let unlimited = locked(&store)

@@ -5,7 +5,7 @@ mod signin;
 pub(crate) mod ui;
 use crate::{
     input::{self, Input},
-    runtime::{Database, locked},
+    store::{Database, locked},
 };
 use gpui::{
     App, Context, Entity, EventEmitter, Focusable, Global, Subscription, Window, prelude::*,
@@ -1686,9 +1686,7 @@ mod tests {
             store.save_provider_accounts(&book).unwrap();
             store.save_setting("provider-accounts", "not-json").unwrap();
         }
-        let store = Arc::new(std::sync::Mutex::new(
-            monocode_core::store::Store::open(&db_path).unwrap(),
-        ));
+        let store = Database::new(monocode_core::store::Store::open(&db_path).unwrap());
         cx.update(|cx| install(store.clone(), cx));
         let data = cx.update(|cx| get(cx).unwrap());
         data.update(cx, |data, cx| {
@@ -1736,9 +1734,7 @@ mod tests {
             store.save_provider_accounts(&book).unwrap();
             (a, b)
         };
-        let store = Arc::new(std::sync::Mutex::new(
-            monocode_core::store::Store::open(&db_path).unwrap(),
-        ));
+        let store = Database::new(monocode_core::store::Store::open(&db_path).unwrap());
         cx.update(|cx| install(store.clone(), cx));
         // Simulate another process/app renaming acc_a and deleting acc_b.
         {
@@ -1775,9 +1771,8 @@ mod tests {
     fn failed_identity_load_clears_loading_and_retries_after_backoff(
         cx: &mut gpui::TestAppContext,
     ) {
-        let store = Arc::new(std::sync::Mutex::new(
-            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
-        ));
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
         cx.update(|cx| install(store, cx));
         let data = cx.update(|cx| get(cx).unwrap());
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1828,9 +1823,7 @@ mod tests {
     ) {
         let dir = TempDir::new();
         let db_path = dir.path().join("monocode.db");
-        let store = Arc::new(std::sync::Mutex::new(
-            monocode_core::store::Store::open(&db_path).unwrap(),
-        ));
+        let store = Database::new(monocode_core::store::Store::open(&db_path).unwrap());
         cx.update(|cx| install(store.clone(), cx));
         let data = cx.update(|cx| get(cx).unwrap());
         let account = Account {
@@ -1890,9 +1883,8 @@ mod tests {
     fn idle_usage_clock_does_not_notify_without_changes_and_prunes_unwatched_keys(
         cx: &mut gpui::TestAppContext,
     ) {
-        let store = Arc::new(std::sync::Mutex::new(
-            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
-        ));
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
         cx.update(|cx| install(store, cx));
         let data = cx.update(|cx| get(cx).unwrap());
         let notifies = Arc::new(AtomicUsize::new(0));
@@ -1944,9 +1936,8 @@ mod tests {
     fn watched_keys_stay_alive_and_refresh_on_clock_while_ui_edits_do_not_notify_data(
         cx: &mut gpui::TestAppContext,
     ) {
-        let store = Arc::new(std::sync::Mutex::new(
-            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
-        ));
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
         cx.update(|cx| install(store, cx));
         let data = cx.update(|cx| get(cx).unwrap());
         let ui = cx.update(|cx| ui(cx).unwrap());
@@ -2013,9 +2004,7 @@ mod tests {
             store.save_provider_accounts(&book).unwrap();
             work
         };
-        let store = Arc::new(std::sync::Mutex::new(
-            monocode_core::store::Store::open(&db_path).unwrap(),
-        ));
+        let store = Database::new(monocode_core::store::Store::open(&db_path).unwrap());
         cx.update(|cx| install(store.clone(), cx));
         let data = cx.update(|cx| get(cx).unwrap());
         let selected = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -2065,9 +2054,8 @@ mod tests {
 
     #[gpui::test]
     fn removed_account_is_not_refetched_or_stuck_in_fetching(cx: &mut gpui::TestAppContext) {
-        let store = Arc::new(std::sync::Mutex::new(
-            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
-        ));
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
         cx.update(|cx| install(store.clone(), cx));
         let data = cx.update(|cx| get(cx).unwrap());
         let fetches = Arc::new(AtomicUsize::new(0));

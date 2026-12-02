@@ -3,8 +3,8 @@
 //! those globals, so the order below is the whole initialization story.
 use crate::{
     particle_text::GlyphRaster,
-    runtime::{Database, locked},
     settings::Preferences,
+    store::{Database, locked},
     workspace::Workspace,
 };
 use gpui::{App, Global};
@@ -57,9 +57,7 @@ pub(crate) fn install(
     raster: Option<GlyphRaster>,
     cx: &mut App,
 ) -> Services {
-    let store_dir = locked(store)
-        .ok()
-        .and_then(|store| store.data_dir().map(Path::to_path_buf));
+    let store_dir = store.data_dir().map(Path::to_path_buf);
     if let Some(dir) = &store_dir {
         cx.set_global(DataDir(dir.clone()));
     }
@@ -101,7 +99,6 @@ mod tests {
     use crate::shell::Shell;
     use gpui::{AppContext as _, TestAppContext};
     use monocode_core::store::Store;
-    use std::sync::Mutex;
 
     fn scratch() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -115,7 +112,7 @@ mod tests {
     #[gpui::test]
     fn assets_follow_the_selected_database(cx: &mut TestAppContext) {
         let dir = scratch();
-        let store: Database = Arc::new(Mutex::new(Store::open(&dir.join("chosen.db")).unwrap()));
+        let store = Database::new(Store::open(&dir.join("chosen.db")).unwrap());
         let prefs = Preferences::default();
         cx.update(|cx| {
             install(&store, &prefs, None, cx);
@@ -126,7 +123,7 @@ mod tests {
 
     #[gpui::test]
     fn install_provides_everything_a_shell_reads(cx: &mut TestAppContext) {
-        let store: Database = Arc::new(Mutex::new(Store::open(Path::new(":memory:")).unwrap()));
+        let store = Database::new(Store::open(Path::new(":memory:")).unwrap());
         let prefs = Preferences::default();
         cx.update(|cx| {
             install(&store, &prefs, None, cx);
@@ -139,7 +136,7 @@ mod tests {
 
     #[gpui::test]
     fn the_shell_receives_the_restored_workspace_instead_of_restoring_it(cx: &mut TestAppContext) {
-        let store: Database = Arc::new(Mutex::new(Store::open(Path::new(":memory:")).unwrap()));
+        let store = Database::new(Store::open(Path::new(":memory:")).unwrap());
         crate::workspace::RESTORES.with(|count| count.set(0));
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |window, cx| {

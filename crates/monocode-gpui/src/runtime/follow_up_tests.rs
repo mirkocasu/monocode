@@ -70,7 +70,7 @@ for line in sys.stdin:
             },
         )
         .unwrap();
-    let store = Arc::new(Mutex::new(store));
+    let store = Database::new(store);
     let worker_store = store.clone();
     let (updates, receive) = async_channel::bounded(64);
     let (controls, control_rx) = std::sync::mpsc::channel();

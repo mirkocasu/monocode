@@ -655,28 +655,21 @@ impl Shell {
                         this.delete_session(*id, window, cx);
                     }
                 }
-                Ok((this.group_writes.take(), this.store.clone()))
+                Ok(this.store.clone())
             });
-            let (deleting, store) = match pending {
-                Ok(Ok(pending)) => pending,
+            let store = match pending {
+                Ok(Ok(store)) => store,
                 Ok(Err(error)) => {
                     let _ = this.update(cx, |this, cx| this.finish_worktree_action(Err(error), cx));
                     return;
                 }
                 Err(_) => return,
             };
-            if let Some(task) = deleting {
-                task.await;
-            }
+            store.flush_writes().await;
             let worker_path = path.clone();
             let work = cx.background_executor().spawn(async move {
                 if delete_sessions {
-                    let store = locked(&store)?;
-                    let worktrees = store.session_worktrees()?;
-                    let kept = store.sessions()?.iter().any(|s| {
-                        let working_copy = worktrees.get(&s.id).and_then(|p| p.as_deref());
-                        is_equal_or_inside(working_copy.unwrap_or(&s.cwd), &worker_path)
-                    });
+                    let kept = store.read(|store| store.has_session_in_path(&worker_path))?;
                     if kept {
                         return Err(
                             "Some sessions could not be deleted, so the worktree was kept.".into(),
@@ -1251,7 +1244,7 @@ mod tests {
         let mut state = Workspace::default();
         state.open(summary.id);
         let saved = serde_json::to_string(&state).unwrap();
-        let database = Arc::new(Mutex::new(store));
+        let database = Database::new(store);
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |window, cx| {
                 cx.new(|cx| {

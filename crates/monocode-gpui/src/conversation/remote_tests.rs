@@ -11,7 +11,7 @@ fn conversation(cx: &mut TestAppContext) -> Entity<Conversation> {
     summary.cwd = "remote://remote-ui-tests/home/me/project".into();
     cx.update(|cx| {
         cx.new(|cx| {
-            let mut view = Conversation::new(summary, Arc::new(Mutex::new(store)), cx);
+            let mut view = Conversation::new(summary, Database::new(store), cx);
             view.loaded = true;
             view.remote_state.online = true;
             view.remote_state.capabilities =
@@ -255,7 +255,7 @@ impl HostFixture {
         let summary = store.register_remote_summary(&project, &initial).unwrap();
         Self {
             client,
-            store: Arc::new(Mutex::new(store)),
+            store: Database::new(store),
             summary,
             requests,
             stop,

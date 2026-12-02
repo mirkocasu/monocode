@@ -9,6 +9,17 @@ mod tests;
 mod window;
 pub use window::{HistoryPage, PAGE_TURNS};
 
+#[derive(Debug)]
+pub struct OpenedConversation {
+    pub transcript: Transcript,
+    pub settings: Option<Settings>,
+    pub receipts: TurnReceipts,
+    pub context: Option<Usage>,
+    pub follow_ups: crate::follow_up::State,
+    pub before: Option<i64>,
+    pub edits: Vec<String>,
+}
+
 use super::{desktop_contract, keys, sessions::started_caller, Reminder, Session, Store};
 use crate::{
     agent::{control, Settings, TurnReceipts},
@@ -39,23 +50,130 @@ pub(super) struct Shared {
     snapshots: RefCell<HashMap<i64, HistoryRevision>>,
     /// Cache changes of the open transaction, applied only once it commits.
     pending: RefCell<Vec<Refresh>>,
+    block_cache: RefCell<BlockCache>,
     /// The first block sequence of each indexed Mono's row numbering.
     windows: RefCell<HashMap<i64, i64>>,
     queues: RefCell<HashMap<i64, String>>,
     account_source: RefCell<Option<crate::accounts::Book>>,
     preferences: std::sync::Arc<crate::desktop_preferences::DesktopPreferences>,
     read_only: bool,
+    pub(super) read_cache: std::sync::Arc<super::ReadCache>,
     /// Which conversations are remote, valid while no write has touched either database.
     pub(super) remote_index: RefCell<Option<std::sync::Arc<super::remote::RemoteIndex>>>,
     #[cfg(test)]
     pub(super) remote_index_builds: std::cell::Cell<usize>,
+    #[cfg(test)]
+    pub(super) full_block_parses: std::cell::Cell<usize>,
+    #[cfg(test)]
+    pub(super) merged_blocks_count: std::cell::Cell<usize>,
+    #[cfg(test)]
+    pub(super) search_projected_sessions: std::cell::Cell<usize>,
+    #[cfg(test)]
+    pub(super) detach_agent_decodes: std::cell::Cell<usize>,
+    #[cfg(test)]
+    pub(super) sidecar_opens: std::cell::Cell<usize>,
 }
 
 /// What a committed write makes current, or no longer worth keeping.
 enum Refresh {
     Revision(i64, HistoryRevision),
+    CachedBlocks(i64, CachedSessionBlocks),
     Queue(i64, String),
     Forget(i64, String),
+}
+
+const MAX_BLOCK_CACHE: usize = 8;
+
+#[derive(Clone)]
+struct CachedBlock {
+    value: Value,
+    json: Option<String>,
+    rows_len: usize,
+    hash: [u8; 32],
+    is_user: bool,
+    is_draft: bool,
+    is_work_candidate: bool,
+}
+
+impl CachedBlock {
+    fn from_loaded(value: Value, rows_len: usize) -> Self {
+        let hash = HistoryRevision::block_hash(&value);
+        let is_user = desktop_contract::is_user(&value);
+        let is_draft = desktop_contract::is_draft(&value);
+        let is_work_candidate = crate::mono::work::is_candidate(&value);
+        Self {
+            value,
+            json: None,
+            rows_len,
+            hash,
+            is_user,
+            is_draft,
+            is_work_candidate,
+        }
+    }
+
+    fn from_value(value: Value) -> Result<Self, String> {
+        let json = encode(&value)?;
+        let rows_len = blocks::project_block(&value)?.len();
+        let hash = HistoryRevision::block_hash(&value);
+        let is_user = desktop_contract::is_user(&value);
+        let is_draft = desktop_contract::is_draft(&value);
+        let is_work_candidate = crate::mono::work::is_candidate(&value);
+        Ok(Self {
+            value,
+            json: Some(json),
+            rows_len,
+            hash,
+            is_user,
+            is_draft,
+            is_work_candidate,
+        })
+    }
+
+    fn ensure_json(&mut self) -> Result<&str, String> {
+        if self.json.is_none() {
+            self.json = Some(encode(&self.value)?);
+        }
+        Ok(self.json.as_deref().unwrap())
+    }
+}
+
+#[derive(Clone)]
+struct CachedSessionBlocks {
+    raw_json: String,
+    blocks: Vec<CachedBlock>,
+    revision: HistoryRevision,
+    work_stamp_absent: bool,
+}
+
+#[derive(Default)]
+struct BlockCache {
+    entries: HashMap<i64, CachedSessionBlocks>,
+    order: Vec<i64>,
+}
+
+impl BlockCache {
+    fn get(&mut self, id: i64) -> Option<CachedSessionBlocks> {
+        let entry = self.entries.get(&id)?.clone();
+        self.order.retain(|&existing| existing != id);
+        self.order.push(id);
+        Some(entry)
+    }
+
+    fn insert(&mut self, id: i64, entry: CachedSessionBlocks) {
+        self.order.retain(|&existing| existing != id);
+        self.order.push(id);
+        self.entries.insert(id, entry);
+        while self.order.len() > MAX_BLOCK_CACHE {
+            let oldest = self.order.remove(0);
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn remove(&mut self, id: i64) {
+        self.order.retain(|&existing| existing != id);
+        self.entries.remove(&id);
+    }
 }
 
 /// Both directions of the session identity map, so neither is a scan.
@@ -71,12 +189,20 @@ struct Ids {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HistoryRevision([u8; 32]);
 impl HistoryRevision {
-    fn of(blocks: &[Value]) -> Self {
-        let mut hash = Self::start(blocks.len());
-        for block in blocks {
-            Self::push(&mut hash, block);
+    fn block_hash(block: &Value) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        Self::push(&mut hash, block);
+        hash.finalize().into()
+    }
+    fn of_hashes(len: usize, hashes: impl Iterator<Item = [u8; 32]>) -> Self {
+        let mut hash = Self::start(len);
+        for item in hashes {
+            hash.update(item);
         }
         Self(hash.finalize().into())
+    }
+    fn of(blocks: &[Value]) -> Self {
+        Self::of_hashes(blocks.len(), blocks.iter().map(Self::block_hash))
     }
     fn start(len: usize) -> Sha256 {
         let mut hash = Sha256::new();
@@ -243,10 +369,24 @@ impl Store {
     ) -> Result<Self, String> {
         Self::open_with(path, read_only, Some(preferences))
     }
+    pub fn open_search_reader(
+        path: &Path,
+        preferences: std::sync::Arc<crate::desktop_preferences::DesktopPreferences>,
+    ) -> Result<Self, String> {
+        Self::open_internal(path, true, Some(preferences), false)
+    }
     fn open_with(
         path: &Path,
         read_only: bool,
         preferences: Option<std::sync::Arc<crate::desktop_preferences::DesktopPreferences>>,
+    ) -> Result<Self, String> {
+        Self::open_internal(path, read_only, preferences, true)
+    }
+    fn open_internal(
+        path: &Path,
+        read_only: bool,
+        preferences: Option<std::sync::Arc<crate::desktop_preferences::DesktopPreferences>>,
+        open_sidecar: bool,
     ) -> Result<Self, String> {
         let memory = path == Path::new(":memory:");
         let exists = !memory && path.exists();
@@ -292,7 +432,11 @@ impl Store {
                 ));
             }
         }
-        let sidecar = settings::open(path, read_only)?;
+        let sidecar = if open_sidecar {
+            settings::open(path, read_only)?
+        } else {
+            settings::volatile_empty()?
+        };
         let store = Self {
             conn,
             path: path.into(),
@@ -305,6 +449,7 @@ impl Store {
                 sidecar,
                 snapshots: RefCell::new(HashMap::new()),
                 pending: RefCell::new(Vec::new()),
+                block_cache: RefCell::new(BlockCache::default()),
                 windows: RefCell::new(HashMap::new()),
                 queues: RefCell::new(HashMap::new()),
                 account_source: RefCell::new(None),
@@ -317,14 +462,43 @@ impl Store {
                     )
                 }),
                 read_only,
+                read_cache: std::sync::Arc::new(super::ReadCache::default()),
                 remote_index: RefCell::new(None),
                 #[cfg(test)]
                 remote_index_builds: std::cell::Cell::new(0),
+                #[cfg(test)]
+                full_block_parses: std::cell::Cell::new(0),
+                #[cfg(test)]
+                merged_blocks_count: std::cell::Cell::new(0),
+                #[cfg(test)]
+                search_projected_sessions: std::cell::Cell::new(0),
+                #[cfg(test)]
+                detach_agent_decodes: std::cell::Cell::new(0),
+                #[cfg(test)]
+                sidecar_opens: std::cell::Cell::new(usize::from(open_sidecar)),
             },
         };
-        // Register only identities here. No blocks_json is read at startup.
-        store.register_all()?;
+        if open_sidecar {
+            // Register only identities here. No blocks_json is read at startup.
+            store.register_all()?;
+            if let Ok(entries) = settings::with_prefix(&store.shared.sidecar, keys::EDIT_RECOVERY) {
+                let reasons = entries
+                    .into_iter()
+                    .filter_map(|(k, v)| {
+                        let id = k.strip_prefix(keys::EDIT_RECOVERY)?.parse::<i64>().ok()?;
+                        Some((id, (!v.is_empty()).then_some(v)))
+                    })
+                    .collect();
+                store.shared.read_cache.set_all_edit_recovery(reasons);
+            }
+            if store.has_table("notes").unwrap_or(false) {
+                let _ = store.list_notes();
+            }
+        }
         Ok(store)
+    }
+    pub fn read_cache(&self) -> &std::sync::Arc<super::ReadCache> {
+        &self.shared.read_cache
     }
     /// Where native-only tables live: the sidecar beside the desktop
     /// database, which the desktop schema never sees.
@@ -336,6 +510,11 @@ impl Store {
     pub fn desktop_preferences(&self) -> &crate::desktop_preferences::DesktopPreferences {
         &self.shared.preferences
     }
+    pub fn desktop_preferences_arc(
+        &self,
+    ) -> &std::sync::Arc<crate::desktop_preferences::DesktopPreferences> {
+        &self.shared.preferences
+    }
 
     /// A WAL reader for background search, independent of the writer's mutex.
     /// In-memory fixture stores must continue using their original connection.
@@ -343,7 +522,7 @@ impl Store {
         if self.path == Path::new(":memory:") {
             return Ok(None);
         }
-        Self::open_with(&self.path, true, Some(self.shared.preferences.clone())).map(Some)
+        Self::open_search_reader(&self.path, self.shared.preferences.clone()).map(Some)
     }
 
     /// Resolve only a persisted identity; unlike CLI handle parsing this never
@@ -408,6 +587,7 @@ impl Store {
         }
         ids.persisted.insert(key, id.into());
         ids.handles.insert(id.into(), key);
+        self.shared.read_cache.register_id(key, id);
         Ok(key)
     }
     fn register_all(&self) -> Result<(), String> {
@@ -470,6 +650,14 @@ impl Store {
             match refresh {
                 Refresh::Revision(id, revision) => {
                     self.shared.snapshots.borrow_mut().insert(id, revision);
+                    self.shared.block_cache.borrow_mut().remove(id);
+                }
+                Refresh::CachedBlocks(id, cache) => {
+                    self.shared
+                        .snapshots
+                        .borrow_mut()
+                        .insert(id, cache.revision);
+                    self.shared.block_cache.borrow_mut().insert(id, cache);
                 }
                 Refresh::Queue(id, queue) => {
                     self.shared.queues.borrow_mut().insert(id, queue);
@@ -479,7 +667,9 @@ impl Store {
                     ids.persisted.remove(&id);
                     ids.handles.remove(&original);
                     drop(ids);
+                    self.shared.read_cache.forget_id(id, &original);
                     self.shared.snapshots.borrow_mut().remove(&id);
+                    self.shared.block_cache.borrow_mut().remove(id);
                     self.shared.queues.borrow_mut().remove(&id);
                     self.shared.windows.borrow_mut().remove(&id);
                 }
@@ -625,6 +815,10 @@ impl Store {
         sql(tx.commit())
     }
     pub(super) fn read_agent(&self, id: i64) -> Result<Option<Settings>, String> {
+        #[cfg(test)]
+        self.shared
+            .detach_agent_decodes
+            .set(self.shared.detach_agent_decodes.get() + 1);
         let fields = ["harness", "model", "model_settings", "runtime_mode"]
             .into_iter()
             .map(str::to_owned)
@@ -910,8 +1104,73 @@ impl Store {
                 [original],
                 |r| r.get(0),
             ))?;
+            #[cfg(test)]
+            self.shared
+                .full_block_parses
+                .set(self.shared.full_block_parses.get() + 1);
             parse(&raw)
         }
+    }
+    fn turn_receipt_from_block(
+        block: &Value,
+        rows: &[Row],
+        offset: usize,
+        root_turn: &mut Option<usize>,
+    ) -> Option<(usize, crate::agent::TurnInfo)> {
+        let prompt = rows.iter().rposition(Row::is_prompt)?;
+        let model = &block["turnModel"];
+        let duration = block["durationMs"].as_u64();
+        let started_at = turn_start(block);
+        let turn = offset + prompt + 1;
+        if started_at.is_some() {
+            *root_turn = Some(turn);
+        }
+        let joined_turn =
+            (block["role"] == "user" && block["sentAt"].is_number() && started_at.is_none())
+                .then_some(*root_turn)
+                .flatten();
+        let metrics = block
+            .get("turnMetrics")
+            .filter(|value| value.is_object())
+            .and_then(|value| serde_json::from_value(value.clone()).ok());
+        if model.is_object()
+            || duration.is_some()
+            || started_at.is_some()
+            || metrics.is_some()
+            || block["providerTurnId"].is_string()
+            || joined_turn.is_some()
+        {
+            Some((
+                turn,
+                crate::agent::TurnInfo {
+                    joined_turn,
+                    provider_turn_id: block["providerTurnId"].as_str().map(str::to_owned),
+                    provider: model["harness"].as_str().unwrap_or("").into(),
+                    model: model["name"].as_str().unwrap_or("").into(),
+                    model_id: model["id"].as_str().map(str::to_owned),
+                    duration_ms: duration.unwrap_or(0),
+                    duration_known: duration.is_some(),
+                    started_at,
+                    completed_at: started_at.and_then(|at| at.checked_add(duration.unwrap_or(0))),
+                    metrics,
+                },
+            ))
+        } else {
+            None
+        }
+    }
+    fn block_is_operator(block: &Value) -> bool {
+        block["role"] == "user"
+            && block["draft"] != true
+            && block["internal"] != true
+            && (block["monocode"] == true
+                || ["mono", "monocode"].into_iter().any(|command| {
+                    crate::composer::consume_command(
+                        block["text"].as_str().unwrap_or_default(),
+                        command,
+                    )
+                    .is_some()
+                }))
     }
     pub(super) fn load_local(&self, id: i64) -> Result<Transcript, String> {
         let original = self.persisted_session_id(id)?;
@@ -934,8 +1193,8 @@ impl Store {
                 }
                 let raw: String = sql(record.get(0))?;
                 let block: Value = parse(&raw)?;
-                HistoryRevision::push(&mut digest, &block);
-                rows.extend(blocks::project(std::slice::from_ref(&block))?);
+                digest.update(HistoryRevision::block_hash(&block));
+                rows.extend(blocks::project_block(&block)?);
             }
             self.shared
                 .snapshots
@@ -943,13 +1202,151 @@ impl Store {
                 .insert(id, HistoryRevision(digest.finalize().into()));
             return Ok(Transcript { rows });
         }
-        let blocks = self.session_blocks(id)?;
-        let rows = blocks::project(&blocks)?;
+        let raw: String = sql(self.conn.query_row(
+            "SELECT blocks_json FROM sessions WHERE id=?1",
+            [original],
+            |r| r.get(0),
+        ))?;
+        #[cfg(test)]
         self.shared
-            .snapshots
-            .borrow_mut()
-            .insert(id, HistoryRevision::of(&blocks));
+            .full_block_parses
+            .set(self.shared.full_block_parses.get() + 1);
+        let blocks: Vec<Value> = parse(&raw)?;
+        let mut rows = Vec::new();
+        let mut cached_blocks = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            let block_rows = blocks::project_block(&block)?;
+            cached_blocks.push(CachedBlock::from_loaded(block, block_rows.len()));
+            rows.extend(block_rows);
+        }
+        let revision =
+            HistoryRevision::of_hashes(cached_blocks.len(), cached_blocks.iter().map(|b| b.hash));
+        self.shared.snapshots.borrow_mut().insert(id, revision);
+        self.shared.block_cache.borrow_mut().insert(
+            id,
+            CachedSessionBlocks {
+                raw_json: raw,
+                blocks: cached_blocks,
+                revision,
+                work_stamp_absent: false,
+            },
+        );
         Ok(Transcript { rows })
+    }
+    pub(super) fn open_conversation_local(
+        &self,
+        id: i64,
+        include_edits: bool,
+    ) -> Result<OpenedConversation, String> {
+        let original = self.persisted_session_id(id)?;
+        let mut rows = Vec::new();
+        let mut receipts = HashMap::new();
+        let mut operator = false;
+        let mut root_turn = None;
+        let mut draft_hint: Option<(usize, Value)> = None;
+        let mut blob_blocks: Vec<Value> = Vec::new();
+        let before;
+        if let Some(from) = self.history_window(id, &original)? {
+            let mut query = sql(self.conn.prepare(
+                "SELECT block_json,(SELECT count(*) FROM mono_blocks WHERE session_id=?1 AND seq>=?2)
+                 FROM mono_blocks WHERE session_id=?1 AND seq>=?2 ORDER BY seq",
+            ))?;
+            let mut records = sql(query.query(params![original, from]))?;
+            let mut digest = HistoryRevision::start(0);
+            let mut first = true;
+            while let Some(record) = sql(records.next())? {
+                if first {
+                    digest = HistoryRevision::start(sql(record.get::<_, i64>(1))? as usize);
+                    first = false;
+                }
+                let raw: String = sql(record.get(0))?;
+                let block: Value = parse(&raw)?;
+                digest.update(HistoryRevision::block_hash(&block));
+                operator |= Self::block_is_operator(&block);
+                if draft_hint.is_none() && block["draft"] == true {
+                    draft_hint = Some((rows.len(), block.clone()));
+                }
+                let block_rows = blocks::project_block(&block)?;
+                if let Some((turn, info)) =
+                    Self::turn_receipt_from_block(&block, &block_rows, rows.len(), &mut root_turn)
+                {
+                    receipts.insert(turn, info);
+                }
+                rows.extend(block_rows);
+            }
+            self.shared
+                .snapshots
+                .borrow_mut()
+                .insert(id, HistoryRevision(digest.finalize().into()));
+            before = self.history_cursor(id)?;
+        } else {
+            let raw: String = sql(self.conn.query_row(
+                "SELECT blocks_json FROM sessions WHERE id=?1",
+                [original],
+                |r| r.get(0),
+            ))?;
+            #[cfg(test)]
+            self.shared
+                .full_block_parses
+                .set(self.shared.full_block_parses.get() + 1);
+            let blocks: Vec<Value> = parse(&raw)?;
+            let mut cached_blocks = Vec::with_capacity(blocks.len());
+            for block in &blocks {
+                operator |= Self::block_is_operator(block);
+                if draft_hint.is_none() && block["draft"] == true {
+                    draft_hint = Some((rows.len(), block.clone()));
+                }
+                let block_rows = blocks::project_block(block)?;
+                if let Some((turn, info)) =
+                    Self::turn_receipt_from_block(block, &block_rows, rows.len(), &mut root_turn)
+                {
+                    receipts.insert(turn, info);
+                }
+                cached_blocks.push(CachedBlock::from_loaded(block.clone(), block_rows.len()));
+                rows.extend(block_rows);
+            }
+            let revision = HistoryRevision::of_hashes(
+                cached_blocks.len(),
+                cached_blocks.iter().map(|b| b.hash),
+            );
+            self.shared.snapshots.borrow_mut().insert(id, revision);
+            self.shared.block_cache.borrow_mut().insert(
+                id,
+                CachedSessionBlocks {
+                    raw_json: raw,
+                    blocks: cached_blocks,
+                    revision,
+                    work_stamp_absent: false,
+                },
+            );
+            blob_blocks = blocks;
+            before = None;
+        }
+        let follow_ups = self.follow_ups_from_blocks(
+            id,
+            &blob_blocks,
+            draft_hint.as_ref().map(|(at, b)| (*at, b)),
+        )?;
+        let mut settings = self.agent_settings(id)?;
+        if let Some(settings) = settings.as_mut() {
+            settings.operator_enabled |= operator;
+        }
+        let context = self.context_usage(id)?;
+        let _ = self.edit_recovery_reason(id)?;
+        let edits = if include_edits {
+            self.restored_session_edits(id, &rows)?
+        } else {
+            Vec::new()
+        };
+        Ok(OpenedConversation {
+            transcript: Transcript { rows },
+            settings,
+            receipts,
+            context,
+            follow_ups,
+            before,
+            edits,
+        })
     }
     /// A new Mono card carries the session's UI handle; the desktop schema
     /// names the session by its own id.
@@ -1124,7 +1521,160 @@ impl Store {
         start: usize,
         rows: &[Row],
     ) -> Result<(), String> {
-        self.write_rows_with(id, start, rows, |_| Ok(()))
+        self.transaction(|| {
+            let original = self.persisted_session_id(id)?;
+            if self.history_window(id, &original)?.is_some() {
+                return self.write_rows_with(id, start, rows, |_| Ok(()));
+            }
+            let raw: String = sql(self.conn.query_row(
+                "SELECT blocks_json FROM sessions WHERE id=?1",
+                [&original],
+                |r| r.get(0),
+            ))?;
+            let cached = self
+                .shared
+                .block_cache
+                .borrow_mut()
+                .get(id)
+                .filter(|c| c.raw_json == raw);
+            let Some(mut cached) = cached else {
+                #[cfg(test)]
+                self.shared
+                    .full_block_parses
+                    .set(self.shared.full_block_parses.get() + 1);
+                let current: Vec<Value> = parse(&raw)?;
+                if self
+                    .shared
+                    .snapshots
+                    .borrow()
+                    .get(&id)
+                    .is_some_and(|revision| !revision.matches(&current))
+                {
+                    return Err("This conversation changed in another window. Reopen it before saving; its data was preserved.".into());
+                }
+                #[cfg(test)]
+                self.shared
+                    .merged_blocks_count
+                    .set(self.shared.merged_blocks_count.get() + current.len());
+                let mut next = blocks::merge(&current, start, rows)?;
+                self.restore_card_sessions(&mut next[current.len()..]);
+                let mut cached_blocks = Vec::with_capacity(next.len());
+                for block in next {
+                    cached_blocks.push(CachedBlock::from_value(block)?);
+                }
+                return self.commit_cached_blob(id, cached_blocks, !rows.is_empty(), false);
+            };
+            let mut prefix_blocks = 0usize;
+            let mut prefix_rows = 0usize;
+            for block in &cached.blocks {
+                if prefix_rows + block.rows_len > start {
+                    break;
+                }
+                prefix_rows += block.rows_len;
+                prefix_blocks += 1;
+            }
+            if prefix_blocks > 0
+                && rows
+                    .first()
+                    .is_some_and(|r| r.role == crate::transcript::Role::Attachments)
+            {
+                prefix_blocks -= 1;
+                prefix_rows -= cached.blocks[prefix_blocks].rows_len;
+            }
+            let tail_values: Vec<Value> = cached.blocks[prefix_blocks..]
+                .iter()
+                .map(|b| b.value.clone())
+                .collect();
+            #[cfg(test)]
+            self.shared
+                .merged_blocks_count
+                .set(self.shared.merged_blocks_count.get() + tail_values.len());
+            let mut merged_tail = blocks::merge(&tail_values, start - prefix_rows, rows)?;
+            self.restore_card_sessions(&mut merged_tail[tail_values.len()..]);
+            let had_work = cached.blocks.iter().any(|b| b.is_work_candidate);
+            let old_tail = cached.blocks.split_off(prefix_blocks);
+            for (ix, val) in merged_tail.into_iter().enumerate() {
+                if let Some(old) = old_tail.get(ix).filter(|old| old.value == val) {
+                    cached.blocks.push(old.clone());
+                } else {
+                    cached.blocks.push(CachedBlock::from_value(val)?);
+                }
+            }
+            self.commit_cached_blob(
+                id,
+                cached.blocks,
+                !rows.is_empty(),
+                cached.work_stamp_absent && !had_work,
+            )
+        })
+    }
+    fn commit_cached_blob(
+        &self,
+        id: i64,
+        mut blocks: Vec<CachedBlock>,
+        bump_updated_at: bool,
+        skip_work_stamp_if_empty: bool,
+    ) -> Result<(), String> {
+        let mut total_len = 2 + blocks.len().saturating_sub(1);
+        for block in &mut blocks {
+            total_len += block.ensure_json()?.len();
+        }
+        let mut encoded = String::with_capacity(total_len);
+        encoded.push('[');
+        for (ix, block) in blocks.iter().enumerate() {
+            if ix > 0 {
+                encoded.push(',');
+            }
+            encoded.push_str(block.json.as_deref().unwrap());
+        }
+        encoded.push(']');
+        let has_user = blocks.iter().any(|b| b.is_user);
+        let is_draft = blocks.iter().any(|b| b.is_draft);
+        let has_work = blocks.iter().any(|b| b.is_work_candidate);
+        let revision = HistoryRevision::of_hashes(blocks.len(), blocks.iter().map(|b| b.hash));
+        self.patch(id, &[("blocks_json", json!(encoded))])?;
+        self.patch_available(
+            id,
+            &[
+                ("has_user_message", json!(has_user)),
+                ("is_draft", json!(is_draft)),
+            ],
+        )?;
+        let work_stamp_absent = if skip_work_stamp_if_empty && !has_work {
+            true
+        } else if !has_work {
+            let key = keys::work_stamp(id);
+            let previous = self.setting(&key)?;
+            if let Some(previous) = previous {
+                self.stamp_work_from_raw(id, &key, &previous, "")?;
+                false
+            } else {
+                true
+            }
+        } else {
+            let work: String = blocks
+                .iter()
+                .filter(|b| b.is_work_candidate)
+                .map(|b| b.json.as_deref().unwrap())
+                .collect();
+            let key = keys::work_stamp(id);
+            let previous = self.setting(&key)?.unwrap_or_default();
+            self.stamp_work_from_raw(id, &key, &previous, &work)?;
+            false
+        };
+        if bump_updated_at {
+            self.patch(id, &[("updated_at", json!(crate::time::now_ms()))])?;
+        }
+        self.shared.pending.borrow_mut().push(Refresh::CachedBlocks(
+            id,
+            CachedSessionBlocks {
+                raw_json: encoded,
+                blocks,
+                revision,
+                work_stamp_absent,
+            },
+        ));
+        Ok(())
     }
     /// Merges `rows` into the history and stores it, after `adjust` has changed
     /// the merged blocks or the session's other columns, in the same write.
@@ -1421,8 +1971,23 @@ impl Store {
         main: &str,
     ) -> Result<Vec<(Session, Settings)>, String> {
         self.transaction(|| {
+            let has_worktree_col = self.has_column("worktree_cwd");
+            let worktrees = if has_worktree_col {
+                Some(self.session_worktrees()?)
+            } else {
+                None
+            };
             let mut out = Vec::new();
             for mut session in self.local_sessions()? {
+                if let Some(worktrees) = &worktrees {
+                    let execution = worktrees
+                        .get(&session.id)
+                        .and_then(|p| p.as_deref())
+                        .unwrap_or(&session.cwd);
+                    if !crate::util::paths::is_equal_or_inside(execution, path) {
+                        continue;
+                    }
+                }
                 let mut settings = self.read_agent(session.id)?.unwrap_or_default();
                 let execution = settings.worktree_cwd.as_deref().unwrap_or(&session.cwd);
                 if !crate::util::paths::is_equal_or_inside(execution, path) {
@@ -1464,6 +2029,12 @@ impl Store {
             .conn
             .progress_handler(2000, Some(move || flag.load(Ordering::Acquire))))?;
         let matcher = crate::search::LiteralMatcher::new(query);
+        let query_lower = query.to_lowercase();
+        let can_prefilter = !query_lower.is_empty()
+            && !query_lower
+                .chars()
+                .any(|c| matches!(c, '"' | '\\' | '\n' | '\r' | '\t') || c.is_control())
+            && !might_match_synthetic_tool_label(&query_lower);
         let result = (|| {
             let summaries = self.local_sessions()?;
             let mut hits = Vec::new();
@@ -1476,7 +2047,38 @@ impl Store {
                 if cancel.load(Ordering::Acquire) {
                     return Ok((Vec::new(), false));
                 }
-                let rows = blocks::project(&self.all_blocks(summary.id)?)?;
+                let original = self.persisted_session_id(summary.id)?;
+                let blocks = if self.is_indexed(&original)? {
+                    if can_prefilter {
+                        let matched: bool = sql(self.conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM mono_blocks WHERE session_id=?1 AND instr(search_text,?2)>0)",
+                            params![&original, &query_lower],
+                            |r| r.get(0),
+                        ))?;
+                        if !matched {
+                            continue;
+                        }
+                    }
+                    self.indexed_blocks(&original, 0, i64::MAX)?
+                } else {
+                    let raw: String = sql(self.conn.query_row(
+                        "SELECT blocks_json FROM sessions WHERE id=?1",
+                        [&original],
+                        |r| r.get(0),
+                    ))?;
+                    if can_prefilter
+                        && !raw.contains("\\u")
+                        && !contains_ignore_case(&raw, query, &query_lower)
+                    {
+                        continue;
+                    }
+                    parse(&raw)?
+                };
+                #[cfg(test)]
+                self.shared
+                    .search_projected_sessions
+                    .set(self.shared.search_projected_sessions.get() + 1);
+                let rows = blocks::project(&blocks)?;
                 let mut ix = 0;
                 while ix < rows.len() {
                     if cancel.load(Ordering::Acquire) {
@@ -1527,5 +2129,40 @@ impl Store {
         } else {
             result
         }
+    }
+}
+
+fn might_match_synthetic_tool_label(query_lower: &str) -> bool {
+    const LABELS: [&str; 17] = [
+        "read",
+        "write",
+        "edit",
+        "grep",
+        "bash",
+        "run",
+        "find",
+        "research",
+        "search",
+        "tool",
+        "agent",
+        "tasks",
+        "update_plan",
+        "subagent",
+        "terminal",
+        "web",
+        "command",
+    ];
+    LABELS.iter().any(|label| label.contains(query_lower))
+}
+
+fn contains_ignore_case(haystack: &str, query: &str, query_lower: &str) -> bool {
+    if query.is_ascii() {
+        let needle = query.as_bytes();
+        haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+    } else {
+        haystack.to_lowercase().contains(query_lower)
     }
 }

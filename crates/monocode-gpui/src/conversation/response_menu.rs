@@ -393,7 +393,6 @@ mod tests {
     use gpui::{TestAppContext, WindowHandle};
     use monocode_core::store::Store;
     use monocode_core::transcript::Role as RowRole;
-    use std::sync::Mutex;
 
     fn conversation(cx: &mut TestAppContext) -> WindowHandle<Conversation> {
         let store = Store::open(Path::new(":memory:")).unwrap();
@@ -403,7 +402,7 @@ mod tests {
             crate::popover::bind(cx);
             cx.set_reduce_motion(true);
             cx.open_window(Default::default(), |_, cx| {
-                cx.new(|cx| Conversation::new(summary, Arc::new(Mutex::new(store)), cx))
+                cx.new(|cx| Conversation::new(summary, Database::new(store), cx))
             })
             .unwrap()
         });

@@ -325,21 +325,18 @@ impl Monos {
                             summary,
                             settings,
                             fresh,
-                        } = app::start_session(
-                            &store,
-                            app::Start {
-                                input: &input,
-                                prompt: &prompt,
-                                project: &project,
-                                kind,
-                                source_provider: &source_provider,
-                                settings,
-                                caller,
-                                request: &request,
-                                fingerprint: &fingerprint,
-                                link_caller: false,
-                            },
-                        )?;
+                        } = store.app_start_session(app::Start {
+                            input: &input,
+                            prompt: &prompt,
+                            project: &project,
+                            kind,
+                            source_provider: &source_provider,
+                            settings,
+                            caller,
+                            request: &request,
+                            fingerprint: &fingerprint,
+                            link_caller: false,
+                        })?;
                         let value =
                             json!({"sessionId":summary.id,"accepted":true,"project":project});
                         // A request that already started its session (its
@@ -893,8 +890,8 @@ if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=ena
                 children
                     .into_iter()
                     .map(|(id, title)| {
-                        let rows = locked(&store)
-                            .and_then(|db| db.load(id))
+                        let rows = store
+                            .read(|db| db.load(id))
                             .map(|t| monocode_core::response::prose(&t.rows))
                             .unwrap_or_else(|_| "Session was removed".into());
                         format!(

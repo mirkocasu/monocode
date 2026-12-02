@@ -16,8 +16,22 @@ use std::{
 
 impl Store {
     pub fn follow_ups(&self, session: i64) -> Result<State, String> {
+        if session < 0 {
+            let mut state = self.recovery_state(session)?;
+            state.paused = !state.messages.is_empty();
+            return Ok(state);
+        }
+        let blocks = self.session_blocks(session)?;
+        self.follow_ups_from_blocks(session, &blocks, None)
+    }
+    pub(super) fn follow_ups_from_blocks(
+        &self,
+        session: i64,
+        blocks: &[Value],
+        draft_at_hint: Option<(usize, &Value)>,
+    ) -> Result<State, String> {
         let mut state = if session >= 0 {
-            self.read_follow_ups(session)?
+            self.read_follow_ups_from_blocks(session, blocks, draft_at_hint)?
         } else {
             self.recovery_state(session)?
         };
@@ -27,7 +41,7 @@ impl Store {
             .chain(&state.draft)
             .map(|message| message.id.as_str())
             .collect();
-        let delivered = self.delivered_messages(session, &ids)?;
+        let delivered = self.delivered_messages_with_blocks(session, &ids, Some(blocks))?;
         state
             .messages
             .retain(|message| !delivered.contains(&message.id));
@@ -58,6 +72,14 @@ impl Store {
         session: i64,
         messages: &[&str],
     ) -> Result<HashSet<String>, String> {
+        self.delivered_messages_with_blocks(session, messages, None)
+    }
+    fn delivered_messages_with_blocks(
+        &self,
+        session: i64,
+        messages: &[&str],
+        cached_blocks: Option<&[Value]>,
+    ) -> Result<HashSet<String>, String> {
         // A remote transcript belongs to its host, which keeps its own receipts.
         if session < 0 || messages.is_empty() {
             return Ok(HashSet::new());
@@ -65,8 +87,15 @@ impl Store {
         let original = self.persisted_session_id(session)?;
         if !self.is_indexed(&original)? {
             let wanted: HashSet<&str> = messages.iter().copied().collect();
-            return Ok(self
-                .session_blocks(session)?
+            let owned_blocks;
+            let blocks = match cached_blocks {
+                Some(blocks) => blocks,
+                None => {
+                    owned_blocks = self.session_blocks(session)?;
+                    &owned_blocks
+                }
+            };
+            return Ok(blocks
                 .iter()
                 .filter_map(|block| block["appRequestId"].as_str())
                 .filter(|id| wanted.contains(id))
@@ -121,14 +150,24 @@ impl Store {
             .transpose()?
             .unwrap_or_default())
     }
-    fn read_follow_ups(&self, id: i64) -> Result<State, String> {
+    fn read_follow_ups_from_blocks(
+        &self,
+        id: i64,
+        blocks: &[Value],
+        draft_at_hint: Option<(usize, &Value)>,
+    ) -> Result<State, String> {
         let raw = self.stored_queue(id)?;
         let mut state = self.recovery_state(id)?;
         self.note_queue_read(id, &raw);
         state.messages = parse::<Vec<Value>>(&raw)?.iter().map(message).collect();
-        let blocks = self.session_blocks(id)?;
         state.draft = None;
-        if let Some((at, block)) = blocks.iter().enumerate().find(|(_, b)| b["draft"] == true) {
+        if let Some((row_at, block)) = draft_at_hint {
+            let mut draft = message(block);
+            draft.at = row_at;
+            state.draft = Some(draft);
+        } else if let Some((at, block)) =
+            blocks.iter().enumerate().find(|(_, b)| b["draft"] == true)
+        {
             let mut draft = message(block);
             draft.at = blocks::project(&blocks[..at])?.len();
             state.draft = Some(draft);

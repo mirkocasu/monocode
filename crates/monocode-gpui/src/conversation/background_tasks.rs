@@ -277,7 +277,6 @@ mod tests {
     use super::*;
     use gpui::{TestAppContext, VisualTestContext};
     use monocode_core::store::Store;
-    use std::sync::Mutex;
 
     fn task(id: &str, agent: bool) -> BackgroundTask {
         BackgroundTask {
@@ -306,7 +305,7 @@ mod tests {
             ));
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
-                    let mut view = Conversation::new(summary, Arc::new(Mutex::new(store)), cx);
+                    let mut view = Conversation::new(summary, Database::new(store), cx);
                     view.loaded = true;
                     view.summary.has_messages = true;
                     view.busy = true;
@@ -350,7 +349,7 @@ mod tests {
             cx.set_reduce_motion(true);
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
-                    let mut view = Conversation::new(summary, Arc::new(Mutex::new(store)), cx);
+                    let mut view = Conversation::new(summary, Database::new(store), cx);
                     view.loaded = true;
                     view.summary.has_messages = true;
                     view.set_background(vec![task("dev", false)], cx);

@@ -105,7 +105,7 @@ impl Drop for GitJob {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Target {
     Session(i64),
     Mono(String),
@@ -228,15 +228,119 @@ fn string(params: &Value, key: &str) -> Option<String> {
     params[key].as_str().map(str::to_owned)
 }
 
+#[allow(clippy::type_complexity)]
+fn mobile_models_context(
+    shell: &Shell,
+    cwd: &str,
+    cx: &App,
+) -> (
+    Vec<String>,
+    Vec<Value>,
+    serde_json::Map<String, Value>,
+    Vec<(Kind, monocode_core::accounts::Profile)>,
+) {
+    let hidden = hidden_providers(&shell.workspace.preferences, cwd);
+    let center = crate::accounts::get(cx).map(|c| c.read(cx));
+    let account_kinds: Vec<Kind> = Kind::ALL
+        .into_iter()
+        .filter(|k| monocode_core::accounts::supports_profiles(*k))
+        .collect();
+    let accounts: Vec<Value> = center
+        .map(|center| {
+            account_kinds
+                .iter()
+                .flat_map(|kind| center.accounts(*kind))
+                .map(|a| {
+                    let mut value = json!({"id": a.id, "provider": a.provider, "label": a.label});
+                    if a.id == monocode_core::accounts::DEFAULT {
+                        value["isDefault"] = json!(true);
+                    }
+                    value
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let selected: serde_json::Map<String, Value> = account_kinds
+        .iter()
+        .map(|k| {
+            (
+                k.id().to_owned(),
+                json!(center.map(|c| c.selected_id(*k, cwd)).unwrap_or_default()),
+            )
+        })
+        .collect();
+    let profiles: Vec<(Kind, monocode_core::accounts::Profile)> = Kind::ALL
+        .into_iter()
+        .map(|k| {
+            let profile = center.map(|c| c.selected(k, cwd)).unwrap_or_default();
+            (k, profile)
+        })
+        .collect();
+    (hidden, accounts, selected, profiles)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_mobile_models_payload(
+    kind: Kind,
+    model: Option<String>,
+    settings: HashMap<String, String>,
+    access: AccessMode,
+    account: Option<String>,
+    hidden: Vec<String>,
+    accounts: Vec<Value>,
+    selected: serde_json::Map<String, Value>,
+    profiles: Vec<(Kind, monocode_core::accounts::Profile)>,
+) -> Value {
+    let account = account.filter(|_| monocode_core::accounts::supports_profiles(kind));
+    let harnesses: Vec<Kind> = profiles
+        .iter()
+        .map(|(k, _)| *k)
+        .filter(|k| !hidden.iter().any(|h| h == k.id()))
+        .filter(|k| monocode_core::provider::resolve(*k).is_some())
+        .collect();
+    let mut current_model = mobile_catalog::model_id(kind, model.as_deref());
+    let models: Vec<Value> = profiles
+        .iter()
+        .filter(|(k, _)| harnesses.contains(k))
+        .flat_map(|(k, profile)| {
+            let rows = monocode_core::catalog::models_for_blocking(*k, profile).unwrap_or_default();
+            if *k == kind {
+                current_model = mobile_catalog::current_model_id(kind, model.as_deref(), &rows);
+            }
+            rows.into_iter().map(move |m| catalog_model(*k, m))
+        })
+        .collect();
+    let mut current = json!({
+        "harness": kind.id(),
+        "model": current_model,
+        "modelSettings": settings,
+        "runtimeMode": access.id(),
+    });
+    if let Some(account) = account {
+        current["providerAccountId"] = json!(account);
+    }
+    json!({
+        "harnesses": harnesses.iter().map(|k| json!({"id": k.id(), "label": k.label()})).collect::<Vec<_>>(),
+        "models": models,
+        "runtimeModes": crate::conversation::mobile_access_modes()
+            .map(|(id, label, hint)| json!({"id": id, "label": label, "hint": hint}))
+            .collect::<Vec<_>>(),
+        "accounts": accounts,
+        "selectedAccounts": selected,
+        "current": current,
+    })
+}
+
 impl Shell {
     pub(super) fn init_mobile_host(&mut self, cx: &mut Context<Self>) {
         // GPUI's deterministic executor cannot be woken by the link's threads.
         if cx.is_test() {
             return;
         }
-        let Some(path) = locked(&self.store)
-            .ok()
-            .and_then(|store| store.data_dir().map(|dir| dir.join("mobile-access.json")))
+        let Some(path) = self
+            .store
+            .data_dir()
+            .map(|dir| dir.join("mobile-access.json"))
         else {
             return;
         };
@@ -779,7 +883,7 @@ impl Shell {
             .iter()
             .find(|(_, persisted)| *persisted == id)
             .map(|(id, _)| *id)
-            .or_else(|| locked(&self.store).ok()?.resolve_existing_session_id(id))
+            .or_else(|| self.store.resolve_existing_session_id_cached(id))
             .filter(|id| self.session_summaries.contains_key(id))
             .ok_or("Session is no longer available")?;
         Ok(Target::Session(session))
@@ -871,9 +975,9 @@ impl Shell {
         if let Some(value) = self.mobile.ids.get(&id) {
             return value.clone();
         }
-        let value = locked(&self.store)
-            .ok()
-            .and_then(|store| store.persisted_session_id(id).ok())
+        let value = self
+            .store
+            .persisted_session_id_cached(id)
             .unwrap_or_else(|| id.to_string());
         self.mobile.ids.insert(id, value.clone());
         value
@@ -1229,7 +1333,7 @@ impl Shell {
                     launches,
                 }));
             };
-            let rows = RemoteSessions::new(store.clone()).load(id)?.rows;
+            let rows = store.remote().load(id)?.rows;
             let store = locked(&store)?;
             let history = store.history_before(id)?;
             let settings = store.agent_settings(id)?.unwrap_or_default();
@@ -2098,8 +2202,26 @@ impl Shell {
     /// shows, their models and settings, the permission modes, the accounts,
     /// and what the conversation or a new session in the project runs with.
     fn mobile_models(&mut self, request: Request, cx: &mut Context<Self>) {
+        enum ResolvedTarget {
+            Ready {
+                cwd: String,
+                kind: Kind,
+                model: Option<String>,
+                settings: HashMap<String, String>,
+                access: AccessMode,
+                account: Option<String>,
+            },
+            SavedSession {
+                id: i64,
+                cwd: String,
+                kind: Kind,
+            },
+            SavedMono {
+                id: i64,
+            },
+        }
         let params = request.params.clone();
-        let current = match string(&params, "conversationId") {
+        let resolved = match string(&params, "conversationId") {
             Some(conversation) => self.mobile_target(&conversation, cx).and_then(|target| {
                 let view = match &target {
                     Target::Session(id) => self.sessions.get(id).cloned(),
@@ -2110,14 +2232,14 @@ impl Shell {
                 match view {
                     Some(view) => {
                         let v = view.read(cx);
-                        Ok((
-                            v.summary.cwd.clone(),
-                            Kind::from_id(&v.summary.provider),
-                            v.mobile_model().map(str::to_owned),
-                            v.mobile_model_settings(),
-                            v.settings.access,
-                            Some(v.settings.account.id.clone()),
-                        ))
+                        Ok(ResolvedTarget::Ready {
+                            cwd: v.summary.cwd.clone(),
+                            kind: Kind::from_id(&v.summary.provider),
+                            model: v.mobile_model().map(str::to_owned),
+                            settings: v.mobile_model_settings(),
+                            access: v.settings.access,
+                            account: Some(v.settings.account.id.clone()),
+                        })
                     }
                     None => match target {
                         Target::Session(id) => {
@@ -2125,16 +2247,11 @@ impl Shell {
                                 .session_summaries
                                 .get(&id)
                                 .ok_or("Session is no longer available")?;
-                            let settings =
-                                locked(&self.store)?.agent_settings(id)?.unwrap_or_default();
-                            Ok((
-                                summary.cwd.clone(),
-                                Kind::from_id(&summary.provider),
-                                settings.model.clone(),
-                                mobile_settings_of(&settings),
-                                settings.access,
-                                Some(settings.account.id.clone()),
-                            ))
+                            Ok(ResolvedTarget::SavedSession {
+                                id,
+                                cwd: summary.cwd.clone(),
+                                kind: Kind::from_id(&summary.provider),
+                            })
                         }
                         // Not open here: what its saved conversation runs with.
                         Target::Mono(mono) => {
@@ -2145,23 +2262,15 @@ impl Shell {
                                 .ok_or(
                                     "This conversation is still opening on desktop; try again",
                                 )?;
-                            let store = locked(&self.store)?;
-                            let (cwd, provider) = match self.session_summaries.get(&id) {
-                                Some(summary) => (summary.cwd.clone(), summary.provider.clone()),
-                                None => store
-                                    .session(id)?
-                                    .map(|s| (s.cwd, s.provider))
-                                    .ok_or("Session is no longer available")?,
-                            };
-                            let settings = store.agent_settings(id)?.unwrap_or_default();
-                            Ok((
-                                cwd,
-                                Kind::from_id(&provider),
-                                settings.model.clone(),
-                                mobile_settings_of(&settings),
-                                settings.access,
-                                Some(settings.account.id.clone()),
-                            ))
+                            if let Some(summary) = self.session_summaries.get(&id) {
+                                Ok(ResolvedTarget::SavedSession {
+                                    id,
+                                    cwd: summary.cwd.clone(),
+                                    kind: Kind::from_id(&summary.provider),
+                                })
+                            } else {
+                                Ok(ResolvedTarget::SavedMono { id })
+                            }
                         }
                     },
                 }
@@ -2174,95 +2283,103 @@ impl Shell {
                     if let Some(effort) = crate::pickers::preferred_effort(kind.id(), cx) {
                         settings.insert("effort".into(), effort);
                     }
-                    (cwd, kind, model, settings, access, None)
+                    ResolvedTarget::Ready {
+                        cwd,
+                        kind,
+                        model,
+                        settings,
+                        access,
+                        account: None,
+                    }
                 }),
         };
-        let (cwd, kind, model, settings, access, account) = match current {
-            Ok(current) => current,
+        let resolved = match resolved {
+            Ok(resolved) => resolved,
             Err(error) => return request.reply(Err(error)),
         };
-        let hidden = hidden_providers(&self.workspace.preferences, &cwd);
-        let center = crate::accounts::get(cx).map(|c| c.read(cx));
-        let account_kinds: Vec<Kind> = Kind::ALL
-            .into_iter()
-            .filter(|k| monocode_core::accounts::supports_profiles(*k))
-            .collect();
-        let accounts: Vec<Value> = center
-            .map(|center| {
-                account_kinds
-                    .iter()
-                    .flat_map(|kind| center.accounts(*kind))
-                    .map(|a| {
-                        let mut value =
-                            json!({"id": a.id, "provider": a.provider, "label": a.label});
-                        if a.id == monocode_core::accounts::DEFAULT {
-                            value["isDefault"] = json!(true);
-                        }
-                        value
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let selected: serde_json::Map<String, Value> = account_kinds
-            .iter()
-            .map(|k| {
-                (
-                    k.id().to_owned(),
-                    json!(center.map(|c| c.selected_id(*k, &cwd)).unwrap_or_default()),
-                )
-            })
-            .collect();
-        let profiles: Vec<(Kind, monocode_core::accounts::Profile)> = Kind::ALL
-            .into_iter()
-            .map(|k| {
-                let profile = center.map(|c| c.selected(k, &cwd)).unwrap_or_default();
-                (k, profile)
-            })
-            .collect();
-        let account = account.filter(|_| monocode_core::accounts::supports_profiles(kind));
-        let work = cx.background_executor().spawn(async move {
-            let harnesses: Vec<Kind> = profiles
-                .iter()
-                .map(|(k, _)| *k)
-                .filter(|k| !hidden.iter().any(|h| h == k.id()))
-                .filter(|k| monocode_core::provider::resolve(*k).is_some())
-                .collect();
-            let mut current_model = mobile_catalog::model_id(kind, model.as_deref());
-            let models: Vec<Value> = profiles
-                .iter()
-                .filter(|(k, _)| harnesses.contains(k))
-                .flat_map(|(k, profile)| {
-                    let rows = monocode_core::catalog::models_for_blocking(*k, profile).unwrap_or_default();
-                    if *k == kind {
-                        current_model = mobile_catalog::current_model_id(kind, model.as_deref(), &rows);
-                    }
-                    rows
-                        .into_iter()
-                        .map(move |m| catalog_model(*k, m))
-                })
-                .collect();
-            let mut current = json!({
-                "harness": kind.id(),
-                "model": current_model,
-                "modelSettings": settings,
-                "runtimeMode": access.id(),
-            });
-            if let Some(account) = account {
-                current["providerAccountId"] = json!(account);
+        let store = self.store.clone();
+        match resolved {
+            ResolvedTarget::Ready {
+                cwd,
+                kind,
+                model,
+                settings,
+                access,
+                account,
+            } => {
+                let (hidden, accounts, selected, profiles) = mobile_models_context(self, &cwd, cx);
+                let work = cx.background_executor().spawn(async move {
+                    Ok(build_mobile_models_payload(
+                        kind, model, settings, access, account, hidden, accounts, selected,
+                        profiles,
+                    ))
+                });
+                cx.spawn(async move |_, _| request.reply(work.await))
+                    .detach();
             }
-            json!({
-                "harnesses": harnesses.iter().map(|k| json!({"id": k.id(), "label": k.label()})).collect::<Vec<_>>(),
-                "models": models,
-                "runtimeModes": crate::conversation::mobile_access_modes()
-                    .map(|(id, label, hint)| json!({"id": id, "label": label, "hint": hint}))
-                    .collect::<Vec<_>>(),
-                "accounts": accounts,
-                "selectedAccounts": selected,
-                "current": current,
-            })
-        });
-        cx.spawn(async move |_, _| request.reply(Ok(work.await)))
-            .detach();
+            ResolvedTarget::SavedSession { id, cwd, kind } => {
+                let (hidden, accounts, selected, profiles) = mobile_models_context(self, &cwd, cx);
+                let work = cx.background_executor().spawn(async move {
+                    let settings = store.read(|s| s.agent_settings(id))?.unwrap_or_default();
+                    Ok(build_mobile_models_payload(
+                        kind,
+                        settings.model.clone(),
+                        mobile_settings_of(&settings),
+                        settings.access,
+                        Some(settings.account.id.clone()),
+                        hidden,
+                        accounts,
+                        selected,
+                        profiles,
+                    ))
+                });
+                cx.spawn(async move |_, _| request.reply(work.await))
+                    .detach();
+            }
+            ResolvedTarget::SavedMono { id } => {
+                cx.spawn(async move |this, cx| {
+                    let loaded = cx
+                        .background_executor()
+                        .spawn(async move {
+                            store.read(|s| {
+                                let session = s
+                                    .session(id)?
+                                    .ok_or_else(|| "Session is no longer available".to_string())?;
+                                let settings = s.agent_settings(id)?.unwrap_or_default();
+                                Ok((session.cwd, Kind::from_id(&session.provider), settings))
+                            })
+                        })
+                        .await;
+                    let (cwd, kind, settings) = match loaded {
+                        Ok(loaded) => loaded,
+                        Err(error) => return request.reply(Err(error)),
+                    };
+                    let Ok((hidden, accounts, selected, profiles)) =
+                        this.read_with(cx, |this, cx| mobile_models_context(this, &cwd, cx))
+                    else {
+                        return request.reply(Err("Window unavailable".into()));
+                    };
+                    let payload = cx
+                        .background_executor()
+                        .spawn(async move {
+                            build_mobile_models_payload(
+                                kind,
+                                settings.model.clone(),
+                                mobile_settings_of(&settings),
+                                settings.access,
+                                Some(settings.account.id.clone()),
+                                hidden,
+                                accounts,
+                                selected,
+                                profiles,
+                            )
+                        })
+                        .await;
+                    request.reply(Ok(payload));
+                })
+                .detach();
+            }
+        }
     }
 
     /// The desktop footer's usage windows for a provider's accounts, from the
@@ -3497,6 +3614,64 @@ mod tests {
             })
             .unwrap();
         assert!(cancel.load(Ordering::Relaxed));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn mobile_target_session_id_and_models_skip_the_writer_mutex(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!(
+            "monocode-mobile-nonblocking-{}",
+            monocode_core::util::ids::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = monocode_core::store::Store::open(&dir.join("native.db")).unwrap();
+        let closed = store.create("codex", "/work/app").unwrap();
+        let persisted = store.persisted_session_id(closed.id).unwrap();
+        let summaries = vec![closed.clone()];
+        let db = Database::new(store);
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| Shell::new(db.clone(), summaries, "/work/app".into(), None, window, cx))
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn({
+            let db = db.clone();
+            move || {
+                let _guard = db.lock().unwrap();
+                held_tx.send(()).unwrap();
+                done_rx.recv().unwrap();
+            }
+        });
+        held_rx.recv().unwrap();
+
+        let mut models_rx = crate::store::forbid_store_locks(|| {
+            window
+                .update(cx, |shell, window, cx| {
+                    assert_eq!(shell.mobile_session_id(closed.id), persisted);
+                    assert_eq!(
+                        shell.mobile_target(&persisted, cx).unwrap(),
+                        Target::Session(closed.id)
+                    );
+                    let (req, rx) = Request::channel(
+                        "models-1",
+                        AppMethod::ModelsList,
+                        json!({"conversationId": persisted}),
+                    );
+                    shell.handle_mobile_request(req, window, cx);
+                    rx
+                })
+                .unwrap()
+        });
+        cx.run_until_parked();
+        assert!(models_rx.try_recv().unwrap().is_ok());
+
+        done_tx.send(()).unwrap();
+        holder.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

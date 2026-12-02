@@ -83,7 +83,8 @@ impl Conversation {
         let work = cx.background_executor().spawn(async move {
             // Persist the fallback before generation so a fast response cannot
             // race its initial write, and never overwrite a saved manual name.
-            let titled = RemoteSessions::new(store)
+            let titled = store
+                .remote()
                 .replace_title(id, &placeholder, &expected)
                 .unwrap_or(false);
             // GPUI unit tests use synthetic conversations. Live-provider checks
@@ -136,7 +137,7 @@ impl Conversation {
         let id = self.summary.id;
         cx.background_executor()
             .spawn(async move {
-                let _ = RemoteSessions::new(store).set_work_item(id, Some(&item));
+                let _ = store.remote().set_work_item(id, Some(&item));
             })
             .detach();
         cx.emit(SessionChanged);
@@ -157,7 +158,7 @@ impl Conversation {
         let seed = seed.to_owned();
         cx.background_executor()
             .spawn(async move {
-                let _ = RemoteSessions::new(store).replace_title(id, &seed, &title);
+                let _ = store.remote().replace_title(id, &seed, &title);
             })
             .detach();
         cx.emit(SessionChanged);
@@ -195,9 +196,8 @@ mod tests {
     fn late_generated_titles_preserve_manual_names_and_conversation_history(
         cx: &mut gpui::TestAppContext,
     ) {
-        let store = Arc::new(std::sync::Mutex::new(
-            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
-        ));
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
         let summary = locked(&store).unwrap().create("codex", "/tmp").unwrap();
         let id = summary.id;
         let view = cx.new(|cx| Conversation::new(summary, store.clone(), cx));
@@ -225,9 +225,8 @@ mod tests {
     fn first_prompts_link_a_pasted_pull_request_without_replacing_a_link(
         cx: &mut gpui::TestAppContext,
     ) {
-        let store = Arc::new(std::sync::Mutex::new(
-            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
-        ));
+        let store =
+            Database::new(monocode_core::store::Store::open(Path::new(":memory:")).unwrap());
         let prompt = "hey lets review this pr\n\nhttps://github.com/acme/app/pull/1142 its for the native one";
         let fresh = |cx: &mut gpui::TestAppContext| {
             let mut summary = locked(&store).unwrap().create("codex", "/tmp").unwrap();

@@ -41,7 +41,8 @@ use crate::{
         Align, Anchor, Flyout, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, Side,
         menu_popover, popover,
     },
-    runtime::{Database, End, Update, coalesce, locked, run_turn, spawn_worker},
+    runtime::{End, Update, coalesce, run_turn, spawn_worker},
+    store::{Database, locked},
     theme::*,
     transcript::TranscriptView,
 };
@@ -56,7 +57,6 @@ pub(crate) use mobile::{
 };
 pub(crate) use mono::QueueChanged as MonoQueueChanged;
 pub(crate) use mono::Submitted as MonoSubmitted;
-use monocode_core::remote::sessions::RemoteSessions;
 use monocode_core::util::paths::is_remote_path;
 use monocode_core::{
     agent::{AccessMode, Approval, Control, Decision, Landing, Settings, TurnRequest, control},
@@ -855,72 +855,51 @@ impl Conversation {
         let id = self.summary.id;
         let mono = self.mono.is_some();
         let work = cx.background_executor().spawn(async move {
-            let record = locked(&store).and_then(|s| s.history_record(id));
-            let settings = record
-                .as_ref()
-                .map_err(Clone::clone)
-                .and_then(|(_, operator)| {
-                    Ok(locked(&store)?.agent_settings(id)?.map(|mut settings| {
-                        settings.operator_enabled |= operator;
-                        settings
-                    }))
-                });
-            let receipts = record.map(|(receipts, _)| receipts);
-            let loaded = RemoteSessions::new(store.clone()).load(id);
-            (
-                locked(&store)
-                    .and_then(|s| {
-                        let history = loaded?;
-                        let edits = if mono {
-                            Vec::new()
-                        } else {
-                            s.restored_session_edits(id, &history.rows)?
-                        };
-                        Ok((history, edits))
-                    })
-                    .map(|(history, edits)| {
-                        (
-                            crate::transcript::PreparedHistory::new(history.rows, mono),
-                            edits,
-                        )
-                    }),
-                settings,
-                receipts,
-                locked(&store).and_then(|s| s.context_usage(id)),
-                locked(&store).and_then(|s| s.follow_ups(id)),
-                locked(&store).and_then(|s| s.history_before(id)),
-            )
+            let opened = locked(&store).and_then(|s| s.open_conversation(id, !mono));
+            opened.map(|opened| {
+                let mut settings = opened.settings;
+                if let Some(settings) = settings.as_mut() {
+                    settings.operator_enabled |= !opened.receipts.is_empty();
+                }
+                (
+                    crate::transcript::PreparedHistory::new(opened.transcript.rows, mono),
+                    opened.edits,
+                    settings,
+                    opened.receipts,
+                    opened.context,
+                    opened.follow_ups,
+                    opened.before,
+                )
+            })
         });
         cx.spawn(async move |this, cx| {
-            let (result, settings, receipts, context, follow_ups, before) = work.await;
+            let opened = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;
-                this.context = context.ok().flatten();
-                match follow_ups {
-                    Ok(state) => {
-                        this.follow_ups.persisted = state.revision;
-                        this.follow_ups.state = state;
-                        let draft = this.follow_ups.state.draft.clone();
-                        if draft.is_some() {
-                            this.summary.has_messages = true;
-                        }
-                        this.transcript
-                            .update(cx, |view, cx| view.set_saved_draft(draft, cx));
-                    }
+                let (history, edits, settings, receipts, context, follow_ups, before) = match opened
+                {
+                    Ok(opened) => opened,
                     Err(error) => {
                         this.status = error;
                         this.load_git(cx);
                         return;
                     }
+                };
+                this.context = context;
+                this.follow_ups.persisted = follow_ups.revision;
+                this.follow_ups.state = follow_ups;
+                let draft = this.follow_ups.state.draft.clone();
+                if draft.is_some() {
+                    this.summary.has_messages = true;
                 }
+                this.transcript
+                    .update(cx, |view, cx| view.set_saved_draft(draft, cx));
                 // The composer may have a newer revision while history loads;
                 // historical turn provenance still belongs to the loaded rows.
-                if let Ok(receipts) = receipts {
-                    this.transcript
-                        .update(cx, |view, _| view.set_turns(receipts.clone()));
-                    this.receipts = receipts;
-                }
-                if let Ok(Some(mut settings)) = settings
+                this.transcript
+                    .update(cx, |view, _| view.set_turns(receipts.clone()));
+                this.receipts = receipts;
+                if let Some(mut settings) = settings
                     && settings.revision >= this.settings.revision
                 {
                     if !this.summary.has_messages
@@ -941,25 +920,20 @@ impl Conversation {
                     this.attach_account(cx);
                     this.sync_usage_watch(cx);
                 }
-                match result {
-                    Ok((history, edits)) => {
-                        this.remember_session_edits(edits);
-                        let pager = this.history_pager();
-                        this.transcript.update(cx, |v, cx| {
-                            v.install_prepared_history(history, cx);
-                            v.set_history_pager(before.ok().flatten(), Some(pager));
-                        });
-                        this.status = "Ready".into();
-                        this.loaded = true;
-                        if let Some((row, query)) = this.pending_search.take() {
-                            this.reveal_search(row, query, cx);
-                        }
-                        this.sync_review(cx);
-                        this.run_history_actions(cx);
-                        this.pump_follow_ups(cx);
-                    }
-                    Err(e) => this.status = e,
+                this.remember_session_edits(edits);
+                let pager = this.history_pager();
+                this.transcript.update(cx, |v, cx| {
+                    v.install_prepared_history(history, cx);
+                    v.set_history_pager(before, Some(pager));
+                });
+                this.status = "Ready".into();
+                this.loaded = true;
+                if let Some((row, query)) = this.pending_search.take() {
+                    this.reveal_search(row, query, cx);
                 }
+                this.sync_review(cx);
+                this.run_history_actions(cx);
+                this.pump_follow_ups(cx);
                 // Git can take tens of milliseconds; history shows first.
                 if let Some(git) = crate::git_status::get(this.execution_cwd()) {
                     this.branch = git.current.clone();
@@ -1833,7 +1807,7 @@ impl Conversation {
                         Ok(current.then_some(title))
                     })
                     .and_then(|title| match title {
-                        Some(title) => RemoteSessions::new(store.clone()).set_title(id, &title),
+                        Some(title) => store.remote().set_title(id, &title),
                         None => Ok(()),
                     });
                 if saved.is_ok() && remote {
@@ -2061,7 +2035,13 @@ impl Conversation {
                 picked.1
             );
         }
+        let mut provider_switch: Option<(String, Option<String>)> = None;
         if self.summary.provider != picked.0.id() {
+            if self.is_remote() && self.summary.provider_id.is_some() {
+                self.status = "Start a new remote conversation to change provider".into();
+                cx.notify();
+                return false;
+            }
             let reverting = self
                 .settings
                 .pending_provider_switch
@@ -2070,21 +2050,10 @@ impl Conversation {
             let restored = reverting
                 .then(|| self.settings.pending_provider_switch.clone())
                 .flatten();
-            let changed = locked(&self.store).and_then(|store| {
-                store.change_provider(self.summary.id, picked.0.id())?;
-                if let Some(id) = restored
-                    .as_ref()
-                    .and_then(|pending| pending.provider_id.as_deref())
-                {
-                    store.provider_id(self.summary.id, id)?;
-                }
-                Ok(())
-            });
-            if let Err(error) = changed {
-                self.status = error;
-                cx.notify();
-                return false;
-            }
+            let restored_provider_id = restored
+                .as_ref()
+                .and_then(|pending| pending.provider_id.clone());
+            provider_switch = Some((picked.0.id().to_string(), restored_provider_id));
             if let Some(pending) = restored {
                 self.settings.account = pending.account;
                 self.summary.provider_id = pending.provider_id;
@@ -2124,16 +2093,31 @@ impl Conversation {
         if let Some(context) = &mut self.context {
             context.window = None;
         }
-        let store = self.store.clone();
         let id = self.summary.id;
         let context = self.context;
-        cx.background_executor()
-            .spawn(async move {
+        if provider_switch.is_some() || context.is_some() {
+            let task = self.store.write(cx, move |store| {
+                if let Some((provider, restored_id)) = provider_switch {
+                    store.change_provider(id, &provider)?;
+                    if let Some(restored_id) = restored_id.as_deref() {
+                        store.provider_id(id, restored_id)?;
+                    }
+                }
                 if let Some(context) = context {
-                    let _ = locked(&store).and_then(|s| s.save_context_usage(id, &context));
+                    store.save_context_usage(id, &context)?;
+                }
+                Ok(())
+            });
+            cx.spawn(async move |this, cx| {
+                if let Err(error) = task.await {
+                    let _ = this.update(cx, |this, cx| {
+                        this.status = error;
+                        cx.notify();
+                    });
                 }
             })
             .detach();
+        }
         self.resolved_model = None;
         self.settings.effort = preferred_effort(&self.summary.provider, cx);
         self.settings.fast = false;
@@ -3165,12 +3149,12 @@ mod composer_motion_tests {
         Bounds, EntityInputHandler, TestAppContext, WindowBounds, WindowOptions, point, size,
     };
     use monocode_core::store::Store;
-    use std::{sync::Mutex, time::Duration};
+    use std::time::Duration;
 
     fn window(cx: &mut TestAppContext, width: f32) -> gpui::WindowHandle<Conversation> {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let summary = store.create("codex", "/work/monocode").unwrap();
-        let store = Arc::new(Mutex::new(store));
+        let store = Database::new(store);
         let window = cx.update(|cx| {
             cx.open_window(
                 WindowOptions {
@@ -3479,6 +3463,8 @@ mod composer_motion_tests {
 }
 impl Render for Conversation {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        let _frame_guard = crate::store::frame_lock_guard();
         if self._input_focus.is_none() {
             let focus = self.input.focus_handle(cx);
             self._input_focus = Some([
@@ -3693,7 +3679,6 @@ mod menu_tests {
     use gpui::{TestAppContext, WindowHandle, point};
     use monocode_core::store::Store;
     use monocode_core::transcript::Role as RowRole;
-    use std::sync::Mutex;
     #[gpui::test]
     fn combined_picker_paints_effort_and_beside_mode_moves_it_to_its_own_control(
         cx: &mut TestAppContext,
@@ -3979,7 +3964,7 @@ mod menu_tests {
         );
         let store = Store::open(Path::new(":memory:")).unwrap();
         let summary = store.create("codex", "/work/remembered").unwrap();
-        let store = Arc::new(Mutex::new(store));
+        let store = Database::new(store);
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
@@ -4017,7 +4002,7 @@ mod menu_tests {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let first = store.create("codex", "/work").unwrap();
         let second = store.create("codex", "/work").unwrap();
-        let store = Arc::new(Mutex::new(store));
+        let store = Database::new(store);
         cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |_, cx| {
@@ -4069,7 +4054,7 @@ mod menu_tests {
                 assert_eq!(restored.default_access.as_deref(), Some("auto"));
                 let store = Store::open(Path::new(":memory:")).unwrap();
                 let summary = store.create("codex", "/different/project").unwrap();
-                let next = cx.new(|cx| Conversation::new(summary, Arc::new(Mutex::new(store)), cx));
+                let next = cx.new(|cx| Conversation::new(summary, Database::new(store), cx));
                 assert_eq!(next.read(cx).settings.effort.as_deref(), Some("xhigh"));
                 assert_eq!(next.read(cx).settings.access, AccessMode::Auto);
             })
@@ -4094,7 +4079,7 @@ mod menu_tests {
     fn conversation(cx: &mut TestAppContext) -> WindowHandle<Conversation> {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let summary = store.create("claude", "/work/monocode").unwrap();
-        let store = Arc::new(Mutex::new(store));
+        let store = Database::new(store);
         let window = cx.update(|cx| {
             input::bind(cx);
             crate::popover::bind(cx);
@@ -4171,7 +4156,7 @@ mod menu_tests {
         );
         let store = Store::open(Path::new(":memory:")).unwrap();
         let summary = store.create("claude", cwd).unwrap();
-        let store = Arc::new(Mutex::new(store));
+        let store = Database::new(store);
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| Conversation::new(summary, store, cx))

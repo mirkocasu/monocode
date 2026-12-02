@@ -283,9 +283,7 @@ mod tests {
     #[gpui::test]
     fn mobile_update_uses_shared_validation_rules(cx: &mut TestAppContext) {
         let dir = test_dir("monocode-monos-mobile-val");
-        let store = std::sync::Arc::new(std::sync::Mutex::new(
-            Store::open(&dir.join("db.sqlite")).unwrap(),
-        ));
+        let store = Database::new(Store::open(&dir.join("db.sqlite")).unwrap());
         let prefs = crate::settings::Preferences::default();
         let manager = cx.new(|cx| {
             Monos::new(
@@ -330,9 +328,7 @@ mod tests {
     #[gpui::test]
     fn mobile_profile_loads_non_active_mono_habits_off_ui_thread(cx: &mut TestAppContext) {
         let dir = test_dir("monocode-monos-mobile-prof");
-        let store = std::sync::Arc::new(std::sync::Mutex::new(
-            Store::open(&dir.join("db.sqlite")).unwrap(),
-        ));
+        let store = Database::new(Store::open(&dir.join("db.sqlite")).unwrap());
         let prefs = crate::settings::Preferences::default();
         let manager = cx.new(|cx| {
             Monos::new(

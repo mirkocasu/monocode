@@ -142,7 +142,6 @@ mod tests {
     use gpui::TestAppContext;
     use monocode_core::transcript::Role as RowRole;
     use monocode_core::{store::Store, transcript::Row};
-    use std::sync::Mutex;
 
     #[gpui::test]
     fn history_eviction_keeps_live_state_and_pins_drafts_running_and_failed_saves(
@@ -150,7 +149,7 @@ mod tests {
     ) {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let session = store.create("codex", "/project").unwrap();
-        let chat = cx.new(|cx| Conversation::new(session, Arc::new(Mutex::new(store)), cx));
+        let chat = cx.new(|cx| Conversation::new(session, Database::new(store), cx));
         chat.update(cx, |chat, cx| {
             chat.loaded = true;
             chat.status = "Ready".into();
@@ -205,7 +204,7 @@ mod tests {
     ) {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let session = store.create("codex", "/project").unwrap();
-        let chat = cx.new(|cx| Conversation::new(session, Arc::new(Mutex::new(store)), cx));
+        let chat = cx.new(|cx| Conversation::new(session, Database::new(store), cx));
         chat.update(cx, |chat, cx| {
             chat.loaded = true;
             chat.history_unloaded = true;
@@ -295,7 +294,7 @@ mod tests {
     fn restored_external_prompt_leaves_new_composer_files_in_the_composer(cx: &mut TestAppContext) {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let session = store.create("codex", "/project").unwrap();
-        let chat = cx.new(|cx| Conversation::new(session, Arc::new(Mutex::new(store)), cx));
+        let chat = cx.new(|cx| Conversation::new(session, Database::new(store), cx));
         chat.update(cx, |chat, cx| {
             chat.loaded = true;
             chat.follow_ups.state.paused = true;
