@@ -251,6 +251,9 @@ pub(crate) struct GithubActivity {
     cards: HashMap<i64, Card>,
     seen: HashMap<i64, i64>,
     checking: bool,
+    /// A poll has answered. The first answer is announced even when it finds
+    /// nothing: the shell takes it as the baseline later activity is new to.
+    answered: bool,
     /// Detail feeds by URL with the item `updated_at` they were fetched for:
     /// an unchanged item reuses them instead of calling gh every poll.
     details: Details,
@@ -263,6 +266,7 @@ impl GithubActivity {
             cards: HashMap::new(),
             seen,
             checking: false,
+            answered: false,
             details: HashMap::new(),
         }
     }
@@ -335,7 +339,8 @@ impl GithubActivity {
                     .into_iter()
                     .filter(|(id, c)| c.updated_at > *this.seen.get(id).unwrap_or(&0))
                     .collect();
-                if this.cards != cards {
+                let first = !std::mem::replace(&mut this.answered, true);
+                if first || this.cards != cards {
                     this.cards = cards;
                     cx.emit(GithubActivityEvent::Changed);
                     cx.notify();
@@ -654,7 +659,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_poll_that_finds_nothing_new_announces_nothing(cx: &mut gpui::TestAppContext) {
+    fn only_the_first_poll_that_finds_nothing_new_is_announced(cx: &mut gpui::TestAppContext) {
         use gpui::AppContext as _;
         let feed = cx.new(|_| GithubActivity::new(HashMap::new()));
         let changes = std::rc::Rc::new(std::cell::Cell::new(0));
@@ -666,10 +671,10 @@ mod tests {
                 }
             })
         });
-        for _ in 0..2 {
+        for _ in 0..3 {
             feed.update(cx, |feed, cx| feed.poll(Vec::new(), cx));
             cx.run_until_parked();
         }
-        assert_eq!(changes.get(), 0);
+        assert_eq!(changes.get(), 1, "the first answer is the baseline");
     }
 }

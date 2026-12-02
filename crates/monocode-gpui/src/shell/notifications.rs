@@ -1791,6 +1791,31 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_first_poll_that_finds_nothing_still_primes_linked_activity(cx: &mut TestAppContext) {
+        let (window, _, _) = crate::shell::tests::window(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, cx| {
+                assert!(!shell.notification_state.linked_primed);
+                shell
+                    .notification_state
+                    .github
+                    .update(cx, |feed, cx| feed.poll(Vec::new(), cx));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert!(
+                    shell.notification_state.linked_primed,
+                    "activity found by the next poll is new and chimes"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn linked_activity_wakes_when_work_item_added_after_idling(cx: &mut TestAppContext) {
         let (window, a, _) = crate::shell::tests::window(cx);
         let visual = &mut VisualTestContext::from_window(window.into(), cx);
