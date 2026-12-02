@@ -5,8 +5,26 @@ mod pinned;
 pub(super) use pinned::{PinDeck, PinFan};
 mod title_tabs;
 
-use super::*;
+use super::{
+    MenuTarget, Shell,
+    panes::{DragSource, PANE_DROP_PULL, PaneDrag},
+    terminals::Placement,
+};
 use crate::motion::tab_strip::TabMotion;
+use crate::theme::*;
+use crate::{
+    motion::reorder::{Reorder, Shifts},
+    popover::Anchor,
+    tab_tile::{Face, NARROW_TAB, TAB_TILE, TAB_TILE_GAP, provider_glyph, title_tab_plate},
+    ui::{AnchorSlot, client_controls_width, icon, provider_icon, titlebar_drag_area},
+    workspace::{PaneKind, TitleTab},
+};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Context, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Role,
+    ScrollHandle, SharedString, StyleRefinement, Window, div, px,
+};
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 // The tab strip's padding; the trailing side also has the 2px gap before the

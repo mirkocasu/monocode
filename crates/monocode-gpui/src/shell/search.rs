@@ -1,5 +1,6 @@
 use super::{app_views::SurfaceTab, *};
 use crate::search::{Event, SearchView, Sources};
+use gpui::Focusable;
 use monocode_core::search::Target;
 
 pub(super) struct Open {

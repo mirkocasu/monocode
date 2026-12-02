@@ -1,7 +1,9 @@
 //! Dragging a project space sideways reorders the projects. The other spaces
 //! step aside as the dragged one passes them, and holding the drag past
 //! either end of the strip pages the five visible spaces along.
-use super::*;
+use super::VISIBLE_SPACES;
+use crate::{shell::Shell, ui::AnchorSlot};
+use gpui::{Bounds, Context, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Window, px};
 use std::time::Duration;
 
 /// How long a drag rests past the strip's edge before each page turn.
@@ -226,7 +228,7 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{MenuTarget, locked};
+    use crate::shell::{MenuTarget, locked};
     use crate::workspace::Workspace;
     use gpui::{
         Modifiers, MouseButton, TestAppContext, VisualTestContext, WindowHandle, point, px, size,
@@ -237,9 +239,9 @@ mod tests {
     ];
 
     fn spaces(cx: &mut TestAppContext) -> (WindowHandle<super::Shell>, VisualTestContext) {
-        cx.update(super::super::bind_keys);
+        cx.update(crate::shell::bind_keys);
         cx.update(|cx| cx.set_reduce_motion(true));
-        let (window, _, _) = super::super::tests::window(cx);
+        let (window, _, _) = crate::shell::tests::window(cx);
         let mut visual = VisualTestContext::from_window(window.into(), cx);
         visual.simulate_resize(size(px(1400.), px(900.)));
         window

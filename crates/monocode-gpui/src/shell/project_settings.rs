@@ -1,10 +1,18 @@
-use super::*;
+use super::{MenuTarget, Shell};
 use crate::settings::Preferences;
+use crate::{
+    conversation::Conversation,
+    popover::{Anchor, Flyout, Menu, MenuAction, MenuEvent, popover},
+};
 use crate::{
     project_background::ProjectBackground,
     project_settings::{AppearanceControls, BackgroundDialog, Event},
     project_theme::ThemeDialog,
     settings::SliderKind,
+};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Context, Entity, Focusable, StyleRefinement, Subscription, Window, div, px,
 };
 use monocode_core::project_appearance::{Background, Effect, ProjectAppearance, Scope};
 

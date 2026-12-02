@@ -1,7 +1,10 @@
 //! Project indexes are fetched on workers; opening a row materializes the chat.
-use super::*;
+use super::Shell;
+use crate::store::locked;
+use gpui::Context;
 use monocode_core::util::paths::is_remote_path;
 use serde_json::json;
+use std::collections::HashSet;
 
 impl Shell {
     /// One beat of the remote clock. Nothing is fetched for a window nobody can

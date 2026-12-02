@@ -2,8 +2,9 @@
 //! Normal focused inputs keep the keymap's context ordering. Resolve from the
 //! live keymap, including user overrides, rather than maintaining another list
 //! of physical shortcuts.
-use super::*;
+use super::Shell;
 use gpui::{Action, KeyContext, Keystroke, WeakEntity};
+use gpui::{App, KeyBinding, Subscription, Window};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,

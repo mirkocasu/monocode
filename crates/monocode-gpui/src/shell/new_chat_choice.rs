@@ -5,8 +5,9 @@
 //! then Codex (or the first allowed provider). A step is skipped when its
 //! provider is hidden. Hidden providers are ignored for remote projects, as
 //! the model picker ignores them there.
-use super::*;
+use super::Shell;
 use crate::settings::Preferences;
+use monocode_core::provider::Kind;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NewChatChoice {

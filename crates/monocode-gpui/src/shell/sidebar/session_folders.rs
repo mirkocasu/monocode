@@ -1,6 +1,18 @@
 //! SessionFolderPicker.tsx and the composer's local /add-to-folder command.
-use super::*;
+use crate::theme::*;
 use crate::ui::{icon, icon_button};
+use crate::{
+    conversation::Conversation,
+    input,
+    popover::{Anchor, Side, popover},
+    shell::Shell,
+    ui::AnchorSlot,
+};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Context, Entity, Focusable, KeyBinding, Role, ScrollHandle, Subscription,
+    Window, actions, div, px,
+};
 use monocode_core::session_groups::Folder;
 actions!(session_folders, [Dismiss]);
 pub(in crate::shell) fn bind(cx: &mut App) {
@@ -299,6 +311,7 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::locked;
     use gpui::TestAppContext;
 
     #[gpui::test]
@@ -306,10 +319,10 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         cx.update(|cx| {
-            super::super::bind_keys(cx);
+            crate::shell::bind_keys(cx);
             crate::input::bind(cx);
         });
-        let (window, _, id) = super::super::tests::window(cx);
+        let (window, _, id) = crate::shell::tests::window(cx);
         window
             .update(cx, |shell, _, cx| {
                 shell.sessions[&id].update(cx, |view, cx| {

@@ -1,6 +1,14 @@
 //! File panes share the session pane tree and title strip. Moving a pane
 //! transfers its entity, preserving dirty documents, selection and scroll.
-use super::*;
+use super::{DragSource, PaneDrag};
+use crate::{
+    motion::slide::PaneSlide,
+    pane_layout::{Edge, Rect},
+    shell::Shell,
+    workspace::TitleTab,
+};
+use gpui::prelude::*;
+use gpui::{App, Context, Entity, Pixels, Point, Window};
 
 impl Shell {
     pub(in crate::shell) fn review_state<'a>(
@@ -336,6 +344,15 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        pane_layout::Edge,
+        shell::{Shell, bind_keys, panes::PaneTarget},
+        store::locked,
+        workspace::{TitleTab, Workspace},
+    };
+    use gpui::Focusable;
+    use gpui::{MouseButton, px};
+
     use crate::{review::ReviewTab, shell::tests::window};
     use gpui::{EntityInputHandler, TestAppContext, VisualTestContext, point};
 

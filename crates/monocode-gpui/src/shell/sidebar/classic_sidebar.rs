@@ -1,10 +1,22 @@
 //! Sidebar.tsx's original workspace sidebar: working copy, tabs, and search.
 //! Project navigation lives in ProjectRail, independently of these panes.
-use super::*;
+use super::{session_groups, session_preview};
 use crate::motion::reorder::{Reorder, Shifts};
 use crate::right_panel::RightTab;
+use crate::theme::*;
 use crate::ui::{icon, icon_button};
 use crate::worktree_switcher::{Event, TabSession, WorktreeSwitcher};
+use crate::{
+    input,
+    popover::{Align, Anchor, Side, popover},
+    shell::Shell,
+    ui::{AnchorSlot, titlebar_drag_area},
+};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Context, CursorStyle, Entity, FocusHandle, FontWeight, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Role, SharedString, Subscription, Window, div, px,
+};
 use monocode_core::util::paths::is_remote_path;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -895,11 +907,13 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::Shell;
+    use gpui::{Bounds, MouseButton, Pixels, px};
     use gpui::{TestAppContext, VisualTestContext, WindowHandle, point, size};
 
     fn original_window(cx: &mut TestAppContext) -> WindowHandle<Shell> {
         cx.update(|cx| cx.set_reduce_motion(true));
-        let (window, _, _) = super::super::tests::window(cx);
+        let (window, _, _) = crate::shell::tests::window(cx);
         window
             .update(cx, |shell, _, cx| {
                 shell.workspace.set_classic_layout(true);

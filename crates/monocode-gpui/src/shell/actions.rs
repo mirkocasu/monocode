@@ -1,9 +1,19 @@
 //! Actions: saved project commands the footer runs in a dock terminal with
 //! one click. The button shows the last action run; its chevron lists the
 //! rest and opens the editor.
-use super::*;
+use super::{MenuTarget, Shell, terminals};
+use crate::theme::*;
 use crate::ui::icon;
 use crate::workspace::{ACTION_ICONS, ProjectAction};
+use crate::{
+    input,
+    popover::{Anchor, MenuAction, MenuItem, popover},
+};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, Context, Entity, Focusable, FontWeight, Role, SharedString, Subscription, Window,
+    div, px, rgb,
+};
 use monocode_core::util::paths::is_remote_path;
 
 pub(super) struct ActionDialog {

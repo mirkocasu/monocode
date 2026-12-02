@@ -1,6 +1,10 @@
 //! Original application destinations replace the project workspace temporarily.
-use super::*;
+use super::{Shell, app_views};
+use crate::theme::*;
+use crate::ui::titlebar_drag_area;
 use crate::ui::{icon, icon_button};
+use gpui::prelude::*;
+use gpui::{AnyElement, App, Context, Entity, FontWeight, MouseButton, Role, Window, div, px};
 
 impl Shell {
     pub(super) fn classic_surface_open(&self, cx: &App) -> bool {

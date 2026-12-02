@@ -1,5 +1,9 @@
 //! Keep the history index independent of the much larger interactive chat state.
-use super::*;
+use super::Shell;
+use crate::conversation::Conversation;
+use gpui::{App, Context, Entity, Subscription};
+use monocode_core::{provider::Kind, store::Session};
+use std::collections::{HashMap, HashSet};
 
 pub(super) struct Metadata<'a> {
     pub summary: &'a Session,
@@ -847,9 +851,18 @@ impl NewSessionDefaults {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        pane_layout::SplitDir,
+        shell::{Shell, panes::DragSource},
+        store::{Database, locked},
+        workspace::Workspace,
+    };
     use gpui::TestAppContext;
+    use gpui::prelude::*;
     use monocode_core::transcript::Role as RowRole;
     use monocode_core::{agent::Settings, store::Store};
+    use monocode_core::{provider::Kind, store::Session};
+    use std::collections::{HashMap, HashSet};
 
     #[gpui::test]
     fn whole_project_sidebar_keeps_seven_today_sessions_across_worktrees_lazy(
@@ -1325,7 +1338,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let cwd = dir.to_string_lossy().to_string();
         let (window, _, _) = super::super::tests::window(cx);
-        let project_id = super::mobile_host::project_id(&cwd);
+        let project_id = crate::shell::mobile_host::project_id(&cwd);
 
         let baseline_ids: HashSet<i64> = window
             .update(cx, |shell, _, cx| {

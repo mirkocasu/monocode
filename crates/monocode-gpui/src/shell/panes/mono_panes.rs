@@ -2,7 +2,14 @@
 //! its split, and a tab dropped on the visible Mono splits beside it. A Mono
 //! pane renders the same chat as its tab, and becomes that tab again once it
 //! stands alone.
-use super::*;
+use super::PaneTarget;
+use crate::{
+    pane_layout::{Edge, Rect},
+    shell::{Shell, tabs::PaneMark},
+    workspace::TitleTab,
+};
+use gpui::prelude::*;
+use gpui::{AnyElement, App, Context, Pixels, Point, Window, div};
 
 impl Shell {
     pub(in crate::shell) fn mono_pane_id(&self, id: i64) -> Option<&str> {
@@ -235,7 +242,11 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::theme::TITLE_BAR_HEIGHT;
+    use crate::{shell::panes::PANE_DROP_PULL, workspace::TitleTab};
+    use gpui::Focusable;
+    use gpui::{MouseButton, Pixels, Point, px};
+
     use crate::shell::tests::window;
     use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
 

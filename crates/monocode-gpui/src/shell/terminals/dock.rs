@@ -2,12 +2,10 @@
 // SurfaceTabs.tsx) as the panel's Terminal tab also shows it, and the
 // footer's terminal controls (UsageFooter.tsx's Terminal button and
 // RunningTerminalChip).
-use super::{
-    CLOSE_ANYWAY, DragSource, MenuTarget, PaneDrag, Placement, ResizeTarget, Running, Shell,
-    resize_border,
-};
+use super::{CLOSE_ANYWAY, Placement, Running};
 use crate::motion::reorder::Reorder;
 use crate::schedule::{self, Next, Rule};
+use crate::shell::{DragSource, MenuTarget, PaneDrag, ResizeTarget, Shell, resize_border};
 use crate::ui::{icon, icon_button};
 use crate::{
     popover::{Anchor, MenuAction, MenuItem, MenuStyle},

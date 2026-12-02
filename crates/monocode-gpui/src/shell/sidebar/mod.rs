@@ -12,7 +12,25 @@ pub(super) mod sidebar_list;
 pub(super) mod sidebar_peek;
 pub(super) mod space_reorder;
 
-use super::*;
+use super::{
+    MenuTarget, Shell, adjacent,
+    panes::{DragSource, PaneDrag},
+    session_loading,
+};
+use crate::theme::*;
+use crate::{
+    popover::{Align, Anchor, Side, popover},
+    store::locked,
+    ui::{AnchorSlot, icon, icon_button, provider_icon},
+};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Context, CursorStyle, FontWeight, MouseButton, MouseDownEvent, Role,
+    SharedString, StyleRefinement, Window, div, px, rgb,
+};
+use monocode_core::{provider::Kind, util::paths::basename};
+use session_groups::local_reminder_label;
+use std::collections::HashSet;
 
 /// Spaces shown at once by the project spaces bar.
 pub(super) const VISIBLE_SPACES: usize = 5;

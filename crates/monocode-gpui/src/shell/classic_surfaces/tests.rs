@@ -1,7 +1,13 @@
 //! Original-layout destinations cover the project sessions without changing
 //! the remembered sidebar or destroying the conversation workspace.
 use super::*;
+use crate::{
+    shell::{Shell, TRAFFIC_LIGHTS, ToggleSidebar, app_views},
+    workspace::TitleTab,
+};
+use gpui::{Context, Pixels, Window, px};
 use gpui::{TestAppContext, VisualTestContext, WindowHandle};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
 enum Surface {
@@ -559,7 +565,7 @@ fn new_layout_projects_restore_the_last_session_or_mono_tab(cx: &mut TestAppCont
 
 #[gpui::test]
 fn original_monos_leave_project_tabs_unchanged_and_close_as_surfaces(cx: &mut TestAppContext) {
-    cx.update(super::bind_keys);
+    cx.update(crate::shell::bind_keys);
     for boxy in [false, true] {
         let (window, session) = setup(cx, true, boxy);
         let visual = &mut VisualTestContext::from_window(window.into(), cx);
@@ -902,7 +908,7 @@ fn original_app_surfaces_leave_both_new_layout_styles_tabbed(cx: &mut TestAppCon
 
 #[gpui::test]
 fn new_layout_app_tabs_survive_frame_changes_and_close_like_session_tabs(cx: &mut TestAppContext) {
-    cx.update(super::bind_keys);
+    cx.update(crate::shell::bind_keys);
     for boxy in [false, true] {
         let (window, session) = setup(cx, false, boxy);
         let visual = &mut VisualTestContext::from_window(window.into(), cx);

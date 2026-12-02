@@ -1,5 +1,10 @@
 //! SessionFiltersMenu.tsx: persisted status, time and provider checkboxes.
-use super::*;
+use crate::{
+    popover::{MenuAction, MenuItem},
+    shell::Shell,
+};
+use gpui::{App, Context};
+use monocode_core::provider::Kind;
 use monocode_core::session_filters::{Status, TimeFilter};
 
 impl Shell {
@@ -130,16 +135,17 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::{popover::Anchor, shell::MenuTarget, workspace::Workspace};
     use gpui::TestAppContext;
+    use gpui::px;
 
     #[gpui::test]
     fn filters_persist_and_update_without_closing_the_menu_or_active_chat(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            super::super::bind_keys(cx);
+            crate::shell::bind_keys(cx);
             crate::popover::bind(cx);
         });
-        let (window, a, b) = super::super::tests::window(cx);
+        let (window, a, b) = crate::shell::tests::window(cx);
         window
             .update(cx, |shell, w, cx| {
                 let project = shell.workspace.project.clone();

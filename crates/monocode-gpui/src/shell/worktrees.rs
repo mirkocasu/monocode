@@ -1,7 +1,10 @@
 //! Project workspace selection, independent of the project's identity. Existing
 //! conversations keep their execution directory and running provider process.
-use super::*;
+use super::Shell;
+use crate::popover::Flyout;
 use crate::worktree_switcher::{Event, TabSession, WorktreeFocus, WorktreeSwitcher};
+use gpui::prelude::*;
+use gpui::{App, Context, Subscription, Window};
 use monocode_core::files::path_key;
 
 impl Shell {
@@ -215,7 +218,15 @@ impl Shell {
 mod tests {
     use super::*;
     use crate::shell::tests::window;
+    use crate::{
+        input, pane_layout::SplitDir, popover::Anchor, shell::MenuTarget, store::locked,
+        workspace::TitleTab,
+    };
+    use gpui::Focusable;
     use gpui::TestAppContext;
+    use gpui::px;
+    use monocode_core::provider::Kind;
+    use std::collections::HashSet;
 
     #[gpui::test]
     fn header_settings_and_worktree_actions_open_focused_native_surfaces(cx: &mut TestAppContext) {

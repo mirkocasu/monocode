@@ -35,32 +35,27 @@ mod sidebar;
 mod sync;
 mod tabs;
 mod terminals;
-use crate::tab_tile::{provider_glyph, title_tab_plate};
 use crate::ui::AnchorSlot;
 use crate::ui::MOD;
 use crate::ui::{DismissMenu, client_controls_width, corner_controls_width, titlebar_drag_area};
-use crate::ui::{icon, icon_button, icon_button_enabled, provider_icon};
+use crate::ui::{icon, icon_button, icon_button_enabled};
 use monocode_core::util::paths::is_remote_path;
-use panes::{DragSource, PANE_DROP_PULL, PaneDrag, PaneMotion, PaneTarget, SashDrag};
+use panes::{DragSource, PaneDrag, PaneMotion, PaneTarget, SashDrag};
 use sidebar::{
     SessionPreview, classic_sidebar, project_rail, rails, session_folders, session_groups,
     sidebar_list, sidebar_peek, space_reorder,
 };
 #[cfg(test)]
 use tabs::SELECTED_TAB_MIN_WIDTH;
-use tabs::{PaneMark, TAB_CLOSE_MIN_WIDTH};
-use terminals::{Placement, terminal_drag_ghost};
+use terminals::Placement;
 mod worktrees;
 
 use crate::{
     conversation::{Conversation, SessionChanged, Transfer},
     input,
-    motion::{
-        reorder::{Reorder, Shifts},
-        slide::PaneSlide,
-    },
+    motion::slide::PaneSlide,
     notes::Notes,
-    pane_layout::{Edge, LayoutLeaf, Rect, SplitDir},
+    pane_layout::{Edge, SplitDir},
     pickers::{ProjectPicked, ProjectPicker},
     popover::{
         Align, Anchor, Flyout, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, Side,
@@ -71,22 +66,19 @@ use crate::{
     schedule::{self, Next, Rule},
     session_mark::{SessionMark, State as MarkState},
     store::{Database, locked},
-    tab_tile::{Face, NARROW_TAB, TAB_TILE, TAB_TILE_GAP, mark_tile},
-    terminal::{Terminal, TerminalEvent},
+    terminal::Terminal,
     theme::*,
     usage_footer::UsageFooter,
-    workspace::{DockSide, PaneKind, TitleTab, VisitHistory, Workspace},
+    workspace::{DockSide, TitleTab, VisitHistory, Workspace},
 };
 use gpui::{
-    AnyElement, App, Bounds, BoxShadow, ClipboardItem, Context, CursorStyle, DispatchPhase, Entity,
-    FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PathPromptOptions, Pixels, Point, Role, ScrollHandle, SharedString,
-    StyleRefinement, Subscription, Window, actions, canvas, div, prelude::*, px, rgb, rgba,
+    AnyElement, App, Bounds, Context, CursorStyle, DispatchPhase, Entity, FocusHandle, Focusable,
+    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
+    Pixels, Point, Role, SharedString, StyleRefinement, Subscription, Window, actions, canvas, div,
+    prelude::*, px,
 };
-use monocode_core::remote::sessions::RemoteSessions;
 use monocode_core::util::paths::basename;
 use monocode_core::{provider::Kind, store::Session};
-use session_groups::local_reminder_label;
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -4583,9 +4575,12 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pane_layout::Rect;
     use gpui::{EntityInputHandler, TestAppContext, WindowHandle};
     use monocode_core::store::Store;
     use monocode_core::transcript::Role as RowRole;
+    use panes::PANE_DROP_PULL;
+    use tabs::TAB_CLOSE_MIN_WIDTH;
     #[gpui::test]
     fn window_state_is_saved_on_resize_and_restored_with_the_workspace(cx: &mut TestAppContext) {
         let (window, _, _) = window(cx);

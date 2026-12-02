@@ -1,8 +1,10 @@
 //! A quiet rail button asking people to star MonoCode on GitHub. It only
 //! appears once `gh` confirms the active account hasn't starred it yet, and
 //! goes away for good when they star it or dismiss it.
-use super::*;
+use super::Shell;
 use crate::ui::icon;
+use gpui::prelude::*;
+use gpui::{AnyElement, Context, FontWeight, Role, div, px};
 use monocode_core::github_star::{self, StarStatus};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

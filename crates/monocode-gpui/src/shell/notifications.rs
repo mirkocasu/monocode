@@ -1,5 +1,11 @@
 //! Hosts the same notification stack as App.tsx, and routes native clicks.
-use super::*;
+use super::{Shell, session_groups::local_reminder_label};
+use crate::{
+    conversation::Conversation,
+    store::{Database, locked},
+    ui::AnchorSlot,
+    workspace::Workspace,
+};
 use crate::{
     notifications::{
         app_update::{self, WhatsNew, WhatsNewEvent},
@@ -16,6 +22,13 @@ use crate::{
     schedule::{self, Next, Rule},
     ui::icon_button,
 };
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, MouseButton, Subscription, Window,
+    div, px,
+};
+use monocode_core::{provider::Kind, store::Session, util::paths::basename};
+use std::collections::{HashMap, HashSet};
 use std::{collections::BTreeMap, time::Duration};
 
 #[cfg(test)]
@@ -1475,6 +1488,8 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{conversation::Conversation, store::locked};
+    use gpui::px;
     use gpui::{TestAppContext, VisualTestContext};
 
     #[test]

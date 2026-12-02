@@ -2,8 +2,11 @@
 //! either changes: the shell notifying itself, or the window resizing,
 //! activating or switching appearance. Render only reads the result, so a
 //! frame drawn for an animation or a child's change does none of this work.
-use super::*;
+use super::{Shell, shortcuts};
 use crate::settings::SettingsView;
+use crate::theme::*;
+use crate::ui::corner_controls_width;
+use gpui::{App, Context, Entity, Window};
 
 /// How often each sync ran, so tests can see that a drawn frame costs none.
 #[cfg(test)]

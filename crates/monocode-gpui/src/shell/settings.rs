@@ -1,7 +1,12 @@
 //! The settings surface replaces the rail body and the workspace, preserving
 //! open conversations. Its breadcrumb/actions occupy the inset title bar.
-use super::*;
+use super::Shell;
 use crate::settings::{ArchivedSession, Section, SettingsContext, SettingsEvent, SettingsView};
+use crate::store::locked;
+use gpui::prelude::*;
+use gpui::{App, Context, Entity, Focusable, PathPromptOptions, Subscription, Window};
+use monocode_core::provider::Kind;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// The settings nav in the sidebar's place. Settings changes draw it again
@@ -716,7 +721,15 @@ fn this_update(this: &mut Shell, cx: &mut Context<Shell>) {
 mod tests {
     use super::*;
     use crate::shell::tests::window;
+    use crate::theme::content;
+    use crate::{
+        shell::Shell,
+        store::{Database, locked},
+        workspace::Workspace,
+    };
     use gpui::TestAppContext;
+    use gpui::px;
+    use std::sync::atomic::Ordering;
 
     struct TempRoot(std::path::PathBuf);
     impl Drop for TempRoot {

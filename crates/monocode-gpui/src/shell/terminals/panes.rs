@@ -2,8 +2,24 @@
 //! strip becomes a pane beside a chat, or its own title tab. The live shell
 //! moves with it, so a running command keeps going. Like a file pane, a
 //! terminal pane borrows its owner session's project and worktree scope.
-use super::*;
+use super::{CLOSE_ANYWAY, Placement};
+use crate::theme::*;
 use crate::ui::icon;
+use crate::{
+    pane_layout::{Edge, SplitDir},
+    shell::{
+        Shell,
+        panes::{DragSource, PaneTarget},
+    },
+    terminal::Terminal,
+    workspace::TitleTab,
+};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Context, Entity, Focusable, Pixels, Point, Role, StyleRefinement, Window, div,
+    px,
+};
+use monocode_core::util::paths::basename;
 
 /// The pointer's ghost while a terminal is dragged.
 pub(in crate::shell) fn terminal_drag_ghost(position: Point<Pixels>, title: String) -> AnyElement {
@@ -298,7 +314,12 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::{
+        shell::{MenuTarget, Shell, bind_keys, panes::PaneTarget, terminals::Placement},
+        workspace::TitleTab,
+    };
+    use gpui::{MouseButton, Pixels, Point, px};
+
     use crate::{pane_layout::Edge, shell::tests::window, workspace::Workspace};
     use gpui::{EntityId, Modifiers, TestAppContext, VisualTestContext, WindowHandle, point};
 

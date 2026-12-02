@@ -1,9 +1,16 @@
 //! A title the host changes reaches open remote views, busy or not, and is never sent back.
-use super::*;
+use crate::{
+    shell::Shell,
+    store::{Database, locked},
+    workspace::Workspace,
+};
+use gpui::Context;
 use gpui::TestAppContext;
+use gpui::prelude::*;
 use monocode_core::store::Store;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::{Arc, Mutex, atomic::Ordering};
 
 #[derive(Default)]
 struct HostState {

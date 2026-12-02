@@ -1,7 +1,9 @@
 //! All title-strip commands operate on the same visible, ordered snapshot.
-use super::*;
+use crate::shell::{Shell, app_views};
 use crate::workspace::TitleTab;
+use gpui::{App, Context, Window};
 use monocode_core::files::path_key;
+use std::collections::HashSet;
 
 impl Shell {
     /// The workspace keys a tab by one of its sessions. Replacing that session
@@ -397,7 +399,16 @@ impl Shell {
 mod tests {
     use super::*;
     use crate::shell::tests::window;
+    use crate::{
+        input,
+        shell::{MenuTarget, Shell, bind_keys},
+        store::locked,
+    };
+    use gpui::Focusable;
+    use gpui::prelude::*;
+    use gpui::{Context, Window};
     use gpui::{TestAppContext, WindowHandle};
+    use monocode_core::provider::Kind;
 
     fn add_session(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) -> i64 {
         let summary = locked(&shell.store)
@@ -702,6 +713,10 @@ mod tests {
 #[cfg(test)]
 mod interaction_tests {
     use super::*;
+    use crate::shell::Shell;
+    use gpui::Focusable;
+    use gpui::{MouseButton, px};
+
     use crate::shell::tests::window;
     use gpui::{Modifiers, TestAppContext, point};
 

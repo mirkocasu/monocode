@@ -2,10 +2,26 @@
 //! `tree`) and the sessions an /operator thread started hang off a line under
 //! its row. Each rail opens while its thread, or one of the thread's
 //! sessions, is in view, chosen or working, and RevealHeight grows it in.
-use super::*;
+use super::session_groups;
 use crate::motion::{Tween, bezier};
 use crate::reveal::Disclosure;
+use crate::theme::*;
 use crate::ui::{icon, provider_icon};
+use crate::{
+    popover::Anchor,
+    shell::{
+        MenuTarget, Shell,
+        panes::{DragSource, PaneDrag},
+        session_loading,
+    },
+};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Context, FontWeight, MouseButton, MouseDownEvent, Role, SharedString, div, px,
+    rgb,
+};
+use monocode_core::{provider::Kind, util::paths::basename};
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// RevealHeight's `reveal-height-in` and `reveal-height-out`.
@@ -998,6 +1014,12 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        shell::{MenuTarget, Shell},
+        store::locked,
+    };
+    use gpui::{Pixels, px};
+
     use gpui::{TestAppContext, VisualTestContext};
 
     fn bounds(cx: &mut VisualTestContext, selector: String) -> Option<gpui::Bounds<Pixels>> {

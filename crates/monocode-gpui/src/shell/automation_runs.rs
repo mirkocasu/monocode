@@ -1,6 +1,16 @@
 //! Runs use the same conversation lifecycle as an ordinary native submission.
-use super::*;
+use super::Shell;
+use crate::{store::locked, workspace::TitleTab};
+use gpui::Context;
 use monocode_core::automations::{self, DueAutomationRun, RunStatus};
+use monocode_core::provider::Kind;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 pub(super) struct Running {
     run_id: String,
@@ -746,6 +756,7 @@ fn automation_work_item(
 mod tests {
     use super::*;
     use crate::shell::tests::window;
+    use crate::store::locked;
 
     #[test]
     fn a_persistent_init_failure_is_reported_once() {

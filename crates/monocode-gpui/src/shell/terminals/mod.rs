@@ -8,13 +8,22 @@ mod panes;
 pub(super) use dock::{FOOTER_GAP, footer_separator};
 pub(super) use panes::terminal_drag_ghost;
 
-use super::*;
+use super::Shell;
 use crate::{
     motion::tab_strip::TabMotion,
     settings::TerminalPlacement,
     workspace::{DockSide, DockTerminalId},
 };
+use crate::{
+    motion::{reorder::Shifts, slide::PaneSlide},
+    terminal::{Terminal, TerminalEvent},
+    ui::AnchorSlot,
+};
 use gpui::EntityId;
+use gpui::prelude::*;
+use gpui::{App, Context, Entity, Focusable, ScrollHandle, SharedString, Window};
+use monocode_core::util::paths::{basename, is_remote_path};
+use std::collections::HashMap;
 
 /// Where the current project's terminals open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -591,7 +600,15 @@ mod tests {
     use super::*;
     use crate::settings::Section;
     use crate::shell::tests::window;
+    use crate::{
+        shell::{Shell, bind_keys},
+        store::Database,
+        terminal::Terminal,
+        workspace::{TitleTab, Workspace},
+    };
     use gpui::TestAppContext;
+    use gpui::{App, Entity, px};
+    use monocode_core::util::paths::basename;
 
     fn frames(cx: &mut TestAppContext, count: usize) {
         for _ in 0..count {

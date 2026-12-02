@@ -1,7 +1,12 @@
 //! Operator's project actions. Monos share the launch/request helpers but keep
 //! their own project grants, visibility preference and completion bookkeeping.
-use super::*;
+use super::Shell;
 use crate::app_calls;
+use crate::{
+    pane_layout::Edge,
+    store::{Database, locked},
+};
+use gpui::{App, Context, Window};
 use monocode_core::util::paths::is_remote_path;
 use monocode_core::{
     agent::Settings,
@@ -11,6 +16,7 @@ use monocode_core::{
         bridge::{Call, Server},
     },
 };
+use monocode_core::{provider::Kind, store::Session};
 use serde_json::{Value, json};
 
 #[cfg(test)]

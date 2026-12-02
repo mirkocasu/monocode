@@ -1,6 +1,7 @@
 //! What covers the session workspace: a page drawn in its place, a Mono, or
 //! an overlay that holds the keyboard above it.
-use super::*;
+use super::Shell;
+use gpui::App;
 
 impl Shell {
     /// An app view, Settings or the search page replaces the whole

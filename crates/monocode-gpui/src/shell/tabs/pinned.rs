@@ -3,11 +3,22 @@
 //! like a split tab's panes, and fan out into the row when the pointer
 //! comes over them, pushing the strip's tabs along. Each card's title
 //! shows beneath it on hover.
-use super::*;
+use super::{STRIP_LEAD, TILE_SHUFFLE_DURATION};
 use crate::motion::Tween;
 use crate::tab_tile::{FanCard, fan_card, fan_tile, fan_width};
+use crate::theme::*;
 use crate::ui::icon;
 use crate::workspace::TitleTab;
+use crate::{
+    popover::Anchor,
+    shell::{MenuTarget, Shell},
+    tab_tile::{Face, TAB_TILE},
+};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Context, MouseButton, MouseDownEvent, Role, SharedString, Window, div, px,
+};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 /// How long the deck takes to fan out or gather back.
@@ -431,6 +442,12 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        shell::{MenuTarget, Shell, bind_keys},
+        store::locked,
+    };
+    use gpui::{Context, MouseButton, Window, px};
+
     use crate::shell::tests::window;
     use gpui::TestAppContext;
 

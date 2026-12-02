@@ -1,9 +1,19 @@
 //! Only construct and lay out sidebar cards near the viewport.
-use super::*;
+use super::{rails, session_groups};
+use crate::theme::*;
+use crate::ui::MOD;
 use crate::ui::{icon, icon_button, section_label};
+use crate::{
+    popover::{Anchor, MenuAction, MenuItem},
+    shell::{MenuTarget, Shell},
+    ui::AnchorSlot,
+};
+use gpui::prelude::*;
+use gpui::{AnyElement, App, Context, FontWeight, Role, div, px, rgb};
 use gpui::{ListAlignment, ListState, list};
 use monocode_core::session_groups::Entry;
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Row {
@@ -814,14 +824,14 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::super::*;
     use super::age_label;
+    use crate::shell::*;
     use chrono::TimeZone;
     use gpui::TestAppContext;
 
     #[gpui::test]
     fn classic_folder_members_carry_the_folder_id_only(cx: &mut TestAppContext) {
-        let (window, a, b) = super::super::tests::window(cx);
+        let (window, a, b) = crate::shell::tests::window(cx);
         window
             .update(cx, |shell, _, cx| {
                 for id in [a, b] {
@@ -863,7 +873,7 @@ mod tests {
 
     #[gpui::test]
     fn focused_navigation_trailing_items_share_the_filter_axis(cx: &mut TestAppContext) {
-        let (window, _, _) = super::super::tests::window(cx);
+        let (window, _, _) = crate::shell::tests::window(cx);
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         for count in [0, 128] {
             window
@@ -889,7 +899,7 @@ mod tests {
     }
     #[gpui::test]
     fn focused_search_sits_beside_sidebar_options(cx: &mut TestAppContext) {
-        let (window, _, _) = super::super::tests::window(cx);
+        let (window, _, _) = crate::shell::tests::window(cx);
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         visual.run_until_parked();
         assert!(visual.debug_bounds("sidebar-search-field").is_none());
@@ -906,7 +916,7 @@ mod tests {
 
     #[gpui::test]
     fn focused_new_session_leads_navigation_and_marks_blank_sessions(cx: &mut TestAppContext) {
-        let (window, _, active) = super::super::tests::window(cx);
+        let (window, _, active) = crate::shell::tests::window(cx);
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         visual.run_until_parked();
         let new = visual.debug_bounds("sidebar-navigation-New").unwrap();
@@ -957,7 +967,7 @@ mod tests {
     fn sidebar_options_switch_card_heights_and_persist_without_loading_history(
         cx: &mut TestAppContext,
     ) {
-        let (window, _, _) = super::super::tests::window(cx);
+        let (window, _, _) = crate::shell::tests::window(cx);
         let (id, loaded) = window
             .update(cx, |shell, _, cx| {
                 let mut summary = locked(&shell.store)
@@ -1049,7 +1059,7 @@ mod tests {
     fn sidebar_visibility_switches_stay_open_preserve_notes_and_survive_restart(
         cx: &mut TestAppContext,
     ) {
-        let (window, _, _) = super::super::tests::window(cx);
+        let (window, _, _) = crate::shell::tests::window(cx);
         window
             .update(cx, |shell, w, cx| shell.open_notes(w, cx))
             .unwrap();
@@ -1184,7 +1194,7 @@ mod tests {
 
     #[gpui::test]
     fn activity_visibility_switch_preserves_agents_and_survives_restart(cx: &mut TestAppContext) {
-        let (window, a, b) = super::super::tests::window(cx);
+        let (window, a, b) = crate::shell::tests::window(cx);
         window
             .update(cx, |shell, _, cx| {
                 for id in [a, b] {
@@ -1254,7 +1264,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         cx.update(|cx| cx.set_reduce_motion(true));
-        let (window, _, _) = super::super::tests::window(cx);
+        let (window, _, _) = crate::shell::tests::window(cx);
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         let sidebar = window
             .read_with(visual, |shell, _| shell.sidebar_frame.clone())
@@ -1320,7 +1330,7 @@ mod tests {
 
     #[gpui::test]
     fn the_live_agents_clock_redraws_the_sidebar_without_listing_it_again(cx: &mut TestAppContext) {
-        let (window, a, b) = super::super::tests::window(cx);
+        let (window, a, b) = crate::shell::tests::window(cx);
         window
             .update(cx, |shell, _, cx| {
                 for id in [a, b] {
@@ -1371,7 +1381,7 @@ mod tests {
 
     #[gpui::test]
     fn one_pass_over_the_history_lists_the_sidebar(cx: &mut TestAppContext) {
-        let (window, _, _) = super::super::tests::window(cx);
+        let (window, _, _) = crate::shell::tests::window(cx);
         window
             .update(cx, |shell, _, cx| {
                 shell.refresh_sidebar_structure(cx);
@@ -1389,7 +1399,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_and_hover_redraws_reuse_the_sidebar_index(cx: &mut TestAppContext) {
-        let (window, _, _) = super::super::tests::window(cx);
+        let (window, _, _) = crate::shell::tests::window(cx);
         window
             .update(cx, |shell, _, cx| {
                 shell.refresh_sidebar_structure(cx);
@@ -1427,7 +1437,7 @@ mod tests {
 
     #[gpui::test]
     fn large_project_only_lays_out_nearby_session_cards(cx: &mut TestAppContext) {
-        let (window, _, _) = super::super::tests::window(cx);
+        let (window, _, _) = crate::shell::tests::window(cx);
         let started = std::time::Instant::now();
         let (first, second, last) = window
             .update(cx, |shell, window, cx| {

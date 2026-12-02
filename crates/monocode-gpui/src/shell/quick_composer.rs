@@ -1,4 +1,7 @@
-use super::*;
+use super::{Shell, new_chat_choice, session_loading};
+use crate::store::locked;
+use gpui::prelude::*;
+use gpui::{App, Context, Window, px};
 impl Shell {
     pub(super) fn configure_quick_composer(&mut self, cx: &mut Context<Self>) {
         if let Some(receiver) = self.quick.configure(&self.workspace.preferences) {

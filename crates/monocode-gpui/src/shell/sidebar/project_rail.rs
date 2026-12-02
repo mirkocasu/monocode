@@ -1,15 +1,29 @@
 //! Original project navigation. Its list and shared image cache stay independent
 //! from streamed conversations; Git counters use one visible-project batch.
-use super::*;
+use super::{classic_sidebar, sidebar_list};
 use crate::motion::reorder::{self, Shifts};
+use crate::theme::*;
 use crate::ui::{icon, icon_button};
+use crate::{
+    popover::Anchor,
+    shell::{MenuTarget, Shell, resize_border},
+    ui::{AnchorSlot, titlebar_drag_area},
+};
 use crate::{
     ui::{format_integer, tabular},
     workspace,
 };
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Bounds, BoxShadow, Context, CursorStyle, Entity, FontWeight, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, Point, Role, SharedString, StyleRefinement,
+    Subscription, Window, div, px, rgba,
+};
 use gpui::{ListAlignment, ListState, list};
 use monocode_core::scm::DiffStats;
+use monocode_core::util::paths::basename;
 use monocode_core::util::paths::is_remote_path;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 pub(in crate::shell) const ICON_RAIL_WIDTH: f32 = 48.;
@@ -1667,7 +1681,9 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::locked;
     use gpui::{EntityInputHandler, TestAppContext, VisualTestContext, size};
+    use gpui::{MouseButton, px};
     use monocode_core::transcript::Role as RowRole;
 
     #[gpui::test]
@@ -1682,7 +1698,7 @@ mod tests {
             .unwrap();
         assert!(init.success());
         let other = root.to_string_lossy().to_string();
-        let (window, _, _) = super::super::tests::window(cx);
+        let (window, _, _) = crate::shell::tests::window(cx);
         window
             .update(cx, |shell, _, cx| {
                 shell.workspace.set_classic_layout(true);
@@ -1753,7 +1769,7 @@ mod tests {
 
     #[gpui::test]
     fn rail_slots_of_removed_projects_are_dropped(cx: &mut TestAppContext) {
-        let (window, _, _) = super::super::tests::window(cx);
+        let (window, _, _) = crate::shell::tests::window(cx);
         window
             .update(cx, |shell, _, cx| {
                 shell.workspace.set_classic_layout(true);
@@ -1777,7 +1793,7 @@ mod tests {
     #[gpui::test]
     fn original_layout_keeps_project_icons_when_sessions_are_hidden(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
-        let (window, _, _) = super::super::tests::window(cx);
+        let (window, _, _) = crate::shell::tests::window(cx);
         let visual = &mut VisualTestContext::from_window(window.into(), cx);
         visual.simulate_resize(size(px(1500.), px(900.)));
         window
@@ -1863,7 +1879,7 @@ mod tests {
     fn original_project_rail_reorders_groups_and_projects(cx: &mut TestAppContext) {
         cx.update(crate::shell::bind_keys);
         cx.update(|cx| cx.set_reduce_motion(true));
-        let (window, _, _) = super::super::tests::window(cx);
+        let (window, _, _) = crate::shell::tests::window(cx);
         let visual = &mut VisualTestContext::from_window(window.into(), cx);
         visual.simulate_resize(size(px(1500.), px(900.)));
         window
@@ -2014,7 +2030,7 @@ mod tests {
     #[gpui::test]
     fn project_rail_virtualizes_projects_without_loading_their_sessions(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
-        let (window, _, _) = super::super::tests::window(cx);
+        let (window, _, _) = crate::shell::tests::window(cx);
         let count = window
             .update(cx, |shell, _, cx| {
                 for i in 0..1000 {
@@ -2040,7 +2056,7 @@ mod tests {
     #[gpui::test]
     fn project_rail_and_transcript_stay_cached_during_independent_updates(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
-        let (window, _, active) = super::super::tests::window(cx);
+        let (window, _, active) = crate::shell::tests::window(cx);
         let visual = &mut VisualTestContext::from_window(window.into(), cx);
         visual.simulate_resize(size(px(1500.), px(900.)));
         window
@@ -2123,7 +2139,7 @@ mod tests {
 
     #[gpui::test]
     fn new_boxy_style_is_independent_of_the_navigation_layout(cx: &mut TestAppContext) {
-        let (window, _, active) = super::super::tests::window(cx);
+        let (window, _, active) = crate::shell::tests::window(cx);
         window
             .update(cx, |shell, w, cx| {
                 shell.open_settings(crate::settings::Section::Appearance, w, cx);

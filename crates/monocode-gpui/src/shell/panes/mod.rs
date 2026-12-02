@@ -4,7 +4,25 @@
 mod file_panes;
 mod mono_panes;
 
-use super::*;
+use super::{
+    ResizeTarget, Shell, resize_border, session_loading, tabs::PaneMark,
+    terminals::terminal_drag_ghost,
+};
+use crate::theme::*;
+use crate::{
+    motion::slide::PaneSlide,
+    pane_layout::{Edge, LayoutLeaf, Rect, SplitDir},
+    store::locked,
+    ui::{AnchorSlot, icon, provider_icon},
+    workspace::{PaneKind, TitleTab},
+};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Context, CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
+    Point, Role, StyleRefinement, Window, div, px,
+};
+use monocode_core::provider::Kind;
+use std::collections::HashMap;
 
 /// What a pane drop carries: a split pane by its header, a title tab
 /// pulled down out of the strip, or a sidebar session.

@@ -1,9 +1,23 @@
 //! Sidebar.tsx's session actions: pins, renames, GitHub links, reminders,
 //! folders and deletion, and the grouped list they shape.
-use super::*;
+use crate::theme::*;
 use crate::ui::icon;
+use crate::{
+    input,
+    popover::{Anchor, MenuAction, MenuItem, popover},
+    shell::{MenuTarget, Shell},
+    store::{Database, locked},
+    ui::AnchorSlot,
+};
 use chrono::{Local, NaiveDateTime, TimeZone};
 use gpui::EventEmitter;
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, Focusable, FontWeight,
+    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Role, SharedString,
+    Subscription, Window, actions, div, px, rgb, rgba,
+};
+use monocode_core::remote::sessions::RemoteSessions;
 use monocode_core::{
     session_groups::{
         Entry, Groups, build_list, format_reminder, navigation_ids, parse_github_work_item,
@@ -2016,7 +2030,15 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        popover::MenuItem,
+        shell::{MenuTarget, Shell},
+        store::locked,
+    };
+    use gpui::{MouseButton, px};
+
     use gpui::{TestAppContext, VisualTestContext, WindowHandle};
+    use std::collections::HashSet;
 
     fn setup(cx: &mut TestAppContext) -> (WindowHandle<Shell>, i64, i64) {
         cx.update(|cx| {
