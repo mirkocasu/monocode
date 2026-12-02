@@ -16,10 +16,12 @@ mod notifications;
 mod overview;
 mod panel_stack;
 mod panels;
+mod roster;
 mod scheduler;
 mod search;
 #[cfg(all(target_os = "macos", not(test)))]
 mod status;
+mod surfaces;
 #[cfg(test)]
 mod tests;
 mod work;
@@ -28,34 +30,22 @@ use crate::ui::AnchorSlot;
 use crate::ui::{icon, icon_button, section_label};
 use crate::{
     conversation::{Conversation, MonoSubmitted, SessionChanged},
-    input::{self, Input},
-    popover::{Anchor, Menu, MenuEvent, menu_popover, popover},
     shell::Shell,
     store::{Database, locked},
     theme::*,
 };
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, Focusable, MouseButton, Role, SharedString,
-    Subscription, WeakEntity, Window, div, prelude::*, px, rgb,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, MouseButton, Role,
+    SharedString, Subscription, WeakEntity, Window, div, prelude::*, px, rgb,
 };
 use monocode_core::transcript::Role as RowRole;
 use monocode_core::{
     agent::{AccessMode, Settings},
-    mono::{
-        self, Message, Mono, Roster,
-        files::AgentFiles,
-        habits::{self, Habit},
-    },
+    mono::{self, Message, Mono, Roster, habits},
     provider::Kind,
-    store::Session,
 };
-use panels::{Field, HabitField, OpenPicker, OverviewTab, Route, SettingsSection};
-use std::{
-    collections::{HashMap, HashSet},
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
-};
+use panels::{Field, OverviewTab, Route, SettingsSection};
+use std::{path::PathBuf, time::Duration};
 pub(crate) struct Changed;
 pub(crate) struct TabOpened(pub String);
 pub(crate) struct ShowDetails(pub String);
@@ -108,158 +98,152 @@ impl MonoStatus {
         }
     }
 }
-struct RunningHabit {
-    mono: String,
-    /// None for a heartbeat.
-    habit: Option<String>,
-    view: Entity<Conversation>,
-    started: u64,
-    launched: u64,
-    failure: Option<String>,
-    waiting_since: Option<u64>,
-    cards: Vec<serde_json::Value>,
-    mailbox: Vec<String>,
-}
-/// Store writes that land in the order they were made. A bridge call's
-/// receipt and reply queue behind the roster save that call made, so an agent
-/// only hears a change succeeded once that change is on disk.
-#[derive(Default)]
-struct Writes(Option<gpui::Task<()>>);
-impl Writes {
-    fn push(
-        &mut self,
-        cx: &mut Context<Monos>,
-        write: impl AsyncFnOnce(WeakEntity<Monos>, &mut gpui::AsyncApp) + 'static,
-    ) {
-        let previous = self.0.take();
-        self.0 = Some(cx.spawn(async move |this, cx| {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            write(this, cx).await;
-        }));
-    }
-}
-/// The step list of the Activity tab: its Mono and turn offset, a fingerprint
-/// of the rows it shows, and the view drawing them.
-struct Activity {
-    mono: String,
-    turn: isize,
-    key: u64,
-    view: Entity<crate::transcript::TranscriptView>,
-}
 pub(crate) struct Monos {
     #[cfg(all(target_os = "macos", not(test)))]
     status: Option<status::Status>,
     #[cfg(test)]
-    pub(crate) status_syncs: usize,
+    status_syncs: usize,
     parent_window: Option<gpui::AnyWindowHandle>,
     owner: WeakEntity<Shell>,
     store: Database,
     root: PathBuf,
     prefs: crate::settings::Preferences,
-    pub(crate) roster: Roster,
-    pub(crate) active: Option<String>,
-    chats: HashMap<String, Entity<Conversation>>,
-    bridge: Option<mono::bridge::Server>,
     observations: Vec<Subscription>,
-    _bridge_task: Option<gpui::Task<()>>,
-    writes: Writes,
-    loading_chats: HashSet<String>,
-    /// Bumped when a Mono's chat is replaced, so a load begun before is dropped.
-    chat_loads: HashMap<String, u64>,
-    work: work::Cache,
-    pub(crate) error: Option<String>,
-    notice_region: AnchorSlot,
-    pub(crate) details: Entity<overview::Overview>,
-    original_chrome: bool,
-    overview_tab: OverviewTab,
-    overview_previous: OverviewTab,
-    /// When the Overview tab last appeared for a Mono, so its graph draws in.
-    dashboard_shown: Option<(String, std::time::Instant)>,
-    /// Each Mono's contributions as last loaded, and those loading now.
-    contributions: HashMap<String, dashboard::Loaded>,
-    contributions_loading: HashSet<String>,
-    overview_reveal: Option<crate::project_tabs::TabReveal<OverviewTab>>,
-    route: Option<Route>,
-    settings: Option<SettingsSection>,
-    settings_focus: gpui::FocusHandle,
-    fields: HashMap<panels::Field, Entity<Input>>,
-    /// Saves a name once typing pauses.
-    renaming: Option<gpui::Task<()>>,
-    memory_edit: Option<String>,
-    memory_adding: bool,
-    memory_pending: HashSet<panels::Field>,
-    field_blurs: HashSet<gpui::EntityId>,
-    file_versions: HashMap<String, (String, String)>,
-    saving_files: HashSet<String>,
-    file_load_revision: u64,
-    files: Option<AgentFiles>,
-    habits: Vec<Habit>,
-    habit_ui: scheduler::HabitUi,
-    picker: Option<OpenPicker>,
-    settings_anchor: AnchorSlot,
-    model_anchor: AnchorSlot,
-    subsession_model_anchor: AnchorSlot,
-    subsession_effort_anchor: AnchorSlot,
-    projects_anchor: AnchorSlot,
-    access_anchor: AnchorSlot,
-    menu: Option<(String, Entity<Menu>, Vec<Subscription>)>,
-    menu_anchor: Anchor,
-    documents: HashMap<String, Entity<crate::transcript::TranscriptView>>,
-    html_documents: HashMap<String, Entity<html::Html>>,
-    /// Native visuals the Mono published in its chat, opened as documents.
-    visual_documents: crate::visuals::pool::VisualPool<String>,
-    project_changes: changes::ProjectChanges,
-    review: Option<Entity<crate::review::ReviewPane>>,
-    activity: Option<Activity>,
-    /// The turn the Activity tab shows, counted from the newest loaded page:
-    /// older pages loading above it don't move it.
-    activity_turn: Option<isize>,
-    rail_ids: Vec<String>,
-    running: HashMap<i64, RunningHabit>,
-    active_run: Option<i64>,
-    /// Habit settlements whose habits.json write hasn't landed yet.
-    finishing: usize,
-    run_hooks: scheduler::RunHooks,
-    /// The minute the clock labels were last drawn for.
-    clock_minute: u64,
-    completion_work: HashSet<(String, mono::Origin)>,
-    /// The open background dialog, centred in the window it opened in.
-    background: Option<(
-        Entity<crate::project_settings::BackgroundDialog>,
-        Subscription,
-        gpui::Point<gpui::Pixels>,
-    )>,
-    backgrounds: HashMap<String, Entity<crate::project_background::ProjectBackground>>,
-    drag: Option<(String, gpui::Point<gpui::Pixels>, Option<String>)>,
-    rail_bounds: HashMap<String, AnchorSlot>,
-    skip_click: bool,
-    floating: Vec<gpui::AnyWindowHandle>,
-    scheduling: bool,
-    /// Whether a scheduling pass has recorded the runs the last process left
-    /// unfinished. Only that first pass may: later, a claimed habit is one
-    /// this app or the desktop app sharing habits.json is running.
-    habits_recovered: bool,
-    persisted_messages: HashSet<String>,
-    failed_reports: HashSet<String>,
-    inflight: HashMap<String, Message>,
-    card_refresh: HashMap<String, u64>,
-    session_filters: filters::Filters,
-    session_filter_anchor: AnchorSlot,
-    ledger: monocode_core::app_access::ledger::Ledger,
+    error: Option<String>,
+    roster: roster::State,
+    scheduler: scheduler::State,
+    host: host::State,
+    cards: cards::State,
+    surfaces: surfaces::State,
+    floating: floating::State,
 }
 impl EventEmitter<Changed> for Monos {}
 impl EventEmitter<TabOpened> for Monos {}
 impl EventEmitter<ShowDetails> for Monos {}
 impl Monos {
+    pub(crate) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+    pub(crate) fn active_id(&self) -> Option<&str> {
+        self.roster.active.as_deref()
+    }
+    pub(crate) fn has_active(&self) -> bool {
+        self.roster.active.is_some()
+    }
+    pub(crate) fn is_active(&self, id: &str) -> bool {
+        self.roster.active.as_deref() == Some(id)
+    }
+    pub(crate) fn details_view(&self) -> Entity<overview::Overview> {
+        self.surfaces.overview.details.clone()
+    }
+    pub(crate) fn details_focus_handle(&self, cx: &App) -> FocusHandle {
+        self.surfaces.overview.details.focus_handle(cx)
+    }
+    pub(crate) fn mono(&self, id: &str) -> Option<&Mono> {
+        self.roster.get(id)
+    }
+    pub(crate) fn monos(&self) -> &[Mono] {
+        &self.roster.data.monos
+    }
+    pub(crate) fn has_monos(&self) -> bool {
+        !self.roster.data.monos.is_empty()
+    }
+    pub(crate) fn count(&self) -> usize {
+        self.roster.data.monos.len()
+    }
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.roster.get(id).is_some()
+    }
+    pub(crate) fn label(&self, id: &str) -> Option<String> {
+        self.roster.get(id).map(Mono::label)
+    }
+    pub(crate) fn pane_mark(&self, id: &str) -> Option<(String, u32)> {
+        self.roster
+            .get(id)
+            .map(|mono| (mono.mascot.clone(), mono.color))
+    }
+    pub(crate) fn picker_monos(&self) -> Vec<crate::pickers::PickerMono> {
+        self.roster
+            .data
+            .monos
+            .iter()
+            .map(|mono| crate::pickers::PickerMono {
+                id: mono.id.clone(),
+                name: mono.label(),
+                mascot: mono.mascot.clone(),
+                color: mono.color,
+            })
+            .collect()
+    }
+    pub(crate) fn settings_monos(
+        &self,
+        label: impl Fn(&str) -> String,
+    ) -> Vec<crate::settings::MonoSetting> {
+        self.roster
+            .data
+            .monos
+            .iter()
+            .map(|mono| crate::settings::MonoSetting {
+                id: mono.id.clone(),
+                name: mono.label(),
+                mascot: mono.mascot.clone(),
+                color: mono.color,
+                projects: mono.projects.iter().map(|p| label(p)).collect(),
+                show: mono.show_started_sessions_in_sidebar,
+                folders: mono.use_sidebar_folders,
+            })
+            .collect()
+    }
+    pub(crate) fn active_rail_badge(&self, cx: &App) -> Option<(String, String, u32, String)> {
+        let mono = self.current()?;
+        let status = self
+            .chat()
+            .map_or("idle", |chat| chat.read(cx).mono_status());
+        Some((
+            mono.label(),
+            mono.mascot.clone(),
+            mono.color,
+            status.to_owned(),
+        ))
+    }
+    pub(crate) fn mobile_document_lookup(
+        &self,
+        id: &str,
+    ) -> Option<(
+        String,
+        Option<i64>,
+        bool,
+        Option<monocode_core::mono::Document>,
+    )> {
+        self.roster.data.monos.iter().find_map(|mono| {
+            let document = mono.documents.iter().find(|d| d.id == id);
+            (document.is_some() || mono.desktop_document_ids.iter().any(|d| d == id)).then(|| {
+                let native = mono.native_document(id).is_some();
+                (mono.id.clone(), mono.session_id, native, document.cloned())
+            })
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn status_syncs(&self) -> usize {
+        self.status_syncs
+    }
+    #[cfg(test)]
+    pub(crate) fn create_test_mono(&mut self, projects: Vec<String>) -> &mut Mono {
+        let id = self.roster.data.create(projects).id.clone();
+        self.roster.data.get_mut(&id).unwrap()
+    }
+    #[cfg(test)]
+    pub(crate) fn push_test_mono(&mut self, mono: Mono) {
+        self.roster.data.monos.push(mono);
+    }
     pub(crate) fn resource_sessions(
         &self,
         cx: &App,
     ) -> Vec<(i64, crate::resource_pressure::SessionInfo)> {
-        self.chats
+        self.roster
+            .chats
             .values()
-            .chain(self.running.values().map(|r| &r.view))
+            .chain(self.scheduler.running.values().map(|r| &r.view))
             .map(|v| {
                 let s = v.read(cx).summary();
                 (
@@ -274,9 +258,10 @@ impl Monos {
     }
     pub(crate) fn stop_session(&mut self, id: i64, cx: &mut Context<Self>) {
         if let Some(view) = self
+            .roster
             .chats
             .values()
-            .chain(self.running.values().map(|r| &r.view))
+            .chain(self.scheduler.running.values().map(|r| &r.view))
             .find(|v| v.read(cx).summary().id == id)
         {
             view.update(cx, |v, cx| v.stop_if_busy(cx));
@@ -328,6 +313,7 @@ impl Monos {
             });
             let monos = self
                 .roster
+                .data
                 .monos
                 .iter()
                 .map(|m| (m.id.clone(), m.label()))
@@ -338,7 +324,7 @@ impl Monos {
         }
     }
     pub(crate) fn hide_html(&self, cx: &App) {
-        for view in self.html_documents.values() {
+        for view in self.surfaces.docs.html.values() {
             view.read(cx).hide();
         }
     }
@@ -401,11 +387,6 @@ impl Monos {
                 Err(_) => (None, None),
             }
         };
-        let persisted_messages = roster
-            .monos
-            .iter()
-            .flat_map(|m| m.outbox.iter().map(|q| q.id.clone()))
-            .collect();
         let manager = cx.entity();
         let details = cx.new(|cx| overview::Overview::new(manager, cx));
         let mut this = Self {
@@ -418,85 +399,17 @@ impl Monos {
             store,
             root,
             prefs,
-            roster,
-            active: None,
-            chats: HashMap::new(),
-            bridge,
             observations: Vec::new(),
-            _bridge_task: None,
-            writes: Writes::default(),
-            loading_chats: HashSet::new(),
-            chat_loads: HashMap::new(),
-            work: work::Cache::default(),
             error: roster_error,
-            notice_region,
-            details,
-            original_chrome: false,
-            overview_tab: OverviewTab::Overview,
-            overview_previous: OverviewTab::Overview,
-            dashboard_shown: None,
-            contributions: HashMap::new(),
-            contributions_loading: HashSet::new(),
-            overview_reveal: None,
-            route: None,
-            settings: None,
-            settings_focus: cx.focus_handle(),
-            fields: HashMap::new(),
-            renaming: None,
-            memory_edit: None,
-            memory_adding: false,
-            memory_pending: HashSet::new(),
-            field_blurs: HashSet::new(),
-            file_versions: HashMap::new(),
-            saving_files: HashSet::new(),
-            file_load_revision: 0,
-            files: None,
-            habits: Vec::new(),
-            habit_ui: scheduler::HabitUi::default(),
-            picker: None,
-            settings_anchor: AnchorSlot::default(),
-            model_anchor: AnchorSlot::default(),
-            subsession_model_anchor: AnchorSlot::default(),
-            subsession_effort_anchor: AnchorSlot::default(),
-            projects_anchor: AnchorSlot::default(),
-            access_anchor: AnchorSlot::default(),
-            menu: None,
-            menu_anchor: Anchor::Point(gpui::Point::default()),
-            documents: HashMap::new(),
-            html_documents: HashMap::new(),
-            visual_documents: crate::visuals::pool::VisualPool::new(crate::visuals::pool::RETAINED),
-            project_changes: Default::default(),
-            review: None,
-            activity: None,
-            activity_turn: None,
-            rail_ids: Vec::new(),
-            running: HashMap::new(),
-            active_run: None,
-            finishing: 0,
-            run_hooks: Default::default(),
-            clock_minute: 0,
-            completion_work: HashSet::new(),
-            background: None,
-            backgrounds: HashMap::new(),
-            drag: None,
-            rail_bounds: HashMap::new(),
-            skip_click: false,
-            floating: Vec::new(),
-            scheduling: false,
-            habits_recovered: false,
-            persisted_messages,
-            failed_reports: HashSet::new(),
-            inflight: HashMap::new(),
-            card_refresh: HashMap::new(),
-            session_filters,
-            session_filter_anchor: AnchorSlot::default(),
-            ledger: monocode_core::app_access::ledger::Ledger::new(
-                1024,
-                monocode_core::store::keys::app_receipt,
-            ),
+            roster: roster::State::new(roster, None),
+            scheduler: scheduler::State::default(),
+            host: host::State::new(bridge, None),
+            cards: cards::State::default(),
+            surfaces: surfaces::State::new(details, notice_region, session_filters, cx),
+            floating: floating::State::default(),
         };
         if let Some(rx) = rx {
-            this._bridge_task = Some(cx.spawn(async move |this, cx| {
+            this.host._bridge_task = Some(cx.spawn(async move |this, cx| {
                 while let Ok(call) = rx.recv().await {
                     if this.update(cx, |this, cx| this.app_call(call, cx)).is_err() {
                         break;
@@ -517,24 +430,25 @@ impl Monos {
         if this.prefs.monos
             && let Some(id) = active.filter(|id| this.roster.get(id).is_some())
         {
-            this.active = Some(id.clone());
+            this.roster.active = Some(id.clone());
             this.ensure_chat(&id, cx);
             this.reload_files(&id, cx);
         }
         this
     }
     pub(crate) fn is_mono_session(&self, id: i64) -> bool {
-        self.roster.hidden_sessions.contains(&id)
-            || self.roster.of_session(id).is_some()
+        self.roster.data.hidden_sessions.contains(&id)
+            || self.roster.data.of_session(id).is_some()
             || self
                 .roster
+                .data
                 .monos
                 .iter()
                 .any(|m| m.habit_sessions.contains(&id))
     }
     pub(crate) fn hidden_session(&self, id: i64) -> bool {
         self.is_mono_session(id)
-            || self.roster.monos.iter().any(|m| {
+            || self.roster.data.monos.iter().any(|m| {
                 !m.show_started_sessions_in_sidebar && m.launches.iter().any(|l| l.session_id == id)
             })
     }
@@ -547,7 +461,7 @@ impl Monos {
         let icon = self.prefs.mono_menu_bar_icon;
         self.prefs = prefs;
         if was && !self.prefs.monos {
-            self.active = None;
+            self.roster.active = None;
         }
         if icon != self.prefs.mono_menu_bar_icon {
             self.sync_status(cx);
@@ -555,17 +469,19 @@ impl Monos {
         cx.notify();
     }
     pub(crate) fn set_original_chrome(&mut self, original: bool, cx: &mut Context<Self>) {
-        if self.original_chrome == original {
+        if self.surfaces.overview.original_chrome == original {
             return;
         }
-        self.original_chrome = original;
-        self.details
+        self.surfaces.overview.original_chrome = original;
+        self.surfaces
+            .overview
+            .details
             .update(cx, |view, cx| view.set_original_chrome(original, cx));
         cx.notify();
     }
     /// The session the details panel shows as a page, if any.
     pub(crate) fn routed_session(&self) -> Option<i64> {
-        match self.route {
+        match self.surfaces.overview.route {
             Some(Route::Session(id)) => Some(id),
             _ => None,
         }
@@ -575,19 +491,19 @@ impl Monos {
             (
                 mono.launches.len(),
                 mono.documents.len(),
-                self.habits.len(),
-                self.project_changes.count(&mono.id),
+                self.scheduler.habits.len(),
+                self.surfaces.project_changes.count(&mono.id),
             )
         });
         OverviewChrome {
-            active: self.active.clone(),
-            tab: self.overview_tab,
-            routed: self.route.is_some(),
+            active: self.roster.active.clone(),
+            tab: self.surfaces.overview.tab,
+            routed: self.surfaces.overview.route.is_some(),
             counts,
         }
     }
     fn show_overview(&self, cx: &mut Context<Self>) {
-        if let Some(id) = self.active.clone() {
+        if let Some(id) = self.roster.active.clone() {
             cx.emit(ShowDetails(id));
         }
     }
@@ -596,7 +512,7 @@ impl Monos {
         let Some(mono) = self.current() else {
             return div().flex_1().min_w_0().into_any_element();
         };
-        let state = MonoStatus::of(self.chats.get(&mono.id), cx);
+        let state = MonoStatus::of(self.roster.chats.get(&mono.id), cx);
         div()
             .id("original-mono-title")
             .debug_selector(|| "original-mono-title".into())
@@ -641,26 +557,23 @@ impl Monos {
             .into_any_element()
     }
     pub(crate) fn open_current_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.active.clone() else {
+        let Some(id) = self.roster.active.clone() else {
             return;
         };
-        self.settings = Some(SettingsSection::General);
-        window.focus(&self.settings_focus, cx);
+        self.surfaces.editor.section = Some(SettingsSection::General);
+        window.focus(&self.surfaces.editor.focus, cx);
         self.reload_files(&id, cx);
         cx.notify();
     }
     pub(crate) fn current(&self) -> Option<&Mono> {
-        self.active.as_deref().and_then(|id| self.roster.get(id))
+        self.roster.current()
     }
     pub(crate) fn chat(&self) -> Option<Entity<Conversation>> {
-        self.active
-            .as_ref()
-            .and_then(|id| self.chats.get(id))
-            .cloned()
+        self.roster.chat()
     }
     /// A Mono's chat when it is open, without opening it.
     pub(crate) fn open_chat(&self, id: &str) -> Option<Entity<Conversation>> {
-        self.chats.get(id).cloned()
+        self.roster.open_chat(id)
     }
     /// A Mono's chat for a split pane or a paired phone, loading it in the
     /// background when it is not open yet.
@@ -670,7 +583,7 @@ impl Monos {
         cx: &mut Context<Self>,
     ) -> Option<Entity<Conversation>> {
         self.ensure_chat(id, cx);
-        self.chats.get(id).cloned()
+        self.roster.chats.get(id).cloned()
     }
     /// A phone's message to a Mono, queued as one typed in its chat.
     pub(crate) fn mobile_send(
@@ -694,7 +607,7 @@ impl Monos {
         removed: bool,
         cx: &mut Context<Self>,
     ) {
-        for view in self.chats.values() {
+        for view in self.roster.chats.values() {
             if view.read(cx).summary().provider == kind.id()
                 && view.read(cx).settings().account.id == id
             {
@@ -727,7 +640,7 @@ impl Monos {
         cx.notify();
     }
     fn save(&mut self, cx: &mut Context<Self>) {
-        let roster = self.roster.clone();
+        let roster = self.roster.data.clone();
         let store = self.store.clone();
         let queued = roster
             .monos
@@ -739,7 +652,7 @@ impl Monos {
                 )
             })
             .collect::<Vec<_>>();
-        self.writes.push(cx, async move |this, cx| {
+        self.roster.writes.push(cx, async move |this, cx| {
             let work = cx.background_executor().spawn(async move {
                 let db = locked(&store)?;
                 roster.save(&db)
@@ -752,7 +665,7 @@ impl Monos {
                 }
                 Ok(()) => {
                     for (id, messages) in queued {
-                        this.persisted_messages.extend(messages);
+                        this.roster.persisted_messages.extend(messages);
                         this.dispatch(&id, cx);
                     }
                 }
@@ -761,13 +674,13 @@ impl Monos {
         self.changed(cx);
     }
     fn ensure_chat(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.chats.contains_key(id) || !self.loading_chats.insert(id.into()) {
+        if self.roster.chats.contains_key(id) || !self.roster.loading_chats.insert(id.into()) {
             return;
         }
         let Some(mono) = self.roster.get(id).cloned() else {
             return;
         };
-        let load = self.chat_loads.get(id).copied().unwrap_or_default();
+        let load = self.roster.chat_loads.get(id).copied().unwrap_or_default();
         let store = self.store.clone();
         let prefs = self.prefs.clone();
         let id = id.to_string();
@@ -816,7 +729,7 @@ impl Monos {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                if this.chat_loads.get(&id).copied().unwrap_or_default() != load {
+                if this.roster.chat_loads.get(&id).copied().unwrap_or_default() != load {
                     // A chat this load created has no Mono to belong to.
                     if let Ok((summary, Some(_), _)) = result {
                         let store = this.store.clone();
@@ -829,7 +742,7 @@ impl Monos {
                     }
                     return;
                 }
-                this.loading_chats.remove(&id);
+                this.roster.loading_chats.remove(&id);
                 let (summary, settings, delivered) = match result {
                     Ok(value) => value,
                     Err(e) => {
@@ -838,8 +751,8 @@ impl Monos {
                         return;
                     }
                 };
-                if !this.roster.hidden_sessions.contains(&summary.id) {
-                    this.roster.hidden_sessions.push(summary.id);
+                if !this.roster.data.hidden_sessions.contains(&summary.id) {
+                    this.roster.data.hidden_sessions.push(summary.id);
                 }
                 let Some(mono) = this.roster.get_mut(&id) else {
                     return;
@@ -849,11 +762,7 @@ impl Monos {
                 let mono = mono.clone();
                 let view = cx.new(|cx| Conversation::new(summary, this.store.clone(), cx));
                 let root = this.root.clone();
-                let env = this
-                    .bridge
-                    .as_ref()
-                    .map(|b| b.environment(view.read(cx).summary().id))
-                    .unwrap_or_default();
+                let env = this.host.environment(view.read(cx).summary().id);
                 view.update(cx, |view, cx| {
                     view.configure_mono(mono, root, env, cx);
                     if let Some(settings) = settings {
@@ -912,7 +821,7 @@ impl Monos {
                 let source = id.clone();
                 this.observations
                     .push(cx.observe(&view, move |this, _, cx| {
-                        if this.active.as_ref() == Some(&source) {
+                        if this.roster.active.as_ref() == Some(&source) {
                             cx.notify();
                         }
                         this.dispatch(&source, cx);
@@ -936,10 +845,11 @@ impl Monos {
                             }
                             crate::transcript::MonoResponseAction::Activity(turn) => {
                                 let base = panels::history_base(transcript.read(cx));
-                                this.activity_turn = Some(*turn as isize - base as isize);
+                                this.surfaces.overview.activity_turn =
+                                    Some(*turn as isize - base as isize);
                                 this.show_overview(cx);
-                                this.route = None;
-                                this.overview_tab = OverviewTab::Activity;
+                                this.surfaces.overview.route = None;
+                                this.surfaces.overview.tab = OverviewTab::Activity;
                                 cx.notify();
                             }
                             crate::transcript::MonoResponseAction::Quote { text, window } => {
@@ -963,15 +873,15 @@ impl Monos {
                         this.card_action(&source, &event.0, cx)
                     },
                 ));
-                this.chats.insert(id.clone(), view);
+                this.roster.chats.insert(id.clone(), view);
                 if let Some(handle) = this.parent_window {
                     let owner = cx.weak_entity();
                     let id = id.clone();
                     cx.defer(move |cx| {
                         let _ = handle.update(cx, |_, window, cx| {
                             let _ = owner.update(cx, |this, cx| {
-                                if this.active.as_deref() == Some(&id)
-                                    && this.settings_focus.is_focused(window)
+                                if this.roster.active.as_deref() == Some(&id)
+                                    && this.surfaces.editor.focus.is_focused(window)
                                 {
                                     this.focus_active(window, cx);
                                 }
@@ -986,8 +896,8 @@ impl Monos {
         .detach();
     }
     fn forget_chat_load(&mut self, id: &str) {
-        if self.loading_chats.remove(id) {
-            *self.chat_loads.entry(id.to_string()).or_default() += 1;
+        if self.roster.loading_chats.remove(id) {
+            *self.roster.chat_loads.entry(id.to_string()).or_default() += 1;
         }
     }
     /// Retry clears a queued message's error; discard drops it.
@@ -1012,14 +922,11 @@ impl Monos {
                 let _ = owner.update(cx, |shell, cx| shell.mono_track_sessions(launches, cx));
             });
         }
-        if let (Some(mono), Some(view)) =
-            (self.roster.get(id).cloned(), self.chats.get(id).cloned())
-        {
-            let env = self
-                .bridge
-                .as_ref()
-                .map(|b| b.environment(view.read(cx).summary().id))
-                .unwrap_or_default();
+        if let (Some(mono), Some(view)) = (
+            self.roster.get(id).cloned(),
+            self.roster.chats.get(id).cloned(),
+        ) {
+            let env = self.host.environment(view.read(cx).summary().id);
             let root = self.root.clone();
             view.update(cx, |view, cx| view.configure_mono(mono, root, env, cx));
         }
@@ -1048,11 +955,13 @@ impl Monos {
     }
     fn dispatch(&mut self, id: &str, cx: &mut Context<Self>) {
         let delivered = self
+            .roster
             .chats
             .get(id)
             .map(|v| v.read(cx).mono_delivered().clone())
             .unwrap_or_default();
         let failures = self
+            .roster
             .chats
             .get(id)
             .cloned()
@@ -1076,12 +985,9 @@ impl Monos {
             self.configure_chat(id, cx);
         }
 
-        if let Some(view) = self
-            .chats
-            .get(id)
-            .cloned()
-            .filter(|v| !self.failed_reports.contains(id) && v.read(cx).ready_for_external(cx))
-        {
+        if let Some(view) = self.roster.chats.get(id).cloned().filter(|v| {
+            !self.roster.failed_reports.contains(id) && v.read(cx).ready_for_external(cx)
+        }) {
             let reports = self
                 .roster
                 .get_mut(id)
@@ -1090,7 +996,7 @@ impl Monos {
             if !reports.is_empty() {
                 let mut failed = Vec::new();
                 for report in reports {
-                    if self.failed_reports.contains(id) {
+                    if self.roster.failed_reports.contains(id) {
                         failed.push(report);
                         continue;
                     }
@@ -1106,7 +1012,7 @@ impl Monos {
                     });
                     if let Err(error) = view.update(cx, |v, cx| v.mono_post(role, text, cx)) {
                         self.error = Some(error);
-                        self.failed_reports.insert(id.into());
+                        self.roster.failed_reports.insert(id.into());
                         failed.push(report);
                     } else if let Some(body) = body {
                         let session = view.read(cx).summary().id;
@@ -1119,7 +1025,7 @@ impl Monos {
                 self.save(cx);
             }
         }
-        let Some(view) = self.chats.get(id).cloned() else {
+        let Some(view) = self.roster.chats.get(id).cloned() else {
             return;
         };
         let busy = view.read(cx).is_busy();
@@ -1128,23 +1034,23 @@ impl Monos {
             .get(id)
             .and_then(|m| m.outbox.iter().find(|message| !busy || !message.internal))
             .cloned()
-            .filter(|m| m.error.is_none() && self.persisted_messages.contains(&m.id))
+            .filter(|m| m.error.is_none() && self.roster.persisted_messages.contains(&m.id))
         else {
             return;
         };
         if view.update(cx, |v, cx| v.mono_dispatch(&message, cx)) && !busy {
-            self.inflight.insert(id.into(), message);
+            self.roster.inflight.insert(id.into(), message);
         }
     }
     fn chat_changed(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(view) = self.chats.get(id) else {
+        let Some(view) = self.roster.chats.get(id) else {
             return;
         };
         let view = view.read(cx);
         let row_count = view.mono_rows(cx).len();
         let finished = !view.is_busy();
         let completion =
-            (finished && self.inflight.contains_key(id)).then(|| NotificationFinished {
+            (finished && self.roster.inflight.contains_key(id)).then(|| NotificationFinished {
                 summary: view.summary().clone(),
                 body: view.notification_reply_body(cx),
                 habit: false,
@@ -1154,15 +1060,15 @@ impl Monos {
         if let Some(completion) = completion {
             cx.emit(completion);
         }
-        if self.active.as_deref() == Some(id) {
+        if self.roster.active.as_deref() == Some(id) {
             if let Some(mono) = self.roster.get_mut(id) {
                 mono.seen_rows = row_count;
             }
             self.refresh_changes_summary(cx);
         }
         if finished {
-            if let Some(mut sent) = self.inflight.remove(id) {
-                let (ok, status) = self.chats[id].read(cx).external_outcome(cx);
+            if let Some(mut sent) = self.roster.inflight.remove(id) {
+                let (ok, status) = self.roster.chats[id].read(cx).external_outcome(cx);
                 if !ok && !status.starts_with("Stopped") {
                     if let Some(mono) = self.roster.get_mut(id) {
                         if let Some(queued) = mono.outbox.iter_mut().find(|m| m.id == sent.id) {
@@ -1187,26 +1093,32 @@ impl Monos {
         if !self.prefs.monos || self.roster.get(id).is_none() {
             return;
         }
-        if self.active.as_deref() != Some(id) {
+        if self.roster.active.as_deref() != Some(id) {
             self.save_open_file(cx);
             self.pause_changes(cx);
-            self.route = None;
-            self.details.update(cx, |details, cx| details.reset(cx));
-            self.fields.retain(|k, _| matches!(k, Field::File(_)));
-            self.files = None;
-            self.activity = None;
-            self.activity_turn = None;
-            self.memory_adding = false;
-            self.memory_edit = None;
-            self.settings = None;
+            self.surfaces.overview.route = None;
+            self.surfaces
+                .overview
+                .details
+                .update(cx, |details, cx| details.reset(cx));
+            self.surfaces
+                .editor
+                .fields
+                .retain(|k, _| matches!(k, Field::File(_)));
+            self.surfaces.editor.files = None;
+            self.surfaces.overview.activity = None;
+            self.surfaces.overview.activity_turn = None;
+            self.surfaces.editor.memory_adding = false;
+            self.surfaces.editor.memory_edit = None;
+            self.surfaces.editor.section = None;
         }
-        self.active = Some(id.into());
+        self.roster.active = Some(id.into());
         self.ensure_chat(id, cx);
         self.refresh_changes_summary(cx);
         self.reload_files(id, cx);
         cx.emit(TabOpened(id.into()));
         self.focus_active(window, cx);
-        if let Some(view) = self.chats.get(id) {
+        if let Some(view) = self.roster.chats.get(id) {
             let count = view.read(cx).mono_rows(cx).len();
             if let Some(mono) = self.roster.get_mut(id) {
                 mono.seen_rows = count;
@@ -1215,31 +1127,36 @@ impl Monos {
         self.save(cx);
     }
     pub(crate) fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.is_none()
+        if self.surfaces.editor.section.is_none()
             && let Some(chat) = self.chat()
         {
             window.focus(&chat.read(cx).input().focus_handle(cx), cx);
         } else {
-            window.focus(&self.settings_focus, cx);
+            window.focus(&self.surfaces.editor.focus, cx);
         }
     }
     pub(crate) fn close(&mut self, cx: &mut Context<Self>) {
         self.save_open_file(cx);
         self.pause_changes(cx);
         self.hide_html(cx);
-        if self.active.take().is_some() {
-            self.details.update(cx, |details, cx| details.reset(cx));
-            self.settings = None;
-            self.picker = None;
+        if self.roster.active.take().is_some() {
+            self.surfaces
+                .overview
+                .details
+                .update(cx, |details, cx| details.reset(cx));
+            self.surfaces.editor.section = None;
+            self.surfaces.overlays.picker = None;
             self.save(cx);
         }
     }
     pub(crate) fn dismiss_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.picker.take().is_some() || self.menu.take().is_some() {
+        if self.surfaces.overlays.picker.take().is_some()
+            || self.surfaces.overlays.menu.take().is_some()
+        {
             cx.notify();
             return true;
         }
-        if self.settings.take().is_none() {
+        if self.surfaces.editor.section.take().is_none() {
             return false;
         }
         self.save_open_file(cx);
@@ -1255,19 +1172,19 @@ impl Monos {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let id = self.roster.create(projects).id.clone();
+        let id = self.roster.data.create(projects).id.clone();
         self.save(cx);
         self.open(&id, window, cx);
-        self.settings = Some(SettingsSection::General);
-        window.focus(&self.settings_focus, cx);
+        self.surfaces.editor.section = Some(SettingsSection::General);
+        window.focus(&self.surfaces.editor.focus, cx);
         self.changed(cx);
     }
     fn reload_files(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.active.as_deref() != Some(id) {
+        if self.roster.active.as_deref() != Some(id) {
             return;
         }
-        self.file_load_revision += 1;
-        let revision = self.file_load_revision;
+        self.surfaces.editor.file_load_revision += 1;
+        let revision = self.surfaces.editor.file_load_revision;
         let Some(mono) = self.roster.get(id).cloned() else {
             return;
         };
@@ -1282,11 +1199,13 @@ impl Monos {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                if this.active.as_deref() == Some(&id) && this.file_load_revision == revision {
+                if this.roster.active.as_deref() == Some(&id)
+                    && this.surfaces.editor.file_load_revision == revision
+                {
                     match result {
                         Ok((files, habits)) => {
-                            this.files = Some(files);
-                            this.habits = habits;
+                            this.surfaces.editor.files = Some(files);
+                            this.scheduler.habits = habits;
                         }
                         Err(error) => this.error = Some(error),
                     }
@@ -1320,14 +1239,19 @@ impl Monos {
         }
         let roster: Vec<_> = self
             .roster
+            .data
             .monos
             .iter()
             .filter(|m| project.as_ref().is_none_or(|p| m.works_on(p)))
             .cloned()
             .collect();
-        self.rail_ids = roster.iter().map(|m| m.id.clone()).collect();
+        self.surfaces.rail.ids = roster.iter().map(|m| m.id.clone()).collect();
         for mono in &roster {
-            self.rail_bounds.entry(mono.id.clone()).or_default();
+            self.surfaces
+                .rail
+                .bounds
+                .entry(mono.id.clone())
+                .or_default();
         }
         let count = roster.len();
         let has = count > 0;
@@ -1408,10 +1332,11 @@ impl Monos {
                 )
             })
             .children(roster.into_iter().enumerate().map(|(index, mono)| {
-                let active = self.active.as_deref() == Some(&mono.id);
-                let status = MonoStatus::of(self.chats.get(&mono.id), cx);
+                let active = self.roster.active.as_deref() == Some(&mono.id);
+                let status = MonoStatus::of(self.roster.chats.get(&mono.id), cx);
                 let state = status.id();
                 let unread = self
+                    .roster
                     .chats
                     .get(&mono.id)
                     .map(|v| {
@@ -1442,7 +1367,7 @@ impl Monos {
                 let options = id.clone();
                 let context = id.clone();
                 let drag = id.clone();
-                let slot = self.rail_bounds[&id].clone();
+                let slot = self.surfaces.rail.bounds[&id].clone();
                 div()
                     .id(SharedString::from(format!("mono-rail-{id}")))
                     .debug_selector({
@@ -1563,7 +1488,7 @@ impl Monos {
                     })
                     .child(slot.probe())
                     .on_click(cx.listener(move |this, _, w, cx| {
-                        if std::mem::take(&mut this.skip_click) {
+                        if std::mem::take(&mut this.surfaces.rail.skip_click) {
                             return;
                         }
                         this.open(&id, w, cx);
@@ -1577,8 +1502,8 @@ impl Monos {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, event: &gpui::MouseDownEvent, _, _| {
-                            this.skip_click = false;
-                            this.drag = Some((drag.clone(), event.position, None));
+                            this.surfaces.rail.skip_click = false;
+                            this.surfaces.rail.drag = Some((drag.clone(), event.position, None));
                         }),
                     )
             }))
@@ -1594,7 +1519,7 @@ impl Monos {
         self.roster.get(id).map(|mono| {
             let id = mono.id.clone();
             let close = id.clone();
-            let active = self.active.as_deref() == Some(&id);
+            let active = self.roster.active.as_deref() == Some(&id);
             let selector = format!("mono-title-tab-{id}");
             let group: SharedString = selector.clone().into();
             div()
@@ -1698,6 +1623,7 @@ impl gpui::Render for Monos {
             return div().into_any_element();
         };
         let bg = self
+            .surfaces
             .backgrounds
             .entry(mono.id.clone())
             .or_insert_with(|| cx.new(|_| crate::project_background::ProjectBackground::default()))
@@ -1715,12 +1641,12 @@ impl gpui::Render for Monos {
             .relative()
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape"
-                    && this.settings.is_some()
-                    && this.picker.is_none()
-                    && this.menu.is_none()
+                    && this.surfaces.editor.section.is_some()
+                    && this.surfaces.overlays.picker.is_none()
+                    && this.surfaces.overlays.menu.is_none()
                 {
                     this.save_open_file(cx);
-                    this.settings = None;
+                    this.surfaces.editor.section = None;
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -1754,18 +1680,20 @@ impl gpui::Render for Monos {
                             d
                         }
                     })
-                    .when(!self.original_chrome, |d| d.child(self.topbar(&mono, cx))),
+                    .when(!self.surfaces.overview.original_chrome, |d| {
+                        d.child(self.topbar(&mono, cx))
+                    }),
             )
             .children(self.settings_modal(&mono, window, cx))
             .children(self.picker_surface(cx))
             .children(self.options_surface(cx))
             .children(self.background_modal())
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, _| {
-                if let Some((_, start, over)) = &mut this.drag
+                if let Some((_, start, over)) = &mut this.surfaces.rail.drag
                     && (event.position - *start).magnitude() > 5.
                 {
-                    this.skip_click = true;
-                    *over = this.rail_bounds.iter().find_map(|(id, s)| {
+                    this.surfaces.rail.skip_click = true;
+                    *over = this.surfaces.rail.bounds.iter().find_map(|(id, s)| {
                         s.get()
                             .filter(|b| b.contains(&event.position))
                             .map(|_| id.clone())

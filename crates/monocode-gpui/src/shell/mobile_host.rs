@@ -516,8 +516,7 @@ impl Shell {
             .as_ref()
             .map(|m| {
                 m.read(cx)
-                    .roster
-                    .monos
+                    .monos()
                     .iter()
                     .flat_map(|mono| mono.projects.clone())
                     .collect::<Vec<_>>()
@@ -654,8 +653,7 @@ impl Shell {
             .map(|m| {
                 let manager = m.read(cx);
                 manager
-                    .roster
-                    .monos
+                    .monos()
                     .iter()
                     .map(|mono| {
                         let live = manager.open_chat(&mono.id).map(|chat| {
@@ -873,7 +871,7 @@ impl Shell {
             return self
                 .monos
                 .as_ref()
-                .is_some_and(|m| m.read(cx).roster.get(mono).is_some())
+                .is_some_and(|m| m.read(cx).contains(mono))
                 .then(|| Target::Mono(mono.to_owned()))
                 .ok_or_else(|| "Mono is no longer available".into());
         }
@@ -899,7 +897,7 @@ impl Shell {
         let Some(mono) = self
             .monos
             .as_ref()
-            .and_then(|m| m.read(cx).roster.get(mono_id).cloned())
+            .and_then(|m| m.read(cx).mono(mono_id).cloned())
         else {
             return HashMap::new();
         };
@@ -1221,7 +1219,7 @@ impl Shell {
             Target::Session(id) => (Some(*id), None),
             Target::Mono(mono) => {
                 let found = self.monos.as_ref().and_then(|m| {
-                    let mono = m.read(cx).roster.get(mono)?;
+                    let mono = m.read(cx).mono(mono)?;
                     Some((mono.session_id, mono.label()))
                 });
                 (found.as_ref().and_then(|f| f.0), found.map(|f| f.1))
@@ -1269,7 +1267,7 @@ impl Shell {
             Target::Session(id) => (self.sessions.view(*id)?.clone(), None),
             Target::Mono(id) => {
                 let manager = self.monos.as_ref()?.read(cx);
-                let name = manager.roster.get(id).map(|m| m.label());
+                let name = manager.mono(id).map(|m| m.label());
                 (manager.open_chat(id)?, name)
             }
         };
@@ -1311,7 +1309,7 @@ impl Shell {
             Target::Session(id) => (Some(*id), None),
             Target::Mono(mono) => {
                 let manager = self.monos.as_ref().map(|m| m.read(cx));
-                let found = manager.and_then(|m| m.roster.get(mono));
+                let found = manager.and_then(|m| m.mono(mono));
                 (found.and_then(|m| m.session_id), found.map(|m| m.label()))
             }
         };
@@ -2257,7 +2255,7 @@ impl Shell {
                             let id = self
                                 .monos
                                 .as_ref()
-                                .and_then(|m| m.read(cx).roster.get(&mono)?.session_id)
+                                .and_then(|m| m.read(cx).mono(&mono)?.session_id)
                                 .ok_or(
                                     "This conversation is still opening on desktop; try again",
                                 )?;
@@ -2387,15 +2385,10 @@ impl Shell {
     /// chat lists, read from the store when the roster has no body for it.
     fn mobile_document(&mut self, request: Request, cx: &mut Context<Self>) {
         let id = string(&request.params, "documentId").unwrap_or_default();
-        let listed = self.monos.as_ref().and_then(|monos| {
-            monos.read(cx).roster.monos.iter().find_map(|mono| {
-                let document = mono.documents.iter().find(|d| d.id == id);
-                (document.is_some() || mono.desktop_document_ids.contains(&id)).then(|| {
-                    let native = mono.native_document(&id).is_some();
-                    (mono.id.clone(), mono.session_id, native, document.cloned())
-                })
-            })
-        });
+        let listed = self
+            .monos
+            .as_ref()
+            .and_then(|monos| monos.read(cx).mobile_document_lookup(&id));
         let Some((mono, session, native, document)) = listed else {
             return request.reply(Err("This document is no longer available".into()));
         };
@@ -2479,8 +2472,7 @@ impl Shell {
                 if let Some(remove) = string(&request.params, "removeProject") {
                     let paths: Vec<String> = monos
                         .read(cx)
-                        .roster
-                        .get(&id)
+                        .mono(&id)
                         .map(|mono| {
                             mono.projects
                                 .iter()
@@ -2496,8 +2488,7 @@ impl Shell {
             AppMethod::MonoProfile => {
                 let views = monos
                     .read(cx)
-                    .roster
-                    .get(&id)
+                    .mono(&id)
                     .map(|mono| self.mono_launch_views(mono, cx))
                     .unwrap_or_default();
                 let work = monos.update(cx, |monos, cx| monos.mobile_profile(&id, views, cx));
@@ -3529,7 +3520,6 @@ mod tests {
                     )
                 });
                 let mono_id = manager.update(cx, |m, _| {
-                    let mono_id = m.roster.create(Vec::new()).id.clone();
                     let db = locked(&store).unwrap();
                     let summary = db.create("codex", "/tmp").unwrap();
                     db.write_rows(
@@ -3553,8 +3543,9 @@ mod tests {
                         ],
                     )
                     .unwrap();
-                    m.roster.get_mut(&mono_id).unwrap().session_id = Some(summary.id);
-                    mono_id
+                    let mono = m.create_test_mono(Vec::new());
+                    mono.session_id = Some(summary.id);
+                    mono.id.clone()
                 });
                 shell.monos = Some(manager);
                 shell.mobile.host = Some(host.clone());

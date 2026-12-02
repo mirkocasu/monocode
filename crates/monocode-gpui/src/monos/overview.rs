@@ -1,14 +1,22 @@
 //! Mono details content inside the shell's shared right sidebar.
-use super::panel_stack::{PanelStack, Pose};
-use super::*;
+use super::{
+    Monos,
+    panel_stack::{PanelStack, Pose},
+    panels::Route,
+};
+use gpui::{
+    AnyElement, App, Context, Entity, Focusable, Render, Role, SharedString, Subscription,
+    WeakEntity, Window, div, prelude::*, px,
+};
+use monocode_core::mono::Mono;
 use std::time::Instant;
 
 impl Monos {
     pub(crate) fn native_detail_content(&self, cx: &App) -> bool {
-        self.details.read(cx).native_content()
+        self.surfaces.overview.details.read(cx).native_content()
             || self
                 .current()
-                .zip(self.route.as_ref())
+                .zip(self.surfaces.overview.route.as_ref())
                 .is_some_and(|(mono, route)| shows_html(mono, route))
     }
 }
@@ -108,7 +116,9 @@ impl Render for Overview {
         let state = self
             .manager
             .read_with(cx, |m, _| {
-                m.current().cloned().map(|mono| (mono, m.route.clone()))
+                m.current()
+                    .cloned()
+                    .map(|mono| (mono, m.surfaces.overview.route.clone()))
             })
             .ok()
             .flatten();

@@ -199,7 +199,10 @@ impl Shell {
             self.remember_title_tab(TitleTab::App(view));
         }
         if !self.workspace.classic_layout
-            && let Some(id) = self.monos.as_ref().and_then(|m| m.read(cx).active.clone())
+            && let Some(id) = self
+                .monos
+                .as_ref()
+                .and_then(|m| m.read(cx).active_id().map(str::to_owned))
         {
             self.remember_title_tab(self.mono_tab(id));
             self.reveal_active_tab(cx);
@@ -767,7 +770,7 @@ impl Shell {
                         // Monocode; this is empty only while one is created.
                         .child({
                             if let Some(monos) =
-                                self.monos.clone().filter(|m| m.read(cx).active.is_some())
+                                self.monos.clone().filter(|m| m.read(cx).has_active())
                             {
                                 let session = monos.read(cx).active_notification_session(cx);
                                 let linked = session.and_then(|id| self.linked_notice(id, cx));
@@ -929,7 +932,7 @@ mod tests {
                     m.create(Vec::new(), w, cx);
                     m.dismiss_settings(w, cx);
                 });
-                let id = manager.read(cx).active.clone().unwrap();
+                let id = manager.read(cx).active_id().unwrap().to_owned();
                 (manager, id)
             })
             .unwrap();

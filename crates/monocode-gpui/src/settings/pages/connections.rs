@@ -51,6 +51,7 @@ pub(in crate::settings) struct ConnectionsState {
     refresh: Option<Task<()>>,
     progress: AnchorSlot,
     reveal_prompt: bool,
+    pub(in crate::settings) fields: HashMap<&'static str, gpui::Entity<Input>>,
 }
 
 /// The SSH job this page started and has not seen finish.
@@ -175,19 +176,20 @@ impl SettingsView {
                     _ => {}
                 },
             ));
-            self.fields.insert(key, input);
+            self.connections.fields.insert(key, input);
         }
     }
 
     fn connection_value(&self, key: &'static str, cx: &Context<Self>) -> String {
-        self.fields
+        self.connections
+            .fields
             .get(key)
             .map(|input| input.read(cx).text().to_string())
             .unwrap_or_default()
     }
 
     fn clear_connection_field(&mut self, key: &'static str, cx: &mut Context<Self>) {
-        if let Some(input) = self.fields.get(key) {
+        if let Some(input) = self.connections.fields.get(key) {
             input.update(cx, |input, cx| input.set_text(String::new(), cx));
         }
     }
@@ -199,7 +201,7 @@ impl SettingsView {
         disabled: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let input = self.fields[key].clone();
+        let input = self.connections.fields[key].clone();
         input.update(cx, |input, _| input.set_read_only(disabled));
         div()
             .flex()
@@ -314,7 +316,7 @@ impl SettingsView {
                     .as_ref()
                     .and_then(|job| job.prompt.as_ref())
                     .is_some_and(|prompt| !prompt.confirm)
-                    && let Some(input) = this.fields.get(ANSWER)
+                    && let Some(input) = this.connections.fields.get(ANSWER)
                 {
                     window.focus(&input.focus_handle(cx), cx);
                 }
@@ -717,7 +719,7 @@ impl SettingsView {
                     .on_click(cx.listener(|this, _, window, cx| {
                         if this.connections.busy || this.connections.revoking || this.ctx.remote.is_none() { return; }
                         this.connections.adding = true;
-                        if let Some(input) = this.fields.get(TARGET) { window.focus(&input.focus_handle(cx), cx); }
+                        if let Some(input) = this.connections.fields.get(TARGET) { window.focus(&input.focus_handle(cx), cx); }
                         this.connections.error.clear(); this.connections.notice.clear(); cx.notify();
                     })))).into_any_element()];
         if !self.connections.machines.is_empty() {

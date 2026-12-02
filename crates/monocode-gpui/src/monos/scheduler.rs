@@ -1,10 +1,68 @@
-use super::panels::{button, empty_note, empty_state, matches_query, search_bar, section_title};
-use super::*;
-use crate::markdown::{self, MarkdownRow};
-use crate::ui::icon;
-use monocode_core::mono::habits::{Outcome, Run, Schedule};
-use monocode_core::mono::heartbeat;
-use monocode_core::time::{elapsed, now_ms};
+use super::{
+    Monos, NotificationChanged, NotificationFinished,
+    panels::{
+        Field, HabitField, OpenPicker, Route, button, empty_note, empty_state, matches_query,
+        search_bar, section_title,
+    },
+};
+use crate::{
+    conversation::{Conversation, SessionChanged},
+    input::{self, Input},
+    markdown::{self, MarkdownRow},
+    popover::{Anchor, Menu, MenuEvent},
+    store::{Database, locked},
+    theme::*,
+    ui::{AnchorSlot, icon},
+};
+use gpui::{
+    AnyElement, App, Context, Entity, Focusable, Role, SharedString, Window, div, prelude::*, px,
+    rgb,
+};
+use monocode_core::{
+    agent::{AccessMode, Settings},
+    mono::{
+        self, Message, Mono,
+        habits::{self, Habit, Outcome, Run, Schedule},
+        heartbeat,
+    },
+    provider::Kind,
+    time::{elapsed, now_ms},
+};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
+
+pub(super) struct RunningHabit {
+    pub(super) mono: String,
+    /// None for a heartbeat.
+    pub(super) habit: Option<String>,
+    pub(super) view: Entity<Conversation>,
+    pub(super) started: u64,
+    pub(super) launched: u64,
+    pub(super) failure: Option<String>,
+    pub(super) waiting_since: Option<u64>,
+    pub(super) cards: Vec<serde_json::Value>,
+    pub(super) mailbox: Vec<String>,
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) habits: Vec<Habit>,
+    pub(super) ui: HabitUi,
+    pub(super) running: HashMap<i64, RunningHabit>,
+    pub(super) active_run: Option<i64>,
+    /// Habit settlements whose habits.json write hasn't landed yet.
+    pub(super) finishing: usize,
+    pub(super) run_hooks: RunHooks,
+    /// The minute the clock labels were last drawn for.
+    pub(super) clock_minute: u64,
+    pub(super) scheduling: bool,
+    /// Whether a scheduling pass has recorded the runs the last process left
+    /// unfinished. Only that first pass may: later, a claimed habit is one
+    /// this app or the desktop app sharing habits.json is running.
+    pub(super) recovered: bool,
+}
 
 enum Claimed {
     Habit(Box<Habit>),
@@ -338,13 +396,14 @@ fn habit_icon_button(
 impl Monos {
     pub(super) fn attention_views(&self, id: &str, cx: &App) -> Vec<Entity<Conversation>> {
         let mut views = Vec::new();
-        for (&session, run) in self.running.iter().filter(|(_, r)| r.mono == id) {
+        for (&session, run) in self.scheduler.running.iter().filter(|(_, r)| r.mono == id) {
             if run.view.read(cx).needs_approval() {
                 views.push(run.view.clone());
             }
             if let Some(owner) = self.owner.upgrade() {
                 for launch in self
                     .roster
+                    .data
                     .monos
                     .iter()
                     .flat_map(|m| m.launches.iter())
@@ -364,11 +423,12 @@ impl Monos {
     }
 
     pub(super) fn habit_running_since(&self, habit: &Habit) -> Option<u64> {
-        self.running
+        self.scheduler
+            .running
             .values()
             .find(|r| {
                 r.habit.as_ref() == Some(&habit.id)
-                    && self.active.as_deref() == Some(r.mono.as_str())
+                    && self.roster.active.as_deref() == Some(r.mono.as_str())
             })
             .map(|r| r.launched)
             .or(habit.running_since)
@@ -381,37 +441,77 @@ impl Monos {
     pub(super) fn habits_list(&mut self, mono: &Mono, cx: &mut Context<Self>) -> AnyElement {
         let filter = self.field(Field::HabitSearch, "Search habits…", String::new(), cx);
         let query = filter.read(cx).text().to_string();
-        let groups =
-            grouped_habits(&self.habits, now_ms(), |h| self.habit_running_since(h)).map(|items| {
-                items
+        let groups = grouped_habits(&self.scheduler.habits, now_ms(), |h| {
+            self.habit_running_since(h)
+        })
+        .map(|items| {
+            items
+                .into_iter()
+                .filter(|ix| {
+                    let h = &self.scheduler.habits[*ix];
+                    matches_query(
+                        &query,
+                        &format!("{} {} {}", h.name, h.instructions, h.schedule.label()),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        let no_matches =
+            !self.scheduler.habits.is_empty() && groups.iter().all(|items| items.is_empty());
+        let list = div()
+            .id("mono-habits-list")
+            .debug_selector(|| "mono-habits-list".into())
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_y_scroll()
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .when(no_matches, |d| {
+                d.child(empty_state("search-01", "No habits match this search."))
+            })
+            .when(self.scheduler.habits.is_empty(), |d| {
+                d.child(
+                    empty_note("clock")
+                        .flex_1()
+                        .min_h(px(160.))
+                        .child(format!(
+                            "Ask {} to put recurring work on a schedule, like a morning digest or a weekly report.",
+                            mono.label()
+                        )),
+                )
+            })
+            .children(
+                ["Up next today", "Done today", "Later"]
                     .into_iter()
-                    .filter(|ix| {
-                        let h = &self.habits[*ix];
-                        matches_query(
-                            &query,
-                            &format!("{} {} {}", h.name, h.instructions, h.schedule.label()),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            });
-        let no_matches = !self.habits.is_empty() && groups.iter().all(|items| items.is_empty());
-        let list = div().id("mono-habits-list").debug_selector(|| "mono-habits-list".into())
-            .flex_1().min_h_0().min_w_0().overflow_y_scroll().p_2().flex().flex_col().gap_4()
-            .when(no_matches, |d| d.child(empty_state("search-01", "No habits match this search.")))
-            .when(self.habits.is_empty(), |d| d.child(
-                empty_note("clock").flex_1().min_h(px(160.))
-                    .child(format!("Ask {} to put recurring work on a schedule, like a morning digest or a weekly report.", mono.label()))))
-            .children(["Up next today", "Done today", "Later"].into_iter().zip(groups).filter(|(_, items)| !items.is_empty()).map(|(title, items)| {
-                div().flex_shrink_0().w_full().min_w_0().flex().flex_col().gap_1p5()
-                    .child(div().px_2().text_size(px(11.)).text_color(content(0.4)).child(title))
-                    .children(items.into_iter().map(|ix| self.habit_row(&self.habits[ix], mono, cx)))
-            }));
+                    .zip(groups)
+                    .filter(|(_, items)| !items.is_empty())
+                    .map(|(title, items)| {
+                        div()
+                            .flex_shrink_0()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(div().px_2().text_size(px(11.)).text_color(content(0.4)).child(title))
+                            .children(
+                                items
+                                    .into_iter()
+                                    .map(|ix| self.habit_row(&self.scheduler.habits[ix], mono, cx)),
+                            )
+                    }),
+            );
         div()
             .size_full()
             .min_w_0()
             .flex()
             .flex_col()
-            .when(!self.habits.is_empty(), |d| d.child(search_bar(filter)))
+            .when(!self.scheduler.habits.is_empty(), |d| {
+                d.child(search_bar(filter))
+            })
             .child(list)
             .into_any_element()
     }
@@ -497,7 +597,7 @@ impl Monos {
                             ),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.route = Some(Route::Habit(id.clone()));
+                        this.surfaces.overview.route = Some(Route::Habit(id.clone()));
                         this.clear_habit_fields();
                         cx.notify();
                     })),
@@ -573,12 +673,15 @@ impl Monos {
             )
     }
     pub(super) fn clear_habit_fields(&mut self) {
-        self.fields.retain(|key, _| !matches!(key, Field::Habit(_)));
-        self.habit_ui.error = None;
-        self.habit_ui.revision = self.habit_ui.revision.wrapping_add(1);
+        self.surfaces
+            .editor
+            .fields
+            .retain(|key, _| !matches!(key, Field::Habit(_)));
+        self.scheduler.ui.error = None;
+        self.scheduler.ui.revision = self.scheduler.ui.revision.wrapping_add(1);
     }
     pub(super) fn habit_toggle(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(mono) = self.active.clone() else {
+        let Some(mono) = self.roster.active.clone() else {
             return;
         };
         let root = self.root.clone();
@@ -610,7 +713,7 @@ impl Monos {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if let Some(id) = id {
-            let Some(h) = self.habits.iter().find(|h| h.id == id).cloned() else {
+            let Some(h) = self.scheduler.habits.iter().find(|h| h.id == id).cloned() else {
                 return div()
                     .size_full()
                     .min_w_0()
@@ -746,7 +849,7 @@ impl Monos {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = (h.id.clone(), run.at);
-        let expanded = self.habit_ui.expanded.contains_key(&key);
+        let expanded = self.scheduler.ui.expanded.contains_key(&key);
         let detail = run
             .report
             .as_ref()
@@ -819,9 +922,9 @@ impl Monos {
                         let project = mono.projects.first().cloned().unwrap_or_default();
                         cx.listener(move |this, _, _, cx| {
                             if detail {
-                                if this.habit_ui.expanded.remove(&key).is_none() {
+                                if this.scheduler.ui.expanded.remove(&key).is_none() {
                                     let rows = this.report_rows(&key, &project);
-                                    this.habit_ui.expanded.insert(key.clone(), rows);
+                                    this.scheduler.ui.expanded.insert(key.clone(), rows);
                                 }
                                 cx.notify();
                             }
@@ -850,7 +953,8 @@ impl Monos {
                 .line_height(px(20.));
             if run.report.is_some() {
                 body = body.children(
-                    self.habit_ui
+                    self.scheduler
+                        .ui
                         .expanded
                         .get(&key)
                         .into_iter()
@@ -877,6 +981,7 @@ impl Monos {
     }
     fn report_rows(&self, (habit, at): &(String, u64), project: &str) -> Vec<MarkdownRow> {
         let Some(report) = self
+            .scheduler
             .habits
             .iter()
             .find(|h| &h.id == habit)
@@ -892,7 +997,11 @@ impl Monos {
         rows
     }
     fn new_habit_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let fresh = !self.fields.contains_key(&Field::Habit(HabitField::Name));
+        let fresh = !self
+            .surfaces
+            .editor
+            .fields
+            .contains_key(&Field::Habit(HabitField::Name));
         let name = self.field(Field::Habit(HabitField::Name), "Name", String::new(), cx);
         let instructions = self.field(
             Field::Habit(HabitField::Instructions),
@@ -907,12 +1016,14 @@ impl Monos {
             let manager = cx.weak_entity();
             let focus = name.focus_handle(cx);
             let field_id = name.entity_id();
-            let revision = self.habit_ui.revision;
+            let revision = self.scheduler.ui.revision;
             window.on_next_frame(move |window, cx| {
                 let _ = manager.update(cx, |this, cx| {
-                    if this.route == Some(Route::NewHabit)
-                        && this.habit_ui.revision == revision
+                    if this.surfaces.overview.route == Some(Route::NewHabit)
+                        && this.scheduler.ui.revision == revision
                         && this
+                            .surfaces
+                            .editor
                             .fields
                             .get(&Field::Habit(HabitField::Name))
                             .is_some_and(|field| field.entity_id() == field_id)
@@ -942,8 +1053,9 @@ impl Monos {
         ] {
             self.field(Field::Habit(key), key.id(), text.into(), cx);
         }
-        self.fields[&Field::Habit(HabitField::Time)].update(cx, |f, _| f.set_max_chars(5));
-        let ready = !self.habit_ui.saving
+        self.surfaces.editor.fields[&Field::Habit(HabitField::Time)]
+            .update(cx, |f, _| f.set_max_chars(5));
+        let ready = !self.scheduler.ui.saving
             && !self.habit_value(HabitField::Name, cx).trim().is_empty()
             && !self
                 .habit_value(HabitField::Instructions, cx)
@@ -965,7 +1077,7 @@ impl Monos {
                 self.page_header("New habit", cx).child(
                     button(
                         "mono-habit-save",
-                        if self.habit_ui.saving {
+                        if self.scheduler.ui.saving {
                             "Creating…"
                         } else {
                             "Create"
@@ -1036,7 +1148,7 @@ impl Monos {
                                     .flex_shrink_0()
                                     .child(habit_field(instructions)),
                             )
-                            .when_some(self.habit_ui.error.clone(), |d, error| {
+                            .when_some(self.scheduler.ui.error.clone(), |d, error| {
                                 d.child(
                                     div()
                                         .px_2()
@@ -1081,10 +1193,12 @@ impl Monos {
             .map(|(_, label)| label.clone())
             .unwrap_or_else(|| current.clone());
         let anchor = AnchorSlot::default();
-        let focus = self.fields[&Field::Habit(field)].focus_handle(cx);
+        let focus = self.surfaces.editor.fields[&Field::Habit(field)].focus_handle(cx);
         let keyboard_choices = choices.clone();
         let keyboard_anchor = anchor.clone();
         let expanded = self
+            .surfaces
+            .overlays
             .picker
             .as_ref()
             .is_some_and(|p| p.schedule == Some(field));
@@ -1132,7 +1246,10 @@ impl Monos {
                 }),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
-                window.focus(&this.fields[&Field::Habit(field)].focus_handle(cx), cx);
+                window.focus(
+                    &this.surfaces.editor.fields[&Field::Habit(field)].focus_handle(cx),
+                    cx,
+                );
                 this.open_schedule_picker(
                     field,
                     label,
@@ -1169,14 +1286,14 @@ impl Monos {
         });
         let picked = cx.subscribe(&menu, move |this, _, event: &MenuEvent, cx| {
             if let MenuEvent::Picked(value, _) = event
-                && let Some(input) = this.fields.get(&Field::Habit(field))
+                && let Some(input) = this.surfaces.editor.fields.get(&Field::Habit(field))
             {
                 input.update(cx, |input, cx| input.set_text(value.to_string(), cx));
             }
-            this.picker = None;
+            this.surfaces.overlays.picker = None;
             cx.notify();
         });
-        self.picker = Some(OpenPicker {
+        self.surfaces.overlays.picker = Some(OpenPicker {
             schedule: Some(field),
             menu,
             anchor: Anchor::Slot(anchor),
@@ -1257,19 +1374,21 @@ impl Monos {
             })
             .when(kind != "hourly", |d| {
                 d.child(
-                    habit_field(self.fields[&Field::Habit(HabitField::Time)].clone())
-                        .w(px(84.))
-                        .h(px(28.))
-                        .bg(content(0.1)),
+                    habit_field(
+                        self.surfaces.editor.fields[&Field::Habit(HabitField::Time)].clone(),
+                    )
+                    .w(px(84.))
+                    .h(px(28.))
+                    .bg(content(0.1)),
                 )
             })
             .into_any_element()
     }
     fn save_habit(&mut self, cx: &mut Context<Self>) {
-        if self.habit_ui.saving || self.route != Some(Route::NewHabit) {
+        if self.scheduler.ui.saving || self.surfaces.overview.route != Some(Route::NewHabit) {
             return;
         }
-        let Some(mono) = self.active.clone() else {
+        let Some(mono) = self.roster.active.clone() else {
             return;
         };
         let name = self
@@ -1287,16 +1406,16 @@ impl Monos {
         let habit = match Habit::new(name, instructions, self.habit_schedule(cx), now_ms()) {
             Ok(h) => h,
             Err(error) => {
-                self.habit_ui.error = Some(error);
+                self.scheduler.ui.error = Some(error);
                 cx.notify();
                 return;
             }
         };
-        self.habit_ui.saving = true;
-        self.habit_ui.error = None;
+        self.scheduler.ui.saving = true;
+        self.scheduler.ui.error = None;
         let root = self.root.clone();
         let target = mono.clone();
-        let revision = self.habit_ui.revision;
+        let revision = self.scheduler.ui.revision;
         let work = cx.background_executor().spawn(async move {
             habits::update(&root, &target, |all| {
                 all.push(habit.clone());
@@ -1306,23 +1425,23 @@ impl Monos {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.habit_ui.saving = false;
+                this.scheduler.ui.saving = false;
                 match result {
                     Ok(()) => {
                         this.reload_files(&mono, cx);
-                        if this.active.as_deref() == Some(&mono)
-                            && this.route == Some(Route::NewHabit)
-                            && this.habit_ui.revision == revision
+                        if this.roster.active.as_deref() == Some(&mono)
+                            && this.surfaces.overview.route == Some(Route::NewHabit)
+                            && this.scheduler.ui.revision == revision
                         {
-                            this.route = None;
+                            this.surfaces.overview.route = None;
                             this.clear_habit_fields();
                         }
                     }
                     Err(error) => {
-                        if this.active.as_deref() == Some(&mono)
-                            && this.habit_ui.revision == revision
+                        if this.roster.active.as_deref() == Some(&mono)
+                            && this.scheduler.ui.revision == revision
                         {
-                            this.habit_ui.error = Some(error);
+                            this.scheduler.ui.error = Some(error);
                         }
                     }
                 }
@@ -1334,6 +1453,7 @@ impl Monos {
     }
     fn request_habit(&mut self, id: &str, cx: &mut Context<Self>) {
         if self
+            .scheduler
             .habits
             .iter()
             .find(|h| h.id == id)
@@ -1341,13 +1461,13 @@ impl Monos {
         {
             return;
         }
-        let Some(mono) = self.active.clone() else {
+        let Some(mono) = self.roster.active.clone() else {
             return;
         };
         let root = self.root.clone();
         let target = mono.clone();
         let id = id.to_string();
-        if let Some(h) = self.habits.iter_mut().find(|h| h.id == id) {
+        if let Some(h) = self.scheduler.habits.iter_mut().find(|h| h.id == id) {
             h.run_requested = true;
         }
         let work = cx.background_executor().spawn(async move {
@@ -1374,7 +1494,7 @@ impl Monos {
         cx.notify();
     }
     fn remove_habit(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(mono) = self.active.clone() else {
+        let Some(mono) = self.roster.active.clone() else {
             return;
         };
         let root = self.root.clone();
@@ -1393,10 +1513,10 @@ impl Monos {
                 match result {
                     Ok(()) => {
                         this.reload_files(&mono, cx);
-                        if this.active.as_deref() == Some(&mono)
-                            && this.route == Some(Route::Habit(removed.clone()))
+                        if this.roster.active.as_deref() == Some(&mono)
+                            && this.surfaces.overview.route == Some(Route::Habit(removed.clone()))
                         {
-                            this.route = None;
+                            this.surfaces.overview.route = None;
                             this.clear_habit_fields();
                         }
                     }
@@ -1409,18 +1529,25 @@ impl Monos {
     }
     /// Monos whose chat is idle with nothing queued; habits run first.
     pub(super) fn heartbeat_candidates(&self, cx: &App) -> Vec<HeartbeatCandidate> {
-        let mut skip: HashSet<i64> = self.roster.hidden_sessions.iter().copied().collect();
-        for m in &self.roster.monos {
+        let mut skip: HashSet<i64> = self.roster.data.hidden_sessions.iter().copied().collect();
+        for m in &self.roster.data.monos {
             skip.extend(m.session_id);
             skip.extend(m.habit_sessions.iter().copied());
         }
         let skip = Arc::new(skip);
         self.roster
+            .data
             .monos
             .iter()
             .filter(|m| m.heartbeat_minutes > 0 && m.session_id.is_some() && m.outbox.is_empty())
-            .filter(|m| !self.chats.get(&m.id).is_some_and(|v| v.read(cx).is_busy()))
-            .filter(|m| !self.inflight.contains_key(&m.id))
+            .filter(|m| {
+                !self
+                    .roster
+                    .chats
+                    .get(&m.id)
+                    .is_some_and(|v| v.read(cx).is_busy())
+            })
+            .filter(|m| !self.roster.inflight.contains_key(&m.id))
             .map(|m| HeartbeatCandidate {
                 mono: m.clone(),
                 skip: Arc::clone(&skip),
@@ -1432,7 +1559,7 @@ impl Monos {
         if let Some(m) = self.roster.get_mut(mono) {
             m.habit_sessions.retain(|&s| s != session);
         }
-        self.roster.hidden_sessions.retain(|&s| s != session);
+        self.roster.data.hidden_sessions.retain(|&s| s != session);
         self.save(cx);
         let store = self.store.clone();
         let work = cx.background_executor().spawn(async move {
@@ -1457,22 +1584,24 @@ impl Monos {
     /// minutes. Nothing else on the Mono pages moves with the clock.
     fn clock_labels_moved(&mut self, now: u64) -> bool {
         let minute = now / 60_000;
-        let rolled = std::mem::replace(&mut self.clock_minute, minute) != minute;
-        let shown = self.active.is_some() || !self.floating.is_empty();
-        shown && (rolled || !self.running.is_empty())
+        let rolled = std::mem::replace(&mut self.scheduler.clock_minute, minute) != minute;
+        let shown = self.roster.active.is_some() || !self.floating.windows.is_empty();
+        shown && (rolled || !self.scheduler.running.is_empty())
     }
     fn check_habits(&mut self, now: u64, cx: &mut Context<Self>) {
-        if let Some(id) = self.active.clone() {
+        if let Some(id) = self.roster.active.clone() {
             self.refresh_work(&id, cx);
         }
         self.refresh_cards(cx);
         let waiting_monos = self
+            .scheduler
             .running
             .values()
             .filter(|r| !self.attention_views(&r.mono, cx).is_empty())
             .map(|r| r.mono.clone())
             .collect::<HashSet<_>>();
         let timed_out: Vec<_> = self
+            .scheduler
             .running
             .iter_mut()
             .filter_map(|(&id, run)| {
@@ -1489,13 +1618,14 @@ impl Monos {
             })
             .collect();
         for id in timed_out {
-            if let Some(run) = self.running.get_mut(&id) {
+            if let Some(run) = self.scheduler.running.get_mut(&id) {
                 run.failure = Some("Habit timed out while waiting for work or an answer".into());
                 run.mailbox.clear();
                 run.view.update(cx, |v, cx| v.stop_if_busy(cx));
             }
             let children = self
                 .roster
+                .data
                 .monos
                 .iter_mut()
                 .flat_map(|m| m.launches.iter_mut())
@@ -1517,15 +1647,24 @@ impl Monos {
         self.check_completions(cx);
         // A finished run's habits.json write may not have landed yet; a pass
         // now would record that run as interrupted.
-        if self.scheduling || self.active_run.is_some() || self.finishing > 0 {
+        if self.scheduler.scheduling
+            || self.scheduler.active_run.is_some()
+            || self.scheduler.finishing > 0
+        {
             return;
         }
-        self.scheduling = true;
+        self.scheduler.scheduling = true;
         let root = self.root.clone();
-        let ids: Vec<_> = self.roster.monos.iter().map(|m| m.id.clone()).collect();
+        let ids: Vec<_> = self
+            .roster
+            .data
+            .monos
+            .iter()
+            .map(|m| m.id.clone())
+            .collect();
         let beats = self.heartbeat_candidates(cx);
         let store = self.store.clone();
-        let recover = !self.habits_recovered;
+        let recover = !self.scheduler.recovered;
         let work = cx.background_executor().spawn(async move {
             for id in ids {
                 let claimed = claim_habit(&root, &id, now, recover)?;
@@ -1543,9 +1682,9 @@ impl Monos {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.scheduling = false;
+                this.scheduler.scheduling = false;
                 // A claim returns before the later Monos were recovered.
-                this.habits_recovered |=
+                this.scheduler.recovered |=
                     recover && matches!(result, Ok(None | Some((_, Claimed::Heartbeat(_)))));
                 match result {
                     Ok(Some((id, Claimed::Habit(habit)))) => this.start_habit(&id, *habit, cx),
@@ -1585,10 +1724,10 @@ impl Monos {
         let Some(mono) = self.roster.get(id).cloned() else {
             return;
         };
-        self.active_run = Some(-1);
+        self.scheduler.active_run = Some(-1);
         self.ensure_chat(id, cx);
         // A chat that isn't loaded yet still has its settings in the store.
-        let live = self.chats.get(id).map(|v| {
+        let live = self.roster.chats.get(id).map(|v| {
             let v = v.read(cx);
             (v.summary().provider.clone(), v.settings().clone())
         });
@@ -1598,7 +1737,7 @@ impl Monos {
             .as_deref()
             .and_then(Kind::parse)
             .unwrap_or(Kind::Codex);
-        let hooks = self.run_hooks;
+        let hooks = self.scheduler.run_hooks;
         let store = self.store.clone();
         let target = id.to_string();
         let habit_id = habit.clone();
@@ -1641,7 +1780,7 @@ impl Monos {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Err(e) => {
-                        this.active_run = None;
+                        this.scheduler.active_run = None;
                         this.error = Some(e);
                         if let Some(habit) = habit_id {
                             this.release_habit(target, habit, cx);
@@ -1651,11 +1790,7 @@ impl Monos {
                         let session = summary.id;
                         let view = cx.new(|cx| Conversation::new(summary, this.store.clone(), cx));
                         let root = this.root.clone();
-                        let env = this
-                            .bridge
-                            .as_ref()
-                            .map(|b| b.environment(session))
-                            .unwrap_or_default();
+                        let env = this.host.environment(session);
                         if !triage {
                             settings.access = AccessMode::FullAccess;
                         }
@@ -1668,7 +1803,7 @@ impl Monos {
                                 this.habit_changed(session, cx)
                             }),
                         );
-                        this.running.insert(
+                        this.scheduler.running.insert(
                             session,
                             RunningHabit {
                                 mono: target.clone(),
@@ -1682,8 +1817,8 @@ impl Monos {
                                 mailbox: Vec::new(),
                             },
                         );
-                        this.active_run = Some(session);
-                        this.roster.hidden_sessions.push(session);
+                        this.scheduler.active_run = Some(session);
+                        this.roster.data.hidden_sessions.push(session);
                         if let Some(m) = this.roster.get_mut(&target) {
                             m.habit_sessions.push(session);
                         }
@@ -1706,22 +1841,22 @@ impl Monos {
     }
     pub(super) fn habit_changed(&mut self, session: i64, cx: &mut Context<Self>) {
         cx.emit(NotificationChanged);
-        let Some(run) = self.running.get(&session) else {
+        let Some(run) = self.scheduler.running.get(&session) else {
             return;
         };
         if run.view.read(cx).is_busy() {
             self.changed(cx);
             return;
         }
-        if let Some(text) = self.running.get_mut(&session).and_then(|r| {
+        if let Some(text) = self.scheduler.running.get_mut(&session).and_then(|r| {
             if r.mailbox.is_empty() {
                 None
             } else {
                 Some(r.mailbox.remove(0))
             }
         }) {
-            let view = self.running[&session].view.clone();
-            let dispatch = self.run_hooks.dispatch;
+            let view = self.scheduler.running[&session].view.clone();
+            let dispatch = self.scheduler.run_hooks.dispatch;
             let message = Message {
                 id: monocode_core::util::ids::new_id(),
                 text,
@@ -1735,6 +1870,7 @@ impl Monos {
         }
         if self
             .roster
+            .data
             .monos
             .iter()
             .flat_map(|m| m.launches.iter())
@@ -1743,8 +1879,8 @@ impl Monos {
             self.changed(cx);
             return;
         }
-        let run = self.running.remove(&session).unwrap();
-        self.active_run = None;
+        let run = self.scheduler.running.remove(&session).unwrap();
+        self.scheduler.active_run = None;
         let completion = {
             let view = run.view.read(cx);
             NotificationFinished {
@@ -1839,7 +1975,7 @@ impl Monos {
         cx: &mut Context<Self>,
     ) {
         let root = self.root.clone();
-        self.finishing += 1;
+        self.scheduler.finishing += 1;
         let work = cx.background_executor().spawn({
             let mono = mono.clone();
             async move {
@@ -1854,7 +1990,7 @@ impl Monos {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.finishing -= 1;
+                this.scheduler.finishing -= 1;
                 match result {
                     Ok(()) => this.reload_files(&mono, cx),
                     Err(e) => {
@@ -1862,7 +1998,7 @@ impl Monos {
                         // The habit is still claimed in habits.json and would
                         // never run again: the next pass records it as
                         // interrupted, as after a restart.
-                        this.habits_recovered = false;
+                        this.scheduler.recovered = false;
                     }
                 }
                 this.changed(cx);

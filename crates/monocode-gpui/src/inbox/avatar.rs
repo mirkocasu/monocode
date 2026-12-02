@@ -1,7 +1,9 @@
-use super::*;
+use crate::theme::content;
 use gpui::{
-    AnyElement, Image, ImageCacheError, ImageFormat, RenderImage, Window, div, img, prelude::*, px,
+    AnyElement, App, Image, ImageCacheError, ImageFormat, RenderImage, Window, div, img,
+    prelude::*, px,
 };
+use monocode_core::inbox::{self as model, Provider};
 use std::sync::Arc;
 
 /// Avatars decode into the icon-sized image budget, not GPUI's permanent

@@ -1,11 +1,59 @@
 //! Capability-checked app actions used by Mono provider subprocesses.
-use super::*;
-use crate::app_calls;
+use super::{Monos, panels::Route};
+use crate::{
+    app_calls,
+    store::{Database, locked},
+};
+use gpui::{App, Context, Window};
+use monocode_core::agent::Settings;
 use monocode_core::mono::cards::{Card, LaunchState};
-use monocode_core::mono::{Document, Launch, api::Action, bridge::Call, files, memory};
-use monocode_core::{app_access as app, session_groups::Groups, time::now_ms};
+use monocode_core::mono::{
+    self, Document, Launch, Mono,
+    api::Action,
+    bridge::Call,
+    files,
+    habits::{self, Habit},
+    memory,
+};
+use monocode_core::{
+    app_access as app, provider::Kind, session_groups::Groups, store::Session, time::now_ms,
+};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
+
+pub(super) struct State {
+    pub(super) bridge: Option<mono::bridge::Server>,
+    pub(super) _bridge_task: Option<gpui::Task<()>>,
+    pub(super) completion_work: HashSet<(String, mono::Origin)>,
+    pub(super) ledger: monocode_core::app_access::ledger::Ledger,
+}
+
+impl State {
+    pub(super) fn new(
+        bridge: Option<mono::bridge::Server>,
+        _bridge_task: Option<gpui::Task<()>>,
+    ) -> Self {
+        Self {
+            bridge,
+            _bridge_task,
+            completion_work: HashSet::new(),
+            ledger: monocode_core::app_access::ledger::Ledger::new(
+                1024,
+                monocode_core::store::keys::app_receipt,
+            ),
+        }
+    }
+
+    pub(super) fn environment(&self, session: i64) -> HashMap<String, String> {
+        self.bridge
+            .as_ref()
+            .map(|b| b.environment(session))
+            .unwrap_or_default()
+    }
+}
 enum Effect {
     Card(Value),
     None,
@@ -50,9 +98,11 @@ impl Monos {
     fn app_caller(&self, call: &Call) -> Result<Mono, String> {
         let mono = self
             .roster
+            .data
             .of_session(call.session)
             .or_else(|| {
-                self.running
+                self.scheduler
+                    .running
                     .get(&call.session)
                     .and_then(|r| self.roster.get(&r.mono))
             })
@@ -63,19 +113,19 @@ impl Monos {
             Some(
                 Action::HabitsAdd | Action::HabitsUpdate | Action::HabitsRun | Action::HabitsRemove
             )
-        ) && self.running.contains_key(&call.session)
+        ) && self.scheduler.running.contains_key(&call.session)
         {
             return Err("A habit run cannot schedule more runs".into());
         }
         Ok(mono)
     }
     fn finish_call(&mut self, call: Call, result: Result<Value, String>, cx: &mut Context<Self>) {
-        let Some((key, receipt)) = app_calls::settle(&mut self.ledger, &call, &result) else {
+        let Some((key, receipt)) = app_calls::settle(&mut self.host.ledger, &call, &result) else {
             let _ = call.reply.send(result);
             return;
         };
         let store = self.store.clone();
-        self.writes.push(cx, async move |_, cx| {
+        self.roster.writes.push(cx, async move |_, cx| {
             let saved = cx
                 .background_executor()
                 .spawn(async move { app_calls::store_receipt(&store, &key, &receipt) })
@@ -111,8 +161,8 @@ impl Monos {
                                 }
                             }
                             this.forget_document(&id);
-                            if this.active.as_deref() == Some(mono_id.as_str())
-                                && this.route == Some(Route::Document(id.clone()))
+                            if this.roster.active.as_deref() == Some(mono_id.as_str())
+                                && this.surfaces.overview.route == Some(Route::Document(id.clone()))
                             {
                                 this.open_document(&id, cx);
                             }
@@ -128,9 +178,10 @@ impl Monos {
                             let id = summary.id;
                             let caller = call.session;
                             let origin = this
+                                .roster
                                 .chats
                                 .values()
-                                .chain(this.running.values().map(|r| &r.view))
+                                .chain(this.scheduler.running.values().map(|r| &r.view))
                                 .find(|v| v.read(cx).summary().id == caller)
                                 .map(|v| v.read(cx).mono_turn())
                                 .unwrap_or(0);
@@ -190,7 +241,7 @@ impl Monos {
         let store = self.store.clone();
         app_calls::begin(
             self,
-            |this| &mut this.ledger,
+            |this| &mut this.host.ledger,
             call,
             store,
             cx,
@@ -198,7 +249,7 @@ impl Monos {
                 Ok(mono) => this.app_call_ready(call, mono, window, cx),
                 Err(error) => {
                     // Capabilities may have been revoked while storage was busy.
-                    this.ledger.release(call.session, &call.request_id);
+                    this.host.ledger.release(call.session, &call.request_id);
                     let _ = call.reply.send(Err(error));
                 }
             },
@@ -245,11 +296,12 @@ impl Monos {
         } else {
             String::new()
         };
-        let hidden = self.roster.hidden_sessions.clone();
+        let hidden = self.roster.data.hidden_sessions.clone();
         let source = self
+            .roster
             .chats
             .get(&mono.id)
-            .or_else(|| self.running.get(&call.session).map(|r| &r.view))
+            .or_else(|| self.scheduler.running.get(&call.session).map(|r| &r.view))
             .cloned();
         let result = match action {
             Action::ModelsList => {
@@ -481,7 +533,7 @@ impl Monos {
                         Err(e) => Err(e),
                     }
                 } else {
-                    for m in &mut self.roster.monos {
+                    for m in &mut self.roster.data.monos {
                         for launch in &mut m.launches {
                             if launch.session_id == session {
                                 launch.dismissed = true;
@@ -847,7 +899,7 @@ if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=ena
     pub(super) fn check_completions(&mut self, cx: &mut Context<Self>) {
         let owner = self.owner.upgrade();
         let mut ready = Vec::new();
-        for mono in &self.roster.monos {
+        for mono in &self.roster.data.monos {
             let groups: HashSet<_> = mono
                 .launches
                 .iter()
@@ -857,9 +909,10 @@ if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=ena
             for group in groups {
                 let source = group.session;
                 if self
+                    .roster
                     .chats
                     .values()
-                    .chain(self.running.values().map(|r| &r.view))
+                    .chain(self.scheduler.running.values().map(|r| &r.view))
                     .any(|v| v.read(cx).summary().id == source && v.read(cx).is_busy())
                 {
                     continue;
@@ -878,7 +931,10 @@ if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=ena
                             .and_then(|o| o.read(cx).mono_session_view(l.session_id, cx))
                             .is_none_or(|v| !v.busy && v.has_messages)
                     })
-                    && !self.completion_work.contains(&(mono.id.clone(), group))
+                    && !self
+                        .host
+                        .completion_work
+                        .contains(&(mono.id.clone(), group))
                 {
                     ready.push((
                         mono.id.clone(),
@@ -892,7 +948,7 @@ if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=ena
             }
         }
         for (id, group, children) in ready {
-            self.completion_work.insert((id.clone(), group));
+            self.host.completion_work.insert((id.clone(), group));
             let store = self.store.clone();
             let work = cx.background_executor().spawn(async move {
                 children
@@ -913,11 +969,11 @@ if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=ena
             cx.spawn(async move |this,cx| {
                 let report=work.await;
                 let _=this.update(cx,|this,cx|{
-                    this.completion_work.remove(&(id.clone(),group));
+                    this.host.completion_work.remove(&(id.clone(),group));
                     if let Some(mono)=this.roster.get_mut(&id){for launch in &mut mono.launches{if launch.origin==group{launch.completed=true;}}}
                     let message=format!("[Delegated work completed]\nAll sessions in this group have stopped. Inspect their results and give an integrated update.\n\n{report}");
                     let source=group.session;
-                    if let Some(run)=this.running.get_mut(&source){run.mailbox.push(message);this.save(cx);this.habit_changed(source,cx);}else{this.enqueue(&id,message,Vec::new(),true,cx);this.ensure_chat(&id,cx);}
+                    if let Some(run)=this.scheduler.running.get_mut(&source){run.mailbox.push(message);this.save(cx);this.habit_changed(source,cx);}else{this.enqueue(&id,message,Vec::new(),true,cx);this.ensure_chat(&id,cx);}
                 });
             }).detach();
         }

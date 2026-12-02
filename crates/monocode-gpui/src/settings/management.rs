@@ -1,9 +1,22 @@
 //! React Settings forms and their asynchronous actions.
-use super::widgets::note;
-use super::*;
-use crate::ui::icon;
-use crate::ui::secondary_button;
+use super::{Section, SettingsEvent, SettingsView, data, widgets::note};
+use crate::{
+    input::{self, Input},
+    popover::{Align, Anchor, Side, popover},
+    theme::*,
+    ui::{icon, secondary_button},
+};
+use gpui::{
+    AnyElement, Context, Entity, FocusHandle, Focusable, MouseButton, Role, SharedString,
+    Subscription, Window, div, prelude::*, px,
+};
 use monocode_core::{mcp, provider::Kind};
+
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) editor: Option<Editor>,
+    pub(super) generation: u64,
+}
 
 #[derive(Clone)]
 pub(super) enum Target {
@@ -46,10 +59,10 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.management.as_ref().is_some_and(|e| e.busy) {
+        if self.management.editor.as_ref().is_some_and(|e| e.busy) {
             return;
         }
-        self.management_generation += 1;
+        self.management.generation += 1;
         let (label, placeholder) = match target {
             Target::Cli(_) => ("CLI path", "Auto-detected path"),
             Target::Mcp => ("Name (optional with mcpServers)", "my-server"),
@@ -76,7 +89,7 @@ impl SettingsView {
         if matches!(target, Target::Skill) {
             name.update(cx, |input, cx| {
                 input.set_font_size(13.);
-                input.set_text(monocode_core::skills::slug_name(&self.skill_query), cx);
+                input.set_text(monocode_core::skills::slug_name(&self.skills.query), cx);
             });
         }
         let body = cx.new(|cx| {
@@ -104,13 +117,14 @@ impl SettingsView {
         } else {
             window.focus(&name.read(cx).focus_handle(cx), cx);
         }
-        let provider = if self.mcp_filter == "all" {
+        let provider = if self.mcp.filter == "all" {
             mcp::Provider::Claude.id().into()
         } else {
-            self.mcp_filter.clone()
+            self.mcp.filter.clone()
         };
         let scope = if matches!(target, Target::Skill) {
-            if self.selected_project.is_empty() || self.selected_project == "~" {
+            if self.discovery.selected_project.is_empty() || self.discovery.selected_project == "~"
+            {
                 "user"
             } else {
                 "project"
@@ -119,7 +133,7 @@ impl SettingsView {
             mcp_scopes(&provider)[0].id()
         }
         .into();
-        self.management = Some(Editor {
+        self.management.editor = Some(Editor {
             target: target.clone(),
             section: self.section,
             name,
@@ -142,34 +156,34 @@ impl SettingsView {
         cx.notify();
     }
     pub(super) fn close_management(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.management.as_ref().is_some_and(|e| e.busy) {
+        if self.management.editor.as_ref().is_some_and(|e| e.busy) {
             return;
         }
-        self.management_generation += 1;
-        if let Some(focus) = self.management.take().and_then(|e| e.previous) {
+        self.management.generation += 1;
+        if let Some(focus) = self.management.editor.take().and_then(|e| e.previous) {
             window.focus(&focus, cx);
         }
-        self.select_open = None;
+        self.select.open = None;
         cx.notify();
     }
     fn inspect_cli(&mut self, kind: Kind, save: bool, cx: &mut Context<Self>) {
-        let Some(editor) = &mut self.management else {
+        let Some(editor) = &mut self.management.editor else {
             return;
         };
         let draft = editor.name.read(cx).text().trim().to_owned();
         editor.set_busy(true, cx);
         editor.error = None;
-        let generation = self.management_generation;
+        let generation = self.management.generation;
         let work = cx
             .background_executor()
             .spawn(async move { monocode_core::cli::inspect_blocking(kind, Some(&draft)) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                if this.management_generation != generation {
+                if this.management.generation != generation {
                     return;
                 }
-                if let Some(editor) = &mut this.management {
+                if let Some(editor) = &mut this.management.editor {
                     editor.set_busy(false, cx);
                     match result {
                         Ok(inspection) => {
@@ -183,7 +197,7 @@ impl SettingsView {
                                         p.binary_paths.insert(kind.id().into(), value);
                                     }
                                 });
-                                this.management = None;
+                                this.management.editor = None;
                             }
                         }
                         Err(e) => editor.error = Some(e),
@@ -200,20 +214,21 @@ impl SettingsView {
         result: Result<(), String>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(editor) = &mut self.management {
+        if let Some(editor) = &mut self.management.editor {
             editor.set_busy(false, cx);
             match result {
                 Ok(()) => {
-                    if let Some(editor) = &self.management
+                    if let Some(editor) = &self.management.editor
                         && let Target::DeleteTree(tree) = &editor.target
                         && monocode_core::files::is_equal_or_inside(
-                            &self.selected_project,
+                            &self.discovery.selected_project,
                             &tree.tree.path,
                         )
                     {
-                        self.selected_project = self.discovery.worktrees.main.clone();
+                        self.discovery.selected_project =
+                            self.discovery.data.worktrees.main.clone();
                     }
-                    self.management = None;
+                    self.management.editor = None;
                     self.refresh(cx);
                 }
                 Err(e) => editor.error = Some(e),
@@ -222,7 +237,7 @@ impl SettingsView {
         cx.notify();
     }
     pub(super) fn submit_management(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = &mut self.management else {
+        let Some(editor) = &mut self.management.editor else {
             return;
         };
         if editor.busy {
@@ -234,7 +249,7 @@ impl SettingsView {
         }
         let name = editor.name.read(cx).text().trim().to_owned();
         let body = editor.body.read(cx).text().to_string();
-        let cwd = self.selected_project.clone();
+        let cwd = self.discovery.selected_project.clone();
         let accounts = crate::accounts::mcp_accounts(cx, &cwd);
         let target = editor.target.clone();
         let provider = editor.provider.clone();
@@ -260,7 +275,7 @@ impl SettingsView {
             cx.notify();
             return;
         }
-        let generation = self.management_generation;
+        let generation = self.management.generation;
         let work = cx.background_executor().spawn(async move {
             match target {
                 Target::Mcp => match (mcp::Provider::parse(&provider), mcp::Scope::parse(&scope)) {
@@ -285,7 +300,7 @@ impl SettingsView {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                if this.management_generation == generation {
+                if this.management.generation == generation {
                     this.management_finished(result, cx);
                 }
             });
@@ -294,7 +309,7 @@ impl SettingsView {
         cx.notify();
     }
     pub(super) fn management_form(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(e) = &self.management else {
+        let Some(e) = &self.management.editor else {
             return div().into_any_element();
         };
         let target = e.target.clone();
@@ -427,7 +442,7 @@ impl SettingsView {
                                 Some(column),
                                 cx,
                                 |this, v, cx| {
-                                    if let Some(e) = &mut this.management {
+                                    if let Some(e) = &mut this.management.editor {
                                         e.scope = mcp_scopes(&v)[0].id().into();
                                         e.provider = v;
                                     }
@@ -448,7 +463,7 @@ impl SettingsView {
                                 Some(column),
                                 cx,
                                 |this, v, cx| {
-                                    if let Some(e) = &mut this.management {
+                                    if let Some(e) = &mut this.management.editor {
                                         e.scope = v;
                                     }
                                     cx.notify();
@@ -475,7 +490,7 @@ impl SettingsView {
                     &[("project", "Project"), ("user", "Personal")],
                     cx,
                     |this, v, cx| {
-                        if let Some(e) = &mut this.management {
+                        if let Some(e) = &mut this.management.editor {
                             e.scope = v.into();
                         }
                         cx.notify();
@@ -486,7 +501,7 @@ impl SettingsView {
                 ));
             }
             Target::Worktree => {
-                rows.push(note(format!("An independent working copy of {}. Existing uncommitted changes stay in their current working copy.",self.selected_project)));
+                rows.push(note(format!("An independent working copy of {}. Existing uncommitted changes stay in their current working copy.",self.discovery.selected_project)));
                 rows.push(self.select(
                     "worktree-type",
                     "Branch type",
@@ -502,7 +517,7 @@ impl SettingsView {
                     None,
                     cx,
                     |this, v, cx| {
-                        if let Some(e) = &mut this.management {
+                        if let Some(e) = &mut this.management.editor {
                             e.existing = v == "existing";
                             e.name.update(cx, |i, cx| i.set_text(String::new(), cx));
                         }
@@ -517,6 +532,7 @@ impl SettingsView {
                             "Existing branch",
                             &selected,
                             self.discovery
+                                .data
                                 .worktrees
                                 .branches
                                 .iter()
@@ -526,7 +542,7 @@ impl SettingsView {
                             None,
                             cx,
                             |this, v, cx| {
-                                if let Some(e) = &mut this.management {
+                                if let Some(e) = &mut this.management.editor {
                                     e.name.update(cx, |i, cx| i.set_text(v, cx));
                                 }
                                 cx.notify();
@@ -536,7 +552,7 @@ impl SettingsView {
                 } else {
                     rows.push(form_field("New branch name", name, 36., false));
                     let mut options = vec![("HEAD".into(), "Current commit".into(), None)];
-                    options.extend(self.discovery.worktrees.branches.iter().map(|b| {
+                    options.extend(self.discovery.data.worktrees.branches.iter().map(|b| {
                         let label = b
                             .remote
                             .as_ref()
@@ -552,7 +568,7 @@ impl SettingsView {
                         None,
                         cx,
                         |this, v, cx| {
-                            if let Some(e) = &mut this.management {
+                            if let Some(e) = &mut this.management.editor {
                                 e.base = v;
                             }
                             cx.notify();
@@ -561,7 +577,7 @@ impl SettingsView {
                 }
                 rows.push(note(format!(
                     "Created in {}",
-                    self.discovery.worktrees.default_root.display()
+                    self.discovery.data.worktrees.default_root.display()
                 )));
             }
             Target::DeleteTree(tree) => {
@@ -635,7 +651,7 @@ impl SettingsView {
                                 busy,
                                 cx,
                                 |this, on, cx| {
-                                    if let Some(e) = &mut this.management {
+                                    if let Some(e) = &mut this.management.editor {
                                         e.delete_sessions = on;
                                     }
                                     cx.notify();
@@ -660,7 +676,12 @@ impl SettingsView {
         let mut actions = div().flex().items_center().justify_end().gap_2();
         if let Target::Cli(kind) = target {
             if !editing {
-                if self.management.as_ref().is_some_and(|e| e.error.is_some()) {
+                if self
+                    .management
+                    .editor
+                    .as_ref()
+                    .is_some_and(|e| e.error.is_some())
+                {
                     actions =
                         actions.child(
                             secondary_button("retry-cli", "Retry CLI inspection", false, busy)
@@ -672,6 +693,7 @@ impl SettingsView {
                 }
                 let path = self
                     .management
+                    .editor
                     .as_ref()
                     .and_then(|e| e.inspection.as_ref())
                     .map(|i| i.path.clone());
@@ -689,7 +711,7 @@ impl SettingsView {
                         secondary_button("edit-cli", "Edit CLI path", false, busy)
                             .child("Edit path")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if let Some(e) = &mut this.management {
+                                if let Some(e) = &mut this.management.editor {
                                     e.editing = true;
                                     window.focus(&e.name.read(cx).focus_handle(cx), cx);
                                 }
@@ -708,7 +730,7 @@ impl SettingsView {
                     secondary_button("auto-cli", "Use auto-detected path", false, busy)
                         .child("Use auto-detected path")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(e) = &mut this.management {
+                            if let Some(e) = &mut this.management.editor {
                                 e.name.update(cx, |i, cx| i.set_text(String::new(), cx));
                             }
                             this.inspect_cli(kind, true, cx);
@@ -782,6 +804,7 @@ impl SettingsView {
     ) -> Option<AnyElement> {
         let target = self
             .management
+            .editor
             .as_ref()
             .filter(|e| e.section == self.section)?
             .target
@@ -800,6 +823,7 @@ impl SettingsView {
         let form = self.management_form(cx);
         if let Target::Cli(kind) = target {
             let slot = self
+                .providers
                 .binary_anchors
                 .borrow()
                 .get(&kind)
@@ -863,7 +887,7 @@ impl SettingsView {
                                     "close-management",
                                     "Close dialog",
                                     false,
-                                    self.management.as_ref().is_some_and(|e| e.busy),
+                                    self.management.editor.as_ref().is_some_and(|e| e.busy),
                                 )
                                 .border_0()
                                 .size_6()

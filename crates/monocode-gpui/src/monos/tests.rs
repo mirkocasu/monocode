@@ -1,7 +1,12 @@
+use super::panels::HabitField;
 use super::*;
+use crate::input;
+use gpui::{AppContext, Entity};
 use gpui::{TestAppContext, WindowHandle};
+use monocode_core::mono::habits::Habit;
 use monocode_core::store::Store;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, mpsc};
 struct Setup {
     window: WindowHandle<Shell>,
@@ -21,7 +26,7 @@ fn missing_document_uses_error_cards_without_moving_content(cx: &mut TestAppCont
     visual.refresh().unwrap();
     let body = visual.debug_bounds("main-pane-frame").unwrap();
     s.manager.update(visual, |m, cx| {
-        m.failed_reports.insert("failed-report".into());
+        m.roster.failed_reports.insert("failed-report".into());
         m.open_document("deleted-document", cx);
     });
     visual.run_until_parked();
@@ -49,12 +54,12 @@ fn missing_document_uses_error_cards_without_moving_content(cx: &mut TestAppCont
     assert!(visual.debug_bounds("mono-error").is_none());
     s.manager.read_with(visual, |m, _| {
         assert!(m.error.is_none());
-        assert!(m.failed_reports.is_empty());
+        assert!(m.roster.failed_reports.is_empty());
         assert!(
-            m.settings.is_some(),
+            m.surfaces.editor.section.is_some(),
             "dismissing an error keeps settings open"
         );
-        assert_eq!(m.active.as_deref(), Some(s.id.as_str()));
+        assert_eq!(m.roster.active.as_deref(), Some(s.id.as_str()));
     });
 }
 
@@ -118,11 +123,11 @@ fn saved_desktop_mono_opens_in_actual_manager_without_replacing_its_conversation
             assert_eq!(mono.session_id, Some(session.id));
             assert_eq!(mono.name, "Big Boss");
             assert_eq!(mono.mascot, "ghost");
-            let chat = m.chats[&mono.id].read(cx);
+            let chat = m.roster.chats[&mono.id].read(cx);
             assert_eq!(chat.summary().id, session.id);
             assert_eq!(chat.summary().provider, "codex");
             assert_eq!(chat.settings().model.as_deref(), Some("gpt-6.1-sol"));
-            assert_eq!(m.chats.len(), 1);
+            assert_eq!(m.roster.chats.len(), 1);
         });
     });
     let db = locked(&store).unwrap();
@@ -170,8 +175,8 @@ fn detail_pages_slide_over_the_overview_and_back_without_recreating_content(
         s.window
             .update(cx, |_, _, cx| {
                 s.manager.update(cx, |m, cx| {
-                    m.settings = None;
-                    m.overview_tab = OverviewTab::Documents;
+                    m.surfaces.editor.section = None;
+                    m.surfaces.overview.tab = OverviewTab::Documents;
                     m.roster
                         .get_mut(&s.id)
                         .unwrap()
@@ -225,7 +230,9 @@ fn detail_pages_slide_over_the_overview_and_back_without_recreating_content(
             .into_boxed_str(),
         );
         let advance = |visual: &mut gpui::VisualTestContext, ms| {
-            let details = s.manager.read_with(visual, |m, _| m.details.clone());
+            let details = s
+                .manager
+                .read_with(visual, |m, _| m.surfaces.overview.details.clone());
             details.update(visual, |d, cx| d.elapsed(Duration::from_millis(ms), cx));
             visual
                 .update_window(s.window.into(), |_, w, cx| {
@@ -246,7 +253,7 @@ fn detail_pages_slide_over_the_overview_and_back_without_recreating_content(
         advance(visual, 1000);
         assert_eq!(visual.debug_bounds(page).unwrap().left(), stack.left());
         let reader = s.manager.read_with(visual, |m, cx| match kind {
-            "html" => m.html_documents["slide-document"].entity_id(),
+            "html" => m.surfaces.docs.html["slide-document"].entity_id(),
             "session" => m
                 .owner
                 .upgrade()
@@ -255,7 +262,7 @@ fn detail_pages_slide_over_the_overview_and_back_without_recreating_content(
                 .mono_session_entity(session)
                 .unwrap()
                 .entity_id(),
-            _ => m.documents["slide-document"].entity_id(),
+            _ => m.surfaces.docs.markdown["slide-document"].entity_id(),
         });
         assert_eq!(
             s.manager
@@ -292,7 +299,7 @@ fn detail_pages_slide_over_the_overview_and_back_without_recreating_content(
         assert_eq!(visual.debug_bounds(page).unwrap().left(), stack.left());
         s.manager.read_with(visual, |m, cx| {
             let reopened = match kind {
-                "html" => m.html_documents["slide-document"].entity_id(),
+                "html" => m.surfaces.docs.html["slide-document"].entity_id(),
                 "session" => m
                     .owner
                     .upgrade()
@@ -301,7 +308,7 @@ fn detail_pages_slide_over_the_overview_and_back_without_recreating_content(
                     .mono_session_entity(session)
                     .unwrap()
                     .entity_id(),
-                _ => m.documents["slide-document"].entity_id(),
+                _ => m.surfaces.docs.markdown["slide-document"].entity_id(),
             };
             assert_eq!(reader, reopened);
         });
@@ -374,7 +381,7 @@ fn setup(cx: &mut TestAppContext) -> Setup {
 
 /// Runs reach no provider: no catalog probe, no turn.
 fn hold_runs(m: &mut Monos) {
-    m.run_hooks = scheduler::RunHooks {
+    m.scheduler.run_hooks = scheduler::RunHooks {
         models: |_, _| Vec::new(),
         dispatch: |_, _, _| false,
     };
@@ -385,7 +392,7 @@ fn unload_chat(s: &Setup, provider: &str, settings: &Settings, cx: &mut TestAppC
     db.configure_agent(s.session, provider, settings).unwrap();
     drop(db);
     s.manager.update(cx, |m, _| {
-        m.chats.remove(&s.id);
+        m.roster.chats.remove(&s.id);
     });
 }
 
@@ -401,13 +408,16 @@ fn heartbeat_runs_keep_the_monos_selected_permissions(cx: &mut TestAppContext) {
         let s = setup(cx);
         s.manager.update(cx, |m, cx| {
             hold_runs(m);
-            m.chats[&s.id].update(cx, |chat, _| chat.settings_mut().access = mode);
+            m.roster.chats[&s.id].update(cx, |chat, _| chat.settings_mut().access = mode);
             m.start_heartbeat(&s.id, "Check for follow-ups".into(), cx);
         });
         cx.run_until_parked();
         s.manager.read_with(cx, |m, cx| {
             assert!(m.error.is_none(), "heartbeat failed: {:?}", m.error);
-            let run = &m.running[&m.active_run.expect("heartbeat session was created")];
+            let run = &m.scheduler.running[&m
+                .scheduler
+                .active_run
+                .expect("heartbeat session was created")];
             assert_eq!(run.view.read(cx).settings().access, mode);
             assert!(
                 !run.view.read(cx).is_busy(),
@@ -434,7 +444,9 @@ fn runs_of_a_mono_whose_chat_is_not_loaded_use_its_stored_settings(cx: &mut Test
     cx.run_until_parked();
     s.manager.read_with(cx, |m, cx| {
         assert!(m.error.is_none(), "heartbeat failed: {:?}", m.error);
-        let run = m.running[&m.active_run.unwrap()].view.read(cx);
+        let run = m.scheduler.running[&m.scheduler.active_run.unwrap()]
+            .view
+            .read(cx);
         assert_eq!(run.summary().provider, "claude");
         assert_eq!(run.settings().access, AccessMode::Supervised);
         assert_eq!(run.settings().model.as_deref(), Some("stored-model"));
@@ -447,7 +459,7 @@ fn a_run_for_a_removed_mono_leaves_the_scheduler_free(cx: &mut TestAppContext) {
     s.manager.update(cx, |m, cx| {
         hold_runs(m);
         m.start_heartbeat("removed-mono", "Check for follow-ups".into(), cx);
-        assert_eq!(m.active_run, None);
+        assert_eq!(m.scheduler.active_run, None);
     });
 }
 
@@ -457,8 +469,8 @@ fn heartbeat_candidates_share_one_skip_set(cx: &mut TestAppContext) {
     s.manager.update(cx, |m, cx| {
         let mut other = m.roster.get(&s.id).unwrap().clone();
         other.id = "second-mono".into();
-        m.roster.monos.push(other);
-        for mono in &mut m.roster.monos {
+        m.roster.data.monos.push(other);
+        for mono in &mut m.roster.data.monos {
             mono.heartbeat_minutes = 30;
         }
         let beats = m.heartbeat_candidates(cx);
@@ -517,7 +529,7 @@ fn checking_a_session_for_a_folder_or_card_does_not_load_it(cx: &mut TestAppCont
 fn writing_an_artifact_drops_the_copy_opened_before(cx: &mut TestAppContext) {
     let s = setup(cx);
     s.manager.update(cx, |m, _| {
-        m.work.documents.insert(
+        m.surfaces.docs.work.documents.insert(
             "plan".into(),
             mono::Document {
                 id: "plan".into(),
@@ -539,7 +551,7 @@ fn writing_an_artifact_drops_the_copy_opened_before(cx: &mut TestAppContext) {
     );
     assert!(written.recv().unwrap().is_ok());
     s.manager.read_with(cx, |m, _| {
-        assert!(!m.work.documents.contains_key("plan"));
+        assert!(!m.surfaces.docs.work.documents.contains_key("plan"));
     });
 }
 
@@ -548,13 +560,13 @@ fn merged_pull_request_cards_are_not_polled(cx: &mut TestAppContext) {
     let s = setup(cx);
     cx.run_until_parked();
     s.manager.update(cx, |m, cx| {
-        let chat = m.chats[&s.id].clone();
+        let chat = m.roster.chats[&s.id].clone();
         let card =
             json!({"id": "pr-card", "type": "pr", "repo": "o/r", "number": 7, "state": "MERGED"});
         chat.update(cx, |v, cx| v.mono_post("mono-card", card.to_string(), cx))
             .unwrap();
         m.refresh_cards(cx);
-        assert!(!m.card_refresh.contains_key("pr-card"));
+        assert!(!m.cards.refresh.contains_key("pr-card"));
     });
 }
 
@@ -580,7 +592,7 @@ fn details_panel_stops_watching_git(cx: &mut TestAppContext) {
     visual.refresh().unwrap();
     assert!(
         s.manager
-            .read_with(visual, |m, _| m.project_changes.watching())
+            .read_with(visual, |m, _| m.surfaces.project_changes.watching())
     );
     s.window
         .update(visual, |shell, window, cx| {
@@ -592,7 +604,7 @@ fn details_panel_stops_watching_git(cx: &mut TestAppContext) {
     visual.refresh().unwrap();
     assert!(
         !s.manager
-            .read_with(visual, |m, _| m.project_changes.watching())
+            .read_with(visual, |m, _| m.surfaces.project_changes.watching())
     );
     s.manager
         .update(visual, |_, cx| cx.emit(ShowDetails(s.id.clone())));
@@ -601,7 +613,7 @@ fn details_panel_stops_watching_git(cx: &mut TestAppContext) {
     visual.refresh().unwrap();
     assert!(
         s.manager
-            .read_with(visual, |m, _| m.project_changes.watching()),
+            .read_with(visual, |m, _| m.surfaces.project_changes.watching()),
         "opening it again watches again"
     );
 }
@@ -619,7 +631,7 @@ fn a_checkout_that_left_the_mono_lets_its_changes_surface_go(cx: &mut TestAppCon
     visual.refresh().unwrap();
     let roots = |visual: &mut gpui::VisualTestContext| {
         s.manager
-            .read_with(visual, |m, _| m.project_changes.surface_roots())
+            .read_with(visual, |m, _| m.surfaces.project_changes.surface_roots())
     };
     assert_eq!(roots(visual), std::slice::from_ref(&s.project));
     s.manager.update(visual, |m, cx| {
@@ -657,7 +669,7 @@ fn an_unchanged_changes_summary_announces_nothing(cx: &mut TestAppContext) {
     let s = setup(cx);
     let reload = |cx: &mut TestAppContext| {
         s.manager.update(cx, |m, cx| {
-            m.project_changes.expire();
+            m.surfaces.project_changes.expire();
             let mono = m.current().unwrap().clone();
             m.ensure_changes_summary(&mono, cx);
         });
@@ -681,9 +693,10 @@ fn the_changes_summary_reloads_on_session_events_not_frames(cx: &mut TestAppCont
     cx.run_until_parked();
     let loads = |cx: &mut TestAppContext| {
         s.manager
-            .read_with(cx, |m, _| m.project_changes.summary_loads)
+            .read_with(cx, |m, _| m.surfaces.project_changes.summary_loads)
     };
-    s.manager.update(cx, |m, _| m.project_changes.expire());
+    s.manager
+        .update(cx, |m, _| m.surfaces.project_changes.expire());
     let expired = loads(cx);
     for _ in 0..4 {
         cx.refresh().unwrap();
@@ -704,12 +717,12 @@ fn a_changes_summary_overtaken_while_loading_loads_again(cx: &mut TestAppContext
     cx.run_until_parked();
     let loads = |cx: &mut TestAppContext| {
         s.manager
-            .read_with(cx, |m, _| m.project_changes.summary_loads)
+            .read_with(cx, |m, _| m.surfaces.project_changes.summary_loads)
     };
     s.manager.update(cx, |m, cx| {
-        m.project_changes.expire();
+        m.surfaces.project_changes.expire();
         m.refresh_changes_summary(cx);
-        m.project_changes.supersede();
+        m.surfaces.project_changes.supersede();
     });
     let started = loads(cx);
     cx.run_until_parked();
@@ -792,15 +805,16 @@ fn session_search_ignores_surrounding_spaces(cx: &mut TestAppContext) {
                 completed: false,
                 dismissed: false,
             });
-        m.overview_tab = OverviewTab::Sessions;
-        m.route = None;
+        m.surfaces.overview.tab = OverviewTab::Sessions;
+        m.surfaces.overview.route = None;
         cx.notify();
     });
     let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
     visual.run_until_parked();
     s.manager.update(visual, |m, cx| {
         // The harness ends the text a session is searched by.
-        m.fields[&Field::SessionSearch].update(cx, |f, cx| f.set_text("codex ".into(), cx));
+        m.surfaces.editor.fields[&Field::SessionSearch]
+            .update(cx, |f, cx| f.set_text("codex ".into(), cx));
     });
     visual.run_until_parked();
     visual.refresh().unwrap();
@@ -822,9 +836,9 @@ fn the_activity_tab_keeps_its_turn_when_older_turns_load(cx: &mut TestAppContext
         sent_at: None,
         action: None,
     };
-    let transcript = s
-        .manager
-        .read_with(cx, |m, cx| m.chats[&s.id].read(cx).transcript().clone());
+    let transcript = s.manager.read_with(cx, |m, cx| {
+        m.roster.chats[&s.id].read(cx).transcript().clone()
+    });
     transcript.update(cx, |t, cx| {
         t.replace_history(
             vec![
@@ -875,9 +889,9 @@ fn the_activity_tab_keeps_its_view_across_prepend_and_switches_across_monos(
         sent_at: None,
         action: None,
     };
-    let transcript = s
-        .manager
-        .read_with(visual, |m, cx| m.chats[&s.id].read(cx).transcript().clone());
+    let transcript = s.manager.read_with(visual, |m, cx| {
+        m.roster.chats[&s.id].read(cx).transcript().clone()
+    });
     transcript.update(visual, |t, cx| {
         t.replace_history(
             vec![
@@ -905,15 +919,21 @@ fn the_activity_tab_keeps_its_view_across_prepend_and_switches_across_monos(
     });
     visual.run_until_parked();
     visual.refresh().unwrap();
-    let first_view_id = s
-        .manager
-        .read_with(visual, |m, _| m.activity.as_ref().unwrap().view.entity_id());
+    let first_view_id = s.manager.read_with(visual, |m, _| {
+        m.surfaces
+            .overview
+            .activity
+            .as_ref()
+            .unwrap()
+            .view
+            .entity_id()
+    });
 
     transcript.update(visual, |t, cx| t.reveal_saved_search(0, "", cx));
     visual.run_until_parked();
     visual.refresh().unwrap();
     s.manager.read_with(visual, |m, cx| {
-        let shown = m.activity.as_ref().unwrap();
+        let shown = m.surfaces.overview.activity.as_ref().unwrap();
         assert_eq!(shown.mono, s.id);
         assert_eq!(shown.turn, 0);
         assert_eq!(m.activity_start(cx), Some(2));
@@ -934,11 +954,15 @@ fn the_activity_tab_keeps_its_view_across_prepend_and_switches_across_monos(
     visual.run_until_parked();
     let (second_id, second_transcript) = s.manager.read_with(visual, |m, cx| {
         let id = m.current().unwrap().id.clone();
-        (id.clone(), m.chats[&id].read(cx).transcript().clone())
+        (
+            id.clone(),
+            m.roster.chats[&id].read(cx).transcript().clone(),
+        )
     });
     assert_ne!(second_id, s.id);
-    s.manager
-        .read_with(visual, |m, _| assert!(m.activity.is_none()));
+    s.manager.read_with(visual, |m, _| {
+        assert!(m.surfaces.overview.activity.is_none())
+    });
 
     second_transcript.update(visual, |t, cx| {
         t.replace_history(
@@ -954,7 +978,7 @@ fn the_activity_tab_keeps_its_view_across_prepend_and_switches_across_monos(
     visual.run_until_parked();
     visual.refresh().unwrap();
     s.manager.read_with(visual, |m, _| {
-        let shown = m.activity.as_ref().unwrap();
+        let shown = m.surfaces.overview.activity.as_ref().unwrap();
         assert_eq!(shown.mono, second_id);
         assert_ne!(
             shown.view.entity_id(),
@@ -970,14 +994,14 @@ fn saving_again_after_a_conflict_keeps_the_editors_text(cx: &mut TestAppContext)
     cx.run_until_parked();
     let soul = Field::File(format!("{}:SOUL.md", s.id));
     s.manager.update(cx, |m, cx| {
-        m.settings = Some(SettingsSection::Soul);
+        m.surfaces.editor.section = Some(SettingsSection::Soul);
         let _ = m.soul_page(cx);
     });
     let path = PathBuf::from(mono::files::load(&s.root, &s.id, None).unwrap().dir).join("SOUL.md");
     std::fs::write(&path, "# Soul\nWritten by the agent.\n").unwrap();
     let edit = |text: &str, cx: &mut TestAppContext| {
         s.manager.update(cx, |m, cx| {
-            m.fields[&soul].update(cx, |f, cx| f.set_text(text.into(), cx));
+            m.surfaces.editor.fields[&soul].update(cx, |f, cx| f.set_text(text.into(), cx));
             m.save_open_file(cx);
         });
         cx.run_until_parked();
@@ -998,7 +1022,7 @@ fn clearing_a_conversation_while_it_loads_keeps_it_cleared(cx: &mut TestAppConte
     let s = setup(cx);
     cx.run_until_parked();
     s.manager.update(cx, |m, cx| {
-        m.chats.remove(&s.id);
+        m.roster.chats.remove(&s.id);
         m.ensure_chat(&s.id, cx);
         m.clear_conversation(&s.id, cx);
     });
@@ -1006,7 +1030,7 @@ fn clearing_a_conversation_while_it_loads_keeps_it_cleared(cx: &mut TestAppConte
     s.manager.read_with(cx, |m, cx| {
         let session = m.roster.get(&s.id).unwrap().session_id.unwrap();
         assert_ne!(session, s.session);
-        assert_eq!(m.chats[&s.id].read(cx).summary().id, session);
+        assert_eq!(m.roster.chats[&s.id].read(cx).summary().id, session);
     });
 }
 
@@ -1019,7 +1043,7 @@ fn clearing_a_conversation_while_its_first_chat_is_made_leaves_no_stray_session(
     let sessions = |s: &Setup| s.store.lock().unwrap().sessions().unwrap().len();
     let before = sessions(&s);
     s.manager.update(cx, |m, cx| {
-        m.chats.remove(&s.id);
+        m.roster.chats.remove(&s.id);
         m.roster.get_mut(&s.id).unwrap().session_id = None;
         m.ensure_chat(&s.id, cx);
         m.clear_conversation(&s.id, cx);
@@ -1037,7 +1061,7 @@ fn removing_a_mono_closes_its_floating_panel_and_forgets_it(cx: &mut TestAppCont
     cx.run_until_parked();
     s.manager.update(cx, |m, cx| {
         assert!(m.floating_shows(&s.id, cx));
-        m.inflight.insert(
+        m.roster.inflight.insert(
             s.id.clone(),
             Message {
                 id: "queued".into(),
@@ -1053,10 +1077,22 @@ fn removing_a_mono_closes_its_floating_panel_and_forgets_it(cx: &mut TestAppCont
     cx.run_until_parked();
     s.manager.read_with(cx, |m, cx| {
         assert!(!m.floating_shows(&s.id, cx));
-        assert!(m.inflight.is_empty());
-        assert!(!m.backgrounds.contains_key(&s.id));
-        assert!(!m.file_versions.keys().any(|k| k.starts_with(&s.id)));
-        assert!(!m.fields.keys().any(|k| matches!(k, Field::File(_))));
+        assert!(m.roster.inflight.is_empty());
+        assert!(!m.surfaces.backgrounds.contains_key(&s.id));
+        assert!(
+            !m.surfaces
+                .editor
+                .file_versions
+                .keys()
+                .any(|k| k.starts_with(&s.id))
+        );
+        assert!(
+            !m.surfaces
+                .editor
+                .fields
+                .keys()
+                .any(|k| matches!(k, Field::File(_)))
+        );
     });
 }
 
@@ -1100,7 +1136,7 @@ fn a_run_that_fails_to_start_gives_its_habit_back(cx: &mut TestAppContext) {
     cx.run_until_parked();
     s.manager.read_with(cx, |m, _| {
         assert!(m.error.is_some());
-        assert_eq!(m.active_run, None);
+        assert_eq!(m.scheduler.active_run, None);
     });
     let saved = habits::load(&s.root, &s.id).unwrap();
     assert_eq!(saved[0].running_since, None);
@@ -1137,7 +1173,7 @@ fn an_idle_tick_writes_no_habits_and_draws_no_frame(cx: &mut TestAppContext) {
     let _observe =
         cx.update(|cx| cx.observe(&s.manager, move |_, _| *counter.lock().unwrap() += 1));
     s.manager.update(cx, |m, cx| {
-        m.clock_minute = monocode_core::time::now_ms() / 60_000;
+        m.scheduler.clock_minute = monocode_core::time::now_ms() / 60_000;
         m.tick(cx);
     });
     cx.run_until_parked();
@@ -1317,12 +1353,12 @@ fn settings_color_popover_follows_its_mascot_when_the_window_resizes(cx: &mut Te
     visual.run_until_parked();
     visual.update(|_, cx| {
         let m = s.manager.read(cx);
-        assert!(m.picker.is_none());
-        assert!(m.settings.is_some());
+        assert!(m.surfaces.overlays.picker.is_none());
+        assert!(m.surfaces.editor.section.is_some());
     });
     visual.simulate_keystrokes("escape");
     visual.run_until_parked();
-    visual.update(|_, cx| assert!(s.manager.read(cx).settings.is_none()));
+    visual.update(|_, cx| assert!(s.manager.read(cx).surfaces.editor.section.is_none()));
 }
 
 #[gpui::test]
@@ -1332,8 +1368,8 @@ fn memory_editor_saves_with_enter_and_stays_open_for_the_next_fact(cx: &mut Test
     s.window
         .update(cx, |_, _, cx| {
             s.manager.update(cx, |m, cx| {
-                m.settings = Some(SettingsSection::Memory);
-                m.memory_adding = true;
+                m.surfaces.editor.section = Some(SettingsSection::Memory);
+                m.surfaces.editor.memory_adding = true;
                 cx.notify();
             })
         })
@@ -1342,7 +1378,7 @@ fn memory_editor_saves_with_enter_and_stays_open_for_the_next_fact(cx: &mut Test
     visual.run_until_parked();
     s.window
         .update(visual, |_, w, cx| {
-            let field = s.manager.read(cx).fields[&Field::NewMemory].clone();
+            let field = s.manager.read(cx).surfaces.editor.fields[&Field::NewMemory].clone();
             w.focus(&field.focus_handle(cx), cx);
         })
         .unwrap();
@@ -1358,8 +1394,13 @@ fn memory_editor_saves_with_enter_and_stays_open_for_the_next_fact(cx: &mut Test
     );
     visual.update(|_, cx| {
         let m = s.manager.read(cx);
-        assert!(m.memory_adding);
-        assert!(m.fields[&Field::NewMemory].read(cx).text().is_empty());
+        assert!(m.surfaces.editor.memory_adding);
+        assert!(
+            m.surfaces.editor.fields[&Field::NewMemory]
+                .read(cx)
+                .text()
+                .is_empty()
+        );
     });
 }
 
@@ -1372,14 +1413,16 @@ fn overview_activity_returns_to_its_previous_tab_and_uses_the_shared_reveal(
         .update(cx, |_, window, cx| {
             s.manager.update(cx, |m, cx| {
                 m.select_overview(OverviewTab::Documents, cx);
-                assert!(m.overview_reveal.is_some());
+                assert!(m.surfaces.overview.reveal.is_some());
                 m.select_overview(OverviewTab::Activity, cx);
-                assert!(m.overview_previous == OverviewTab::Documents);
-                m.select_overview(m.overview_previous, cx);
-                assert!(m.overview_tab == OverviewTab::Documents);
+                assert!(m.surfaces.overview.previous == OverviewTab::Documents);
+                m.select_overview(m.surfaces.overview.previous, cx);
+                assert!(m.surfaces.overview.tab == OverviewTab::Documents);
                 cx.set_reduce_motion(true);
                 assert!(
-                    m.overview_reveal
+                    m.surfaces
+                        .overview
+                        .reveal
                         .as_ref()
                         .unwrap()
                         .progress(OverviewTab::Documents, window, cx)
@@ -1405,9 +1448,9 @@ fn floating_chat_opens_after_releasing_the_manager_and_shares_the_runtime(cx: &m
     cx.run_until_parked();
     cx.update(|cx| {
         let manager = s.manager.read(cx);
-        assert_eq!(manager.floating.len(), 1);
-        assert_eq!(manager.chats.len(), 1);
-        assert!(manager.chats.contains_key(&s.id));
+        assert_eq!(manager.floating.windows.len(), 1);
+        assert_eq!(manager.roster.chats.len(), 1);
+        assert!(manager.roster.chats.contains_key(&s.id));
         // The panel owns the chat; the workspace draws a placeholder rather
         // than the same transcript in a second window.
         assert!(manager.floating_shows(&s.id, cx));
@@ -1425,14 +1468,14 @@ fn floating_chat_leaves_the_workspace_selection_alone(cx: &mut TestAppContext) {
     let s = setup(cx);
     let other = cx.update(|cx| {
         s.manager.update(cx, |m, cx| {
-            let before = m.active.clone();
+            let before = m.roster.active.clone();
             let id = m.create_floating(Vec::new(), cx);
             assert_eq!(
-                m.active, before,
+                m.roster.active, before,
                 "a panel's new Mono stays out of the workspace"
             );
             m.open_floating(id.clone(), cx);
-            assert_eq!(m.active, before);
+            assert_eq!(m.roster.active, before);
             id
         })
     });
@@ -1477,10 +1520,10 @@ fn identity_and_context_editors_survive_switches_and_save_to_their_own_files(
     let s = setup(cx);
     cx.update(|cx| {
         s.manager.update(cx, |m, cx| {
-            m.settings = Some(SettingsSection::Soul);
+            m.surfaces.editor.section = Some(SettingsSection::Soul);
             let _ = m.soul_page(cx);
             let key = Field::File(format!("{}:SOUL.md", s.id));
-            m.fields[&key].update(cx, |f, cx| {
+            m.surfaces.editor.fields[&key].update(cx, |f, cx| {
                 f.set_text("# Soul\nKeep replies concise.\n".into(), cx)
             });
             m.save_open_file(cx);
@@ -1511,11 +1554,11 @@ fn identity_and_context_editors_survive_switches_and_save_to_their_own_files(
             let mono = m.current().unwrap().clone();
             assert_ne!(mono.id, s.id);
             assert_ne!(mono.mascot, m.roster.get(&s.id).unwrap().mascot);
-            m.settings = Some(SettingsSection::Soul);
+            m.surfaces.editor.section = Some(SettingsSection::Soul);
             let _ = m.soul_page(cx);
             let key = Field::File(format!("{}:SOUL.md", mono.id));
             assert!(
-                !m.fields[&key]
+                !m.surfaces.editor.fields[&key]
                     .read(cx)
                     .text()
                     .contains("Keep replies concise")
@@ -1566,7 +1609,7 @@ fn durable_app_receipts_survive_cache_eviction_and_invalid_receipts_do_not_repea
         .try_recv()
         .unwrap()
         .unwrap();
-    s.manager.update(cx, |m, _| m.ledger.forget_cached());
+    s.manager.update(cx, |m, _| m.host.ledger.forget_cached());
     let retry = call(&s, "durable-habit", "habits.add", input, cx)
         .try_recv()
         .unwrap()
@@ -1686,7 +1729,7 @@ fn mono_launches_ignore_tab_reveal_and_keep_the_current_chat(cx: &mut TestAppCon
                     "the background session still exists"
                 );
                 let m = s.manager.read(cx);
-                assert_eq!(m.active.as_deref(), Some(s.id.as_str()));
+                assert_eq!(m.roster.active.as_deref(), Some(s.id.as_str()));
                 assert_eq!(m.hidden_session(child), !show);
             })
             .unwrap();
@@ -1990,7 +2033,7 @@ fn details_tabs_share_the_session_titlebar_in_both_layouts(cx: &mut TestAppConte
         .window
         .update(cx, |shell, w, cx| {
             s.manager.update(cx, |m, cx| {
-                m.settings = None;
+                m.surfaces.editor.section = None;
                 m.focus_active(w, cx);
                 cx.notify();
             });
@@ -2074,7 +2117,7 @@ fn titlebar_details_tabs_switch_pages_and_keep_activity_and_habit_actions(cx: &m
         .update(cx, |shell, _, cx| {
             shell.workspace.set_right_panel_width(400.);
             s.manager.update(cx, |m, cx| {
-                m.settings = None;
+                m.surfaces.editor.section = None;
                 cx.notify();
             })
         })
@@ -2088,29 +2131,35 @@ fn titlebar_details_tabs_switch_pages_and_keep_activity_and_habit_actions(cx: &m
         let button = visual.debug_bounds(selector).unwrap();
         visual.simulate_click(button.center(), Default::default());
         visual.run_until_parked();
-        assert!(s.manager.read_with(visual, |m, _| m.overview_tab == tab));
+        assert!(
+            s.manager
+                .read_with(visual, |m, _| m.surfaces.overview.tab == tab)
+        );
         assert!(visual.debug_bounds(selector).unwrap().size.width > px(26.));
     }
     let add = visual.debug_bounds("mono-new-habit").unwrap();
     visual.simulate_click(add.center(), Default::default());
     visual.run_until_parked();
-    assert!(
-        s.manager
-            .read_with(visual, |m, _| matches!(m.route, Some(Route::NewHabit)))
-    );
+    assert!(s.manager.read_with(visual, |m, _| matches!(
+        m.surfaces.overview.route,
+        Some(Route::NewHabit)
+    )));
     assert!(visual.debug_bounds("mono-overview-tabs").is_some());
     let sessions = visual.debug_bounds("mono-overview-Sessions").unwrap();
     visual.simulate_click(sessions.center(), Default::default());
     visual.run_until_parked();
-    assert!(s.manager.read_with(visual, |m, _| m.route.is_none()
-        && m.overview_tab == OverviewTab::Sessions));
+    assert!(
+        s.manager
+            .read_with(visual, |m, _| m.surfaces.overview.route.is_none()
+                && m.surfaces.overview.tab == OverviewTab::Sessions)
+    );
     for expected in [OverviewTab::Activity, OverviewTab::Sessions] {
         let activity = visual.debug_bounds("mono-activity").unwrap();
         visual.simulate_click(activity.center(), Default::default());
         visual.run_until_parked();
         assert!(
             s.manager
-                .read_with(visual, |m, _| m.overview_tab == expected)
+                .read_with(visual, |m, _| m.surfaces.overview.tab == expected)
         );
     }
 }
@@ -2126,7 +2175,7 @@ fn titlebar_divider_resizes_mono_details_and_closed_panels_keep_the_corner(
             // The titlebar divider belongs to the rounded frame.
             shell.workspace.new_layout_boxy = false;
             s.manager.update(cx, |m, cx| {
-                m.settings = None;
+                m.surfaces.editor.section = None;
                 cx.notify();
             })
         })
@@ -2205,7 +2254,7 @@ fn opening_a_session_card_uses_the_shared_sidebar_state(cx: &mut TestAppContext)
         .window
         .update(cx, |shell, _, cx| {
             s.manager.update(cx, |m, cx| {
-                m.settings = None;
+                m.surfaces.editor.section = None;
                 cx.notify();
             });
             shell.workspace.active.unwrap()
@@ -2228,7 +2277,7 @@ fn opening_a_session_card_uses_the_shared_sidebar_state(cx: &mut TestAppContext)
     let details = visual.debug_bounds("right-panel-frame").unwrap();
     assert!(s.manager.read_with(
         visual,
-        |m, _| matches!(m.route, Some(Route::Session(id)) if id == session)
+        |m, _| matches!(m.surfaces.overview.route, Some(Route::Session(id)) if id == session)
     ));
     s.window
         .update(visual, |shell, w, cx| {
@@ -2248,7 +2297,7 @@ fn a_session_open_in_mono_details_keeps_its_history(cx: &mut TestAppContext) {
         .window
         .update(cx, |shell, _, cx| {
             s.manager.update(cx, |m, cx| {
-                m.settings = None;
+                m.surfaces.editor.section = None;
                 cx.notify();
             });
             shell.workspace.active.unwrap()
@@ -2288,9 +2337,9 @@ fn long_habit_draft_keeps_fields_and_schedule_inside_the_scrolling_page(cx: &mut
         .update(cx, |shell, _, cx| {
             shell.workspace.set_right_panel_width(220.);
             s.manager.update(cx, |m, cx| {
-                m.settings = None;
-                m.overview_tab = OverviewTab::Habits;
-                m.route = Some(Route::NewHabit);
+                m.surfaces.editor.section = None;
+                m.surfaces.overview.tab = OverviewTab::Habits;
+                m.surfaces.overview.route = Some(Route::NewHabit);
                 cx.notify();
             });
         })
@@ -2298,19 +2347,19 @@ fn long_habit_draft_keeps_fields_and_schedule_inside_the_scrolling_page(cx: &mut
     let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
     visual.run_until_parked();
     s.manager.update(visual, |m, cx| {
-        m.fields[&Field::Habit(HabitField::Name)].update(cx, |f, cx| {
+        m.surfaces.editor.fields[&Field::Habit(HabitField::Name)].update(cx, |f, cx| {
             f.set_text(
                 "A long but valid habit name that fills the narrow panel".into(),
                 cx,
             )
         });
-        m.fields[&Field::Habit(HabitField::Instructions)].update(cx, |f, cx| {
+        m.surfaces.editor.fields[&Field::Habit(HabitField::Instructions)].update(cx, |f, cx| {
             f.set_text(
                 "Report useful updates on the current project.\n".repeat(65),
                 cx,
             )
         });
-        m.fields[&Field::Habit(HabitField::Kind)]
+        m.surfaces.editor.fields[&Field::Habit(HabitField::Kind)]
             .update(cx, |f, cx| f.set_text("weekly".into(), cx));
         cx.notify();
     });
@@ -2339,10 +2388,16 @@ fn long_habit_draft_keeps_fields_and_schedule_inside_the_scrolling_page(cx: &mut
     // the current weekday highlighted, and Enter retains that selection.
     visual.simulate_keystrokes("escape");
     visual.run_until_parked();
-    assert!(s.manager.read_with(visual, |m, _| m.picker.is_none()));
+    assert!(
+        s.manager
+            .read_with(visual, |m, _| m.surfaces.overlays.picker.is_none())
+    );
     visual.simulate_keystrokes("down");
     visual.run_until_parked();
-    assert!(s.manager.read_with(visual, |m, _| m.picker.is_some()));
+    assert!(
+        s.manager
+            .read_with(visual, |m, _| m.surfaces.overlays.picker.is_some())
+    );
     visual.simulate_keystrokes("enter");
     visual.run_until_parked();
     assert_eq!(
@@ -2350,7 +2405,10 @@ fn long_habit_draft_keeps_fields_and_schedule_inside_the_scrolling_page(cx: &mut
             .value(&Field::Habit(HabitField::Weekday), cx)),
         "1"
     );
-    assert!(s.manager.read_with(visual, |m, _| m.picker.is_none()));
+    assert!(
+        s.manager
+            .read_with(visual, |m, _| m.surfaces.overlays.picker.is_none())
+    );
     visual.simulate_click(day.center(), Default::default());
     visual.run_until_parked();
     let saturday = visual.debug_bounds("menu-action-6").unwrap();
@@ -2363,18 +2421,16 @@ fn long_habit_draft_keeps_fields_and_schedule_inside_the_scrolling_page(cx: &mut
     );
     // Invalid schedules keep the full draft in place instead of navigating away.
     s.manager.update(visual, |m, cx| {
-        m.fields[&Field::Habit(HabitField::Time)]
+        m.surfaces.editor.fields[&Field::Habit(HabitField::Time)]
             .update(cx, |f, cx| f.set_text("25:00".into(), cx));
     });
     visual.run_until_parked();
     visual.simulate_click(create.center(), Default::default());
     visual.run_until_parked();
-    assert!(
-        s.manager
-            .read_with(visual, |m, _| m.route == Some(Route::NewHabit))
-    );
+    assert!(s.manager.read_with(visual, |m, _| m.surfaces.overview.route
+        == Some(Route::NewHabit)));
     assert!(s.manager.read_with(visual, |m, cx| {
-        m.fields[&Field::Habit(HabitField::Instructions)]
+        m.surfaces.editor.fields[&Field::Habit(HabitField::Instructions)]
             .read(cx)
             .text()
             .len()
@@ -2382,7 +2438,7 @@ fn long_habit_draft_keeps_fields_and_schedule_inside_the_scrolling_page(cx: &mut
     }));
     assert!(habits::load(&s.root, &s.id).unwrap().is_empty());
     s.manager.update(visual, |m, cx| {
-        m.fields[&Field::Habit(HabitField::Time)]
+        m.surfaces.editor.fields[&Field::Habit(HabitField::Time)]
             .update(cx, |f, cx| f.set_text("09:00".into(), cx));
     });
     visual.run_until_parked();
@@ -2393,7 +2449,10 @@ fn long_habit_draft_keeps_fields_and_schedule_inside_the_scrolling_page(cx: &mut
     assert!(saved[0].instructions.len() > 2000);
     assert_eq!(saved[0].schedule.schedule_kind, "weekly");
     assert_eq!(saved[0].schedule.day_of_week, 6);
-    assert!(s.manager.read_with(visual, |m, _| m.route.is_none()));
+    assert!(
+        s.manager
+            .read_with(visual, |m, _| m.surfaces.overview.route.is_none())
+    );
 }
 
 #[gpui::test]
@@ -2426,10 +2485,10 @@ fn habit_detail_preserves_long_content_history_and_actions_without_edit_fields(
         .update(cx, |shell, _, cx| {
             shell.workspace.set_right_panel_width(280.);
             s.manager.update(cx, |m, cx| {
-                m.settings = None;
-                m.overview_tab = OverviewTab::Habits;
-                m.habits = vec![h.clone()];
-                m.route = Some(Route::Habit(h.id.clone()));
+                m.surfaces.editor.section = None;
+                m.surfaces.overview.tab = OverviewTab::Habits;
+                m.scheduler.habits = vec![h.clone()];
+                m.surfaces.overview.route = Some(Route::Habit(h.id.clone()));
                 cx.notify();
             });
         })
@@ -2437,7 +2496,10 @@ fn habit_detail_preserves_long_content_history_and_actions_without_edit_fields(
     let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
     visual.run_until_parked();
     assert!(s.manager.read_with(visual, |m, _| {
-        !m.fields.contains_key(&Field::Habit(HabitField::Name))
+        !m.surfaces
+            .editor
+            .fields
+            .contains_key(&Field::Habit(HabitField::Name))
     }));
     let body = visual.debug_bounds("mono-habit-editor").unwrap();
     let description = visual.debug_bounds("mono-habit-instructions").unwrap();
@@ -2465,15 +2527,16 @@ fn habit_detail_preserves_long_content_history_and_actions_without_edit_fields(
     visual.simulate_click(toggle.center(), Default::default());
     visual.run_until_parked();
     assert!(!habits::load(&s.root, &s.id).unwrap()[0].enabled);
-    assert!(
-        s.manager
-            .read_with(visual, |m, _| m.route == Some(Route::Habit(h.id.clone())))
-    );
+    assert!(s.manager.read_with(visual, |m, _| m.surfaces.overview.route
+        == Some(Route::Habit(h.id.clone()))));
     let remove = visual.debug_bounds("mono-habit-delete").unwrap();
     visual.simulate_click(remove.center(), Default::default());
     visual.run_until_parked();
     assert!(habits::load(&s.root, &s.id).unwrap().is_empty());
-    assert!(s.manager.read_with(visual, |m, _| m.route.is_none()));
+    assert!(
+        s.manager
+            .read_with(visual, |m, _| m.surfaces.overview.route.is_none())
+    );
 }
 
 #[gpui::test]
@@ -2499,10 +2562,10 @@ fn an_open_run_report_is_parsed_once_and_dropped_when_closed(cx: &mut TestAppCon
     s.window
         .update(cx, |_, _, cx| {
             s.manager.update(cx, |m, cx| {
-                m.settings = None;
-                m.overview_tab = OverviewTab::Habits;
-                m.habits = vec![h.clone()];
-                m.route = Some(Route::Habit(h.id.clone()));
+                m.surfaces.editor.section = None;
+                m.surfaces.overview.tab = OverviewTab::Habits;
+                m.scheduler.habits = vec![h.clone()];
+                m.surfaces.overview.route = Some(Route::Habit(h.id.clone()));
                 cx.notify();
             });
         })
@@ -2515,7 +2578,7 @@ fn an_open_run_report_is_parsed_once_and_dropped_when_closed(cx: &mut TestAppCon
     visual.simulate_click(row.center(), Default::default());
     visual.run_until_parked();
     let parsed = s.manager.read_with(visual, |m, _| {
-        let rows = &m.habit_ui.expanded[&key];
+        let rows = &m.scheduler.ui.expanded[&key];
         assert!(!rows.is_empty());
         rows.as_ptr() as usize
     });
@@ -2523,7 +2586,8 @@ fn an_open_run_report_is_parsed_once_and_dropped_when_closed(cx: &mut TestAppCon
     visual.run_until_parked();
     assert_eq!(
         s.manager
-            .read_with(visual, |m, _| m.habit_ui.expanded[&key].as_ptr() as usize),
+            .read_with(visual, |m, _| m.scheduler.ui.expanded[&key].as_ptr()
+                as usize),
         parsed,
         "a redraw reuses the parsed report"
     );
@@ -2532,7 +2596,7 @@ fn an_open_run_report_is_parsed_once_and_dropped_when_closed(cx: &mut TestAppCon
     visual.run_until_parked();
     assert!(
         s.manager
-            .read_with(visual, |m, _| m.habit_ui.expanded.is_empty())
+            .read_with(visual, |m, _| m.scheduler.ui.expanded.is_empty())
     );
 }
 
@@ -2559,10 +2623,10 @@ fn an_open_run_report_draws_its_code_blocks(cx: &mut TestAppContext) {
     s.window
         .update(cx, |_, _, cx| {
             s.manager.update(cx, |m, cx| {
-                m.settings = None;
-                m.overview_tab = OverviewTab::Habits;
-                m.habits = vec![h.clone()];
-                m.route = Some(Route::Habit(h.id.clone()));
+                m.surfaces.editor.section = None;
+                m.surfaces.overview.tab = OverviewTab::Habits;
+                m.scheduler.habits = vec![h.clone()];
+                m.surfaces.overview.route = Some(Route::Habit(h.id.clone()));
                 cx.notify();
             });
         })
@@ -2588,9 +2652,9 @@ fn new_habit_click_transfers_composer_focus_after_the_animated_page_mounts(
     s.window
         .update(cx, |_, window, cx| {
             s.manager.update(cx, |m, cx| {
-                m.settings = None;
-                m.overview_tab = OverviewTab::Habits;
-                m.route = None;
+                m.surfaces.editor.section = None;
+                m.surfaces.overview.tab = OverviewTab::Habits;
+                m.surfaces.overview.route = None;
                 m.focus_active(window, cx);
                 cx.notify();
             });
@@ -2633,9 +2697,9 @@ fn new_habit_click_transfers_composer_focus_after_the_animated_page_mounts(
     s.window
         .update(visual, |_, window, cx| {
             s.manager.read_with(cx, |m, cx| {
-                assert_eq!(m.route, Some(Route::NewHabit));
+                assert_eq!(m.surfaces.overview.route, Some(Route::NewHabit));
                 assert!(
-                    m.fields[&Field::Habit(HabitField::Name)]
+                    m.surfaces.editor.fields[&Field::Habit(HabitField::Name)]
                         .focus_handle(cx)
                         .is_focused(window)
                 );
@@ -2656,7 +2720,7 @@ fn new_habit_click_transfers_composer_focus_after_the_animated_page_mounts(
     for reopen in [false, true] {
         visual
             .update_window(s.window.into(), |_, window, cx| {
-                let details = s.manager.read(cx).details.clone();
+                let details = s.manager.read(cx).surfaces.overview.details.clone();
                 details.update(cx, |v, cx| v.elapsed(std::time::Duration::from_secs(1), cx));
                 window.draw(cx).clear(cx);
             })
@@ -2664,7 +2728,10 @@ fn new_habit_click_transfers_composer_focus_after_the_animated_page_mounts(
         let back = visual.debug_bounds("mono-page-back").unwrap();
         visual.simulate_click(back.center(), Default::default());
         visual.run_until_parked();
-        assert!(s.manager.read_with(visual, |m, _| m.route.is_none()));
+        assert!(
+            s.manager
+                .read_with(visual, |m, _| m.surfaces.overview.route.is_none())
+        );
         if !reopen {
             let add = visual.debug_bounds("mono-new-habit").unwrap();
             visual.simulate_click(add.center(), Default::default());
@@ -2674,7 +2741,7 @@ fn new_habit_click_transfers_composer_focus_after_the_animated_page_mounts(
                 .update(visual, |_, window, cx| {
                     s.manager.read_with(cx, |m, cx| {
                         assert!(
-                            m.fields[&Field::Habit(HabitField::Name)]
+                            m.surfaces.editor.fields[&Field::Habit(HabitField::Name)]
                                 .focus_handle(cx)
                                 .is_focused(window)
                         )
@@ -2694,7 +2761,7 @@ fn sidebar_mono_only_marks_unread_replies_and_swaps_the_mark_for_options_on_hove
     s.window
         .update(cx, |_, _, cx| {
             s.manager.update(cx, |m, cx| {
-                m.settings = None;
+                m.surfaces.editor.section = None;
                 m.close(cx);
             });
         })
@@ -2732,7 +2799,7 @@ fn sidebar_mono_only_marks_unread_replies_and_swaps_the_mark_for_options_on_hove
     let post = |role, text: &str, visual: &mut gpui::VisualTestContext| {
         s.window
             .update(visual, |_, _, cx| {
-                let chat = s.manager.read(cx).chats[&s.id].clone();
+                let chat = s.manager.read(cx).roster.chats[&s.id].clone();
                 chat.update(cx, |v, cx| v.mono_post(role, text.into(), cx))
                     .unwrap();
             })
@@ -2763,14 +2830,17 @@ fn sidebar_mono_only_marks_unread_replies_and_swaps_the_mark_for_options_on_hove
     visual.simulate_click(options.center(), Default::default());
     visual.run_until_parked();
     s.manager.read_with(visual, |m, _| {
-        assert!(m.menu.is_some(), "the hover action opens Mono options");
-        assert!(m.active.is_none(), "options must not open the Mono");
+        assert!(
+            m.surfaces.overlays.menu.is_some(),
+            "the hover action opens Mono options"
+        );
+        assert!(m.roster.active.is_none(), "options must not open the Mono");
     });
 
     s.window
         .update(visual, |_, window, cx| {
             s.manager.update(cx, |m, cx| {
-                m.menu = None;
+                m.surfaces.overlays.menu = None;
                 m.open(&s.id, window, cx);
             });
         })
@@ -2784,7 +2854,7 @@ fn sidebar_mono_only_marks_unread_replies_and_swaps_the_mark_for_options_on_hove
             s.manager.update(cx, |m, cx| {
                 assert_eq!(
                     m.roster.get(&s.id).unwrap().seen_rows,
-                    m.chats[&s.id].read(cx).mono_rows(cx).len()
+                    m.roster.chats[&s.id].read(cx).mono_rows(cx).len()
                 );
                 m.close(cx);
             });
@@ -2809,8 +2879,8 @@ fn sidebar_right_click_opens_mono_menu_outside_the_mono_and_edits_its_look(
     s.window
         .update(cx, |_, _, cx| {
             s.manager.update(cx, |m, cx| {
-                m.settings = None;
-                m.active = None;
+                m.surfaces.editor.section = None;
+                m.roster.active = None;
                 cx.notify();
             })
         })
@@ -2819,7 +2889,7 @@ fn sidebar_right_click_opens_mono_menu_outside_the_mono_and_edits_its_look(
     visual.run_until_parked();
     let row = s
         .manager
-        .read_with(visual, |m, _| m.rail_bounds[&s.id].get())
+        .read_with(visual, |m, _| m.surfaces.rail.bounds[&s.id].get())
         .expect("the sidebar lists the Mono");
     let at = row.center();
     visual.simulate_event(gpui::MouseDownEvent {
@@ -2863,7 +2933,7 @@ fn sidebar_right_click_opens_mono_menu_outside_the_mono_and_edits_its_look(
     visual.simulate_keystrokes("enter");
     visual.run_until_parked();
     s.manager
-        .read_with(visual, |m, _| assert!(m.menu.is_none()));
+        .read_with(visual, |m, _| assert!(m.surfaces.overlays.menu.is_none()));
     visual.refresh().unwrap();
     visual
         .update_window(s.window.into(), |_, window, cx| {
@@ -2901,9 +2971,9 @@ fn habits_and_documents_search_like_sessions(cx: &mut TestAppContext) {
     s.window
         .update(cx, |_, _, cx| {
             s.manager.update(cx, |m, cx| {
-                m.settings = None;
-                m.overview_tab = OverviewTab::Habits;
-                m.habits = vec![
+                m.surfaces.editor.section = None;
+                m.surfaces.overview.tab = OverviewTab::Habits;
+                m.scheduler.habits = vec![
                     habit("digest", "Morning digest"),
                     habit("report", "Weekly report"),
                 ];
@@ -2918,7 +2988,7 @@ fn habits_and_documents_search_like_sessions(cx: &mut TestAppContext) {
     visual.run_until_parked();
     let search = |visual: &mut gpui::VisualTestContext, key: Field, text: &str| {
         s.manager.update(visual, |m, cx| {
-            m.fields[&key].update(cx, |f, cx| f.set_text(text.into(), cx));
+            m.surfaces.editor.fields[&key].update(cx, |f, cx| f.set_text(text.into(), cx));
         });
         visual.run_until_parked();
     };
@@ -3060,12 +3130,14 @@ fn rewriting_the_open_document_shows_its_new_body(cx: &mut TestAppContext) {
     write("first", "Step one", cx);
     s.manager.update(cx, |m, cx| {
         m.open_document("plan", cx);
-        m.route = Some(Route::Document("plan".into()));
+        m.surfaces.overview.route = Some(Route::Document("plan".into()));
     });
     cx.run_until_parked();
     write("second", "Step two", cx);
     s.manager.read_with(cx, |m, _| {
         let open = m
+            .surfaces
+            .docs
             .work
             .documents
             .get("plan")
@@ -3137,7 +3209,7 @@ fn a_start_retried_after_its_receipt_expired_does_not_launch_again(cx: &mut Test
         .unwrap()
         .save_setting(&key, &json!([fingerprint, {"Ok": first}, 0]).to_string())
         .unwrap();
-    s.manager.update(cx, |m, _| m.ledger.forget_cached());
+    s.manager.update(cx, |m, _| m.host.ledger.forget_cached());
     let again = call(&s, "start", "sessions.start", input, cx)
         .try_recv()
         .unwrap()
@@ -3154,8 +3226,8 @@ fn a_long_document_list_builds_only_the_rows_in_view(cx: &mut TestAppContext) {
     s.window
         .update(cx, |_, _, cx| {
             s.manager.update(cx, |m, cx| {
-                m.settings = None;
-                m.route = None;
+                m.surfaces.editor.section = None;
+                m.surfaces.overview.route = None;
                 let documents = &mut m.roster.get_mut(&s.id).unwrap().documents;
                 for ix in 0..300 {
                     documents.push(mono::Document {

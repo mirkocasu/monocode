@@ -1,10 +1,20 @@
 //! React's command names, defaults, scopes, filter and shortcut recorder.
 use crate::ui::icon;
 use crate::{
+    input::Input,
     settings::{Preferences, SettingsView},
     theme::*,
 };
-use gpui::{AnyElement, Context, FontWeight, Role, div, prelude::*, px};
+use gpui::{AnyElement, Context, Entity, FocusHandle, FontWeight, Role, div, prelude::*, px};
+
+pub(in crate::settings) struct KeybindingsState {
+    pub(in crate::settings) filter: Entity<Input>,
+    pub(in crate::settings) query: String,
+    pub(in crate::settings) recording: Option<String>,
+    pub(in crate::settings) preview: String,
+    pub(in crate::settings) recorder_focus: FocusHandle,
+    pub(in crate::settings) error: Option<String>,
+}
 #[derive(Clone, Copy)]
 pub(crate) struct Binding {
     pub command: &'static str,
@@ -377,7 +387,7 @@ pub(crate) fn shortcut_label(shortcut: &str) -> String {
 }
 impl SettingsView {
     pub(super) fn keybindings_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let query = self.keybinding_query.trim().to_lowercase();
+        let query = self.keybindings.query.trim().to_lowercase();
         let rows: Vec<_> = BINDINGS
             .iter()
             .filter(|r| cfg!(target_os = "macos") || r.command != "App: Quick Composer")
@@ -422,7 +432,7 @@ impl SettingsView {
                         div()
                             .min_w_0()
                             .flex_1()
-                            .child(self.keybinding_filter.clone()),
+                            .child(self.keybindings.filter.clone()),
                     ),
             )
             .into_any_element();
@@ -448,14 +458,14 @@ impl SettingsView {
         }
         for row in rows {
             let command = row.command;
-            let recording = self.recording.as_deref() == Some(command);
+            let recording = self.keybindings.recording.as_deref() == Some(command);
             let modified = self.prefs.keybindings.contains_key(command);
             let disabled = self.prefs.keybindings.get(command) == Some(&None);
             let label = if recording {
-                if self.recording_preview.is_empty() {
+                if self.keybindings.preview.is_empty() {
                     "Record…".into()
                 } else {
-                    self.recording_preview.clone()
+                    self.keybindings.preview.clone()
                 }
             } else {
                 self.binding_label(&row)
@@ -516,10 +526,10 @@ impl SettingsView {
                                     .when(!row.fixed, |d| {
                                         d.cursor_pointer().hover(|s| s.bg(content(0.1))).on_click(
                                             cx.listener(move |this, _, window, cx| {
-                                                this.recording = Some(command.into());
-                                                this.recording_preview.clear();
-                                                this.recording_error = None;
-                                                window.focus(&this.recorder_focus, cx);
+                                                this.keybindings.recording = Some(command.into());
+                                                this.keybindings.preview.clear();
+                                                this.keybindings.error = None;
+                                                window.focus(&this.keybindings.recorder_focus, cx);
                                                 cx.notify();
                                             }),
                                         )
@@ -558,7 +568,7 @@ impl SettingsView {
                     .into_any_element(),
             );
         }
-        if let Some(error) = &self.recording_error {
+        if let Some(error) = &self.keybindings.error {
             children.push(
                 div()
                     .px_4()
@@ -579,12 +589,12 @@ impl SettingsView {
         key: &gpui::Keystroke,
         cx: &mut Context<Self>,
     ) {
-        let Some(command) = self.recording.clone() else {
+        let Some(command) = self.keybindings.recording.clone() else {
             return;
         };
         cx.stop_propagation();
         if key.key == "escape" || key.key == "tab" {
-            self.recording = None;
+            self.keybindings.recording = None;
             cx.notify();
             return;
         }
@@ -599,16 +609,16 @@ impl SettingsView {
             && !key.modifiers.alt
             && !key.modifiers.shift;
         if bare && matches!(key.key.as_str(), "backspace" | "delete") {
-            self.recording = None;
+            self.keybindings.recording = None;
             self.update(cx, |p| {
                 p.keybindings.insert(command, None);
             });
             return;
         }
         let shortcut = key.unparse();
-        self.recording_preview = shortcut_label(&shortcut);
+        self.keybindings.preview = shortcut_label(&shortcut);
         if bare || (!key.modifiers.platform && !key.modifiers.control && !key.modifiers.alt) {
-            self.recording_error = Some("Use Command, Control, or Option with a key.".into());
+            self.keybindings.error = Some("Use Command, Control, or Option with a key.".into());
             cx.notify();
             return;
         }
@@ -618,7 +628,8 @@ impl SettingsView {
                 "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8"
             )
         {
-            self.recording_error = Some("Tab: Activate 1–8 needs a number key from 1 to 8".into());
+            self.keybindings.error =
+                Some("Tab: Activate 1–8 needs a number key from 1 to 8".into());
             cx.notify();
             return;
         }
@@ -632,12 +643,12 @@ impl SettingsView {
                         .and_then(|s| s.as_ref())
                         == Some(&shortcut))
         }) {
-            self.recording_error = Some(format!("Already used by {}", other.command));
+            self.keybindings.error = Some(format!("Already used by {}", other.command));
             cx.notify();
             return;
         }
-        self.recording = None;
-        self.recording_error = None;
+        self.keybindings.recording = None;
+        self.keybindings.error = None;
         self.update(cx, |p| {
             p.keybindings.insert(command, Some(shortcut));
         });

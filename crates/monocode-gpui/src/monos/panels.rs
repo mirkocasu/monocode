@@ -1,14 +1,26 @@
-use super::*;
-use crate::ui::{icon, icon_button, provider_icon};
+use super::{Monos, avatar, surfaces::Activity};
 use crate::{
+    input::{self, Input},
     pickers::{ModelList, ModelPicked},
-    popover::{MenuAction, MenuItem, MenuStyle, Side},
+    popover::{
+        Anchor, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, Side, menu_popover, popover,
+    },
     project_settings::{BackgroundDialog, Event as BackgroundEvent},
+    theme::*,
+    ui::{AnchorSlot, icon, icon_button, provider_icon},
 };
-use gpui::{AnyView, Div, FontWeight, Stateful};
-use monocode_core::mono::heartbeat;
-use monocode_core::project_appearance::{MASCOTS, ProjectAppearance};
-use monocode_core::transcript::Role as RowRole;
+use gpui::{
+    AnyElement, AnyView, App, Context, Div, Entity, EventEmitter, Focusable, FontWeight,
+    MouseButton, Role, SharedString, Stateful, Subscription, Window, div, prelude::*, px, rgb,
+};
+use monocode_core::{
+    agent::AccessMode,
+    mono::{self, Mono, heartbeat},
+    project_appearance::{MASCOTS, ProjectAppearance},
+    provider::Kind,
+    transcript::Role as RowRole,
+};
+use std::{collections::HashMap, time::Duration};
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum OverviewTab {
     Overview,
@@ -911,11 +923,11 @@ impl Monos {
             .width(272.)
         });
         let closed = cx.subscribe(&menu, |this, _, _: &MenuEvent, cx| {
-            this.picker = None;
+            this.surfaces.overlays.picker = None;
             cx.notify();
         });
-        let anchor = Anchor::Slot(self.settings_anchor.clone());
-        self.picker = Some(OpenPicker {
+        let anchor = Anchor::Slot(self.surfaces.overlays.settings_anchor.clone());
+        self.surfaces.overlays.picker = Some(OpenPicker {
             schedule: None,
             menu,
             anchor,
@@ -932,7 +944,7 @@ impl Monos {
         text: String,
         cx: &mut Context<Self>,
     ) -> Entity<Input> {
-        if let Some(field) = self.fields.get(&key) {
+        if let Some(field) = self.surfaces.editor.fields.get(&key) {
             return field.clone();
         }
         let label = label.to_string();
@@ -975,25 +987,25 @@ impl Monos {
             self.observations
                 .push(cx.subscribe(&field, |_, _, _: &input::Changed, cx| cx.notify()));
         }
-        self.fields.insert(key, field.clone());
+        self.surfaces.editor.fields.insert(key, field.clone());
         field
     }
     /// The rail and titles follow the name as it is typed; the chat and the
     /// roster file catch up once typing pauses.
     fn rename(&mut self, name: String, cx: &mut Context<Self>) {
-        let Some(id) = self.active.clone() else {
+        let Some(id) = self.roster.active.clone() else {
             return;
         };
         if let Some(mono) = self.roster.get_mut(&id) {
             mono.name = name;
         }
         self.changed(cx);
-        self.renaming = Some(cx.spawn(async move |this, cx| {
+        self.surfaces.editor.renaming = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(300))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.renaming = None;
+                this.surfaces.editor.renaming = None;
                 this.configure_chat(&id, cx);
                 this.save(cx);
             });
@@ -1002,13 +1014,15 @@ impl Monos {
     /// Whether a dialog, menu or picker is drawn over the pages. Native web
     /// views sit above everything GPUI draws, so they must hide meanwhile.
     fn covered(&self) -> bool {
-        self.settings.is_some()
-            || self.menu.is_some()
-            || self.picker.is_some()
-            || self.background.is_some()
+        self.surfaces.editor.section.is_some()
+            || self.surfaces.overlays.menu.is_some()
+            || self.surfaces.overlays.picker.is_some()
+            || self.surfaces.overlays.background.is_some()
     }
     pub(super) fn value(&self, key: &Field, cx: &App) -> String {
-        self.fields
+        self.surfaces
+            .editor
+            .fields
             .get(key)
             .map(|f| f.read(cx).text().to_string())
             .unwrap_or_default()
@@ -1026,8 +1040,8 @@ impl Monos {
                 icon_button("mono-settings", "Mono settings", "settings")
                     .debug_selector(|| "mono-settings".into())
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.settings = Some(SettingsSection::General);
-                        window.focus(&this.settings_focus, cx);
+                        this.surfaces.editor.section = Some(SettingsSection::General);
+                        window.focus(&this.surfaces.editor.focus, cx);
                         this.reload_files(&id, cx);
                         cx.notify();
                     })),
@@ -1038,21 +1052,21 @@ impl Monos {
         if tab != OverviewTab::Changes {
             self.pause_changes(cx);
         }
-        if self.route.is_some() {
+        if self.surfaces.overview.route.is_some() {
             self.save_open_file(cx);
-            self.route = None;
+            self.surfaces.overview.route = None;
             cx.notify();
         }
-        if self.overview_tab != tab {
-            self.overview_reveal = Some(crate::project_tabs::TabReveal::new(
+        if self.surfaces.overview.tab != tab {
+            self.surfaces.overview.reveal = Some(crate::project_tabs::TabReveal::new(
                 tab,
-                self.overview_tab,
+                self.surfaces.overview.tab,
                 crate::motion::now(cx),
             ));
             if tab != OverviewTab::Activity {
-                self.overview_previous = tab;
+                self.surfaces.overview.previous = tab;
             }
-            self.overview_tab = tab;
+            self.surfaces.overview.tab = tab;
             cx.notify();
         }
     }
@@ -1119,9 +1133,11 @@ impl Monos {
             return div().into_any_element();
         };
         let progress = self
-            .overview_reveal
+            .surfaces
+            .overview
+            .reveal
             .as_ref()
-            .and_then(|r| r.progress(self.overview_tab, window, cx));
+            .and_then(|r| r.progress(self.surfaces.overview.tab, window, cx));
         let tabs = [
             (OverviewTab::Overview, "Overview", "dashboard", 0),
             (
@@ -1136,12 +1152,17 @@ impl Monos {
                 "file",
                 mono.documents.len(),
             ),
-            (OverviewTab::Habits, "Habits", "clock", self.habits.len()),
+            (
+                OverviewTab::Habits,
+                "Habits",
+                "clock",
+                self.scheduler.habits.len(),
+            ),
             (
                 OverviewTab::Changes,
                 "Changes",
                 "file-diff",
-                self.project_changes.count(&mono.id),
+                self.surfaces.project_changes.count(&mono.id),
             ),
         ];
         div()
@@ -1157,7 +1178,7 @@ impl Monos {
             .items_center()
             .gap(px(2.))
             .children(tabs.into_iter().map(|(tab, label, glyph, count)| {
-                let selected = self.overview_tab == tab;
+                let selected = self.surfaces.overview.tab == tab;
                 let unfolded = match progress {
                     Some((_, p)) if selected => p,
                     Some((closing, p)) if tab == closing => 1. - p,
@@ -1184,12 +1205,12 @@ impl Monos {
                 .on_click(cx.listener(move |this, _, _, cx| this.select_overview(tab, cx)))
             }))
             .child(crate::ui::titlebar_drag_area().flex_1().min_w_0())
-            .when(self.overview_tab == OverviewTab::Habits, |d| {
+            .when(self.surfaces.overview.tab == OverviewTab::Habits, |d| {
                 d.child(
                     icon_button("mono-new-habit", "New habit", "plus")
                         .debug_selector(|| "mono-new-habit".into())
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.route = Some(Route::NewHabit);
+                            this.surfaces.overview.route = Some(Route::NewHabit);
                             this.clear_habit_fields();
                             cx.notify();
                         })),
@@ -1198,12 +1219,12 @@ impl Monos {
             .child(
                 icon_button("mono-activity", "Show activity", "list-bullet")
                     .debug_selector(|| "mono-activity".into())
-                    .when(self.overview_tab == OverviewTab::Activity, |d| {
+                    .when(self.surfaces.overview.tab == OverviewTab::Activity, |d| {
                         d.bg(content(0.1))
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
-                        let tab = if this.overview_tab == OverviewTab::Activity {
-                            this.overview_previous
+                        let tab = if this.surfaces.overview.tab == OverviewTab::Activity {
+                            this.surfaces.overview.previous
                         } else {
                             OverviewTab::Activity
                         };
@@ -1223,12 +1244,12 @@ impl Monos {
             .owner
             .upgrade()
             .is_some_and(|owner| owner.read(cx).mono_details_open());
-        if shown && self.overview_tab == OverviewTab::Changes {
+        if shown && self.surfaces.overview.tab == OverviewTab::Changes {
             self.ensure_changes(mono, window, cx);
         } else {
             self.pause_changes(cx);
         }
-        let body = match self.overview_tab {
+        let body = match self.surfaces.overview.tab {
             OverviewTab::Overview => self.dashboard(mono, window, cx),
             OverviewTab::Sessions => self.session_list(mono, cx),
             OverviewTab::Habits => self.habits_list(mono, cx),
@@ -1265,7 +1286,7 @@ impl Monos {
             .rev()
             .filter(|l| {
                 let view = views.get(&l.session_id);
-                self.session_filters.matches(l, view)
+                self.surfaces.session_filters.matches(l, view)
                     && matches_query(
                         &query,
                         &format!(
@@ -1290,7 +1311,7 @@ impl Monos {
         let search_bar = search_bar(filter).child(
             icon_button("mono-session-filter", "Filter sub-agents", "filter")
                 .relative()
-                .child(self.session_filter_anchor.probe())
+                .child(self.surfaces.overlays.session_filter_anchor.probe())
                 .on_click(cx.listener(|this, _, window, cx| this.filter_menu(window, cx))),
         );
         let no_matches = launches.is_empty() && !mono.launches.is_empty();
@@ -1362,7 +1383,7 @@ impl Monos {
                                 state: row.state,
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.route = Some(Route::Session(id));
+                                this.surfaces.overview.route = Some(Route::Session(id));
                                 cx.notify();
                             }))
                             .into_any_element()
@@ -1493,7 +1514,8 @@ impl Monos {
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_document(&id, cx);
-                                    this.route = Some(Route::Document(id.clone()));
+                                    this.surfaces.overview.route =
+                                        Some(Route::Document(id.clone()));
                                     cx.notify();
                                 }))
                                 .into_any_element()
@@ -1526,7 +1548,7 @@ impl Monos {
                 icon_button("mono-page-back", "Back", "chevron-left")
                     .debug_selector(|| "mono-page-back".into())
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.route = None;
+                        this.surfaces.overview.route = None;
                         cx.notify();
                     })),
             )
@@ -1547,14 +1569,14 @@ impl Monos {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let interactive = self.route.as_ref() == Some(&route);
+        let interactive = self.surfaces.overview.route.as_ref() == Some(&route);
         match route {
             Route::Review => div()
                 .size_full()
                 .flex()
                 .flex_col()
                 .child(self.page_header("Changes", cx))
-                .when_some(self.review.clone(), |d, review| {
+                .when_some(self.surfaces.overview.review.clone(), |d, review| {
                     d.child(div().flex_1().min_h_0().child(review))
                 })
                 .into_any_element(),
@@ -1593,6 +1615,8 @@ impl Monos {
             }
             Route::Document(id) => {
                 let Some(document) = self
+                    .surfaces
+                    .docs
                     .work
                     .documents
                     .get(&id)
@@ -1603,7 +1627,7 @@ impl Monos {
                     })
                     .cloned()
                 else {
-                    return empty(if self.work.loading_documents.contains(&id) {
+                    return empty(if self.surfaces.docs.work.loading_documents.contains(&id) {
                         "Loading document…"
                     } else {
                         "Document unavailable"
@@ -1613,7 +1637,9 @@ impl Monos {
                     div().into_any_element()
                 } else if document.kind == "html" {
                     let html = self
-                        .html_documents
+                        .surfaces
+                        .docs
+                        .html
                         .entry(id.clone())
                         .or_insert_with(|| {
                             cx.new(|_| super::html::Html::new(document.body.clone()))
@@ -1623,11 +1649,11 @@ impl Monos {
                     html.into_any_element()
                 } else if document.kind == "visual" {
                     // The same native dither visual the chat shows, on its own page.
-                    let visual = match self.visual_documents.touch(&id) {
+                    let visual = match self.surfaces.docs.visuals.touch(&id) {
                         Some(view) => Some(view),
                         None => serde_json::from_str(&document.body).ok().map(|visual| {
                             // The page header already titles it.
-                            self.visual_documents.insert(
+                            self.surfaces.docs.visuals.insert(
                                 id.clone(),
                                 std::sync::Arc::new(visual),
                                 Default::default(),
@@ -1648,7 +1674,9 @@ impl Monos {
                         None => empty("Visual unavailable"),
                     }
                 } else {
-                    self.documents
+                    self.surfaces
+                        .docs
+                        .markdown
                         .entry(id.clone())
                         .or_insert_with(|| {
                             cx.new(|cx| {
@@ -1688,7 +1716,7 @@ impl Monos {
     /// Where the Activity tab's turn starts among the chat's loaded rows.
     pub(super) fn activity_start(&self, cx: &App) -> Option<usize> {
         let transcript = self.chat()?.read(cx).transcript().read(cx);
-        let start = self.activity_turn? + history_base(transcript) as isize;
+        let start = self.surfaces.overview.activity_turn? + history_base(transcript) as isize;
         usize::try_from(start)
             .ok()
             .filter(|i| *i < transcript.history_rows().len())
@@ -1731,8 +1759,8 @@ impl Monos {
             }
             hasher.finish()
         };
-        let turn = self.activity_turn.unwrap();
-        match &mut self.activity {
+        let turn = self.surfaces.overview.activity_turn.unwrap();
+        match &mut self.surfaces.overview.activity {
             Some(shown) if shown.mono == mono.id && shown.turn == turn => {
                 if shown.key != key {
                     shown.key = key;
@@ -1744,7 +1772,7 @@ impl Monos {
             }
             _ => {
                 let rows = steps().cloned().collect::<Vec<_>>();
-                self.activity = Some(Activity {
+                self.surfaces.overview.activity = Some(Activity {
                     mono: mono.id.clone(),
                     turn,
                     key,
@@ -1754,7 +1782,15 @@ impl Monos {
         }
         div()
             .size_full()
-            .child(self.activity.as_ref().unwrap().view.clone())
+            .child(
+                self.surfaces
+                    .overview
+                    .activity
+                    .as_ref()
+                    .unwrap()
+                    .view
+                    .clone(),
+            )
             .into_any_element()
     }
     pub(super) fn settings_modal(
@@ -1763,7 +1799,7 @@ impl Monos {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let section = self.settings?;
+        let section = self.surfaces.editor.section?;
         let size = window.viewport_size();
         let width = 880f32.min(size.width.as_f32() - 24.);
         let height = 680f32.min(size.height.as_f32() - 32.);
@@ -1800,7 +1836,7 @@ impl Monos {
                             px((size.height.as_f32() - height) / 2.),
                         )),
                     )
-                    .ignore(self.notice_region.clone())
+                    .ignore(self.surfaces.overlays.notice_region.clone())
                     .modal_surface(true)
                     .without_animation()
                     .priority(70)
@@ -1810,8 +1846,8 @@ impl Monos {
                     .on_dismiss(move |_, cx| {
                         let _ = weak.update(cx, |this, cx| {
                             this.save_open_file(cx);
-                            this.settings = None;
-                            this.picker = None;
+                            this.surfaces.editor.section = None;
+                            this.surfaces.overlays.picker = None;
                             cx.notify();
                         });
                     })
@@ -1820,7 +1856,7 @@ impl Monos {
                             .id("mono-settings-dialog")
                             .debug_selector(|| "mono-settings-dialog".into())
                             .role(Role::Dialog)
-                            .track_focus(&self.settings_focus)
+                            .track_focus(&self.surfaces.editor.focus)
                             .aria_label(format!("{} settings", mono.label()))
                             .h_full()
                             .w_full()
@@ -1926,8 +1962,12 @@ impl Monos {
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
                                                             this.save_open_file(cx);
-                                                            this.settings = Some(tab);
-                                                            window.focus(&this.settings_focus, cx);
+                                                            this.surfaces.editor.section =
+                                                                Some(tab);
+                                                            window.focus(
+                                                                &this.surfaces.editor.focus,
+                                                                cx,
+                                                            );
                                                             cx.notify();
                                                         },
                                                     ))
@@ -1955,7 +1995,7 @@ impl Monos {
                                     .on_click(cx.listener(
                                         |this, _, _, cx| {
                                             this.save_open_file(cx);
-                                            this.settings = None;
+                                            this.surfaces.editor.section = None;
                                             cx.notify();
                                         },
                                     )),
@@ -2026,7 +2066,7 @@ impl Monos {
                     .aria_label("Change mascot and color").relative().size(px(80.)).flex_shrink_0()
                     .flex().items_center().justify_center().rounded_2xl().border_1().border_color(content(0.04))
                     .bg(content(0.04)).hover(|s|s.bg(content(0.08)))
-                    .child(self.settings_anchor.probe())
+                    .child(self.surfaces.overlays.settings_anchor.probe())
                     .child(avatar::avatar(&mono.mascot, mono.color, "idle", 48., false))
                     .on_click(cx.listener(move |this, _, w, cx|this.open_settings_look(&look,w,cx))))
                 .child(div().id("mono-name-field").debug_selector(||"mono-name-field".into()).mt_3().h(px(32.)).w(px(256.)).max_w_full().px_2().py_1p5()
@@ -2037,7 +2077,7 @@ impl Monos {
                     div().id("mono-settings-model").role(Role::Button).aria_label(format!("Choose model, {model}"))
                         .h(px(28.)).px_1p5().mx(px(-6.)).rounded_md().flex().items_center().gap_2()
                         .text_size(px(12.)).text_color(content(0.85)).hover(|s|s.bg(content(0.06)))
-                        .child(self.model_anchor.probe()).child(provider_icon(&provider,14.)).child(model)
+                        .child(self.surfaces.overlays.model_anchor.probe()).child(provider_icon(&provider,14.)).child(model)
                         .on_click(cx.listener(|this,_,w,cx|this.open_model_picker(w,cx))).into_any_element()))
                 .children(model_options.into_iter().filter_map(|item| {
                     let MenuItem::Action(option)=item else { return None; };
@@ -2057,7 +2097,7 @@ impl Monos {
                     div().id("mono-settings-access").role(Role::Button).aria_label(format!("Permissions, {}",mode.label()))
                         .h(px(28.)).max_w(px(208.)).px_1p5().mx(px(-6.)).rounded_md().flex().items_center().gap_2()
                         .text_size(px(12.)).text_color(content(0.85)).hover(|s|s.bg(content(0.06)))
-                        .child(self.access_anchor.probe()).child(icon(access_icon,14.).when(mode==AccessMode::FullAccess,|i|i.text_color(rgb(crate::ui::WARNING))))
+                        .child(self.surfaces.overlays.access_anchor.probe()).child(icon(access_icon,14.).when(mode==AccessMode::FullAccess,|i|i.text_color(rgb(crate::ui::WARNING))))
                         .child(mode.label()).child(icon("chevron-down",12.))
                         .on_click(cx.listener(|this,_,w,cx|this.open_access_picker(w,cx))).into_any_element())
                     .border_t_1().border_color(content(0.04))))
@@ -2077,7 +2117,7 @@ impl Monos {
                             .child(div().text_size(px(13.)).line_height(px(20.)).text_color(content(0.9)).truncate().child(label))
                             .child(div().text_size(px(11.)).line_height(px(16.)).text_color(content(0.4)).truncate().child(pretty)))
                         .child(icon_button("mono-remove-project","Remove project","close").opacity(0.).group_hover(group,|s|s.opacity(1.))
-                            .on_click(cx.listener(move |this,_,_,cx| { if let Some(id)=this.active.clone() {
+                            .on_click(cx.listener(move |this,_,_,cx| { if let Some(id)=this.roster.active.clone() {
                                 if let Some(m)=this.roster.get_mut(&id) {m.projects.retain(|p|p!=&remove);}
                                 this.configure_chat(&id,cx);this.save(cx);
                             }})))
@@ -2085,7 +2125,7 @@ impl Monos {
                 .child(div().id("mono-add-project").role(Role::Button).aria_label("Add project").h(px(44.)).px_3().flex().items_center().gap_3()
                     .text_size(px(13.)).text_color(content(0.55)).hover(|s|s.bg(content(0.04)).text_color(content(1.)))
                     .when(!mono.projects.is_empty(),|d|d.border_t_1().border_color(content(0.04)))
-                    .child(self.projects_anchor.probe())
+                    .child(self.surfaces.overlays.projects_anchor.probe())
                     .child(div().size(px(32.)).rounded_lg().border_1().border_color(content(0.15)).flex().items_center().justify_center().child(icon("plus",14.)))
                     .child("Add project").on_click(cx.listener(move |this,_,w,cx|this.pick_project(&add,w,cx)))))
             .child(heading("Sessions it starts",None))
@@ -2099,12 +2139,12 @@ impl Monos {
                     div().id("mono-subsession-model").role(Role::Button).aria_label(format!("Model for sessions it starts, {}",sub.model_label))
                         .h(px(28.)).px_1p5().mx(px(-6.)).rounded_md().flex().items_center().gap_2()
                         .text_size(px(12.)).text_color(content(0.85)).hover(|s|s.bg(content(0.06)))
-                        .child(self.subsession_model_anchor.probe())
+                        .child(self.surfaces.overlays.subsession_model_anchor.probe())
                         .when_some(sub.provider,|d,kind|d.child(provider_icon(kind.id(),14.))).child(sub.model_label.clone())
                         .on_click(cx.listener(|this,_,w,cx|this.open_subsession_model_picker(w,cx))).into_any_element())
                     .border_t_1().border_color(content(0.04)))
                 .when(!sub.efforts.is_empty(),|d|d.child(setting("Effort",None,
-                    plain(SharedString::from("mono-subsession-effort"),sub.effort_label.clone()).child(self.subsession_effort_anchor.probe())
+                    plain(SharedString::from("mono-subsession-effort"),sub.effort_label.clone()).child(self.surfaces.overlays.subsession_effort_anchor.probe())
                         .on_click(cx.listener(|this,_,w,cx|this.open_subsession_effort_picker(w,cx))).into_any_element())
                     .border_t_1().border_color(content(0.04)))))
             .child(heading("Heartbeat",Some("When it has been quiet for a while, it looks over its recent work, sessions you left, your notes and inbox, and suggests what to do next. It never acts without asking.")))
@@ -2147,7 +2187,7 @@ impl Monos {
                     .when(enabled, |d| d.hover(|s| s.bg(content(0.05))))
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(id) = this.active.clone()
+                        if let Some(id) = this.roster.active.clone()
                             && let Some(m) = this.roster.get_mut(&id)
                             && m.heartbeat_minutes > 0
                         {
@@ -2194,7 +2234,7 @@ impl Monos {
                 if disabled {
                     return;
                 }
-                if let Some(id) = this.active.clone() {
+                if let Some(id) = this.roster.active.clone() {
                     if let Some(m) = this.roster.get_mut(&id) {
                         change(m, !on);
                     }
@@ -2227,7 +2267,7 @@ impl Monos {
             this.save(cx);
         });
         let submitted = cx.subscribe(&editor, |this, _, _: &LookSubmitted, cx| {
-            this.menu = None;
+            this.surfaces.overlays.menu = None;
             cx.notify();
         });
         let menu = cx.new(|cx| {
@@ -2252,7 +2292,7 @@ impl Monos {
         });
         let target = id.to_string();
         let picked = cx.subscribe_in(&menu, window, move |this, _, event: &MenuEvent, w, cx| {
-            this.menu = None;
+            this.surfaces.overlays.menu = None;
             if let MenuEvent::Picked(action, _) = event {
                 match action.as_ref() {
                     "background" => this.open_background(&target, w, cx),
@@ -2262,22 +2302,24 @@ impl Monos {
             }
             cx.notify();
         });
-        self.menu_anchor = match at {
+        self.surfaces.overlays.menu_anchor = match at {
             Some(at) => Anchor::Point(at),
             None => self
-                .rail_bounds
+                .surfaces
+                .rail
+                .bounds
                 .get(id)
                 .cloned()
                 .map(Anchor::Slot)
-                .unwrap_or_else(|| Anchor::Slot(self.settings_anchor.clone())),
+                .unwrap_or_else(|| Anchor::Slot(self.surfaces.overlays.settings_anchor.clone())),
         };
-        self.menu = Some((id.into(), menu, vec![changed, submitted, picked]));
+        self.surfaces.overlays.menu = Some((id.into(), menu, vec![changed, submitted, picked]));
         window.focus(&focus, cx);
         cx.notify();
     }
     pub(super) fn options_surface(&self, cx: &App) -> Option<AnyElement> {
-        self.menu.as_ref().map(|(_, menu, _)| {
-            menu_popover(menu, self.menu_anchor.clone(), cx)
+        self.surfaces.overlays.menu.as_ref().map(|(_, menu, _)| {
+            menu_popover(menu, self.surfaces.overlays.menu_anchor.clone(), cx)
                 .without_animation()
                 .side(Side::Right)
                 .priority(90)
@@ -2286,7 +2328,7 @@ impl Monos {
         })
     }
     pub(super) fn picker_surface(&self, cx: &App) -> Option<AnyElement> {
-        self.picker.as_ref().map(|p| {
+        self.surfaces.overlays.picker.as_ref().map(|p| {
             menu_popover(&p.menu, p.anchor.clone(), cx)
                 .align(p.align)
                 .without_animation()
@@ -2314,7 +2356,7 @@ impl Monos {
             {
                 this.error = Some(e);
             }
-            this.picker = None;
+            this.surfaces.overlays.picker = None;
             this.changed(cx);
         });
         let menu = cx.new(|cx| {
@@ -2327,13 +2369,13 @@ impl Monos {
             .width(400.)
         });
         let closed = cx.subscribe(&menu, |this, _, _: &MenuEvent, cx| {
-            this.picker = None;
+            this.surfaces.overlays.picker = None;
             cx.notify();
         });
-        self.picker = Some(OpenPicker {
+        self.surfaces.overlays.picker = Some(OpenPicker {
             schedule: None,
             menu,
-            anchor: Anchor::Slot(self.model_anchor.clone()),
+            anchor: Anchor::Slot(self.surfaces.overlays.model_anchor.clone()),
             width: 400.,
             align: crate::popover::Align::Start,
             _events: vec![picked, closed],
@@ -2408,7 +2450,7 @@ impl Monos {
         change: impl FnOnce(&mut monocode_core::mono::Subsessions),
         cx: &mut Context<Self>,
     ) {
-        if let Some(id) = self.active.clone()
+        if let Some(id) = self.roster.active.clone()
             && let Some(mono) = self.roster.get_mut(&id)
         {
             let mut next = mono.subsessions.clone().unwrap_or_default();
@@ -2449,7 +2491,7 @@ impl Monos {
                 },
                 cx,
             );
-            this.picker = None;
+            this.surfaces.overlays.picker = None;
             cx.notify();
         });
         let items = vec![
@@ -2473,13 +2515,13 @@ impl Monos {
                     cx,
                 );
             }
-            this.picker = None;
+            this.surfaces.overlays.picker = None;
             cx.notify();
         });
-        self.picker = Some(OpenPicker {
+        self.surfaces.overlays.picker = Some(OpenPicker {
             schedule: None,
             menu,
-            anchor: Anchor::Slot(self.subsession_model_anchor.clone()),
+            anchor: Anchor::Slot(self.surfaces.overlays.subsession_model_anchor.clone()),
             width: 400.,
             align: crate::popover::Align::Start,
             _events: vec![picked, closed],
@@ -2519,13 +2561,13 @@ impl Monos {
                 let value = (!value.is_empty()).then(|| value.to_owned());
                 this.set_subsessions(|s| s.effort = value, cx);
             }
-            this.picker = None;
+            this.surfaces.overlays.picker = None;
             cx.notify();
         });
-        self.picker = Some(OpenPicker {
+        self.surfaces.overlays.picker = Some(OpenPicker {
             schedule: None,
             menu,
-            anchor: Anchor::Slot(self.subsession_effort_anchor.clone()),
+            anchor: Anchor::Slot(self.surfaces.overlays.subsession_effort_anchor.clone()),
             width: 228.,
             align: crate::popover::Align::Start,
             _events: vec![picked],
@@ -2555,10 +2597,10 @@ impl Monos {
             {
                 this.error = Some(e);
             }
-            this.picker = None;
+            this.surfaces.overlays.picker = None;
             this.changed(cx);
         });
-        self.picker = Some(OpenPicker {
+        self.surfaces.overlays.picker = Some(OpenPicker {
             schedule: None,
             menu,
             anchor: Anchor::Slot(anchor),
@@ -2589,13 +2631,13 @@ impl Monos {
                     )
                 });
             }
-            this.picker = None;
+            this.surfaces.overlays.picker = None;
             cx.notify();
         });
-        self.picker = Some(OpenPicker {
+        self.surfaces.overlays.picker = Some(OpenPicker {
             schedule: None,
             menu,
-            anchor: Anchor::Slot(self.access_anchor.clone()),
+            anchor: Anchor::Slot(self.surfaces.overlays.access_anchor.clone()),
             width: 288.,
             align: crate::popover::Align::Start,
             _events: vec![picked],
@@ -2619,7 +2661,7 @@ impl Monos {
         items.push(MenuAction::new("browse", "Open project…").into());
         let menu = cx.new(|cx| Menu::new("Add project", items, window, cx).width(300.));
         let picked = cx.subscribe(&menu, move |this, _, event: &MenuEvent, cx| {
-            this.picker = None;
+            this.surfaces.overlays.picker = None;
             if let MenuEvent::Picked(action, _) = event {
                 if action == "browse" {
                     this.browse_project(&mono, cx);
@@ -2633,10 +2675,10 @@ impl Monos {
             }
             cx.notify();
         });
-        self.picker = Some(OpenPicker {
+        self.surfaces.overlays.picker = Some(OpenPicker {
             schedule: None,
             menu,
-            anchor: Anchor::Slot(self.projects_anchor.clone()),
+            anchor: Anchor::Slot(self.surfaces.overlays.projects_anchor.clone()),
             width: 300.,
             align: crate::popover::Align::Start,
             _events: vec![picked],
@@ -2698,18 +2740,18 @@ impl Monos {
                     this.save(cx);
                 }
                 BackgroundEvent::Close => {
-                    this.background = None;
+                    this.surfaces.overlays.background = None;
                     cx.notify();
                 }
             },
         );
         let width = window.viewport_size().width.as_f32();
         let at = gpui::point(px((width - 640.) / 2.), px(50.));
-        self.background = Some((view, events, at));
+        self.surfaces.overlays.background = Some((view, events, at));
         cx.notify();
     }
     pub(super) fn background_modal(&self) -> Option<AnyElement> {
-        let (view, _, at) = self.background.as_ref()?;
+        let (view, _, at) = self.surfaces.overlays.background.as_ref()?;
         Some(
             popover("mono-background", Anchor::Point(*at))
                 .modal_surface(false)
@@ -2721,10 +2763,10 @@ impl Monos {
         )
     }
     pub(crate) fn finish_reorder(&mut self, cx: &mut Context<Self>) {
-        if let Some((id, _, Some(over))) = self.drag.take()
-            && self.skip_click
+        if let Some((id, _, Some(over))) = self.surfaces.rail.drag.take()
+            && self.surfaces.rail.skip_click
         {
-            let mut ids = self.rail_ids.clone();
+            let mut ids = self.surfaces.rail.ids.clone();
             if let Some((from, to)) = ids
                 .iter()
                 .position(|s| s == &id)
@@ -2732,7 +2774,7 @@ impl Monos {
             {
                 let id = ids.remove(from);
                 ids.insert(to, id);
-                self.roster.reorder(&ids);
+                self.roster.data.reorder(&ids);
                 self.save(cx);
             }
         }

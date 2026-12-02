@@ -153,11 +153,9 @@ impl Shell {
             self.workspace
                 .tab_of(pane)
                 .is_none_or(|tab| !self.workspace.is_split(tab))
-                || self.mono_pane_id(pane).is_none_or(|id| {
-                    self.monos
-                        .as_ref()
-                        .is_none_or(|m| m.read(cx).roster.get(id).is_none())
-                })
+                || self
+                    .mono_pane_id(pane)
+                    .is_none_or(|id| self.monos.as_ref().is_none_or(|m| !m.read(cx).contains(id)))
         })
     }
 
@@ -171,11 +169,8 @@ impl Shell {
             .workspace
             .mono_pane_ids()
             .filter(|pane| {
-                self.mono_pane_id(*pane).is_none_or(|id| {
-                    self.monos
-                        .as_ref()
-                        .is_none_or(|m| m.read(cx).roster.get(id).is_none())
-                })
+                self.mono_pane_id(*pane)
+                    .is_none_or(|id| self.monos.as_ref().is_none_or(|m| !m.read(cx).contains(id)))
             })
             .collect();
         for pane in gone {
@@ -216,13 +211,13 @@ impl Shell {
 
     pub(super) fn mono_pane_title(&self, pane: i64, cx: &App) -> Option<String> {
         let id = self.mono_pane_id(pane)?;
-        Some(self.monos.as_ref()?.read(cx).roster.get(id)?.label())
+        self.monos.as_ref()?.read(cx).label(id)
     }
 
     pub(super) fn mono_pane_mark(&self, pane: i64, cx: &App) -> Option<PaneMark> {
         let id = self.mono_pane_id(pane)?;
-        let mono = self.monos.as_ref()?.read(cx).roster.get(id)?.clone();
-        Some(PaneMark::Mono(mono.mascot, mono.color))
+        let (mascot, color) = self.monos.as_ref()?.read(cx).pane_mark(id)?;
+        Some(PaneMark::Mono(mascot, color))
     }
 }
 

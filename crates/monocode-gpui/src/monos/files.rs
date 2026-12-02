@@ -1,5 +1,7 @@
-use super::*;
-use monocode_core::mono::files;
+use super::{Monos, panels::Field};
+use crate::{input::Input, store::locked, theme::*};
+use gpui::{AnyElement, Context, Entity, Focusable, MouseButton, Window, div, prelude::*, px};
+use monocode_core::mono::{self, files};
 
 impl Monos {
     pub(crate) fn reset_defaults(
@@ -28,10 +30,13 @@ impl Monos {
                 let mono = this.roster.get_mut(&id).ok_or("Mono no longer exists")?;
                 mono.name.clear();
                 let key = format!("{id}:SOUL.md");
-                this.fields.remove(&Field::File(key.clone()));
-                this.file_versions.remove(&key);
-                if this.active.as_deref() == Some(&id) {
-                    this.files = Some(files);
+                this.surfaces
+                    .editor
+                    .fields
+                    .remove(&Field::File(key.clone()));
+                this.surfaces.editor.file_versions.remove(&key);
+                if this.roster.active.as_deref() == Some(&id) {
+                    this.surfaces.editor.files = Some(files);
                 }
                 this.configure_chat(&id, cx);
                 this.save(cx);
@@ -47,27 +52,36 @@ impl Monos {
         hash: String,
         cx: &mut Context<Self>,
     ) -> Entity<Input> {
-        let key = format!("{}:{path}", self.active.as_deref().unwrap_or_default());
+        let key = format!(
+            "{}:{path}",
+            self.roster.active.as_deref().unwrap_or_default()
+        );
         let field_key = Field::File(key.clone());
-        if let Some((old, old_hash)) = self.file_versions.get(&key)
+        if let Some((old, old_hash)) = self.surfaces.editor.file_versions.get(&key)
             && old_hash != &hash
-            && !self.saving_files.contains(&key)
+            && !self.surfaces.editor.saving_files.contains(&key)
             && let Some(field) = self
+                .surfaces
+                .editor
                 .fields
                 .get(&field_key)
                 .filter(|f| f.read(cx).text().as_str() == old)
         {
             field.update(cx, |f, cx| f.set_text(text.clone(), cx));
-            self.file_versions
+            self.surfaces
+                .editor
+                .file_versions
                 .insert(key.clone(), (text.clone(), hash.clone()));
         }
-        self.file_versions
+        self.surfaces
+            .editor
+            .file_versions
             .entry(key)
             .or_insert((text.clone(), hash));
         self.field(field_key, "Markdown", text, cx)
     }
     pub(super) fn soul_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let body = if let Some(files) = self.files.clone() {
+        let body = if let Some(files) = self.surfaces.editor.files.clone() {
             let editor = self.file_editor(
                 "SOUL.md",
                 files.soul.unwrap_or_default(),
@@ -131,13 +145,15 @@ impl Monos {
     }
     pub(super) fn bind_settings_blurs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let fields = self
+            .surfaces
+            .editor
             .fields
             .iter()
             .filter(|(key, _)| matches!(key, Field::File(_)))
             .map(|(_, field)| field.clone())
             .collect::<Vec<_>>();
         for field in fields {
-            if self.field_blurs.insert(field.entity_id()) {
+            if self.surfaces.editor.field_blurs.insert(field.entity_id()) {
                 self.observations.push(cx.on_blur(
                     &field.focus_handle(cx),
                     window,
@@ -147,19 +163,22 @@ impl Monos {
         }
     }
     pub(super) fn save_open_file(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.active.clone() else {
+        let Some(id) = self.roster.active.clone() else {
             return;
         };
         let prefix = format!("{id}:");
-        for (key, (old, hash)) in self.file_versions.clone() {
+        for (key, (old, hash)) in self.surfaces.editor.file_versions.clone() {
             let Some(path) = key.strip_prefix(&prefix).map(str::to_owned) else {
                 continue;
             };
-            let Some(field) = self.fields.get(&Field::File(key.clone())) else {
+            let Some(field) = self.surfaces.editor.fields.get(&Field::File(key.clone())) else {
                 continue;
             };
             let text = field.read(cx).text().to_string();
-            if text == old || hash.is_empty() || !self.saving_files.insert(key.clone()) {
+            if text == old
+                || hash.is_empty()
+                || !self.surfaces.editor.saving_files.insert(key.clone())
+            {
                 continue;
             }
             let root = self.root.clone();
@@ -180,15 +199,15 @@ impl Monos {
             cx.spawn(async move |this, cx| {
                 let result = work.await;
                 let _ = this.update(cx, |this, cx| {
-                    this.saving_files.remove(&key);
+                    this.surfaces.editor.saving_files.remove(&key);
                     match result {
                         Ok(hash) => {
-                            this.file_versions.insert(key, (text, hash));
+                            this.surfaces.editor.file_versions.insert(key, (text, hash));
                             this.reload_files(&id, cx);
                         }
                         Err((e, current)) => {
                             if let Some(current) = current {
-                                this.file_versions.insert(key, current);
+                                this.surfaces.editor.file_versions.insert(key, current);
                             }
                             this.error = Some(format!(
                                 "Could not save: {e}. Your edits are still in the editor."
@@ -247,7 +266,7 @@ impl Monos {
     }
     /// Starts the Mono's chat afresh, once confirmed here or on the phone.
     pub(super) fn clear_conversation(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(view) = self.chats.remove(id) {
+        if let Some(view) = self.roster.chats.remove(id) {
             view.update(cx, |v, cx| v.stop_if_busy(cx));
         }
         // A load still on its way would bring the old conversation back.
@@ -280,10 +299,10 @@ impl Monos {
     }
     /// Takes the Mono off the roster, once confirmed here or on the phone.
     pub(super) fn remove_mono(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(view) = self.chats.remove(id) {
+        if let Some(view) = self.roster.chats.remove(id) {
             view.update(cx, |v, cx| v.stop_if_busy(cx));
         }
-        for run in self.running.values().filter(|r| r.mono == id) {
+        for run in self.scheduler.running.values().filter(|r| r.mono == id) {
             run.view.update(cx, |v, cx| v.stop_if_busy(cx));
         }
         self.hide_floating(id, cx);
@@ -295,23 +314,21 @@ impl Monos {
         for document in documents.into_iter().flatten() {
             self.forget_document(&document);
         }
-        self.backgrounds.remove(id);
-        self.contributions.remove(id);
-        self.contributions_loading.remove(id);
-        self.inflight.remove(id);
-        self.rail_bounds.remove(id);
-        self.project_changes.forget(id);
-        self.work.forget(id);
+        self.roster.inflight.remove(id);
+        self.surfaces.forget_mono(id);
         let files = format!("{id}:");
-        self.file_versions.retain(|key, _| !key.starts_with(&files));
-        self.fields.retain(|key, _| match key {
+        self.surfaces
+            .editor
+            .file_versions
+            .retain(|key, _| !key.starts_with(&files));
+        self.surfaces.editor.fields.retain(|key, _| match key {
             Field::File(key) => !key.starts_with(&files),
             Field::MemoryEdit(mono, _) => mono != id,
             _ => true,
         });
-        self.roster.monos.retain(|m| m.id != id);
-        if self.active.as_deref() == Some(id) {
-            self.active = None;
+        self.roster.data.monos.retain(|m| m.id != id);
+        if self.roster.active.as_deref() == Some(id) {
+            self.roster.active = None;
         }
         let store = self.store.clone();
         let mono = id.to_owned();

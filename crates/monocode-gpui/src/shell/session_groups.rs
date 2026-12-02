@@ -2131,7 +2131,7 @@ mod tests {
             .update(cx, |shell, _, cx| {
                 if let Some(monos) = &shell.monos {
                     monos.update(cx, |monos, cx| {
-                        monos.roster.monos.push(monocode_core::mono::Mono {
+                        monos.push_test_mono(monocode_core::mono::Mono {
                             projects: vec![shell.workspace.project.clone()],
                             ..Default::default()
                         });

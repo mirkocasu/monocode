@@ -2,12 +2,19 @@
 //! tab's numbers without its drawing, its habits and documents. And the look
 //! the phone edits (`mono.update`), saved as the desktop's own editor does,
 //! and its soul and memory as Markdown (`mono.file`, `mono.saveFile`).
-use super::dashboard::{Day, habit_when, levels, streak};
-use super::*;
+use super::{
+    Monos,
+    dashboard::{Day, habit_when, levels, streak},
+};
 use crate::shell::monos::MonoSession;
 use chrono::Local;
-use monocode_core::mono::files;
+use gpui::Context;
+use monocode_core::mono::{
+    files,
+    habits::{self, Habit},
+};
 use monocode_core::project_appearance::MASCOTS;
+use monocode_core::provider::Kind;
 use monocode_core::time::now_ms;
 use serde_json::{Value, json};
 
@@ -25,8 +32,8 @@ impl Monos {
         if self.roster.get(id).is_none() {
             return gpui::Task::ready(Err("Mono is no longer available".into()));
         }
-        if self.active.as_deref() == Some(id) {
-            let habits = self.habits.clone();
+        if self.roster.active.as_deref() == Some(id) {
+            let habits = self.scheduler.habits.clone();
             return gpui::Task::ready(self.build_mobile_profile(id, &views, &habits, cx));
         }
         let root = self.root.clone();
@@ -117,7 +124,7 @@ impl Monos {
     /// A new Mono from the phone's drawer, with the roster's next mascot and
     /// colour and no projects yet, its chat ready to talk to.
     pub(crate) fn mobile_create(&mut self, cx: &mut Context<Self>) -> Result<Value, String> {
-        let id = self.roster.create(Vec::new()).id.clone();
+        let id = self.roster.data.create(Vec::new()).id.clone();
         self.save(cx);
         self.ensure_chat(&id, cx);
         cx.notify();
@@ -270,8 +277,10 @@ impl Monos {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::TestAppContext;
+    use crate::store::Database;
+    use gpui::{AppContext, TestAppContext};
     use monocode_core::store::Store;
+    use std::path::PathBuf;
 
     fn test_dir(prefix: &str) -> PathBuf {
         let dir =
@@ -341,7 +350,7 @@ mod tests {
             )
         });
         let id = manager.update(cx, |m, _| {
-            let id = m.roster.create(Vec::new()).id.clone();
+            let id = m.roster.data.create(Vec::new()).id.clone();
             let habit = Habit::new(
                 "Morning check".into(),
                 "Check CI".into(),
@@ -354,7 +363,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            assert_ne!(m.active.as_deref(), Some(id.as_str()));
+            assert_ne!(m.roster.active.as_deref(), Some(id.as_str()));
             id
         });
         let task = manager.update(cx, |m, cx| m.mobile_profile(&id, Vec::new(), cx));

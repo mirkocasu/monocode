@@ -13,13 +13,17 @@ mod providers;
 mod skills;
 mod worktrees;
 
+pub(super) use appearance::AppearanceState;
 pub(crate) use appearance::{ACCENTS, swatch};
 pub(super) use connections::ConnectionsState;
+pub(super) use keybindings::KeybindingsState;
 pub(crate) use keybindings::command_shortcut;
+pub(super) use mcp::McpState;
 #[cfg(test)]
-pub(super) use mcp::HEALTH_TTL;
-pub(super) use mcp::McpHealth;
+pub(super) use mcp::{HEALTH_TTL, McpHealth};
 pub(super) use mobile::MobileState;
+pub(super) use providers::ProvidersState;
+pub(super) use skills::SkillsState;
 
 use super::{Section, SettingsView};
 use gpui::{AnyElement, Context, Window};
@@ -36,7 +40,7 @@ impl SettingsView {
             Section::Providers => self.watch_providers(cx),
             Section::Mcp => self.mcp_health(cx),
             // The background may have moved since the page last showed.
-            Section::Appearance => drop(self.chat_background_file.take()),
+            Section::Appearance => drop(self.appearance.chat_background_file.take()),
             _ => {}
         }
     }
@@ -47,8 +51,8 @@ impl SettingsView {
             self.pause_connections(cx);
         }
         if self.section == Section::Providers {
-            self.providers_poll = None;
-            self.providers_accounts = None;
+            self.providers.poll = None;
+            self.providers.accounts = None;
         }
     }
     pub(super) fn page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
