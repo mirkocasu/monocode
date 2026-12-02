@@ -145,7 +145,7 @@ impl Shell {
     /// Moves each rail toward its open state. A rail the sidebar first shows
     /// is simply there; later changes grow and fold.
     pub(super) fn sync_rails(&mut self, ids: &[i64], cx: &mut Context<Self>) {
-        let (started, children) = if self.workspace.classic_layout {
+        let (started, children) = if self.layout_mode().is_classic() {
             // Original Sidebar.tsx leaves /operator launches in the list.
             (HashMap::new(), HashSet::new())
         } else {
@@ -209,7 +209,7 @@ impl Shell {
     }
 
     fn session_card_at_depth(&self, id: i64, nested: bool, cx: &mut Context<Self>) -> AnyElement {
-        if self.workspace.classic_layout {
+        if self.layout_mode().is_classic() {
             return self.classic_session_card_at_depth(id, nested, false, cx);
         }
         let Some(rail) = self.rail(id, &self.rails.started) else {
@@ -719,7 +719,7 @@ impl Shell {
         summary: &monocode_core::orchestration::Summary,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let classic = self.workspace.classic_layout;
+        let classic = self.layout_mode().is_classic();
         div()
             .when(!classic, |d| d.pt_1().pb_1())
             .when(classic, |d| {

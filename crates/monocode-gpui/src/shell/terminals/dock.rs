@@ -941,7 +941,7 @@ impl Shell {
         }
         let running = self.running_terminals(cx);
         let open = self.dock_open(cx);
-        let classic = self.workspace.boxy_layout();
+        let squared = self.layout_mode().squared();
         let actions = self.actions_button(cx);
         let has_actions = actions.is_some();
         // The classic footer's own `px-3` and border hold these in place.
@@ -950,7 +950,7 @@ impl Shell {
             .flex_shrink_0()
             .items_center()
             .gap(px(FOOTER_GAP))
-            .when(!classic, |d| d.mr(px(6.)).pb(px(2.)))
+            .when(!squared, |d| d.mr(px(6.)).pb(px(2.)))
             .text_size(px(11.))
             .children(actions);
         // The right panel's Terminal tab, or title bar terminal tabs, take
@@ -986,7 +986,7 @@ impl Shell {
                             })
                             .h(px(20.))
                             .map(|d| {
-                                if classic {
+                                if squared {
                                     d.px(px(6.)).rounded_md()
                                 } else {
                                     d.px_2().rounded_full()
@@ -1053,7 +1053,7 @@ impl Shell {
                         .map(|d| {
                             // `-mx-1` pulls the hover wash to the footer's edge;
                             // the left pull would close the gap after Actions.
-                            if classic {
+                            if squared {
                                 d.mr(px(-4.)).px(px(4.)).rounded_md()
                             } else {
                                 d.h(px(20.)).px_2().rounded_full()
@@ -1188,8 +1188,8 @@ mod tests {
         window
             .update(cx, |shell, window, cx| {
                 cx.set_reduce_motion(true);
-                shell.workspace.classic_layout = false;
-                shell.workspace.new_layout_boxy = true;
+                shell.workspace.set_classic_layout(false);
+                shell.workspace.set_boxy_frame(true);
                 shell.layout_changed(cx);
                 shell.workspace.preferences.set_terminal_placement("panel");
                 shell.toggle_terminal(window, cx);

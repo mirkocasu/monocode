@@ -69,8 +69,8 @@ fn setup(cx: &mut TestAppContext, classic: bool, boxy: bool) -> (WindowHandle<Sh
     cx.simulate_window_resize(window.into(), gpui::size(px(1500.), px(900.)));
     window
         .update(cx, |shell, window, cx| {
-            shell.workspace.classic_layout = classic;
-            shell.workspace.new_layout_boxy = boxy;
+            shell.workspace.set_classic_layout(classic);
+            shell.workspace.set_boxy_frame(boxy);
             shell.workspace.sidebar_visible = true;
             shell.workspace.project_rail_open = true;
             shell.workspace.set_project_rail_width(220.);
@@ -885,8 +885,8 @@ fn original_app_surfaces_leave_both_new_layout_styles_tabbed(cx: &mut TestAppCon
             assert!(visual.debug_bounds("project-rail-frame").is_none());
             window
                 .read_with(visual, |shell, _| {
-                    assert!(!shell.workspace.classic_layout);
-                    assert_eq!(shell.workspace.new_layout_boxy, boxy);
+                    assert!(!shell.layout_mode().is_classic());
+                    assert_eq!(shell.workspace.boxy_frame(), boxy);
                     assert!(shell.workspace.sidebar_visible);
                 })
                 .unwrap();
@@ -930,7 +930,7 @@ fn new_layout_app_tabs_survive_frame_changes_and_close_like_session_tabs(cx: &mu
                     );
                 }
                 let order = shell.workspace.title_order().to_vec();
-                shell.workspace.new_layout_boxy = !boxy;
+                shell.workspace.set_boxy_frame(!boxy);
                 shell.layout_changed(cx);
                 order
             })

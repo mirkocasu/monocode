@@ -240,7 +240,7 @@ impl Shell {
             self.leave_app_views(cx);
         }
         self.active_app_view = Some(view);
-        if !self.workspace.classic_layout {
+        if !self.layout_mode().is_classic() {
             self.remember_title_tab(TitleTab::App(view));
             self.reveal_active_tab(cx);
         }

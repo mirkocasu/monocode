@@ -551,7 +551,7 @@ impl Shell {
                 .child(crate::modal::scrim("remote-project-scrim"))
                 .child(
                     popover("remote-project-modal", anchor)
-                        .modal_surface(self.workspace.boxy_layout())
+                        .modal_surface(self.layout_mode().squared())
                         .width(width)
                         .max_height(viewport.height.as_f32() * 0.7)
                         .gap(0.)

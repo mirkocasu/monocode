@@ -121,7 +121,7 @@ impl Shell {
             // The panel placement belongs to the new layout, wherever its
             // right panel can open.
             TerminalPlacement::Panel
-                if !self.workspace.classic_layout
+                if !self.layout_mode().is_classic()
                     && !self.mono_active(cx)
                     && self.git.read(cx).available() =>
             {
@@ -702,7 +702,7 @@ mod tests {
         let terminal = window
             .update(cx, |shell, w, cx| {
                 cx.set_reduce_motion(true);
-                shell.workspace.classic_layout = false;
+                shell.workspace.set_classic_layout(false);
                 shell.layout_changed(cx);
                 shell.workspace.preferences.set_terminal_placement("panel");
                 shell.toggle_terminal(w, cx);

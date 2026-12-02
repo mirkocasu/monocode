@@ -579,8 +579,8 @@ mod tests {
             window
                 .update(cx, |shell, w, cx| {
                     cx.set_reduce_motion(true);
-                    shell.workspace.classic_layout = false;
-                    shell.workspace.new_layout_boxy = true;
+                    shell.workspace.set_classic_layout(false);
+                    shell.workspace.set_boxy_frame(true);
                     shell.layout_changed(cx);
                     shell.workspace.preferences.set_terminal_placement("panel");
                     shell.open(b, w, cx);

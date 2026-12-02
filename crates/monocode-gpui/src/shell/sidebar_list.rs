@@ -284,13 +284,13 @@ impl Shell {
             self.query,
             self.workspace.session_filters,
             self.workspace.preferences.show_archived,
-            self.workspace.boxy_layout(),
-            self.workspace.classic_layout
+            self.layout_mode().squared(),
+            self.layout_mode().is_classic()
         )
     }
 
     pub(super) fn prepare_sidebar_list(&mut self, entries: &[Entry], cx: &App) {
-        if self.workspace.classic_layout {
+        if self.layout_mode().is_classic() {
             self.prepare_classic_sidebar_list(entries);
             return;
         }
@@ -465,8 +465,8 @@ impl Shell {
             .overflow_hidden()
             .child(sidebar_edge_mask(
                 self.sidebar_list.state.clone(),
-                !self.workspace.classic_layout,
-                !self.workspace.boxy_layout(),
+                !self.layout_mode().is_classic(),
+                !self.layout_mode().squared(),
                 true,
             ))
             .child(
@@ -478,8 +478,8 @@ impl Shell {
             )
             .child(sidebar_edge_mask(
                 self.sidebar_list.state.clone(),
-                !self.workspace.classic_layout,
-                !self.workspace.boxy_layout(),
+                !self.layout_mode().is_classic(),
+                !self.layout_mode().squared(),
                 false,
             ))
             .into_any()
@@ -561,8 +561,8 @@ impl Shell {
                 .into_any(),
         };
         div()
-            .when(self.workspace.classic_layout, |d| d.px(px(6.)))
-            .when(!self.workspace.classic_layout, |d| d.px_2().pb_px())
+            .when(self.layout_mode().is_classic(), |d| d.px(px(6.)))
+            .when(!self.layout_mode().is_classic(), |d| d.px_2().pb_px())
             .child(content)
             .into_any()
     }
@@ -761,7 +761,7 @@ impl Shell {
             .session_filters
             .active(self.workspace.preferences.show_archived)
             || self.menu_open(&MenuTarget::SessionFilter);
-        let button = if self.workspace.classic_layout {
+        let button = if self.layout_mode().is_classic() {
             div()
                 .id("filter-sessions")
                 .role(Role::Button)
@@ -786,7 +786,7 @@ impl Shell {
         };
         button
             .debug_selector(|| "sidebar-filter-button".into())
-            .mr(px(if self.workspace.classic_layout {
+            .mr(px(if self.layout_mode().is_classic() {
                 0.
             } else {
                 -5.
@@ -827,7 +827,7 @@ mod tests {
                         session.summary_mut().has_messages = true;
                     });
                 }
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 shell.groups.insert(
                     shell.workspace.project.clone(),
                     monocode_core::session_groups::Groups {
@@ -941,7 +941,7 @@ mod tests {
         assert!(!selected(visual), "a conversation is not a new session");
         window
             .update(visual, |shell, _, cx| {
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 shell.invalidate_chrome(cx);
                 cx.notify();
             })
@@ -990,7 +990,7 @@ mod tests {
         for boxy in [false, true] {
             window
                 .update(visual, |shell, _, cx| {
-                    shell.workspace.new_layout_boxy = boxy;
+                    shell.workspace.set_boxy_frame(boxy);
                     shell.layout_changed(cx);
                 })
                 .unwrap();
@@ -1194,7 +1194,7 @@ mod tests {
         for boxy in [false, true] {
             window
                 .update(visual, |shell, _, cx| {
-                    shell.workspace.new_layout_boxy = boxy;
+                    shell.workspace.set_boxy_frame(boxy);
                     shell.layout_changed(cx);
                 })
                 .unwrap();

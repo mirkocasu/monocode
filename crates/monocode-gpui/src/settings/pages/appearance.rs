@@ -6,6 +6,7 @@ use crate::settings::{
 };
 use crate::theme::*;
 use crate::ui::{AnchorSlot, icon, secondary_button};
+use crate::workspace::LayoutMode;
 use gpui::{
     AnyElement, Context, Entity, Focusable, Role, SharedString, Window, div, linear_color_stop,
     linear_gradient, prelude::*, px, rgb,
@@ -89,7 +90,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let p = &self.prefs;
-        let inset = !self.ctx.classic;
+        let inset = !self.ctx.layout.is_classic();
         let light = is_light();
         let mut theme = vec![self.row(
             Some("theme"),
@@ -342,7 +343,7 @@ impl SettingsView {
                     vec![self.segmented(
                         "new-layout-style",
                         "Workspace style",
-                        if self.ctx.new_layout_boxy {
+                        if self.ctx.layout == LayoutMode::Boxy {
                             "boxy"
                         } else {
                             "rounded"

@@ -102,7 +102,7 @@ impl Shell {
                 .child(crate::modal::scrim("quick-open-scrim"))
                 .child(
                     popover("quick-open-modal", anchor)
-                        .modal_surface(self.workspace.boxy_layout())
+                        .modal_surface(self.layout_mode().squared())
                         .width(width)
                         .gap(0.)
                         .priority(80)
@@ -133,7 +133,7 @@ mod tests {
         for classic in [false, true] {
             window
                 .update(visual, |shell, _, cx| {
-                    shell.workspace.classic_layout = classic;
+                    shell.workspace.set_classic_layout(classic);
                     shell.invalidate_chrome(cx);
                     cx.notify();
                 })

@@ -258,7 +258,7 @@ impl Shell {
                 .child(crate::modal::scrim("project-background-scrim"))
                 .child(
                     popover("project-background-modal", anchor)
-                        .modal_surface(self.workspace.boxy_layout())
+                        .modal_surface(self.layout_mode().squared())
                         .width(width)
                         .gap(0.)
                         .max_height(viewport.height.as_f32() - 32.)
@@ -303,10 +303,10 @@ impl Shell {
             }
             (None, None) => ProjectAppearance::default(),
         };
-        let classic = self.workspace.boxy_layout();
+        let squared = self.layout_mode().squared();
         chat.update(cx, |session, cx| {
             session.set_project_appearance(&appearance, cx);
-            session.set_classic_layout(classic, cx);
+            session.set_classic_layout(squared, cx);
         });
         let settings = appearance
             .background
@@ -317,7 +317,7 @@ impl Shell {
             self.backgrounds.remove(&id);
         }
         let background = settings.map(|settings| {
-            let clip = (!self.workspace.boxy_layout()).then(|| self.background_card.clone());
+            let clip = (!self.layout_mode().squared()).then(|| self.background_card.clone());
             let background = self
                 .backgrounds
                 .entry(id)

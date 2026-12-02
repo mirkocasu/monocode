@@ -136,8 +136,7 @@ impl Shell {
                 .map(|m| m.read(cx).settings_monos(|p| self.project_label(p, cx)))
                 .unwrap_or_default(),
             catalogs,
-            classic: self.workspace.classic_layout,
-            new_layout_boxy: self.workspace.new_layout_boxy,
+            layout: self.layout_mode(),
             cwd: self.workspace.project.clone(),
             project_label: self.project_label(&self.workspace.project, cx),
             archived,
@@ -222,13 +221,13 @@ impl Shell {
                         cx.notify();
                     }
                     SettingsEvent::NewLayout(on) => {
-                        if this.workspace.classic_layout == *on {
+                        if this.layout_mode().is_classic() == *on {
                             this.toggle_layout(cx);
                         }
                         this.sync_settings(cx);
                     }
                     SettingsEvent::NewLayoutBoxy(boxy) => {
-                        this.workspace.new_layout_boxy = *boxy;
+                        this.workspace.set_boxy_frame(*boxy);
                         this.layout_changed(cx);
                         this.sync_settings(cx);
                     }

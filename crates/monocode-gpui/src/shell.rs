@@ -11,6 +11,7 @@ mod idle_agents;
 #[cfg(test)]
 mod image_lightbox_tests;
 mod layout;
+mod layout_mode;
 mod live_agents;
 mod mobile_host;
 mod mono_panes;
@@ -845,7 +846,7 @@ impl Shell {
         let git_observation = cx.observe(&git, |this, _, cx| {
             // The title bar's dot and the panel's tab label follow its stats.
             this.sync_project_rail_git_stats(cx);
-            if this.workspace.classic_layout {
+            if this.layout_mode().is_classic() {
                 this.sidebar_frame.update(cx, |_, cx| cx.notify());
             }
             cx.notify();
@@ -1588,12 +1589,12 @@ impl Shell {
     fn repaint_chrome(&self, cx: &mut Context<Self>) {
         self.repaint_sidebar(cx);
         self.tabs_frame.update(cx, |_, cx| cx.notify());
-        if self.workspace.classic_layout {
+        if self.layout_mode().is_classic() {
             self.projects_frame.update(cx, |_, cx| cx.notify());
         }
     }
     fn reveal_active_tab(&self, cx: &App) {
-        if self.workspace.classic_layout {
+        if self.layout_mode().is_classic() {
             self.reveal_active_project_rail();
         }
         if let Some(ix) = self
@@ -1642,19 +1643,19 @@ impl Shell {
     /// project, and not covered by an app view.
     fn right_panel_shown(&self, cx: &App) -> bool {
         (self.workspace.right_panel_open || self.right_slide.is_some())
-            && (!self.workspace.classic_layout || self.mono_active(cx))
+            && (!self.layout_mode().is_classic() || self.mono_active(cx))
             && !self.page_open()
             && (self.mono_active(cx) || self.git.read(cx).available())
     }
     fn sync_right_panel(&mut self, cx: &mut Context<Self>) {
         let opening = self.right_slide.as_ref().is_some_and(PaneSlide::opening);
         let shown = !self.mono_active(cx)
-            && !self.workspace.classic_layout
+            && !self.layout_mode().is_classic()
             && self.workspace.right_panel_open
             && !self.page_open()
             && !opening;
         if let Some(panel) = &self.right_panel {
-            let sidebar_tab = (self.workspace.classic_layout
+            let sidebar_tab = (self.layout_mode().is_classic()
                 && self.session_sidebar_available(cx)
                 && self.workspace.sidebar_visible
                 && self.settings.is_none())
@@ -3770,7 +3771,7 @@ impl Shell {
             .workspace
             .scope_focus(&self.tab_scope())
             .is_some_and(|tab| matches!(tab, TitleTab::Session(_)));
-        if (!self.workspace.classic_layout || remembered_session)
+        if (!self.layout_mode().is_classic() || remembered_session)
             && self.restore_scope_tab(window, cx)
         {
             return;
@@ -3934,24 +3935,6 @@ impl Shell {
     /// The title bar's navigation (`data-inset-title-nav`): as wide as the
     /// open sidebar, with history at its far edge; with the sidebar closed,
     /// just the traffic lights' gap and its three buttons.
-    fn traffic_lights(&self) -> f32 {
-        if self.fullscreen {
-            NO_TRAFFIC_LIGHTS
-        } else {
-            TRAFFIC_LIGHTS
-        }
-    }
-    fn navigation_width(&self) -> f32 {
-        let closed = self.traffic_lights() + 3. * 24.;
-        if self.workspace.classic_layout {
-            return if self.workspace.project_rail_open || self.settings.is_some() {
-                self.project_rail_drawn_width().max(closed + 6.)
-            } else {
-                closed
-            };
-        }
-        closed + (self.workspace.sidebar_width().max(closed + 6.) - closed) * self.sidebar_fraction
-    }
     /// Classic: the strip's room before its tabs, wherever the navigation
     /// overhangs the sidebar.
     fn strip_lead(&self, cx: &App) -> f32 {
@@ -3966,17 +3949,7 @@ impl Shell {
             .flex_shrink_0()
             .flex()
             .items_center()
-            // `pr-1.5` only beside the open sidebar; closed, the tab
-            // strip's own inset is gap enough after the arrows.
-            .pr(px(if self.workspace.classic_layout {
-                if self.workspace.project_rail_open || self.settings.is_some() {
-                    6.
-                } else {
-                    0.
-                }
-            } else {
-                6. * self.sidebar_fraction
-            }))
+            .pr(px(self.navigation_pad()))
             .child(
                 // Fixed, so the toggle holds still as the sidebar opens
                 // and closes.
@@ -3992,18 +3965,12 @@ impl Shell {
                     BACK_LABEL,
                     "chevron-left",
                     self.settings.is_some()
-                        || (self.workspace.classic_layout && self.mono_active(cx))
+                        || (self.layout_mode().is_classic() && self.mono_active(cx))
                         || !self.history.back.is_empty(),
                 )
                 .debug_selector(|| "visit-back".into())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if this.workspace.classic_layout {
-                        this.classic_rail_back(window, cx)
-                    } else {
-                        this.visit(-1, window, cx)
-                    }
-                })),
+                .on_click(cx.listener(|this, _, window, cx| this.visit_back(window, cx))),
             )
             .child(
                 icon_button_enabled(
@@ -4020,7 +3987,7 @@ impl Shell {
     /// The classic layout's settings fill the project rail, so its toggle
     /// steps aside. Its slot stays, so nothing beside it moves.
     fn sidebar_toggle(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        if self.settings.is_some() && self.workspace.classic_layout {
+        if self.settings.is_some() && self.layout_mode().is_classic() {
             return div()
                 .id("toggle-sidebar")
                 .debug_selector(|| "toggle-sidebar".into())
@@ -4034,7 +4001,7 @@ impl Shell {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             // Hovering the toggle peeks a collapsed sidebar out.
             .on_hover(cx.listener(|this, hovered, _, cx| {
-                if !this.workspace.classic_layout {
+                if !this.layout_mode().is_classic() {
                     this.hover_peek_toggle(*hovered, cx)
                 }
             }))
@@ -4225,22 +4192,22 @@ impl Shell {
         // corner (`toggle_room`, `corner_room`).
         let controls = px(self.window_controls);
         if let Some(settings) = self.settings.clone() {
-            let classic = self.workspace.boxy_layout();
-            let lead = if classic {
+            let squared = self.layout_mode().squared();
+            let lead = if squared {
                 self.strip_lead(cx)
             } else {
                 self.navigation_width() + 6.
             };
-            let search = !self.workspace.classic_layout && !self.settings_nav_visible;
-            let header = settings.update(cx, |v, cx| v.header(!classic, search, cx));
+            let search = !self.layout_mode().is_classic() && !self.settings_nav_visible;
+            let header = settings.update(cx, |v, cx| v.header(!squared, search, cx));
             return div()
                 .h(px(TITLE_BAR_HEIGHT))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .pr(controls)
-                .when(classic, |d| d.border_b_1().border_color(content(0.1)))
-                .child(if classic {
+                .when(squared, |d| d.border_b_1().border_color(content(0.1)))
+                .child(if squared {
                     titlebar_drag_area()
                         .w(px(lead))
                         .flex_shrink_0()
@@ -4252,18 +4219,18 @@ impl Shell {
                 .into_any_element();
         }
         let tabs_width = px(self.tabs_width(window, cx));
-        let classic = self.workspace.boxy_layout();
+        let squared = self.layout_mode().squared();
         div()
             .h(px(TITLE_BAR_HEIGHT))
             .flex_shrink_0()
             .flex()
             .items_center()
-            .when(self.workspace.classic_layout, |d| d.items_start())
+            .when(self.layout_mode().is_classic(), |d| d.items_start())
             // Classic: the strip heads the workspace column, above a rule.
-            .when(classic, |d| {
+            .when(squared, |d| {
                 d.border_b_1().border_color(crate::ui::stroke())
             })
-            .child(if classic && !self.classic_titlebar_spans_window(cx) {
+            .child(if squared && !self.classic_titlebar_spans_window(cx) {
                 // The navigation floats over the sidebar's header
                 // (classic_body); the strip keeps only the part it uncovers.
                 titlebar_drag_area()
@@ -4280,7 +4247,7 @@ impl Shell {
                         .h(px(TITLE_BAR_HEIGHT)),
                 ),
             )
-            .child(if classic {
+            .child(if squared {
                 // The toggle holds the window's corner (classic_body); the
                 // strip keeps only the part an open panel leaves uncovered.
                 titlebar_drag_area()
@@ -4296,10 +4263,10 @@ impl Shell {
     /// TitleBar.tsx's right panel toggle, `pl-1.5 pr-3` clear of the edge.
     fn panel_toggle(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let mono = self.mono_active(cx);
-        if self.workspace.classic_layout && !mono {
+        if self.layout_mode().is_classic() && !mono {
             return div().into_any_element();
         }
-        if self.workspace.boxy_layout() && !mono {
+        if self.layout_mode().squared() && !mono {
             return self.classic_corner(window, cx);
         }
         let toggle = mono || self.git.read(cx).available();
@@ -4350,7 +4317,7 @@ impl Shell {
                 }
                 let ink = if panel_off {
                     content(0.25)
-                } else if panel_active && !self.workspace.boxy_layout() {
+                } else if panel_active && !self.layout_mode().squared() {
                     content(1.)
                 } else {
                     content(0.5)
@@ -4362,7 +4329,7 @@ impl Shell {
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .pl(px(if show_tabs && !self.workspace.boxy_layout() {
+                        .pl(px(if show_tabs && !self.layout_mode().squared() {
                             CORNER_TABS_LEAD
                         } else {
                             6.
@@ -4431,7 +4398,7 @@ impl Shell {
                         ),
                 )
             })
-            .when(show_tabs && !self.workspace.boxy_layout(), |d| {
+            .when(show_tabs && !self.layout_mode().squared(), |d| {
                 // The card has 6px of outer padding and a 1px right border.
                 // Keep the rule on its divider even during the opening slide.
                 let offset = self.toggle_room(cx) - (self.right_drawn + 7.);
@@ -4527,7 +4494,7 @@ impl Shell {
         natural.min((self.right_panel_width() - controls).max(48.))
     }
     fn project_tabs_width(&self, cx: &App) -> f32 {
-        let padding = if self.workspace.boxy_layout() {
+        let padding = if self.layout_mode().squared() {
             24.
         } else {
             12.
@@ -4549,7 +4516,7 @@ impl Shell {
     }
     /// The toggle's room at the end of the strip: `pl-1.5`, the button, `pr-3`.
     fn toggle_room(&self, cx: &App) -> f32 {
-        if self.workspace.boxy_layout() {
+        if self.layout_mode().squared() {
             return self.corner_room(cx);
         }
         // Client-drawn window controls hold the corner's right end.
@@ -4852,7 +4819,7 @@ impl Shell {
                 let (monos, active) = self
                     .monos
                     .as_ref()
-                    .filter(|_| self.workspace.classic_layout && self.workspace.preferences.monos)
+                    .filter(|_| self.layout_mode().is_classic() && self.workspace.preferences.monos)
                     .map(|manager| {
                         let manager = manager.read(cx);
                         (
@@ -5043,7 +5010,7 @@ impl Shell {
                 if peers.len() > 1 {
                     let ix = peers.iter().position(|p| p == path).unwrap_or(0);
                     let (first, last) = (ix == 0, ix + 1 == peers.len());
-                    let (back, forward) = if self.workspace.classic_layout {
+                    let (back, forward) = if self.layout_mode().is_classic() {
                         ("Move up", "Move down")
                     } else {
                         ("Move left", "Move right")
@@ -5908,7 +5875,7 @@ impl Shell {
                         .is_some_and(|caller| shown.contains(&caller)))
                     && self.filter_session(id, start, cx)
                     && (self.query.is_empty()
-                        || if self.workspace.classic_layout {
+                        || if self.layout_mode().is_classic() {
                             self.classic_session_matches_query(id, cx)
                         } else if let Some(meta) = self.session_metadata(id, cx) {
                             let s = meta.summary;
@@ -6012,7 +5979,7 @@ impl Shell {
         if let Some(nav) = &self.settings_nav {
             return nav.clone().into_any_element();
         }
-        if self.workspace.classic_layout {
+        if self.layout_mode().is_classic() {
             return self.classic_sidebar(cx);
         }
         self.refresh_sidebar_structure(cx);
@@ -6175,7 +6142,7 @@ impl Shell {
                         .children(live_agents)
                         .child(self.app_update_footer(cx))
                         // The Focused layout has no project rail footer to hold it.
-                        .when(!self.workspace.classic_layout, |d| {
+                        .when(!self.layout_mode().is_classic(), |d| {
                             d.children(
                                 self.github_star_prompt(cx)
                                     .map(|prompt| div().mx_2().my_2().child(prompt)),
@@ -6183,7 +6150,7 @@ impl Shell {
                         }),
                 ),
             )
-            .when(!self.workspace.classic_layout, |d| {
+            .when(!self.layout_mode().is_classic(), |d| {
                 d.child(self.project_spaces(cx))
             })
             .children(self.session_preview_popover(cx))
@@ -6965,14 +6932,14 @@ impl Shell {
     /// The tab strip's width: between the navigation and TitleBar.tsx's right
     /// panel toggle, `pl-1.5 pr-3` clear of the edge.
     fn tabs_width(&self, window: &Window, cx: &App) -> f32 {
-        let trailing = if self.workspace.boxy_layout() {
+        let trailing = if self.layout_mode().squared() {
             self.right_drawn + self.strip_trail(cx)
         } else {
             self.toggle_room(cx)
         };
         // The classic strip starts beside the sidebar, after whatever the
         // navigation leaves uncovered.
-        let lead = if self.workspace.boxy_layout() && !self.classic_titlebar_spans_window(cx) {
+        let lead = if self.layout_mode().squared() && !self.classic_titlebar_spans_window(cx) {
             self.left_sidebar_width(cx) + self.strip_lead(cx)
         } else {
             self.navigation_width()
@@ -7729,7 +7696,7 @@ impl Shell {
             }
         };
         // The classic layout's settings nav is the project rail, which stays.
-        if self.settings.is_some() && self.workspace.classic_layout {
+        if self.settings.is_some() && self.layout_mode().is_classic() {
             self.sidebar_fraction = 1.;
         }
         let sidebar_width = self.workspace.sidebar_width() * self.sidebar_fraction;
@@ -7898,7 +7865,7 @@ impl Shell {
                     return;
                 }
                 if let Some(view) = this.active_app_view.filter(|_| this.settings.is_none()) {
-                    if this.workspace.classic_layout {
+                    if this.layout_mode().is_classic() {
                         this.close_app_view(window, cx);
                     } else {
                         this.close_title_tabs(&[TitleTab::App(view)], None, window, cx);
@@ -8079,11 +8046,7 @@ impl Shell {
                 this.toggle_primary_sidebar(window, cx)
             }))
             .on_action(cx.listener(|this, _: &ToggleRightPanel, window, cx| {
-                if this.workspace.classic_layout {
-                    this.toggle_sidebar(window, cx)
-                } else {
-                    this.toggle_right_panel(window, cx)
-                }
+                this.toggle_secondary_sidebar(window, cx)
             }))
             .on_action(cx.listener(|this, _: &SearchFiles, window, cx| {
                 if this.app_view_open() || this.settings.is_some() || this.mono_active(cx) {
@@ -8091,7 +8054,7 @@ impl Shell {
                 }
                 this.close_app_search(window, cx);
                 this.ensure_right_panel(window, cx);
-                if this.workspace.classic_layout {
+                if this.layout_mode().is_classic() {
                     this.select_classic_sidebar_tab(
                         classic_sidebar::ClassicSidebarTab::Files,
                         window,
@@ -8217,7 +8180,7 @@ impl Shell {
                 // does; TabGroupMenu hangs its top-left corner there.
                 menu_popover(&open.menu, open.anchor.clone(), cx)
                     .when(
-                        self.workspace.classic_layout && open.target == MenuTarget::SessionFilter,
+                        self.layout_mode().is_classic() && open.target == MenuTarget::SessionFilter,
                         |p| p.align(Align::End).gap(2.),
                     )
                     .when(point, |p| p.gap(0.))
@@ -8445,7 +8408,7 @@ mod tests {
         let (id, count) = window
             .update(cx, |shell, window, cx| {
                 // Classic previews remain available without loading a conversation.
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 let mut summary = locked(&shell.store)
                     .unwrap()
                     .create("codex", "/work/monocode")
@@ -9537,7 +9500,7 @@ mod tests {
             cx.run_until_parked();
             window
                 .update(cx, |shell, _, _| {
-                    assert_eq!(shell.workspace.classic_layout, classic);
+                    assert_eq!(shell.layout_mode().is_classic(), classic);
                     assert!(!shell.workspace.right_panel_open);
                 })
                 .unwrap();
@@ -10129,7 +10092,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, window, cx| {
-                shell.workspace.new_layout_boxy = true;
+                shell.workspace.set_boxy_frame(true);
                 shell.layout_changed(cx);
                 shell.toggle_sidebar(window, cx);
             })
@@ -10145,7 +10108,7 @@ mod tests {
         // The classic layout never peeks.
         window
             .update(cx, |shell, _, cx| {
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 shell.layout_changed(cx);
             })
             .unwrap();
@@ -10162,7 +10125,7 @@ mod tests {
         visual.simulate_resize(gpui::size(px(1500.), px(900.)));
         window
             .update(visual, |shell, _, cx| {
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 shell.workspace.project_rail_open = true;
                 shell.classic_sidebar_tab = classic_sidebar::ClassicSidebarTab::Sessions;
                 shell.layout_changed(cx);
@@ -10214,7 +10177,7 @@ mod tests {
         visual.simulate_resize(gpui::size(px(1500.), px(900.)));
         window
             .update(visual, |shell, _, cx| {
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 shell.workspace.project_rail_open = true;
                 shell.layout_changed(cx);
             })
@@ -10271,7 +10234,7 @@ mod tests {
         visual.simulate_resize(gpui::size(px(1500.), px(900.)));
         window
             .update(visual, |shell, _, cx| {
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 shell.workspace.project_rail_open = true;
                 shell.layout_changed(cx);
             })
@@ -10340,7 +10303,7 @@ mod tests {
         visual.simulate_resize(gpui::size(px(1500.), px(900.)));
         window
             .update(visual, |shell, _, cx| {
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 shell.workspace.project_rail_open = true;
                 shell.layout_changed(cx);
             })
@@ -10425,7 +10388,7 @@ mod tests {
         assert!(tabs.bottom() <= main.top());
         window
             .update(cx, |shell, _, cx| {
-                shell.workspace.new_layout_boxy = true;
+                shell.workspace.set_boxy_frame(true);
                 shell.layout_changed(cx)
             })
             .unwrap();
@@ -10539,12 +10502,14 @@ mod tests {
         cx.update(|cx| cx.set_reduce_motion(false));
         window
             .update(cx, |shell, _, cx| {
-                assert!(shell.workspace.new_layout_boxy);
+                assert!(shell.workspace.boxy_frame());
                 let saved = serde_json::to_string(&shell.workspace).unwrap();
-                assert!(Workspace::restore(Some(&saved), &[], "/work/monocode").new_layout_boxy);
-                shell.workspace.new_layout_boxy = !shell.workspace.new_layout_boxy;
+                assert!(Workspace::restore(Some(&saved), &[], "/work/monocode").boxy_frame());
+                shell
+                    .workspace
+                    .set_boxy_frame(!shell.workspace.boxy_frame());
                 shell.layout_changed(cx);
-                assert!(!shell.workspace.new_layout_boxy);
+                assert!(!shell.workspace.boxy_frame());
             })
             .unwrap();
     }
@@ -11118,7 +11083,7 @@ mod tests {
         let ids = (a.id, b.id);
         // Layout tests start from the rounded frame and opt into boxy.
         let mut state = Workspace::default();
-        state.new_layout_boxy = false;
+        state.set_boxy_frame(false);
         state.add_project("/work/another-project");
         state.add_project("/work/monocode");
         state.open(a.id);
@@ -11155,18 +11120,18 @@ mod tests {
         let (window, _, _) = window(cx);
         window
             .update(cx, |shell, _, cx| {
-                shell.workspace.classic_layout = true;
-                shell.workspace.new_layout_boxy = false;
+                shell.workspace.set_classic_layout(true);
+                shell.workspace.set_boxy_frame(false);
                 shell.workspace.new_layout_prompt_dismissed = false;
                 shell.toggle_layout(cx);
-                assert!(!shell.workspace.classic_layout);
-                assert!(shell.workspace.new_layout_boxy);
+                assert!(!shell.layout_mode().is_classic());
+                assert!(shell.workspace.boxy_frame());
                 assert!(shell.workspace.new_layout_prompt_dismissed);
 
-                shell.workspace.classic_layout = true;
-                shell.workspace.new_layout_boxy = false;
+                shell.workspace.set_classic_layout(true);
+                shell.workspace.set_boxy_frame(false);
                 shell.toggle_layout(cx);
-                assert!(!shell.workspace.new_layout_boxy);
+                assert!(!shell.workspace.boxy_frame());
             })
             .unwrap();
     }
@@ -11175,16 +11140,16 @@ mod tests {
         let (window, _, _) = window(cx);
         window
             .update(cx, |shell, _, cx| {
-                shell.workspace.classic_layout = false;
-                shell.workspace.new_layout_boxy = false;
+                shell.workspace.set_classic_layout(false);
+                shell.workspace.set_boxy_frame(false);
                 shell.toggle_workspace_style(cx);
-                assert!(shell.workspace.new_layout_boxy);
+                assert!(shell.workspace.boxy_frame());
                 shell.toggle_workspace_style(cx);
-                assert!(!shell.workspace.new_layout_boxy);
+                assert!(!shell.workspace.boxy_frame());
 
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 shell.toggle_workspace_style(cx);
-                assert!(!shell.workspace.new_layout_boxy);
+                assert!(!shell.workspace.boxy_frame());
             })
             .unwrap();
     }
@@ -11199,7 +11164,7 @@ mod tests {
                 for has_messages in [false, true] {
                     window
                         .update(visual, |shell, window, cx| {
-                            shell.workspace.new_layout_boxy = boxy;
+                            shell.workspace.set_boxy_frame(boxy);
                             shell.layout_changed(cx);
                             shell.open(id, window, cx);
                             shell.sessions[&id].update(cx, |view, cx| {
@@ -11270,7 +11235,7 @@ mod tests {
         window
             .update(cx, |shell, w, cx| {
                 shell.open(id, w, cx);
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 shell.spaces_nudge = Some((
                     1.,
                     crate::motion::Tween::new(
@@ -13005,7 +12970,7 @@ mod tests {
         let (window, _, _) = window(cx);
         window
             .update(cx, |shell, w, cx| {
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 shell.layout_changed(cx);
                 shell.select_classic_sidebar_tab(
                     crate::shell::classic_sidebar::ClassicSidebarTab::Files,

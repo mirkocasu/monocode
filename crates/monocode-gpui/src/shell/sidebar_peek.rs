@@ -65,7 +65,7 @@ impl SidebarPeek {
 impl Shell {
     /// Only the Focused layout's collapsed sidebar peeks, rounded or boxy.
     pub(super) fn peek_available(&self) -> bool {
-        !self.workspace.classic_layout
+        !self.layout_mode().is_classic()
             && !self.workspace.sidebar_visible
             && self.sidebar_slide.is_none()
             && self.settings.is_none()

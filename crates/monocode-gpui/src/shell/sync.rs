@@ -240,7 +240,7 @@ impl Shell {
         }
         let context = self.settings_context(mobile, cx);
         let prefs = self.workspace.preferences.clone();
-        let in_nav = self.workspace.classic_layout || self.settings_nav_visible;
+        let in_nav = self.layout_mode().is_classic() || self.settings_nav_visible;
         view.update(cx, |v, cx| {
             v.set_context(context, cx);
             v.set_preferences(&prefs, cx);
@@ -268,17 +268,17 @@ impl Shell {
     /// the chrome around them.
     fn sync_panel_chrome(&mut self, cx: &mut Context<Self>) {
         if let Some(panel) = self.right_panel.clone() {
-            let classic = self.workspace.boxy_layout();
+            let squared = self.layout_mode().squared();
             let tab_width = self.project_tabs_width(cx);
             let show_excluded = self.workspace.preferences.show_excluded_files;
             panel.update(cx, |p, cx| {
-                p.set_top_inset(if classic { TITLE_BAR_HEIGHT } else { 0. }, cx);
+                p.set_top_inset(if squared { TITLE_BAR_HEIGHT } else { 0. }, cx);
                 p.set_tab_width(tab_width, cx);
                 p.set_show_excluded(show_excluded, cx);
             });
         }
         if let Some(search) = &self.app_search {
-            let original = self.workspace.classic_layout.then(|| {
+            let original = self.layout_mode().is_classic().then(|| {
                 if self.workspace.project_rail_open {
                     12.
                 } else {
@@ -290,9 +290,9 @@ impl Shell {
                 .update(cx, |search, cx| search.set_original_header(original, cx));
         }
         if let Some(monos) = self.monos.clone() {
-            let classic = self.workspace.classic_layout;
+            let classic = self.layout_mode().is_classic();
             monos.update(cx, |monos, cx| monos.set_original_chrome(classic, cx));
-            let inset = if self.workspace.boxy_layout() && !self.workspace.classic_layout {
+            let inset = if self.layout_mode() == crate::workspace::LayoutMode::Boxy {
                 TITLE_BAR_HEIGHT
             } else {
                 0.
@@ -397,7 +397,7 @@ mod tests {
         let (window, _, _) = window(cx);
         window
             .update(cx, |shell, window, cx| {
-                shell.workspace.classic_layout = false;
+                shell.workspace.set_classic_layout(false);
                 shell.open_settings(Section::General, window, cx)
             })
             .unwrap();
@@ -430,7 +430,7 @@ mod tests {
         let slide = |cx: &mut TestAppContext, open: bool| {
             window
                 .update(cx, |shell, window, cx| {
-                    shell.workspace.classic_layout = false;
+                    shell.workspace.set_classic_layout(false);
                     shell.set_right_panel_open(open, window, cx);
                 })
                 .unwrap();
@@ -488,7 +488,7 @@ mod tests {
         cx.update(|cx| cx.set_reduce_motion(true));
         let peeking = window
             .update(cx, |shell, _, cx| {
-                shell.workspace.classic_layout = false;
+                shell.workspace.set_classic_layout(false);
                 shell.workspace.sidebar_visible = false;
                 shell.set_peek(true, cx);
                 shell.sidebar_peek.is_some()

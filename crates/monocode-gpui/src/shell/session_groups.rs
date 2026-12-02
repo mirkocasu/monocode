@@ -405,7 +405,7 @@ impl Shell {
                 !self.query.is_empty()
                     || match entry {
                         Entry::Folder { id, .. } => groups.folder(id).is_none_or(|f| !f.collapsed),
-                        Entry::Pinned { .. } if self.workspace.classic_layout => {
+                        Entry::Pinned { .. } if self.layout_mode().is_classic() => {
                             !groups.pinned_collapsed
                         }
                         _ => true,
@@ -967,7 +967,7 @@ impl Shell {
                 content(0.35),
                 cx,
             );
-            input.set_font_size(if self.workspace.classic_layout {
+            input.set_font_size(if self.layout_mode().is_classic() {
                 13.
             } else {
                 14.
@@ -1043,7 +1043,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let renaming = self.renaming.as_ref().filter(|r| r.target == *target)?;
-        if self.workspace.classic_layout {
+        if self.layout_mode().is_classic() {
             let folder = match target {
                 RenameTarget::Folder(id) => self.project_groups().folder(id).cloned(),
                 _ => None,
@@ -1267,7 +1267,7 @@ impl Shell {
                     sessions,
                 )
             }
-            Entry::Pinned { sessions } if self.workspace.classic_layout => (
+            Entry::Pinned { sessions } if self.layout_mode().is_classic() => (
                 "pinned".into(),
                 "Pinned".into(),
                 "pin",
@@ -1295,7 +1295,7 @@ impl Shell {
         sessions: &[i64],
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.workspace.classic_layout {
+        if self.layout_mode().is_classic() {
             return self.classic_group_row(key, name, glyph, color, expanded, sessions, cx);
         }
         let approval = sessions.iter().any(|id| {
@@ -1860,7 +1860,7 @@ impl Shell {
                 .child(crate::modal::scrim("link-work-item-scrim"))
                 .child(
                     popover("link-work-item-modal", anchor)
-                        .modal_surface(self.workspace.boxy_layout())
+                        .modal_surface(self.layout_mode().squared())
                         .width(width)
                         .gap(0.)
                         .priority(60)

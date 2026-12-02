@@ -1012,9 +1012,7 @@ impl SettingsView {
                         .shadow_2xl()
                         .border_1()
                         .border_color(content(0.07))
-                        .child(pairing_backdrop(
-                            self.ctx.classic || self.ctx.new_layout_boxy,
-                        ))
+                        .child(pairing_backdrop(self.ctx.layout.squared()))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()

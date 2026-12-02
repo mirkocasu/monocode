@@ -12,7 +12,7 @@ use monocode_core::scm::DiffStats;
 use monocode_core::util::paths::is_remote_path;
 use std::time::Instant;
 
-const ICON_RAIL_WIDTH: f32 = 48.;
+pub(super) const ICON_RAIL_WIDTH: f32 = 48.;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ProjectRailRow {
@@ -163,15 +163,6 @@ impl Render for ProjectTooltip {
     }
 }
 impl Shell {
-    pub(super) fn project_rail_drawn_width(&self) -> f32 {
-        if !self.workspace.classic_layout {
-            0.
-        } else if self.workspace.project_rail_open || self.settings.is_some() {
-            self.workspace.project_rail_width()
-        } else {
-            ICON_RAIL_WIDTH
-        }
-    }
     pub(super) fn left_sidebar_width(&self, cx: &App) -> f32 {
         self.project_rail_drawn_width()
             + if !self.session_sidebar_available(cx) {
@@ -179,23 +170,6 @@ impl Shell {
             } else {
                 self.workspace.sidebar_width() * self.sidebar_fraction
             }
-    }
-    pub(super) fn toggle_primary_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // The classic layout's settings stand in for the project rail and
-        // can't be hidden.
-        if self.settings.is_some() && self.workspace.classic_layout {
-            return;
-        }
-        if self.workspace.classic_layout && self.settings.is_none() {
-            self.workspace.project_rail_open = !self.workspace.project_rail_open;
-            self.project_resize = None;
-            self.fit_sidebar(cx);
-            self.save(cx);
-            self.invalidate_chrome(cx);
-            cx.notify();
-        } else {
-            self.toggle_sidebar(window, cx);
-        }
     }
     pub(super) fn project_rail_frame(&self, cx: &mut Context<Self>) -> AnyElement {
         let width = self.project_rail_drawn_width();
@@ -1417,7 +1391,7 @@ impl Shell {
             .is_some_and(|drag| drag.active)
     }
     pub(super) fn project_rail_animating(&self, now: Instant) -> bool {
-        self.workspace.classic_layout
+        self.layout_mode().is_classic()
             && self.workspace.project_rail_open
             && self.project_rail_list.shifts.moving(now)
     }
@@ -1657,7 +1631,7 @@ impl Shell {
         if let Some(stats) = git.stats() {
             let followed = git.project().to_owned();
             self.project_rail_stats.values.insert(followed, Some(stats));
-            if self.workspace.classic_layout {
+            if self.layout_mode().is_classic() {
                 self.projects_frame.update(cx, |_, cx| cx.notify());
             }
         }
@@ -1671,7 +1645,7 @@ impl Shell {
             .values
             .retain(|path, _| projects.contains(path));
         if !self.window_active
-            || !self.workspace.classic_layout
+            || !self.layout_mode().is_classic()
             || !self.workspace.project_rail_open
             || self.settings.is_some()
         {
@@ -1711,7 +1685,7 @@ mod tests {
         let (window, _, _) = super::super::tests::window(cx);
         window
             .update(cx, |shell, _, cx| {
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 shell.workspace.project_rail_open = true;
                 shell.workspace.add_project(&other);
                 shell.queue_project_rail_stats(&other, cx);
@@ -1782,7 +1756,7 @@ mod tests {
         let (window, _, _) = super::super::tests::window(cx);
         window
             .update(cx, |shell, _, cx| {
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 shell.prepare_project_rail(cx);
                 for path in ["/work/another-project", "/work/monocode"] {
                     shell
@@ -1894,7 +1868,7 @@ mod tests {
         visual.simulate_resize(size(px(1500.), px(900.)));
         window
             .update(visual, |shell, _, cx| {
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 shell.workspace.project_rail_open = true;
                 shell.workspace.preferences.monos = false;
                 shell.workspace.project = "/rail/a".into();
@@ -2161,12 +2135,12 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, _, cx| {
-                assert!(!shell.workspace.classic_layout);
-                assert!(shell.workspace.new_layout_boxy);
+                assert!(!shell.layout_mode().is_classic());
+                assert!(shell.workspace.boxy_frame());
                 shell.toggle_layout(cx);
-                assert!(shell.workspace.classic_layout);
+                assert!(shell.layout_mode().is_classic());
                 shell.toggle_layout(cx);
-                assert!(!shell.workspace.classic_layout && shell.workspace.new_layout_boxy);
+                assert!(!shell.layout_mode().is_classic() && shell.workspace.boxy_frame());
                 assert!(shell.sessions.is_live(active));
             })
             .unwrap();

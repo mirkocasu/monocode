@@ -94,7 +94,7 @@ impl Shell {
             .filter(|tab| match tab {
                 TitleTab::Search => !self.workspace.preferences.search_panel,
                 TitleTab::App(view) => {
-                    !self.workspace.classic_layout
+                    !self.layout_mode().is_classic()
                         && (*view != app_views::AppView::Notes || self.workspace.preferences.notes)
                 }
                 TitleTab::Session(tab) => {
@@ -110,7 +110,7 @@ impl Shell {
                     project,
                     worktree,
                 } => {
-                    !self.workspace.classic_layout
+                    !self.layout_mode().is_classic()
                         && *project == self.workspace.project
                         && path_key(worktree) == path_key(self.working_copy())
                         && self.workspace.preferences.monos
@@ -226,7 +226,7 @@ impl Shell {
     }
 
     pub(crate) fn close_mono_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.classic_layout {
+        if self.layout_mode().is_classic() {
             if self
                 .monos
                 .as_ref()

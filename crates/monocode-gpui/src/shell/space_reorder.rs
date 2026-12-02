@@ -244,7 +244,7 @@ mod tests {
         visual.simulate_resize(size(px(1400.), px(900.)));
         window
             .update(&mut visual, |shell, _, cx| {
-                shell.workspace.classic_layout = false;
+                shell.workspace.set_classic_layout(false);
                 shell
                     .workspace
                     .set_projects(PROJECTS.map(str::to_owned).to_vec());

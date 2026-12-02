@@ -1104,7 +1104,7 @@ impl Shell {
                 d.child(div().w(px(340.)).max_w_full().child(state.harness.clone()))
             })
             .when(
-                self.workspace.classic_layout && !self.workspace.new_layout_prompt_dismissed,
+                self.layout_mode().is_classic() && !self.workspace.new_layout_prompt_dismissed,
                 |d| {
                     d.child(div().w(px(340.)).max_w_full().child(layout_notice::render(
                         cx.listener(|this, _, _, cx| {
@@ -1113,7 +1113,7 @@ impl Shell {
                             cx.notify();
                         }),
                         cx.listener(|this, _, _, cx| {
-                            if this.workspace.classic_layout {
+                            if this.layout_mode().is_classic() {
                                 // Dismisses the notice and picks the default frame.
                                 this.toggle_layout(cx);
                             } else {
@@ -1717,7 +1717,7 @@ mod tests {
         let visual = &mut VisualTestContext::from_window(window.into(), cx);
         window
             .update(visual, |shell, _, cx| {
-                shell.workspace.classic_layout = true;
+                shell.workspace.set_classic_layout(true);
                 shell.workspace.new_layout_prompt_dismissed = false;
                 cx.notify();
             })

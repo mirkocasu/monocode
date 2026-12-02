@@ -37,7 +37,7 @@ impl Shell {
                 .child(crate::modal::scrim("app-search-scrim"))
                 .child(
                     popover("app-search-modal", anchor)
-                        .modal_surface(self.workspace.boxy_layout())
+                        .modal_surface(self.layout_mode().squared())
                         .width(width)
                         .gap(0.)
                         .priority(80)
@@ -174,7 +174,7 @@ impl Shell {
                     live,
                     projects,
                     recent,
-                    classic: self.workspace.boxy_layout(),
+                    classic: self.layout_mode().squared(),
                     panel,
                     logos: self
                         .appearances
