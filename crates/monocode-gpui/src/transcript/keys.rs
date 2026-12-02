@@ -61,6 +61,15 @@ impl RowKey {
     }
 }
 
+impl crate::markdown::CacheKey for RowKey {
+    fn message(self) -> usize {
+        self.at
+    }
+    fn block_start(self, chunk: usize) -> Self {
+        RowKey::block_start(self, chunk)
+    }
+}
+
 impl fmt::Display for RowKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}-{:?}", self.at, self.slot)

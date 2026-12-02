@@ -554,8 +554,8 @@ fn blocks(events: &mut Events<'_>, until: Option<TagEnd>, depth: usize) -> Vec<B
             Event::End(end) if until == Some(end) => break,
             Event::Start(tag) if depth < 32 => match tag {
                 Tag::Paragraph => {
-                    if let Some(visual) = placed_visual(events) {
-                        out.push(visual);
+                    if let Some(placed) = placed_visual(events) {
+                        out.extend(placed);
                         continue;
                     }
                     out.push(Block::Paragraph {
@@ -712,9 +712,10 @@ fn blocks(events: &mut Events<'_>, until: Option<TagEnd>, depth: usize) -> Vec<B
     }
     out
 }
-/// A paragraph that is only a `visual:` image places that visual. Consumes
-/// the paragraph when it matches; leaves the events untouched otherwise.
-fn placed_visual(events: &mut Events<'_>) -> Option<Block> {
+/// A paragraph that starts with a `visual:` image places that visual, and
+/// what follows the image on its line stays a paragraph. Consumes the
+/// paragraph when it matches; leaves the events untouched otherwise.
+fn placed_visual(events: &mut Events<'_>) -> Option<Vec<Block>> {
     let id = match events.peek()? {
         Event::Start(Tag::Image { dest_url, .. }) => dest_url
             .strip_prefix("visual:")
@@ -737,13 +738,37 @@ fn placed_visual(events: &mut Events<'_>) -> Option<Block> {
             _ => {}
         }
     }
-    // Anything after the image on the same line stays prose.
-    let rest = inlines(events, TagEnd::Paragraph);
-    let rest: String = rest.iter().map(|r| r.text.as_str()).collect();
-    if !rest.trim().is_empty() {
-        caption = format!("{caption} {}", rest.trim()).trim().to_owned();
+    let mut placed = vec![Block::Visual { id, caption }];
+    let mut rest = inlines(events, TagEnd::Paragraph);
+    if let Some(first) = rest.first_mut() {
+        first.text = first.text.trim_start().to_owned();
     }
-    Some(Block::Visual { id, caption })
+    if rest.iter().any(|run| !run.text.trim().is_empty()) {
+        placed.push(Block::Paragraph { runs: rest });
+    }
+    Some(placed)
+}
+
+/// The ids of the visuals `tree` places in its prose: the one grammar that
+/// decides both which visual rows an answer hides and which it draws.
+pub(crate) fn placed_visuals(tree: &BlockTree) -> Vec<&str> {
+    fn collect<'a>(blocks: impl Iterator<Item = &'a Block>, out: &mut Vec<&'a str>) {
+        for block in blocks {
+            match block {
+                Block::Visual { id, .. } => out.push(id),
+                Block::List { items, .. } => {
+                    for item in items {
+                        collect(item.iter(), out);
+                    }
+                }
+                Block::BlockQuote { children } => collect(children.iter(), out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    collect(tree.blocks.iter().map(|top| &top.block), &mut out);
+    out
 }
 fn inlines(events: &mut Events<'_>, end: TagEnd) -> Vec<InlineRun> {
     let mut out = Vec::new();
@@ -821,6 +846,56 @@ mod note_break_tests {
             panic!("expected code")
         };
         assert_eq!(code, "one\ntwo\n");
+    }
+}
+
+#[cfg(test)]
+mod visual_tests {
+    use super::*;
+
+    fn text(runs: &[InlineRun]) -> String {
+        runs.iter().map(|run| run.text.as_str()).collect()
+    }
+
+    #[test]
+    fn text_after_a_placed_visual_stays_prose() {
+        let tree = parse_full("![Chart](visual:x) — revenue grew 12%\n\nNext");
+        let [first, second, third] = &tree.blocks[..] else {
+            panic!("{:?}", tree.blocks)
+        };
+        assert_eq!(
+            first.block,
+            Block::Visual {
+                id: "x".into(),
+                caption: "Chart".into()
+            }
+        );
+        let Block::Paragraph { runs } = &second.block else {
+            panic!("{:?}", second.block)
+        };
+        assert_eq!(text(runs), "— revenue grew 12%");
+        assert!(matches!(third.block, Block::Paragraph { .. }));
+    }
+
+    #[test]
+    fn only_an_image_that_starts_a_paragraph_places_a_visual() {
+        for placed in [
+            "![x](visual:a)",
+            "![x](visual:a \"title\")",
+            "- ![x](visual:a)\n\n- second",
+            "> ![x](visual:a)",
+        ] {
+            assert_eq!(placed_visuals(&parse_full(placed)), ["a"], "{placed}");
+        }
+        for plain in [
+            "see ![x](visual:a).",
+            "[x](visual:a)",
+            "`![x](visual:a)`",
+            "```\n![x](visual:a)\n```",
+            &format!("![x](visual:{})", "a".repeat(97)),
+        ] {
+            assert!(placed_visuals(&parse_full(plain)).is_empty(), "{plain}");
+        }
     }
 }
 

@@ -43,15 +43,15 @@ impl Published {
 
 /// Collects the visual ids an answer places with `![caption](visual:id)`.
 pub(crate) fn placements(text: &str, out: &mut HashSet<String>) {
-    for (at, _) in text.match_indices("](visual:") {
-        let id: String = text[at + 9..]
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-            .collect();
-        if !id.is_empty() && text[at + 9 + id.len()..].starts_with(')') {
-            out.insert(id);
-        }
+    if !text.contains("visual:") {
+        return;
     }
+    let tree = crate::markdown_model::parse_full(text);
+    out.extend(
+        crate::markdown_model::placed_visuals(&tree)
+            .into_iter()
+            .map(str::to_owned),
+    );
 }
 
 impl TranscriptView {
@@ -290,6 +290,61 @@ mod tests {
             0,
             "each frame would remeasure the transcript and ask for the next one"
         );
+    }
+
+    /// How many rows draw the visual `plot-1` when the answer says `answer`:
+    /// its own row, and a placement in the prose.
+    fn drawn_visual_rows(answer: &str, cx: &mut TestAppContext) -> (usize, usize) {
+        let view = cx.new(|_| TranscriptView::new());
+        let mut visual = monocode_core::transcript::Transcript::default();
+        visual.begin(RowRole::Visual);
+        visual.append(&serde_json::to_string(&document("plot-1")).unwrap());
+        let mut rows = vec![row("user", "Show it".into())];
+        rows.extend(visual.rows);
+        rows.push(row("assistant", answer.into()));
+        view.update(cx, |view, cx| {
+            view.patch(0, rows, cx);
+            for reveal in view.indexed.reveals.values_mut() {
+                reveal.settle();
+            }
+            view.rebuild(0, cx);
+            let own = view
+                .rows
+                .iter()
+                .filter(|row| matches!(row.body, Body::Visual(_)))
+                .count();
+            let placed = view
+                .rows
+                .iter()
+                .filter(|row| {
+                    matches!(&row.body, Body::Markdown(md) if matches!(md.part, markdown::Part::Visual { .. }))
+                })
+                .count();
+            (own, placed)
+        })
+    }
+
+    #[gpui::test]
+    fn a_visual_the_prose_cannot_draw_keeps_its_own_row(cx: &mut TestAppContext) {
+        for answer in [
+            "Here is the chart ![Revenue](visual:plot-1).",
+            "[see the chart](visual:plot-1)",
+            "Write `![x](visual:plot-1)` to place one.",
+            "```md\n![x](visual:plot-1)\n```",
+        ] {
+            assert_eq!(drawn_visual_rows(answer, cx), (1, 0), "{answer}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_visual_the_prose_draws_has_no_row_of_its_own(cx: &mut TestAppContext) {
+        for answer in [
+            "![Revenue](visual:plot-1)",
+            "![Revenue](visual:plot-1 \"A title\")",
+            "![Revenue](visual:plot-1) — revenue grew",
+        ] {
+            assert_eq!(drawn_visual_rows(answer, cx), (0, 1), "{answer}");
+        }
     }
 
     #[gpui::test]

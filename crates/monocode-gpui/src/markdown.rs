@@ -1,41 +1,107 @@
 //! GPUI port of AgentMarkdown.tsx and its .agent-markdown CSS.
 mod cache;
+mod code_card;
+mod document;
 pub(crate) mod mermaid;
+mod page;
 mod search;
+mod selection;
 use crate::markdown_model::{Block, InlineRun, TableAlign};
 use crate::syntax::{HighlightedDocument, SyntaxKind};
 use crate::theme::*;
-use crate::transcript::selection::TextSelection;
-pub(crate) use cache::{PreparedRow, RenderCache};
+pub(crate) use cache::{CacheKey, PreparedRow, RenderCache};
+pub(crate) use code_card::{CodeCard, code_card, copyable};
+#[cfg(test)]
+pub(crate) use document::CODE_BUILT;
+pub(crate) use document::{
+    Frame, Segment, document_column, document_row, document_rows, frame, segments, text_rows,
+};
 use gpui::Window;
 use gpui::{
     AnyElement, App, ClickEvent, Div, FontStyle, FontWeight, HighlightStyle, InteractiveText,
     MouseButton, Pixels, Point, Role, SharedString, StrikethroughStyle, StyledText, div,
     prelude::*, px, rgb,
 };
+pub(crate) use page::Page;
 pub(crate) use search::{mark_row, mark_styles, row_text};
+pub(crate) use selection::{Selection, SelectionHost};
 
-#[derive(Clone, Debug, PartialEq, gpui::Action)]
-#[action(namespace = markdown, no_json)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LinkMenu {
     pub url: String,
     pub position: Point<Pixels>,
+    pub base: Option<String>,
 }
+
+#[derive(Default)]
+struct PendingLinkMenu {
+    seq: u64,
+    pending: Option<(gpui::WindowId, LinkMenu)>,
+}
+impl gpui::Global for PendingLinkMenu {}
 
 pub(crate) fn link_menu(url: &str, position: Point<Pixels>, window: &mut Window, cx: &mut App) {
-    window.dispatch_action(
-        Box::new(LinkMenu {
-            url: url.into(),
-            position,
-        }),
-        cx,
-    );
+    let seq = cx
+        .try_global::<PendingLinkMenu>()
+        .map_or(0, |pending| pending.seq)
+        .wrapping_add(1);
+    cx.set_global(PendingLinkMenu {
+        seq,
+        pending: Some((
+            window.window_handle().window_id(),
+            LinkMenu {
+                url: url.into(),
+                position,
+                base: None,
+            },
+        )),
+    });
+    // Discard an unclaimed request once this mouse-down dispatch finishes.
+    cx.defer(move |cx| {
+        if cx.has_global::<PendingLinkMenu>() {
+            let pending = cx.global_mut::<PendingLinkMenu>();
+            if pending.seq == seq {
+                pending.pending = None;
+            }
+        }
+    });
 }
 
-fn activate_link(event: &ClickEvent, selection: Option<&TextSelection>) -> bool {
+pub(crate) fn set_link_menu_base(base: &str, window: &Window, cx: &mut App) {
+    if base.is_empty() || !cx.has_global::<PendingLinkMenu>() {
+        return;
+    }
+    let window_id = window.window_handle().window_id();
+    let pending = cx.global_mut::<PendingLinkMenu>();
+    if let Some((id, menu)) = &mut pending.pending
+        && *id == window_id
+        && menu.base.is_none()
+    {
+        menu.base = Some(base.to_owned());
+    }
+}
+
+pub(crate) fn take_link_menu(window: &Window, cx: &mut App) -> Option<LinkMenu> {
+    if !cx.has_global::<PendingLinkMenu>() {
+        return None;
+    }
+    let window_id = window.window_handle().window_id();
+    let pending = cx.global_mut::<PendingLinkMenu>();
+    if pending
+        .pending
+        .as_ref()
+        .is_some_and(|(id, _)| *id == window_id)
+    {
+        pending.pending.take().map(|(_, menu)| menu)
+    } else {
+        None
+    }
+}
+
+fn activate_link(event: &ClickEvent, selection: Option<&Selection>) -> bool {
     event.click_count() == 1
         && !event.modifiers().shift
-        && !selection.is_some_and(TextSelection::has_selection)
+        && !selection.is_some_and(Selection::has_selection)
 }
 use monocode_core::search::LiteralMatcher;
 use std::{
@@ -434,7 +500,7 @@ fn inline(
     word_base: usize,
     font_size: f32,
     heading: bool,
-    selection: Option<TextSelection>,
+    selection: Option<Selection>,
     prepared: Option<&cache::PreparedInline>,
 ) -> AnyElement {
     if runs.iter().any(|r| r.style.code) {
@@ -531,7 +597,6 @@ fn inline(
                 && let Some(ix) = menu_links.iter().position(|range| range.contains(&byte))
             {
                 link_menu(&urls[ix], event.position, window, cx);
-                cx.stop_propagation();
             }
         })
         .into_any_element();
@@ -550,7 +615,7 @@ fn rich_inline(
     mut word: usize,
     font_size: f32,
     heading: bool,
-    selection: Option<TextSelection>,
+    selection: Option<Selection>,
 ) -> AnyElement {
     let mut children = Vec::new();
     let mut offset = 0;
@@ -627,7 +692,6 @@ fn rich_inline(
                             })
                             .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                                 link_menu(&menu_path, event.position, window, cx);
-                                cx.stop_propagation();
                             })
                             .child(crate::activity::file_icon(&text, 14.))
                     })
@@ -710,7 +774,6 @@ fn rich_inline(
                         .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                             if let Some(url) = &menu_link {
                                 link_menu(url, event.position, window, cx);
-                                cx.stop_propagation();
                             }
                         })
                         .into_any_element(),
@@ -790,6 +853,7 @@ pub(crate) fn link_kind(url: &str) -> LinkKind {
         LinkKind::Web
     } else if url.is_empty()
         || url.starts_with(['#', '?'])
+        || scheme("visual:")
         || (url.contains("://") && !url.starts_with("file://"))
     {
         LinkKind::Inert
@@ -854,7 +918,7 @@ pub(crate) fn body(
     id: SharedString,
     tone: Tone,
     fade: Option<&crate::reveal::WordFades>,
-    selection: Option<TextSelection>,
+    selection: Option<Selection>,
     prepared: Option<&PreparedRow>,
 ) -> AnyElement {
     // Share one logical row across its styled fragments. Selection boundaries
@@ -1007,7 +1071,9 @@ pub(crate) fn body(
                 )
                 .into_any_element()
         }
-        Part::Code { .. } => body.into_any_element(),
+        Part::Code { fence, lines } => {
+            document::code_box(id, code_lines(fence, lines.clone(), None, None, selection))
+        }
         Part::Mermaid { fence } => body
             .child(mermaid::Diagram {
                 id,
@@ -1016,6 +1082,14 @@ pub(crate) fn body(
             })
             .into_any_element(),
     }
+}
+
+/// A code line's height, which a virtualized fence is sized by.
+pub(crate) const CODE_LINE_HEIGHT: f32 = 20.;
+/// The width of a fence's lines at the code font: its widest line, and the
+/// line numbers' gutter.
+pub(crate) fn code_width(fence: &Fence) -> f32 {
+    fence.longest as f32 * 7.3 + 48.
 }
 
 /// A code chunk's lines as one selectable text.
@@ -1031,11 +1105,11 @@ pub(crate) fn code_lines(
     range: Range<usize>,
     highlighted: Option<&HighlightedDocument>,
     search: Option<(&LiteralMatcher, bool)>,
-    selection: Option<TextSelection>,
+    selection: Option<Selection>,
 ) -> Div {
     let mut offset = 0;
     div()
-        .w(px(fence.longest as f32 * 7.3 + 48.))
+        .w(px(code_width(fence)))
         .min_w_full()
         .flex()
         .flex_col()
@@ -1075,7 +1149,7 @@ pub(crate) fn code_lines(
                 .debug_selector(|| format!("code-line-{ix}"))
                 .flex()
                 .min_w_full()
-                .line_height(px(20.))
+                .line_height(px(CODE_LINE_HEIGHT))
                 .text_size(px(12.))
                 .font_family(crate::fonts::mono())
                 .when(fence.numbered, |d| {
@@ -1303,7 +1377,14 @@ mod inline_tests {
         ] {
             assert_eq!(link_kind(web), LinkKind::Web, "{web}");
         }
-        for inert in ["", "#heading", "?q=1", "ftp://a", "FILE:///tmp/a"] {
+        for inert in [
+            "",
+            "#heading",
+            "?q=1",
+            "ftp://a",
+            "FILE:///tmp/a",
+            "visual:plot-1",
+        ] {
             assert_eq!(link_kind(inert), LinkKind::Inert, "{inert}");
         }
         for file in ["src/main.rs", "/tmp/a.rs:3", "file:///tmp/a.rs"] {
@@ -1317,37 +1398,6 @@ mod inline_tests {
         assert_eq!(file_target("a.rs", "/p", Some(9)), "/p/a.rs:9");
         assert_eq!(file_target("a.rs", "/p", None), "/p/a.rs");
         assert_eq!(location_target("/p/a.rs", Some((3, 1))), "/p/a.rs:3:1");
-    }
-
-    #[test]
-    fn cached_table_parts_prepare_their_cells_once() {
-        let row = Arc::new(first_row("| a | **b** |\n|---|---|\n| c | d |\n"));
-        let mut cache = RenderCache::default();
-        cache.begin_frame(&None, &None);
-        let prepared = cache.get(crate::transcript::RowKey::prose(1, 0), &row);
-        let Part::Table { cells, .. } = &prepared.row.part else {
-            panic!("a table part")
-        };
-        for (row, prepared_row) in cells.iter().zip(&prepared.cells) {
-            for (cell, prepared_cell) in row.iter().zip(prepared_row) {
-                assert!(prepared.selection[prepared_cell.offset..].starts_with(&runs_text(cell)));
-            }
-        }
-        let count = || cache::PREPARED.with(std::cell::Cell::get);
-        let before = count();
-        for _ in 0..3 {
-            let _ = body(
-                &prepared.row,
-                "t".into(),
-                Tone::Normal,
-                None,
-                None,
-                Some(&prepared),
-            );
-        }
-        assert_eq!(count(), before, "rendering reuses the prepared cells");
-        let _ = body(&row, "t".into(), Tone::Normal, None, None, None);
-        assert_eq!(count(), before + 4, "an uncached table prepares each cell");
     }
 
     #[test]

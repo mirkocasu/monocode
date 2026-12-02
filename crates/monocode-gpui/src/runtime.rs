@@ -1,7 +1,7 @@
 use monocode_core::agent::{Control, Landing, Settings, TurnRequest};
 use monocode_core::remote::sessions::RemoteSessions;
 use monocode_core::transcript::{
-    Role as RowRole, edited_paths, message_text, set_tool_call, tool_call,
+    Role as RowRole, edited_paths, message_text, set_tool_call, tool_call, turn_key,
 };
 use monocode_core::{
     provider::{self, Event, Kind, Request},
@@ -194,11 +194,7 @@ fn run_turn_using(
                 });
         info.started_at = info.started_at.or(started_at);
         // The receipt's key follows all continuation rows of the prompt.
-        let turn = transcript
-            .rows
-            .iter()
-            .rposition(Row::is_prompt)
-            .map_or(0, |at| at + 1);
+        let turn = turn_key(&transcript.rows);
         persistence::save_turn_receipt(&store, summary.id, turn, info.clone())?;
         turn_receipt = Some((turn, info));
         initial_delivery = launch.mono_message_id.clone();
@@ -550,11 +546,7 @@ fn run_turn_using(
                             // Paint the working receipt with the accepted steer,
                             // even when the provider has no new output yet.
                             transcript.begin(RowRole::Assistant);
-                            let turn = transcript
-                                .rows
-                                .iter()
-                                .rposition(Row::is_prompt)
-                                .map_or(0, |at| at + 1);
+                            let turn = turn_key(&transcript.rows);
                             pending.accept(
                                 &store,
                                 summary.id,

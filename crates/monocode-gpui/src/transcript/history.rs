@@ -527,7 +527,7 @@ mod tests {
         assert_eq!(prepared.parsers.len(), PAGE_TURNS);
         let view = cx.new(|_| TranscriptView::new());
         view.update(cx, |view, cx| {
-            view.mono_mode("mono", 0xffffff, "Mono");
+            view.mono_mode("mono", 0xffffff, "Mono", cards::stub());
             view.install_prepared_history(prepared, cx);
             assert_eq!(view.source.len(), 10_000);
             assert_eq!(view.messages.len(), PAGE_TURNS * 2);
@@ -562,7 +562,7 @@ mod tests {
         }
         let view = cx.new(|_| TranscriptView::new());
         view.update(cx, |view, cx| {
-            view.mono_mode("mono", 0xffffff, "Mono");
+            view.mono_mode("mono", 0xffffff, "Mono", cards::stub());
             view.install_prepared_history(PreparedHistory::new(rows, true), cx);
             assert_eq!(view.messages.len(), PAGE_TURNS * 2);
             assert_eq!(view.messages[0].start, 1_980);
@@ -580,7 +580,7 @@ mod tests {
     fn mono_group_cache_follows_changed_prompt_boundaries(cx: &mut TestAppContext) {
         let view = cx.new(|_| TranscriptView::new());
         view.update(cx, |view, cx| {
-            view.mono_mode("mono", 0xffffff, "Mono");
+            view.mono_mode("mono", 0xffffff, "Mono", cards::stub());
             let mut rows = long_mono(2);
             rows[2].role = "mono-system".into();
             view.patch(0, rows, cx);
@@ -598,7 +598,7 @@ mod tests {
     ) {
         let view = cx.new(|_| TranscriptView::new());
         let (key, offset) = view.update(cx, |view, cx| {
-            view.mono_mode("mono", 0xffffff, "Mono");
+            view.mono_mode("mono", 0xffffff, "Mono", cards::stub());
             view.install_prepared_history(PreparedHistory::new(long_mono(35), true), cx);
             view.list.pause_following_tail();
             let offset = ListOffset {
@@ -659,7 +659,7 @@ mod tests {
         };
         let view = cx.new(|_| TranscriptView::new());
         let key = view.update(cx, |view, cx| {
-            view.mono_mode("mono", 0xffffff, "Mono");
+            view.mono_mode("mono", 0xffffff, "Mono", cards::stub());
             view.install_prepared_history(PreparedHistory::new(full[50..].to_vec(), true), cx);
             view.set_history_pager(Some(50), Some(pager));
             view.set_turns(HashMap::from([(
@@ -741,7 +741,7 @@ mod tests {
     fn replacing_history_discards_an_in_flight_mono_page(cx: &mut TestAppContext) {
         let view = cx.new(|_| TranscriptView::new());
         view.update(cx, |view, cx| {
-            view.mono_mode("mono", 0xffffff, "Mono");
+            view.mono_mode("mono", 0xffffff, "Mono", cards::stub());
             view.install_prepared_history(PreparedHistory::new(long_mono(25), true), cx);
             view.load_older_history(cx);
             view.replace_history(long_mono(1), cx);
@@ -1051,7 +1051,7 @@ mod tests {
         let (window, pager) = paged_window(older);
         let view = cx.new(|_| TranscriptView::new());
         view.update(cx, |view, cx| {
-            view.mono_mode("mono", 0xffffff, "Mono");
+            view.mono_mode("mono", 0xffffff, "Mono", cards::stub());
             view.install_prepared_history(window, cx);
             view.set_history_pager(Some(k as i64), Some(pager));
             assert_eq!(view.outline_prompts_for_test(), [0, 3]);
@@ -1098,7 +1098,7 @@ mod tests {
         let (window, pager) = paged_window(older);
         let view = cx.new(|_| TranscriptView::new());
         view.update(cx, |view, cx| {
-            view.mono_mode("mono", 0xffffff, "Mono");
+            view.mono_mode("mono", 0xffffff, "Mono", cards::stub());
             view.install_prepared_history(window, cx);
             view.set_history_pager(Some(k as i64), Some(pager));
             view.load_older_history(cx);

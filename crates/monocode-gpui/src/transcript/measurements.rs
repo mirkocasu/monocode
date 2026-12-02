@@ -554,7 +554,7 @@ mod tests {
                     let transcript = cx.new(|cx| {
                         let mut view = TranscriptView::new();
                         if mono {
-                            view.mono_mode("cat", 0xe86b5f, "MonoCat");
+                            view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
                         }
                         view.visible = false;
                         view.streaming = true;

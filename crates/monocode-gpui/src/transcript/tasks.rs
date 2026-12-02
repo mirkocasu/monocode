@@ -644,7 +644,6 @@ fn agent(
                     &format!("{}:report", call.id),
                     markdown::Tone::Normal,
                     start,
-                    cx,
                 )
             };
             body = body.child(
@@ -897,7 +896,6 @@ fn agent_trail(
                     &format!("{}:{}:headline", parent.id, phase.id),
                     markdown::Tone::Normal,
                     start,
-                    cx,
                 );
                 steps = steps.child(
                     div()
@@ -1049,7 +1047,6 @@ fn agent_step(
                     markdown::Tone::Normal
                 },
                 start,
-                cx,
             ),
         ));
     }
@@ -1062,7 +1059,6 @@ fn markdown_text(
     identity: &str,
     tone: markdown::Tone,
     start: usize,
-    cx: &mut Context<TranscriptView>,
 ) -> AnyElement {
     let hash = {
         let mut hasher = std::hash::DefaultHasher::new();
@@ -1074,18 +1070,8 @@ fn markdown_text(
             parsed.rows.clone()
         }
         _ => {
-            let tree = markdown_model::parse_full(text);
-            let rows: Arc<[MarkdownRow]> = tree
-                .blocks
-                .iter()
-                .flat_map(|block| markdown::rows(&block.block))
-                .map(|mut row| {
-                    if let Some(base) = &view.file_link_base {
-                        markdown::resolve_file_links(&mut row, base);
-                    }
-                    row
-                })
-                .collect();
+            let rows: Arc<[MarkdownRow]> =
+                markdown::document_rows(text, view.file_link_base.as_deref(), false).into();
             view.agent_panels.texts.insert(
                 identity.to_owned(),
                 ParsedText {
@@ -1098,43 +1084,23 @@ fn markdown_text(
             rows
         }
     };
-    let mut body = div().w_full().min_w_0().flex().flex_col();
-    for (index, row) in rows.iter().enumerate() {
-        let rendered = if let markdown::Part::Code { fence, lines } = &row.part {
-            view.code(fence.clone(), lines.clone(), fence.key as usize, None, cx)
-        } else {
-            markdown::body(
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .children(rows.iter().enumerate().map(|(index, row)| {
+            let id: SharedString = format!("agent-md:{identity}:{index}").into();
+            let gap = if index == 0 { 0. } else { row.gap };
+            markdown::frame(
                 row,
-                format!("agent-md:{identity}:{index}").into(),
-                tone,
-                None,
-                None,
-                None,
+                markdown::Frame::Chat,
+                gap,
+                markdown::body(row, id, tone, None, None, None),
             )
-        };
-        body = body.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .pt(px(if index == 0 { 0. } else { row.gap }))
-                .pl(px(row.indent.saturating_sub(1) as f32 * 24.))
-                .when(row.quote > 0, |d| {
-                    d.ml_1().pl_4().border_l_4().border_color(content(0.2))
-                })
-                .when(row.indent > 0, |d| {
-                    d.child(
-                        div()
-                            .w(px(24.))
-                            .flex_shrink_0()
-                            .text_color(content(0.78))
-                            .child(row.marker.clone().unwrap_or_default()),
-                    )
-                })
-                .child(rendered),
-        );
-    }
-    body.into_any_element()
+            .min_w_0()
+        }))
+        .into_any_element()
 }
 
 struct AgentBrief(String);
@@ -1163,6 +1129,13 @@ mod tests {
     use monocode_core::transcript::Row;
 
     fn agent_view(cx: &mut TestAppContext) -> gpui::WindowHandle<TranscriptView> {
+        agent_view_with_note(cx, "Looking at the **build** scripts")
+    }
+
+    fn agent_view_with_note(
+        cx: &mut TestAppContext,
+        note: &str,
+    ) -> gpui::WindowHandle<TranscriptView> {
         cx.update(|cx| cx.set_reduce_motion(true));
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |_, cx| {
@@ -1191,7 +1164,7 @@ mod tests {
                 call.panel = Some(Panel::Agent(AgentRun {
                     name: Some("Scout".into()),
                     steps: vec![
-                        step("note", "text", "Looking at the **build** scripts"),
+                        step("note", "text", note),
                         step("read", "tool", "Read src/main.rs"),
                     ],
                     ..AgentRun::default()
@@ -1212,6 +1185,26 @@ mod tests {
             })
             .unwrap();
         window
+    }
+
+    #[gpui::test]
+    fn an_opened_subagent_note_draws_its_code_fence(cx: &mut TestAppContext) {
+        let window = agent_view_with_note(
+            cx,
+            "The entry point:\n\n```rust\nfn main() {}\n```\n\n- first\n- second",
+        );
+        window
+            .update(cx, |view, _, cx| {
+                view.toggle_agent_part("agent-phase:1:agent:note".into(), true, 1, cx);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(700.), px(600.)));
+        visual.run_until_parked();
+        assert!(
+            visual.debug_bounds("code-line-0").is_some(),
+            "the fence is drawn instead of panicking on a row that does not exist"
+        );
     }
 
     #[gpui::test]

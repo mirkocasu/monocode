@@ -862,6 +862,109 @@ fn the_activity_tab_keeps_its_turn_when_older_turns_load(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn the_activity_tab_keeps_its_view_across_prepend_and_switches_across_monos(
+    cx: &mut TestAppContext,
+) {
+    let s = setup(cx);
+    let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
+    visual.run_until_parked();
+    let row = |role: &str, text: &str| monocode_core::transcript::Row {
+        role: role.into(),
+        text: text.into(),
+        first: true,
+        sent_at: None,
+        action: None,
+    };
+    let transcript = s
+        .manager
+        .read_with(visual, |m, cx| m.chats[&s.id].read(cx).transcript.clone());
+    transcript.update(visual, |t, cx| {
+        t.replace_history(
+            vec![
+                row("user", "Newest question"),
+                row("tool", "Read the file"),
+                row("assistant", "Done"),
+            ],
+            cx,
+        );
+        let older = vec![
+            row("user", "Older question"),
+            row("assistant", "Older answer"),
+        ];
+        t.set_history_pager(
+            Some(1),
+            Some(Arc::new(move |_, _| {
+                Ok(monocode_core::store::HistoryPage {
+                    rows: older.clone(),
+                    turns: Default::default(),
+                    before: None,
+                })
+            })),
+        );
+        cx.emit(crate::transcript::MonoResponseAction::Activity(0));
+    });
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    let first_view_id = s
+        .manager
+        .read_with(visual, |m, _| m.activity.as_ref().unwrap().view.entity_id());
+
+    transcript.update(visual, |t, cx| t.reveal_saved_search(0, "", cx));
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    s.manager.read_with(visual, |m, cx| {
+        let shown = m.activity.as_ref().unwrap();
+        assert_eq!(shown.mono, s.id);
+        assert_eq!(shown.turn, 0);
+        assert_eq!(m.activity_start(cx), Some(2));
+        assert_eq!(
+            shown.view.entity_id(),
+            first_view_id,
+            "prepending older turns keeps the Activity TranscriptView"
+        );
+    });
+
+    let handle: gpui::AnyWindowHandle = s.window.into();
+    handle
+        .update(visual, |_, w, cx| {
+            s.manager
+                .update(cx, |m, cx| m.create(vec![s.project.clone()], w, cx))
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let (second_id, second_transcript) = s.manager.read_with(visual, |m, cx| {
+        let id = m.current().unwrap().id.clone();
+        (id.clone(), m.chats[&id].read(cx).transcript.clone())
+    });
+    assert_ne!(second_id, s.id);
+    s.manager
+        .read_with(visual, |m, _| assert!(m.activity.is_none()));
+
+    second_transcript.update(visual, |t, cx| {
+        t.replace_history(
+            vec![
+                row("user", "Second question"),
+                row("tool", "Read the file"),
+                row("assistant", "Done"),
+            ],
+            cx,
+        );
+        cx.emit(crate::transcript::MonoResponseAction::Activity(0));
+    });
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    s.manager.read_with(visual, |m, _| {
+        let shown = m.activity.as_ref().unwrap();
+        assert_eq!(shown.mono, second_id);
+        assert_ne!(
+            shown.view.entity_id(),
+            first_view_id,
+            "switching Monos builds a separate Activity TranscriptView even for matching content"
+        );
+    });
+}
+
+#[gpui::test]
 fn saving_again_after_a_conflict_keeps_the_editors_text(cx: &mut TestAppContext) {
     let s = setup(cx);
     cx.run_until_parked();
@@ -2433,6 +2536,49 @@ fn an_open_run_report_is_parsed_once_and_dropped_when_closed(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn an_open_run_report_draws_its_code_blocks(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let mut h = Habit::new(
+        "Report".into(),
+        "Report on the project.".into(),
+        habits::Schedule::default(),
+        monocode_core::time::now_ms(),
+    )
+    .unwrap();
+    h.id = "code-report".into();
+    let at = monocode_core::time::now_ms() - 60_000;
+    h.runs.push(habits::Run {
+        at,
+        duration_ms: 1_000,
+        outcome: habits::Outcome::Posted,
+        report: Some("Run this:\n\n```sh\ncargo test\n```\n\n- one\n- two".into()),
+        error: None,
+    });
+    s.window
+        .update(cx, |_, _, cx| {
+            s.manager.update(cx, |m, cx| {
+                m.settings = None;
+                m.overview_tab = OverviewTab::Habits;
+                m.habits = vec![h.clone()];
+                m.route = Some(Route::Habit(h.id.clone()));
+                cx.notify();
+            });
+        })
+        .unwrap();
+    let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
+    visual.run_until_parked();
+    let row_id: &'static str = format!("mono-habit-history-{}-{at}", h.id).leak();
+    let row = visual.debug_bounds(row_id).unwrap();
+    visual.simulate_click(row.center(), Default::default());
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("code-line-0").is_some(),
+        "a fenced block in a report is drawn"
+    );
+}
+
+#[gpui::test]
 fn new_habit_click_transfers_composer_focus_after_the_animated_page_mounts(
     cx: &mut TestAppContext,
 ) {
@@ -3034,4 +3180,85 @@ fn a_long_document_list_builds_only_the_rows_in_view(cx: &mut TestAppContext) {
     let next = visual.debug_bounds("mono-document-doc298").unwrap();
     assert_eq!(next.top() - newest.bottom(), px(6.), "cards keep their gap");
     assert!(visual.debug_bounds("mono-document-doc0").is_none());
+}
+
+fn chat_row(role: &str, text: &str) -> monocode_core::transcript::Row {
+    monocode_core::transcript::Row {
+        role: role.into(),
+        text: text.into(),
+        first: true,
+        sent_at: None,
+        action: None,
+    }
+}
+
+#[gpui::test]
+fn mono_document_and_session_cards_are_one_line_like_react(cx: &mut TestAppContext) {
+    use gpui::{Bounds, WindowBounds, WindowOptions, point, size};
+    use monocode_core::tool::{ToolCall, ToolState};
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let start = serde_json::to_string(&ToolCall {
+        id: "t".into(),
+        name: "Bash".into(),
+        input: r#"{"command":"monocode app sessions.start --json {}"}"#.into(),
+        output: r#"{"ok":true,"result":{"sessionId":7,"accepted":true}}"#.into(),
+        state: ToolState::Completed,
+        panel: None,
+        display: None,
+    })
+    .unwrap();
+    let window = cx.update(|cx| {
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(900.), px(600.)),
+                ))),
+                ..Default::default()
+            },
+            |_, cx| {
+                cx.new(|cx| {
+                    let mut view = crate::transcript::TranscriptView::new();
+                    view.mono_mode("cat", 0xe86b5f, "MonoCat", crate::monos::cards::CARDS);
+                    view.patch(
+                        0,
+                        vec![
+                            chat_row("user", "Start one and write it up"),
+                            chat_row("tool", &start),
+                            chat_row("assistant", "Started it."),
+                            chat_row(
+                                "mono-card",
+                                r#"{"id":"c","type":"document","documentId":"d","title":"Test Document"}"#,
+                            ),
+                        ],
+                        cx,
+                    );
+                    view.set_launches(
+                        HashMap::from([(
+                            7,
+                            crate::transcript::LaunchView {
+                                title: "Fix the composer".into(),
+                                state: "working",
+                                harness: "codex".into(),
+                                cwd: "/tmp/project".into(),
+                            },
+                        )]),
+                        cx,
+                    );
+                    view
+                })
+            },
+        )
+        .unwrap()
+    });
+    let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.run_until_parked();
+    let document = visual.debug_bounds("mono-artifact-card").unwrap();
+    let session = visual.debug_bounds("mono-launch-card-7").unwrap();
+    // ArtifactCard: min-h-[38px] and w-fit; LaunchedSessionCard: py-1.5
+    // around its project chip, both at most 24rem wide.
+    assert_eq!(document.size.height, px(38.));
+    assert!(document.size.width < px(384.));
+    assert_eq!(session.size.height, px(40.));
+    assert!(session.size.width <= px(384.));
 }

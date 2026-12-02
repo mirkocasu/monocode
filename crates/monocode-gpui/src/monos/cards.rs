@@ -1,11 +1,20 @@
 use super::*;
+use crate::transcript::CardAction;
 use crate::ui::{icon, provider_icon};
 use gpui::{Div, ElementId, Stateful};
 use monocode_core::mono::cards::LaunchState;
 use monocode_core::transcript::Role as RowRole;
 use serde_json::{Value, json};
-pub(crate) struct CardAction(pub Value);
-impl EventEmitter<CardAction> for crate::transcript::TranscriptView {}
+
+/// What the Mono feature draws in its chat.
+pub(crate) const CARDS: crate::transcript::Cards = crate::transcript::Cards {
+    card: render,
+    launch,
+    avatar: signature_avatar,
+};
+fn signature_avatar(mascot: &str, color: u32) -> AnyElement {
+    super::avatar::avatar(mascot, color, "idle", 14., true)
+}
 /// The chat's one-line cards: a 12px-round outline that brightens on hover.
 fn line_card(id: impl Into<ElementId>) -> Stateful<Div> {
     div()

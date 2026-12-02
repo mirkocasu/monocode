@@ -140,6 +140,14 @@ impl Writes {
         }));
     }
 }
+/// The step list of the Activity tab: its Mono and turn offset, a fingerprint
+/// of the rows it shows, and the view drawing them.
+struct Activity {
+    mono: String,
+    turn: isize,
+    key: u64,
+    view: Entity<crate::transcript::TranscriptView>,
+}
 pub(crate) struct Monos {
     #[cfg(all(target_os = "macos", not(test)))]
     status: Option<status::Status>,
@@ -204,7 +212,7 @@ pub(crate) struct Monos {
     visual_documents: crate::visuals::pool::VisualPool<String>,
     project_changes: changes::ProjectChanges,
     review: Option<Entity<crate::review::ReviewPane>>,
-    activity: Option<(u64, Entity<crate::transcript::TranscriptView>)>,
+    activity: Option<Activity>,
     /// The turn the Activity tab shows, counted from the newest loaded page:
     /// older pages loading above it don't move it.
     activity_turn: Option<isize>,
@@ -946,7 +954,7 @@ impl Monos {
                 let source = id.clone();
                 this.observations.push(cx.subscribe(
                     &transcript,
-                    move |this, _, event: &cards::CardAction, cx| {
+                    move |this, _, event: &crate::transcript::CardAction, cx| {
                         this.card_action(&source, &event.0, cx)
                     },
                 ));
@@ -1181,6 +1189,7 @@ impl Monos {
             self.details.update(cx, |details, cx| details.reset(cx));
             self.fields.retain(|k, _| matches!(k, Field::File(_)));
             self.files = None;
+            self.activity = None;
             self.activity_turn = None;
             self.memory_adding = false;
             self.memory_edit = None;

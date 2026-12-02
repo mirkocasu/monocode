@@ -522,6 +522,7 @@ pub(crate) struct Shell {
     monos: Option<Entity<crate::monos::Monos>>,
     quick_open: Option<quick_open::Open>,
     image_lightbox: Option<(Entity<crate::image_lightbox::ImageLightbox>, Subscription)>,
+    link_menus: Entity<crate::link_menu::LinkMenus>,
     app_bridge: Option<monocode_core::mono::bridge::Server>,
     mobile: mobile_host::Mobile,
     app_ledger: monocode_core::app_access::ledger::Ledger,
@@ -896,6 +897,7 @@ impl Shell {
             monos: None,
             quick_open: None,
             image_lightbox: None,
+            link_menus: cx.new(|_| crate::link_menu::LinkMenus::default()),
             app_bridge: None,
             mobile: mobile_host::Mobile::default(),
             app_ledger: monocode_core::app_access::ledger::Ledger::new(
@@ -8174,7 +8176,7 @@ impl Shell {
             cx.defer_in(window, |this, window, cx| this.sync(window, cx));
         }
         self.sync_notices(window, cx);
-        div()
+        crate::link_menu::LinkMenus::attach(div(), &self.link_menus)
             .id("monocode-workspace")
             .relative()
             .role(Role::Application)
@@ -8229,7 +8231,7 @@ impl Shell {
                     // mentioned before opening a missing file.
                     let (bases, rows) = this.link_context(&cwd, cx);
                     let work = cx.background_executor().spawn(async move {
-                        crate::transcript::existing_or_located(&path, &bases, &rows)
+                        crate::link_menu::existing_or_located(&path, &bases, &rows)
                     });
                     cx.spawn_in(window, async move |this, cx| {
                         let path = work.await;
@@ -8671,6 +8673,7 @@ impl Shell {
                     .as_ref()
                     .map(|(view, _)| crate::image_lightbox::overlay(view)),
             )
+            .child(self.link_menus.clone())
             .map(|root| {
                 #[cfg(target_os = "linux")]
                 let caption = self.client_decorations;

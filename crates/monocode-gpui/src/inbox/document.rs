@@ -1,22 +1,20 @@
 //! Flowing Inbox prose. The detail page owns scrolling; this is never a chat.
 use crate::{
-    markdown::{self, MarkdownRow, Part, Tone},
-    markdown_model,
+    markdown::{self, MarkdownRow, Segment},
     theme::*,
 };
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, Context, Element, ElementId, Entity, GlobalElementId,
-    ImageCacheError, InspectorElementId, LayoutId, Pixels, RenderImage, Role, SharedString, Style,
-    TextStyle, Window, div, img, point, prelude::*, px, size,
+    ImageCacheError, InspectorElementId, LayoutId, Pixels, RenderImage, Role, Style, TextStyle,
+    Window, div, img, point, prelude::*, px, size,
 };
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 enum Row {
-    Markdown(MarkdownRow, Pixels),
+    Markdown(MarkdownRow),
     Image { url: String, alt: String },
 }
 
@@ -29,8 +27,6 @@ pub(super) struct InboxDocument {
     measured: usize,
     #[cfg(test)]
     rendered: Vec<usize>,
-    #[cfg(test)]
-    code_rendered: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
 /// A document's rows, parsed away from the UI thread.
@@ -40,35 +36,22 @@ impl Parsed {
     pub(super) fn new(text: &str, cwd: &Path) -> Self {
         #[cfg(test)]
         PARSES.with(|parses| parses.set(parses.get() + 1));
-        let mut spans = Vec::new();
-        let mut open: Option<(usize, String, String)> = None;
-        for (event, range) in Parser::new_ext(text, Options::all()).into_offset_iter() {
-            match event {
-                Event::Start(Tag::Image { dest_url, .. }) => {
-                    open = Some((range.start, dest_url.into_string(), String::new()));
-                }
-                Event::Text(value) if open.is_some() => {
-                    open.as_mut().unwrap().2.push_str(&value);
-                }
-                Event::End(TagEnd::Image) => {
-                    if let Some((start, url, alt)) = open.take() {
-                        spans.push((start..range.end, url, alt));
+        let mut rows = Vec::new();
+        for segment in markdown::segments(text) {
+            match segment {
+                Segment::Markdown(text) => {
+                    for mut row in
+                        markdown::document_rows(text, Some(&cwd.to_string_lossy()), false)
+                    {
+                        if rows.is_empty() {
+                            row.gap = 0.;
+                        }
+                        rows.push(Row::Markdown(row));
                     }
                 }
-                _ => {}
+                Segment::Image { url, alt } => rows.push(Row::Image { url, alt }),
             }
         }
-        let mut rows = Vec::new();
-        let mut at = 0;
-        for (range, url, alt) in spans {
-            if range.start < at || range.end > text.len() {
-                continue;
-            }
-            append_markdown(&mut rows, &text[at..range.start], cwd);
-            rows.push(Row::Image { url, alt });
-            at = range.end;
-        }
-        append_markdown(&mut rows, &text[at..], cwd);
         Self(rows)
     }
 }
@@ -99,45 +82,6 @@ impl InboxDocument {
             measured: 0,
             #[cfg(test)]
             rendered: vec![],
-            #[cfg(test)]
-            code_rendered: Default::default(),
-        }
-    }
-}
-
-fn append_markdown(rows: &mut Vec<Row>, text: &str, cwd: &std::path::Path) {
-    for block in &markdown_model::parse_full(text).blocks {
-        for mut row in markdown::rows(&block.block) {
-            markdown::resolve_file_links(&mut row, &cwd.to_string_lossy());
-            // Transcript code is chunked for virtualization. A document displays
-            // the whole fence in a single bordered code block instead.
-            if let Part::Code { fence, lines } = &row.part
-                && let Some(Row::Markdown(previous, _)) = rows.last_mut()
-                && let Part::Code {
-                    fence: last,
-                    lines: last_lines,
-                } = &mut previous.part
-                && Arc::ptr_eq(fence, last)
-                && last_lines.end == lines.start
-            {
-                last_lines.end = lines.end;
-                continue;
-            }
-            if rows.is_empty() {
-                row.gap = 0.;
-            }
-            let code_width = match &row.part {
-                Part::Code { fence, .. } => px(fence
-                    .lines
-                    .iter()
-                    .map(|range| fence.code[range.clone()].chars().count())
-                    .max()
-                    .unwrap_or(0) as f32
-                    * 7.3
-                    + 48.),
-                _ => px(0.),
-            };
-            rows.push(Row::Markdown(row, code_width));
         }
     }
 }
@@ -234,67 +178,8 @@ impl InboxDocument {
                     .on_click(move |_, _, cx| cx.open_url(&url))
                     .into_any_element()
             }
-            Row::Markdown(row, code_width) => {
-                let id: SharedString = format!("inbox-document-{ix}").into();
-                let body: AnyElement = match &row.part {
-                    Part::Code { fence, lines } => div()
-                        .id(id.clone())
-                        .w_full()
-                        .min_w_0()
-                        .overflow_x_scroll()
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(content(0.1))
-                        .bg(content(0.03))
-                        .py_2()
-                        .child(CodeLines {
-                            #[cfg(test)]
-                            rendered: self.code_rendered.clone(),
-                            fence: fence.clone(),
-                            lines: lines.clone(),
-                            width: (*code_width).max(
-                                (width
-                                    - px(2.
-                                        + if row.quote > 0 {
-                                            14.
-                                        } else {
-                                            row.indent
-                                                .saturating_sub(usize::from(row.marker.is_some()))
-                                                as f32
-                                                * 16.
-                                        }
-                                        + if row.marker.is_some() { 24. } else { 0. }))
-                                .max(px(1.)),
-                            ),
-                        })
-                        .into_any_element(),
-                    _ => markdown::body(row, id, Tone::Normal, None, None, None),
-                };
-                div()
-                    .w_full()
-                    .pt(px(row.gap))
-                    .min_w_0()
-                    .flex()
-                    .gap_2()
-                    .pl(px(
-                        row.indent.saturating_sub(usize::from(row.marker.is_some())) as f32 * 16.,
-                    ))
-                    .when(row.quote > 0, |d| {
-                        d.border_l_2().border_color(content(0.16)).pl_3()
-                    })
-                    .when_some(row.marker.clone(), |d, marker| {
-                        d.child(
-                            div()
-                                .min_w(px(16.))
-                                .flex_shrink_0()
-                                .text_size(px(14.))
-                                .line_height(px(24.))
-                                .text_color(content(0.78))
-                                .child(marker),
-                        )
-                    })
-                    .child(div().flex_1().min_w_0().child(body))
-                    .into_any_element()
+            Row::Markdown(row) => {
+                markdown::document_row(row, format!("inbox-document-{ix}").into(), Some(width))
             }
         }
     }
@@ -488,103 +373,6 @@ impl Element for DocumentElement {
         cx: &mut App,
     ) {
         for child in children {
-            child.paint(window, cx);
-        }
-    }
-}
-
-/// Preserve a fence's full dimensions and single horizontal scroll container,
-/// while only constructing the code lines inside the vertical content mask.
-struct CodeLines {
-    #[cfg(test)]
-    rendered: std::rc::Rc<std::cell::Cell<usize>>,
-    fence: Arc<markdown::Fence>,
-    lines: std::ops::Range<usize>,
-    width: Pixels,
-}
-impl IntoElement for CodeLines {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-impl Element for CodeLines {
-    type RequestLayoutState = ();
-    type PrepaintState = Option<AnyElement>;
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, ()) {
-        let mut style = Style::default();
-        style.size.width = self.width.into();
-        style.size.height = px(self.lines.len() as f32 * 20.).into();
-        (window.request_layout(style, [], cx), ())
-    }
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<AnyElement> {
-        let visible = window.content_mask().bounds.intersect(&bounds);
-        if visible.size.height <= px(0.) || visible.size.width <= px(0.) {
-            return None;
-        }
-        let start = ((visible.top() - bounds.top()).as_f32() / 20.)
-            .floor()
-            .max(0.) as usize;
-        let end = (((visible.bottom() - bounds.top()).as_f32() / 20.).ceil() as usize)
-            .min(self.lines.len());
-        #[cfg(test)]
-        {
-            self.rendered.set(end - start);
-        }
-        let mut body = markdown::code_lines(
-            &self.fence,
-            self.lines.start + start..self.lines.start + end,
-            None,
-            None,
-            None,
-        )
-        .into_any_element();
-        body.layout_as_root(
-            size(
-                AvailableSpace::Definite(self.width),
-                AvailableSpace::MinContent,
-            ),
-            window,
-            cx,
-        );
-        body.prepaint_at(
-            bounds.origin + point(px(0.), px(start as f32 * 20.)),
-            window,
-            cx,
-        );
-        Some(body)
-    }
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut (),
-        child: &mut Option<AnyElement>,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if let Some(child) = child {
             child.paint(window, cx);
         }
     }
@@ -813,17 +601,17 @@ mod tests {
             .collect();
         let window = fixture(format!("```ts\n{code}```"), None, cx);
         window
-            .update(cx, |view, _, cx| {
+            .update(cx, |view, _, _| {
                 assert!(view.scroll.max_offset().y > px(79000.));
-                assert!(view.document.read(cx).code_rendered.get() < 20);
+                assert!(markdown::CODE_BUILT.with(|built| built.get()) < 20);
                 view.scroll.set_offset(point(px(0.), px(-40000.)));
             })
             .unwrap();
         draw(window, cx);
         window
-            .update(cx, |view, _, cx| {
-                assert!(view.document.read(cx).code_rendered.get() < 20);
-                assert!(view.document.read(cx).code_rendered.get() > 0);
+            .update(cx, |view, _, _| {
+                assert!(markdown::CODE_BUILT.with(|built| built.get()) < 20);
+                assert!(markdown::CODE_BUILT.with(|built| built.get()) > 0);
                 assert!(view.scroll.offset().y < px(-39000.));
             })
             .unwrap();

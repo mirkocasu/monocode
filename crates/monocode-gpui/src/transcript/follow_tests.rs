@@ -30,7 +30,7 @@ fn chat_mode(cx: &mut TestAppContext, mono: bool) -> gpui::WindowHandle<Transcri
                 cx.new(|_| {
                     let mut view = TranscriptView::new();
                     if mono {
-                        view.mono_mode("cat", 0xe86b5f, "MonoCat");
+                        view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
                     }
                     view
                 })
@@ -115,7 +115,7 @@ fn mono_new_turn_keeps_its_pending_message_below_the_previous_answer(cx: &mut Te
         cx.update(|cx| cx.set_reduce_motion(reduced));
         let view = cx.new(|_| {
             let mut view = TranscriptView::new();
-            view.mono_mode("cat", 0xe86b5f, "MonoCat");
+            view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
             view
         });
         view.update(cx, |view, cx| {
@@ -404,7 +404,7 @@ fn mono_steered_bubbles_align_and_stay_together_after_the_answer_and_reload(
         assert_alignment(cx);
         let restored = cx.new(|cx| {
             let mut view = TranscriptView::new();
-            view.mono_mode("cat", 0xe86b5f, "MonoCat");
+            view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
             view.turns = serde_json::from_str(&receipts).unwrap();
             view.restore_history(rows, cx);
             view
@@ -431,7 +431,7 @@ fn a_steer_after_the_mono_spoke_reads_in_order_as_a_new_turn(cx: &mut TestAppCon
     cx.update(|cx| cx.set_reduce_motion(true));
     let view = cx.new(|_| {
         let mut view = TranscriptView::new();
-        view.mono_mode("cat", 0xe86b5f, "MonoCat");
+        view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
         view
     });
     view.update(cx, |view, cx| {
@@ -488,7 +488,7 @@ fn mono_follow_ups_stay_above_thinking_until_the_final_answer(cx: &mut TestAppCo
     cx.update(|cx| cx.set_reduce_motion(true));
     let view = cx.new(|_| {
         let mut view = TranscriptView::new();
-        view.mono_mode("cat", 0xe86b5f, "MonoCat");
+        view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
         view
     });
     view.update(cx, |view, cx| {
@@ -802,7 +802,7 @@ fn input_chat(cx: &mut TestAppContext, text: &str) -> gpui::WindowHandle<SubmitC
                     });
                     let transcript = cx.new(|cx| {
                         let mut view = TranscriptView::new();
-                        view.mono_mode("cat", 0xe86b5f, "MonoCat");
+                        view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
                         view.patch(
                             0,
                             vec![row("user", "Earlier"), row("assistant", "Done")],
@@ -1028,7 +1028,7 @@ fn delivery_does_not_restart_settled_bubbles_or_override_reduced_motion(cx: &mut
         for remove_first in [false, true] {
             let view = cx.new(|_| {
                 let mut view = TranscriptView::new();
-                view.mono_mode("cat", 0xe86b5f, "MonoCat");
+                view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
                 view
             });
             view.update(cx, |view, cx| {
@@ -1288,7 +1288,7 @@ fn mono_reply_dividers_separate_messages_and_let_cards_do_the_job(cx: &mut TestA
             let view = cx.new(|_| {
                 let mut view = TranscriptView::new();
                 if mono {
-                    view.mono_mode("cat", 0xe86b5f, "MonoCat");
+                    view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
                 }
                 view
             });
@@ -1340,7 +1340,7 @@ fn mono_reply_divider_waits_for_the_reply_and_disappears_when_a_card_arrives(
 ) {
     let view = cx.new(|_| {
         let mut view = TranscriptView::new();
-        view.mono_mode("cat", 0xe86b5f, "MonoCat");
+        view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
         view
     });
     view.update(cx, |view, cx| {
@@ -1477,7 +1477,7 @@ fn mono_notifications_show_only_the_final_message_live_and_after_reload(cx: &mut
         for tools in [false, true] {
             let view = cx.new(|_| {
                 let mut view = TranscriptView::new();
-                view.mono_mode("cat", 0xe86b5f, "MonoCat");
+                view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
                 view
             });
             let (source, opening, progress, answer, report) = view.update(cx, |view, cx| {
@@ -1572,7 +1572,7 @@ fn mono_notifications_show_only_the_final_message_live_and_after_reload(cx: &mut
 
             let reloaded = cx.new(|_| {
                 let mut view = TranscriptView::new();
-                view.mono_mode("cat", 0xe86b5f, "MonoCat");
+                view.mono_mode("cat", 0xe86b5f, "MonoCat", cards::stub());
                 view
             });
             reloaded.update(cx, |view, cx| {
@@ -3303,6 +3303,31 @@ fn a_released_history_keeps_no_live_phase_windows(cx: &mut TestAppContext) {
             view.visible(false, cx);
             assert!(view.suspend_history(cx));
             assert!(view.indexed.phase_scrolls.is_empty());
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_growing_activity_keeps_the_view_and_its_rows(cx: &mut TestAppContext) {
+    let window = chat_mode(cx, false);
+    window
+        .update(cx, |view, _, cx| {
+            view.document = true;
+            view.set_activity(vec![tool(0, true), tool(1, true)], cx);
+        })
+        .unwrap();
+    render(window, cx);
+    window
+        .update(cx, |view, _, cx| {
+            let generation = view.history_generation;
+            view.set_activity(vec![tool(0, true), tool(1, true), tool(2, false)], cx);
+            assert_eq!(view.source.len(), 3);
+            assert_eq!(
+                view.history_generation, generation,
+                "an appended step patches the rows instead of replacing them"
+            );
+            view.set_activity(vec![tool(0, true)], cx);
+            assert_eq!(view.source.len(), 1, "a shorter list replaces the rows");
         })
         .unwrap();
 }

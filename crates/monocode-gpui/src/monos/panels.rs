@@ -1726,16 +1726,30 @@ impl Monos {
             }
             hasher.finish()
         };
-        if self.activity.as_ref().is_none_or(|(old, _)| *old != key) {
-            let rows = steps().cloned().collect::<Vec<_>>();
-            self.activity = Some((
-                key,
-                cx.new(|cx| crate::transcript::TranscriptView::activity(rows, cx)),
-            ));
+        let turn = self.activity_turn.unwrap();
+        match &mut self.activity {
+            Some(shown) if shown.mono == mono.id && shown.turn == turn => {
+                if shown.key != key {
+                    shown.key = key;
+                    let rows = steps().cloned().collect::<Vec<_>>();
+                    shown
+                        .view
+                        .update(cx, |view, cx| view.set_activity(rows, cx));
+                }
+            }
+            _ => {
+                let rows = steps().cloned().collect::<Vec<_>>();
+                self.activity = Some(Activity {
+                    mono: mono.id.clone(),
+                    turn,
+                    key,
+                    view: cx.new(|cx| crate::transcript::TranscriptView::activity(rows, cx)),
+                });
+            }
         }
         div()
             .size_full()
-            .child(self.activity.as_ref().unwrap().1.clone())
+            .child(self.activity.as_ref().unwrap().view.clone())
             .into_any_element()
     }
     pub(super) fn settings_modal(

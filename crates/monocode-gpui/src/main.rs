@@ -45,6 +45,7 @@ mod inbox;
 mod ink_field;
 mod input;
 mod js_service;
+mod link_menu;
 mod markdown;
 mod markdown_model;
 #[cfg(target_os = "macos")]

@@ -1,13 +1,11 @@
 //! SkillsPage's independently scrolling document, without chat alignment or fades.
 use crate::ui::icon;
 use crate::{
-    markdown::{self, MarkdownRow, Part, Tone},
-    markdown_model,
+    markdown::{self, MarkdownRow},
     theme::*,
 };
 use gpui::{
-    AnyElement, Context, ListAlignment, ListState, Render, Role, SharedString, Window, div, list,
-    prelude::*, px,
+    AnyElement, Context, ListAlignment, ListState, Render, Role, Window, div, list, prelude::*, px,
 };
 use std::sync::Arc;
 
@@ -19,12 +17,14 @@ pub(super) struct DocumentData {
 impl DocumentData {
     /// Run on the file-reading worker, once per selected file.
     pub fn new(text: String) -> Arc<Self> {
-        let (metadata, body) = frontmatter(&text);
-        let rows = markdown_model::parse_full(body)
-            .blocks
-            .iter()
-            .flat_map(|block| markdown::rows(&block.block))
-            .collect();
+        let (metadata, body) = match monocode_core::skills::split_frontmatter(&text) {
+            Some((metadata, Some(body))) => (Some(metadata), body),
+            _ => (None, text.as_str()),
+        };
+        let mut rows = markdown::document_rows(body, None, false);
+        if let Some(first) = rows.first_mut() {
+            first.gap = 16.;
+        }
         let lines: Vec<_> = text.split_inclusive('\n').collect();
         let source = lines.chunks(24).map(|lines| lines.concat()).collect();
         Arc::new(Self {
@@ -151,44 +151,12 @@ impl SkillDocument {
         }
         let at = ix - usize::from(self.data.metadata.is_some());
         let row = &self.data.rows[at];
-        let id: SharedString = format!("skill-document-row-{at}").into();
-        let body = match &row.part {
-            Part::Code { fence, lines } => div()
-                .id(id.clone())
-                .overflow_x_scroll()
-                .rounded_lg()
-                .border_1()
-                .border_color(content(0.1))
-                .bg(content(0.03))
-                .py_2()
-                .child(markdown::code_lines(fence, lines.clone(), None, None, None))
-                .into_any_element(),
-            _ => markdown::body(row, id, Tone::Normal, None, None, None),
-        };
         frame
-            .pt(px(if at == 0 { 16. } else { row.gap }))
-            .child(
-                div()
-                    .flex()
-                    .min_w_0()
-                    .gap_2()
-                    .pl(px(row.indent as f32 * 16.))
-                    .when(row.quote > 0, |d| {
-                        d.border_l_2().border_color(content(0.15)).pl_3()
-                    })
-                    .when_some(row.marker.clone(), |d, marker| {
-                        d.child(
-                            div()
-                                .w_4()
-                                .flex_shrink_0()
-                                .text_color(content(0.7))
-                                .text_size(px(14.))
-                                .line_height(px(24.))
-                                .child(marker),
-                        )
-                    })
-                    .child(div().min_w_0().flex_1().child(body)),
-            )
+            .child(markdown::document_row(
+                row,
+                format!("skill-document-row-{at}").into(),
+                None,
+            ))
             .into_any_element()
     }
 }
@@ -218,27 +186,6 @@ impl Render for SkillDocument {
     }
 }
 
-fn frontmatter(text: &str) -> (Option<&str>, &str) {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let Some(first_end) = text.find('\n') else {
-        return (None, text);
-    };
-    if text[..first_end].trim_end_matches('\r') != "---" {
-        return (None, text);
-    }
-    let mut at = first_end + 1;
-    for line in text[at..].split_inclusive('\n') {
-        if matches!(line.trim_end_matches(['\r', '\n']), "---" | "...") {
-            return (
-                Some(text[first_end + 1..at].trim_end_matches(['\r', '\n'])),
-                &text[at + line.len()..],
-            );
-        }
-        at += line.len();
-    }
-    (None, text)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,10 +195,14 @@ mod tests {
             "\u{feff}---\r\nname: review\r\n...\r\n# Review\n\nInstructions".into(),
         );
         assert_eq!(data.metadata.as_deref(), Some("name: review"));
-        assert!(matches!(data.rows[0].part, Part::Text { heading: 1, .. }));
+        assert!(matches!(
+            data.rows[0].part,
+            markdown::Part::Text { heading: 1, .. }
+        ));
         let view = SkillDocument::new(data, false);
         assert!(!view.metadata_open);
         assert_eq!(view.list.logical_scroll_top().item_ix, 0);
-        assert!(frontmatter("---\nunterminated").0.is_none());
+        let unterminated = DocumentData::new("---\nunterminated".into());
+        assert!(unterminated.metadata.is_none());
     }
 }

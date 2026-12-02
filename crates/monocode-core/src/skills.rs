@@ -478,18 +478,31 @@ fn utf8_prefix(bytes: Vec<u8>) -> Option<String> {
     }
 }
 
+/// The front matter that opens a skill file, and the body after it. A block
+/// closes at a line that is `---` or `...`; a file read only as far as a
+/// prefix can end inside it, which leaves the body out.
+pub fn split_frontmatter(text: &str) -> Option<(&str, Option<&str>)> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let first_end = text.find('\n').unwrap_or(text.len());
+    if text[..first_end].trim_end_matches('\r') != "---" {
+        return None;
+    }
+    let start = (first_end + 1).min(text.len());
+    let mut at = start;
+    for line in text[start..].split_inclusive('\n') {
+        if matches!(line.trim_end_matches(['\r', '\n']), "---" | "...") {
+            let yaml = text[start..at].trim_end_matches(['\r', '\n']);
+            return Some((yaml, Some(&text[at + line.len()..])));
+        }
+        at += line.len();
+    }
+    Some((text[start..].trim_end_matches(['\r', '\n']), None))
+}
+
 fn parse_frontmatter(text: &str, fallback: &str) -> (String, String) {
-    let trimmed = text.trim_start_matches('\u{feff}');
-    let Some(rest) = trimmed.strip_prefix("---") else {
+    let Some((yaml, _)) = split_frontmatter(text) else {
         return (fallback.to_string(), String::new());
     };
-    let rest = rest.strip_prefix('\r').unwrap_or(rest);
-    let rest = rest.strip_prefix('\n').unwrap_or(rest);
-    let end = rest
-        .find("\n---")
-        .or_else(|| rest.find("\r\n---"))
-        .unwrap_or(rest.len());
-    let yaml = &rest[..end];
 
     let mut name: Option<String> = None;
     let mut description = String::new();
@@ -709,6 +722,17 @@ mod tests {
         );
         assert_eq!(name, "review-pr");
         assert_eq!(desc, "Review pull requests. Use when asked to review.");
+    }
+
+    #[test]
+    fn the_front_matter_ends_at_a_marker_line_and_a_cut_file_keeps_what_it_has() {
+        let (yaml, body) = split_frontmatter("\u{feff}---\r\nname: a\r\n...\r\n# Body").unwrap();
+        assert_eq!((yaml, body), ("name: a", Some("# Body")));
+        let (yaml, body) = split_frontmatter("---\nname: a\ndescription: cut").unwrap();
+        assert_eq!((yaml, body), ("name: a\ndescription: cut", None));
+        assert!(split_frontmatter("# no yaml\n---\nx\n---\n").is_none());
+        let (name, _) = parse_frontmatter("---\nname: cut-off\ndescription: >\n  Long", "f");
+        assert_eq!(name, "cut-off");
     }
 
     #[test]

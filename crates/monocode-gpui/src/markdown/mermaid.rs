@@ -117,7 +117,7 @@ fn raster_scale(width: f32, height: f32, device_scale: f32) -> f32 {
 pub(super) struct Diagram {
     pub id: SharedString,
     pub fence: Arc<Fence>,
-    pub selection: Option<TextSelection>,
+    pub selection: Option<Selection>,
 }
 
 #[derive(Default)]
