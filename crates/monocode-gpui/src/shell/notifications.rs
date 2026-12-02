@@ -167,7 +167,9 @@ impl Shell {
             self.forget_notification_session(id, cx);
             return;
         };
-        self.ensure_linked_polling(cx);
+        if github_activity::has_linked_item(&view.read(cx).summary) {
+            self.ensure_linked_polling(cx);
+        }
         self.update_chat_inputs(&view, cx);
         let chat = view.read(cx);
         if chat.responding() {
@@ -413,9 +415,7 @@ impl Shell {
     }
 
     pub(super) fn ensure_linked_polling(&mut self, cx: &mut Context<Self>) {
-        if self.notification_state.linked_seen_ready
-            && !self.notification_state.linked_poll_active
-            && self.has_linked_sessions(cx)
+        if self.notification_state.linked_seen_ready && !self.notification_state.linked_poll_active
         {
             self.notification_state.linked_poll_active = true;
             self.wake_linked_activity(cx);
@@ -558,6 +558,9 @@ impl Shell {
                 .update(cx, |notices, _| notices.remove_session(id));
         }
         for view in views {
+            if github_activity::has_linked_item(&view.read(cx).summary) {
+                self.ensure_linked_polling(cx);
+            }
             self.update_chat_inputs(&view, cx);
         }
         self.sync_dock_badge();

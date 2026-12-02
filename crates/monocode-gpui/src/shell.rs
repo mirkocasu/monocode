@@ -1446,7 +1446,11 @@ impl Shell {
                         this.refresh_session_mark(id, cx);
                         if archived {
                             this.finish_linked_cleanup(id, true, cx);
-                        } else {
+                        } else if this
+                            .session_summaries
+                            .get(&id)
+                            .is_some_and(crate::notifications::github_activity::has_linked_item)
+                        {
                             this.ensure_linked_polling(cx);
                         }
                         if archived && this.workspace.tab_of(id).is_some() {

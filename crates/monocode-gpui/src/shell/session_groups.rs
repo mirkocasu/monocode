@@ -1778,7 +1778,11 @@ impl Shell {
         if let Some(session) = self.sessions.get(&id) {
             session.update(cx, |s, _| s.summary.work_item = item.clone());
         }
-        if item.is_some() {
+        if self
+            .session_summaries
+            .get(&id)
+            .is_some_and(crate::notifications::github_activity::has_linked_item)
+        {
             self.ensure_linked_polling(cx);
         }
         self.remote_write("link the session", cx, move |s| {

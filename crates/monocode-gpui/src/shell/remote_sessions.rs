@@ -101,8 +101,11 @@ impl Shell {
                                 this.forget_notification_session(id, cx);
                             }
                         }
+                        let mut has_linked = false;
                         for (summary, running, waiting, draft) in summaries {
                             let id = summary.id;
+                            has_linked |=
+                                crate::notifications::github_activity::has_linked_item(&summary);
                             changed |= this.remote_marks.insert(id, (running, waiting))
                                 != Some((running, waiting));
                             changed |= if draft {
@@ -133,7 +136,9 @@ impl Shell {
                         }
                         if changed {
                             this.sync_reminder_notices(cx);
-                            this.ensure_linked_polling(cx);
+                            if has_linked {
+                                this.ensure_linked_polling(cx);
+                            }
                             if this.workspace.project == project {
                                 this.refresh_sidebar_structure(cx);
                                 this.invalidate_chrome(cx);
