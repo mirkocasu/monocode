@@ -188,8 +188,12 @@ pub(crate) struct Inbox {
     refresh_queued: bool,
     notifications: model::NotificationTracker,
     last_refresh: Instant,
+    /// Whether a view-state change still needs to be written.
+    save_dirty: bool,
     /// The write of the view state that is waiting out its delay.
-    save_task: Option<gpui::Task<()>>,
+    save_timer: Option<gpui::Task<()>>,
+    /// Signals when the active background write has finished.
+    save_in_flight: Option<async_channel::Receiver<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -230,7 +234,7 @@ fn merge(previous: &Snapshot, mut fresh: Snapshot) -> Snapshot {
     if kept {
         fresh
             .items
-            .sort_by_key(|item| std::cmp::Reverse(item.updated_ms()));
+            .sort_by_cached_key(|item| std::cmp::Reverse(item.updated_ms()));
     }
     fresh
 }
@@ -325,16 +329,25 @@ impl Inbox {
             cx.new(|cx| Input::field("API token", "Personal access token", content(0.4), cx));
         let diff_view = cx.new(DiffView::new);
         let subscriptions = vec![
-            // A write still waiting out its delay is made now: quitting would
-            // drop it with the read marks it carries.
-            cx.on_app_quit(|this, _| {
-                let pending = this
-                    .save_task
-                    .take()
-                    .map(|_| (this.state.clone(), this.store.clone()));
+            // Wait for any active background write, then flush dirty state so
+            // quitting never drops read marks or reorders writes.
+            cx.on_app_quit(|this, cx| {
+                this.save_timer.take();
+                let in_flight = this.save_in_flight.take();
+                let pending = this.save_dirty.then(|| {
+                    this.save_dirty = false;
+                    (this.state.clone(), this.store.clone())
+                });
+                let bg = cx.background_executor().clone();
                 async move {
+                    if let Some(in_flight) = in_flight {
+                        let _ = in_flight.recv().await;
+                    }
                     if let Some((state, store)) = pending {
-                        let _ = locked(&store).and_then(|db| state.save(&db));
+                        bg.spawn(async move {
+                            let _ = locked(&store).and_then(|db| state.save(&db));
+                        })
+                        .await;
                     }
                 }
             }),
@@ -473,7 +486,9 @@ impl Inbox {
             refresh_queued: false,
             notifications: model::NotificationTracker::default(),
             last_refresh: Instant::now(),
-            save_task: None,
+            save_dirty: false,
+            save_timer: None,
+            save_in_flight: None,
             _subscriptions: subscriptions,
         }
     }
@@ -690,31 +705,51 @@ impl Inbox {
     /// Writes the view state a moment later, off the UI thread: it changes on
     /// every selection, and a write waits for the store, which workers share.
     fn save(&mut self, cx: &mut Context<Self>) {
-        if self.save_task.is_some() {
+        self.save_dirty = true;
+        if self.save_timer.is_some() || self.save_in_flight.is_some() {
             return;
         }
-        self.save_task = Some(cx.spawn(async move |this, cx| {
+        self.save_timer = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
-            let Ok((state, store)) = this.update(cx, |this, _| {
-                // Dropping the task would cancel this very write.
-                if let Some(task) = this.save_task.take() {
-                    task.detach();
+            let _ = this.update(cx, |this, cx| {
+                this.save_timer = None;
+                if this.save_dirty && this.save_in_flight.is_none() {
+                    this.flush_save(cx);
                 }
-                (this.state.clone(), this.store.clone())
-            }) else {
+            });
+        }));
+    }
+
+    fn flush_save(&mut self, cx: &mut Context<Self>) {
+        self.save_dirty = false;
+        let state = self.state.clone();
+        let store = self.store.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        let (done_tx, done_rx) = async_channel::bounded(1);
+        self.save_in_flight = Some(done_rx);
+        cx.background_executor()
+            .spawn(async move {
+                let result = locked(&store).and_then(|db| state.save(&db));
+                let _ = tx.send(result).await;
+                drop(done_tx);
+            })
+            .detach();
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
                 return;
             };
-            let result = cx
-                .background_executor()
-                .spawn(async move { locked(&store).and_then(|db| state.save(&db)) })
-                .await;
-            if let Err(error) = result {
-                let _ = this.update(cx, |this, cx| {
+            let _ = this.update(cx, |this, cx| {
+                this.save_in_flight = None;
+                if let Err(error) = result {
                     this.error = Some(error);
                     cx.notify();
-                });
-            }
-        }));
+                }
+                if this.save_dirty {
+                    this.save(cx);
+                }
+            });
+        })
+        .detach();
     }
     fn visible_items(&self, cx: &App) -> Vec<Item> {
         self.visible_indices(cx)
@@ -1481,6 +1516,65 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_change_while_saving_flushes_in_order_on_quit(cx: &mut TestAppContext) {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let store: crate::runtime::Database = Arc::new(Mutex::new(store));
+        let shared = store.clone();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| {
+                    Inbox::new_inner(
+                        store,
+                        cx.new(|_| InboxService::default()),
+                        vec![],
+                        PathBuf::from("/private/tmp/inbox-p48-inflight"),
+                        false,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        let (gate_tx, gate_rx) = async_channel::bounded::<()>(1);
+        let (done_tx, done_rx) = async_channel::bounded::<()>(1);
+        let stale_store = shared.clone();
+        cx.background_executor
+            .spawn(async move {
+                let _ = gate_rx.recv().await;
+                let mut stale = ViewState::default();
+                stale.seen.mark(&item("github", 1, "2026-01-01T00:00:00Z"));
+                let _ = locked(&stale_store).and_then(|db| stale.save(&db));
+                drop(done_tx);
+            })
+            .detach();
+        window
+            .update(cx, |inbox, _, cx| {
+                inbox.save_in_flight = Some(done_rx);
+                inbox.mark_seen(&item("github", 1, "2026-01-01T00:00:00Z"), cx);
+                inbox.mark_seen(&item("github", 2, "2026-01-01T00:00:00Z"), cx);
+                assert!(inbox.save_timer.is_none(), "waits for the active write");
+                assert!(inbox.save_dirty);
+            })
+            .unwrap();
+        // Unblocks the in-flight write once shutdown polls background work.
+        cx.background_executor
+            .spawn(async move {
+                let _ = gate_tx.send(()).await;
+            })
+            .detach();
+        cx.update(|cx| cx.shutdown());
+        let saved = shared
+            .lock()
+            .unwrap()
+            .setting("native-inbox-state")
+            .unwrap()
+            .expect("latest state written after in-flight save");
+        let state: ViewState = serde_json::from_str(&saved).unwrap();
+        assert_eq!(state.seen.items.len(), 2);
+    }
+
+    #[gpui::test]
     fn the_unread_count_follows_the_snapshot_and_the_marks(cx: &mut TestAppContext) {
         let window = open(cx);
         window
@@ -1619,6 +1713,19 @@ mod tests {
                 assert!(!inbox.refresh_queued);
                 inbox.refresh(cx);
                 assert!(inbox.refresh_queued, "a refresh after a change still waits");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn opening_with_fresh_answered_rows_starts_no_fetch(cx: &mut TestAppContext) {
+        let window = open(cx);
+        window
+            .update(cx, |inbox, _, cx| {
+                inbox.snapshot = connected(&["github"]);
+                inbox.last_refresh = Instant::now();
+                inbox.refresh_on_open(cx);
+                assert!(!inbox.loading, "fresh answered rows need no refetch");
             })
             .unwrap();
     }
