@@ -244,6 +244,7 @@ impl TranscriptView {
             retained.frame = self.measurements.frame;
             let height = retained.height;
             self.measurements.rows.insert(ix, height);
+            #[cfg(feature = "dev")]
             if verify_heights() {
                 self.verify_height(ix, height, window, cx);
             }
@@ -435,11 +436,13 @@ pub(super) fn same_content(a: &UiRow, b: &UiRow) -> bool {
 
 /// `MONOCODE_VERIFY_ROW_HEIGHTS=1` re-measures every reused row height and
 /// reports any that changed, to check that nothing resizes rows unnoticed.
+#[cfg(feature = "dev")]
 fn verify_heights() -> bool {
     static VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *VERIFY.get_or_init(|| std::env::var_os("MONOCODE_VERIFY_ROW_HEIGHTS").is_some())
 }
 
+#[cfg(feature = "dev")]
 impl TranscriptView {
     fn verify_height(
         &mut self,

@@ -151,11 +151,15 @@ enum ChromeKind {
 struct Chrome {
     owner: gpui::WeakEntity<Shell>,
     kind: ChromeKind,
+    #[cfg(test)]
     renders: usize,
 }
 impl Render for Chrome {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.renders += 1;
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
         let kind = self.kind;
         self.owner
             .update(cx, |shell, cx| match kind {
@@ -549,6 +553,7 @@ pub(crate) struct Shell {
     save_dirty: bool,
     #[cfg(test)]
     save_flushes: usize,
+    #[cfg(test)]
     pub(crate) render_passes: usize,
     #[cfg(test)]
     scoped_tab_walks: std::cell::Cell<usize>,
@@ -569,7 +574,7 @@ impl Shell {
             .collect::<Vec<_>>();
         let workspace = Workspace::restore(saved.as_deref(), &paths, &cwd);
         let metadata = crate::services::sidebar_metadata(&store, &workspace);
-        let services = crate::services::install(&store, &workspace.preferences, None, cx);
+        let services = crate::services::install(&store, &workspace.preferences, None, false, cx);
         Self::new_with_metadata(store, summaries, workspace, metadata, services, window, cx)
     }
     pub(crate) fn new_with_metadata(
@@ -628,16 +633,19 @@ impl Shell {
         let sidebar_frame = cx.new(|_| Chrome {
             owner: owner.clone(),
             kind: ChromeKind::Sidebar,
+            #[cfg(test)]
             renders: 0,
         });
         let tabs_frame = cx.new(|_| Chrome {
             owner: owner.clone(),
             kind: ChromeKind::Tabs,
+            #[cfg(test)]
             renders: 0,
         });
         let projects_frame = cx.new(|_| Chrome {
             owner,
             kind: ChromeKind::Projects,
+            #[cfg(test)]
             renders: 0,
         });
         let active_kind = summaries
@@ -843,11 +851,12 @@ impl Shell {
             save_dirty: false,
             #[cfg(test)]
             save_flushes: 0,
+            #[cfg(test)]
             render_passes: 0,
             #[cfg(test)]
             scoped_tab_walks: std::cell::Cell::new(0),
         };
-        if !cfg!(test) {
+        if crate::outside::live(cx) {
             this.scan_external_editors(cx);
         }
         this.observe_accounts(cx);
@@ -3915,7 +3924,10 @@ impl Shell {
         if let Some(m) = &self.monos {
             m.read(cx).hide_html(cx);
         }
-        self.render_passes += 1;
+        #[cfg(test)]
+        {
+            self.render_passes += 1;
+        }
         self.read_window_facts(window, cx);
         // State settled while drawing gets no notify, so it syncs after the frame.
         let mut settled = false;
@@ -7337,7 +7349,9 @@ mod tests {
             })
             .unwrap();
     }
-    pub(super) fn window(cx: &mut TestAppContext) -> (WindowHandle<Shell>, i64, i64) {
+    /// The restored workspace as production opens it: only the active tab's
+    /// session is built, the other waits until its tab is shown.
+    pub(super) fn restored_window(cx: &mut TestAppContext) -> (WindowHandle<Shell>, i64, i64) {
         let store = Store::open(std::path::Path::new(":memory:")).unwrap();
         let mut a = store.create("codex", "/work/another-project").unwrap();
         let b = store.create("claude", "/work/monocode").unwrap();
@@ -7368,18 +7382,14 @@ mod tests {
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |window, cx| {
                 cx.new(|cx| {
-                    let mut shell = Shell::new(
+                    Shell::new(
                         store,
                         vec![b, a],
                         "/work/monocode".into(),
                         Some(saved),
                         window,
                         cx,
-                    );
-                    // This shared fixture intentionally exposes both entities to
-                    // interaction tests; production restoration stays lazy.
-                    shell.ensure_session(ids.0, cx);
-                    shell
+                    )
                 })
             })
             .unwrap()
@@ -7387,6 +7397,28 @@ mod tests {
         cx.refresh().unwrap();
         cx.run_until_parked();
         (window, ids.0, ids.1)
+    }
+    /// `restored_window` with the other tab's session built too, for the
+    /// interaction tests that drive both.
+    pub(super) fn window(cx: &mut TestAppContext) -> (WindowHandle<Shell>, i64, i64) {
+        let (window, other, active) = restored_window(cx);
+        window
+            .update(cx, |shell, _, cx| shell.ensure_session(other, cx))
+            .unwrap();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        (window, other, active)
+    }
+    #[gpui::test]
+    fn a_restored_shell_builds_only_the_active_tabs_session(cx: &mut TestAppContext) {
+        let (window, other, active) = restored_window(cx);
+        window
+            .update(cx, |shell, _, _| {
+                assert!(shell.sessions.view(active).is_some());
+                assert!(shell.sessions.view(other).is_none());
+                assert!(shell.workspace.tab_of(other).is_some());
+            })
+            .unwrap();
     }
     #[gpui::test]
     fn leaving_the_original_layout_defaults_to_boxy_only_before_the_notice(

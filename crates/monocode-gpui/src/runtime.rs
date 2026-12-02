@@ -32,19 +32,17 @@ pub(crate) use update::{End, Update, coalesce};
 
 /// Runs a turn's worker, which blocks for the whole turn, on a thread of its
 /// own: a fixed-size background pool would otherwise starve behind long turns.
-/// The test executor drives its tasks deterministically, so tests keep it.
+/// Without the live services the test executor runs it deterministically.
 pub(crate) fn spawn_worker(cx: &gpui::App, work: impl FnOnce() + Send + 'static) {
-    #[cfg(test)]
-    cx.background_executor()
-        .spawn(async move { work() })
-        .detach();
-    #[cfg(not(test))]
-    {
-        let _ = cx;
+    if crate::outside::live(cx) {
         std::thread::Builder::new()
             .name("monocode-turn".into())
             .spawn(work)
             .expect("the turn worker thread starts");
+    } else {
+        cx.background_executor()
+            .spawn(async move { work() })
+            .detach();
     }
 }
 struct TurnInput {
@@ -79,6 +77,7 @@ pub(crate) fn run_turn(
     store: Database,
     cancel: Arc<AtomicBool>,
     tx: async_channel::Sender<Update>,
+    resolve_binary: impl FnOnce(Kind) -> Option<std::path::PathBuf>,
 ) {
     run_turn_using(
         TurnInput {
@@ -91,7 +90,7 @@ pub(crate) fn run_turn(
         store,
         cancel,
         tx,
-        provider::resolve,
+        resolve_binary,
     );
 }
 

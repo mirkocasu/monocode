@@ -17,12 +17,9 @@ impl Conversation {
         }
         let text = self.background_text_model(cx);
         let message = message.to_owned();
+        let outside = crate::outside::get(cx);
         self.start_worktree_naming(cx, move |cwd, cancel| {
-            if cfg!(test) {
-                None
-            } else {
-                naming::generate(text, cwd, &message, cancel)
-            }
+            outside?.worktree_branch(text, cwd, &message, cancel)
         });
     }
 

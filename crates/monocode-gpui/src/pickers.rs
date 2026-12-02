@@ -9,7 +9,7 @@ use gpui::{
 };
 use monocode_core::agent::AccessMode;
 use monocode_core::catalog::{self, Model};
-use monocode_core::provider::{self, Kind};
+use monocode_core::provider::Kind;
 use monocode_core::util::paths::basename;
 use monocode_core::util::paths::is_remote_path;
 
@@ -699,13 +699,16 @@ impl ModelList {
     /// Hide providers whose CLI isn't installed once the probe settles. The
     /// session's own provider always stays.
     fn probe_installed(&mut self, cx: &mut Context<Self>) {
-        if cfg!(test) || self.remote_project.is_some() {
+        let Some(outside) = crate::outside::get(cx) else {
+            return;
+        };
+        if self.remote_project.is_some() {
             return;
         }
         let work = cx.background_executor().spawn(async move {
             Kind::ALL
                 .into_iter()
-                .filter(|kind| monocode_core::provider::resolve(*kind).is_none())
+                .filter(|kind| outside.binary(*kind).is_none())
                 .collect::<Vec<_>>()
         });
         cx.spawn(async move |this, cx| {
@@ -731,14 +734,17 @@ impl ModelList {
         .detach();
     }
     fn discover(&mut self, kind: Kind, cx: &mut Context<Self>) {
-        if cfg!(test) || self.loading.contains(&kind) {
+        let Some(outside) = crate::outside::get(cx) else {
+            return;
+        };
+        if self.loading.contains(&kind) {
             return;
         }
         if let Some(project) = self.remote_project.clone() {
             self.loading = Kind::ALL.to_vec();
             let work = cx
                 .background_executor()
-                .spawn(async move { catalog::remote_catalog_blocking(&project) });
+                .spawn(async move { outside.remote_catalog(&project) });
             cx.spawn(async move |this, cx| {
                 let result = work.await;
                 let _ = this.update(cx, |this, cx| {
@@ -778,10 +784,10 @@ impl ModelList {
         let work = cx.background_executor().spawn({
             let profile = self.profiles.get(&kind).cloned().unwrap_or_default();
             async move {
-                let result = catalog::models_for_blocking(kind, &profile);
+                let result = outside.models(kind, &profile);
                 // Missing is a fact about the binary, not about the message it
                 // produced. Resolve on the worker so the UI never probes paths.
-                let missing = result.is_err() && provider::resolve(kind).is_none();
+                let missing = result.is_err() && outside.binary(kind).is_none();
                 (result, missing)
             }
         });
@@ -1964,6 +1970,61 @@ mod project_picker_tests {
         });
         picker.read_with(cx, |picker, cx| {
             assert_eq!(picker.matches(cx), ["/work/monocode".to_owned()]);
+        });
+    }
+}
+
+#[cfg(test)]
+mod outside_tests {
+    use super::*;
+    use crate::outside::fake::Fake;
+    use std::sync::Arc;
+
+    #[gpui::test]
+    fn the_list_hides_providers_the_machine_lacks_and_loads_its_models(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            crate::outside::install(
+                Arc::new(Fake {
+                    models: vec![Model {
+                        id: "deep".into(),
+                        name: "Deep".into(),
+                        alias_target: None,
+                        efforts: vec![],
+                        default_effort: None,
+                        fast: false,
+                        thinking: false,
+                        default: true,
+                        tiers: vec![],
+                        controls: vec![],
+                    }],
+                    missing: vec![Kind::Claude],
+                    ..Default::default()
+                }),
+                cx,
+            )
+        });
+        let list = cx.update(|cx| {
+            cx.new(|cx| ModelList::new_for(Kind::Codex, None, "/work/app", Default::default(), cx))
+        });
+        cx.run_until_parked();
+        list.read_with(cx, |list, _| {
+            assert_eq!(list.missing, [Kind::Claude]);
+            assert_eq!(list.catalogs.len(), 1);
+            assert_eq!(list.catalogs[0].0, Kind::Codex);
+            assert!(list.loading.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn without_the_outside_services_nothing_is_discovered(cx: &mut gpui::TestAppContext) {
+        let list = cx.update(|cx| {
+            cx.new(|cx| ModelList::new_for(Kind::Codex, None, "/work/app", Default::default(), cx))
+        });
+        cx.run_until_parked();
+        list.read_with(cx, |list, _| {
+            assert!(list.missing.is_empty() && list.catalogs.is_empty());
         });
     }
 }

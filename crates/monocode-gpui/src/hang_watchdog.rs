@@ -39,9 +39,6 @@ pub(crate) fn take_lateness(cx: &mut App) -> Duration {
 }
 
 pub(crate) fn start(directory: PathBuf, cx: &mut App) {
-    if cx.is_test() {
-        return;
-    }
     let epoch = Instant::now();
     let heartbeat = Arc::new(AtomicU64::new(0));
     let beat = heartbeat.clone();

@@ -138,6 +138,7 @@ pub(crate) struct Automations {
     _preferences: Subscription,
     _appearances: Subscription,
     #[cfg(test)]
+    #[cfg(test)]
     pub(crate) renders: usize,
     history: bool,
     advanced: bool,
@@ -197,6 +198,7 @@ impl Automations {
             _filter_subscription: subscription,
             _preferences: preferences,
             _appearances: appearance_changes,
+            #[cfg(test)]
             #[cfg(test)]
             renders: 0,
             history: false,
@@ -926,7 +928,10 @@ impl Render for Automations {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         {
-            self.renders += 1;
+            #[cfg(test)]
+            {
+                self.renders += 1;
+            }
         }
         let query = self.filter.read(cx).text().to_lowercase();
         let visible: Vec<&Automation> = self

@@ -223,7 +223,7 @@ mod tests {
                 let store = crate::store::Database::new(
                     monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
                 );
-                let mut view = Inbox::new_inner(store, cx.new(|_| InboxService::default()), vec![], PathBuf::from("/private/tmp/inbox-regression"), false, window, cx);
+                let mut view = Inbox::new(store, cx.new(|_| InboxService::default()), vec![], PathBuf::from("/private/tmp/inbox-regression"), window, cx);
                 view.list.snapshot.items = vec![item.clone()];
                 view.list.selected = Some(item.key());
                 view.detail.details = Some(Details { body: "Description".into(), ..Default::default() });
@@ -518,12 +518,11 @@ mod tests {
                             monocode_core::store::Store::open(std::path::Path::new(":memory:"))
                                 .unwrap(),
                         );
-                        let mut inbox = Inbox::new_inner(
+                        let mut inbox = Inbox::new(
                             store,
                             cx.new(|_| InboxService::default()),
                             vec![],
                             PathBuf::from("/private/tmp/inbox-regression"),
-                            false,
                             window,
                             cx,
                         );

@@ -807,7 +807,7 @@ impl Shell {
                 && occurred >= self.notification_state.sounds_enabled_at
                 && let Some(cue) = cue
             {
-                crate::sound::play(cue, &crate::services::data_dir(cx));
+                crate::sound::play(cue, cx);
             }
             return;
         }
@@ -853,7 +853,7 @@ impl Shell {
                     )
                     && let Some(cue) = cue
                 {
-                    crate::sound::play(cue, &crate::services::data_dir(cx));
+                    crate::sound::play(cue, cx);
                 }
             });
         })
@@ -1357,10 +1357,7 @@ impl Shell {
         };
         if play_chime {
             // React uses a deduplicated chime, without an OS/banner here.
-            crate::sound::play(
-                crate::sound::Cue::LinkedActivity,
-                &crate::services::data_dir(cx),
-            );
+            crate::sound::play(crate::sound::Cue::LinkedActivity, cx);
         }
         self.notification_state.linked_primed = true;
     }

@@ -246,6 +246,7 @@ mod tests {
             store.clone(),
             Arc::new(AtomicBool::new(true)),
             tx,
+            |_| None,
         );
         let result = rx.try_recv().unwrap();
         assert!(result.finished());
@@ -281,6 +282,7 @@ mod tests {
             store.clone(),
             Arc::new(AtomicBool::new(false)),
             tx,
+            |_| None,
         );
         let result = rx.try_recv().unwrap();
         assert!(result.finished());
@@ -347,6 +349,7 @@ mod tests {
             store.clone(),
             Arc::new(AtomicBool::new(false)),
             tx,
+            |_| None,
         );
         let first = rx.try_recv().unwrap();
         assert!(!first.finished());

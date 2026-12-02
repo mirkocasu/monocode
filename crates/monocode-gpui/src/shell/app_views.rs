@@ -411,7 +411,7 @@ impl Shell {
     pub(super) fn open_automations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prepare_app_view(window, cx);
         // The trigger menu offers the providers the Inbox has connected.
-        if !cfg!(test) {
+        if crate::outside::live(cx) {
             self.ensure_background_inbox(window, cx);
         }
         let fresh = self.automations.is_none();

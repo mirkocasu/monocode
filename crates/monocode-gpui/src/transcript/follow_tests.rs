@@ -704,7 +704,8 @@ fn ordinary_overflow_glides_and_keeps_settling_after_streaming_ends(cx: &mut Tes
     window
         .update(cx, |view, _, cx| {
             view.streaming(false, cx);
-            view.follow.last_frame = Some(Instant::now() - std::time::Duration::from_millis(16));
+            view.follow.last_frame =
+                Some(crate::motion::now(cx) - std::time::Duration::from_millis(16));
         })
         .unwrap();
     render(window, cx);
@@ -757,8 +758,9 @@ fn ordinary_height_collapse_eases_back_and_a_new_prompt_resets_follow(cx: &mut T
         })
         .unwrap();
     window
-        .update(cx, |view, _, _| {
-            view.follow.last_frame = Some(Instant::now() - std::time::Duration::from_millis(16));
+        .update(cx, |view, _, cx| {
+            view.follow.last_frame =
+                Some(crate::motion::now(cx) - std::time::Duration::from_millis(16));
         })
         .unwrap();
     render(window, cx);
@@ -845,7 +847,6 @@ fn input_height_changes_preserve_the_chats_painted_position_and_follow_momentum(
         .update(cx, |chat, _, cx| {
             let text = chat.input.update(cx, |input, cx| input.take(cx)).unwrap();
             chat.transcript.update(cx, |view, cx| {
-                view.follow.frame_elapsed = Some(0.);
                 view.streaming(true, cx);
                 view.patch(2, vec![row("user", &text), row("assistant", "")], cx);
             });
@@ -869,10 +870,11 @@ fn input_height_changes_preserve_the_chats_painted_position_and_follow_momentum(
     );
     let mut previous = entering;
     for _ in 0..12 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
         let offset = window
             .update(cx, |chat, _, cx| {
                 chat.transcript.update(cx, |view, cx| {
-                    view.follow.frame_elapsed = Some(16.);
                     cx.notify();
                     view.follow.offset
                 })
@@ -904,7 +906,6 @@ fn input_height_changes_preserve_the_chats_painted_position_and_follow_momentum(
                 view.streaming(false, cx);
                 view.follow.until = None;
                 view.follow.last_frame = None;
-                view.follow.frame_elapsed = Some(0.);
                 cx.notify();
             });
             cx.notify();

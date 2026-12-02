@@ -85,23 +85,12 @@ impl Inbox {
     pub(crate) fn new(
         store: Database,
         connections: Entity<InboxService>,
-        projects: Vec<PathBuf>,
-        cwd: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::new_inner(store, connections, projects, cwd, true, window, cx)
-    }
-
-    fn new_inner(
-        store: Database,
-        connections: Entity<InboxService>,
         mut projects: Vec<PathBuf>,
         cwd: PathBuf,
-        poll: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let poll = crate::outside::live(cx);
         if !projects.contains(&cwd) {
             projects.push(cwd.clone());
         }
@@ -659,12 +648,11 @@ mod tests {
         cx.update(|cx| {
             cx.open_window(Default::default(), |window, cx| {
                 cx.new(|cx| {
-                    Inbox::new_inner(
+                    Inbox::new(
                         store,
                         cx.new(|_| InboxService::default()),
                         vec![],
                         PathBuf::from("/private/tmp/inbox-p21"),
-                        false,
                         window,
                         cx,
                     )
@@ -682,12 +670,11 @@ mod tests {
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |window, cx| {
                 cx.new(|cx| {
-                    Inbox::new_inner(
+                    Inbox::new(
                         store,
                         cx.new(|_| InboxService::default()),
                         vec![],
                         PathBuf::from("/private/tmp/inbox-p48"),
-                        false,
                         window,
                         cx,
                     )
@@ -726,12 +713,11 @@ mod tests {
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |window, cx| {
                 cx.new(|cx| {
-                    Inbox::new_inner(
+                    Inbox::new(
                         store,
                         cx.new(|_| InboxService::default()),
                         vec![],
                         PathBuf::from("/private/tmp/inbox-p48-quit"),
-                        false,
                         window,
                         cx,
                     )
@@ -763,12 +749,11 @@ mod tests {
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |window, cx| {
                 cx.new(|cx| {
-                    Inbox::new_inner(
+                    Inbox::new(
                         store,
                         cx.new(|_| InboxService::default()),
                         vec![],
                         PathBuf::from("/private/tmp/inbox-p48-inflight"),
-                        false,
                         window,
                         cx,
                     )

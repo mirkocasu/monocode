@@ -3388,3 +3388,25 @@ fn a_chat_change_tells_the_shell_which_chat_changed(cx: &mut TestAppContext) {
     });
     assert_eq!(seen.lock().unwrap().as_slice(), [Some(chat)]);
 }
+
+#[gpui::test]
+fn monos_of_an_in_memory_store_share_one_folder_under_the_data_dir(cx: &mut TestAppContext) {
+    let make = |cx: &mut TestAppContext| {
+        let store =
+            crate::store::Database::new(Store::open(std::path::Path::new(":memory:")).unwrap());
+        cx.new(|cx| {
+            Monos::new(
+                store,
+                gpui::WeakEntity::new_invalid(),
+                crate::settings::Preferences::default(),
+                None,
+                crate::ui::AnchorSlot::default(),
+                cx,
+            )
+        })
+    };
+    let (first, second) = (make(cx), make(cx));
+    let expected = cx.update(|cx| crate::services::data_dir(cx).join("monos"));
+    first.read_with(cx, |monos, _| assert_eq!(monos.root, expected));
+    second.read_with(cx, |monos, _| assert_eq!(monos.root, expected));
+}

@@ -321,15 +321,14 @@ impl Conversation {
         let Some(models) = menu.models.get(&provider).cloned() else {
             return;
         };
-        // UI tests drive completion explicitly, without starting real CLIs.
-        if cfg!(test) {
+        let Some(outside) = crate::outside::get(cx) else {
             return;
-        }
+        };
         let profile = menu.profiles.get(&provider).cloned().unwrap_or_default();
         let request = self.response_menu.request;
         let work = cx
             .background_executor()
-            .spawn(async move { catalog::models_for_blocking(provider, &profile) });
+            .spawn(async move { outside.models(provider, &profile) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {

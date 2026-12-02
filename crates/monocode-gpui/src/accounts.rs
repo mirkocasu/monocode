@@ -78,21 +78,18 @@ pub(crate) fn install(store: Database, cx: &mut App) {
         return;
     }
     let (root, book, load_error) = load_from_store(&store);
-    #[cfg(test)]
     let root = root.or_else(|| {
-        load_error.is_none().then(|| {
-            std::env::temp_dir().join(format!(
-                "monocode-test-accounts-{}",
-                monocode_core::util::ids::new_id()
-            ))
-        })
+        load_error
+            .is_none()
+            .then(|| crate::services::data_dir(cx).join("accounts"))
     });
+    let live = crate::outside::live(cx);
     let data = cx.new(|cx| {
-        #[cfg(test)]
-        let mut entity =
-            AccountData::new_with_fetchers(root, book, load_error, store, None, None, cx);
-        #[cfg(not(test))]
-        let mut entity = AccountData::new(root, book, load_error, store, cx);
+        let mut entity = if live {
+            AccountData::new(root, book, load_error, store, cx)
+        } else {
+            AccountData::new_with_fetchers(root, book, load_error, store, None, None, cx)
+        };
         entity.error = entity.load_error.clone();
         entity
     });

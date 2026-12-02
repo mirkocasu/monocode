@@ -28,6 +28,7 @@ mod editor_scrollbar;
 mod explorer;
 mod file_editor;
 mod file_icons;
+#[cfg(feature = "dev")]
 mod fixtures;
 mod fonts;
 mod frame;
@@ -59,6 +60,7 @@ mod monos;
 mod motion;
 mod notes;
 mod notifications;
+mod outside;
 mod pane_layout;
 mod particle_text;
 mod phase_tile;
@@ -107,8 +109,8 @@ mod workspace;
 mod worktree_switcher;
 
 use gpui::{App, KeyBinding, TitlebarOptions, WindowOptions, actions, point, prelude::*, px, size};
-use monocode_core::{store::Store, transcript::Transcript};
-use std::{path::PathBuf, time::Instant};
+use monocode_core::store::Store;
+use std::path::PathBuf;
 /// libmalloc keeps freed large spans dirty, so startup decodes and image churn
 /// stayed in the footprint. mimalloc 2 returns them; 3 retains churn too.
 #[cfg(target_os = "macos")]
@@ -249,9 +251,8 @@ fn main() {
         return;
     }
     let mut args = std::env::args().skip(1);
-    let mut fixture = false;
-    let mut chat_fixture = false;
-    let mut visual_fixture = false;
+    #[cfg(feature = "dev")]
+    let mut seeds = fixtures::Seeds::default();
     // Development stays separate; release builds use the installed app's data.
     let mut use_monocode = bundle_uses_monocode_data().unwrap_or(!cfg!(debug_assertions));
     let mut monocode_db = monocode_core::store::monocode_database();
@@ -260,9 +261,12 @@ fn main() {
     let mut cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--fixture" => fixture = true,
-            "--chat-fixture" => chat_fixture = true,
-            "--visual-fixture" => visual_fixture = true,
+            #[cfg(feature = "dev")]
+            "--fixture" => seeds.stress = true,
+            #[cfg(feature = "dev")]
+            "--chat-fixture" => seeds.chat = true,
+            #[cfg(feature = "dev")]
+            "--visual-fixture" => seeds.visual = true,
             "--dev-data" => use_monocode = false,
             "--monocode-data" => use_monocode = true,
             "--monocode-db" => {
@@ -275,8 +279,13 @@ fn main() {
                 cwd = PathBuf::from(args.next().expect("--cwd needs a path"));
             }
             "--help" | "-h" => {
+                const FIXTURE_HELP: &str = if cfg!(feature = "dev") {
+                    "\n--fixture, --chat-fixture and --visual-fixture add local samples to isolated development data only."
+                } else {
+                    ""
+                };
                 println!(
-                    "monocode-gpui [--cwd PATH] [--dev-data | --monocode-data | --monocode-db PATH]\nDevelopment builds use a separate database; release builds use the installed MonoCode database.\n--dev-data opens an isolated development database using Monocode's existing schema.\n--monocode-data opens the existing desktop monocode.db directly.\n--monocode-db PATH opens a specific desktop database.\n--fixture, --chat-fixture and --visual-fixture add local samples to isolated development data only.\nvisual docs prints the native visual SDK reference.\nvisual check/show --input FILE validates or publishes native session visuals.\nvisual-mcp runs the session visual tool server over standard input/output.\n--check-data validates and lists the selected store read-only, then exits."
+                    "monocode-gpui [--cwd PATH] [--dev-data | --monocode-data | --monocode-db PATH]\nDevelopment builds use a separate database; release builds use the installed MonoCode database.\n--dev-data opens an isolated development database using Monocode's existing schema.\n--monocode-data opens the existing desktop monocode.db directly.\n--monocode-db PATH opens a specific desktop database.{FIXTURE_HELP}\nvisual docs prints the native visual SDK reference.\nvisual check/show --input FILE validates or publishes native session visuals.\nvisual-mcp runs the session visual tool server over standard input/output.\n--check-data validates and lists the selected store read-only, then exits."
                 );
                 return;
             }
@@ -286,7 +295,8 @@ fn main() {
             }
         }
     }
-    if use_monocode && (fixture || chat_fixture || visual_fixture) {
+    #[cfg(feature = "dev")]
+    if use_monocode && seeds.any() {
         eprintln!(
             "Fixtures require --dev-data; they cannot be written into your Monocode database."
         );
@@ -378,43 +388,12 @@ fn main() {
                 monocode_core::util::env::home().map_or(cwd, |home| home.display().to_string())
             })
     };
-    if fixture {
-        let s = db.create("codex", &cwd).expect("create fixture");
-        db.title(s.id, "Scroll lab · 10,000 messages").unwrap();
-        let mut t = Transcript::default();
-        let started = Instant::now();
-        for i in 0..10_000 {
-            t.begin(if i % 2 == 0 {
-                monocode_core::transcript::Role::User
-            } else {
-                monocode_core::transcript::Role::Assistant
-            });
-            t.append(&format!("Message {i:05} · Native transcript stress fixture.\nUnicode stays intact: 🙂 漢字 café. Scroll up while another session streams.\nThis message is local fixture data; sending resumes a new real provider conversation."));
-        }
-        db.write_rows(s.id, 0, &t.rows).unwrap();
-        eprintln!("Seeded {} rows in {:?}", t.rows.len(), started.elapsed());
-    }
-    if chat_fixture {
-        let s = db.create("codex", &cwd).expect("create chat fixture");
-        db.title(s.id, "Native chat · Markdown and tools").unwrap();
-        db.write_rows(s.id, 0, &fixtures::chat().rows).unwrap();
-    }
-    if visual_fixture {
-        let s = db.create("codex", &cwd).expect("create visual fixture");
-        db.title(s.id, "Native visuals · Controls, charts and 3D")
-            .unwrap();
-        db.write_rows(s.id, 0, &fixtures::visuals().rows).unwrap();
-        let s = db
-            .create("claude", &cwd)
-            .expect("create visual story fixture");
-        db.title(s.id, "Native visuals · Charts inside an answer")
-            .unwrap();
-        db.write_rows(s.id, 0, &fixtures::visual_story().rows)
-            .unwrap();
-    }
+    #[cfg(feature = "dev")]
+    let seeded = seeds.seed(&db, &cwd);
+    #[cfg(not(feature = "dev"))]
+    let seeded = false;
     // The fixtures add sessions, so only an unseeded store reuses the first read.
-    let mut sessions = match saved_sessions.filter(|_| !(fixture || chat_fixture || visual_fixture))
-    {
+    let mut sessions = match saved_sessions.filter(|_| !seeded) {
         Some(sessions) => sessions,
         None => db.sessions().expect("read native sessions"),
     };
@@ -443,7 +422,8 @@ fn main() {
             #[cfg(debug_assertions)]
             dev_reload::install(cx);
             image_memory::init(cx);
-            let services = services::install(&db, &workspace.preferences, Some(title_raster), cx);
+            let services =
+                services::install(&db, &workspace.preferences, Some(title_raster), true, cx);
             #[cfg(target_os = "macos")]
             memory_log::start(cx);
             frame_log::start(cx);
@@ -560,35 +540,7 @@ fn main() {
 #[cfg(test)]
 mod native_tests {
     use super::*;
-    use crate::{input, transcript::TranscriptView};
-    use gpui::{Bounds, Context, Entity, Render, StyleRefinement, Window, WindowBounds, div};
-    use gpui::{EntityInputHandler, ListOffset, TestAppContext, point};
-    use monocode_core::transcript::Role as RowRole;
-    use monocode_core::transcript::Row;
-    struct Surface {
-        transcript: Entity<TranscriptView>,
-        input: Entity<input::Input>,
-    }
-    impl Render for Surface {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .flex()
-                .flex_col()
-                .size_full()
-                .child(
-                    div().flex_1().min_h_0().child(
-                        self.transcript
-                            .clone()
-                            .cached(StyleRefinement::default().size_full()),
-                    ),
-                )
-                .child(
-                    self.input
-                        .clone()
-                        .cached(StyleRefinement::default().w_full().h(px(76.))),
-                )
-        }
-    }
+
     #[test]
     fn bundle_plist_selects_the_data_mode() {
         let plist = |mode: &str| {
@@ -598,85 +550,5 @@ mod native_tests {
         assert_eq!(plist_data_mode(&plist("dev-data")), Some(false));
         assert_eq!(plist_data_mode(&plist("other")), None);
         assert_eq!(plist_data_mode("<dict></dict>"), None);
-    }
-    #[gpui::test]
-    fn long_history_virtualizes_and_typing_does_not_rebuild_it(cx: &mut TestAppContext) {
-        let window = cx.update(|cx| {
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        point(px(0.), px(0.)),
-                        size(px(900.), px(700.)),
-                    ))),
-                    ..Default::default()
-                },
-                |_, cx| {
-                    cx.new(|cx| {
-                        let transcript = cx.new(|_| TranscriptView::new());
-                        let mut history = Transcript::default();
-                        for _ in 0..10_000 {
-                            history.begin(RowRole::Assistant);
-                            history.append("A bounded block of text.\nA second line.");
-                        }
-                        transcript.update(cx, |v, cx| v.patch(0, history.rows, cx));
-                        Surface {
-                            transcript,
-                            input: cx.new(input::Input::new),
-                        }
-                    })
-                },
-            )
-            .unwrap()
-        });
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        let root = window.root(cx).unwrap();
-        let transcript = root.read_with(cx, |v, _| v.transcript.clone());
-        let (passes, rendered) =
-            transcript.read_with(cx, |t, _| (t.render_passes(), t.rendered_count()));
-        assert!(
-            rendered > 0 && rendered < 100,
-            "expected viewport-sized work, rendered {rendered} rows"
-        );
-        window
-            .update(cx, |v, w, cx| {
-                v.input.update(cx, |i, cx| {
-                    i.replace_text_in_range(None, "Typing 🙂 stays local", w, cx)
-                })
-            })
-            .unwrap();
-        cx.run_until_parked();
-        assert_eq!(
-            transcript.read_with(cx, |t, _| t.render_passes()),
-            passes,
-            "typing must not rerender the transcript entity"
-        );
-        window
-            .update(cx, |v, _, cx| {
-                v.transcript.update(cx, |t, cx| {
-                    t.pause_and_scroll_to_for_test(ListOffset {
-                        item_ix: 5000,
-                        offset_in_item: px(7.),
-                    });
-                    let anchor = t.logical_scroll_top_for_test();
-                    t.patch(
-                        9999,
-                        vec![Row {
-                            role: RowRole::Assistant,
-                            text: "Changed streaming tail".into(),
-                            first: true,
-                            sent_at: None,
-                            action: None,
-                        }],
-                        cx,
-                    );
-                    assert_eq!(t.logical_scroll_top_for_test().item_ix, anchor.item_ix);
-                    assert_eq!(
-                        t.logical_scroll_top_for_test().offset_in_item,
-                        anchor.offset_in_item
-                    );
-                });
-            })
-            .unwrap();
     }
 }

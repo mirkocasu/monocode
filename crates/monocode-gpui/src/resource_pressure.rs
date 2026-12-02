@@ -66,8 +66,7 @@ pub(crate) struct ResourceMonitor {
 impl EventEmitter<StopSession> for ResourceMonitor {}
 impl ResourceMonitor {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
-        // Tests drive `observe` directly rather than the machine's load.
-        if !cfg!(test) {
+        if crate::outside::live(cx) {
             let mut last_poll: Option<Instant> = None;
             let sampling = Rc::new(Cell::new(false));
             schedule::every(cx, POLL, Rule::Active, move |this: &mut Self, _, cx| {

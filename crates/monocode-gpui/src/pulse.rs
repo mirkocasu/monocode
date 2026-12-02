@@ -217,9 +217,7 @@ pub(crate) fn running(cx: &App) -> bool {
 /// work that would otherwise draw a frame of its own, such as a streamed
 /// reply's updates, lands in one 30Hz frame whatever is on screen.
 pub(crate) async fn beat(cx: &mut gpui::AsyncApp) {
-    // Tests park the executor without advancing the clock, so a tick would
-    // never come; they apply updates as soon as they arrive.
-    if cfg!(test) {
+    if !cx.update(|cx| crate::outside::live(cx)) {
         return;
     }
     next_beat(cx).await;
