@@ -201,7 +201,7 @@ impl Shell {
     pub(super) fn pane_title(&self, id: i64, cx: &App) -> Option<String> {
         match self.workspace.pane_kind(id) {
             PaneKind::Session => self.sessions.view(id).map(|s| s.read(cx).display_title()),
-            _ => self.side_pane_title(id, cx),
+            PaneKind::Review | PaneKind::Mono | PaneKind::Terminal => self.side_pane_title(id, cx),
         }
     }
     /// The title of a Mono or terminal pane, which no session names.
@@ -806,7 +806,7 @@ impl Shell {
         match self.workspace.pane_kind(id) {
             PaneKind::Mono if self.workspace.active == Some(id) => return,
             PaneKind::Session => {}
-            _ => {
+            PaneKind::Review | PaneKind::Mono | PaneKind::Terminal => {
                 self.open_side_pane(id, window, cx);
                 return;
             }
