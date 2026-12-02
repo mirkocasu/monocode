@@ -236,7 +236,7 @@ impl Conversation {
         self.composer.set_resolved_model(None);
         self.refresh_catalog(cx);
         self.save_settings(cx);
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Summary);
         cx.notify();
     }
     pub(super) fn detect_usage_limit(&mut self, cx: &mut Context<Self>) {
@@ -352,7 +352,7 @@ impl Conversation {
         self.save_settings(cx);
         if self.mono.is_active() {
             cx.emit(UsageResumed);
-            cx.emit(SessionChanged);
+            cx.emit(SessionChanged::Summary);
             cx.notify();
             return;
         }
@@ -361,7 +361,7 @@ impl Conversation {
             Launch::default(),
             cx,
         );
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Busy);
         cx.notify();
     }
     pub(super) fn recover_usage_after_model_change(&mut self, cx: &mut Context<Self>) {
@@ -376,7 +376,7 @@ impl Conversation {
         if self.mono.is_active() {
             cx.emit(UsageResumed);
         }
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Summary);
         cx.notify();
     }
     /// Moves this conversation to another account in place. A limited
@@ -460,7 +460,7 @@ impl Conversation {
                 if limited {
                     this.resume_usage(cx);
                 } else {
-                    cx.emit(SessionChanged);
+                    cx.emit(SessionChanged::Summary);
                     cx.notify();
                 }
             });

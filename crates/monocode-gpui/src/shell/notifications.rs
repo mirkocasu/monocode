@@ -1833,7 +1833,7 @@ mod tests {
                 let chat = shell.sessions[&a].clone();
                 chat.update(cx, |chat, cx| {
                     chat.set_work_item(Some(item));
-                    cx.emit(crate::conversation::SessionChanged);
+                    cx.emit(crate::conversation::SessionChanged::Summary);
                 });
             })
             .unwrap();
@@ -1843,7 +1843,7 @@ mod tests {
                 assert_eq!(shell.notification_state.probe.linked_polls, 1);
                 let chat = shell.sessions[&a].clone();
                 chat.update(cx, |_, cx| {
-                    cx.emit(crate::conversation::SessionChanged);
+                    cx.emit(crate::conversation::SessionChanged::Summary);
                 });
             })
             .unwrap();
@@ -1881,7 +1881,7 @@ mod tests {
         cx.run_until_parked();
         view.update(cx, |chat, cx| {
             chat.settings_mut().worktree_cwd = Some("/work/habit-wt".into());
-            cx.emit(crate::conversation::SessionChanged);
+            cx.emit(crate::conversation::SessionChanged::Worktree);
             cx.emit(crate::conversation::ChooseFolder(
                 crate::ui::AnchorSlot::default(),
             ));

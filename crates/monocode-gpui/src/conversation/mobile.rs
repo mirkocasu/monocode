@@ -105,7 +105,7 @@ impl Conversation {
         if let Some(limit) = &mut self.settings.usage_limit {
             limit.resume_at_reset = enabled;
             self.save_settings(cx);
-            cx.emit(SessionChanged);
+            cx.emit(SessionChanged::Summary);
             cx.notify();
         }
     }
@@ -143,7 +143,7 @@ impl Conversation {
             if !self.turn.busy() {
                 self.pump_follow_ups(cx);
             }
-            cx.emit(SessionChanged);
+            cx.emit(SessionChanged::Queue);
             cx.notify();
             return;
         }
@@ -152,7 +152,7 @@ impl Conversation {
             .input()
             .update(cx, |i, cx| i.set_text(prompt, cx));
         self.send(cx);
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Busy);
     }
 
     /// The phone's model and access sheets. A provider switch is armed as the
@@ -197,7 +197,7 @@ impl Conversation {
         if let Some(access) = access {
             self.menu_choice(&format!("access:{}", access.id()), cx);
         }
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Summary);
         cx.notify();
     }
 

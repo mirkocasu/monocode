@@ -866,3 +866,22 @@ fn the_way_a_turn_ended_decides_whether_the_queue_carries_on(cx: &mut TestAppCon
         })
         .unwrap();
 }
+
+#[gpui::test]
+fn saving_the_follow_up_queue_says_only_the_queue_changed(cx: &mut TestAppContext) {
+    let window = conversation(cx);
+    cx.run_until_parked();
+    let view = window.root(cx).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let _changes = cx.update(|cx| {
+        cx.subscribe(&view, move |_, change: &SessionChanged, _| {
+            log.lock().unwrap().push(*change);
+        })
+    });
+    window
+        .update(cx, |view, _, cx| view.save_follow_ups(cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(seen.lock().unwrap().as_slice(), [SessionChanged::Queue]);
+}

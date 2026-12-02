@@ -112,7 +112,7 @@ impl Conversation {
         if send {
             self.draft_action(true, cx);
         }
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Summary);
     }
     pub(crate) fn save_app_draft(&mut self, prompt: String, cx: &mut Context<Self>) {
         self.composer
@@ -164,7 +164,7 @@ impl Conversation {
         } else {
             self.load(cx);
         }
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Summary);
         Ok(())
     }
     pub(super) fn mono_flush_external(&mut self, cx: &mut Context<Self>) {
@@ -414,7 +414,7 @@ impl Conversation {
         let saved = rows.clone();
         self.transcript.update(cx, |t, cx| t.patch(at, rows, cx));
         self.summary.has_messages = true;
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Summary);
         cx.notify();
         let task = self
             .store
@@ -603,7 +603,7 @@ impl Conversation {
             return Err("Wait for the current reply before changing model settings".into());
         }
         self.menu_choice(id, cx);
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Summary);
         Ok(())
     }
     pub(crate) fn mono_config(
@@ -631,7 +631,7 @@ impl Conversation {
         self.composer.set_resolved_model(None);
         self.refresh_catalog(cx);
         self.save_settings(cx);
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Summary);
         cx.notify();
         Ok(())
     }

@@ -129,7 +129,7 @@ impl Conversation {
                     }
                     Err(error) => this.turn.set_status(error),
                 }
-                cx.emit(SessionChanged);
+                cx.emit(SessionChanged::Summary);
                 cx.notify();
             });
         })

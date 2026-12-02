@@ -75,7 +75,7 @@ impl Conversation {
                     crate::git_status::remember(&cwd, &git);
                     this.git.set_snapshot(Some(git));
                     this.refresh_git(cx);
-                    cx.emit(SessionChanged);
+                    cx.emit(SessionChanged::Worktree);
                     cx.notify();
                 }
             });

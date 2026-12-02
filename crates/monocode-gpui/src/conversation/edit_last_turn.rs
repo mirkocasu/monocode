@@ -161,7 +161,7 @@ impl Conversation {
                 if !this.editing_last_turn.pending() {
                     this.run_history_actions(cx);
                 }
-                cx.emit(SessionChanged);
+                cx.emit(SessionChanged::Busy);
                 cx.notify();
             });
         })
@@ -330,7 +330,7 @@ impl Conversation {
                         }
                     }
                 }
-                cx.emit(SessionChanged); cx.notify();
+                cx.emit(SessionChanged::Busy); cx.notify();
             });
         }).detach();
         cx.notify();

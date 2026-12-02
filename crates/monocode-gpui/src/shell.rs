@@ -1313,27 +1313,8 @@ impl Shell {
             tab: cx.new(|_| SessionMark::tab(summary.provider.clone())),
         };
         let mut subscriptions = vec![
-            cx.subscribe(&view, move |this, _, _: &SessionChanged, cx| {
-                let Some(view) = this.sessions.view(id) else {
-                    return;
-                };
-                this.sessions
-                    .set_worktree(id, view.read(cx).settings().worktree_cwd.clone());
-                // A finished turn may have edited files or moved to a worktree.
-                if this.active_session() == Some(id) {
-                    this.sync_git(cx);
-                    this.git.update(cx, |git, cx| git.nudge(cx));
-                }
-                this.sync_search_session(id, cx);
-                this.orchestration_session_changed(id, cx);
-                this.automation_session_changed(id, cx);
-                this.sync_review_locks(cx);
-                this.refresh_session_mark(id, cx);
-                this.notification_session_changed(id, cx);
-                this.update_usage_provider(cx);
-                this.update_chat_visibility(cx);
-                this.invalidate_chrome(cx);
-                cx.notify();
+            cx.subscribe(&view, move |this, _, change: &SessionChanged, cx| {
+                this.session_changed(id, *change, cx)
             }),
             cx.subscribe(&view, |this, _, transfer: &Transfer, cx| {
                 this.transfer_response(transfer.clone(), cx)
@@ -1367,8 +1348,51 @@ impl Shell {
         }
         self.notification_session_changed(id, cx);
     }
+    fn session_changed(&mut self, id: i64, change: SessionChanged, cx: &mut Context<Self>) {
+        let Some(view) = self.sessions.view(id) else {
+            return;
+        };
+        match change {
+            // The shell shows nothing of the queue; the conversation draws it.
+            SessionChanged::Queue => {}
+            SessionChanged::Title => {
+                self.sync_search_session(id, cx);
+                self.notification_session_changed(id, cx);
+                self.invalidate_chrome(cx);
+            }
+            SessionChanged::Marks => {
+                self.refresh_session_mark(id, cx);
+                self.notification_session_changed(id, cx);
+                self.invalidate_chrome(cx);
+                cx.notify();
+            }
+            SessionChanged::Busy | SessionChanged::Summary | SessionChanged::Worktree => {
+                self.sessions
+                    .set_worktree(id, view.read(cx).settings().worktree_cwd.clone());
+                // A finished turn may have edited files or moved to a worktree.
+                if self.active_session() == Some(id) {
+                    self.sync_git(cx);
+                    self.git.update(cx, |git, cx| git.nudge(cx));
+                }
+                self.sync_search_session(id, cx);
+                self.orchestration_session_changed(id, cx);
+                self.automation_session_changed(id, cx);
+                self.sync_review_locks(cx);
+                self.refresh_session_mark(id, cx);
+                self.notification_session_changed(id, cx);
+                self.update_usage_provider(cx);
+                self.update_chat_visibility(cx);
+                self.invalidate_chrome(cx);
+                cx.notify();
+            }
+        }
+    }
     /// SessionPane's reviewUndoLocked: another running session shares the checkout.
     fn sync_review_locks(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.probe.review_locks += 1;
+        }
         let running: Vec<(i64, String)> = self
             .sessions
             .live_views()
@@ -8864,7 +8888,7 @@ mod tests {
                     session.set_busy_for_test(true);
                     session.summary_mut().cwd = "/work/monocode".into();
                     session.summary_mut().has_messages = true;
-                    cx.emit(SessionChanged);
+                    cx.emit(SessionChanged::Busy);
                 });
                 shell.sessions[&b].read(cx).transcript().clone()
             })
@@ -8883,7 +8907,7 @@ mod tests {
             .update(cx, |shell, _, cx| {
                 shell.sessions[&a].update(cx, |session, cx| {
                     session.set_busy_for_test(false);
-                    cx.emit(SessionChanged);
+                    cx.emit(SessionChanged::Busy);
                 });
             })
             .unwrap();
@@ -9083,7 +9107,7 @@ mod tests {
                 assert_eq!(shell.usage_footer.read(cx).kind(), Kind::Claude);
                 shell.sessions[&b].update(cx, |conversation, cx| {
                     conversation.summary_mut().provider = "codex".into();
-                    cx.emit(SessionChanged);
+                    cx.emit(SessionChanged::Summary);
                 });
             })
             .unwrap();
@@ -10009,7 +10033,7 @@ mod tests {
             .update(cx, |shell, _, cx| {
                 shell.sessions[&a].update(cx, |session, cx| {
                     session.set_busy_for_test(true);
-                    cx.emit(SessionChanged);
+                    cx.emit(SessionChanged::Busy);
                 });
             })
             .unwrap();
@@ -10040,12 +10064,12 @@ mod tests {
                     shell.sessions[&id].update(cx, |session, cx| {
                         session.summary_mut().cwd = "/work/monocode".into();
                         session.summary_mut().has_messages = true;
-                        cx.emit(SessionChanged);
+                        cx.emit(SessionChanged::Summary);
                     });
                 }
                 shell.sessions[&a].update(cx, |session, cx| {
                     session.set_busy_for_test(true);
-                    cx.emit(SessionChanged);
+                    cx.emit(SessionChanged::Busy);
                 });
                 shell.focus_active(w, cx);
                 shell.toggle_right_panel(w, cx);
@@ -13209,6 +13233,76 @@ mod tests {
                 .unwrap(),
             passes
         );
+    }
+
+    #[gpui::test]
+    fn a_title_change_redraws_only_the_sidebar_and_tabs(cx: &mut TestAppContext) {
+        let (window, a, _) = window(cx);
+        let root = window.root(cx).unwrap();
+        let frames = root.read_with(cx, |s, _| {
+            (
+                s.sidebar_frame.clone(),
+                s.tabs_frame.clone(),
+                s.projects_frame.clone(),
+            )
+        });
+        let renders = |cx: &mut TestAppContext| {
+            (
+                frames.0.read_with(cx, |v, _| v.renders),
+                frames.1.read_with(cx, |v, _| v.renders),
+                frames.2.read_with(cx, |v, _| v.renders),
+                root.read_with(cx, |s, _| (s.render_passes, s.probe.review_locks)),
+            )
+        };
+        let before = renders(cx);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.sessions[&a].update(cx, |v, cx| v.rename("Renamed elsewhere".into(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let after = renders(cx);
+        assert_eq!(after.0, before.0 + 1, "the sidebar row shows the title");
+        assert_eq!(after.1, before.1 + 1, "the tab shows the title");
+        assert_eq!(after.2, before.2, "the project rail shows no titles");
+        assert_eq!(after.3.1, before.3.1, "a title is not a checkout change");
+        assert_eq!(
+            root.read_with(cx, |s, cx| s
+                .session_metadata(a, cx)
+                .unwrap()
+                .summary
+                .title
+                .clone()),
+            "Renamed elsewhere"
+        );
+    }
+
+    #[gpui::test]
+    fn a_saved_follow_up_queue_runs_none_of_the_session_syncs(cx: &mut TestAppContext) {
+        let (window, _, b) = window(cx);
+        let root = window.root(cx).unwrap();
+        let sidebar = root.read_with(cx, |s, _| s.sidebar_frame.clone());
+        let counts = |cx: &mut TestAppContext| {
+            (
+                root.read_with(cx, |s, _| s.probe.review_locks),
+                sidebar.read_with(cx, |v, _| v.renders),
+            )
+        };
+        let before = counts(cx);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.sessions[&b].update(cx, |_, cx| cx.emit(SessionChanged::Queue));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(counts(cx), before);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.sessions[&b].update(cx, |_, cx| cx.emit(SessionChanged::Busy));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(counts(cx).0, before.0 + 1, "a turn's end still syncs");
     }
 
     #[gpui::test]

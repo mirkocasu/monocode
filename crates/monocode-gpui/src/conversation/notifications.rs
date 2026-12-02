@@ -84,7 +84,7 @@ impl Conversation {
         self.turn.remove_approval(index);
         self.turn.set_status(self.turn_status());
         // Request-level observers need an update even if another request remains.
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Marks);
         cx.notify();
         true
     }
@@ -96,7 +96,7 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) {
         self.turn.push_approval(approval);
-        cx.emit(SessionChanged);
+        cx.emit(SessionChanged::Marks);
         cx.notify();
     }
 }

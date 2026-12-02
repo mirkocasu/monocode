@@ -17,6 +17,7 @@ pub(super) struct Probe {
     pub(super) transcript_applies: usize,
     pub(super) monos_applies: usize,
     pub(super) notification_syncs: usize,
+    pub(super) review_locks: usize,
 }
 
 impl Shell {
