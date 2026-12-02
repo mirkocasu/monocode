@@ -22,6 +22,7 @@ mod new_chat_choice_tests;
 mod notifications;
 mod orchestration;
 mod overlays;
+mod panes;
 mod pinned_tabs;
 mod project_rail;
 mod project_removal;
@@ -78,7 +79,7 @@ use crate::{
     terminal::{Terminal, TerminalEvent},
     theme::*,
     usage_footer::UsageFooter,
-    workspace::{DockSide, TitleTab, VisitHistory, Workspace},
+    workspace::{DockSide, PaneKind, TitleTab, VisitHistory, Workspace},
 };
 use gpui::{
     AnyElement, App, Bounds, BoxShadow, ClipboardItem, Context, CursorStyle, DispatchPhase, Entity,
@@ -1268,9 +1269,7 @@ impl Shell {
                 view.set_app_environment(bridge.environment(id));
             }
             view.set_project_appearance(&appearance, cx);
-            view.transcript().update(cx, |transcript, cx| {
-                transcript.apply_preferences(&self.workspace.preferences, cx)
-            });
+            view.apply_preferences(&self.workspace.preferences, cx);
         });
         self.wire_session(view, cx);
     }
@@ -1370,19 +1369,19 @@ impl Shell {
             .sessions
             .live_views()
             .filter(|(_, view)| view.read(cx).is_busy())
-            .map(|(id, view)| (id, view.read(cx).review().read(cx).session().1.to_owned()))
+            .map(|(id, view)| (id, view.read(cx).review_checkout(cx)))
             .collect();
-        let reviews: Vec<_> = self
+        let views: Vec<_> = self
             .sessions
             .live_views()
-            .map(|(id, view)| (id, view.read(cx).review().clone()))
+            .map(|(id, view)| (id, view.clone()))
             .collect();
-        for (id, review) in reviews {
-            let cwd = review.read(cx).session().1.to_owned();
+        for (id, view) in views {
+            let cwd = view.read(cx).review_checkout(cx);
             let locked = running
                 .iter()
                 .any(|(other, path)| *other != id && *path == cwd);
-            review.update(cx, |review, cx| review.set_undo_locked(locked, cx));
+            view.update(cx, |view, cx| view.set_review_undo_locked(locked, cx));
         }
     }
     fn refresh_session_mark(&mut self, id: i64, cx: &mut Context<Self>) {
@@ -1621,10 +1620,7 @@ impl Shell {
             .map(|view| {
                 let view = view.read(cx);
                 (
-                    view.settings()
-                        .worktree_cwd
-                        .clone()
-                        .unwrap_or_else(|| view.summary().cwd.clone()),
+                    view.working_copy().to_owned(),
                     Kind::from_id(&view.summary().provider),
                 )
             });
@@ -2043,21 +2039,9 @@ impl Shell {
         let Some(view) = self.ensure_session(id, cx) else {
             return;
         };
-        let input = view.read(cx).input().clone();
-        if input.read(cx).is_composing() {
+        if !view.update(cx, |view, cx| view.append_to_draft(text, cx)) {
             return;
         }
-        input.update(cx, |input, cx| {
-            let draft = input.text().to_string();
-            let separator = if draft.is_empty() || draft.ends_with("\n\n") {
-                ""
-            } else if draft.ends_with('\n') {
-                "\n"
-            } else {
-                "\n\n"
-            };
-            input.set_text(format!("{draft}{separator}{}\n\n", text.trim()), cx);
-        });
         self.chat_hidden_off(id, cx);
         self.pending_composer_focus = Some(id);
         cx.notify();
@@ -2079,13 +2063,7 @@ impl Shell {
         in_split: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let title = self
-            .sessions
-            .view(id)
-            .map(|s| s.read(cx).display_title())
-            .or_else(|| self.mono_pane_title(id, cx))
-            .or_else(|| self.terminal_pane_title(id, cx))
-            .unwrap_or_default();
+        let title = self.pane_title(id, cx).unwrap_or_default();
         let focused = self.workspace.active == Some(id) && !self.review_focused;
         div()
             .id(("split-chat-header", id as usize))
@@ -2464,11 +2442,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.workspace.is_mono_pane(id) {
-            return self.mono_pane_surface(id, split, cx);
-        }
-        if self.workspace.is_terminal_pane(id) {
-            return self.terminal_pane_surface(id, split, cx);
+        match self.workspace.pane_kind(id) {
+            PaneKind::Mono => return self.mono_pane_surface(id, split, cx),
+            PaneKind::Terminal => return self.terminal_pane_surface(id, split, cx),
+            PaneKind::Session | PaneKind::Review => {}
         }
         let in_split = split.is_some();
         let chat = self.sessions.view(id).cloned();
@@ -2773,19 +2750,13 @@ impl Shell {
     }
     /// A click anywhere in a pane focuses it (PaneTree's onFocus).
     fn focus_pane(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.is_review_pane(id) {
-            self.open_file_pane(id, window, cx);
-            return;
-        }
-        if self.workspace.is_mono_pane(id) {
-            if self.workspace.active != Some(id) {
-                self.open_mono_pane(id, window, cx);
+        match self.workspace.pane_kind(id) {
+            PaneKind::Mono if self.workspace.active == Some(id) => return,
+            PaneKind::Session => {}
+            _ => {
+                self.open_side_pane(id, window, cx);
+                return;
             }
-            return;
-        }
-        if self.workspace.is_terminal_pane(id) {
-            self.open_terminal_pane(id, window, cx);
-            return;
         }
         if self.workspace.active == Some(id) {
             return;
@@ -3520,23 +3491,13 @@ impl Shell {
             return;
         }
         if let Some(view) = self.active_session().and_then(|id| self.sessions.view(id)) {
-            let focus = view.read(cx).input().read(cx).focus_handle(cx);
-            window.focus(&focus, cx);
+            window.focus(&view.read(cx).composer_focus(cx), cx);
         } else {
             window.focus(&self.focus, cx);
         }
     }
     pub(crate) fn open(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.is_review_pane(id) {
-            self.open_file_pane(id, window, cx);
-            return;
-        }
-        if self.workspace.is_mono_pane(id) {
-            self.open_mono_pane(id, window, cx);
-            return;
-        }
-        if self.workspace.is_terminal_pane(id) {
-            self.open_terminal_pane(id, window, cx);
+        if self.open_side_pane(id, window, cx) {
             return;
         }
         if !self.sessions.contains(id) || self.deleting.contains(&id) {
@@ -3591,16 +3552,7 @@ impl Shell {
         }
     }
     fn activate_session(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.is_review_pane(id) {
-            self.open_file_pane(id, window, cx);
-            return;
-        }
-        if self.workspace.is_mono_pane(id) {
-            self.open_mono_pane(id, window, cx);
-            return;
-        }
-        if self.workspace.is_terminal_pane(id) {
-            self.open_terminal_pane(id, window, cx);
+        if self.open_side_pane(id, window, cx) {
             return;
         }
         if let Some(monos) = &self.monos {
@@ -6414,7 +6366,12 @@ impl Shell {
         let file_panes = leaves.iter().filter(|id| review(id).is_some()).count();
         let mono_panes = leaves
             .iter()
-            .filter(|id| self.workspace.is_mono_pane(**id) || self.workspace.is_terminal_pane(**id))
+            .filter(|id| {
+                matches!(
+                    self.workspace.pane_kind(**id),
+                    PaneKind::Mono | PaneKind::Terminal
+                )
+            })
             .count();
         let multi_pane = sessions.len() + file_panes + mono_panes > 1;
         let session_focused = sessions.first() == Some(&focus);
@@ -6434,9 +6391,7 @@ impl Shell {
         let conversation = sessions.first().map(title).unwrap_or_default();
         let file = files.first().cloned().unwrap_or_default();
         let untitled = "New session".to_owned();
-        let mono = self
-            .mono_pane_title(focus, cx)
-            .or_else(|| self.terminal_pane_title(focus, cx));
+        let mono = self.side_pane_title(focus, cx);
         let headline = if let Some(mono) = mono {
             mono
         } else if multi_pane && file_focused && !file.is_empty() {
@@ -6451,15 +6406,9 @@ impl Shell {
         // right or down rolls the headline up.
         let mut panes = Vec::new();
         for id in self.workspace.iter_tab_leaf_ids(tab) {
-            if let (Some(title), Some(mark)) = (
-                self.mono_pane_title(id, cx)
-                    .or_else(|| self.terminal_pane_title(id, cx)),
-                self.mono_pane_mark(id, cx).or_else(|| {
-                    self.workspace
-                        .is_terminal_pane(id)
-                        .then_some(PaneMark::Terminal)
-                }),
-            ) {
+            if let (Some(title), Some(mark)) =
+                (self.side_pane_title(id, cx), self.side_pane_mark(id, cx))
+            {
                 panes.push(TabPane {
                     key: (id, false),
                     title,
@@ -7641,7 +7590,7 @@ impl Shell {
             && let Some(view) = self.sessions.view(id)
         {
             self.review_focused = false;
-            window.focus(&view.read(cx).input().focus_handle(cx), cx);
+            window.focus(&view.read(cx).composer_focus(cx), cx);
         }
         if let Some(m) = &self.monos {
             m.read(cx).hide_html(cx);

@@ -260,8 +260,7 @@ impl Shell {
                 let model = live
                     .and_then(|v| v.settings().model.clone())
                     .or_else(|| self.sessions.details(*id).and_then(|m| m.model.clone()));
-                let has_draft = live
-                    .is_some_and(|v| v.has_saved_draft() || !v.input().read(cx).text().is_empty())
+                let has_draft = live.is_some_and(|v| v.has_saved_draft() || !v.draft_is_empty(cx))
                     || self.sessions.is_draft(*id);
                 Some(json!({
                     "id": id,

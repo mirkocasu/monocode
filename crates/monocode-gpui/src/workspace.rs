@@ -529,6 +529,18 @@ impl Iterator for TabLeafIds<'_> {
     }
 }
 
+/// What a pane shows. A session's pane takes the session's id; the others
+/// get ids of their own from the same space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PaneKind {
+    Session,
+    /// A session's review, split off beside its chat.
+    Review,
+    Mono,
+    /// A terminal pulled out of its dock.
+    Terminal,
+}
+
 /// How the shell arranges its navigation around the session workspace.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum LayoutMode {
@@ -684,6 +696,17 @@ impl Workspace {
     }
     pub fn remove_review(&mut self, id: i64) -> Option<crate::review::ReviewState> {
         self.reviews.remove(&id)
+    }
+    pub fn pane_kind(&self, id: i64) -> PaneKind {
+        if self.review_owners.contains_key(&id) {
+            PaneKind::Review
+        } else if self.mono_panes.contains_key(&id) {
+            PaneKind::Mono
+        } else if self.terminal_panes.contains_key(&id) {
+            PaneKind::Terminal
+        } else {
+            PaneKind::Session
+        }
     }
     pub fn is_review_pane(&self, id: i64) -> bool {
         self.review_owners.contains_key(&id)

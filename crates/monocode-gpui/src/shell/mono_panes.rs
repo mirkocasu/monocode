@@ -126,7 +126,7 @@ impl Shell {
             return false;
         };
         match self.monos.as_ref().and_then(|m| m.read(cx).open_chat(id)) {
-            Some(chat) => window.focus(&chat.read(cx).input().focus_handle(cx), cx),
+            Some(chat) => window.focus(&chat.read(cx).composer_focus(cx), cx),
             None => window.focus(&self.focus, cx),
         }
         true

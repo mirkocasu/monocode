@@ -1420,25 +1420,10 @@ impl Shell {
                         if !opened_mono {
                             this.open(id, window, cx);
                         }
-                        if let Some(view) = this.notification_chat(id, cx) {
-                            let input = view.read(cx).input().clone();
-                            if !input.read(cx).is_composing() {
-                                input.update(cx, |input, cx| {
-                                    let draft = input.text().to_string();
-                                    let separator = if draft.is_empty() || draft.ends_with("\n\n") {
-                                        ""
-                                    } else if draft.ends_with('\n') {
-                                        "\n"
-                                    } else {
-                                        "\n\n"
-                                    };
-                                    input.set_text(
-                                        format!("{draft}{separator}{}\n\n", prompt.trim()),
-                                        cx,
-                                    );
-                                });
-                                window.focus(&input.focus_handle(cx), cx);
-                            }
+                        if let Some(view) = this.notification_chat(id, cx)
+                            && view.update(cx, |view, cx| view.append_to_draft(&prompt, cx))
+                        {
+                            window.focus(&view.read(cx).composer_focus(cx), cx);
                         }
                         window.activate_window();
                         cx.notify();

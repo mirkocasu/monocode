@@ -265,7 +265,7 @@ impl Shell {
             if self.workspace.active == Some(open.session)
                 && let Some(session) = self.sessions.view(open.session)
             {
-                window.focus(&session.read(cx).input().focus_handle(cx), cx);
+                window.focus(&session.read(cx).composer_focus(cx), cx);
             }
             cx.notify();
         }

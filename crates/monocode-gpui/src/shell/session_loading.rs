@@ -506,7 +506,7 @@ impl Shell {
                 && !s.summary.has_messages
                 && !s.busy
                 && !s.has_saved_draft()
-                && s.live.is_none_or(|v| v.input().read(cx).text().is_empty())
+                && s.live.is_none_or(|v| v.draft_is_empty(cx))
         }) && self.review_state(id, cx).is_none_or(|r| r.tabs.is_empty())
     }
     /// Opening and explicit previews materialize chats; enumerating or scrolling

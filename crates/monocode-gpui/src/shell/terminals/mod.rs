@@ -136,13 +136,7 @@ impl Shell {
     pub(super) fn terminal_cwd(&self, cx: &App) -> String {
         self.active_session()
             .and_then(|id| self.sessions.view(id))
-            .map(|view| {
-                let view = view.read(cx);
-                view.settings()
-                    .worktree_cwd
-                    .clone()
-                    .unwrap_or_else(|| view.summary().cwd.clone())
-            })
+            .map(|view| view.read(cx).working_copy().to_owned())
             .unwrap_or_else(|| self.working_copy().to_owned())
     }
     fn spawn_terminal(&mut self, cwd: String, cx: &mut Context<Self>) -> Entity<Terminal> {
